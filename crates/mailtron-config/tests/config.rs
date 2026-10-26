@@ -21,6 +21,7 @@ fn invalid_os_configuration_cannot_silently_disable_tls_or_other_settings() {
         "TLS_KEY_FILE",
         "TLS_CHAIN_FILE",
         "HTTP_BIND",
+        "HEALTH_BIND",
         "TLS_RELOAD_INTERVAL",
         "NPM_CERT_SYNC_ENABLED",
     ] {
@@ -74,6 +75,20 @@ fn valid_os_values_preserve_string_lookup_configuration() {
     assert_eq!(config.http_bind.to_string(), "[::1]:8090");
     let tls = config.tls.unwrap();
     assert_eq!(tls.cert_file, tls.key_file);
+}
+
+#[test]
+fn health_listener_cannot_be_exposed_on_non_loopback_addresses() {
+    for address in [
+        "0.0.0.0:8081",
+        "[::]:8081",
+        "192.0.2.1:8081",
+        "not-an-address",
+    ] {
+        let error =
+            parse(&[DB, ("HEALTH_BIND", address)]).expect_err("health endpoint must stay local");
+        assert_eq!(error.field, "HEALTH_BIND");
+    }
 }
 
 fn parse(values: &[(&str, &str)]) -> Result<Config, ConfigError> {

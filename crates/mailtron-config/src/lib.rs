@@ -10,13 +10,14 @@ use std::{
 
 pub struct Config {
     pub http_bind: SocketAddr,
+    pub health_bind: SocketAddr,
     pub database_url: String,
     pub tls: Option<TlsFiles>,
     pub npm_sync: Option<NpmSync>,
     pub tls_reload_interval_secs: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsFiles {
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
@@ -47,6 +48,7 @@ impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
             .field("http_bind", &self.http_bind)
+            .field("health_bind", &self.health_bind)
             .field("database_url", &"[REDACTED]")
             .field("tls", &self.tls)
             .field("npm_sync", &self.npm_sync)
@@ -103,6 +105,16 @@ impl Config {
             .parse()
             .map_err(|_| error("HTTP_BIND", "must be an IP address and port"))?;
         let tls_reload_interval_secs = interval(&lookup, "TLS_RELOAD_INTERVAL", 5, 3600)?;
+        let health_bind: SocketAddr = lookup("HEALTH_BIND")
+            .unwrap_or_else(|| "127.0.0.1:8081".into())
+            .parse()
+            .map_err(|_| error("HEALTH_BIND", "must be a loopback IP address and port"))?;
+        if !health_bind.ip().is_loopback() {
+            return Err(error(
+                "HEALTH_BIND",
+                "must be a loopback IP address and port",
+            ));
+        }
         let cert = optional_path(&lookup, "TLS_CERT_FILE")?;
         let key = optional_path(&lookup, "TLS_KEY_FILE")?;
         let chain = optional_path(&lookup, "TLS_CHAIN_FILE")?;
@@ -191,6 +203,7 @@ impl Config {
         };
         Ok(Self {
             http_bind,
+            health_bind,
             database_url,
             tls,
             npm_sync,

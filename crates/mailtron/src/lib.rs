@@ -4,6 +4,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 
 pub mod migration;
+pub mod tls_server;
 
 /// Process/database probes for the development runtime, not Legacy's monitoring API.
 pub fn status_router(pool: PgPool) -> Router {

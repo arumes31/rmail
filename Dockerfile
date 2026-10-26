@@ -4,6 +4,16 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --locked --release -p mailtron
 
+# Local verification only. Cargo's artifact messages let the host test runner
+# execute the compiled unit/integration tests without writable Cargo caches.
+FROM build AS test
+RUN cargo test --workspace --locked --no-run --message-format=json-render-diagnostics > /build/test-artifacts.json
+LABEL io.mailtron.local-test="workspace"
+USER 10001:10001
+ENV HOME=/tmp TMPDIR=/tmp
+# Use scripts/test-tls-container.ps1; no tests or services start implicitly.
+CMD ["/bin/false"]
+
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS runtime
 LABEL org.opencontainers.image.title="Mailtron" \
       org.opencontainers.image.description="Rust mail server foundation; incomplete the legacy server replacement"

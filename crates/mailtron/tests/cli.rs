@@ -6,6 +6,7 @@ fn command() -> Command {
         "DATABASE_URL",
         "MIGRATION_DATABASE_URL",
         "HTTP_BIND",
+        "HEALTH_BIND",
         "TLS_CERT_FILE",
         "TLS_KEY_FILE",
         "TLS_CHAIN_FILE",
@@ -133,7 +134,7 @@ fn missing_sqlite_source_is_an_error_and_is_not_created() {
     assert!(!source.exists());
 }
 
-fn healthcheck_response(response: &'static [u8]) -> Output {
+fn healthcheck_response(response: &'static [u8], tls: bool) -> Output {
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -165,21 +166,53 @@ fn healthcheck_response(response: &'static [u8]) -> Output {
             std::thread::sleep(Duration::from_millis(10));
         }
     });
-    let output = command()
-        .arg("healthcheck")
-        .env("HTTP_BIND", addr.to_string())
-        .output()
-        .unwrap();
+    let mut probe = command();
+    probe.arg("healthcheck");
+    if tls {
+        probe
+            .env("TLS_CERT_FILE", "operator-managed.pem")
+            .env("HTTP_BIND", "127.0.0.1:1")
+            .env("HEALTH_BIND", addr.to_string());
+    } else {
+        probe.env("HTTP_BIND", addr.to_string());
+    }
+    let output = probe.output().unwrap();
     server.join().unwrap();
     output
 }
 
 #[test]
 fn healthcheck_requires_exact_success_status_from_readiness_endpoint() {
-    let good = healthcheck_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let good = healthcheck_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", false);
     assert!(good.status.success());
-    let down = healthcheck_response(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n");
+    let down = healthcheck_response(
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+        false,
+    );
     assert!(!down.status.success());
-    let malformed = healthcheck_response(b"HTTP/1.1 2000 invalid\r\n\r\n");
+    let malformed = healthcheck_response(b"HTTP/1.1 2000 invalid\r\n\r\n", false);
     assert!(!malformed.status.success());
+}
+
+#[test]
+fn tls_healthcheck_uses_separate_loopback_probe_without_reading_certificates() {
+    let good = healthcheck_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true);
+    assert!(good.status.success(), "{}", output_text(&good));
+    let down = healthcheck_response(
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+        true,
+    );
+    assert!(!down.status.success());
+}
+
+#[test]
+fn tls_healthcheck_rejects_public_health_bind_before_contacting_it() {
+    let output = command()
+        .arg("healthcheck")
+        .env("TLS_CERT_FILE", "operator-managed.pem")
+        .env("HEALTH_BIND", "192.0.2.1:8081")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("HEALTH_BIND"));
 }
