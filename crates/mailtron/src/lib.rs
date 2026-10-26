@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
 
+pub mod migration;
+
 /// Process/database probes for the development runtime, not Legacy's monitoring API.
 pub fn status_router(pool: PgPool) -> Router {
     Router::new()
@@ -18,10 +20,11 @@ async fn liveness() -> Json<Value> {
 async fn readiness(State(pool): State<PgPool>) -> (StatusCode, Json<Value>) {
     let database = tokio::time::timeout(
         Duration::from_secs(2),
-        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool),
+        sqlx::query_scalar::<_, i64>("SELECT version FROM mailtron.runtime_schema")
+            .fetch_one(&pool),
     )
     .await;
-    if matches!(database, Ok(Ok(1))) {
+    if matches!(database, Ok(Ok(version)) if version == migration::SCHEMA_VERSION) {
         (
             StatusCode::OK,
             Json(json!({"database": "ready", "production_ready": false})),

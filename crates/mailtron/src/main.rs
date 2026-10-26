@@ -24,6 +24,13 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         (Some("serve"), 1) => serve().await,
+        (Some("migrate"), 1) => {
+            let url = std::env::var("MIGRATION_DATABASE_URL")
+                .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
+            mailtron::migration::run(&url).await.map_err(str::to_owned)?;
+            println!("database migrations complete");
+            Ok(())
+        }
         (Some("inspect-sqlite"), 2) => {
             let inventory = mailtron_legacy::inspect_sqlite(&args[1])
                 .map_err(|_| "SQLite inventory failed; use a valid isolated copy")?;
@@ -35,7 +42,7 @@ async fn run() -> Result<(), String> {
             println!("mailtron {} (development foundation)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: mailtron serve | check-config | inspect-sqlite <copy> | healthcheck | --version".into()),
+        _ => Err("usage: mailtron serve | migrate | check-config | inspect-sqlite <copy> | healthcheck | --version".into()),
     }
 }
 

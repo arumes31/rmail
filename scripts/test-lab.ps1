@@ -14,13 +14,17 @@ if ($endpoint -notmatch '^(npipe|unix)://') { throw 'Test requires a local named
 $root = Split-Path $PSScriptRoot -Parent
 $project = 'mailtron-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $composeArgs = @('compose', '-f', (Join-Path $root 'compose.lab.yaml'), '-p', $project)
-$oldPassword = $env:MAILTRON_LAB_DB_PASSWORD
+$credentialNames = @('MAILTRON_LAB_DB_PASSWORD', 'MAILTRON_LAB_MIGRATOR_PASSWORD', 'MAILTRON_LAB_APP_PASSWORD', 'MAILTRON_LAB_DOVECOT_PASSWORD')
+$oldCredentials = @{}
+foreach ($name in $credentialNames) {
+    $oldCredentials[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    [Environment]::SetEnvironmentVariable($name, [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)), 'Process')
+}
 $oldPort = $env:MAILTRON_LAB_HTTP_PORT
 $portReservation = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $portReservation.Start()
 $env:MAILTRON_LAB_HTTP_PORT = [string]$portReservation.LocalEndpoint.Port
 $portReservation.Stop()
-$env:MAILTRON_LAB_DB_PASSWORD = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
 $baseUrl = 'http://127.0.0.1:' + $env:MAILTRON_LAB_HTTP_PORT
 $started = $false
 
@@ -30,10 +34,30 @@ function Assert-Http([string]$Path, [int]$Expected) {
     return $response.Content | ConvertFrom-Json
 }
 
+function Invoke-LabSql([string]$Role, [string]$Sql, [switch]$ShouldFail) {
+    # Password values stay in the database container environment, never argv.
+    $shell = 'case "$1" in mailtron_bootstrap) export PGPASSWORD="$POSTGRES_PASSWORD";; mailtron_app) export PGPASSWORD="$MAILTRON_LAB_APP_PASSWORD";; mailtron_migrator) export PGPASSWORD="$MAILTRON_LAB_MIGRATOR_PASSWORD";; mailtron_dovecot) export PGPASSWORD="$MAILTRON_LAB_DOVECOT_PASSWORD";; *) exit 90;; esac; exec psql -X -h 127.0.0.1 -U "$1" -d mailtron -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -Atc "$2"'
+    $result = & docker --context $DockerContext @composeArgs exec -T postgres bash -c $shell -- $Role $Sql 2>&1
+    $code = $LASTEXITCODE
+    if ($ShouldFail) {
+        if (($code -ne 1 -and $code -ne 3) -or ($result -join "`n") -notmatch '42501') { throw "Expected SQL permission refusal for $Role; got exit $code." }
+    } elseif ($code -ne 0) {
+        throw "Lab SQL failed for $Role (exit $code)."
+    } else { return ($result -join "`n").Trim() }
+}
+
+function Invoke-LabMigration([switch]$ShouldFail) {
+    $result = & docker --context $DockerContext @composeArgs run --rm --no-deps -T migrate 2>&1
+    $code = $LASTEXITCODE
+    if ($ShouldFail) {
+        if ($code -eq 0 -or ($result -join "`n") -notmatch 'database migration failed') { throw 'Expected a migration rejection.' }
+    } elseif ($code -ne 0) { throw 'Lab migration failed.' }
+}
+
 try {
     $definition = (Invoke-LabDocker ($composeArgs + @('config', '--format', 'json'))) -join "`n" | ConvertFrom-Json
     if (-not $definition.networks.lab.internal) { throw 'Lab network must be internal.' }
-    foreach ($name in @('mailtron', 'postgres')) {
+    foreach ($name in @('mailtron', 'postgres', 'migrate')) {
         $service = $definition.services.$name
         if ($service.PSObject.Properties['ports']) { throw "$name must not publish host ports." }
         $networks = @($service.networks.PSObject.Properties.Name)
@@ -43,13 +67,17 @@ try {
     if ($proxy.ports.Count -ne 1 -or $proxy.ports[0].host_ip -ne '127.0.0.1') { throw 'Proxy HTTP must bind only to loopback.' }
     if ($proxy.sysctls.'net.ipv4.ip_forward' -ne '0') { throw 'Proxy must not route lab traffic.' }
     $expectedConfig = [IO.Path]::GetFullPath((Join-Path $root 'lab/nginx.conf'))
+    $expectedInit = [IO.Path]::GetFullPath((Join-Path $root 'lab/postgres-init.sh'))
     foreach ($entry in $definition.services.PSObject.Properties) {
         foreach ($mount in $entry.Value.volumes) {
             if ($mount.type -eq 'volume') { continue }
             $isProxyConfig = $entry.Name -eq 'browser-proxy' -and $mount.type -eq 'bind' -and
                 [IO.Path]::GetFullPath($mount.source) -eq $expectedConfig -and
                 $mount.target -eq '/etc/nginx/nginx.conf' -and $mount.read_only -eq $true
-            if (-not $isProxyConfig) { throw 'Only the exact read-only lab proxy configuration may be host-mounted.' }
+            $isDatabaseInit = $entry.Name -eq 'postgres' -and $mount.type -eq 'bind' -and
+                [IO.Path]::GetFullPath($mount.source) -eq $expectedInit -and
+                $mount.target -eq '/docker-entrypoint-initdb.d/10-mailtron-roles.sh' -and $mount.read_only -eq $true
+            if (-not ($isProxyConfig -or $isDatabaseInit)) { throw 'Only the exact read-only lab proxy/configuration scripts may be host-mounted.' }
         }
     }
     # Fixed subnets deliberately permit only one instance of this lab at a time.
@@ -64,6 +92,15 @@ try {
         }
     }
     $started = $true
+    Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90', 'postgres')) | Out-Null
+    # Fail the migration after its first DDL, and prove PostgreSQL rolled it back.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.runtime_schema (version bigint)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $partial = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.server_settings') IS NULL"
+    if ($partial -ne 't') { throw 'Failed migration left a partially created application table.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations'
+    if ($applied -ne '0') { throw 'Failed migration was recorded as applied.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.runtime_schema' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -88,8 +125,45 @@ try {
     Invoke-LabDocker @('exec', $mailId, '/usr/local/bin/mailtron', 'healthcheck') | Out-Null
     Write-Output 'PASS: intended network attachments, nonroot runtime, PostgreSQL readiness and container healthcheck'
 
-    $sql = "CREATE TABLE lab_persistence (id integer PRIMARY KEY); INSERT INTO lab_persistence VALUES (7);"
-    Invoke-LabDocker ($composeArgs + @('exec', '-T', 'postgres', 'psql', '-U', 'mailtron', '-d', 'mailtron', '-v', 'ON_ERROR_STOP=1', '-c', $sql)) | Out-Null
+    $safeRoles = Invoke-LabSql 'mailtron_bootstrap' "SELECT count(*) FROM pg_roles WHERE rolname IN ('mailtron_app','mailtron_migrator','mailtron_dovecot') AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)"
+    if ($safeRoles -ne '3') { throw 'Unexpected privileged role attributes.' }
+    foreach ($role in @('mailtron_app', 'mailtron_migrator', 'mailtron_dovecot')) {
+        if ((Invoke-LabSql $role 'SELECT current_user') -ne $role) { throw 'Role login failed.' }
+    }
+    $wrongPassword = & docker --context $DockerContext @composeArgs exec -T postgres bash -c 'PGPASSWORD="$MAILTRON_LAB_MIGRATOR_PASSWORD" psql -X -h 127.0.0.1 -U mailtron_app -d mailtron -Atc "SELECT 1"' 2>&1
+    if ($LASTEXITCODE -eq 0 -or ($wrongPassword -join "`n") -notmatch 'password authentication failed') { throw 'Application accepted another role password or authentication test failed.' }
+    Invoke-LabSql 'mailtron_app' 'INSERT INTO mailtron.server_settings (key, value) VALUES (''lab'', ''{"id":7}'')' | Out-Null
+    Invoke-LabSql 'mailtron_app' 'CREATE TABLE mailtron.forbidden (id integer)' -ShouldFail
+    Invoke-LabSql 'mailtron_app' 'CREATE TABLE public.forbidden (id integer)' -ShouldFail
+    Invoke-LabSql 'mailtron_app' 'UPDATE mailtron._sqlx_migrations SET success = false' -ShouldFail
+    Invoke-LabSql 'mailtron_app' 'SET ROLE mailtron_migrator' -ShouldFail
+    Invoke-LabSql 'mailtron_dovecot' 'SELECT * FROM mailtron.server_settings' -ShouldFail
+    Invoke-LabSql 'mailtron_dovecot' 'INSERT INTO mailtron.server_settings (key,value) VALUES (''blocked'',''{}'')' -ShouldFail
+    Invoke-LabMigration
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
+    if ($applied -ne '1') { throw 'Migration is not idempotent.' }
+    Write-Output 'PASS: transactional migration rollback/retry, idempotence and role separation'
+
+    # Both missing and future schemas must make readiness fail without killing liveness.
+    Invoke-LabSql 'mailtron_bootstrap' 'ALTER VIEW mailtron.runtime_schema RENAME TO runtime_schema_saved' | Out-Null
+    $null = Assert-Http '/readyz' 503
+    $null = Assert-Http '/livez' 200
+    Invoke-LabSql 'mailtron_bootstrap' 'ALTER VIEW mailtron.runtime_schema_saved RENAME TO runtime_schema' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE OR REPLACE VIEW mailtron.runtime_schema AS SELECT 2::bigint AS version' | Out-Null
+    $null = Assert-Http '/readyz' 503
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE OR REPLACE VIEW mailtron.runtime_schema AS SELECT 1::bigint AS version' | Out-Null
+    # Corrupt a synthetic ledger copy, not migration source; restore after refusal.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.ledger_backup AS TABLE mailtron._sqlx_migrations' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' "UPDATE mailtron._sqlx_migrations SET checksum = decode('00','hex')" | Out-Null
+    Invoke-LabMigration -ShouldFail
+    Invoke-LabSql 'mailtron_bootstrap' 'UPDATE mailtron._sqlx_migrations m SET checksum=b.checksum FROM mailtron.ledger_backup b WHERE m.version=b.version; DROP TABLE mailtron.ledger_backup' | Out-Null
+    Invoke-LabMigration
+    Invoke-LabSql 'mailtron_bootstrap' 'INSERT INTO mailtron._sqlx_migrations (version, description, success, checksum, execution_time) SELECT 99, description, success, checksum, execution_time FROM mailtron._sqlx_migrations WHERE version=1' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    Invoke-LabSql 'mailtron_bootstrap' 'DELETE FROM mailtron._sqlx_migrations WHERE version=99' | Out-Null
+    $null = Assert-Http '/readyz' 200
+    Write-Output 'PASS: missing/future schema rejected and changed/unknown migration history refused'
+
     Invoke-LabDocker ($composeArgs + @('stop', '-t', '10', 'postgres')) | Out-Null
     $live = Assert-Http '/livez' 200
     $down = Assert-Http '/readyz' 503
@@ -104,7 +178,7 @@ try {
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $until)
     if ($response.StatusCode -ne 200) { throw 'Database recovery did not restore readiness.' }
-    $value = Invoke-LabDocker ($composeArgs + @('exec', '-T', 'postgres', 'psql', '-U', 'mailtron', '-d', 'mailtron', '-Atc', 'SELECT id FROM lab_persistence'))
+    $value = Invoke-LabSql 'mailtron_app' "SELECT value->>'id' FROM mailtron.server_settings WHERE key='lab'"
     if ($value -ne '7') { throw 'Synthetic row was lost during restart.' }
     Write-Output 'PASS: database outage, live process, automatic recovery and persistent synthetic row'
 
@@ -138,7 +212,7 @@ try {
             Invoke-LabDocker ($composeArgs + @('down', '--volumes', '--remove-orphans', '--timeout', '10')) | Out-Null
         }
     } finally {
-        $env:MAILTRON_LAB_DB_PASSWORD = $oldPassword
+        foreach ($name in $credentialNames) { [Environment]::SetEnvironmentVariable($name, $oldCredentials[$name], 'Process') }
         $env:MAILTRON_LAB_HTTP_PORT = $oldPort
     }
 }

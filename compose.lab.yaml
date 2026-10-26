@@ -10,11 +10,13 @@ services:
     command: ["serve"]
     environment:
       # Use a generated hex password: URI reserved characters need percent encoding.
-      DATABASE_URL: "postgresql://mailtron:${MAILTRON_LAB_DB_PASSWORD:?Set a new URL-safe lab-only database password}@postgres:5432/mailtron"
+      DATABASE_URL: "postgresql://mailtron_app:${MAILTRON_LAB_APP_PASSWORD:?Set a new URL-safe lab-only app password}@postgres:5432/mailtron"
       HTTP_BIND: "0.0.0.0:8080"
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     networks: [lab]
     read_only: true
     cap_drop: [ALL]
@@ -27,15 +29,38 @@ services:
     stop_grace_period: 30s
     restart: "no"
 
+  migrate:
+    image: mailtron:lab
+    command: ["migrate"]
+    environment:
+      MIGRATION_DATABASE_URL: "postgresql://mailtron_migrator:${MAILTRON_LAB_MIGRATOR_PASSWORD:?Set a new URL-safe lab-only migrator password}@postgres:5432/mailtron"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    networks: [lab]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    pids_limit: 128
+    stop_grace_period: 30s
+    restart: "no"
+
   postgres:
     image: postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
     environment:
       POSTGRES_DB: mailtron
-      POSTGRES_USER: mailtron
+      POSTGRES_USER: mailtron_bootstrap
       POSTGRES_PASSWORD: "${MAILTRON_LAB_DB_PASSWORD:?Set a new URL-safe lab-only database password}"
+      MAILTRON_LAB_MIGRATOR_PASSWORD: "${MAILTRON_LAB_MIGRATOR_PASSWORD:?Set a new URL-safe lab-only migrator password}"
+      MAILTRON_LAB_APP_PASSWORD: "${MAILTRON_LAB_APP_PASSWORD:?Set a new URL-safe lab-only app password}"
+      MAILTRON_LAB_DOVECOT_PASSWORD: "${MAILTRON_LAB_DOVECOT_PASSWORD:?Set a new URL-safe lab-only Dovecot password}"
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U mailtron -d mailtron"]
+      test: ["CMD-SHELL", "pg_isready -U mailtron_bootstrap -d mailtron"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -44,6 +69,12 @@ services:
     volumes:
       # PostgreSQL 18+ uses /var/lib/postgresql/18/docker as PGDATA.
       - postgres-data:/var/lib/postgresql
+      - type: bind
+        source: ./lab/postgres-init.sh
+        target: /docker-entrypoint-initdb.d/10-mailtron-roles.sh
+        read_only: true
+        bind:
+          create_host_path: false
     security_opt: ["no-new-privileges:true"]
     shm_size: 128mb
     stop_grace_period: 30s

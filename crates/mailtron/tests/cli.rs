@@ -4,6 +4,7 @@ fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mailtron"));
     for key in [
         "DATABASE_URL",
+        "MIGRATION_DATABASE_URL",
         "HTTP_BIND",
         "TLS_CERT_FILE",
         "TLS_KEY_FILE",
@@ -31,6 +32,49 @@ fn check_config_reports_missing_database_without_starting_a_service() {
     let output = command().arg("check-config").output().unwrap();
     assert!(!output.status.success());
     assert!(output_text(&output).contains("DATABASE_URL"));
+}
+
+#[test]
+fn migrate_requires_separate_credentials_without_falling_back_to_app_url() {
+    let output = command()
+        .arg("migrate")
+        .env(
+            "DATABASE_URL",
+            "postgresql://app:secret-sentinel@127.0.0.1:1/lab",
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("MIGRATION_DATABASE_URL is required"));
+    assert!(!output_text(&output).contains("secret-sentinel"));
+}
+
+#[test]
+fn migrate_rejects_invalid_url_without_disclosing_input() {
+    let output = command()
+        .arg("migrate")
+        .env("MIGRATION_DATABASE_URL", "invalid-secret-sentinel")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("invalid migration database configuration"));
+    assert!(!output_text(&output).contains("secret-sentinel"));
+}
+
+#[test]
+fn migrate_reports_connection_failure_without_runtime_configuration_or_secrets() {
+    let output = command()
+        .arg("migrate")
+        .env(
+            "MIGRATION_DATABASE_URL",
+            "postgresql://migrator:secret-sentinel@127.0.0.1:1/lab",
+        )
+        .env("TLS_CERT_FILE", "unused.pem")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("migration database connection failed"));
+    assert!(!output_text(&output).contains("secret-sentinel"));
 }
 
 #[test]
