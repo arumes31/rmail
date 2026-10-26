@@ -1,6 +1,7 @@
+use mailtron::tls_server::TlsSource;
 use mailtron_config::Config;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{process::ExitCode, time::Duration};
+use std::{process::ExitCode, sync::Arc, time::Duration};
 
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -61,9 +62,6 @@ async fn run() -> Result<(), String> {
 
 async fn serve() -> Result<(), String> {
     let config = Config::from_env().map_err(|e| e.to_string())?;
-    if config.npm_sync.is_some() {
-        return Err("NPM synchronization is not implemented yet".into());
-    }
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .acquire_timeout(Duration::from_secs(2))
@@ -71,15 +69,47 @@ async fn serve() -> Result<(), String> {
         .map_err(|_| "invalid PostgreSQL connection configuration")?;
     let result = if let Some(files) = config.tls {
         // Fail before opening even the private probe when initial material is invalid.
-        let initial_files = files.clone();
-        let initial = tokio::time::timeout(
+        let reload_interval = Duration::from_secs(
+            config
+                .npm_sync
+                .as_ref()
+                .map_or(config.tls_reload_interval_secs, |npm| npm.interval_secs),
+        );
+        let npm_sync = config.npm_sync;
+        let (source, initial) = tokio::time::timeout(
             Duration::from_secs(10),
-            tokio::task::spawn_blocking(move || mailtron_tls::load(&initial_files)),
+            tokio::task::spawn_blocking(move || -> Result<_, &'static str> {
+                if let Some(npm) = npm_sync {
+                    let copier = Arc::new(
+                        mailtron_tls::npm::NpmCopier::open(&npm.source_dir, &files)
+                            .map_err(|_| "TLS NPM copier initialization failed")?,
+                    );
+                    let initial = match copier.refresh() {
+                        Ok(loaded) => loaded,
+                        Err(error) if !error.is_fatal() => {
+                            let loaded = copier.load_current().map_err(
+                                |_| "TLS NPM source and current generation are unavailable",
+                            )?;
+                            eprintln!(
+                                "TLS NPM source rejected; using the current valid generation"
+                            );
+                            loaded
+                        }
+                        Err(_) => return Err("TLS NPM certificate source integrity failed"),
+                    };
+                    Ok((TlsSource::Npm(copier), initial))
+                } else {
+                    // Disabled NPM never opens a copier or touches its source/state.
+                    let initial = mailtron_tls::load(&files)
+                        .map_err(|_| "TLS initial material is invalid or unavailable")?;
+                    Ok((TlsSource::File(files), initial))
+                }
+            }),
         )
         .await
         .map_err(|_| "TLS initial material read timed out")?
         .map_err(|_| "TLS initial material task failed")?
-        .map_err(|error| error.to_string())?;
+        .map_err(str::to_owned)?;
         let listener = tokio::net::TcpListener::bind(config.http_bind)
             .await
             .map_err(|_| "cannot bind TLS listener")?
@@ -89,11 +119,11 @@ async fn serve() -> Result<(), String> {
             .await
             .map_err(|_| "cannot bind loopback health listener")?;
         let (stop, _) = tokio::sync::watch::channel(false);
-        let tls = mailtron::tls_server::serve_tls_preloaded(
+        let tls = mailtron::tls_server::serve_tls_source_preloaded(
             listener,
             mailtron::status_router(pool.clone()),
-            files,
-            Duration::from_secs(config.tls_reload_interval_secs),
+            source,
+            reload_interval,
             initial,
             stop_requested(stop.subscribe()),
         );

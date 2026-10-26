@@ -7,6 +7,8 @@ RUN cargo build --locked --release -p mailtron
 # Local verification only. Cargo's artifact messages let the host test runner
 # execute the compiled unit/integration tests without writable Cargo caches.
 FROM build AS test
+RUN rustup component add clippy
+RUN cargo clippy --workspace --all-targets --locked -- -D warnings
 RUN cargo test --workspace --locked --no-run --message-format=json-render-diagnostics > /build/test-artifacts.json
 LABEL io.mailtron.local-test="workspace"
 USER 10001:10001

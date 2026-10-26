@@ -9,11 +9,12 @@
 //! The deadline returns an error rather than waiting indefinitely for such work;
 //! the owning process must also bound Tokio's runtime shutdown. The worker may
 //! finish its read after that deadline, but cannot publish a TLS configuration.
+//! In NPM mode, a blocked refresh can also finish filesystem work in this window.
 
 use axum::Router;
 use axum_server::{Handle, accept::Accept, tls_rustls::RustlsConfig};
 use mailtron_config::TlsFiles;
-use mailtron_tls::{LoadedTls, TlsError};
+use mailtron_tls::{LoadedTls, npm::NpmCopier};
 use std::{
     future::Future,
     io,
@@ -33,7 +34,34 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 const GRACE_PERIOD: Duration = Duration::from_secs(9);
 const INITIAL_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
-type Loads = JoinSet<Result<LoadedTls, TlsError>>;
+/// The sole source polled by the listener. NPM mode publishes the snapshot from
+/// its committed generation directly, without a second target-file watcher.
+pub enum TlsSource {
+    File(TlsFiles),
+    Npm(Arc<NpmCopier>),
+}
+
+enum SourceError {
+    Rejected,
+    Fatal,
+}
+
+impl TlsSource {
+    fn refresh(&self) -> Result<LoadedTls, SourceError> {
+        match self {
+            Self::File(files) => mailtron_tls::load(files).map_err(|_| SourceError::Rejected),
+            Self::Npm(copier) => copier.refresh().map_err(|error| {
+                if error.is_fatal() {
+                    SourceError::Fatal
+                } else {
+                    SourceError::Rejected
+                }
+            }),
+        }
+    }
+}
+
+type Loads = JoinSet<Result<LoadedTls, SourceError>>;
 
 struct ShutdownOnDrop {
     handle: Handle<SocketAddr>,
@@ -98,7 +126,27 @@ pub async fn serve_tls_preloaded(
     serve_tls_inner(
         listener,
         app,
-        files,
+        TlsSource::File(files),
+        reload_interval,
+        Some(initial),
+        shutdown,
+    )
+    .await
+}
+
+/// Start from a validated source snapshot and keep polling that source only.
+pub async fn serve_tls_source_preloaded(
+    listener: TcpListener,
+    app: Router,
+    source: TlsSource,
+    reload_interval: Duration,
+    initial: LoadedTls,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), &'static str> {
+    serve_tls_inner(
+        listener,
+        app,
+        source,
         reload_interval,
         Some(initial),
         shutdown,
@@ -113,13 +161,21 @@ pub async fn serve_tls(
     reload_interval: Duration,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), &'static str> {
-    serve_tls_inner(listener, app, files, reload_interval, None, shutdown).await
+    serve_tls_inner(
+        listener,
+        app,
+        TlsSource::File(files),
+        reload_interval,
+        None,
+        shutdown,
+    )
+    .await
 }
 
 async fn serve_tls_inner(
     listener: TcpListener,
     app: Router,
-    files: TlsFiles,
+    source: TlsSource,
     reload_interval: Duration,
     initial: Option<LoadedTls>,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -130,13 +186,13 @@ async fn serve_tls_inner(
     listener
         .set_nonblocking(true)
         .map_err(|_| "TLS listener configuration failed")?;
-    let files = Arc::new(files);
+    let source = Arc::new(source);
     let mut loads = Loads::new();
     tokio::pin!(shutdown);
     let initial = if let Some(initial) = initial {
         initial
     } else {
-        start_load(&mut loads, &files);
+        start_load(&mut loads, &source);
         tokio::select! {
         biased;
         _ = &mut shutdown => {
@@ -201,11 +257,15 @@ async fn serve_tls_inner(
                             eprintln!("TLS certificate configuration reloaded");
                         }
                     }
-                    Some(Ok(Err(_))) => {
+                    Some(Ok(Err(SourceError::Rejected))) => {
                         if !reload_rejected {
                             eprintln!("TLS certificate reload rejected; retaining the previous valid configuration");
                         }
                         reload_rejected = true;
+                    }
+                    Some(Ok(Err(SourceError::Fatal))) => {
+                        failure = Some("TLS certificate source integrity failed");
+                        break;
                     }
                     _ => {
                         failure = Some("TLS certificate loading worker failed");
@@ -213,7 +273,7 @@ async fn serve_tls_inner(
                     }
                 }
             }
-            _ = poll.tick(), if loads.is_empty() => start_load(&mut loads, &files),
+            _ = poll.tick(), if loads.is_empty() => start_load(&mut loads, &source),
         }
     }
 
@@ -251,15 +311,20 @@ async fn serve_tls_inner(
     }
 }
 
-fn start_load(loads: &mut Loads, files: &Arc<TlsFiles>) {
-    let files = Arc::clone(files);
-    loads.spawn_blocking(move || mailtron_tls::load(&files));
+fn start_load(loads: &mut Loads, source: &Arc<TlsSource>) {
+    let source = Arc::clone(source);
+    loads.spawn_blocking(move || source.refresh());
 }
 
 async fn drain_loads(loads: &mut Loads) -> Result<(), &'static str> {
     while let Some(result) = loads.join_next().await {
         // A rejected candidate is expected; a panicked worker is a service error.
-        let _ = result.map_err(|_| "TLS certificate loading worker failed")?;
+        if matches!(
+            result.map_err(|_| "TLS certificate loading worker failed")?,
+            Err(SourceError::Fatal)
+        ) {
+            return Err("TLS certificate source integrity failed");
+        }
     }
     Ok(())
 }

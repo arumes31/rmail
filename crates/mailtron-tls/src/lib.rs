@@ -1,5 +1,7 @@
 //! Validated TLS material loaded from operator-owned files, without network access.
 
+pub mod npm;
+
 use mailtron_config::TlsFiles;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls_pemfile::Item;
@@ -18,6 +20,75 @@ const MAX_CERTIFICATES: usize = 32;
 pub struct LoadedTls {
     pub server_config: Arc<rustls::ServerConfig>,
     pub fingerprint: [u8; 32],
+}
+
+/// Owned, immutable, validated PEM bytes. Intentionally does not implement Debug.
+///
+/// ```compile_fail
+/// fn requires_debug<T: std::fmt::Debug>() {}
+/// requires_debug::<mailtron_tls::ValidatedPem>();
+/// ```
+pub struct ValidatedPem {
+    snapshot: Snapshot,
+    loaded: LoadedTls,
+}
+
+impl ValidatedPem {
+    pub fn cert_pem(&self) -> &[u8] {
+        &self.snapshot.cert
+    }
+    pub fn key_pem(&self) -> &[u8] {
+        &self.snapshot.key
+    }
+    pub fn chain_pem(&self) -> Option<&[u8]> {
+        self.snapshot.chain.as_deref()
+    }
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.loaded.fingerprint
+    }
+    pub fn into_loaded(self) -> LoadedTls {
+        self.loaded
+    }
+}
+
+/// Read the complete file set twice and retain the exact bytes that passed validation.
+pub fn load_pem(files: &TlsFiles) -> Result<ValidatedPem, TlsError> {
+    validate_snapshot(stable_snapshot(|| read_snapshot(files))?)
+}
+
+/// Validate owned bytes without reading or writing any files.
+///
+/// Fingerprints describe this exact byte layout, including PEM formatting.
+pub fn validate_pem(
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    chain: Option<Vec<u8>>,
+) -> Result<ValidatedPem, TlsError> {
+    validate_snapshot(Snapshot { cert, key, chain })
+}
+
+/// Read NPM's three-file source set without modifying it.
+///
+/// All three files are required and included in both snapshot reads. Without a
+/// separate chain destination, the certificate bytes contain the full chain.
+/// The returned fingerprint describes the destination layout, not the source layout.
+pub fn load_npm(source_dir: &Path, separate_chain: bool) -> Result<ValidatedPem, TlsError> {
+    let material = load_pem(&TlsFiles {
+        cert_file: source_dir.join("cert.pem"),
+        key_file: source_dir.join("privkey.pem"),
+        chain_file: Some(source_dir.join("fullchain.pem")),
+    })?;
+    let leaf = certificates(material.cert_pem())?;
+    let fullchain = material.chain_pem().ok_or(TlsError::MissingCertificate)?;
+    let chain = certificates(fullchain)?;
+    if leaf.first() != chain.first() {
+        return Err(TlsError::InvalidChain);
+    }
+    if separate_chain {
+        return Ok(material);
+    }
+    let Snapshot { key, chain, .. } = material.snapshot;
+    validate_pem(chain.ok_or(TlsError::MissingCertificate)?, key, None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +120,21 @@ impl std::error::Error for TlsError {}
 /// This checks the supplied chain, without requiring a public root or fetching issuers.
 /// It does not replace client hostname/trust/revocation verification.
 pub fn load(files: &TlsFiles) -> Result<LoadedTls, TlsError> {
-    let snapshot = stable_snapshot(|| read_snapshot(files))?;
+    Ok(load_pem(files)?.into_loaded())
+}
+
+fn validate_snapshot(snapshot: Snapshot) -> Result<ValidatedPem, TlsError> {
+    if [
+        Some(&snapshot.cert),
+        Some(&snapshot.key),
+        snapshot.chain.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|bytes| bytes.len() > MAX_PEM_FILE_BYTES)
+    {
+        return Err(TlsError::FileTooLarge);
+    }
     let mut certificates = certificates(&snapshot.cert)?;
     if certificates.is_empty() {
         return Err(TlsError::MissingCertificate);
@@ -75,10 +160,11 @@ pub fn load(files: &TlsFiles) -> Result<LoadedTls, TlsError> {
     .with_no_client_auth()
     .with_single_cert(certificates, key)
     .map_err(|_| TlsError::InvalidKeyOrMismatch)?;
-    Ok(LoadedTls {
+    let loaded = LoadedTls {
         server_config: Arc::new(config),
         fingerprint: snapshot.fingerprint(),
-    })
+    };
+    Ok(ValidatedPem { snapshot, loaded })
 }
 
 // Intentionally no Debug implementation: these buffers contain private key material.
