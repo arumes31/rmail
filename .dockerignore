@@ -1,0 +1,13 @@
+# Allowlist build inputs. Keeps credentials, copied mail, findings and .git out.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+crates/**/target
+crates/**/target/**
+crates/**/.env
+crates/**/.env.*
+crates/**/*.pem
+crates/**/*.key
+crates/**/*.clixml
