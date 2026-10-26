@@ -1,0 +1,36 @@
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use std::time::Duration;
+
+/// Process/database probes for the development runtime, not Legacy's monitoring API.
+pub fn status_router(pool: PgPool) -> Router {
+    Router::new()
+        .route("/livez", get(liveness))
+        .route("/readyz", get(readiness))
+        .with_state(pool)
+}
+
+async fn liveness() -> Json<Value> {
+    Json(json!({"status": "alive", "production_ready": false}))
+}
+
+async fn readiness(State(pool): State<PgPool>) -> (StatusCode, Json<Value>) {
+    let database = tokio::time::timeout(
+        Duration::from_secs(2),
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool),
+    )
+    .await;
+    if matches!(database, Ok(Ok(1))) {
+        (
+            StatusCode::OK,
+            Json(json!({"database": "ready", "production_ready": false})),
+        )
+    } else {
+        // SQL/driver errors may include connection details. Never return them to callers.
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"database": "unavailable", "production_ready": false})),
+        )
+    }
+}
