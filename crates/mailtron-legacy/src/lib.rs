@@ -19,6 +19,7 @@
 //! References: <https://docs.rs/rusqlite/0.37.0/rusqlite/struct.Connection.html>,
 //! <https://www.sqlite.org/pragma.html>, <https://www.sqlite.org/wal.html>.
 
+pub mod descriptor;
 pub mod snapshot;
 
 use rusqlite::{Connection, OpenFlags};
