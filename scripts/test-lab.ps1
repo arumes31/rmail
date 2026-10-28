@@ -10,7 +10,7 @@ function Invoke-LabDocker([string[]]$DockerArguments) {
     return $result
 }
 $endpoint = Invoke-LabDocker @('context', 'inspect', $DockerContext, '--format', '{{.Endpoints.docker.Host}}')
-if ($endpoint -notmatch '^(npipe|unix)://') { throw 'Test requires a local named-pipe or Unix-socket Docker context.' }
+if ($endpoint -notmatch '^npipe:////\./pipe/[^/]+$' -and $endpoint -notmatch '^unix:///[^\r\n]+$') { throw 'Test requires a local named-pipe or Unix-socket Docker context.' }
 $root = Split-Path $PSScriptRoot -Parent
 $project = 'mailtron-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $composeArgs = @('compose', '-f', (Join-Path $root 'compose.lab.yaml'), '-p', $project)
@@ -101,6 +101,17 @@ try {
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations'
     if ($applied -ne '0') { throw 'Failed migration was recorded as applied.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.runtime_schema' | Out-Null
+    # A later-object collision in migration 2 must preserve migration 1 while
+    # rolling back every object and ledger entry of the failed capture migration.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.identity_import_rows (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $state = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.server_settings') IS NOT NULL AND to_regclass('mailtron.identity_imports') IS NULL AND to_regclass('mailtron.identity_capture_schema') IS NULL"
+    if ($state -ne 't') { throw 'Capture migration failure left partial objects or lost runtime storage.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success AND version=1'
+    if ($applied -ne '1') { throw 'Failed capture migration did not preserve the first migration.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version<>1'
+    if ($applied -ne '0') { throw 'Failed capture migration was recorded as applied.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_import_rows' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -139,9 +150,19 @@ try {
     Invoke-LabSql 'mailtron_app' 'SET ROLE mailtron_migrator' -ShouldFail
     Invoke-LabSql 'mailtron_dovecot' 'SELECT * FROM mailtron.server_settings' -ShouldFail
     Invoke-LabSql 'mailtron_dovecot' 'INSERT INTO mailtron.server_settings (key,value) VALUES (''blocked'',''{}'')' -ShouldFail
+    foreach ($role in @('mailtron_app','mailtron_dovecot')) {
+        foreach ($table in @('identity_imports','identity_import_rows','identity_capture_schema')) {
+            Invoke-LabSql $role ('SELECT * FROM mailtron.' + $table) -ShouldFail
+        }
+        Invoke-LabSql $role "SELECT nextval('mailtron.identity_imports_id_seq')" -ShouldFail
+        Invoke-LabSql $role 'DELETE FROM mailtron.identity_import_rows' -ShouldFail
+        Invoke-LabSql $role 'DELETE FROM mailtron.identity_imports' -ShouldFail
+    }
+    $captureContract = Invoke-LabSql 'mailtron_migrator' 'SELECT version FROM mailtron.identity_capture_schema'
+    if ($captureContract -ne '2') { throw 'Unexpected capture storage contract.' }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '1') { throw 'Migration is not idempotent.' }
+    if ($applied -ne '2') { throw 'Migration is not idempotent.' }
     Write-Output 'PASS: transactional migration rollback/retry, idempotence and role separation'
 
     # Both missing and future schemas must make readiness fail without killing liveness.

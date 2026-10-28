@@ -1076,6 +1076,7 @@ dependencies = [
  "mailtron-legacy",
  "mailtron-tls",
  "rcgen",
+ "rusqlite",
  "rustls",
  "serde_json",
  "sqlx",

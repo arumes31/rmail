@@ -5,21 +5,62 @@ use sqlx::{
 };
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const RUNTIME_SCHEMA_CONTRACT_VERSION: i64 = 1;
+pub(crate) const IDENTITY_CAPTURE_STORAGE_VERSION: i64 = 2;
 
 /// Embedded, immutable migrations. SQLx provides transactional application,
 /// checksum validation and PostgreSQL advisory locking; never disable locking.
 fn migrations() -> Migrator {
-    let mut migrator = Migrator::with_migrations(vec![Migration::new(
-        1,
-        "runtime configuration".into(),
-        MigrationType::Simple,
-        include_str!("../migrations/0001_runtime.sql").into_sql_str(),
-        false,
-    )]);
+    let mut migrator = Migrator::with_migrations(vec![
+        Migration::new(
+            1,
+            "runtime configuration".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0001_runtime.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            2,
+            "private identity capture".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0002_identity_capture.sql").into_sql_str(),
+            false,
+        ),
+    ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");
     migrator
+}
+
+/// Reads history and the capture contract marker without migrating. This assumes
+/// a trusted schema owner: a ledger is not an attestation of all current DDL or
+/// privileges. It never fetches source values, SQL text or stored checksums.
+pub(crate) async fn validate_capture_history(connection: &mut PgConnection) -> Result<(), ()> {
+    let migrator = migrations();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mailtron._sqlx_migrations")
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|_| ())?;
+    if count != 2 {
+        return Err(());
+    }
+    for migration in migrator.iter() {
+        let matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM mailtron._sqlx_migrations WHERE version=$1 AND success AND checksum=$2)"
+        ).bind(migration.version).bind(migration.checksum.as_ref())
+            .fetch_one(&mut *connection).await.map_err(|_| ())?;
+        if !matches {
+            return Err(());
+        }
+    }
+    let matches: bool = sqlx::query_scalar(
+        "SELECT count(*) = 1 AND coalesce(bool_and(version=$1), false) FROM mailtron.identity_capture_schema"
+    ).bind(IDENTITY_CAPTURE_STORAGE_VERSION)
+        .fetch_one(&mut *connection).await.map_err(|_| ())?;
+    if !matches {
+        return Err(());
+    }
+    Ok(())
 }
 
 /// Explicit maintenance operation. Serving never invokes this function.

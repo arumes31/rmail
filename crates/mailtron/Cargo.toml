@@ -17,6 +17,7 @@ tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "s
 serde_json = "1.0"
 
 [dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 tower = { version = "0.5", features = ["util"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 tempfile = "3.27.0"

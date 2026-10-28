@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
 
+pub mod identity_import;
 pub mod migration;
 pub mod tls_server;
 
@@ -25,7 +26,8 @@ async fn readiness(State(pool): State<PgPool>) -> (StatusCode, Json<Value>) {
             .fetch_one(&pool),
     )
     .await;
-    if matches!(database, Ok(Ok(version)) if version == migration::SCHEMA_VERSION) {
+    if matches!(database, Ok(Ok(version)) if version == migration::RUNTIME_SCHEMA_CONTRACT_VERSION)
+    {
         (
             StatusCode::OK,
             Json(json!({"database": "ready", "production_ready": false})),

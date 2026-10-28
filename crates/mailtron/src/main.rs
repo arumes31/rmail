@@ -51,13 +51,74 @@ async fn run() -> Result<(), String> {
             serde_json::to_writer_pretty(std::io::stdout().lock(), &inventory)
                 .map_err(|_| "could not write SQLite inventory".into())
         }
+        (Some("capture-identities"), 4) => {
+            let url = std::env::var("MIGRATION_DATABASE_URL")
+                .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
+            let source_key = args[3].to_str().ok_or("invalid identity capture source key")?;
+            // Operator supplies an independently reviewed binary descriptor.
+            // Never derive or approve it from the candidate being imported.
+            let expected = read_identity_descriptor(std::path::Path::new(&args[2]))
+                .map_err(|_| "identity descriptor is invalid or unavailable")?;
+            let snapshot = mailtron_legacy::snapshot::read_snapshot(
+                &args[1], mailtron_legacy::snapshot::SnapshotLimits::default(),
+            ).map_err(|_| "identity snapshot failed; use a valid isolated copy")?;
+            let validated = mailtron_legacy::descriptor::validate_descriptor(
+                &snapshot, &expected, mailtron_legacy::descriptor::DescriptorLimits::default(),
+            ).map_err(|_| "identity descriptor does not match isolated copy")?;
+            let outcome = mailtron::identity_import::capture_identity_snapshot(
+                &url, source_key, &validated, mailtron::identity_import::ImportLimits::default(),
+            ).await.map_err(|error| error.to_string())?;
+            match outcome {
+                mailtron::identity_import::CaptureOutcome::Captured { import_id, tables, rows } => {
+                    println!("identity capture stored: id={import_id} tables={tables} rows={rows}");
+                }
+                mailtron::identity_import::CaptureOutcome::AlreadyCaptured { import_id } => {
+                    println!("identity capture already stored: id={import_id}");
+                }
+            }
+            Ok(())
+        }
         (Some("healthcheck"), 1) => healthcheck().await,
         (Some("--version"), 1) => {
             println!("mailtron {} (development foundation)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: mailtron serve | migrate | check-config | inspect-sqlite <copy> | healthcheck | --version".into()),
+        _ => Err("usage: mailtron serve | migrate | check-config | inspect-sqlite <copy> | capture-identities <isolated-copy> <approved-descriptor> <source-key> | healthcheck | --version".into()),
     }
+}
+
+fn read_identity_descriptor(
+    path: &std::path::Path,
+) -> Result<mailtron_legacy::descriptor::ExpectedDescriptor, ()> {
+    use std::io::Read;
+    const MAX_DESCRIPTOR_FILE_BYTES: u64 = 32 * 1024 * 1024;
+    // Reject FIFOs before open can wait for a writer. The opened-handle check
+    // below remains necessary; callers must provide stable isolated paths.
+    let before_open = std::fs::metadata(path).map_err(|_| ())?;
+    if !before_open.is_file() || before_open.len() > MAX_DESCRIPTOR_FILE_BYTES {
+        return Err(());
+    }
+    let input = std::fs::File::open(path).map_err(|_| ())?;
+    let metadata = input.metadata().map_err(|_| ())?;
+    if !metadata.is_file() || metadata.len() > MAX_DESCRIPTOR_FILE_BYTES {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(metadata.len()).map_err(|_| ())?)
+        .map_err(|_| ())?;
+    input
+        .take(MAX_DESCRIPTOR_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.len() as u64 > MAX_DESCRIPTOR_FILE_BYTES {
+        return Err(());
+    }
+    mailtron_legacy::capture::decode_descriptor(
+        &bytes,
+        mailtron_legacy::capture::CaptureLimits::default(),
+    )
+    .map_err(|_| ())
 }
 
 async fn serve() -> Result<(), String> {
