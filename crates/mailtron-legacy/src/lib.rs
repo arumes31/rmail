@@ -1,9 +1,10 @@
 //! Read-only SQLite schema inventory for legacy migration planning.
 //!
 //! Inspect isolated, locally prepared copies, not the live the legacy server filesystem.
-//! No application rows or original CREATE statements are returned. Column defaults
-//! are schema expressions and may themselves contain sensitive literals; treat the
-//! resulting inventory as private input to the migration process.
+//! [`inspect_sqlite`] returns no application rows or original CREATE statements.
+//! Column defaults are schema expressions and may contain sensitive literals;
+//! treat the inventory as private migration input. The separate [`snapshot`]
+//! module captures bounded logical rows and raw schema text as sensitive data.
 //!
 //! A deferred read transaction sees committed WAL schema without checkpointing or
 //! changing journal mode. SQLite can coordinate readers through its SHM file even
@@ -17,6 +18,8 @@
 //!
 //! References: <https://docs.rs/rusqlite/0.37.0/rusqlite/struct.Connection.html>,
 //! <https://www.sqlite.org/pragma.html>, <https://www.sqlite.org/wal.html>.
+
+pub mod snapshot;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
