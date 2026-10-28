@@ -21,6 +21,7 @@
 
 pub mod capture;
 pub mod descriptor;
+pub mod identity_projection;
 pub mod snapshot;
 
 use rusqlite::{Connection, OpenFlags};
