@@ -1,5 +1,8 @@
 #requires -Version 7.0
-param([string]$TestImage = 'mailtron:tls-test')
+param(
+    [string]$TestImage = 'mailtron:tls-test',
+    [ValidateSet('capture', 'projection')][string]$Contract = 'capture'
+)
 
 # Runs the compiled Linux contract test against a fresh, isolated PostgreSQL.
 # No image builds, downloads, published ports, production data or reusable DB.
@@ -19,6 +22,8 @@ $urlNames = @('MAILTRON_TEST_BOOTSTRAP_URL', 'MAILTRON_TEST_MIGRATOR_URL', 'MAIL
 $oldEnvironment = @{}
 $cleanupFailed = $false
 $localContextVerified = $false
+$testTarget = if ($Contract -eq 'projection') { 'identity_projection' } else { 'identity_import' }
+$requiredTest = if ($Contract -eq 'projection') { 'identity_projection_postgres_contract' } else { 'identity_capture_postgres_contract' }
 
 function Invoke-BoundedDocker([string[]]$DockerArguments, [int]$TimeoutSeconds = 30, [switch]$AllowFailure) {
     $operation = if ($DockerArguments.Count -gt 0 -and $DockerArguments[0] -in @('context', 'info', 'image', 'network', 'container', 'run', 'exec')) { $DockerArguments[0] } else { 'operation' }
@@ -114,11 +119,12 @@ try {
     }
     $tests = @($artifacts | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.profile.test -eq $true -and
-        $_.target.name -eq 'identity_import' -and 'test' -in $_.target.kind -and
+        $_.target.name -eq $testTarget -and 'test' -in $_.target.kind -and
         $_.manifest_path -eq '/build/crates/mailtron/Cargo.toml' -and $_.executable
     })
-    if ($tests.Count -ne 1 -or $tests[0].executable -notmatch '^/build/target/debug/deps/identity_import-[A-Za-z0-9_-]+$') {
-        throw 'Exactly one compiled mailtron identity_import integration executable is required.'
+    $executablePattern = '^/build/target/debug/deps/' + [regex]::Escape($testTarget) + '-[A-Za-z0-9_-]+$'
+    if ($tests.Count -ne 1 -or $tests[0].executable -notmatch $executablePattern) {
+        throw 'Exactly one compiled mailtron integration executable for the selected contract is required.'
     }
 
     foreach ($name in ($credentialNames + $urlNames)) { $oldEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -161,10 +167,10 @@ try {
     }
     $testArguments = $restrictedRun + @('--name', $testName, '--network', $networkName, '--workdir', '/build/crates/mailtron')
     foreach ($name in $urlNames) { $testArguments += @('--env', $name) }
-    Write-Host 'Running isolated Linux PostgreSQL identity import contract on an internal network, without host ports.'
+    Write-Host "Running isolated Linux PostgreSQL identity $Contract contract on an internal network, without host ports."
     $result = Invoke-BoundedDocker ($testArguments + @('--entrypoint', '/usr/bin/timeout', $image.Id,
         '--signal=TERM', '--kill-after=5s', '180s', $tests[0].executable,
-        '--ignored', '--test-threads=1')) -TimeoutSeconds 190 -AllowFailure
+        '--ignored', '--exact', $requiredTest, '--test-threads=1')) -TimeoutSeconds 190 -AllowFailure
     if ($result.ExitCode -ne 0) {
         # Only the selected synthetic test may emit diagnostics. Never print
         # Docker inspection, server logs or complete process environments.
@@ -178,11 +184,12 @@ try {
         Write-Output $diagnostics
         throw "Isolated PostgreSQL identity contract failed (exit $($result.ExitCode)); test credentials redacted."
     }
-    if ($result.Output -notmatch '(?m)^test identity_capture_postgres_contract \.\.\. ok\r?$' -or
+    $successPattern = '(?m)^test ' + [regex]::Escape($requiredTest) + ' \.\.\. ok\r?$'
+    if ($result.Output -notmatch $successPattern -or
         $result.Output -notmatch '(?m)^test result: ok\. [1-9][0-9]* passed; 0 failed;') {
         throw 'The required PostgreSQL contract test did not report a successful execution; output withheld.'
     }
-    Write-Host 'Isolated PostgreSQL identity import contract passed.'
+    Write-Host "Isolated PostgreSQL identity $Contract contract passed."
 } finally {
     if ($localContextVerified) {
         foreach ($name in @($testName, $artifactName, $databaseName)) {

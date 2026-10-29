@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 // Fixed transaction-scoped namespace "MTRONIDC", independent of randomized
 // language hashes and source-key contents. Serializes this maintenance slice.
-const IDENTITY_CAPTURE_LOCK: i64 = 0x4d54_524f_4e49_4443;
+pub(crate) const IDENTITY_CAPTURE_LOCK: i64 = 0x4d54_524f_4e49_4443;
 
 #[derive(Clone, Copy)]
 pub struct ImportLimits {
@@ -202,41 +202,16 @@ async fn capture_in_transaction(
     row_count: usize,
     batch_rows: usize,
 ) -> Result<CaptureOutcome, ImportError> {
-    // Only an ID and equality boolean leave PostgreSQL. Descriptor/fingerprint
-    // and status/counts are compared even when a digest appears to match.
-    let existing = sqlx::query(
-        "SELECT id, COALESCE(codec_version = $2 AND descriptor = $3 AND fingerprint = $4
-            AND table_count = $5 AND row_count = $6 AND status = 'captured', false) AS exact
-         FROM mailtron.identity_imports WHERE source_key = $1 FOR UPDATE",
+    if let Some(import_id) = match_existing_capture(
+        transaction,
+        source_key,
+        capture,
+        table_count,
+        row_count_sql,
+        batch_rows,
     )
-    .bind(source_key)
-    .bind(CAPTURE_CODEC_VERSION as i32)
-    .bind(capture.descriptor_bytes())
-    .bind(capture.fingerprint().as_slice())
-    .bind(table_count)
-    .bind(row_count_sql)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|_| ImportError::Database)?;
-    if let Some(existing) = existing {
-        let import_id: i64 = existing.try_get("id").map_err(|_| ImportError::Database)?;
-        let exact: bool = existing
-            .try_get("exact")
-            .map_err(|_| ImportError::Database)?;
-        if !exact {
-            return Err(ImportError::ReplayConflict);
-        }
-        let stored_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM mailtron.identity_import_rows WHERE import_id = $1",
-        )
-        .bind(import_id)
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(|_| ImportError::Database)?;
-        if stored_count != row_count_sql {
-            return Err(ImportError::ReplayConflict);
-        }
-        compare_rows(transaction, import_id, capture, batch_rows).await?;
+    .await?
+    {
         return Ok(CaptureOutcome::AlreadyCaptured { import_id });
     }
     let import_id: i64 = sqlx::query_scalar(
@@ -284,6 +259,56 @@ async fn capture_in_transaction(
         tables: capture.tables().len(),
         rows: row_count,
     })
+}
+
+// Caller holds IDENTITY_CAPTURE_LOCK and validates a nonzero bounded batch.
+// Read-only shared matcher; no capture insertion, repair or digest-only trust.
+pub(crate) async fn match_existing_capture(
+    transaction: &mut Transaction<'_, Postgres>,
+    source_key: &str,
+    capture: &PreparedCapture,
+    table_count: i64,
+    row_count_sql: i64,
+    batch_rows: usize,
+) -> Result<Option<i64>, ImportError> {
+    // Only an ID and equality boolean leave PostgreSQL. Descriptor/fingerprint
+    // and status/counts are compared even when a digest appears to match.
+    let existing = sqlx::query(
+        "SELECT id, COALESCE(codec_version = $2 AND descriptor = $3 AND fingerprint = $4
+            AND table_count = $5 AND row_count = $6 AND status = 'captured', false) AS exact
+         FROM mailtron.identity_imports WHERE source_key = $1 FOR UPDATE",
+    )
+    .bind(source_key)
+    .bind(CAPTURE_CODEC_VERSION as i32)
+    .bind(capture.descriptor_bytes())
+    .bind(capture.fingerprint().as_slice())
+    .bind(table_count)
+    .bind(row_count_sql)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|_| ImportError::Database)?;
+    if let Some(existing) = existing {
+        let import_id: i64 = existing.try_get("id").map_err(|_| ImportError::Database)?;
+        let exact: bool = existing
+            .try_get("exact")
+            .map_err(|_| ImportError::Database)?;
+        if !exact {
+            return Err(ImportError::ReplayConflict);
+        }
+        let stored_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM mailtron.identity_import_rows WHERE import_id = $1",
+        )
+        .bind(import_id)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|_| ImportError::Database)?;
+        if stored_count != row_count_sql {
+            return Err(ImportError::ReplayConflict);
+        }
+        compare_rows(transaction, import_id, capture, batch_rows).await?;
+        return Ok(Some(import_id));
+    }
+    Ok(None)
 }
 
 async fn compare_rows(

@@ -112,6 +112,17 @@ try {
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version<>1'
     if ($applied -ne '0') { throw 'Failed capture migration was recorded as applied.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_import_rows' | Out-Null
+    # A late-object collision in migration 3 must preserve both earlier
+    # migrations and roll back every preceding projection object atomically.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.identity_activation (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $state = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.server_settings') IS NOT NULL AND to_regclass('mailtron.identity_imports') IS NOT NULL AND to_regclass('mailtron.identity_import_rows') IS NOT NULL AND to_regclass('mailtron.identity_capture_schema') IS NOT NULL AND to_regclass('mailtron.identity_generations') IS NULL AND to_regclass('mailtron.identity_domains') IS NULL AND to_regclass('mailtron.identity_users') IS NULL AND to_regclass('mailtron.identity_projection_schema') IS NULL AND to_regclass('mailtron.identity_generations_id_seq') IS NULL"
+    if ($state -ne 't') { throw 'Projection migration failure left partial objects or lost earlier storage.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success AND version IN (1,2)'
+    if ($applied -ne '2') { throw 'Failed projection migration did not preserve earlier migrations.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2)'
+    if ($applied -ne '0') { throw 'Failed projection migration was recorded as applied.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_activation' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -154,15 +165,34 @@ try {
         foreach ($table in @('identity_imports','identity_import_rows','identity_capture_schema')) {
             Invoke-LabSql $role ('SELECT * FROM mailtron.' + $table) -ShouldFail
         }
+        foreach ($table in @('identity_generations','identity_domains','identity_users','identity_activation','identity_projection_schema')) {
+            Invoke-LabSql $role ('SELECT * FROM mailtron.' + $table) -ShouldFail
+        }
+        foreach ($table in @('identity_generations','identity_domains','identity_users','identity_activation')) {
+            Invoke-LabSql $role ('DELETE FROM mailtron.' + $table) -ShouldFail
+        }
         Invoke-LabSql $role "SELECT nextval('mailtron.identity_imports_id_seq')" -ShouldFail
+        Invoke-LabSql $role "SELECT nextval('mailtron.identity_generations_id_seq')" -ShouldFail
         Invoke-LabSql $role 'DELETE FROM mailtron.identity_import_rows' -ShouldFail
         Invoke-LabSql $role 'DELETE FROM mailtron.identity_imports' -ShouldFail
     }
     $captureContract = Invoke-LabSql 'mailtron_migrator' 'SELECT version FROM mailtron.identity_capture_schema'
     if ($captureContract -ne '2') { throw 'Unexpected capture storage contract.' }
+    $projectionContract = Invoke-LabSql 'mailtron_migrator' 'SELECT version FROM mailtron.identity_projection_schema'
+    if ($projectionContract -ne '1') { throw 'Unexpected identity projection contract.' }
+    $activation = Invoke-LabSql 'mailtron_migrator' 'SELECT count(*) FROM mailtron.identity_activation WHERE singleton AND generation_id IS NULL AND revision=1 AND activation_intent IS NULL'
+    if ($activation -ne '1') { throw 'Initial activation singleton is not empty at revision 1.' }
+    foreach ($view in @('identity_passdb_main','identity_userdb','identity_iteration')) {
+        if ((Invoke-LabSql 'mailtron_dovecot' ('SELECT count(*) FROM mailtron.' + $view)) -ne '0') {
+            throw 'Unactivated identity view exposed rows.'
+        }
+        Invoke-LabSql 'mailtron_app' ('SELECT * FROM mailtron.' + $view) -ShouldFail
+        $viewRights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT has_table_privilege('mailtron_dovecot','mailtron." + $view + "','SELECT') AND NOT has_table_privilege('mailtron_dovecot','mailtron." + $view + "','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')")
+        if ($viewRights -ne 't') { throw 'Dovecot identity view grants are not read-only.' }
+    }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '2') { throw 'Migration is not idempotent.' }
+    if ($applied -ne '3') { throw 'Migration is not idempotent.' }
     Write-Output 'PASS: transactional migration rollback/retry, idempotence and role separation'
 
     # Both missing and future schemas must make readiness fail without killing liveness.

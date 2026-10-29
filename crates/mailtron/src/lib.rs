@@ -4,6 +4,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 
 pub mod identity_import;
+pub mod identity_projection;
 pub mod migration;
 pub mod tls_server;
 

@@ -11,6 +11,33 @@ use mailtron_legacy::snapshot::{SnapshotLimits, read_snapshot};
 use rusqlite::Connection;
 use tempfile::tempdir;
 
+#[test]
+fn canonical_rows_keep_their_original_snapshot_position() {
+    let mut source = candidate();
+    for table in &mut source.tables {
+        table.rows.reverse();
+    }
+    let descriptor = expected();
+    let validated = validate_descriptor(&source, &descriptor, DescriptorLimits::default()).unwrap();
+    let capture = prepare_capture(&validated, CaptureLimits::default()).unwrap();
+    for table in capture.tables() {
+        let original = source
+            .tables
+            .iter()
+            .find(|t| t.name == table.name())
+            .unwrap();
+        for row in table.rows() {
+            let decoded = decode_row(row.payload(), CaptureLimits::default()).unwrap();
+            let source_row = &original.rows[row.source_row_index()];
+            assert_eq!(decoded.rowid, source_row.rowid);
+            assert!(
+                decoded.values == source_row.values,
+                "canonical provenance mismatch"
+            );
+        }
+    }
+}
+
 fn column(primary_key_position: i64) -> ColumnSnapshot {
     ColumnSnapshot {
         name: "value".into(),

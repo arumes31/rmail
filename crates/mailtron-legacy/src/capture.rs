@@ -120,11 +120,17 @@ impl CapturedTable {
 /// fn dump(value: &CapturedRow) { println!("{value:?}"); }
 /// ```
 pub struct CapturedRow {
+    source_row_index: usize,
     rowid: Option<i64>,
     payload: Vec<u8>,
 }
 
 impl CapturedRow {
+    /// Original snapshot position; not part of the persistent capture codec.
+    pub fn source_row_index(&self) -> usize {
+        self.source_row_index
+    }
+
     pub fn rowid(&self) -> Option<i64> {
         self.rowid
     }
@@ -170,13 +176,14 @@ pub fn prepare_capture(
         bounded(total_rows, limits.max_rows)?;
         let name = copy_string(table.name.as_bytes(), limits, &mut budget)?;
         let mut rows = reserved::<CapturedRow>(table.rows.len(), &mut budget)?;
-        for row in &table.rows {
+        for (source_row_index, row) in table.rows.iter().enumerate() {
             if row.values.len() != table.columns.len() || row.rowid.is_some() == table.without_rowid
             {
                 return Err(CaptureError::InvalidSnapshot);
             }
             let payload = encode_row(row, limits, &mut budget)?;
             rows.push(CapturedRow {
+                source_row_index,
                 rowid: row.rowid,
                 payload,
             });

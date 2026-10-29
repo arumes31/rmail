@@ -7,6 +7,7 @@ use std::time::Duration;
 
 pub const RUNTIME_SCHEMA_CONTRACT_VERSION: i64 = 1;
 pub(crate) const IDENTITY_CAPTURE_STORAGE_VERSION: i64 = 2;
+pub(crate) const IDENTITY_PROJECTION_STORAGE_VERSION: i64 = 1;
 
 /// Embedded, immutable migrations. SQLx provides transactional application,
 /// checksum validation and PostgreSQL advisory locking; never disable locking.
@@ -26,22 +27,29 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0002_identity_capture.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            3,
+            "typed identity projection".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0003_identity_projection.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");
     migrator
 }
 
-/// Reads history and the capture contract marker without migrating. This assumes
+/// Reads the complete embedded migration history without migrating. This assumes
 /// a trusted schema owner: a ledger is not an attestation of all current DDL or
 /// privileges. It never fetches source values, SQL text or stored checksums.
-pub(crate) async fn validate_capture_history(connection: &mut PgConnection) -> Result<(), ()> {
+async fn validate_history(connection: &mut PgConnection) -> Result<(), ()> {
     let migrator = migrations();
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mailtron._sqlx_migrations")
         .fetch_one(&mut *connection)
         .await
         .map_err(|_| ())?;
-    if count != 2 {
+    if count != i64::try_from(migrator.iter().count()).map_err(|_| ())? {
         return Err(());
     }
     for migration in migrator.iter() {
@@ -53,9 +61,29 @@ pub(crate) async fn validate_capture_history(connection: &mut PgConnection) -> R
             return Err(());
         }
     }
+    Ok(())
+}
+
+/// The capture format remains version 2 after additive identity migrations.
+pub(crate) async fn validate_capture_history(connection: &mut PgConnection) -> Result<(), ()> {
+    validate_history(connection).await?;
     let matches: bool = sqlx::query_scalar(
         "SELECT count(*) = 1 AND coalesce(bool_and(version=$1), false) FROM mailtron.identity_capture_schema"
     ).bind(IDENTITY_CAPTURE_STORAGE_VERSION)
+        .fetch_one(&mut *connection).await.map_err(|_| ())?;
+    if !matches {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Projection relies on intact capture storage as well as its own marker.
+/// As above, this is a history check, not a live DDL/privilege attestation.
+pub(crate) async fn validate_projection_history(connection: &mut PgConnection) -> Result<(), ()> {
+    validate_capture_history(connection).await?;
+    let matches: bool = sqlx::query_scalar(
+        "SELECT count(*) = 1 AND coalesce(bool_and(version=$1), false) FROM mailtron.identity_projection_schema"
+    ).bind(IDENTITY_PROJECTION_STORAGE_VERSION)
         .fetch_one(&mut *connection).await.map_err(|_| ())?;
     if !matches {
         return Err(());
