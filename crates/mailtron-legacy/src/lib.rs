@@ -23,6 +23,7 @@ pub mod capture;
 pub mod descriptor;
 pub mod identity_projection;
 pub mod snapshot;
+pub mod webauthn_projection;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;

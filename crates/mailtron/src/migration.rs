@@ -34,6 +34,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0003_identity_projection.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            4,
+            "WebAuthn session projection".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0004_webauthn_projection.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");

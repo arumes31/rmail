@@ -1,16 +1,20 @@
 //! Explicit isolated Dovecot integration; no production data or default execution.
 #[path = "support/projection_fixture.rs"]
 mod fixture;
+#[path = "support/webauthn_fixture.rs"]
+mod webauthn_fixture;
 
 use mailtron::identity_import::{ImportLimits, capture_identity_snapshot};
 use mailtron::identity_projection::{
     ActivationOutcome, ActivationPolicy, StageLimits, StageOutcome,
     activate_initial_identity_generation, stage_identity_projection,
 };
+use mailtron::webauthn_projection::{WebauthnStageOutcome, stage_webauthn_projection};
 use mailtron_legacy::{
     descriptor::{DescriptorLimits, validate_descriptor},
-    identity_projection::{ProjectionLimits, prepare_identity_projection},
+    identity_projection::{ProjectionLimits, RawOnlyTable, prepare_identity_projection},
     snapshot::SqliteValue,
+    webauthn_projection::{WebauthnProjectionLimits, prepare_webauthn_projection},
 };
 use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 use std::time::Duration;
@@ -46,8 +50,11 @@ async fn exec(db: &mut PgConnection, sql: &'static str) {
         .unwrap_or_else(|_| panic!("isolated Dovecot fixture SQL failed"));
 }
 async fn line(stream: &mut BufReader<TcpStream>) -> String {
+    line_with_timeout(stream, Duration::from_secs(15)).await
+}
+async fn line_with_timeout(stream: &mut BufReader<TcpStream>, duration: Duration) -> String {
     let mut line = String::new();
-    let read = timeout(Duration::from_secs(15), stream.read_line(&mut line))
+    let read = timeout(duration, stream.read_line(&mut line))
         .await
         .expect("isolated IMAP response timed out")
         .expect("isolated IMAP read failed");
@@ -58,8 +65,18 @@ async fn line(stream: &mut BufReader<TcpStream>) -> String {
     line
 }
 async fn tagged_reply(stream: &mut BufReader<TcpStream>, tag: &str) -> String {
+    tagged_reply_with_timeout(stream, tag, Duration::from_secs(15)).await
+}
+async fn tagged_reply_with_timeout(
+    stream: &mut BufReader<TcpStream>,
+    tag: &str,
+    duration: Duration,
+) -> String {
+    let deadline = tokio::time::Instant::now() + duration;
     for _ in 0..64 {
-        let response = line(stream).await;
+        let response = tokio::time::timeout_at(deadline, line_with_timeout(stream, duration))
+            .await
+            .expect("isolated IMAP total response timed out");
         if response.starts_with(&format!("{tag} OK")) {
             return response;
         }
@@ -82,10 +99,48 @@ async fn tagged(stream: &mut BufReader<TcpStream>, tag: &str) -> bool {
         .await
         .starts_with(&format!("{tag} OK"))
 }
+
+#[tokio::test]
+async fn tagged_reply_uses_one_deadline_across_intermediate_lines() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(b"* OK pending\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = socket.write_all(b"* OK still pending\r\n").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = socket.write_all(b"a1 OK done\r\n").await;
+    });
+    let stream = TcpStream::connect(endpoint).await.unwrap();
+    let request = tokio::spawn(async move {
+        tagged_reply_with_timeout(
+            &mut BufReader::new(stream),
+            "a1",
+            Duration::from_millis(500),
+        )
+        .await
+    });
+    let result = request.await;
+    peer.abort();
+    assert!(
+        result.is_err_and(|error| error.is_panic()),
+        "intermediate lines extended the total response deadline"
+    );
+}
 async fn login(endpoint: &str, user: &str, password: &str, expected: bool) {
     let _ = login_reply(endpoint, user, password, expected).await;
 }
 async fn login_reply(endpoint: &str, user: &str, password: &str, expected: bool) -> String {
+    login_reply_bounded(endpoint, user, password, expected, Duration::from_secs(15)).await
+}
+async fn login_reply_bounded(
+    endpoint: &str,
+    user: &str,
+    password: &str,
+    expected: bool,
+    response_timeout: Duration,
+) -> String {
     // Only compile-time synthetic strings reach quoted IMAP commands.
     assert!(!user.contains(['"', '\\', '\r', '\n']));
     assert!(!password.contains(['"', '\\', '\r', '\n']));
@@ -103,7 +158,7 @@ async fn login_reply(endpoint: &str, user: &str, password: &str, expected: bool)
         .write_all(format!("a1 LOGIN \"{user}\" \"{password}\"\r\n").as_bytes())
         .await
         .expect("isolated IMAP login write failed");
-    let reply = tagged_reply(&mut stream, "a1").await;
+    let reply = tagged_reply_with_timeout(&mut stream, "a1", response_timeout).await;
     assert_eq!(
         reply.starts_with("a1 OK"),
         expected,
@@ -129,11 +184,109 @@ async fn login_reply(endpoint: &str, user: &str, password: &str, expected: bool)
     reply
 }
 
+async fn check_session_contract(owner: &mut PgConnection, endpoint: &str) {
+    // Assert the actual view at equality. Confirm the SQL clock still equals
+    // the stored second, so crossing a boundary cannot produce a false pass.
+    let mut boundary_checked = false;
+    for _ in 0..3 {
+        exec(owner, "UPDATE mailtron.identity_webauthn SET session_password_expires_legacy=to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') WHERE id=11").await;
+        let (equal, absent): (bool, bool) = sqlx::query_as("SELECT session_password_expires_legacy=to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS'), NOT EXISTS(SELECT 1 FROM mailtron.identity_passdb_session WHERE username='Active') FROM mailtron.identity_webauthn WHERE id=11")
+            .fetch_one(&mut *owner).await.unwrap();
+        if equal {
+            assert!(absent, "equal expiry must be excluded by the session view");
+            boundary_checked = true;
+            break;
+        }
+    }
+    assert!(
+        boundary_checked,
+        "could not observe expiry equality within three attempts"
+    );
+    login(endpoint, LOGIN, webauthn_fixture::PASSWORD, false).await;
+    exec(owner, "UPDATE mailtron.identity_webauthn SET session_password_expires_legacy='2000-01-01 00:00:00' WHERE id=11").await;
+    login(endpoint, LOGIN, webauthn_fixture::PASSWORD, false).await;
+    exec(
+        owner,
+        "UPDATE mailtron.identity_webauthn SET session_password_expires_legacy=NULL WHERE id=11",
+    )
+    .await;
+    login(endpoint, LOGIN, webauthn_fixture::PASSWORD, false).await;
+    exec(owner, "UPDATE mailtron.identity_webauthn SET session_password_expires_legacy='2099-01-01 00:00:00', session_password=NULL WHERE id=11").await;
+    login(endpoint, LOGIN, webauthn_fixture::PASSWORD, false).await;
+    sqlx::query("UPDATE mailtron.identity_webauthn SET session_password=$1 WHERE id=11")
+        .bind(webauthn_fixture::HASH)
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    login(endpoint, LOGIN, webauthn_fixture::PASSWORD, true).await;
+
+    // Use an existing row to avoid inventing source provenance in the fixture.
+    exec(
+        owner,
+        "UPDATE mailtron.identity_webauthn SET box_address='a@example.invalid' WHERE id=15",
+    )
+    .await;
+    let reply = login_reply(endpoint, LOGIN, webauthn_fixture::PASSWORD, false).await;
+    assert!(
+        reply.starts_with("a1 NO [UNAVAILABLE]"),
+        "multiple SQL matches must be a temporary failure"
+    );
+    login(endpoint, LOGIN, PASSWORD, true).await;
+    exec(
+        owner,
+        "UPDATE mailtron.identity_webauthn SET box_address=NULL WHERE id=15",
+    )
+    .await;
+    login(endpoint, LOGIN, webauthn_fixture::PASSWORD, true).await;
+
+    // A successful main lookup must not depend on an unused session view.
+    exec(
+        owner,
+        "REVOKE SELECT ON mailtron.identity_passdb_session FROM mailtron_dovecot",
+    )
+    .await;
+    login(endpoint, LOGIN, PASSWORD, true).await;
+    let reply = login_reply(endpoint, LOGIN, webauthn_fixture::PASSWORD, false).await;
+    assert!(reply.starts_with("a1 NO [UNAVAILABLE]"));
+    exec(
+        owner,
+        "GRANT SELECT ON mailtron.identity_passdb_session TO mailtron_dovecot",
+    )
+    .await;
+    login(endpoint, LOGIN, webauthn_fixture::PASSWORD, true).await;
+    exec(
+        owner,
+        "REVOKE SELECT ON mailtron.identity_passdb_main FROM mailtron_dovecot",
+    )
+    .await;
+    login(endpoint, LOGIN, webauthn_fixture::PASSWORD, true).await;
+    let reply = login_reply(endpoint, LOGIN, PASSWORD, false).await;
+    assert!(reply.starts_with("a1 NO [UNAVAILABLE]"));
+    exec(
+        owner,
+        "GRANT SELECT ON mailtron.identity_passdb_main TO mailtron_dovecot",
+    )
+    .await;
+    // Preserve all imported fields apart from deliberate operational edits.
+    let fields: bool = sqlx::query_scalar("SELECT public_key='synthetic-public-key' AND sign_count=-2 AND aaguid IS NULL AND created_legacy='0000-00-00' AND updated_legacy='' AND last_used_legacy='unchanged' FROM mailtron.identity_webauthn WHERE id=11")
+        .fetch_one(&mut *owner).await.unwrap();
+    assert!(fields);
+    exec(owner, "UPDATE mailtron.identity_webauthn SET session_password_expires_legacy='2000-01-01 00:00:00', revision=revision+1 WHERE id=11").await;
+}
+
 #[tokio::test]
 #[ignore = "requires harness-confirmed stopped disposable PostgreSQL and running Dovecot"]
 async fn dovecot_identity_database_unavailable() {
     let endpoint = required("MAILTRON_TEST_IMAP_ENDPOINT");
-    let reply = login_reply(&endpoint, LOGIN, PASSWORD, false).await;
+    // Characterize the two-passdb SQL retry path separately from ordinary
+    // login latency. The harness also bounds the entire test process to 180s.
+    let started = std::time::Instant::now();
+    let reply =
+        login_reply_bounded(&endpoint, LOGIN, PASSWORD, false, Duration::from_secs(75)).await;
+    println!(
+        "Synthetic two-passdb outage response: {}ms",
+        started.elapsed().as_millis()
+    );
     assert!(
         reply.starts_with("a1 NO [UNAVAILABLE]"),
         "database outage must be a temporary authentication failure"
@@ -154,6 +307,14 @@ async fn dovecot_identity_database_recovered() {
     login(&endpoint, LOGIN, PASSWORD, true).await;
     login(&endpoint, LOGIN, "wrong-synthetic-password", false).await;
     login(&endpoint, "Disabled@ExAmPle.invalid", PASSWORD, false).await;
+    login(
+        &endpoint,
+        "Orphan@Missing.invalid",
+        webauthn_fixture::PASSWORD,
+        true,
+    )
+    .await;
+    login(&endpoint, LOGIN, webauthn_fixture::PASSWORD, false).await;
 }
 
 #[tokio::test]
@@ -165,7 +326,7 @@ async fn dovecot_identity_postgres_contract() {
         .await
         .expect("isolated identity migrations");
     let mut owner = db(&url).await;
-    let mut snapshot = fixture::candidate();
+    let mut snapshot = webauthn_fixture::candidate();
     let users = snapshot
         .tables
         .iter_mut()
@@ -182,10 +343,20 @@ async fn dovecot_identity_postgres_contract() {
             row.values[names.iter().position(|n| n == name).unwrap()] = value;
         }
     }
-    let descriptor = fixture::expected();
+    let descriptor = webauthn_fixture::expected();
     let validated =
         validate_descriptor(&snapshot, &descriptor, DescriptorLimits::default()).unwrap();
-    let mapping = fixture::mapping(&descriptor);
+    let mut mapping = fixture::mapping(&descriptor);
+    mapping.raw_only = &[
+        RawOnlyTable {
+            name: "other",
+            reason: "unrelated synthetic data",
+        },
+        RawOnlyTable {
+            name: "webauthn",
+            reason: "separate explicit credential projection",
+        },
+    ];
     let prepared =
         prepare_identity_projection(&validated, &mapping, ProjectionLimits::default()).unwrap();
     capture_identity_snapshot(
@@ -203,6 +374,42 @@ async fn dovecot_identity_postgres_contract() {
     let StageOutcome::Staged { generation_id, .. } = stage else {
         panic!("expected fresh staging")
     };
+    let credential_mapping = webauthn_fixture::mapping(&descriptor);
+    let credentials = prepare_webauthn_projection(
+        &validated,
+        &credential_mapping,
+        WebauthnProjectionLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        stage_webauthn_projection(
+            &url,
+            "dovecot-synthetic",
+            &credentials,
+            StageLimits::default()
+        )
+        .await,
+        Ok(WebauthnStageOutcome::Staged {
+            generation_id,
+            credentials: 6
+        })
+    );
+    assert_eq!(
+        stage_webauthn_projection(
+            &url,
+            "dovecot-synthetic",
+            &credentials,
+            StageLimits::default()
+        )
+        .await,
+        Ok(WebauthnStageOutcome::AlreadyStaged { generation_id })
+    );
+    let invisible: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mailtron.identity_passdb_session")
+            .fetch_one(&mut owner)
+            .await
+            .unwrap();
+    assert_eq!(invisible, 0);
     login(&endpoint, LOGIN, PASSWORD, false).await;
     let policy = ActivationPolicy {
         min_uid: 8,
@@ -230,6 +437,42 @@ async fn dovecot_identity_postgres_contract() {
     // Active fixture deliberately has a disabled domain and redirect-only flag:
     // the confirmed SQL contract does not apply those as additional auth filters.
     login(&endpoint, LOGIN, PASSWORD, true).await;
+    login(&endpoint, LOGIN, webauthn_fixture::PASSWORD, true).await;
+    login(
+        &endpoint,
+        "Disabled@ExAmPle.invalid",
+        webauthn_fixture::PASSWORD,
+        false,
+    )
+    .await;
+    login(
+        &endpoint,
+        "Unknown@ExAmPle.invalid",
+        webauthn_fixture::PASSWORD,
+        false,
+    )
+    .await;
+    login(
+        &endpoint,
+        "Orphan@Missing.invalid",
+        webauthn_fixture::PASSWORD,
+        true,
+    )
+    .await;
+    check_session_contract(&mut owner, &endpoint).await;
+    // Replaying the confirmed origin must preserve the session changes made by
+    // the contract above, rather than restore a formerly valid bridge password.
+    assert_eq!(
+        stage_webauthn_projection(
+            &url,
+            "dovecot-synthetic",
+            &credentials,
+            StageLimits::default()
+        )
+        .await,
+        Ok(WebauthnStageOutcome::AlreadyActive { generation_id })
+    );
+    login(&endpoint, LOGIN, webauthn_fixture::PASSWORD, false).await;
     login(&endpoint, LOGIN, "wrong-synthetic-password", false).await;
     login(&endpoint, "Absent@ExAmPle.invalid", PASSWORD, false).await;
     login(&endpoint, "Disabled@ExAmPle.invalid", PASSWORD, false).await;

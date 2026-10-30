@@ -123,6 +123,16 @@ try {
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2)'
     if ($applied -ne '0') { throw 'Failed projection migration was recorded as applied.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_activation' | Out-Null
+    # Migration 4 must not leave a credential marker when a later table fails.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.identity_webauthn (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $state = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.identity_users') IS NOT NULL AND to_regclass('mailtron.identity_passdb_main') IS NOT NULL AND to_regclass('mailtron.identity_webauthn_projections') IS NULL AND to_regclass('mailtron.identity_passdb_session') IS NULL"
+    if ($state -ne 't') { throw 'WebAuthn migration failure left partial objects or lost identity storage.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success AND version IN (1,2,3)'
+    if ($applied -ne '3') { throw 'Failed WebAuthn migration did not preserve earlier migrations.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2,3)'
+    if ($applied -ne '0') { throw 'Failed WebAuthn migration was recorded as applied.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_webauthn' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -165,10 +175,10 @@ try {
         foreach ($table in @('identity_imports','identity_import_rows','identity_capture_schema')) {
             Invoke-LabSql $role ('SELECT * FROM mailtron.' + $table) -ShouldFail
         }
-        foreach ($table in @('identity_generations','identity_domains','identity_users','identity_activation','identity_projection_schema')) {
+        foreach ($table in @('identity_generations','identity_domains','identity_users','identity_activation','identity_projection_schema','identity_webauthn','identity_webauthn_projections')) {
             Invoke-LabSql $role ('SELECT * FROM mailtron.' + $table) -ShouldFail
         }
-        foreach ($table in @('identity_generations','identity_domains','identity_users','identity_activation')) {
+        foreach ($table in @('identity_generations','identity_domains','identity_users','identity_activation','identity_webauthn','identity_webauthn_projections')) {
             Invoke-LabSql $role ('DELETE FROM mailtron.' + $table) -ShouldFail
         }
         Invoke-LabSql $role "SELECT nextval('mailtron.identity_imports_id_seq')" -ShouldFail
@@ -182,7 +192,7 @@ try {
     if ($projectionContract -ne '1') { throw 'Unexpected identity projection contract.' }
     $activation = Invoke-LabSql 'mailtron_migrator' 'SELECT count(*) FROM mailtron.identity_activation WHERE singleton AND generation_id IS NULL AND revision=1 AND activation_intent IS NULL'
     if ($activation -ne '1') { throw 'Initial activation singleton is not empty at revision 1.' }
-    foreach ($view in @('identity_passdb_main','identity_userdb','identity_iteration')) {
+    foreach ($view in @('identity_passdb_main','identity_userdb','identity_iteration','identity_passdb_session')) {
         if ((Invoke-LabSql 'mailtron_dovecot' ('SELECT count(*) FROM mailtron.' + $view)) -ne '0') {
             throw 'Unactivated identity view exposed rows.'
         }
@@ -192,7 +202,7 @@ try {
     }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '3') { throw 'Migration is not idempotent.' }
+    if ($applied -ne '4') { throw 'Migration is not idempotent.' }
     Write-Output 'PASS: transactional migration rollback/retry, idempotence and role separation'
 
     # Both missing and future schemas must make readiness fail without killing liveness.

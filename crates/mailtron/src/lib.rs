@@ -7,6 +7,7 @@ pub mod identity_import;
 pub mod identity_projection;
 pub mod migration;
 pub mod tls_server;
+pub mod webauthn_projection;
 
 /// Process/database probes for the development runtime, not Legacy's monitoring API.
 pub fn status_router(pool: PgPool) -> Router {

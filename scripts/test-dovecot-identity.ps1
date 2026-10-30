@@ -147,9 +147,11 @@ function Invoke-Contract([string]$SelectedTest) {
     }
     $result = Invoke-BoundedDocker ($testArguments + @('--entrypoint', '/usr/bin/timeout', $image.Id,
         '--signal=TERM', '--kill-after=5s', '180s', $tests[0].executable,
-        '--ignored', '--exact', $SelectedTest, '--test-threads=1')) -TimeoutSeconds 190 -AllowFailure
+        '--ignored', '--exact', $SelectedTest, '--test-threads=1', '--show-output')) -TimeoutSeconds 190 -AllowFailure
     if ($result.ExitCode -ne 0) {
         $diagnostics = $result.Output + "`n" + $result.ErrorOutput
+        $serviceLog = Invoke-BoundedDocker @('container', 'logs', '--tail', '12', $dovecotName) -AllowFailure
+        $diagnostics += "`n" + $serviceLog.Output + $serviceLog.ErrorOutput
         foreach ($name in $urlNames) {
             $secret = [Environment]::GetEnvironmentVariable($name, 'Process')
             if ($secret) { $diagnostics = $diagnostics.Replace($secret, '[REDACTED-TEST-URL]') }
@@ -163,6 +165,8 @@ function Invoke-Contract([string]$SelectedTest) {
     if ($result.Output -notmatch $pattern -or $result.Output -notmatch '(?m)^test result: ok\. 1 passed; 0 failed;') {
         throw 'The selected Dovecot contract did not report exactly one successful test; output withheld.'
     }
+    $timing = [regex]::Match($result.Output, '(?m)^Synthetic two-passdb outage response: [0-9]+ms\r?$')
+    if ($timing.Success) { Write-Host $timing.Value.Trim() }
 }
 
 try {
