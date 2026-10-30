@@ -11,6 +11,8 @@ use std::{
 pub struct Config {
     pub http_bind: SocketAddr,
     pub health_bind: SocketAddr,
+    pub submission_bind: Option<SocketAddr>,
+    pub smtps_bind: Option<SocketAddr>,
     pub database_url: String,
     pub tls: Option<TlsFiles>,
     pub npm_sync: Option<NpmSync>,
@@ -49,6 +51,8 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("http_bind", &self.http_bind)
             .field("health_bind", &self.health_bind)
+            .field("submission_bind", &self.submission_bind)
+            .field("smtps_bind", &self.smtps_bind)
             .field("database_url", &"[REDACTED]")
             .field("tls", &self.tls)
             .field("npm_sync", &self.npm_sync)
@@ -115,6 +119,8 @@ impl Config {
                 "must be a loopback IP address and port",
             ));
         }
+        let submission_bind = optional_bind(&lookup, "SUBMISSION_BIND")?;
+        let smtps_bind = optional_bind(&lookup, "SMTPS_BIND")?;
         let cert = optional_path(&lookup, "TLS_CERT_FILE")?;
         let key = optional_path(&lookup, "TLS_KEY_FILE")?;
         let chain = optional_path(&lookup, "TLS_CHAIN_FILE")?;
@@ -144,6 +150,33 @@ impl Config {
             }
             None => None,
         };
+        if tls.is_none() && (submission_bind.is_some() || smtps_bind.is_some()) {
+            return Err(error(
+                "TLS_CERT_FILE",
+                "is required when a submission or SMTPS listener is enabled",
+            ));
+        }
+        let binds = [
+            ("HTTP_BIND", Some(http_bind)),
+            ("HEALTH_BIND", tls.as_ref().map(|_| health_bind)),
+            ("SUBMISSION_BIND", submission_bind),
+            ("SMTPS_BIND", smtps_bind),
+        ];
+        for (index, (field, bind)) in binds.iter().enumerate() {
+            if let Some(bind) = bind
+                && bind.port() != 0
+                && binds[..index]
+                    .iter()
+                    .any(|(_, earlier)| earlier.as_ref() == Some(bind))
+            {
+                return Err(error(
+                    field,
+                    "must differ from other active listener addresses",
+                ));
+            }
+        }
+        // Port zero requests independent ephemeral ports. Wildcard/dual-stack
+        // overlap remains an OS bind check; only exact addresses are compared.
         let npm_enabled = match lookup("NPM_CERT_SYNC_ENABLED").as_deref() {
             None | Some("false") => false,
             Some("true") => true,
@@ -204,6 +237,8 @@ impl Config {
         Ok(Self {
             http_bind,
             health_bind,
+            submission_bind,
+            smtps_bind,
             database_url,
             tls,
             npm_sync,
@@ -214,6 +249,19 @@ impl Config {
 
 fn error(field: &'static str, reason: &'static str) -> ConfigError {
     ConfigError { field, reason }
+}
+
+fn optional_bind(
+    lookup: &impl Fn(&str) -> Option<String>,
+    field: &'static str,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    lookup(field)
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| error(field, "must be an IP address and port"))
+        })
+        .transpose()
 }
 
 fn optional_path(

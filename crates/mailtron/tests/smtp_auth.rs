@@ -1,6 +1,8 @@
 //! Synthetic PostgreSQL contract for SMTP password candidates, not relay grants.
 #[path = "support/projection_fixture.rs"]
 mod fixture;
+#[path = "support/submission_probe.rs"]
+mod submission_probe;
 #[allow(dead_code)]
 #[path = "support/webauthn_fixture.rs"]
 mod webauthn_fixture;
@@ -592,4 +594,5 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         2,
     )
     .await;
+    submission_probe::run(owner, &app_url, MAIN_HASH, MAIN_PASSWORD).await;
 }

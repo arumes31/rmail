@@ -8,6 +8,7 @@ pub mod identity_projection;
 pub mod migration;
 mod password_verify;
 pub mod smtp_auth;
+pub mod submission;
 pub mod tls_server;
 pub mod webauthn_projection;
 

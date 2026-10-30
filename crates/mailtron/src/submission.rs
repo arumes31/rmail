@@ -1,0 +1,1211 @@
+//! Bounded authentication-only SMTP submission transport.
+//! No queue, relay grant, sender authorization or message acceptance exists here.
+//! RFC 3207 state reset and RFC 4954/4616 authentication framing are explicit.
+
+use crate::smtp_auth::{SmtpAuthError, SmtpAuthenticator, SmtpPasswordCheck};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy)]
+pub enum SubmissionMode {
+    StartTls,
+    ImplicitTls,
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    line: usize,
+    command_line: usize,
+    commands: usize,
+    auth_attempts: usize,
+    idle: Duration,
+    total: Duration,
+    handshake: Duration,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            line: 12_288,
+            command_line: 512,
+            commands: 200,
+            auth_attempts: 5,
+            idle: Duration::from_secs(60),
+            total: Duration::from_secs(300),
+            handshake: Duration::from_secs(10),
+        }
+    }
+}
+
+type AuthFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<SmtpPasswordCheck, SmtpAuthError>> + Send + 'a>>;
+trait Backend: Clone + Send + Sync + 'static {
+    fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a>;
+}
+impl Backend for SmtpAuthenticator {
+    fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a> {
+        Box::pin(self.authenticate(login, password))
+    }
+}
+
+/// Run one optional listener. All public listeners in the process share the
+/// 128-session limit. Clone one authenticator so hashing permits remain shared.
+/// An already-running TLS session retains its config; new handshakes use the
+/// latest watch value. No command, identity, password or hash is logged.
+pub async fn serve(
+    listener: TcpListener,
+    mode: SubmissionMode,
+    tls: watch::Receiver<Arc<rustls::ServerConfig>>,
+    auth: SmtpAuthenticator,
+    stop: watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    static SESSIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    serve_inner(
+        listener,
+        mode,
+        tls,
+        auth,
+        stop,
+        Limits::default(),
+        SESSIONS
+            .get_or_init(|| Arc::new(Semaphore::new(128)))
+            .clone(),
+    )
+    .await
+}
+
+async fn serve_inner<B: Backend>(
+    listener: TcpListener,
+    mode: SubmissionMode,
+    tls: watch::Receiver<Arc<rustls::ServerConfig>>,
+    auth: B,
+    mut stop: watch::Receiver<bool>,
+    limits: Limits,
+    permits: Arc<Semaphore>,
+) -> Result<(), &'static str> {
+    let mut sessions = JoinSet::new();
+    let mut result = Ok(());
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() { break; }
+            }
+            joined = sessions.join_next(), if !sessions.is_empty() => {
+                // Peer errors are contained within a session. A programming
+                // panic is a service failure, never a logged command payload.
+                if joined.is_some_and(|value| value.is_err()) {
+                    result = Err("submission session failed");
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    result = Err("submission listener failed");
+                    break;
+                };
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    // Best effort only: no task or waiting write for rejected
+                    // peers. Implicit TLS must never receive a plaintext banner.
+                    if matches!(mode, SubmissionMode::StartTls) {
+                        let _ = stream.try_write(b"421 4.3.2 Too many connections\r\n");
+                    }
+                    continue;
+                };
+                let tls = tls.clone();
+                let auth = auth.clone();
+                sessions.spawn(async move {
+                    let _permit = permit;
+                    let deadline = Instant::now() + limits.total;
+                    let _ = timeout_at(deadline, session(stream, mode, tls, auth, limits, deadline)).await;
+                });
+            }
+        }
+    }
+    // Abort drops socket/auth futures; backend hash workers keep their own CPU
+    // permits until completion. Join every owned transport task, bounded to 2s.
+    sessions.abort_all();
+    if timeout(Duration::from_secs(2), async {
+        while sessions.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        return Err("submission shutdown timed out");
+    }
+    result
+}
+
+#[derive(Default)]
+struct State {
+    ehlo: bool,
+    authenticated: bool,
+    commands: usize,
+    attempts: usize,
+}
+enum LoopEnd {
+    Closed,
+    StartTls,
+}
+
+async fn session<B: Backend>(
+    mut stream: TcpStream,
+    mode: SubmissionMode,
+    tls: watch::Receiver<Arc<rustls::ServerConfig>>,
+    auth: B,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<(), ()> {
+    let mut state = State::default();
+    if matches!(mode, SubmissionMode::StartTls) {
+        reply(
+            &mut stream,
+            b"220 mailtron submission ready\r\n",
+            limits,
+            deadline,
+        )
+        .await?;
+        if matches!(
+            commands(&mut stream, false, &mut state, &auth, limits, deadline).await?,
+            LoopEnd::Closed
+        ) {
+            return Ok(());
+        }
+    }
+    // The plaintext reader never reads past CRLF. Any illegally pipelined
+    // plaintext now becomes invalid TLS input, never post-TLS SMTP commands.
+    let config = tls.borrow().clone();
+    let handshake_deadline = deadline.min(Instant::now() + limits.handshake);
+    let mut stream = timeout_at(handshake_deadline, TlsAcceptor::from(config).accept(stream))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    state.ehlo = false;
+    state.authenticated = false;
+    if matches!(mode, SubmissionMode::ImplicitTls) {
+        reply(
+            &mut stream,
+            b"220 mailtron submission ready\r\n",
+            limits,
+            deadline,
+        )
+        .await?;
+    }
+    let _ = commands(&mut stream, true, &mut state, &auth, limits, deadline).await?;
+    Ok(())
+}
+
+async fn reply<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    limits: Limits,
+    deadline: Instant,
+) -> Result<(), ()> {
+    timeout_at(deadline.min(Instant::now() + limits.idle), async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())
+}
+
+enum ReadError {
+    Closed,
+    Invalid,
+    TooLong,
+    Timeout,
+}
+async fn read_line<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>, ReadError> {
+    let end = deadline.min(Instant::now() + limits.idle);
+    // Fixed capacity means even growing/zeroizing does not leave freed buffers
+    // containing earlier chunks of a credential. The bound includes CRLF.
+    let mut line = Zeroizing::new(Vec::with_capacity(limits.line));
+    loop {
+        if line.len() == limits.line {
+            return Err(ReadError::TooLong);
+        }
+        let mut byte = [0u8; 1];
+        let n = timeout_at(end, stream.read(&mut byte))
+            .await
+            .map_err(|_| ReadError::Timeout)?
+            .map_err(|_| ReadError::Closed)?;
+        if n == 0 {
+            return Err(ReadError::Closed);
+        }
+        line.push(byte[0]);
+        if byte[0] == b'\n' {
+            if line.len() < 2 || line[line.len() - 2] != b'\r' {
+                return Err(ReadError::Invalid);
+            }
+            let payload_len = line.len() - 2;
+            line.truncate(payload_len);
+            return Ok(line);
+        }
+        if line.len() >= 2 && line[line.len() - 2] == b'\r' {
+            return Err(ReadError::Invalid);
+        }
+    }
+}
+
+async fn next_line<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>, ()> {
+    match read_line(stream, limits, deadline).await {
+        Ok(line) => Ok(line),
+        Err(ReadError::TooLong) => {
+            let _ = reply(stream, b"500 5.5.2 Line too long\r\n", limits, deadline).await;
+            Err(())
+        }
+        Err(ReadError::Invalid) => {
+            let _ = reply(
+                stream,
+                b"500 5.5.2 Invalid line framing\r\n",
+                limits,
+                deadline,
+            )
+            .await;
+            Err(())
+        }
+        Err(ReadError::Closed | ReadError::Timeout) => Err(()),
+    }
+}
+
+async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
+    stream: &mut S,
+    encrypted: bool,
+    state: &mut State,
+    auth: &B,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<LoopEnd, ()> {
+    loop {
+        if state.commands >= limits.commands {
+            reply(
+                stream,
+                b"421 4.5.3 Command limit exceeded\r\n",
+                limits,
+                deadline,
+            )
+            .await?;
+            return Ok(LoopEnd::Closed);
+        }
+        let line = next_line(stream, limits, deadline).await?;
+        state.commands += 1;
+        let Ok(text) = std::str::from_utf8(&line) else {
+            reply(stream, b"500 5.5.2 Invalid command\r\n", limits, deadline).await?;
+            continue;
+        };
+        if text.chars().any(|c| c.is_control()) {
+            reply(stream, b"500 5.5.2 Invalid command\r\n", limits, deadline).await?;
+            continue;
+        }
+        let (verb, args) = text.split_once(' ').unwrap_or((text, ""));
+        if !verb.eq_ignore_ascii_case("AUTH") && line.len() + 2 > limits.command_line {
+            reply(stream, b"500 5.5.2 Command too long\r\n", limits, deadline).await?;
+            continue;
+        }
+        if verb.eq_ignore_ascii_case("EHLO") || verb.eq_ignore_ascii_case("HELO") {
+            if args.is_empty() || args.contains(' ') {
+                reply(
+                    stream,
+                    b"501 5.5.2 Expected greeting domain\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+            } else if verb.eq_ignore_ascii_case("HELO") {
+                state.ehlo = false;
+                reply(stream, b"250 mailtron\r\n", limits, deadline).await?;
+            } else {
+                state.ehlo = true;
+                let capabilities = if encrypted {
+                    b"250-mailtron\r\n250-AUTH PLAIN LOGIN\r\n250 ENHANCEDSTATUSCODES\r\n"
+                        .as_slice()
+                } else {
+                    b"250-mailtron\r\n250-STARTTLS\r\n250 ENHANCEDSTATUSCODES\r\n".as_slice()
+                };
+                reply(stream, capabilities, limits, deadline).await?;
+            }
+        } else if verb.eq_ignore_ascii_case("STARTTLS") {
+            if !args.is_empty() {
+                reply(
+                    stream,
+                    b"501 5.5.2 STARTTLS takes no arguments\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+            } else if encrypted || !state.ehlo {
+                reply(
+                    stream,
+                    b"503 5.5.1 Invalid command sequence\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+            } else {
+                reply(
+                    stream,
+                    b"220 2.0.0 Ready to start TLS\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+                return Ok(LoopEnd::StartTls);
+            }
+        } else if verb.eq_ignore_ascii_case("AUTH") {
+            if !encrypted {
+                reply(stream, b"530 5.7.0 TLS required\r\n", limits, deadline).await?;
+            } else if !state.ehlo || state.authenticated {
+                reply(
+                    stream,
+                    b"503 5.5.1 Invalid command sequence\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+            } else if state.attempts >= limits.auth_attempts {
+                reply(
+                    stream,
+                    b"421 4.7.0 Authentication attempt limit\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+                return Ok(LoopEnd::Closed);
+            } else {
+                state.attempts += 1;
+                state.authenticated = authenticate(stream, args, auth, limits, deadline).await?;
+            }
+        } else if verb.eq_ignore_ascii_case("MAIL")
+            || verb.eq_ignore_ascii_case("RCPT")
+            || verb.eq_ignore_ascii_case("DATA")
+        {
+            reply(
+                stream,
+                b"451 4.3.2 Message queue is not ready\r\n",
+                limits,
+                deadline,
+            )
+            .await?;
+        } else if verb.eq_ignore_ascii_case("NOOP") {
+            reply(stream, b"250 2.0.0 OK\r\n", limits, deadline).await?;
+        } else if verb.eq_ignore_ascii_case("RSET") || verb.eq_ignore_ascii_case("QUIT") {
+            if !args.is_empty() {
+                reply(
+                    stream,
+                    b"501 5.5.2 Unexpected argument\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+            } else if verb.eq_ignore_ascii_case("QUIT") {
+                reply(stream, b"221 2.0.0 Bye\r\n", limits, deadline).await?;
+                return Ok(LoopEnd::Closed);
+            } else {
+                // RSET clears mail transaction state, never authenticated state.
+                reply(stream, b"250 2.0.0 OK\r\n", limits, deadline).await?;
+            }
+        } else {
+            reply(
+                stream,
+                b"502 5.5.1 Command not implemented\r\n",
+                limits,
+                deadline,
+            )
+            .await?;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SaslError {
+    Cancelled,
+    Encoding,
+    Credentials,
+}
+
+fn decode_sasl(encoded: &[u8]) -> Result<Zeroizing<Vec<u8>>, SaslError> {
+    if encoded == b"*" {
+        return Err(SaslError::Cancelled);
+    }
+    if encoded.len() > 12_288 {
+        return Err(SaslError::Encoding);
+    }
+    let mut result = Zeroizing::new(Vec::with_capacity(12_288));
+    if encoded == b"=" {
+        return Ok(result);
+    }
+    STANDARD
+        .decode_vec(encoded, &mut result)
+        .map_err(|_| SaslError::Encoding)?;
+    Ok(result)
+}
+
+struct Credentials<'a> {
+    login: &'a str,
+    password: &'a [u8],
+}
+fn valid_utf8(bytes: &[u8]) -> Result<&str, SaslError> {
+    let value = std::str::from_utf8(bytes).map_err(|_| SaslError::Credentials)?;
+    if value.is_empty() || value.chars().any(|c| c.is_control()) {
+        return Err(SaslError::Credentials);
+    }
+    Ok(value)
+}
+fn credentials<'a>(login: &'a [u8], password: &'a [u8]) -> Result<Credentials<'a>, SaslError> {
+    let login = valid_utf8(login)?;
+    valid_utf8(password)?;
+    if login.len() > 320 || password.len() > 1024 {
+        return Err(SaslError::Credentials);
+    }
+    Ok(Credentials { login, password })
+}
+fn plain_credentials(payload: &[u8]) -> Result<Credentials<'_>, SaslError> {
+    let mut fields = payload.split(|byte| *byte == 0);
+    let authzid = fields.next().ok_or(SaslError::Credentials)?;
+    let login = fields.next().ok_or(SaslError::Credentials)?;
+    let password = fields.next().ok_or(SaslError::Credentials)?;
+    if fields.next().is_some() || (!authzid.is_empty() && authzid != login) {
+        return Err(SaslError::Credentials);
+    }
+    credentials(login, password)
+}
+
+async fn sasl_failure<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    error: SaslError,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<bool, ()> {
+    let response = match error {
+        SaslError::Cancelled => b"501 5.7.0 Authentication cancelled\r\n".as_slice(),
+        SaslError::Encoding => b"501 5.5.2 Invalid authentication encoding\r\n".as_slice(),
+        SaslError::Credentials => b"535 5.7.8 Authentication failed\r\n".as_slice(),
+    };
+    reply(stream, response, limits, deadline).await?;
+    Ok(false)
+}
+
+async fn authenticate<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
+    stream: &mut S,
+    args: &str,
+    auth: &B,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<bool, ()> {
+    let (mechanism, initial) = args
+        .split_once(' ')
+        .map_or((args, None), |(m, data)| (m, Some(data)));
+    if initial.is_some_and(|v| v.is_empty() || v.contains(' ')) || mechanism.is_empty() {
+        reply(
+            stream,
+            b"501 5.5.2 Invalid AUTH arguments\r\n",
+            limits,
+            deadline,
+        )
+        .await?;
+        return Ok(false);
+    }
+    if !mechanism.eq_ignore_ascii_case("PLAIN") && !mechanism.eq_ignore_ascii_case("LOGIN") {
+        reply(
+            stream,
+            b"504 5.5.4 Unsupported authentication mechanism\r\n",
+            limits,
+            deadline,
+        )
+        .await?;
+        return Ok(false);
+    }
+    let encoded = if let Some(initial) = initial {
+        Zeroizing::new(initial.as_bytes().to_vec())
+    } else {
+        let challenge = if mechanism.eq_ignore_ascii_case("PLAIN") {
+            b"334 \r\n".as_slice()
+        } else {
+            b"334 VXNlcm5hbWU6\r\n".as_slice()
+        };
+        reply(stream, challenge, limits, deadline).await?;
+        next_line(stream, limits, deadline).await?
+    };
+    let first = match decode_sasl(&encoded) {
+        Ok(first) => first,
+        Err(error) => return sasl_failure(stream, error, limits, deadline).await,
+    };
+    let second;
+    let parsed = if mechanism.eq_ignore_ascii_case("PLAIN") {
+        plain_credentials(&first)
+    } else {
+        if valid_utf8(&first).is_err() || first.len() > 320 {
+            return sasl_failure(stream, SaslError::Credentials, limits, deadline).await;
+        }
+        reply(stream, b"334 UGFzc3dvcmQ6\r\n", limits, deadline).await?;
+        let encoded = next_line(stream, limits, deadline).await?;
+        second = match decode_sasl(&encoded) {
+            Ok(second) => second,
+            Err(error) => return sasl_failure(stream, error, limits, deadline).await,
+        };
+        credentials(&first, &second)
+    };
+    let credentials = match parsed {
+        Ok(credentials) => credentials,
+        Err(error) => return sasl_failure(stream, error, limits, deadline).await,
+    };
+    let result = timeout_at(
+        deadline.min(Instant::now() + limits.idle),
+        auth.verify(credentials.login, credentials.password),
+    )
+    .await;
+    // Provisional conservative wire policy: a snapshot proof for disabled or
+    // NULL-disabled accounts is rejected here. This does not implement the
+    // reference's later MAIL-FROM policy and never grants queue/relay access.
+    let (response, success) = match result {
+        Ok(Ok(SmtpPasswordCheck::PasswordVerified {
+            disabled: Some(false),
+            ..
+        })) => (b"235 2.7.0 Authentication successful\r\n".as_slice(), true),
+        Ok(Ok(_)) | Ok(Err(SmtpAuthError::InvalidInput)) => {
+            (b"535 5.7.8 Authentication failed\r\n".as_slice(), false)
+        }
+        Ok(Err(_)) | Err(_) => (
+            b"454 4.7.0 Authentication temporarily unavailable\r\n".as_slice(),
+            false,
+        ),
+    };
+    reply(stream, response, limits, deadline).await?;
+    Ok(success)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{
+        ClientConfig, RootCertStore,
+        pki_types::{PrivatePkcs8KeyDer, ServerName},
+    };
+    use std::{
+        net::SocketAddr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use tokio_rustls::{TlsConnector, client::TlsStream};
+
+    #[derive(Clone, Default)]
+    struct FakeAuth(Arc<AtomicUsize>);
+    impl Backend for FakeAuth {
+        fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if login == "backend" {
+                    return Err(SmtpAuthError::Unavailable);
+                }
+                if login == "invalid" {
+                    return Err(SmtpAuthError::InvalidInput);
+                }
+                if password != b"pass" {
+                    return Ok(SmtpPasswordCheck::Rejected);
+                }
+                Ok(SmtpPasswordCheck::PasswordVerified {
+                    address: login.to_owned(),
+                    generation_id: 1,
+                    user_revision: 1,
+                    disabled: match login {
+                        "disabled" => Some(true),
+                        "unknown" => None,
+                        _ => Some(false),
+                    },
+                })
+            })
+        }
+    }
+    fn certificate() -> (
+        Arc<rustls::ServerConfig>,
+        rustls::pki_types::CertificateDer<'static>,
+    ) {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = certified.cert.der().clone();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.clone()],
+            PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        (Arc::new(config), cert)
+    }
+    fn connector(certs: &[rustls::pki_types::CertificateDer<'static>]) -> TlsConnector {
+        let mut roots = RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert.clone()).unwrap();
+        }
+        let mut config =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::disabled();
+        TlsConnector::from(Arc::new(config))
+    }
+    struct Lab {
+        address: SocketAddr,
+        stop: watch::Sender<bool>,
+        tls: watch::Sender<Arc<rustls::ServerConfig>>,
+        cert: rustls::pki_types::CertificateDer<'static>,
+        client: TlsConnector,
+        calls: Arc<AtomicUsize>,
+        task: Option<tokio::task::JoinHandle<Result<(), &'static str>>>,
+        permits: Arc<Semaphore>,
+    }
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            if let Some(task) = &self.task {
+                task.abort();
+            }
+        }
+    }
+    impl Lab {
+        async fn start(mode: SubmissionMode, limits: Limits, permits: Arc<Semaphore>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (config, cert) = certificate();
+            let client = connector(std::slice::from_ref(&cert));
+            let (tls, watched) = watch::channel(config);
+            let (stop, receiver) = watch::channel(false);
+            let auth = FakeAuth::default();
+            let calls = auth.0.clone();
+            let task = tokio::spawn(serve_inner(
+                listener,
+                mode,
+                watched,
+                auth,
+                receiver,
+                limits,
+                permits.clone(),
+            ));
+            Self {
+                address,
+                stop,
+                tls,
+                cert,
+                client,
+                calls,
+                task: Some(task),
+                permits,
+            }
+        }
+        async fn normal(mode: SubmissionMode) -> Self {
+            Self::start(mode, Limits::default(), Arc::new(Semaphore::new(128))).await
+        }
+        async fn secure(&self) -> TlsStream<TcpStream> {
+            let socket = TcpStream::connect(self.address).await.unwrap();
+            timeout(
+                Duration::from_secs(2),
+                self.client
+                    .connect(ServerName::try_from("localhost").unwrap(), socket),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        }
+        async fn finish(mut self) {
+            self.stop.send(true).unwrap();
+            timeout(Duration::from_secs(3), self.task.take().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+    async fn response<S: AsyncRead + Unpin>(stream: &mut S) -> String {
+        timeout(Duration::from_secs(2), async {
+            let mut all = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                loop {
+                    let mut byte = [0; 1];
+                    assert_eq!(
+                        stream.read(&mut byte).await.unwrap(),
+                        1,
+                        "missing SMTP response"
+                    );
+                    line.push(byte[0]);
+                    assert!(line.len() <= 1024);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                let more = line.get(3) == Some(&b'-');
+                all.extend_from_slice(&line);
+                assert!(all.len() <= 4096);
+                if !more {
+                    return String::from_utf8(all).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, command: &[u8]) -> String {
+        timeout(Duration::from_secs(2), stream.write_all(command))
+            .await
+            .unwrap()
+            .unwrap();
+        response(stream).await
+    }
+    fn plain(login: &str, password: &str) -> Vec<u8> {
+        format!(
+            "AUTH PLAIN {}\r\n",
+            STANDARD.encode(format!("\0{login}\0{password}"))
+        )
+        .into_bytes()
+    }
+    async fn closed<S: AsyncRead + Unpin>(stream: &mut S) {
+        let mut byte = [0; 1];
+        let result = timeout(Duration::from_secs(2), stream.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Ok(0) | Err(_)),
+            "connection remained usable"
+        );
+    }
+
+    #[test]
+    fn plain_requires_three_utf8_fields_and_exact_authorization_identity() {
+        for input in [b"\0user\0password".as_slice(), b"user\0user\0password"] {
+            let credentials = plain_credentials(input).unwrap();
+            assert_eq!(credentials.login, "user");
+            assert_eq!(credentials.password, b"password");
+        }
+        for input in [
+            b"other\0user\0password".as_slice(),
+            b"user\0password",
+            b"\0\0password",
+            b"\0user\0",
+            b"\0user\0pass\0word",
+            b"\0user\0pass\nword",
+            b"\0user\0\xff",
+            b"\0us\x7fer\0password",
+        ] {
+            assert!(plain_credentials(input).is_err());
+        }
+        let credentials = plain_credentials(b"\0 user \0 password ").unwrap();
+        assert_eq!(credentials.login, " user ");
+        assert_eq!(credentials.password, b" password ");
+    }
+
+    #[test]
+    fn sasl_decoding_is_strict_and_cancellation_is_separate() {
+        assert_eq!(decode_sasl(b"*").err(), Some(SaslError::Cancelled));
+        assert_eq!(decode_sasl(b"not base64").err(), Some(SaslError::Encoding));
+        assert_eq!(decode_sasl(b"dXNlcg").err(), Some(SaslError::Encoding));
+        assert!(decode_sasl(b"=").unwrap().is_empty());
+        assert_eq!(&*decode_sasl(b"dXNlcg==").unwrap(), b"user");
+    }
+
+    #[tokio::test]
+    async fn starttls_resets_greeting_requires_tls_and_never_accepts_mail() {
+        let lab = Lab::normal(SubmissionMode::StartTls).await;
+        let mut socket = TcpStream::connect(lab.address).await.unwrap();
+        assert!(response(&mut socket).await.starts_with("220 "));
+        assert!(
+            exchange(&mut socket, &plain("user", "pass"))
+                .await
+                .starts_with("530 ")
+        );
+        let capabilities = exchange(&mut socket, b"EHLO localhost\r\n").await;
+        assert!(capabilities.contains("STARTTLS") && !capabilities.contains("AUTH"));
+        assert!(
+            exchange(&mut socket, b"HELO localhost\r\n")
+                .await
+                .starts_with("250 ")
+        );
+        assert!(
+            exchange(&mut socket, b"STARTTLS\r\n")
+                .await
+                .starts_with("503 ")
+        );
+        exchange(&mut socket, b"EHLO localhost\r\n").await;
+        assert!(
+            exchange(&mut socket, b"STARTTLS\r\n")
+                .await
+                .starts_with("220 ")
+        );
+        let mut secure = timeout(
+            Duration::from_secs(2),
+            lab.client
+                .connect(ServerName::try_from("localhost").unwrap(), socket),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            exchange(&mut secure, &plain("user", "pass"))
+                .await
+                .starts_with("503 ")
+        );
+        let capabilities = exchange(&mut secure, b"EHLO localhost\r\n").await;
+        assert!(capabilities.contains("AUTH PLAIN LOGIN") && !capabilities.contains("STARTTLS"));
+        assert!(
+            exchange(&mut secure, b"STARTTLS\r\n")
+                .await
+                .starts_with("503 ")
+        );
+        assert!(
+            exchange(&mut secure, &plain("user", "pass"))
+                .await
+                .starts_with("235 ")
+        );
+        assert!(exchange(&mut secure, b"RSET\r\n").await.starts_with("250 "));
+        exchange(&mut secure, b"EHLO localhost\r\n").await;
+        assert!(
+            exchange(&mut secure, &plain("user", "pass"))
+                .await
+                .starts_with("503 ")
+        );
+        for command in [
+            b"MAIL FROM:<a@b>\r\n".as_slice(),
+            b"RCPT TO:<c@d>\r\n",
+            b"DATA\r\n",
+        ] {
+            assert!(exchange(&mut secure, command).await.starts_with("451 "));
+        }
+        assert!(exchange(&mut secure, b"NOOP\r\n").await.starts_with("250 "));
+        assert!(exchange(&mut secure, b"QUIT\r\n").await.starts_with("221 "));
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
+        closed(&mut secure).await;
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn implicit_tls_supports_login_and_plain_challenge() {
+        let lab = Lab::normal(SubmissionMode::ImplicitTls).await;
+        for login_initial in [false, true] {
+            let mut stream = lab.secure().await;
+            assert!(response(&mut stream).await.starts_with("220 "));
+            exchange(&mut stream, b"EHLO localhost\r\n").await;
+            if login_initial {
+                assert!(
+                    exchange(&mut stream, b"AUTH LOGIN dXNlcg==\r\n")
+                        .await
+                        .starts_with("334 UGFzc3dvcmQ6")
+                );
+            } else {
+                assert!(
+                    exchange(&mut stream, b"AUTH LOGIN\r\n")
+                        .await
+                        .starts_with("334 VXNlcm5hbWU6")
+                );
+                assert!(
+                    exchange(&mut stream, b"dXNlcg==\r\n")
+                        .await
+                        .starts_with("334 UGFzc3dvcmQ6")
+                );
+            }
+            assert!(
+                exchange(&mut stream, b"cGFzcw==\r\n")
+                    .await
+                    .starts_with("235 ")
+            );
+        }
+        let mut stream = lab.secure().await;
+        response(&mut stream).await;
+        exchange(&mut stream, b"EHLO localhost\r\n").await;
+        assert_eq!(exchange(&mut stream, b"AUTH PLAIN\r\n").await, "334 \r\n");
+        assert!(
+            exchange(&mut stream, b"AHVzZXIAcGFzcw==\r\n")
+                .await
+                .starts_with("235 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 3);
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn sasl_rejection_status_and_conservative_disabled_policy() {
+        let lab = Lab::start(
+            SubmissionMode::ImplicitTls,
+            Limits {
+                auth_attempts: 20,
+                ..Limits::default()
+            },
+            Arc::new(Semaphore::new(2)),
+        )
+        .await;
+        let mut stream = lab.secure().await;
+        response(&mut stream).await;
+        exchange(&mut stream, b"EHLO localhost\r\n").await;
+        for (command, status) in [
+            (b"AUTH PLAIN *\r\n".to_vec(), "501 "),
+            (b"AUTH PLAIN not_base64\r\n".to_vec(), "501 "),
+            (b"AUTH PLAIN =\r\n".to_vec(), "535 "),
+            (
+                format!("AUTH PLAIN {}\r\n", STANDARD.encode(b"other\0user\0pass")).into_bytes(),
+                "535 ",
+            ),
+            (plain("disabled", "pass"), "535 "),
+            (plain("unknown", "pass"), "535 "),
+            (plain("user", "wrong"), "535 "),
+            (plain("backend", "pass"), "454 "),
+            (plain("invalid", "pass"), "535 "),
+            (b"AUTH OTHER\r\n".to_vec(), "504 "),
+        ] {
+            assert!(exchange(&mut stream, &command).await.starts_with(status));
+        }
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 5);
+        assert!(
+            exchange(&mut stream, b"AUTH LOGIN\r\n")
+                .await
+                .starts_with("334 ")
+        );
+        assert!(exchange(&mut stream, b"*\r\n").await.starts_with("501 "));
+        assert!(exchange(&mut stream, b"NOOP\r\n").await.starts_with("250 "));
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn attempts_commands_and_line_limits_are_enforced() {
+        let lab = Lab::start(
+            SubmissionMode::ImplicitTls,
+            Limits {
+                auth_attempts: 2,
+                ..Limits::default()
+            },
+            Arc::new(Semaphore::new(2)),
+        )
+        .await;
+        let mut stream = lab.secure().await;
+        response(&mut stream).await;
+        exchange(&mut stream, b"EHLO localhost\r\n").await;
+        for _ in 0..2 {
+            assert!(
+                exchange(&mut stream, &plain("user", "wrong"))
+                    .await
+                    .starts_with("535 ")
+            );
+        }
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("421 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 2);
+        closed(&mut stream).await;
+        lab.finish().await;
+
+        let lab = Lab::start(
+            SubmissionMode::StartTls,
+            Limits {
+                commands: 2,
+                ..Limits::default()
+            },
+            Arc::new(Semaphore::new(2)),
+        )
+        .await;
+        let mut stream = TcpStream::connect(lab.address).await.unwrap();
+        response(&mut stream).await;
+        assert!(
+            exchange(
+                &mut stream,
+                &[b"NOOP ".as_slice(), &vec![b'x'; 506], b"\r\n"].concat()
+            )
+            .await
+            .starts_with("500 ")
+        );
+        assert!(exchange(&mut stream, b"NOOP\r\n").await.starts_with("250 "));
+        assert!(response(&mut stream).await.starts_with("421 "));
+        lab.finish().await;
+
+        let lab = Lab::normal(SubmissionMode::StartTls).await;
+        let mut stream = TcpStream::connect(lab.address).await.unwrap();
+        response(&mut stream).await;
+        assert!(
+            exchange(&mut stream, &vec![b'x'; 12_288])
+                .await
+                .starts_with("500 ")
+        );
+        closed(&mut stream).await;
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn reader_never_prefetches_and_uses_one_idle_deadline() {
+        let (mut writer, mut reader) = tokio::io::duplex(32);
+        writer.write_all(b"NOOP\r\nNEXT").await.unwrap();
+        let result = read_line(
+            &mut reader,
+            Limits::default(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(&**result.ok().unwrap(), b"NOOP");
+        let mut next = [0; 4];
+        reader.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"NEXT");
+        let limits = Limits {
+            idle: Duration::from_millis(100),
+            ..Limits::default()
+        };
+        let writing = tokio::spawn(async move {
+            for _ in 0..8 {
+                if writer.write_all(b"X").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        assert!(matches!(
+            read_line(&mut reader, limits, Instant::now() + Duration::from_secs(2)).await,
+            Err(ReadError::Timeout)
+        ));
+        writing.abort();
+        let _ = writing.await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_plaintext_cannot_cross_the_starttls_boundary() {
+        let lab = Lab::normal(SubmissionMode::StartTls).await;
+        let mut stream = TcpStream::connect(lab.address).await.unwrap();
+        response(&mut stream).await;
+        exchange(&mut stream, b"EHLO localhost\r\n").await;
+        stream
+            .write_all(b"STARTTLS\r\nEHLO injected\r\nAUTH PLAIN AHVzZXIAcGFzcw==\r\n")
+            .await
+            .unwrap();
+        assert!(response(&mut stream).await.starts_with("220 "));
+        // TLS may emit a binary alert before closing. It must never emit an
+        // SMTP auth response or call the authentication backend.
+        let mut rest = Vec::new();
+        let _ = timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+            .await
+            .unwrap();
+        assert!(!rest.windows(4).any(|w| w == b"235 " || w == b"250 "));
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 0);
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn listeners_share_capacity_and_shutdown_drains_sessions() {
+        let permits = Arc::new(Semaphore::new(1));
+        let first = Lab::start(SubmissionMode::StartTls, Limits::default(), permits.clone()).await;
+        let second = Lab::start(SubmissionMode::StartTls, Limits::default(), permits.clone()).await;
+        let mut held = TcpStream::connect(first.address).await.unwrap();
+        response(&mut held).await;
+        let mut excess = TcpStream::connect(second.address).await.unwrap();
+        // The synchronous refusal may be omitted if the socket is not writable;
+        // closure and shared ownership are the resource contract.
+        let mut refusal = Vec::new();
+        let _ = timeout(Duration::from_secs(2), excess.read_to_end(&mut refusal))
+            .await
+            .unwrap();
+        assert!(refusal.is_empty() || refusal.starts_with(b"421 "));
+        assert_eq!(permits.available_permits(), 0);
+        first.finish().await;
+        closed(&mut held).await;
+        assert_eq!(permits.available_permits(), 1);
+        let mut now_available = TcpStream::connect(second.address).await.unwrap();
+        assert!(response(&mut now_available).await.starts_with("220 "));
+        second.finish().await;
+        closed(&mut now_available).await;
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn tls_watch_updates_new_handshakes_and_keeps_existing_sessions() {
+        let lab = Lab::normal(SubmissionMode::ImplicitTls).await;
+        let mut old = lab.secure().await;
+        response(&mut old).await;
+        assert_eq!(old.get_ref().1.peer_certificates().unwrap()[0], lab.cert);
+        let (config, cert) = certificate();
+        let client = connector(&[lab.cert.clone(), cert.clone()]);
+        lab.tls.send(config).unwrap();
+        let socket = TcpStream::connect(lab.address).await.unwrap();
+        let mut new = timeout(
+            Duration::from_secs(2),
+            client.connect(ServerName::try_from("localhost").unwrap(), socket),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        response(&mut new).await;
+        assert_eq!(new.get_ref().1.peer_certificates().unwrap()[0], cert);
+        assert!(exchange(&mut old, b"NOOP\r\n").await.starts_with("250 "));
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn silent_tls_and_plain_sessions_expire_and_release_capacity() {
+        let limits = Limits {
+            handshake: Duration::from_millis(100),
+            idle: Duration::from_millis(100),
+            total: Duration::from_millis(500),
+            ..Limits::default()
+        };
+        for mode in [SubmissionMode::StartTls, SubmissionMode::ImplicitTls] {
+            let lab = Lab::start(mode, limits, Arc::new(Semaphore::new(1))).await;
+            let mut stream = TcpStream::connect(lab.address).await.unwrap();
+            if matches!(mode, SubmissionMode::StartTls) {
+                response(&mut stream).await;
+            }
+            closed(&mut stream).await;
+            timeout(Duration::from_secs(1), async {
+                while lab.permits.available_permits() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            lab.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn total_session_deadline_is_independent_of_idle_deadline() {
+        let lab = Lab::start(
+            SubmissionMode::StartTls,
+            Limits {
+                total: Duration::from_millis(100),
+                idle: Duration::from_secs(5),
+                ..Limits::default()
+            },
+            Arc::new(Semaphore::new(1)),
+        )
+        .await;
+        let mut stream = TcpStream::connect(lab.address).await.unwrap();
+        response(&mut stream).await;
+        assert!(exchange(&mut stream, b"NOOP\r\n").await.starts_with("250 "));
+        let mut byte = [0; 1];
+        let result = timeout(Duration::from_secs(1), stream.read(&mut byte))
+            .await
+            .expect("session exceeded total deadline despite a longer idle timeout");
+        assert!(matches!(result, Ok(0) | Err(_)));
+        lab.finish().await;
+    }
+}

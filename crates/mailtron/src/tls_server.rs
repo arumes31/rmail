@@ -1,4 +1,4 @@
-//! HTTPS with validated file rotation. This is not the SMTP/IMAP TLS implementation.
+//! HTTPS with validated file rotation and shared protocol-neutral snapshots.
 //!
 //! Each reload runs the complete bounded loader on a blocking worker. Validated
 //! configurations are atomically replaced; existing connections retain theirs.
@@ -129,6 +129,7 @@ pub async fn serve_tls_preloaded(
         TlsSource::File(files),
         reload_interval,
         Some(initial),
+        None,
         shutdown,
     )
     .await
@@ -149,6 +150,30 @@ pub async fn serve_tls_source_preloaded(
         source,
         reload_interval,
         Some(initial),
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Publish validated, protocol-neutral snapshots from the existing source loop.
+/// HTTPS uses its own configuration clone with HTTP ALPN applied afterwards.
+pub async fn serve_tls_source_published(
+    listener: TcpListener,
+    app: Router,
+    source: TlsSource,
+    reload_interval: Duration,
+    initial: LoadedTls,
+    published: watch::Sender<Arc<rustls::ServerConfig>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), &'static str> {
+    serve_tls_inner(
+        listener,
+        app,
+        source,
+        reload_interval,
+        Some(initial),
+        Some(published),
         shutdown,
     )
     .await
@@ -167,6 +192,7 @@ pub async fn serve_tls(
         TlsSource::File(files),
         reload_interval,
         None,
+        None,
         shutdown,
     )
     .await
@@ -178,6 +204,7 @@ async fn serve_tls_inner(
     source: TlsSource,
     reload_interval: Duration,
     initial: Option<LoadedTls>,
+    published: Option<watch::Sender<Arc<rustls::ServerConfig>>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), &'static str> {
     if reload_interval.is_zero() {
@@ -217,6 +244,9 @@ async fn serve_tls_inner(
         }
     };
     let mut fingerprint = initial.fingerprint;
+    if let Some(published) = &published {
+        published.send_replace(Arc::clone(&initial.server_config));
+    }
     let tls = RustlsConfig::from_config(http_config(initial));
     let handle = Handle::new();
     let (handshakes, stopping) = watch::channel(false);
@@ -253,6 +283,9 @@ async fn serve_tls_inner(
                         reload_rejected = false;
                         if loaded.fingerprint != fingerprint {
                             fingerprint = loaded.fingerprint;
+                            if let Some(published) = &published {
+                                published.send_replace(Arc::clone(&loaded.server_config));
+                            }
                             tls.reload_from_config(http_config(loaded));
                             eprintln!("TLS certificate configuration reloaded");
                         }

@@ -149,50 +149,98 @@ async fn serve() -> Result<(), String> {
         let health_listener = tokio::net::TcpListener::bind(config.health_bind)
             .await
             .map_err(|_| "cannot bind loopback health listener")?;
+        // Bind every enabled endpoint before starting any task. A collision must
+        // fail startup rather than leave a partially running mail/status service.
+        let mut mail_listeners = Vec::new();
+        for (address, mode) in [
+            (
+                config.submission_bind,
+                mailtron::submission::SubmissionMode::StartTls,
+            ),
+            (
+                config.smtps_bind,
+                mailtron::submission::SubmissionMode::ImplicitTls,
+            ),
+        ] {
+            if let Some(address) = address {
+                let listener = tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind submission listener")?;
+                mail_listeners.push((listener, mode));
+            }
+        }
+        // One backend across all listeners: cloning preserves the shared CPU cap.
+        let auth = if mail_listeners.is_empty() {
+            None
+        } else {
+            Some(
+                mailtron::smtp_auth::SmtpAuthenticator::new(
+                    &config.database_url,
+                    mailtron::smtp_auth::SmtpAuthPolicy::default(),
+                )
+                .map_err(|_| "invalid submission authentication configuration")?,
+            )
+        };
         let (stop, _) = tokio::sync::watch::channel(false);
-        let tls = mailtron::tls_server::serve_tls_source_preloaded(
+        let (published, certificates) = tokio::sync::watch::channel(initial.server_config.clone());
+        let mut services = tokio::task::JoinSet::new();
+        services.spawn(mailtron::tls_server::serve_tls_source_published(
             listener,
             mailtron::status_router(pool.clone()),
             source,
             reload_interval,
             initial,
+            published,
             stop_requested(stop.subscribe()),
-        );
+        ));
         let health_stop = stop.subscribe();
         let health_pool = pool.clone();
-        let health = async move {
+        services.spawn(async move {
             axum::serve(health_listener, mailtron::status_router(health_pool))
                 .with_graceful_shutdown(stop_requested(health_stop))
                 .await
                 .map_err(|_| "loopback health server failed")
-        };
-        tokio::pin!(tls, health);
-        eprintln!(
-            "development HTTPS status service listening on {}; loopback health on {}; mail functionality is not ready",
-            config.http_bind, config.health_bind
-        );
-        // If either listener fails, stop the other too. Never leave a probe green
-        // after the externally visible listener has terminated.
-        tokio::select! {
-            biased;
-            result = &mut tls => {
-                stop.send_replace(true);
-                let drained = tokio::time::timeout(Duration::from_secs(12), &mut health).await;
-                result.and(drained.map_err(|_| "health shutdown timed out").and_then(|r| r))
-            }
-            result = &mut health => {
-                stop.send_replace(true);
-                let drained = tokio::time::timeout(Duration::from_secs(12), &mut tls).await;
-                result.and(drained.map_err(|_| "TLS shutdown timed out").and_then(|r| r))
-            }
-            _ = shutdown_signal() => {
-                stop.send_replace(true);
-                tokio::time::timeout(Duration::from_secs(12), async {
-                    let (tls_result, health_result) = tokio::join!(&mut tls, &mut health);
-                    tls_result.and(health_result)
-                }).await.map_err(|_| "status service shutdown timed out").and_then(|r| r)
+        });
+        if let Some(auth) = auth {
+            for (listener, mode) in mail_listeners {
+                services.spawn(mailtron::submission::serve(
+                    listener,
+                    mode,
+                    certificates.clone(),
+                    auth.clone(),
+                    stop.subscribe(),
+                ));
             }
         }
+        eprintln!(
+            "development HTTPS status service listening on {}; loopback health on {}; message acceptance is not ready",
+            config.http_bind, config.health_bind
+        );
+        // Every service is supervised. Never leave a green probe or an orphaned
+        // mail listener after another listener or the certificate source fails.
+        let first = tokio::select! {
+            biased;
+            result = services.join_next() => match result {
+                Some(Ok(Err(error))) => Err(error),
+                _ => Err("a supervised service stopped unexpectedly"),
+            },
+            _ = shutdown_signal() => Ok(()),
+        };
+        stop.send_replace(true);
+        let drained = tokio::time::timeout(Duration::from_secs(12), async {
+            let mut result = Ok(());
+            while let Some(completed) = services.join_next().await {
+                let next = completed.unwrap_or(Err("a supervised service task failed"));
+                result = result.and(next);
+            }
+            result
+        })
+        .await
+        .unwrap_or(Err("service shutdown timed out"));
+        // Drop aborts any tasks remaining after the deadline. Runtime shutdown
+        // also bounds non-cancellable filesystem/password workers.
+        drop(services);
+        first.and(drained)
     } else {
         let listener = tokio::net::TcpListener::bind(config.http_bind)
             .await

@@ -22,6 +22,8 @@ fn invalid_os_configuration_cannot_silently_disable_tls_or_other_settings() {
         "TLS_CHAIN_FILE",
         "HTTP_BIND",
         "HEALTH_BIND",
+        "SUBMISSION_BIND",
+        "SMTPS_BIND",
         "TLS_RELOAD_INTERVAL",
         "NPM_CERT_SYNC_ENABLED",
     ] {
@@ -68,11 +70,18 @@ fn valid_os_values_preserve_string_lookup_configuration() {
         "DATABASE_URL" => Some(DB.1.into()),
         "HTTP_BIND" => Some("[::1]:8090".into()),
         "TLS_CERT_FILE" => Some("/ssl/bundle".into()),
+        "SUBMISSION_BIND" => Some("127.0.0.1:1587".into()),
+        "SMTPS_BIND" => Some("[::1]:1465".into()),
         _ => None,
     })
     .unwrap();
     assert_eq!(config.database_url, DB.1);
     assert_eq!(config.http_bind.to_string(), "[::1]:8090");
+    assert_eq!(
+        config.submission_bind.unwrap().to_string(),
+        "127.0.0.1:1587"
+    );
+    assert_eq!(config.smtps_bind.unwrap().to_string(), "[::1]:1465");
     let tls = config.tls.unwrap();
     assert_eq!(tls.cert_file, tls.key_file);
 }
@@ -112,7 +121,104 @@ fn standalone_defaults_require_no_rauth_npm_or_tls_dependency() {
     assert_eq!(config.database_url, DB.1);
     assert!(config.tls.is_none());
     assert!(config.npm_sync.is_none());
+    assert!(config.submission_bind.is_none());
+    assert!(config.smtps_bind.is_none());
     assert_eq!(config.tls_reload_interval_secs, 5);
+}
+
+#[test]
+fn submission_listeners_are_explicit_and_use_external_tls() {
+    for (submission, smtps) in [(true, false), (false, true), (true, true)] {
+        let mut values = vec![DB, ("TLS_CERT_FILE", "/unmounted/mail.pem")];
+        if submission {
+            values.push(("SUBMISSION_BIND", "127.0.0.1:1587"));
+        }
+        if smtps {
+            values.push(("SMTPS_BIND", "[::1]:1465"));
+        }
+        let config = parse(&values).unwrap();
+        assert_eq!(
+            config.submission_bind.map(|bind| bind.to_string()),
+            submission.then(|| "127.0.0.1:1587".into())
+        );
+        assert_eq!(
+            config.smtps_bind.map(|bind| bind.to_string()),
+            smtps.then(|| "[::1]:1465".into())
+        );
+        assert!(config.npm_sync.is_none());
+        let debug = format!("{config:?}");
+        assert!(debug.contains("submission_bind") && debug.contains("smtps_bind"));
+        assert!(!debug.contains("fake-secret"));
+    }
+    for field in ["SUBMISSION_BIND", "SMTPS_BIND"] {
+        assert_eq!(
+            parse(&[DB, (field, "127.0.0.1:1587")]).unwrap_err().field,
+            "TLS_CERT_FILE"
+        );
+        for invalid in [
+            "",
+            " ",
+            "\t",
+            " 127.0.0.1:1587",
+            "127.0.0.1:1587 ",
+            "localhost:1587",
+            "127.0.0.1",
+            "127.0.0.1:65536",
+        ] {
+            assert_eq!(
+                parse(&[
+                    DB,
+                    ("TLS_CERT_FILE", "/unmounted/mail.pem"),
+                    (field, invalid)
+                ])
+                .unwrap_err()
+                .field,
+                field
+            );
+        }
+    }
+}
+
+#[test]
+fn active_listener_exact_collisions_are_rejected_but_ephemeral_ports_coexist() {
+    let names = ["HTTP_BIND", "HEALTH_BIND", "SUBMISSION_BIND", "SMTPS_BIND"];
+    for (index, first) in names.iter().enumerate() {
+        for second in names.iter().skip(index + 1) {
+            for address in ["127.0.0.1:1599", "[::1]:1599"] {
+                let error = parse(&[
+                    DB,
+                    ("TLS_CERT_FILE", "/unmounted/mail.pem"),
+                    (first, address),
+                    (second, address),
+                ])
+                .unwrap_err();
+                assert_eq!(error.field, *second);
+            }
+        }
+    }
+    assert!(
+        parse(&[DB, ("HTTP_BIND", "127.0.0.1:8081")]).is_ok(),
+        "health listener is disabled without TLS"
+    );
+    let all_ephemeral = parse(&[
+        DB,
+        ("TLS_CERT_FILE", "/unmounted/mail.pem"),
+        ("HTTP_BIND", "127.0.0.1:0"),
+        ("HEALTH_BIND", "127.0.0.1:0"),
+        ("SUBMISSION_BIND", "127.0.0.1:0"),
+        ("SMTPS_BIND", "127.0.0.1:0"),
+    ]);
+    assert!(all_ephemeral.is_ok());
+    assert!(
+        parse(&[
+            DB,
+            ("TLS_CERT_FILE", "/unmounted/mail.pem"),
+            ("SUBMISSION_BIND", "127.0.0.1:1599"),
+            ("SMTPS_BIND", "[::1]:1599")
+        ])
+        .is_ok(),
+        "different concrete addresses are not exact collisions"
+    );
 }
 
 #[test]
