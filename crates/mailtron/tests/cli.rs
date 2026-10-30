@@ -29,6 +29,48 @@ fn output_text(output: &Output) -> String {
 }
 
 #[test]
+fn projection_commands_require_migrator_without_app_fallback() {
+    for verb in ["stage-identities", "activate-identities"] {
+        let mut command = command();
+        command.args([verb, "copy", "descriptor", "mapping", "source"]);
+        if verb == "activate-identities" {
+            command.arg("request");
+        }
+        let output = command
+            .env("DATABASE_URL", "private-secret-sentinel")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output_text(&output).contains("MIGRATION_DATABASE_URL is required"));
+        assert!(!output_text(&output).contains("secret-sentinel"));
+    }
+}
+
+#[test]
+fn projection_commands_reject_unavailable_descriptor_before_source_or_database() {
+    for verb in ["stage-identities", "activate-identities"] {
+        let mut command = command();
+        command.args([
+            verb,
+            "private-secret-sentinel",
+            "missing-descriptor",
+            "mapping",
+            "source",
+        ]);
+        if verb == "activate-identities" {
+            command.arg("request");
+        }
+        let output = command
+            .env("MIGRATION_DATABASE_URL", "private-secret-sentinel")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output_text(&output).contains("identity descriptor is invalid or unavailable"));
+        assert!(!output_text(&output).contains("secret-sentinel"));
+    }
+}
+
+#[test]
 fn capture_requires_migrator_credentials_without_app_fallback() {
     let output = command()
         .args(["capture-identities", "copy", "descriptor", "test-slot"])

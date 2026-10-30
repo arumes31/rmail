@@ -1,7 +1,7 @@
 #requires -Version 7.0
 param(
     [string]$TestImage = 'mailtron:tls-test',
-    [ValidateSet('capture', 'projection')][string]$Contract = 'capture'
+    [ValidateSet('capture', 'projection', 'projection-cli')][string]$Contract = 'capture'
 )
 
 # Runs the compiled Linux contract test against a fresh, isolated PostgreSQL.
@@ -22,8 +22,8 @@ $urlNames = @('MAILTRON_TEST_BOOTSTRAP_URL', 'MAILTRON_TEST_MIGRATOR_URL', 'MAIL
 $oldEnvironment = @{}
 $cleanupFailed = $false
 $localContextVerified = $false
-$testTarget = if ($Contract -eq 'projection') { 'identity_projection' } else { 'identity_import' }
-$requiredTest = if ($Contract -eq 'projection') { 'identity_projection_postgres_contract' } else { 'identity_capture_postgres_contract' }
+$testTarget = switch ($Contract) { 'projection' { 'identity_projection' }; 'projection-cli' { 'projection_cli' }; default { 'identity_import' } }
+$requiredTest = switch ($Contract) { 'projection' { 'identity_projection_postgres_contract' }; 'projection-cli' { 'identity_projection_cli_postgres_contract' }; default { 'identity_capture_postgres_contract' } }
 
 function Invoke-BoundedDocker([string[]]$DockerArguments, [int]$TimeoutSeconds = 30, [switch]$AllowFailure) {
     $operation = if ($DockerArguments.Count -gt 0 -and $DockerArguments[0] -in @('context', 'info', 'image', 'network', 'container', 'run', 'exec')) { $DockerArguments[0] } else { 'operation' }

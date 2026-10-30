@@ -95,10 +95,8 @@ pub fn expected() -> ExpectedDescriptor {
         .collect(),
     }
 }
-pub fn candidate() -> DatabaseSnapshot {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fixture.db");
-    let db = Connection::open(&path).unwrap();
+pub fn write_candidate(path: &std::path::Path) {
+    let db = Connection::open(path).unwrap();
     db.execute_batch(DOMAIN_SQL).unwrap();
     db.execute_batch(USER_SQL).unwrap();
     db.execute_batch("CREATE TABLE other(secret BLOB); INSERT INTO other VALUES(X'FF00');")
@@ -117,6 +115,11 @@ pub fn candidate() -> DatabaseSnapshot {
         db.execute(statement, [&password]).unwrap();
     }
     drop(db);
+}
+pub fn candidate() -> DatabaseSnapshot {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    write_candidate(&path);
     let before = std::fs::read(&path).unwrap();
     let mut snapshot = read_snapshot(&path, SnapshotLimits::default()).unwrap();
     assert!(
