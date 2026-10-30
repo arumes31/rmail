@@ -9,6 +9,7 @@ $projectRoot = Split-Path $PSScriptRoot -Parent
 $runName = 'mailtron-dovecot-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $networkName = "$runName-net"
 $databaseName = "$runName-pg"
+$volumeName = "$runName-pgdata"
 $testName = "$runName-tests"
 $artifactName = "$runName-artifact"
 $dovecotName = "$runName-dovecot"
@@ -78,6 +79,90 @@ function Remove-OwnedContainer([string]$Name) {
     $item = @($inspection.Output | ConvertFrom-Json)[0]
     if ($item.Name -ne "/$Name" -or $item.Config.Labels.$ownerLabel -ne $runName) { throw 'Cleanup container ownership mismatch.' }
     $null = Invoke-BoundedDocker @('container', 'rm', '--force', '--volumes', $Name)
+}
+
+function Assert-OwnedDatabase {
+    $item = @((Invoke-BoundedDocker @('container', 'inspect', $databaseName)).Output | ConvertFrom-Json)[0]
+    if ($item.Name -ne "/$databaseName" -or $item.Config.Labels.$ownerLabel -ne $runName) {
+        throw 'Database lifecycle ownership mismatch.'
+    }
+    return $item
+}
+
+function Wait-Database {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt 59) {
+        $probe = Invoke-BoundedDocker @('exec', $databaseName, 'pg_isready', '-h', '127.0.0.1', '-U', 'mailtron_bootstrap', '-d', 'mailtron', '-t', '1') -TimeoutSeconds 3 -AllowFailure
+        if ($probe.ExitCode -eq 0) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'Disposable PostgreSQL did not become ready within 60 seconds; logs withheld.'
+}
+
+function Assert-Iteration([switch]$AllowRecovery) {
+    # The SQL iteration worker has a separate connection from passdb. Its first
+    # query after PostgreSQL restart can report EX_TEMPFAIL for the old socket.
+    # Allow at most that one empty EX_TEMPFAIL, then require two exact successes.
+    # A timeout, partial output, wrong set or second failure is never retried.
+    $attempts = if ($AllowRecovery) { 3 } else { 1 }
+    $successesRequired = if ($AllowRecovery) { 2 } else { 1 }
+    $successes = 0
+    $temporaryFailures = 0
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        $result = Invoke-BoundedDocker @('exec', $dovecotName, 'doveadm', '-c', '/run/dovecot/lab.conf', 'user', '*') -TimeoutSeconds 5 -AllowFailure
+        if ($result.ExitCode -eq 0) {
+            $actual = @($result.Output -split '\r?\n' | Where-Object { $_ -ne '' } | Sort-Object -CaseSensitive)
+            $expected = @('Active@ExAmPle.invalid', 'NoDomain', 'Orphan@Missing.invalid') | Sort-Object -CaseSensitive
+            if ($actual.Count -ne $expected.Count -or (Compare-Object $expected $actual -CaseSensitive)) {
+                throw 'Dovecot iteration differs from the exact synthetic active user set; output withheld.'
+            }
+            $successes++
+            if ($successes -eq $successesRequired) {
+                $elapsed = [int]$clock.Elapsed.TotalMilliseconds
+                Write-Host "Exact iteration passed: $attempt calls, $temporaryFailures temporary failures, $successes consecutive successes, ${elapsed}ms."
+                return
+            }
+        } elseif ($AllowRecovery -and $attempt -eq 1 -and $result.ExitCode -eq 75 -and $result.Output.Length -eq 0) {
+            $temporaryFailures++
+            Write-Host 'Iteration recovery: one temporary failure without user output; requiring two consecutive exact successes.'
+        } else { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($result.ExitCode -ne 0) {
+        $diagnostics = $result.Output + "`n" + $result.ErrorOutput
+        $serviceLog = Invoke-BoundedDocker @('container', 'logs', '--tail', '10', $dovecotName) -AllowFailure
+        $diagnostics += "`n" + $serviceLog.Output + $serviceLog.ErrorOutput
+        foreach ($secret in $generated) { $diagnostics = $diagnostics.Replace($secret, '[REDACTED-TEST-PASSWORD]') }
+        if ($diagnostics.Length -gt 4000) { $diagnostics = $diagnostics.Substring($diagnostics.Length - 4000) }
+        Write-Output $diagnostics
+        throw 'Synthetic Dovecot iteration failed; generated credentials redacted.'
+    }
+    throw 'Dovecot iteration did not meet its bounded recovery contract.'
+}
+
+function Invoke-Contract([string]$SelectedTest) {
+    if ($SelectedTest -notin @('dovecot_identity_postgres_contract', 'dovecot_identity_database_unavailable', 'dovecot_identity_database_recovered')) {
+        throw 'Unknown Dovecot contract test.'
+    }
+    $result = Invoke-BoundedDocker ($testArguments + @('--entrypoint', '/usr/bin/timeout', $image.Id,
+        '--signal=TERM', '--kill-after=5s', '180s', $tests[0].executable,
+        '--ignored', '--exact', $SelectedTest, '--test-threads=1')) -TimeoutSeconds 190 -AllowFailure
+    if ($result.ExitCode -ne 0) {
+        $diagnostics = $result.Output + "`n" + $result.ErrorOutput
+        foreach ($name in $urlNames) {
+            $secret = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($secret) { $diagnostics = $diagnostics.Replace($secret, '[REDACTED-TEST-URL]') }
+        }
+        foreach ($secret in $generated) { $diagnostics = $diagnostics.Replace($secret, '[REDACTED-TEST-PASSWORD]') }
+        if ($diagnostics.Length -gt 16000) { $diagnostics = $diagnostics.Substring(0, 16000) + "`n[diagnostics truncated]" }
+        Write-Output $diagnostics
+        throw "Isolated Dovecot contract $SelectedTest failed (exit $($result.ExitCode)); test credentials redacted."
+    }
+    $pattern = '(?m)^test ' + [regex]::Escape($SelectedTest) + ' \.\.\. ok\r?$'
+    if ($result.Output -notmatch $pattern -or $result.Output -notmatch '(?m)^test result: ok\. 1 passed; 0 failed;') {
+        throw 'The selected Dovecot contract did not report exactly one successful test; output withheld.'
+    }
 }
 
 try {
@@ -172,10 +257,15 @@ try {
     if (-not $network.Internal -or $network.Name -ne $networkName -or $network.Labels.$ownerLabel -ne $runName) {
         throw 'Disposable PostgreSQL network failed its isolation check.'
     }
+    # Only PostgreSQL needs a named temporary volume: Docker stop/start would
+    # discard tmpfs data and falsely test an empty reinitialized database.
+    $null = Invoke-BoundedDocker @('volume', 'create', '--label', "$ownerLabel=$runName", $volumeName)
+    $volume = @((Invoke-BoundedDocker @('volume', 'inspect', $volumeName)).Output | ConvertFrom-Json)[0]
+    if ($volume.Name -ne $volumeName -or $volume.Labels.$ownerLabel -ne $runName) { throw 'Temporary database volume ownership mismatch.' }
     $pgArguments = @('run', '--detach', '--pull', 'never', '--name', $databaseName, '--label', "$ownerLabel=$runName",
         '--network', $networkName, '--read-only', '--no-healthcheck', '--security-opt', 'no-new-privileges=true',
         '--pids-limit', '128', '--shm-size', '128m',
-        '--tmpfs', '/var/lib/postgresql:rw,nosuid,nodev,size=512m',
+        '--mount', "type=volume,source=$volumeName,target=/var/lib/postgresql",
         '--tmpfs', '/var/run/postgresql:rw,nosuid,nodev,size=16m,mode=1777',
         '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777',
         '--mount', "type=bind,source=$initPath,target=/docker-entrypoint-initdb.d/10-mailtron-roles.sh,readonly",
@@ -208,10 +298,13 @@ try {
     foreach ($name in @($databaseName, $dovecotName)) {
         $running = @((Invoke-BoundedDocker @('container', 'inspect', $name)).Output | ConvertFrom-Json)[0]
         $attached = @($running.NetworkSettings.Networks.PSObject.Properties.Name)
+        $volumes = @($running.Mounts | Where-Object { $_.Type -eq 'volume' })
+        $validVolumes = if ($name -eq $databaseName) {
+            $volumes.Count -eq 1 -and $volumes[0].Name -eq $volumeName -and $volumes[0].Destination -eq '/var/lib/postgresql'
+        } else { $volumes.Count -eq 0 }
         if ($attached.Count -ne 1 -or $attached[0] -ne $networkName -or
-            @($running.HostConfig.PortBindings.PSObject.Properties).Count -ne 0 -or
-            @($running.Mounts | Where-Object { $_.Type -eq 'volume' }).Count -ne 0) {
-            throw 'Disposable database/mail helper violated isolated-network, no-host-port or no-volume requirements.'
+            @($running.HostConfig.PortBindings.PSObject.Properties).Count -ne 0 -or -not $validVolumes) {
+            throw 'Disposable helper violated network, host-port or owned-volume requirements.'
         }
     }
     $roles = @('mailtron_bootstrap', 'mailtron_migrator', 'mailtron_app', 'mailtron_dovecot')
@@ -223,33 +316,46 @@ try {
     foreach ($name in $urlNames) { $testArguments += @('--env', $name) }
     $testArguments += @('--env', 'MAILTRON_TEST_IMAP_ENDPOINT')
     Write-Host 'Running real Dovecot IMAP identity contract on an internal network, without host ports.'
-    $result = Invoke-BoundedDocker ($testArguments + @('--entrypoint', '/usr/bin/timeout', $image.Id,
-        '--signal=TERM', '--kill-after=5s', '180s', $tests[0].executable,
-        '--ignored', '--exact', $requiredTest, '--test-threads=1')) -TimeoutSeconds 190 -AllowFailure
-    if ($result.ExitCode -ne 0) {
-        # Only the selected synthetic test may emit diagnostics. Never print
-        # Docker inspection, server logs or complete process environments.
-        $diagnostics = $result.Output + "`n" + $result.ErrorOutput
-        foreach ($name in $urlNames) {
-            $secret = [Environment]::GetEnvironmentVariable($name, 'Process')
-            if ($secret) { $diagnostics = $diagnostics.Replace($secret, '[REDACTED-TEST-URL]') }
-        }
-        foreach ($secret in $generated) { $diagnostics = $diagnostics.Replace($secret, '[REDACTED-TEST-PASSWORD]') }
-        if ($diagnostics.Length -gt 16000) { $diagnostics = $diagnostics.Substring(0, 16000) + "`n[diagnostics truncated]" }
-        Write-Output $diagnostics
-        throw "Isolated PostgreSQL identity contract failed (exit $($result.ExitCode)); test credentials redacted."
+    Invoke-Contract $requiredTest
+    Assert-Iteration
+    Write-Host 'Normal identity and exact iteration contracts passed; stopping the owned PostgreSQL container.'
+    $doveBefore = @((Invoke-BoundedDocker @('container', 'inspect', $dovecotName)).Output | ConvertFrom-Json)[0]
+    $dbBefore = Assert-OwnedDatabase
+    if (-not $dbBefore.State.Running) { throw 'Database was not running before outage.' }
+    $null = Invoke-BoundedDocker @('container', 'stop', '--time', '10', $databaseName) -TimeoutSeconds 20
+    $stopped = Assert-OwnedDatabase
+    if ($stopped.State.Running -or $stopped.State.Status -ne 'exited' -or $stopped.State.ExitCode -ne 0) {
+        throw 'The isolated database did not stop cleanly.'
     }
-    $successPattern = '(?m)^test ' + [regex]::Escape($requiredTest) + ' \.\.\. ok\r?$'
-    if ($result.Output -notmatch $successPattern -or
-        $result.Output -notmatch '(?m)^test result: ok\. [1-9][0-9]* passed; 0 failed;') {
-        throw 'The required PostgreSQL contract test did not report a successful execution; output withheld.'
+    Invoke-Contract 'dovecot_identity_database_unavailable'
+    Write-Host 'New IMAP login returned UNAVAILABLE while PostgreSQL was confirmed stopped; restarting the same database.'
+    $null = Invoke-BoundedDocker @('container', 'start', $databaseName)
+    Wait-Database
+    $dbAfter = Assert-OwnedDatabase
+    if ($dbAfter.Id -ne $dbBefore.Id -or $dbAfter.State.StartedAt -eq $dbBefore.State.StartedAt) {
+        throw 'Expected a new PostgreSQL process in the same owned container.'
     }
-    Write-Host 'Isolated real Dovecot IMAP identity contract passed.'
+    Invoke-Contract 'dovecot_identity_database_recovered'
+    Assert-Iteration -AllowRecovery
+    $doveAfter = @((Invoke-BoundedDocker @('container', 'inspect', $dovecotName)).Output | ConvertFrom-Json)[0]
+    if (-not $doveAfter.State.Running -or $doveAfter.Id -ne $doveBefore.Id -or $doveAfter.State.StartedAt -ne $doveBefore.State.StartedAt) {
+        throw 'Dovecot container restarted instead of recovering database service.'
+    }
+    Write-Host 'Isolated Dovecot identity, iteration, PostgreSQL stop and recovery contracts passed.'
 } finally {
     if ($localContextVerified) {
         foreach ($name in @($testName, $artifactName, $checkName, $dovecotName, $databaseName)) {
             try { Remove-OwnedContainer $name } catch { $cleanupFailed = $true }
         }
+        try {
+            if ($volumeName -notmatch '^mailtron-dovecot-test-[a-f0-9]{12}-pgdata$') { throw 'Invalid cleanup volume identity.' }
+            $inspection = Invoke-BoundedDocker @('volume', 'inspect', $volumeName) -AllowFailure
+            if ($inspection.ExitCode -eq 0) {
+                $volume = @($inspection.Output | ConvertFrom-Json)[0]
+                if ($volume.Name -ne $volumeName -or $volume.Labels.$ownerLabel -ne $runName) { throw 'Cleanup volume ownership mismatch.' }
+                $null = Invoke-BoundedDocker @('volume', 'rm', $volumeName)
+            }
+        } catch { $cleanupFailed = $true }
         try {
             if ($networkName -notmatch '^mailtron-dovecot-test-[a-f0-9]{12}-net$') { throw 'Invalid cleanup network identity.' }
             $inspection = Invoke-BoundedDocker @('network', 'inspect', $networkName) -AllowFailure

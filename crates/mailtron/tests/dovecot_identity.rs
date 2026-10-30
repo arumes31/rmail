@@ -57,14 +57,14 @@ async fn line(stream: &mut BufReader<TcpStream>) -> String {
     );
     line
 }
-async fn tagged(stream: &mut BufReader<TcpStream>, tag: &str) -> bool {
+async fn tagged_reply(stream: &mut BufReader<TcpStream>, tag: &str) -> String {
     for _ in 0..64 {
         let response = line(stream).await;
         if response.starts_with(&format!("{tag} OK")) {
-            return true;
+            return response;
         }
         if response.starts_with(&format!("{tag} NO")) {
-            return false;
+            return response;
         }
         assert!(
             !response.starts_with(&format!("{tag} BAD")),
@@ -77,7 +77,15 @@ async fn tagged(stream: &mut BufReader<TcpStream>, tag: &str) -> bool {
     }
     panic!("isolated IMAP response count exceeded");
 }
+async fn tagged(stream: &mut BufReader<TcpStream>, tag: &str) -> bool {
+    tagged_reply(stream, tag)
+        .await
+        .starts_with(&format!("{tag} OK"))
+}
 async fn login(endpoint: &str, user: &str, password: &str, expected: bool) {
+    let _ = login_reply(endpoint, user, password, expected).await;
+}
+async fn login_reply(endpoint: &str, user: &str, password: &str, expected: bool) -> String {
     // Only compile-time synthetic strings reach quoted IMAP commands.
     assert!(!user.contains(['"', '\\', '\r', '\n']));
     assert!(!password.contains(['"', '\\', '\r', '\n']));
@@ -95,8 +103,9 @@ async fn login(endpoint: &str, user: &str, password: &str, expected: bool) {
         .write_all(format!("a1 LOGIN \"{user}\" \"{password}\"\r\n").as_bytes())
         .await
         .expect("isolated IMAP login write failed");
+    let reply = tagged_reply(&mut stream, "a1").await;
     assert_eq!(
-        tagged(&mut stream, "a1").await,
+        reply.starts_with("a1 OK"),
         expected,
         "unexpected isolated login decision"
     );
@@ -117,6 +126,34 @@ async fn login(endpoint: &str, user: &str, password: &str, expected: bool) {
         .write_all(b"a3 LOGOUT\r\n")
         .await
         .expect("isolated IMAP LOGOUT write failed");
+    reply
+}
+
+#[tokio::test]
+#[ignore = "requires harness-confirmed stopped disposable PostgreSQL and running Dovecot"]
+async fn dovecot_identity_database_unavailable() {
+    let endpoint = required("MAILTRON_TEST_IMAP_ENDPOINT");
+    let reply = login_reply(&endpoint, LOGIN, PASSWORD, false).await;
+    assert!(
+        reply.starts_with("a1 NO [UNAVAILABLE]"),
+        "database outage must be a temporary authentication failure"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires harness-restarted same disposable PostgreSQL after outage phase"]
+async fn dovecot_identity_database_recovered() {
+    let url = required("MAILTRON_TEST_MIGRATOR_URL");
+    let endpoint = required("MAILTRON_TEST_IMAP_ENDPOINT");
+    let mut owner = db(&url).await;
+    // No migration or reimport here: restart must preserve the active generation,
+    // imported password and the two legitimate disabled edits from phase one.
+    let preserved: bool = sqlx::query_scalar("SELECT u.password=$1 AND u.revision=3 AND u.disabled IS FALSE AND a.revision=2 AND g.status='active' FROM mailtron.identity_users u JOIN mailtron.identity_activation a ON a.generation_id=u.generation_id JOIN mailtron.identity_generations g ON g.id=u.generation_id WHERE u.address='a@example.invalid'")
+        .bind(HASH).fetch_one(&mut owner).await.unwrap_or_else(|_| panic!("restart lost synthetic identities"));
+    assert!(preserved, "restart changed active identity state");
+    login(&endpoint, LOGIN, PASSWORD, true).await;
+    login(&endpoint, LOGIN, "wrong-synthetic-password", false).await;
+    login(&endpoint, "Disabled@ExAmPle.invalid", PASSWORD, false).await;
 }
 
 #[tokio::test]
@@ -232,7 +269,7 @@ async fn dovecot_identity_postgres_contract() {
     login(&endpoint, LOGIN, PASSWORD, true).await;
 
     // Real SQL-driver permission failure, not merely a missing account. This is
-    // distinct from an actual PostgreSQL outage, which remains a separate gate.
+    // distinct from the separately orchestrated PostgreSQL stop/restart phases.
     exec(
         &mut owner,
         "REVOKE SELECT ON mailtron.identity_passdb_main FROM mailtron_dovecot",
