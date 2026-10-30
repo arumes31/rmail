@@ -241,6 +241,94 @@ async fn await_listener(child: &mut Running, address: SocketAddr) {
     }
 }
 
+async fn session_passwords(
+    owner: &mut PgConnection,
+    addresses: &[SocketAddr],
+    connector: &TlsConnector,
+    main_hash: &str,
+    main_password: &[u8],
+) {
+    let session_password = crate::webauthn_fixture::PASSWORD.as_bytes();
+    assert_ne!(
+        main_password, session_password,
+        "independent fixture passwords required"
+    );
+    let updated = sqlx::query("UPDATE mailtron.identity_webauthn SET box_address=$1,session_password=$2,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=11")
+        .bind(ADDRESS).bind(crate::webauthn_fixture::HASH)
+        .execute(&mut *owner).await.expect("install isolated session password");
+    assert_eq!(
+        updated.rows_affected(),
+        1,
+        "one credential fixture required"
+    );
+    // Every proof uses a new TLS connection, so cached authenticated state
+    // cannot conceal expiry or revocation. Exercise both transport modes.
+    for explicit in [false, true] {
+        session_proof(addresses, connector, explicit, session_password, 235).await;
+        session_proof(addresses, connector, explicit, main_password, 235).await;
+        session_proof(
+            addresses,
+            connector,
+            explicit,
+            b"wrong-session-password",
+            535,
+        )
+        .await;
+    }
+    sql(owner, "UPDATE mailtron.identity_webauthn SET session_password_expires_legacy='2000-01-01 00:00:00' WHERE id=11").await;
+    for explicit in [false, true] {
+        session_proof(addresses, connector, explicit, session_password, 535).await;
+        session_proof(addresses, connector, explicit, main_password, 235).await;
+    }
+    sql(owner, "UPDATE mailtron.identity_webauthn SET session_password_expires_legacy='2099-01-01 00:00:00',session_password=NULL WHERE id=11").await;
+    for explicit in [false, true] {
+        session_proof(addresses, connector, explicit, session_password, 535).await;
+        session_proof(addresses, connector, explicit, main_password, 235).await;
+    }
+    sqlx::query("UPDATE mailtron.identity_webauthn SET session_password=$1 WHERE id=11")
+        .bind(crate::webauthn_fixture::HASH)
+        .execute(&mut *owner)
+        .await
+        .expect("restore session fixture");
+    sql(owner, "UPDATE mailtron.identity_users SET password='unsupported-synthetic-hash' WHERE address='a@example.invalid'").await;
+    for explicit in [false, true] {
+        session_proof(addresses, connector, explicit, session_password, 235).await;
+    }
+    sqlx::query("UPDATE mailtron.identity_users SET password=$1 WHERE address=$2")
+        .bind(main_hash)
+        .bind(ADDRESS)
+        .execute(&mut *owner)
+        .await
+        .expect("restore main fixture");
+    for explicit in [false, true] {
+        session_proof(addresses, connector, explicit, main_password, 235).await;
+        session_proof(addresses, connector, explicit, session_password, 235).await;
+    }
+    sql(
+        owner,
+        "UPDATE mailtron.identity_webauthn SET session_password=NULL WHERE id=11",
+    )
+    .await;
+}
+
+async fn session_proof(
+    addresses: &[SocketAddr],
+    connector: &TlsConnector,
+    explicit: bool,
+    password: &[u8],
+    expected: u16,
+) {
+    let mut stream = if explicit {
+        upgrade(addresses[2], connector).await
+    } else {
+        implicit(addresses[3], connector).await
+    };
+    send(&mut stream, b"EHLO session.invalid\r\n", 250).await;
+    plain(&mut stream, password, expected).await;
+    no_delivery(&mut stream).await;
+    send(&mut stream, b"QUIT\r\n", 221).await;
+}
+
 async fn exercise(owner: &mut PgConnection, app_url: &str, main_hash: &str, password: &[u8]) {
     sql(
         owner,
@@ -313,6 +401,8 @@ async fn exercise(owner: &mut PgConnection, app_url: &str, main_hash: &str, pass
     login(&mut smtps, password, 235).await;
     send(&mut smtps, b"AUTH LOGIN\r\n", 503).await;
     no_delivery(&mut smtps).await;
+
+    session_passwords(owner, &addresses, &connector, main_hash, password).await;
 
     for state in [Some(true), None] {
         sqlx::query("UPDATE mailtron.identity_users SET disabled=$1 WHERE address=$2")
