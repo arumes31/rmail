@@ -133,6 +133,17 @@ try {
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2,3)'
     if ($applied -ne '0') { throw 'Failed WebAuthn migration was recorded as applied.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_webauthn' | Out-Null
+    # Migration 5 must preserve all earlier storage and the credential view when
+    # its SMTP-view name collides; a failed attempt must never enter the ledger.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.identity_smtp_candidates (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $state = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.identity_users') IS NOT NULL AND to_regclass('mailtron.identity_webauthn_projections') IS NOT NULL AND to_regclass('mailtron.identity_webauthn') IS NOT NULL AND to_regclass('mailtron.identity_passdb_session') IS NOT NULL AND NOT has_table_privilege('mailtron_app','mailtron.identity_smtp_candidates','SELECT') AND NOT has_table_privilege('mailtron_dovecot','mailtron.identity_smtp_candidates','SELECT')"
+    if ($state -ne 't') { throw 'SMTP migration failure lost earlier storage or granted service access.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success AND version IN (1,2,3,4)'
+    if ($applied -ne '4') { throw 'Failed SMTP migration did not preserve earlier migrations.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2,3,4)'
+    if ($applied -ne '0') { throw 'Failed SMTP migration was recorded as applied.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_smtp_candidates' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -200,9 +211,15 @@ try {
         $viewRights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT has_table_privilege('mailtron_dovecot','mailtron." + $view + "','SELECT') AND NOT has_table_privilege('mailtron_dovecot','mailtron." + $view + "','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')")
         if ($viewRights -ne 't') { throw 'Dovecot identity view grants are not read-only.' }
     }
+    if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.identity_smtp_candidates') -ne '0') {
+        throw 'Unactivated SMTP view exposed rows.'
+    }
+    Invoke-LabSql 'mailtron_dovecot' 'SELECT * FROM mailtron.identity_smtp_candidates' -ShouldFail
+    $smtpRights = Invoke-LabSql 'mailtron_bootstrap' "SELECT has_table_privilege('mailtron_app','mailtron.identity_smtp_candidates','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron.identity_smtp_candidates','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND NOT has_table_privilege('mailtron_dovecot','mailtron.identity_smtp_candidates','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
+    if ($smtpRights -ne 't') { throw 'SMTP view grants are not isolated and read-only.' }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '4') { throw 'Migration is not idempotent.' }
+    if ($applied -ne '5') { throw 'Migration is not idempotent.' }
     Write-Output 'PASS: transactional migration rollback/retry, idempotence and role separation'
 
     # Both missing and future schemas must make readiness fail without killing liveness.

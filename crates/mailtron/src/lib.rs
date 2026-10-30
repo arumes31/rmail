@@ -6,6 +6,8 @@ use std::time::Duration;
 pub mod identity_import;
 pub mod identity_projection;
 pub mod migration;
+mod password_verify;
+pub mod smtp_auth;
 pub mod tls_server;
 pub mod webauthn_projection;
 

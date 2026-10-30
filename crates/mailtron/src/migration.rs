@@ -41,6 +41,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0004_webauthn_projection.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            5,
+            "SMTP password candidates".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0005_smtp_auth.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");
