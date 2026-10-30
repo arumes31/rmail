@@ -80,13 +80,14 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         (Some("stage-identities"), 5) => identity_cli::run(&args, false).await,
-        (Some("activate-identities"), 6) => identity_cli::run(&args, true).await,
+        (Some("stage-webauthn"), 5) => identity_cli::run_webauthn(&args).await,
+        (Some("activate-identities"), 7) => identity_cli::run(&args, true).await,
         (Some("healthcheck"), 1) => healthcheck().await,
         (Some("--version"), 1) => {
             println!("mailtron {} (development foundation)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: mailtron serve | migrate | check-config | inspect-sqlite <copy> | capture-identities <isolated-copy> <approved-descriptor> <source-key> | stage-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> | activate-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> <activation-request.json> | healthcheck | --version".into()),
+        _ => Err("usage: mailtron serve | migrate | check-config | inspect-sqlite <copy> | capture-identities <isolated-copy> <approved-descriptor> <source-key> | stage-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> | stage-webauthn <isolated-copy> <approved-descriptor> <approved-webauthn-mapping.json> <source-key> | activate-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> <activation-request-v2.json> <approved-webauthn-mapping.json> | healthcheck | --version".into()),
     }
 }
 

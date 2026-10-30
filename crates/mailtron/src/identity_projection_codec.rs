@@ -243,3 +243,41 @@ fn intent_fields(
     w.raw(&[u8::from(p.allow_empty)])?;
     w.frame(p.home_root.as_bytes())
 }
+
+pub(super) fn credential_activation_intent(
+    revision: i64,
+    policy: super::ActivationPolicy<'_>,
+    credential_mapping: &[u8],
+    mapping_limit: usize,
+) -> Result<Vec<u8>, Error> {
+    // Policy has its own 5120-byte bound, in addition to the credential mapping
+    // bound. Frame both components; no concatenation ambiguity or hash shortcut.
+    let policy = activation_intent(revision, policy, 5120)?;
+    let limit = mapping_limit
+        .checked_add(5152)
+        .ok_or(Error::LimitExceeded)?;
+    let length = 28usize
+        .checked_add(policy.len())
+        .and_then(|n| n.checked_add(credential_mapping.len()))
+        .ok_or(Error::LimitExceeded)?;
+    if credential_mapping.len() > mapping_limit || length > limit {
+        return Err(Error::LimitExceeded);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| Error::LimitExceeded)?;
+    if bytes.capacity() > limit {
+        return Err(Error::LimitExceeded);
+    }
+    let mut writer = Writer {
+        bytes: Some(bytes),
+        len: 0,
+        limit: length,
+    };
+    writer.raw(b"MTICACT\0")?;
+    writer.raw(&2u32.to_be_bytes())?;
+    writer.frame(&policy)?;
+    writer.frame(credential_mapping)?;
+    writer.bytes.ok_or(Error::InvalidInput)
+}

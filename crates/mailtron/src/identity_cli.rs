@@ -1,8 +1,9 @@
 //! Explicit maintenance commands. No implicit capture, migration or activation.
 use mailtron::identity_projection::{
     ActivationOutcome, ActivationPolicy, StageLimits, StageOutcome,
-    activate_initial_identity_generation, stage_identity_projection,
+    activate_initial_identity_generation_with_credentials, stage_identity_projection,
 };
+use mailtron::webauthn_projection::{WebauthnStageOutcome, stage_webauthn_projection};
 use mailtron_legacy::{
     descriptor::{DescriptorLimits, ExpectedDescriptor, validate_descriptor},
     identity_projection::{
@@ -10,6 +11,9 @@ use mailtron_legacy::{
         prepare_identity_projection,
     },
     snapshot::{SnapshotLimits, read_snapshot},
+    webauthn_projection::{
+        WebauthnColumns, WebauthnMappingV1, WebauthnProjectionLimits, prepare_webauthn_projection,
+    },
 };
 use serde::Deserialize;
 use std::{ffi::OsString, io::Read, path::Path};
@@ -111,6 +115,29 @@ columns!(
     redirect_to_legacy,
     quota_legacy
 );
+columns!(
+    Credentials,
+    WebauthnColumns,
+    id,
+    box_address,
+    credential_id,
+    public_key,
+    sign_count,
+    session_password,
+    session_password_expires_legacy,
+    aaguid,
+    created_legacy,
+    updated_legacy,
+    last_used_legacy
+);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialMapping {
+    version: u32,
+    table: String,
+    #[serde(deserialize_with = "object")]
+    columns: Credentials,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTable {
@@ -178,6 +205,54 @@ pub(super) fn read_descriptor(path: &Path) -> Result<ExpectedDescriptor, ()> {
     .map_err(|_| ())
 }
 
+fn read_credential_mapping(path: &Path) -> Result<CredentialMapping, &'static str> {
+    let bytes = read_regular(path, 1024 * 1024)
+        .map_err(|_| "webauthn mapping is invalid or unavailable")?;
+    let Object(mapping): Object<CredentialMapping> =
+        serde_json::from_slice(&bytes).map_err(|_| "webauthn mapping is invalid or unavailable")?;
+    if mapping.version != 1 {
+        return Err("webauthn mapping is invalid or unavailable");
+    }
+    Ok(mapping)
+}
+
+pub(super) async fn run_webauthn(args: &[OsString]) -> Result<(), String> {
+    let url = std::env::var("MIGRATION_DATABASE_URL")
+        .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
+    let source = args[4].to_str().ok_or("invalid identity source key")?;
+    let expected = read_descriptor(Path::new(&args[2]))
+        .map_err(|_| "identity descriptor is invalid or unavailable")?;
+    let mapping = read_credential_mapping(Path::new(&args[3]))?;
+    let snapshot = read_snapshot(&args[1], SnapshotLimits::default())
+        .map_err(|_| "identity snapshot failed; use a valid isolated copy")?;
+    let validated = validate_descriptor(&snapshot, &expected, DescriptorLimits::default())
+        .map_err(|_| "identity descriptor does not match isolated copy")?;
+    let bound = WebauthnMappingV1 {
+        descriptor: &expected,
+        table: &mapping.table,
+        columns: mapping.columns.borrowed(),
+    };
+    let prepared =
+        prepare_webauthn_projection(&validated, &bound, WebauthnProjectionLimits::default())
+            .map_err(|e| e.to_string())?;
+    match stage_webauthn_projection(&url, source, &prepared, StageLimits::default())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        WebauthnStageOutcome::Staged {
+            generation_id,
+            credentials,
+        } => println!("webauthn projection staged: id={generation_id} credentials={credentials}"),
+        WebauthnStageOutcome::AlreadyStaged { generation_id } => {
+            println!("webauthn projection already staged: id={generation_id}")
+        }
+        WebauthnStageOutcome::AlreadyActive { generation_id } => {
+            println!("webauthn projection already active: id={generation_id}")
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn run(args: &[OsString], activate: bool) -> Result<(), String> {
     let url = std::env::var("MIGRATION_DATABASE_URL")
         .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
@@ -196,10 +271,17 @@ pub(super) async fn run(args: &[OsString], activate: bool) -> Result<(), String>
             .map_err(|_| "identity activation request is invalid or unavailable")?;
         let Object(request): Object<ActivationRequest> = serde_json::from_slice(&bytes)
             .map_err(|_| "identity activation request is invalid or unavailable")?;
-        if request.version != 1 || request.expected_revision <= 0 {
+        if request.version != 2 || request.expected_revision <= 0 {
             return Err("identity activation request is invalid or unavailable".into());
         }
         Some(request)
+    } else {
+        None
+    };
+    // All operator artifacts are checked before reading the source or opening
+    // a database connection. Credential staging remains an explicit command.
+    let credentials = if activate {
+        Some(read_credential_mapping(Path::new(&args[6]))?)
     } else {
         None
     };
@@ -227,6 +309,18 @@ pub(super) async fn run(args: &[OsString], activate: bool) -> Result<(), String>
     let prepared = prepare_identity_projection(&validated, &bound, ProjectionLimits::default())
         .map_err(|e| e.to_string())?;
     if let Some(request) = request {
+        let credentials = credentials.ok_or("webauthn mapping is required for activation")?;
+        let credential_mapping = WebauthnMappingV1 {
+            descriptor: &expected,
+            table: &credentials.table,
+            columns: credentials.columns.borrowed(),
+        };
+        let prepared_credentials = prepare_webauthn_projection(
+            &validated,
+            &credential_mapping,
+            WebauthnProjectionLimits::default(),
+        )
+        .map_err(|e| e.to_string())?;
         let policy = ActivationPolicy {
             min_uid: request.min_uid,
             max_uid: request.max_uid,
@@ -235,10 +329,11 @@ pub(super) async fn run(args: &[OsString], activate: bool) -> Result<(), String>
             home_root: &request.home_root,
             allow_empty: request.allow_empty,
         };
-        match activate_initial_identity_generation(
+        match activate_initial_identity_generation_with_credentials(
             &url,
             source,
             &prepared,
+            &prepared_credentials,
             request.expected_revision,
             policy,
             StageLimits::default(),

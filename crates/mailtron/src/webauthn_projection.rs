@@ -86,7 +86,15 @@ pub async fn stage_webauthn_projection(
         .await
         .map_err(capture_error)?
         .ok_or(Error::CaptureNotFound)?;
-        let outcome = store(&mut tx, prepared, &material, import, limits.batch_rows).await?;
+        let outcome = store(
+            &mut tx,
+            prepared,
+            &material,
+            import,
+            limits.batch_rows,
+            false,
+        )
+        .await?;
         Ok::<_, Error>((tx, outcome))
     })
     .await
@@ -107,6 +115,7 @@ async fn store(
     material: &Material,
     import: i64,
     batch: usize,
+    require_existing: bool,
 ) -> Result<WebauthnStageOutcome, Error> {
     let generation = sqlx::query("SELECT id, status='active' AS active, status='staged' AS staged FROM mailtron.identity_generations WHERE import_id=$1 FOR UPDATE")
         .bind(import).fetch_optional(&mut **tx).await.map_err(|_| Error::Database)?
@@ -144,6 +153,9 @@ async fn store(
         }
         rows(tx, prepared, material, generation_id, import, batch, true).await?;
         return Ok(WebauthnStageOutcome::AlreadyStaged { generation_id });
+    }
+    if require_existing {
+        return Err(Error::InvalidInput);
     }
     if active {
         // Never introduce previously unapproved credentials into an active view.
@@ -247,7 +259,7 @@ async fn rows(
     Ok(())
 }
 
-struct Material {
+pub(crate) struct Material {
     capture: PreparedCapture,
     mapping: Vec<u8>,
     table: usize,
@@ -255,7 +267,41 @@ struct Material {
     rows: i64,
 }
 
-fn prepare(
+impl Material {
+    pub(crate) fn mapping(&self) -> &[u8] {
+        &self.mapping
+    }
+}
+
+/// Caller owns the common maintenance lock and activation transaction. This
+/// check never inserts a missing marker or rows, even for an empty projection.
+pub(crate) async fn validate_activation(
+    tx: &mut Transaction<'_, Postgres>,
+    source: &str,
+    expected_import: i64,
+    prepared: &PreparedWebauthnProjection<'_>,
+    material: &Material,
+    batch: usize,
+) -> Result<(), Error> {
+    let import = match_existing_capture(
+        tx,
+        source,
+        &material.capture,
+        material.tables,
+        material.rows,
+        batch,
+    )
+    .await
+    .map_err(capture_error)?
+    .ok_or(Error::CaptureNotFound)?;
+    if import != expected_import {
+        return Err(Error::ReplayConflict);
+    }
+    store(tx, prepared, material, import, batch, true).await?;
+    Ok(())
+}
+
+pub(crate) fn prepare(
     prepared: &PreparedWebauthnProjection<'_>,
     limits: StageLimits,
 ) -> Result<Material, Error> {

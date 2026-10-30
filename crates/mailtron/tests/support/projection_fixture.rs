@@ -116,6 +116,7 @@ pub fn write_candidate(path: &std::path::Path) {
     }
     drop(db);
 }
+#[allow(dead_code)] // Some consumers extend the SQLite file before reading it.
 pub fn candidate() -> DatabaseSnapshot {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.db");

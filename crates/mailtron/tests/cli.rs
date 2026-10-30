@@ -30,11 +30,11 @@ fn output_text(output: &Output) -> String {
 
 #[test]
 fn projection_commands_require_migrator_without_app_fallback() {
-    for verb in ["stage-identities", "activate-identities"] {
+    for verb in ["stage-identities", "stage-webauthn", "activate-identities"] {
         let mut command = command();
         command.args([verb, "copy", "descriptor", "mapping", "source"]);
         if verb == "activate-identities" {
-            command.arg("request");
+            command.args(["request", "webauthn-mapping"]);
         }
         let output = command
             .env("DATABASE_URL", "private-secret-sentinel")
@@ -48,7 +48,7 @@ fn projection_commands_require_migrator_without_app_fallback() {
 
 #[test]
 fn projection_commands_reject_unavailable_descriptor_before_source_or_database() {
-    for verb in ["stage-identities", "activate-identities"] {
+    for verb in ["stage-identities", "stage-webauthn", "activate-identities"] {
         let mut command = command();
         command.args([
             verb,
@@ -58,7 +58,7 @@ fn projection_commands_reject_unavailable_descriptor_before_source_or_database()
             "source",
         ]);
         if verb == "activate-identities" {
-            command.arg("request");
+            command.args(["request", "webauthn-mapping"]);
         }
         let output = command
             .env("MIGRATION_DATABASE_URL", "private-secret-sentinel")
@@ -68,6 +68,23 @@ fn projection_commands_reject_unavailable_descriptor_before_source_or_database()
         assert!(output_text(&output).contains("identity descriptor is invalid or unavailable"));
         assert!(!output_text(&output).contains("secret-sentinel"));
     }
+}
+
+#[test]
+fn activation_requires_explicit_credential_mapping_argument() {
+    let output = command()
+        .args([
+            "activate-identities",
+            "copy",
+            "descriptor",
+            "mapping",
+            "source",
+            "request",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("usage:"));
 }
 
 #[test]

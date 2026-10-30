@@ -49,11 +49,9 @@ pub fn expected() -> ExpectedDescriptor {
     descriptor
 }
 
-pub fn candidate() -> DatabaseSnapshot {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("webauthn.sqlite");
-    let mut snapshot = super::fixture::candidate();
-    let db = rusqlite::Connection::open(&path).unwrap();
+pub fn write_candidate(path: &std::path::Path) {
+    super::fixture::write_candidate(path);
+    let db = rusqlite::Connection::open(path).unwrap();
     db.execute_batch(SQL).unwrap();
     // Includes optional/orphan boxes, signed counters, NULLs, empty strings and
     // noncanonical timestamp text. No lifecycle callbacks or source mutations.
@@ -69,9 +67,13 @@ pub fn candidate() -> DatabaseSnapshot {
             rusqlite::params![id, address, format!("credential-{id}"), HASH]).unwrap();
     }
     drop(db);
-    let additional = read_snapshot(&path, SnapshotLimits::default()).unwrap();
-    snapshot.tables.extend(additional.tables);
-    snapshot.schema.extend(additional.schema);
+}
+
+pub fn candidate() -> DatabaseSnapshot {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("webauthn.sqlite");
+    write_candidate(&path);
+    let mut snapshot = read_snapshot(&path, SnapshotLimits::default()).unwrap();
     snapshot.tables.reverse();
     for table in &mut snapshot.tables {
         table.rows.reverse();

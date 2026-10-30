@@ -1,7 +1,10 @@
 //! Maintenance-only staging and explicit initial activation of identities.
 //! Private raw captures remain immutable; active replays never reset edits.
 
-use crate::identity_import::{IDENTITY_CAPTURE_LOCK, ImportError, match_existing_capture};
+use crate::{
+    identity_import::{IDENTITY_CAPTURE_LOCK, ImportError, match_existing_capture},
+    webauthn_projection,
+};
 use mailtron_legacy::{capture::CaptureLimits, identity_projection::PreparedIdentityProjection};
 use sqlx::{
     ConnectOptions, Connection, PgConnection, Postgres, Row, Transaction,
@@ -99,7 +102,7 @@ pub async fn stage_identity_projection(
     prepared: &PreparedIdentityProjection<'_>,
     limits: StageLimits,
 ) -> Result<StageOutcome, ProjectionStoreError> {
-    match run(url, source_key, prepared, limits, None).await? {
+    match run(url, source_key, prepared, limits, None, None).await? {
         Outcome::Stage(value) => Ok(value),
         _ => Err(ProjectionStoreError::Database),
     }
@@ -109,6 +112,8 @@ pub async fn stage_identity_projection(
 /// policy to resolve an uncertain commit; a different intent is a conflict.
 /// NULL domains and orphan domains are preserved. This activates SQL views,
 /// not an independently verified Dovecot/passkey/session service chain.
+/// This legacy identity-only API does not require credentials. Maintenance CLI
+/// activation uses `activate_initial_identity_generation_with_credentials`.
 pub async fn activate_initial_identity_generation(
     url: &str,
     source_key: &str,
@@ -123,6 +128,7 @@ pub async fn activate_initial_identity_generation(
         prepared,
         limits,
         Some((expected_revision, policy)),
+        None,
     )
     .await?
     {
@@ -136,6 +142,33 @@ enum Outcome {
     Activation(ActivationOutcome),
 }
 
+/// Activate a staged identity generation only with its explicitly staged
+/// credential projection. Unlike identity-only activation, an empty credential
+/// table must have its own validated mapping and stored completion marker.
+pub async fn activate_initial_identity_generation_with_credentials(
+    url: &str,
+    source_key: &str,
+    prepared: &PreparedIdentityProjection<'_>,
+    credentials: &mailtron_legacy::webauthn_projection::PreparedWebauthnProjection<'_>,
+    expected_revision: i64,
+    policy: ActivationPolicy<'_>,
+    limits: StageLimits,
+) -> Result<ActivationOutcome, ProjectionStoreError> {
+    match run(
+        url,
+        source_key,
+        prepared,
+        limits,
+        Some((expected_revision, policy)),
+        Some(credentials),
+    )
+    .await?
+    {
+        Outcome::Activation(value) => Ok(value),
+        _ => Err(ProjectionStoreError::Database),
+    }
+}
+
 /// One owned connection per operation, never returned to a pool. Preparation
 /// precedes the separately bounded connection; the shared transaction deadline
 /// includes history, lock, all reads/writes and COMMIT. The trusted schema owner
@@ -146,9 +179,15 @@ async fn run(
     prepared: &PreparedIdentityProjection<'_>,
     limits: StageLimits,
     activation: Option<(i64, ActivationPolicy<'_>)>,
+    credentials: Option<&mailtron_legacy::webauthn_projection::PreparedWebauthnProjection<'_>>,
 ) -> Result<Outcome, ProjectionStoreError> {
     validate_input(source, limits)?;
     let material = codec::prepare(prepared, limits)?;
+    // The two separately bounded preparations may coexist; these are not a
+    // combined RSS limit. Both full captures are checked against one import.
+    let credential_material = credentials
+        .map(|p| webauthn_projection::prepare(p, limits))
+        .transpose()?;
     let intent = if let Some((revision, policy)) = activation {
         if revision <= 0 {
             return Err(ProjectionStoreError::InvalidInput);
@@ -156,7 +195,16 @@ async fn run(
         validate_admission(prepared, policy)?;
         // Policy paths are at most 4096 bytes. This separate fixed buffer is
         // additional to max_mapping_bytes and the capture allocation budget.
-        Some(codec::activation_intent(revision, policy, 5120)?)
+        Some(if let Some(material) = &credential_material {
+            codec::credential_activation_intent(
+                revision,
+                policy,
+                material.mapping(),
+                limits.max_mapping_bytes,
+            )?
+        } else {
+            codec::activation_intent(revision, policy, 5120)?
+        })
     } else {
         None
     };
@@ -202,6 +250,17 @@ async fn run(
         .await
         .map_err(capture_error)?
         .ok_or(ProjectionStoreError::CaptureNotFound)?;
+        if let (Some(credentials), Some(material)) = (credentials, &credential_material) {
+            webauthn_projection::validate_activation(
+                &mut tx,
+                source,
+                import,
+                credentials,
+                material,
+                limits.batch_rows,
+            )
+            .await?;
+        }
         let outcome = store(
             &mut tx,
             prepared,
