@@ -2,7 +2,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
-use sqlx::PgConnection;
+use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 use std::{
     fs,
     net::{SocketAddr, TcpListener},
@@ -32,7 +32,7 @@ impl Drop for Running {
 
 pub async fn run(owner: &mut PgConnection, app_url: &str, main_hash: &str, password: &[u8]) {
     timeout(
-        Duration::from_secs(90),
+        Duration::from_secs(if recovery_enabled() { 240 } else { 90 }),
         exercise(owner, app_url, main_hash, password),
     )
     .await
@@ -76,7 +76,11 @@ async fn sql(owner: &mut PgConnection, statement: &'static str) {
 /// Read an entire SMTP reply, including multiline EHLO, under one deadline.
 /// The transcript and credentials are deliberately absent from failures.
 async fn reply<S: AsyncRead + Unpin>(stream: &mut S) -> u16 {
-    timeout(IO_TIMEOUT, async {
+    reply_with_timeout(stream, IO_TIMEOUT).await
+}
+
+async fn reply_with_timeout<S: AsyncRead + Unpin>(stream: &mut S, duration: Duration) -> u16 {
+    timeout(duration, async {
         let mut first = None;
         for _ in 0..32 {
             let mut line = Vec::new();
@@ -422,6 +426,18 @@ async fn exercise(owner: &mut PgConnection, app_url: &str, main_hash: &str, pass
     .await;
     fresh_proof(addresses[3], &connector, password, 235).await;
 
+    if recovery_enabled() {
+        database_recovery(
+            owner,
+            &addresses,
+            &connector,
+            password,
+            &mut child,
+            [&mut starttls, &mut smtps],
+        )
+        .await;
+    }
+
     write_certificate(directory.path(), &second);
     let rotation_deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -548,4 +564,195 @@ async fn terminate(child: &mut Running) {
 async fn terminate(child: &mut Running) {
     child.0.kill().expect("stop owned non-Unix test process");
     child.0.wait().expect("reap owned non-Unix test process");
+}
+
+fn recovery_enabled() -> bool {
+    std::env::var("MAILTRON_TEST_SMTP_RECOVERY").as_deref() == Ok("1")
+}
+
+fn marker_path(name: &str) -> std::path::PathBuf {
+    assert!(matches!(
+        name,
+        "ready" | "stopped" | "outage-ok" | "recovered" | "complete" | "acknowledged"
+    ));
+    Path::new("/tmp/mailtron-smtp-recovery").join(name)
+}
+
+fn publish_marker(name: &str) {
+    let path = marker_path(name);
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, format!("{name}\n")).expect("write isolated coordination marker");
+    fs::rename(temporary, path).expect("publish isolated coordination marker");
+}
+
+async fn wait_marker(
+    name: &str,
+    seconds: u64,
+    child: &mut Running,
+    established: &mut [&mut TlsStream<TcpStream>; 2],
+) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut keepalive = Instant::now();
+    loop {
+        assert!(
+            child.0.try_wait().expect("inspect owned server").is_none(),
+            "server exited during database recovery"
+        );
+        match fs::read(marker_path(name)) {
+            Ok(bytes) => {
+                assert!(
+                    bytes == format!("{name}\n").as_bytes(),
+                    "invalid coordination marker"
+                );
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => panic!("coordination marker unavailable"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "database coordination phase timed out"
+        );
+        // Harness startup may outlast the normal 60s idle limit. Exercise the
+        // same pre-outage sessions while waiting, never reconnecting them.
+        if keepalive.elapsed() >= Duration::from_secs(10) {
+            for stream in established.iter_mut() {
+                send(*stream, b"NOOP\r\n", 250).await;
+            }
+            keepalive = Instant::now();
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn recovery_snapshot(owner: &mut PgConnection) -> String {
+    // Exact persisted rows, including provenance, revisions, hashes and raw
+    // timestamp strings; errors and comparisons never print their contents.
+    sqlx::query_scalar("SELECT jsonb_build_object('user',to_jsonb(u),'activation',to_jsonb(a),'credential',to_jsonb(w))::text FROM mailtron.identity_activation a JOIN mailtron.identity_users u ON u.generation_id=a.generation_id JOIN mailtron.identity_webauthn w ON w.generation_id=u.generation_id AND w.id=11 WHERE a.singleton AND u.address='a@example.invalid'")
+        .fetch_one(owner).await.unwrap_or_else(|_| panic!("recovery snapshot query failed"))
+}
+
+async fn outage_proof(
+    addresses: &[SocketAddr],
+    connector: &TlsConnector,
+    explicit: bool,
+    password: &[u8],
+) {
+    let mut stream = if explicit {
+        upgrade(addresses[2], connector).await
+    } else {
+        implicit(addresses[3], connector).await
+    };
+    send(&mut stream, b"EHLO outage.invalid\r\n", 250).await;
+    let mut payload = Vec::new();
+    payload.push(0);
+    payload.extend_from_slice(ADDRESS.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(password);
+    let command = format!("AUTH PLAIN {}\r\n", STANDARD.encode(payload));
+    timeout(IO_TIMEOUT, stream.write_all(command.as_bytes()))
+        .await
+        .expect("outage AUTH write timed out")
+        .expect("outage AUTH write failed");
+    assert_eq!(
+        reply_with_timeout(&mut stream, Duration::from_secs(8)).await,
+        454,
+        "database outage must be temporary, not credential rejection"
+    );
+    // NOOP detects a second/spurious AUTH response before any subsequent test.
+    send(&mut stream, b"NOOP\r\n", 250).await;
+    no_delivery(&mut stream).await;
+    send(&mut stream, b"QUIT\r\n", 221).await;
+}
+
+async fn database_recovery(
+    owner: &mut PgConnection,
+    addresses: &[SocketAddr],
+    connector: &TlsConnector,
+    password: &[u8],
+    child: &mut Running,
+    mut established: [&mut TlsStream<TcpStream>; 2],
+) {
+    fs::create_dir("/tmp/mailtron-smtp-recovery")
+        .expect("fresh isolated coordination directory required");
+    for explicit in [false, true] {
+        session_proof(addresses, connector, explicit, password, 235).await;
+    }
+    sqlx::query("UPDATE mailtron.identity_webauthn SET session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=11")
+        .bind(crate::webauthn_fixture::HASH).execute(&mut *owner).await
+        .unwrap_or_else(|_| panic!("install recovery session fixture"));
+    for explicit in [false, true] {
+        session_proof(
+            addresses,
+            connector,
+            explicit,
+            crate::webauthn_fixture::PASSWORD.as_bytes(),
+            235,
+        )
+        .await;
+    }
+    let before = recovery_snapshot(owner).await;
+    let pid = child.0.id();
+    assert!(child.0.try_wait().expect("inspect owned server").is_none());
+    publish_marker("ready");
+    wait_marker("stopped", 60, child, &mut established).await;
+    for explicit in [false, true] {
+        outage_proof(addresses, connector, explicit, password).await;
+        outage_proof(addresses, connector, explicit, b"incorrect-outage-password").await;
+    }
+    for stream in established.iter_mut() {
+        send(*stream, b"NOOP\r\n", 250).await;
+        no_delivery(stream).await;
+    }
+    publish_marker("outage-ok");
+    wait_marker("recovered", 90, child, &mut established).await;
+    let url = std::env::var("MAILTRON_TEST_MIGRATOR_URL").expect("isolated migration URL required");
+    let options = url
+        .parse::<PgConnectOptions>()
+        .unwrap_or_else(|_| panic!("invalid recovery connection configuration"))
+        .options([("statement_timeout", "5000")])
+        .disable_statement_logging();
+    let mut recovered = timeout(Duration::from_secs(8), PgConnection::connect_with(&options))
+        .await
+        .expect("recovery connection timed out")
+        .unwrap_or_else(|_| panic!("recovery connection failed"));
+    assert!(
+        before == recovery_snapshot(&mut recovered).await,
+        "persisted identity state changed across database restart"
+    );
+    for explicit in [false, true] {
+        session_proof(addresses, connector, explicit, password, 235).await;
+        session_proof(
+            addresses,
+            connector,
+            explicit,
+            b"incorrect-recovery-password",
+            535,
+        )
+        .await;
+    }
+    for explicit in [false, true] {
+        session_proof(
+            addresses,
+            connector,
+            explicit,
+            crate::webauthn_fixture::PASSWORD.as_bytes(),
+            235,
+        )
+        .await;
+    }
+    assert_eq!(pid, child.0.id(), "server process identity changed");
+    assert!(
+        child
+            .0
+            .try_wait()
+            .expect("inspect recovered server")
+            .is_none()
+    );
+    for stream in established.iter_mut() {
+        send(*stream, b"NOOP\r\n", 250).await;
+        no_delivery(stream).await;
+    }
+    publish_marker("complete");
+    wait_marker("acknowledged", 15, child, &mut established).await;
 }
