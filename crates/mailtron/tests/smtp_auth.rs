@@ -1,4 +1,6 @@
 //! Synthetic PostgreSQL contract for SMTP password candidates, not relay grants.
+#[path = "support/auth_upgrade_probe.rs"]
+mod auth_upgrade_probe;
 #[path = "support/auth_version_probe.rs"]
 mod auth_version_probe;
 #[path = "support/credential_projection_probe.rs"]
@@ -266,6 +268,7 @@ async fn smtp_auth_postgres_contract() {
     .await;
     assert_eq!(count(&mut owner, "a@example.invalid").await, 0);
     execute(&mut owner, "ROLLBACK").await;
+    auth_upgrade_probe::run(&mut owner).await;
     auth_version_probe::run(&mut owner, &mut app, &mut dovecot).await;
     credential_projection_probe::run(&mut owner, &mut app, &mut dovecot).await;
     password_backend_contract(&mut owner, generation).await;
