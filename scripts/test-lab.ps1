@@ -155,6 +155,24 @@ try {
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2,3,4,5)'
     if ($applied -ne '0') { throw 'Failed credential migration was recorded as applied.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_smtp_credentials' | Out-Null
+    # A name collision must leave migration 6 intact and no partial auth-token
+    # columns, functions or triggers from migration 7.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.identity_auth_version_seq (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $state = Invoke-LabSql 'mailtron_bootstrap' "SELECT has_table_privilege('mailtron_app','mailtron.identity_smtp_credentials','SELECT') AND NOT has_table_privilege('mailtron_dovecot','mailtron.identity_smtp_credentials','SELECT') AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid IN ('mailtron.identity_users'::regclass,'mailtron.identity_webauthn'::regclass,'mailtron.identity_generations'::regclass,'mailtron.identity_activation'::regclass,'mailtron.identity_smtp_credentials'::regclass) AND attnum>0 AND NOT attisdropped AND attname IN ('account_auth_version','password_auth_version','auth_version','credential_auth_version','generation_auth_version','activation_auth_version')) AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='mailtron'::regnamespace AND prorettype='trigger'::regtype) AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid IN ('mailtron.identity_users'::regclass,'mailtron.identity_webauthn'::regclass,'mailtron.identity_generations'::regclass,'mailtron.identity_activation'::regclass) AND NOT tgisinternal)"
+    if ($state -ne 't') { throw 'Auth-version migration failure left partial objects or altered credential access.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success AND version IN (1,2,3,4,5,6)'
+    if ($applied -ne '6') { throw 'Failed auth-version migration did not preserve earlier migrations.' }
+    $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2,3,4,5,6)'
+    if ($applied -ne '0') { throw 'Failed auth-version migration was recorded as applied.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_auth_version_seq' | Out-Null
+    # Fail after column creation/backfill and three function definitions, proving
+    # transactional rollback beyond an initial name collision.
+    Invoke-LabSql 'mailtron_migrator' 'CREATE FUNCTION mailtron.identity_activation_auth_version() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $lateState = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.identity_auth_version_seq') IS NULL AND NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='mailtron.identity_users'::regclass AND attname IN ('account_auth_version','password_auth_version') AND NOT attisdropped) AND (SELECT count(*)=1 FROM pg_proc WHERE pronamespace='mailtron'::regnamespace AND prorettype='trigger'::regtype) AND (SELECT count(*)=6 FROM mailtron._sqlx_migrations WHERE success)"
+    if ($lateState -ne 't') { throw 'Late auth-version migration failure left partial DDL/backfill/history.' }
+    Invoke-LabSql 'mailtron_migrator' 'DROP FUNCTION mailtron.identity_activation_auth_version()' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -234,9 +252,16 @@ try {
     Invoke-LabSql 'mailtron_dovecot' 'SELECT * FROM mailtron.identity_smtp_credentials' -ShouldFail
     $credentialRights = Invoke-LabSql 'mailtron_bootstrap' "SELECT has_table_privilege('mailtron_app','mailtron.identity_smtp_credentials','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron.identity_smtp_credentials','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND NOT has_table_privilege('mailtron_dovecot','mailtron.identity_smtp_credentials','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
     if ($credentialRights -ne 't') { throw 'Credential view grants are not isolated and read-only.' }
+    $authVersions = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=1 AND bool_and(auth_version>0) FROM mailtron.identity_activation) AND (SELECT count(*)=1 AND bool_and(seqtypid='bigint'::regtype AND NOT seqcycle AND seqincrement=1 AND seqmin=1) FROM pg_sequence WHERE seqrelid='mailtron.identity_auth_version_seq'::regclass) AND (SELECT count(*)=4 AND bool_and(atttypid='bigint'::regtype) FROM pg_attribute WHERE attrelid='mailtron.identity_smtp_credentials'::regclass AND attnum>0 AND NOT attisdropped AND attname IN ('account_auth_version','credential_auth_version','generation_auth_version','activation_auth_version'))"
+    if ($authVersions -ne 't') { throw 'Auth-version backfill, sequence or credential columns are incorrect.' }
+    foreach ($role in @('mailtron_app','mailtron_dovecot')) {
+        Invoke-LabSql $role "SELECT nextval('mailtron.identity_auth_version_seq')" -ShouldFail
+        $authRights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT NOT has_sequence_privilege('" + $role + "','mailtron.identity_auth_version_seq','USAGE,SELECT,UPDATE') AND (SELECT count(*)=4 AND bool_and(NOT has_function_privilege('" + $role + "',p.oid,'EXECUTE')) FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid IN ('mailtron.identity_users'::regclass,'mailtron.identity_webauthn'::regclass,'mailtron.identity_generations'::regclass,'mailtron.identity_activation'::regclass) AND NOT t.tgisinternal)")
+        if ($authRights -ne 't') { throw 'Service role can access auth-version sequence or trigger functions.' }
+    }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '6') { throw 'Migration is not idempotent.' }
+    if ($applied -ne '7') { throw 'Migration is not idempotent.' }
     Write-Output 'PASS: transactional migration rollback/retry, idempotence and role separation'
 
     # Both missing and future schemas must make readiness fail without killing liveness.
