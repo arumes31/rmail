@@ -48,6 +48,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0005_smtp_auth.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            6,
+            "SMTP credential provenance".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0006_smtp_credentials.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");

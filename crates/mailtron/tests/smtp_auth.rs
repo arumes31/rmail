@@ -1,4 +1,6 @@
 //! Synthetic PostgreSQL contract for SMTP password candidates, not relay grants.
+#[path = "support/credential_projection_probe.rs"]
+mod credential_projection_probe;
 #[path = "support/projection_fixture.rs"]
 mod fixture;
 #[path = "support/submission_probe.rs"]
@@ -262,6 +264,7 @@ async fn smtp_auth_postgres_contract() {
     .await;
     assert_eq!(count(&mut owner, "a@example.invalid").await, 0);
     execute(&mut owner, "ROLLBACK").await;
+    credential_projection_probe::run(&mut owner, &mut app, &mut dovecot).await;
     password_backend_contract(&mut owner, generation).await;
 }
 
