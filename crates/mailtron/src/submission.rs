@@ -2,7 +2,7 @@
 //! No queue, relay grant, sender authorization or message acceptance exists here.
 //! RFC 3207 state reset and RFC 4954/4616 authentication framing are explicit.
 
-use crate::smtp_auth::{SmtpAuthError, SmtpAuthenticator, SmtpPasswordCheck};
+use crate::smtp_auth::{SmtpAuthError, SmtpAuthGrant, SmtpAuthenticator};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     future::Future,
@@ -50,14 +50,21 @@ impl Default for Limits {
     }
 }
 
-type AuthFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<SmtpPasswordCheck, SmtpAuthError>> + Send + 'a>>;
+type AuthFuture<'a, G> =
+    Pin<Box<dyn Future<Output = Result<Option<G>, SmtpAuthError>> + Send + 'a>>;
+type RecheckFuture<'a> = Pin<Box<dyn Future<Output = Result<bool, SmtpAuthError>> + Send + 'a>>;
 trait Backend: Clone + Send + Sync + 'static {
-    fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a>;
+    type Grant: Send + Sync + 'static;
+    fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a, Self::Grant>;
+    fn revalidate<'a>(&'a self, grant: &'a Self::Grant) -> RecheckFuture<'a>;
 }
 impl Backend for SmtpAuthenticator {
-    fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a> {
-        Box::pin(self.authenticate(login, password))
+    type Grant = SmtpAuthGrant;
+    fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a, Self::Grant> {
+        Box::pin(self.authenticate_grant(login, password))
+    }
+    fn revalidate<'a>(&'a self, grant: &'a Self::Grant) -> RecheckFuture<'a> {
+        Box::pin(SmtpAuthenticator::revalidate(self, grant))
     }
 }
 
@@ -152,12 +159,21 @@ async fn serve_inner<B: Backend>(
     result
 }
 
-#[derive(Default)]
-struct State {
+struct State<G> {
     ehlo: bool,
-    authenticated: bool,
+    grant: Option<G>,
     commands: usize,
     attempts: usize,
+}
+impl<G> Default for State<G> {
+    fn default() -> Self {
+        Self {
+            ehlo: false,
+            grant: None,
+            commands: 0,
+            attempts: 0,
+        }
+    }
 }
 enum LoopEnd {
     Closed,
@@ -197,7 +213,7 @@ async fn session<B: Backend>(
         .map_err(|_| ())?
         .map_err(|_| ())?;
     state.ehlo = false;
-    state.authenticated = false;
+    state.grant = None;
     if matches!(mode, SubmissionMode::ImplicitTls) {
         reply(
             &mut stream,
@@ -296,7 +312,7 @@ async fn next_line<S: AsyncRead + AsyncWrite + Unpin>(
 async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
     stream: &mut S,
     encrypted: bool,
-    state: &mut State,
+    state: &mut State<B::Grant>,
     auth: &B,
     limits: Limits,
     deadline: Instant,
@@ -379,7 +395,7 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
         } else if verb.eq_ignore_ascii_case("AUTH") {
             if !encrypted {
                 reply(stream, b"530 5.7.0 TLS required\r\n", limits, deadline).await?;
-            } else if !state.ehlo || state.authenticated {
+            } else if !state.ehlo || state.grant.is_some() {
                 reply(
                     stream,
                     b"503 5.5.1 Invalid command sequence\r\n",
@@ -398,19 +414,36 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
                 return Ok(LoopEnd::Closed);
             } else {
                 state.attempts += 1;
-                state.authenticated = authenticate(stream, args, auth, limits, deadline).await?;
+                state.grant = authenticate(stream, args, auth, limits, deadline).await?;
             }
         } else if verb.eq_ignore_ascii_case("MAIL")
             || verb.eq_ignore_ascii_case("RCPT")
             || verb.eq_ignore_ascii_case("DATA")
         {
-            reply(
-                stream,
-                b"451 4.3.2 Message queue is not ready\r\n",
-                limits,
-                deadline,
-            )
-            .await?;
+            // A definite revocation clears the selected credential grant. A
+            // transient recheck failure retains it for a later fresh check,
+            // while refusing this command. Queue/sender authorization remains
+            // separate, so even a current grant never accepts message data.
+            let response = if let Some(grant) = state.grant.as_ref() {
+                match timeout_at(
+                    deadline.min(Instant::now() + limits.idle),
+                    auth.revalidate(grant),
+                )
+                .await
+                {
+                    Ok(Ok(true)) => b"451 4.3.2 Message queue is not ready\r\n".as_slice(),
+                    Ok(Ok(false)) => {
+                        state.grant = None;
+                        b"530 5.7.0 Authentication required\r\n".as_slice()
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        b"454 4.7.0 Authentication temporarily unavailable\r\n".as_slice()
+                    }
+                }
+            } else {
+                b"451 4.3.2 Message queue is not ready\r\n".as_slice()
+            };
+            reply(stream, response, limits, deadline).await?;
         } else if verb.eq_ignore_ascii_case("NOOP") {
             reply(stream, b"250 2.0.0 OK\r\n", limits, deadline).await?;
         } else if verb.eq_ignore_ascii_case("RSET") || verb.eq_ignore_ascii_case("QUIT") {
@@ -495,19 +528,19 @@ fn plain_credentials(payload: &[u8]) -> Result<Credentials<'_>, SaslError> {
     credentials(login, password)
 }
 
-async fn sasl_failure<S: AsyncWrite + Unpin>(
+async fn sasl_failure<S: AsyncWrite + Unpin, G>(
     stream: &mut S,
     error: SaslError,
     limits: Limits,
     deadline: Instant,
-) -> Result<bool, ()> {
+) -> Result<Option<G>, ()> {
     let response = match error {
         SaslError::Cancelled => b"501 5.7.0 Authentication cancelled\r\n".as_slice(),
         SaslError::Encoding => b"501 5.5.2 Invalid authentication encoding\r\n".as_slice(),
         SaslError::Credentials => b"535 5.7.8 Authentication failed\r\n".as_slice(),
     };
     reply(stream, response, limits, deadline).await?;
-    Ok(false)
+    Ok(None)
 }
 
 async fn authenticate<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
@@ -516,7 +549,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
     auth: &B,
     limits: Limits,
     deadline: Instant,
-) -> Result<bool, ()> {
+) -> Result<Option<B::Grant>, ()> {
     let (mechanism, initial) = args
         .split_once(' ')
         .map_or((args, None), |(m, data)| (m, Some(data)));
@@ -528,7 +561,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
             deadline,
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     }
     if !mechanism.eq_ignore_ascii_case("PLAIN") && !mechanism.eq_ignore_ascii_case("LOGIN") {
         reply(
@@ -538,7 +571,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
             deadline,
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     }
     let encoded = if let Some(initial) = initial {
         Zeroizing::new(initial.as_bytes().to_vec())
@@ -579,24 +612,23 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
         auth.verify(credentials.login, credentials.password),
     )
     .await;
-    // Provisional conservative wire policy: a snapshot proof for disabled or
-    // NULL-disabled accounts is rejected here. This does not implement the
-    // reference's later MAIL-FROM policy and never grants queue/relay access.
-    let (response, success) = match result {
-        Ok(Ok(SmtpPasswordCheck::PasswordVerified {
-            disabled: Some(false),
-            ..
-        })) => (b"235 2.7.0 Authentication successful\r\n".as_slice(), true),
-        Ok(Ok(_)) | Ok(Err(SmtpAuthError::InvalidInput)) => {
-            (b"535 5.7.8 Authentication failed\r\n".as_slice(), false)
+    // The backend issues a grant only after its fresh post-hash check. The
+    // transport stores that opaque proof, never a password or snapshot hash.
+    let (response, grant) = match result {
+        Ok(Ok(Some(grant))) => (
+            b"235 2.7.0 Authentication successful\r\n".as_slice(),
+            Some(grant),
+        ),
+        Ok(Ok(None)) | Ok(Err(SmtpAuthError::InvalidInput)) => {
+            (b"535 5.7.8 Authentication failed\r\n".as_slice(), None)
         }
         Ok(Err(_)) | Err(_) => (
             b"454 4.7.0 Authentication temporarily unavailable\r\n".as_slice(),
-            false,
+            None,
         ),
     };
     reply(stream, response, limits, deadline).await?;
-    Ok(success)
+    Ok(grant)
 }
 
 #[cfg(test)]
@@ -612,31 +644,38 @@ mod tests {
     };
     use tokio_rustls::{TlsConnector, client::TlsStream};
 
+    struct FakeGrant;
     #[derive(Clone, Default)]
-    struct FakeAuth(Arc<AtomicUsize>);
+    struct FakeAuth {
+        calls: Arc<AtomicUsize>,
+        rechecks: Arc<AtomicUsize>,
+        validity: Arc<AtomicUsize>,
+    }
     impl Backend for FakeAuth {
-        fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a> {
+        type Grant = FakeGrant;
+        fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a, FakeGrant> {
             Box::pin(async move {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.calls.fetch_add(1, Ordering::SeqCst);
                 if login == "backend" {
                     return Err(SmtpAuthError::Unavailable);
                 }
                 if login == "invalid" {
                     return Err(SmtpAuthError::InvalidInput);
                 }
-                if password != b"pass" {
-                    return Ok(SmtpPasswordCheck::Rejected);
+                if password != b"pass" || matches!(login, "disabled" | "unknown") {
+                    return Ok(None);
                 }
-                Ok(SmtpPasswordCheck::PasswordVerified {
-                    address: login.to_owned(),
-                    generation_id: 1,
-                    user_revision: 1,
-                    disabled: match login {
-                        "disabled" => Some(true),
-                        "unknown" => None,
-                        _ => Some(false),
-                    },
-                })
+                Ok(Some(FakeGrant))
+            })
+        }
+        fn revalidate<'a>(&'a self, _: &'a FakeGrant) -> RecheckFuture<'a> {
+            Box::pin(async move {
+                self.rechecks.fetch_add(1, Ordering::SeqCst);
+                match self.validity.load(Ordering::SeqCst) {
+                    0 => Ok(true),
+                    1 => Ok(false),
+                    _ => Err(SmtpAuthError::Unavailable),
+                }
             })
         }
     }
@@ -680,6 +719,8 @@ mod tests {
         cert: rustls::pki_types::CertificateDer<'static>,
         client: TlsConnector,
         calls: Arc<AtomicUsize>,
+        rechecks: Arc<AtomicUsize>,
+        validity: Arc<AtomicUsize>,
         task: Option<tokio::task::JoinHandle<Result<(), &'static str>>>,
         permits: Arc<Semaphore>,
     }
@@ -699,7 +740,9 @@ mod tests {
             let (tls, watched) = watch::channel(config);
             let (stop, receiver) = watch::channel(false);
             let auth = FakeAuth::default();
-            let calls = auth.0.clone();
+            let calls = auth.calls.clone();
+            let rechecks = auth.rechecks.clone();
+            let validity = auth.validity.clone();
             let task = tokio::spawn(serve_inner(
                 listener,
                 mode,
@@ -716,6 +759,8 @@ mod tests {
                 cert,
                 client,
                 calls,
+                rechecks,
+                validity,
                 task: Some(task),
                 permits,
             }
@@ -901,6 +946,95 @@ mod tests {
         assert!(exchange(&mut secure, b"QUIT\r\n").await.starts_with("221 "));
         assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
         closed(&mut secure).await;
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn selected_grant_survives_greetings_and_is_cleared_after_revocation() {
+        let lab = Lab::normal(SubmissionMode::ImplicitTls).await;
+        let mut stream = lab.secure().await;
+        response(&mut stream).await;
+        exchange(&mut stream, b"EHLO localhost\r\n").await;
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("235 ")
+        );
+        assert!(exchange(&mut stream, b"RSET\r\n").await.starts_with("250 "));
+        exchange(&mut stream, b"EHLO localhost\r\n").await;
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("503 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 0);
+
+        lab.validity.store(1, Ordering::SeqCst);
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b>\r\n")
+                .await
+                .starts_with("530 ")
+        );
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 1);
+        // A revoked grant is discarded, so later commands cannot reuse it.
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b>\r\n")
+                .await
+                .starts_with("451 ")
+        );
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 1);
+        assert!(exchange(&mut stream, b"NOOP\r\n").await.starts_with("250 "));
+        lab.validity.store(0, Ordering::SeqCst);
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("235 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 2);
+        assert!(exchange(&mut stream, b"DATA\r\n").await.starts_with("451 "));
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 2);
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn temporary_recheck_failure_retains_grant_but_refuses_the_command() {
+        let lab = Lab::normal(SubmissionMode::ImplicitTls).await;
+        let mut stream = lab.secure().await;
+        response(&mut stream).await;
+        exchange(&mut stream, b"EHLO localhost\r\n").await;
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("235 ")
+        );
+
+        lab.validity.store(2, Ordering::SeqCst);
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b>\r\n")
+                .await
+                .starts_with("454 ")
+        );
+        assert!(exchange(&mut stream, b"NOOP\r\n").await.starts_with("250 "));
+        // A transient failure retains the proof, but does not authorize sending.
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("503 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
+        lab.validity.store(0, Ordering::SeqCst);
+        assert!(
+            exchange(&mut stream, b"RCPT TO:<c@d>\r\n")
+                .await
+                .starts_with("451 ")
+        );
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 2);
+        lab.validity.store(1, Ordering::SeqCst);
+        assert!(exchange(&mut stream, b"DATA\r\n").await.starts_with("530 "));
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 3);
+        assert!(exchange(&mut stream, b"NOOP\r\n").await.starts_with("250 "));
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
         lab.finish().await;
     }
 

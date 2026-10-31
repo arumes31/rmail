@@ -7,6 +7,8 @@ mod auth_version_probe;
 mod credential_projection_probe;
 #[path = "support/projection_fixture.rs"]
 mod fixture;
+#[path = "support/smtp_grant_probe.rs"]
+mod smtp_grant_probe;
 #[path = "support/submission_probe.rs"]
 mod submission_probe;
 #[allow(dead_code)]
@@ -271,6 +273,7 @@ async fn smtp_auth_postgres_contract() {
     auth_upgrade_probe::run(&mut owner).await;
     auth_version_probe::run(&mut owner, &mut app, &mut dovecot).await;
     credential_projection_probe::run(&mut owner, &mut app, &mut dovecot).await;
+    smtp_grant_probe::run(&mut owner, generation).await;
     password_backend_contract(&mut owner, generation).await;
 }
 

@@ -408,6 +408,15 @@ async fn exercise(owner: &mut PgConnection, app_url: &str, main_hash: &str, pass
 
     session_passwords(owner, &addresses, &connector, main_hash, password).await;
 
+    // The fixture restores the main hash after real changes. Old grants must
+    // fail on these same TLS connections even though the bytes match again.
+    for established in [&mut starttls, &mut smtps] {
+        send(established, b"MAIL FROM:<probe@example.invalid>\r\n", 530).await;
+        send(established, b"NOOP\r\n", 250).await;
+        plain(established, password, 235).await;
+        no_delivery(established).await;
+    }
+
     for state in [Some(true), None] {
         sqlx::query("UPDATE mailtron.identity_users SET disabled=$1 WHERE address=$2")
             .bind(state)
@@ -417,11 +426,29 @@ async fn exercise(owner: &mut PgConnection, app_url: &str, main_hash: &str, pass
             .unwrap_or_else(|_| panic!("update isolated account status"));
         fresh_proof(addresses[3], &connector, password, 535).await;
     }
-    sql(owner, "UPDATE mailtron.identity_users SET disabled=false WHERE address='a@example.invalid'; REVOKE SELECT ON mailtron.identity_smtp_candidates FROM mailtron_app").await;
+    sql(
+        owner,
+        "UPDATE mailtron.identity_users SET disabled=false WHERE address='a@example.invalid'",
+    )
+    .await;
+    for established in [&mut starttls, &mut smtps] {
+        send(established, b"MAIL FROM:<probe@example.invalid>\r\n", 530).await;
+        plain(established, password, 235).await;
+    }
+    sql(
+        owner,
+        "REVOKE SELECT ON mailtron.identity_smtp_credentials FROM mailtron_app",
+    )
+    .await;
+    for established in [&mut starttls, &mut smtps] {
+        send(established, b"MAIL FROM:<probe@example.invalid>\r\n", 454).await;
+        send(established, b"AUTH PLAIN\r\n", 503).await;
+        send(established, b"NOOP\r\n", 250).await;
+    }
     fresh_proof(addresses[3], &connector, password, 454).await;
     sql(
         owner,
-        "GRANT SELECT ON mailtron.identity_smtp_candidates TO mailtron_app",
+        "GRANT SELECT ON mailtron.identity_smtp_credentials TO mailtron_app",
     )
     .await;
     fresh_proof(addresses[3], &connector, password, 235).await;
@@ -702,7 +729,14 @@ async fn database_recovery(
     }
     for stream in established.iter_mut() {
         send(*stream, b"NOOP\r\n", 250).await;
-        no_delivery(stream).await;
+        for command in [
+            b"MAIL FROM:<a@example.invalid>\r\n".as_slice(),
+            b"RCPT TO:<sink@example.invalid>\r\n",
+            b"DATA\r\n",
+        ] {
+            send(*stream, command, 454).await;
+        }
+        send(*stream, b"AUTH PLAIN\r\n", 503).await;
     }
     publish_marker("outage-ok");
     wait_marker("recovered", 90, child, &mut established).await;

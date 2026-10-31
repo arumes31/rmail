@@ -1,7 +1,7 @@
 #requires -Version 7.0
 param(
     [string]$TestImage = 'mailtron:tls-test',
-    [ValidateSet('capture', 'projection', 'projection-cli', 'webauthn', 'complete-activation', 'smtp-auth')][string]$Contract = 'capture'
+    [ValidateSet('capture', 'projection', 'projection-cli', 'webauthn', 'complete-activation', 'smtp-auth', 'smtp-grant-race')][string]$Contract = 'capture'
 )
 
 # Runs the compiled Linux contract test against a fresh, isolated PostgreSQL.
@@ -22,8 +22,10 @@ $urlNames = @('MAILTRON_TEST_BOOTSTRAP_URL', 'MAILTRON_TEST_MIGRATOR_URL', 'MAIL
 $oldEnvironment = @{}
 $cleanupFailed = $false
 $localContextVerified = $false
-$testTarget = switch ($Contract) { 'projection' { 'identity_projection' }; 'projection-cli' { 'projection_cli' }; 'webauthn' { 'webauthn_projection' }; 'complete-activation' { 'complete_identity_activation' }; 'smtp-auth' { 'smtp_auth' }; default { 'identity_import' } }
-$requiredTest = switch ($Contract) { 'projection' { 'identity_projection_postgres_contract' }; 'projection-cli' { 'identity_projection_cli_postgres_contract' }; 'webauthn' { 'webauthn_projection_postgres_contract' }; 'complete-activation' { 'complete_identity_activation_postgres_contract' }; 'smtp-auth' { 'smtp_auth_postgres_contract' }; default { 'identity_capture_postgres_contract' } }
+$testTarget = switch ($Contract) { 'projection' { 'identity_projection' }; 'projection-cli' { 'projection_cli' }; 'webauthn' { 'webauthn_projection' }; 'complete-activation' { 'complete_identity_activation' }; 'smtp-auth' { 'smtp_auth' }; 'smtp-grant-race' { 'mailtron' }; default { 'identity_import' } }
+$requiredTest = switch ($Contract) { 'projection' { 'identity_projection_postgres_contract' }; 'projection-cli' { 'identity_projection_cli_postgres_contract' }; 'webauthn' { 'webauthn_projection_postgres_contract' }; 'complete-activation' { 'complete_identity_activation_postgres_contract' }; 'smtp-auth' { 'smtp_auth_postgres_contract' }; 'smtp-grant-race' { 'smtp_auth::tests::grant_post_hash_postgres_contract' }; default { 'identity_capture_postgres_contract' } }
+
+$testTargetKind = if ($Contract -eq 'smtp-grant-race') { 'lib' } else { 'test' }
 
 function Invoke-BoundedDocker([string[]]$DockerArguments, [int]$TimeoutSeconds = 30, [switch]$AllowFailure) {
     $operation = if ($DockerArguments.Count -gt 0 -and $DockerArguments[0] -in @('context', 'info', 'image', 'network', 'container', 'run', 'exec')) { $DockerArguments[0] } else { 'operation' }
@@ -119,12 +121,12 @@ try {
     }
     $tests = @($artifacts | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.profile.test -eq $true -and
-        $_.target.name -eq $testTarget -and 'test' -in $_.target.kind -and
+        $_.target.name -eq $testTarget -and $testTargetKind -in $_.target.kind -and
         $_.manifest_path -eq '/build/crates/mailtron/Cargo.toml' -and $_.executable
     })
     $executablePattern = '^/build/target/debug/deps/' + [regex]::Escape($testTarget) + '-[A-Za-z0-9_-]+$'
     if ($tests.Count -ne 1 -or $tests[0].executable -notmatch $executablePattern) {
-        throw 'Exactly one compiled mailtron integration executable for the selected contract is required.'
+        throw 'Exactly one compiled mailtron executable of the selected target kind and contract is required.'
     }
 
     foreach ($name in ($credentialNames + $urlNames)) { $oldEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }

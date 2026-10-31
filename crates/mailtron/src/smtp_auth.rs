@@ -2,6 +2,7 @@
 use crate::password_verify::{PasswordError, prepare_sha512};
 use sqlx::{ConnectOptions, Connection, PgConnection, Row, postgres::PgConnectOptions};
 use std::{
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -47,6 +48,53 @@ pub enum SmtpPasswordCheck {
         user_revision: i64,
     },
 }
+
+/// A current SMTP authentication proof for one concrete credential source.
+/// This is not permission to relay or send as an address. Fields and issuer are
+/// private; proofs cannot be constructed, cloned or serialized by callers.
+pub struct SmtpAuthGrant {
+    address: String,
+    identity: GrantIdentity,
+    origin: CredentialOrigin,
+    issuer: Arc<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GrantIdentity {
+    generation_id: i64,
+    account_version: i64,
+    generation_version: i64,
+    activation_version: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CredentialSource {
+    Main,
+    Session(i64),
+}
+
+#[derive(Clone, Copy)]
+struct CredentialOrigin {
+    source: CredentialSource,
+    version: i64,
+}
+
+struct GrantCandidate {
+    password: Option<Zeroizing<String>>,
+    disabled: Option<bool>,
+    identity: GrantIdentity,
+    origin: CredentialOrigin,
+}
+
+struct HashGroup {
+    hash: Zeroizing<String>,
+    origins: Vec<CredentialOrigin>,
+}
+
+struct VerifiedOrigins {
+    origins: Vec<CredentialOrigin>,
+    unsupported: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmtpAuthError {
     InvalidInput,
@@ -63,6 +111,7 @@ pub struct SmtpAuthenticator {
     options: PgConnectOptions,
     policy: SmtpAuthPolicy,
     permits: Arc<Semaphore>,
+    issuer: Arc<()>,
 }
 impl SmtpAuthenticator {
     /// Clone one configured backend for the service. New instances have
@@ -96,7 +145,267 @@ impl SmtpAuthenticator {
             options,
             policy,
             permits,
+            issuer: Arc::new(()),
         })
+    }
+
+    /// Verify all bounded credential sources, then freshly validate their auth
+    /// versions. A proof binds one surviving source: main first, then signed
+    /// session ID. Revalidation never switches an issued proof to another one.
+    pub async fn authenticate_grant(
+        &self,
+        login: &str,
+        password: &[u8],
+    ) -> Result<Option<SmtpAuthGrant>, SmtpAuthError> {
+        self.authenticate_grant_inner(login, password, async {})
+            .await
+    }
+
+    // The private future also provides an exact post-hash barrier to unit tests.
+    // It has no public hook, feature flag or ability to construct a proof.
+    async fn authenticate_grant_inner<F: Future<Output = ()> + Send>(
+        &self,
+        login: &str,
+        password: &[u8],
+        after_hash: F,
+    ) -> Result<Option<SmtpAuthGrant>, SmtpAuthError> {
+        let deadline = Instant::now() + self.policy.total_timeout;
+        if login.is_empty() || login.len() > 320 || login.bytes().any(|b| b.is_ascii_control()) {
+            return Err(SmtpAuthError::InvalidInput);
+        }
+        if password.len() > self.policy.max_password_bytes {
+            return Err(SmtpAuthError::LimitExceeded);
+        }
+        let address = if !login.contains('@') {
+            match &self.policy.default_domain {
+                Some(domain) => format!("{login}@{domain}"),
+                None => login.to_owned(),
+            }
+        } else {
+            login.to_owned()
+        };
+        if address.len() > 320 {
+            return Err(SmtpAuthError::InvalidInput);
+        }
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        let candidates = timeout_at(deadline, self.lookup_grant_candidates(&address))
+            .await
+            .map_err(|_| SmtpAuthError::Timeout)??;
+        if Instant::now() >= deadline {
+            return Err(SmtpAuthError::Timeout);
+        }
+        let Some(first) = candidates.first() else {
+            return Ok(None);
+        };
+        let identity = first.identity;
+        let disabled = first.disabled;
+        let mut groups: Vec<HashGroup> = Vec::new();
+        let mut total_rounds = 0u32;
+        let mut unsupported = false;
+        for candidate in candidates {
+            if candidate.identity != identity || candidate.disabled != disabled {
+                return Err(SmtpAuthError::Unavailable);
+            }
+            let Some(hash) = candidate.password.filter(|h| !h.is_empty()) else {
+                continue;
+            };
+            if let Some(group) = groups.iter_mut().find(|group| *group.hash == *hash) {
+                group.origins.push(candidate.origin);
+                continue;
+            }
+            let prepared = match prepare_sha512(&hash, self.policy.max_rounds_total) {
+                Ok(prepared) => prepared,
+                Err(PasswordError::CostExceeded) => return Err(SmtpAuthError::LimitExceeded),
+                Err(_) => {
+                    unsupported = true;
+                    continue;
+                }
+            };
+            total_rounds = total_rounds
+                .checked_add(prepared.rounds())
+                .filter(|n| *n <= self.policy.max_rounds_total)
+                .ok_or(SmtpAuthError::LimitExceeded)?;
+            groups.push(HashGroup {
+                hash,
+                origins: vec![candidate.origin],
+            });
+        }
+        if disabled != Some(false) {
+            return Ok(None);
+        }
+        let password = Zeroizing::new(password.to_vec());
+        let max_rounds = self.policy.max_rounds_total;
+        let (verified, _permit) = run_worker_retaining_permit(permit, deadline, move |cancelled| {
+            let mut origins = Vec::new();
+            for group in groups {
+                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(SmtpAuthError::Timeout);
+                }
+                let prepared = prepare_sha512(&group.hash, max_rounds).map_err(password_error)?;
+                match prepared.verify(&password) {
+                    Ok(true) => origins.extend(group.origins),
+                    Ok(false) => {}
+                    Err(PasswordError::CostExceeded) => return Err(SmtpAuthError::LimitExceeded),
+                    Err(_) => unsupported = true,
+                }
+            }
+            Ok(VerifiedOrigins {
+                origins,
+                unsupported,
+            })
+        })
+        .await?;
+        if verified.origins.is_empty() {
+            return if verified.unsupported {
+                Err(SmtpAuthError::UnsupportedCredential)
+            } else {
+                Ok(None)
+            };
+        }
+        timeout_at(deadline, after_hash)
+            .await
+            .map_err(|_| SmtpAuthError::Timeout)?;
+        let selected = timeout_at(
+            deadline,
+            self.recheck_origins(&address, identity, &verified.origins),
+        )
+        .await
+        .map_err(|_| SmtpAuthError::Timeout)??;
+        if Instant::now() >= deadline {
+            return Err(SmtpAuthError::Timeout);
+        }
+        match selected {
+            Some(origin) => Ok(Some(SmtpAuthGrant {
+                address,
+                identity,
+                origin,
+                issuer: self.issuer.clone(),
+            })),
+            // A known source only wins if its freshly checked origin survives.
+            None if verified.unsupported => Err(SmtpAuthError::UnsupportedCredential),
+            None => Ok(None),
+        }
+    }
+
+    /// Freshly check this proof's concrete source. Independent authenticators
+    /// cannot consume one another's proofs, even against coincident database IDs.
+    pub async fn revalidate(&self, grant: &SmtpAuthGrant) -> Result<bool, SmtpAuthError> {
+        if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
+            return Ok(false);
+        }
+        let deadline = Instant::now() + self.policy.total_timeout;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        let result = timeout_at(
+            deadline,
+            self.recheck_origins(
+                &grant.address,
+                grant.identity,
+                std::slice::from_ref(&grant.origin),
+            ),
+        )
+        .await
+        .map_err(|_| SmtpAuthError::Timeout)??;
+        if Instant::now() >= deadline {
+            return Err(SmtpAuthError::Timeout);
+        }
+        Ok(result.is_some())
+    }
+
+    async fn lookup_grant_candidates(
+        &self,
+        address: &str,
+    ) -> Result<Vec<GrantCandidate>, SmtpAuthError> {
+        let mut connection = PgConnection::connect_with(&self.options)
+            .await
+            .map_err(|_| SmtpAuthError::Unavailable)?;
+        let rows = sqlx::query("SELECT generation_id,account_auth_version,generation_auth_version,activation_auth_version,credential_kind,credential_id,credential_auth_version,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM mailtron.identity_smtp_credentials WHERE address=$1 LIMIT $2")
+            .bind(address).bind((self.policy.max_candidates + 1) as i64)
+            .fetch_all(&mut connection).await.map_err(|_| SmtpAuthError::Unavailable)?;
+        if rows.len() > self.policy.max_candidates {
+            return Err(SmtpAuthError::LimitExceeded);
+        }
+        rows.into_iter()
+            .map(|row| {
+                if row
+                    .try_get::<bool, _>("oversized")
+                    .map_err(|_| SmtpAuthError::Unavailable)?
+                {
+                    return Err(SmtpAuthError::LimitExceeded);
+                }
+                let identity = GrantIdentity {
+                    generation_id: row
+                        .try_get("generation_id")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                    account_version: row
+                        .try_get("account_auth_version")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                    generation_version: row
+                        .try_get("generation_auth_version")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                    activation_version: row
+                        .try_get("activation_auth_version")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                };
+                if identity.generation_id <= 0
+                    || identity.account_version <= 0
+                    || identity.generation_version <= 0
+                    || identity.activation_version <= 0
+                {
+                    return Err(SmtpAuthError::Unavailable);
+                }
+                Ok(GrantCandidate {
+                    password: row
+                        .try_get::<Option<String>, _>("password")
+                        .map_err(|_| SmtpAuthError::Unavailable)?
+                        .map(Zeroizing::new),
+                    disabled: row
+                        .try_get("disabled")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                    identity,
+                    origin: origin_from_row(&row)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn recheck_origins(
+        &self,
+        address: &str,
+        identity: GrantIdentity,
+        origins: &[CredentialOrigin],
+    ) -> Result<Option<CredentialOrigin>, SmtpAuthError> {
+        let kinds: Vec<&str> = origins
+            .iter()
+            .map(|origin| match origin.source {
+                CredentialSource::Main => "main",
+                CredentialSource::Session(_) => "session",
+            })
+            .collect();
+        let ids: Vec<Option<i64>> = origins
+            .iter()
+            .map(|origin| match origin.source {
+                CredentialSource::Main => None,
+                CredentialSource::Session(id) => Some(id),
+            })
+            .collect();
+        let versions: Vec<i64> = origins.iter().map(|origin| origin.version).collect();
+        let mut connection = PgConnection::connect_with(&self.options)
+            .await
+            .map_err(|_| SmtpAuthError::Unavailable)?;
+        let row = sqlx::query("SELECT c.credential_kind,c.credential_id,c.credential_auth_version FROM mailtron.identity_smtp_credentials c JOIN unnest($6::text[],$7::bigint[],$8::bigint[]) AS proof(kind,id,version) ON c.credential_kind=proof.kind AND c.credential_id IS NOT DISTINCT FROM proof.id AND c.credential_auth_version=proof.version WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.disabled IS FALSE ORDER BY CASE c.credential_kind WHEN 'main' THEN 0 ELSE 1 END,c.credential_id ASC NULLS FIRST LIMIT 1")
+            .bind(address).bind(identity.generation_id).bind(identity.account_version)
+            .bind(identity.generation_version).bind(identity.activation_version)
+            .bind(kinds).bind(ids).bind(versions)
+            .fetch_optional(&mut connection).await.map_err(|_| SmtpAuthError::Unavailable)?;
+        row.as_ref().map(origin_from_row).transpose()
     }
     pub async fn authenticate(
         &self,
@@ -249,6 +558,27 @@ struct Candidate {
     generation_id: i64,
     user_revision: i64,
 }
+
+fn origin_from_row(row: &sqlx::postgres::PgRow) -> Result<CredentialOrigin, SmtpAuthError> {
+    let kind: String = row
+        .try_get("credential_kind")
+        .map_err(|_| SmtpAuthError::Unavailable)?;
+    let id: Option<i64> = row
+        .try_get("credential_id")
+        .map_err(|_| SmtpAuthError::Unavailable)?;
+    let source = match (kind.as_str(), id) {
+        ("main", None) => CredentialSource::Main,
+        ("session", Some(id)) => CredentialSource::Session(id),
+        _ => return Err(SmtpAuthError::Unavailable),
+    };
+    let version = row
+        .try_get("credential_auth_version")
+        .map_err(|_| SmtpAuthError::Unavailable)?;
+    if version <= 0 {
+        return Err(SmtpAuthError::Unavailable);
+    }
+    Ok(CredentialOrigin { source, version })
+}
 fn password_error(error: PasswordError) -> SmtpAuthError {
     match error {
         PasswordError::CostExceeded => SmtpAuthError::LimitExceeded,
@@ -267,17 +597,26 @@ async fn run_worker<T: Send + 'static>(
     deadline: Instant,
     task: impl FnOnce(Arc<AtomicBool>) -> Result<T, SmtpAuthError> + Send + 'static,
 ) -> Result<T, SmtpAuthError> {
+    let (value, _permit) = run_worker_retaining_permit(permit, deadline, task).await?;
+    Ok(value)
+}
+
+async fn run_worker_retaining_permit<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    deadline: Instant,
+    task: impl FnOnce(Arc<AtomicBool>) -> Result<T, SmtpAuthError> + Send + 'static,
+) -> Result<(T, OwnedSemaphorePermit), SmtpAuthError> {
     if Instant::now() >= deadline {
         return Err(SmtpAuthError::Timeout);
     }
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(cancelled.clone());
     let job = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
             return Err(SmtpAuthError::Timeout);
         }
-        task(cancelled)
+        let value = task(cancelled)?;
+        Ok((value, permit))
     });
     let result = timeout_at(deadline, job)
         .await
@@ -292,6 +631,289 @@ async fn run_worker<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn grants_are_bound_to_the_issuing_authenticator_clones() {
+        let url = "postgres://user:password@127.0.0.1:1/mailtron";
+        let issuer = SmtpAuthenticator::new(url, SmtpAuthPolicy::default()).unwrap();
+        let other = SmtpAuthenticator::new(url, SmtpAuthPolicy::default()).unwrap();
+        let grant = SmtpAuthGrant {
+            address: "synthetic@example.invalid".into(),
+            identity: GrantIdentity {
+                generation_id: 1,
+                account_version: 2,
+                generation_version: 3,
+                activation_version: 4,
+            },
+            origin: CredentialOrigin {
+                source: CredentialSource::Main,
+                version: 5,
+            },
+            issuer: issuer.issuer.clone(),
+        };
+        assert!(Arc::ptr_eq(&issuer.clone().issuer, &grant.issuer));
+        assert_eq!(other.revalidate(&grant).await, Ok(false));
+        let _held = issuer.permits.clone().acquire_many_owned(4).await.unwrap();
+        assert_eq!(
+            issuer.clone().revalidate(&grant).await,
+            Err(SmtpAuthError::Busy)
+        );
+    }
+
+    const RACE_HASH: &str = "$6$MailtronTest$CDf1EsS1JQHCMCbqPlUbCYMDvVHvCbIo02hJ7CCAeX10fLrxtIekp8Q65jIo2hNeOYHzMcjUDELXa1.Dwn8s60";
+    const RACE_PASSWORD: &[u8] = b"Mailtron-synthetic-login-42";
+
+    async fn race_sql(owner: &mut PgConnection, sql: &'static str) {
+        sqlx::raw_sql(sql)
+            .execute(owner)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "synthetic grant race SQL failed, SQLSTATE {:?}",
+                    error.as_database_error().and_then(|error| error.code())
+                )
+            });
+    }
+
+    async fn race_main(owner: &mut PgConnection) {
+        sqlx::query(
+            "UPDATE mailtron.identity_users SET password=$1 WHERE address='race@example.invalid'",
+        )
+        .bind(RACE_HASH)
+        .execute(owner)
+        .await
+        .expect("synthetic race password restore");
+    }
+
+    async fn paused_grant(
+        auth: &SmtpAuthenticator,
+    ) -> (
+        tokio::task::JoinHandle<Result<Option<SmtpAuthGrant>, SmtpAuthError>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let auth = auth.clone();
+        let request = tokio::spawn(async move {
+            auth.authenticate_grant_inner("race@example.invalid", RACE_PASSWORD, async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            })
+            .await
+        });
+        timeout_at(Instant::now() + Duration::from_secs(3), entered_rx)
+            .await
+            .expect("synthetic posthash barrier timeout")
+            .expect("synthetic posthash barrier closed");
+        (request, release_tx)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scripts/test-identity-import.ps1 -Contract smtp-grant-race and disposable PostgreSQL"]
+    async fn grant_post_hash_postgres_contract() {
+        let url =
+            std::env::var("MAILTRON_TEST_MIGRATOR_URL").expect("isolated grant migrator required");
+        crate::migration::run(&url)
+            .await
+            .expect("isolated grant migrations");
+        let options = url
+            .parse::<PgConnectOptions>()
+            .expect("isolated grant URL")
+            .options([("statement_timeout", "5000")])
+            .disable_statement_logging();
+        let mut owner = PgConnection::connect_with(&options)
+            .await
+            .expect("isolated grant owner connection");
+        race_sql(&mut owner, "INSERT INTO mailtron.identity_imports(source_key,codec_version,descriptor,fingerprint,table_count,row_count) VALUES('smtp-grant-race',1,decode('00','hex'),decode(repeat('00',32),'hex'),1,3); INSERT INTO mailtron.identity_import_rows(import_id,table_ordinal,ordinal,payload) SELECT i.id,0,n,decode('00','hex') FROM mailtron.identity_imports i CROSS JOIN generate_series(0,2) n WHERE i.source_key='smtp-grant-race'; INSERT INTO mailtron.identity_generations(import_id,mapping,projection_version,domain_count,user_count,status) SELECT id,decode('00','hex'),1,0,1,'active' FROM mailtron.identity_imports WHERE source_key='smtp-grant-race'; INSERT INTO mailtron.identity_users(generation_id,import_id,source_table_ordinal,source_row_ordinal,address,username,password,home,uid,disabled) SELECT id,import_id,0,0,'race@example.invalid','race','pending','/synthetic',10001,false FROM mailtron.identity_generations; INSERT INTO mailtron.identity_webauthn_projections(generation_id,mapping,credential_count) SELECT id,decode('00','hex'),2 FROM mailtron.identity_generations; INSERT INTO mailtron.identity_webauthn(generation_id,import_id,source_table_ordinal,source_row_ordinal,id,box_address,credential_id,public_key,sign_count,session_password_expires_legacy,created_legacy) SELECT g.id,g.import_id,0,n,n+10,'race@example.invalid','synthetic-'||n,'synthetic-key',0,'2099-01-01 00:00:00','2000-01-01 00:00:00' FROM mailtron.identity_generations g CROSS JOIN generate_series(1,2) n; UPDATE mailtron.identity_activation SET generation_id=(SELECT id FROM mailtron.identity_generations)").await;
+        race_main(&mut owner).await;
+        sqlx::query("UPDATE mailtron.identity_webauthn SET session_password=$1")
+            .bind(RACE_HASH)
+            .execute(&mut owner)
+            .await
+            .expect("synthetic duplicate session hashes");
+        let app_url = std::env::var("MAILTRON_TEST_APP_URL").expect("isolated grant app required");
+        let auth = SmtpAuthenticator::new(
+            &app_url,
+            SmtpAuthPolicy {
+                max_inflight: 1,
+                // Main and two sessions have one identical 5000-round hash. They
+                // must share CPU cost without losing any of their source handles.
+                max_rounds_total: 5000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let existing = auth
+            .authenticate_grant("race@example.invalid", RACE_PASSWORD)
+            .await
+            .unwrap()
+            .expect("synthetic baseline grant");
+        let (request, release) = paused_grant(&auth).await;
+        assert!(matches!(
+            auth.authenticate_grant("race@example.invalid", RACE_PASSWORD)
+                .await,
+            Err(SmtpAuthError::Busy)
+        ));
+        assert_eq!(
+            auth.clone().revalidate(&existing).await,
+            Err(SmtpAuthError::Busy)
+        );
+        race_sql(&mut owner, "UPDATE mailtron.identity_users SET password='revoked' WHERE address='race@example.invalid'").await;
+        release.send(()).unwrap();
+        let selected = request
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("verified surviving session required");
+        assert_eq!(auth.revalidate(&selected).await, Ok(true));
+        race_sql(
+            &mut owner,
+            "UPDATE mailtron.identity_webauthn SET session_password=NULL WHERE id=11",
+        )
+        .await;
+        assert_eq!(
+            auth.revalidate(&selected).await,
+            Ok(false),
+            "issued proof must bind ID11, not silently switch to ID12"
+        );
+
+        // A source added only after hashing must not inherit an old verification.
+        race_main(&mut owner).await;
+        race_sql(
+            &mut owner,
+            "UPDATE mailtron.identity_webauthn SET session_password=NULL",
+        )
+        .await;
+        let (request, release) = paused_grant(&auth).await;
+        race_sql(&mut owner, "UPDATE mailtron.identity_users SET password='revoked' WHERE address='race@example.invalid'").await;
+        sqlx::query("UPDATE mailtron.identity_webauthn SET session_password=$1 WHERE id=12")
+            .bind(RACE_HASH)
+            .execute(&mut owner)
+            .await
+            .expect("synthetic newly added credential");
+        release.send(()).unwrap();
+        assert!(
+            request.await.unwrap().unwrap().is_none(),
+            "unverified new source inherited a grant"
+        );
+
+        // The query after the worker must actually execute and fail closed.
+        race_main(&mut owner).await;
+        race_sql(
+            &mut owner,
+            "UPDATE mailtron.identity_webauthn SET session_password=NULL",
+        )
+        .await;
+        let (request, release) = paused_grant(&auth).await;
+        race_sql(
+            &mut owner,
+            "REVOKE SELECT ON mailtron.identity_smtp_credentials FROM mailtron_app",
+        )
+        .await;
+        release.send(()).unwrap();
+        let result = request.await.unwrap();
+        race_sql(
+            &mut owner,
+            "GRANT SELECT ON mailtron.identity_smtp_credentials TO mailtron_app",
+        )
+        .await;
+        assert!(
+            matches!(result, Err(SmtpAuthError::Unavailable)),
+            "failed fresh recheck produced an authentication result"
+        );
+
+        // Unsupported alternatives remain errors when every known proof is
+        // invalidated, even if that known password matched before the barrier.
+        race_sql(
+            &mut owner,
+            "UPDATE mailtron.identity_webauthn SET session_password='unsupported' WHERE id=12",
+        )
+        .await;
+        let (request, release) = paused_grant(&auth).await;
+        race_sql(&mut owner, "UPDATE mailtron.identity_users SET password='revoked' WHERE address='race@example.invalid'").await;
+        release.send(()).unwrap();
+        assert!(matches!(
+            request.await.unwrap(),
+            Err(SmtpAuthError::UnsupportedCredential)
+        ));
+
+        race_main(&mut owner).await;
+        race_sql(
+            &mut owner,
+            "UPDATE mailtron.identity_webauthn SET session_password=NULL",
+        )
+        .await;
+        let (request, _release) = paused_grant(&auth).await;
+        request.abort();
+        assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+        let _released = auth
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .expect("cancelled posthash request leaked capacity");
+        drop(_released);
+
+        // Raw-origin limits apply before hash deduplication: three identical
+        // hashes still describe three independently revocable credentials.
+        sqlx::query("UPDATE mailtron.identity_webauthn SET session_password=$1")
+            .bind(RACE_HASH)
+            .execute(&mut owner)
+            .await
+            .expect("synthetic raw-origin limit fixture");
+        let limited = SmtpAuthenticator::new(
+            &app_url,
+            SmtpAuthPolicy {
+                max_candidates: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            limited
+                .authenticate_grant("race@example.invalid", RACE_PASSWORD)
+                .await,
+            Err(SmtpAuthError::LimitExceeded)
+        ));
+
+        race_sql(&mut owner, "UPDATE mailtron.identity_users SET password=repeat('x',1025) WHERE address='race@example.invalid'").await;
+        assert!(matches!(
+            auth.authenticate_grant("race@example.invalid", RACE_PASSWORD)
+                .await,
+            Err(SmtpAuthError::LimitExceeded)
+        ));
+        race_main(&mut owner).await;
+
+        // The original authentication deadline also bounds the post-hash
+        // phase. The flag distinguishes this from timeout during DB lookup or
+        // hashing, and capacity must be released after the timed-out phase.
+        let deadline_auth = SmtpAuthenticator::new(
+            &app_url,
+            SmtpAuthPolicy {
+                max_inflight: 1,
+                total_timeout: Duration::from_secs(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let observed = entered.clone();
+        let result = deadline_auth
+            .authenticate_grant_inner("race@example.invalid", RACE_PASSWORD, async move {
+                observed.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(1050)).await;
+            })
+            .await;
+        assert!(
+            entered.load(Ordering::Acquire),
+            "deadline test did not reach post-hash phase"
+        );
+        assert!(matches!(result, Err(SmtpAuthError::Timeout)));
+        let _released_after_timeout = deadline_auth
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .expect("posthash timeout leaked capacity");
+    }
     #[tokio::test]
     async fn clones_share_busy_budget_before_any_database_connection() {
         let auth = SmtpAuthenticator::new(
@@ -341,7 +963,7 @@ mod tests {
             assert_eq!(request.await.unwrap(), Err(SmtpAuthError::Timeout));
         } else {
             request.abort();
-            assert!(request.await.unwrap_err().is_cancelled());
+            assert!(matches!(request.await, Err(error) if error.is_cancelled()));
         }
         assert!(
             semaphore.clone().try_acquire_owned().is_err(),
