@@ -4,6 +4,8 @@
 !Cargo.lock
 !crates/
 !crates/**
+!codec/
+!codec/**
 !LICENSES/
 !LICENSES/Unicode-3.0.txt
 !LICENSES/ada-MIT.txt
