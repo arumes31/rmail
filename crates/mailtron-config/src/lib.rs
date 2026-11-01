@@ -13,10 +13,30 @@ pub struct Config {
     pub health_bind: SocketAddr,
     pub submission_bind: Option<SocketAddr>,
     pub smtps_bind: Option<SocketAddr>,
+    pub smtp_input: Option<SmtpInputProfile>,
     pub database_url: String,
     pub tls: Option<TlsFiles>,
     pub npm_sync: Option<NpmSync>,
     pub tls_reload_interval_secs: u64,
+}
+
+/// Explicit parser configuration, independent of AUTH, relay or queue rights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtpAddressProfile {
+    Strict,
+    Postel,
+}
+
+/// Operator-selected input settings; none are inferred from Legacy defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmtpInputProfile {
+    /// Already resolved strictness, not a relaying decision derived from AUTH.
+    pub rfc1869_strict: bool,
+    pub address_profile: SmtpAddressProfile,
+    /// Zero explicitly disables the message-size comparison.
+    pub max_message_bytes: u64,
+    /// Full command-line budget including the terminating CRLF.
+    pub max_command_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +73,7 @@ impl fmt::Debug for Config {
             .field("health_bind", &self.health_bind)
             .field("submission_bind", &self.submission_bind)
             .field("smtps_bind", &self.smtps_bind)
+            .field("smtp_input", &self.smtp_input)
             .field("database_url", &"[REDACTED]")
             .field("tls", &self.tls)
             .field("npm_sync", &self.npm_sync)
@@ -66,7 +87,7 @@ impl Config {
         Self::from_os_lookup(|key| std::env::var_os(key))
     }
 
-    /// Reject invalid Unicode in every consumed setting. Unused NPM settings stay unread.
+    /// Reject invalid Unicode in every consumed setting. Disabled optional settings stay unread.
     pub fn from_os_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, ConfigError> {
         let invalid_unicode = Cell::new(false);
         let parsed = Self::from_lookup(|key| {
@@ -121,6 +142,7 @@ impl Config {
         }
         let submission_bind = optional_bind(&lookup, "SUBMISSION_BIND")?;
         let smtps_bind = optional_bind(&lookup, "SMTPS_BIND")?;
+        let smtp_input = smtp_input_profile(&lookup)?;
         let cert = optional_path(&lookup, "TLS_CERT_FILE")?;
         let key = optional_path(&lookup, "TLS_KEY_FILE")?;
         let chain = optional_path(&lookup, "TLS_CHAIN_FILE")?;
@@ -239,6 +261,7 @@ impl Config {
             health_bind,
             submission_bind,
             smtps_bind,
+            smtp_input,
             database_url,
             tls,
             npm_sync,
@@ -249,6 +272,74 @@ impl Config {
 
 fn error(field: &'static str, reason: &'static str) -> ConfigError {
     ConfigError { field, reason }
+}
+
+fn smtp_input_profile(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<SmtpInputProfile>, ConfigError> {
+    match lookup("SMTP_INPUT_PROFILE").as_deref() {
+        None => return Ok(None),
+        Some("haraka-3.3.5") => {}
+        Some(_) => {
+            return Err(error(
+                "SMTP_INPUT_PROFILE",
+                "must be haraka-3.3.5 when configured",
+            ));
+        }
+    }
+    let rfc1869_strict = match lookup("SMTP_RFC1869_STRICT").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => {
+            return Err(error(
+                "SMTP_RFC1869_STRICT",
+                "must be explicitly true or false",
+            ));
+        }
+    };
+    let address_profile = match lookup("SMTP_ADDRESS_PROFILE").as_deref() {
+        Some("strict") => SmtpAddressProfile::Strict,
+        Some("postel") => SmtpAddressProfile::Postel,
+        _ => {
+            return Err(error(
+                "SMTP_ADDRESS_PROFILE",
+                "must be explicitly strict or postel",
+            ));
+        }
+    };
+    let max_message_bytes =
+        canonical_unsigned(lookup, "SMTP_MAX_MESSAGE_BYTES", 0, 9_007_199_254_740_991)?;
+    let max_command_bytes = canonical_unsigned(lookup, "SMTP_COMMAND_LINE_BYTES", 2, 65_536)?;
+    Ok(Some(SmtpInputProfile {
+        rfc1869_strict,
+        address_profile,
+        max_message_bytes,
+        // The validated upper bound fits usize even on 32-bit targets.
+        max_command_bytes: max_command_bytes as usize,
+    }))
+}
+
+fn canonical_unsigned(
+    lookup: &impl Fn(&str) -> Option<String>,
+    field: &'static str,
+    minimum: u64,
+    maximum: u64,
+) -> Result<u64, ConfigError> {
+    const REASON: &str = "must be canonical unsigned decimal within the documented bounds";
+    let value = lookup(field).ok_or_else(|| error(field, REASON))?;
+    // Bound input before the decimal parser or byte scan. These configured
+    // maxima are metadata, not values copied from the environment.
+    if value.is_empty()
+        || value.len() > maximum.to_string().len()
+        || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(error(field, REASON));
+    }
+    match value.parse::<u64>() {
+        Ok(number) if (minimum..=maximum).contains(&number) => Ok(number),
+        _ => Err(error(field, REASON)),
+    }
 }
 
 fn optional_bind(
