@@ -9,6 +9,7 @@
 !LICENSES/ada-MIT.txt
 !LICENSES/haraka-email-address-MIT.txt
 !LICENSES/haraka-utils-MIT.txt
+!LICENSES/haraka-MIT.txt
 crates/**/target
 crates/**/target/**
 crates/**/.env

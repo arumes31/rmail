@@ -15,6 +15,7 @@ pub mod redirect_membership;
 pub mod sender_normalization;
 pub mod sender_policy;
 pub mod smtp_auth;
+pub mod smtp_input;
 pub mod smtp_path_command;
 pub mod submission;
 pub mod tls_server;
