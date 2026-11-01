@@ -7,6 +7,7 @@ pub mod identity_import;
 pub mod identity_projection;
 pub mod migration;
 mod password_verify;
+pub mod sender_policy;
 pub mod smtp_auth;
 pub mod submission;
 pub mod tls_server;
