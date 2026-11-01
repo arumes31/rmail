@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
 
+mod ecma_string;
 pub mod envelope_address;
 mod envelope_idna;
 pub mod header_address;
@@ -14,6 +15,7 @@ pub mod redirect_membership;
 pub mod sender_normalization;
 pub mod sender_policy;
 pub mod smtp_auth;
+pub mod smtp_path_command;
 pub mod submission;
 pub mod tls_server;
 pub mod webauthn_projection;
