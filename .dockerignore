@@ -4,6 +4,10 @@
 !Cargo.lock
 !crates/
 !crates/**
+!LICENSES/
+!LICENSES/Unicode-3.0.txt
+!LICENSES/ada-MIT.txt
+!LICENSES/haraka-email-address-MIT.txt
 crates/**/target
 crates/**/target/**
 crates/**/.env

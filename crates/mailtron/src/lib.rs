@@ -5,6 +5,7 @@ use std::time::Duration;
 
 pub mod envelope_address;
 mod envelope_idna;
+pub mod header_address;
 pub mod identity_import;
 pub mod identity_projection;
 pub mod migration;

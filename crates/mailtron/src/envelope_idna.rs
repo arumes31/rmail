@@ -15,33 +15,76 @@ use idna_adapter::Adapter;
 
 const MAX_DOMAIN_BYTES: usize = 255;
 const MAX_MAPPED_BYTES: usize = 16_384;
+const ADA_MAX_DOMAIN_INPUT_BYTES: usize = 16_384;
+const HEADER_MAX_MAPPED_BYTES: usize = 1_048_576;
 const MAX_LABEL_SCALARS: usize = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DomainConversionError {
+    InvalidIdn,
+    LimitExceeded,
+}
 
 /// Requires an already grammar-checked, non-ASCII mail domain (not a literal).
 /// ASCII mail domains must retain the parser's separate IDNA bypass.
 pub(super) fn to_ascii(domain: &str) -> Option<String> {
-    if domain.is_empty() || domain.is_ascii() || domain.len() > MAX_DOMAIN_BYTES {
+    if domain.len() > MAX_DOMAIN_BYTES {
         return None;
     }
+    // Preserve the existing Envelope profile's input and output limits. The
+    // header caller instead supplies the shared field's finite work budget.
+    let mut work = usize::MAX;
+    convert(domain, MAX_MAPPED_BYTES, &mut work).ok()
+}
+
+/// Header domain conversion after its own grammar/63-byte raw-label checks.
+///
+/// There is no Envelope Domain255 gate here. Ada's 16384-byte non-ASCII input
+/// cap remains a reference error; mapping/output/work ceilings are resource
+/// errors. ASCII domains and literals must use the header caller's bypass.
+pub(super) fn to_ascii_header(
+    domain: &str,
+    remaining_work: &mut usize,
+) -> Result<String, DomainConversionError> {
+    convert(domain, HEADER_MAX_MAPPED_BYTES, remaining_work)
+}
+
+fn convert(
+    domain: &str,
+    max_mapped_bytes: usize,
+    remaining_work: &mut usize,
+) -> Result<String, DomainConversionError> {
+    use DomainConversionError::{InvalidIdn, LimitExceeded};
+    if domain.is_empty() || domain.is_ascii() || domain.len() > ADA_MAX_DOMAIN_INPUT_BYTES {
+        return Err(InvalidIdn);
+    }
+    // Charge before asking the normalizer to scan/allocate. Charge generated
+    // bytes as well, so expansions and repeated calls share the caller's budget.
+    charge(remaining_work, domain.len() * 8)?;
     let adapter = Adapter::new();
     let mut mapped = String::new();
     for ch in adapter.map_normalize(domain.chars()) {
-        if ch == '\u{fffd}' || mapped.len() + ch.len_utf8() > MAX_MAPPED_BYTES {
-            return None;
+        if ch == '\u{fffd}' {
+            return Err(InvalidIdn);
         }
+        if ch.len_utf8() > max_mapped_bytes - mapped.len() {
+            return Err(LimitExceeded);
+        }
+        charge(remaining_work, ch.len_utf8())?;
         mapped.push(ch);
     }
     let mut output = String::new();
     for (index, label) in mapped.split('.').enumerate() {
+        charge(remaining_work, label.len() + 1)?;
         if index != 0 {
-            append(&mut output, ".")?;
+            append(&mut output, ".", max_mapped_bytes, remaining_work)?;
         }
         if label.is_empty() {
             continue;
         }
         if let Some(encoded) = label.strip_prefix("xn--") {
             if !label.is_ascii() {
-                return None;
+                return Err(InvalidIdn);
             }
             // Ada removes the last delimiter even when it is the first byte;
             // the public Rust codec intentionally treats that case differently.
@@ -50,10 +93,16 @@ pub(super) fn to_ascii(domain: &str) -> Option<String> {
             } else {
                 encoded
             };
-            let decoded = idna::punycode::decode_to_string(encoded)?;
-            if decoded.is_ascii() || decoded.starts_with("xn--") {
-                return None;
+            if encoded.len() > MAX_LABEL_SCALARS {
+                return Err(LimitExceeded);
             }
+            charge_codec(remaining_work, encoded.len())?;
+            let decoded = idna::punycode::decode_to_string(encoded).ok_or(InvalidIdn)?;
+            if decoded.is_ascii() || decoded.starts_with("xn--") {
+                return Err(InvalidIdn);
+            }
+            charge_validation(&decoded, remaining_work)?;
+            charge(remaining_work, decoded.len() * 16)?;
             // An ACE label must already be mapping- and NFC-stable. Ignored
             // characters become replacement characters during this check.
             if adapter
@@ -64,41 +113,80 @@ pub(super) fn to_ascii(domain: &str) -> Option<String> {
                     .eq(decoded.chars())
                 || !label_valid(&decoded)
             {
-                return None;
+                return Err(InvalidIdn);
             }
-            append(&mut output, label)?;
+            append(&mut output, label, max_mapped_bytes, remaining_work)?;
         } else if label.is_ascii() {
             // Ada's mapped-ASCII branch bypasses Unicode label validation.
-            append(&mut output, label)?;
+            append(&mut output, label, max_mapped_bytes, remaining_work)?;
         } else {
+            let scalar_count = charge_validation(label, remaining_work)?;
             if !label_valid(label) {
-                return None;
+                return Err(InvalidIdn);
             }
-            append(&mut output, "xn--")?;
-            append(&mut output, &idna::punycode::encode_str(label)?)?;
+            charge_codec(remaining_work, scalar_count)?;
+            let encoded = idna::punycode::encode_str(label).ok_or(InvalidIdn)?;
+            append(&mut output, "xn--", max_mapped_bytes, remaining_work)?;
+            append(&mut output, &encoded, max_mapped_bytes, remaining_work)?;
         }
     }
+    charge(remaining_work, output.len() * 2)?;
     if output.is_empty() || output.bytes().any(forbidden) {
-        return None;
+        return Err(InvalidIdn);
     }
     if ends_in_number(&output) {
         // Applying Rust URL/IDNA to every ACE domain would revalidate and reject
         // the Ada compatibility cases above. Use it solely for numeric hosts.
-        match url::Host::parse(&output).ok()? {
-            url::Host::Ipv4(address) => Some(address.to_string()),
-            _ => None,
+        charge(remaining_work, output.len() * 4)?;
+        match url::Host::parse(&output).map_err(|_| InvalidIdn)? {
+            url::Host::Ipv4(address) => Ok(address.to_string()),
+            _ => Err(InvalidIdn),
         }
     } else {
-        Some(output)
+        Ok(output)
     }
 }
 
-fn append(output: &mut String, value: &str) -> Option<()> {
-    if value.len() > MAX_MAPPED_BYTES - output.len() {
-        return None;
+fn append(
+    output: &mut String,
+    value: &str,
+    max_bytes: usize,
+    remaining_work: &mut usize,
+) -> Result<(), DomainConversionError> {
+    if value.len() > max_bytes - output.len() {
+        return Err(DomainConversionError::LimitExceeded);
     }
+    charge(remaining_work, value.len())?;
     output.push_str(value);
-    Some(())
+    Ok(())
+}
+
+fn charge(remaining: &mut usize, amount: usize) -> Result<(), DomainConversionError> {
+    match remaining.checked_sub(amount) {
+        Some(next) => {
+            *remaining = next;
+            Ok(())
+        }
+        None => {
+            *remaining = 0;
+            Err(DomainConversionError::LimitExceeded)
+        }
+    }
+}
+
+fn charge_validation(label: &str, remaining: &mut usize) -> Result<usize, DomainConversionError> {
+    charge(remaining, label.len() * 32)?;
+    let count = label.chars().count();
+    if count > MAX_LABEL_SCALARS {
+        return Err(DomainConversionError::LimitExceeded);
+    }
+    Ok(count)
+}
+
+fn charge_codec(remaining: &mut usize, scalars: usize) -> Result<(), DomainConversionError> {
+    // Both codecs can scan/insert quadratically. This is charged before their
+    // allocation and processing, after the explicit 1024-scalar bound.
+    charge(remaining, scalars * scalars + scalars * 8)
 }
 
 fn forbidden(byte: u8) -> bool {

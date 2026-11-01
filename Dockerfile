@@ -21,6 +21,7 @@ LABEL org.opencontainers.image.title="Mailtron" \
       org.opencontainers.image.description="Rust mail server foundation; incomplete the legacy server replacement"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /build/target/release/mailtron /usr/local/bin/mailtron
+COPY LICENSES/ /usr/share/doc/mailtron/licenses/
 RUN groupadd --gid 10001 mailtron \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data --shell /usr/sbin/nologin mailtron \
     && mkdir /data \

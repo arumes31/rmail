@@ -351,7 +351,7 @@ fn valid_ipv4(body: &str) -> bool {
         })
 }
 
-fn valid_literal(body: &str, profile: EnvelopeProfile) -> bool {
+pub(crate) fn valid_literal(body: &str, profile: EnvelopeProfile) -> bool {
     if valid_ipv4(body) {
         return true;
     }
