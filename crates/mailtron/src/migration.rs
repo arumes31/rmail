@@ -69,6 +69,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0008_sender_context.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            9,
+            "SMTP sender policy settings and alias context".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0009_sender_policy.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");

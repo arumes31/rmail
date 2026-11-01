@@ -1,5 +1,6 @@
 //! SMTP password proof is distinct from permission to relay or send as an address.
 use crate::password_verify::{PasswordError, prepare_sha512};
+use crate::redirect_membership::MatchProfile;
 use sqlx::{ConnectOptions, Connection, PgConnection, Row, postgres::PgConnectOptions};
 use std::{
     future::Future,
@@ -90,6 +91,69 @@ impl SenderContext {
 
     pub fn user_revision(&self) -> i64 {
         self.user_revision
+    }
+}
+
+/// Explicit imported policy metadata from the same snapshot as a grant check.
+/// This does not implement the named address-normalization profile or grant
+/// permission to send. Missing configuration is represented by absent settings,
+/// never by an implicitly selected enabled value or comparison profile.
+pub struct SenderPolicySettings {
+    enabled: bool,
+    alias_profile: MatchProfile,
+    address_profile: String,
+    source_key: String,
+    version: i64,
+}
+
+impl SenderPolicySettings {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn alias_profile(&self) -> MatchProfile {
+        self.alias_profile
+    }
+
+    pub fn address_profile(&self) -> &str {
+        &self.address_profile
+    }
+
+    pub fn source_key(&self) -> &str {
+        &self.source_key
+    }
+
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+}
+
+/// Current account, optional explicit policy, and one exact alias candidate.
+/// Private fields prevent caller construction, but this remains a read snapshot,
+/// not an authentication proof, normalized sender input, or queue authorization.
+/// Alias status, membership and the sender-policy decision are not evaluated here.
+pub struct SenderPolicyContext {
+    account: SenderContext,
+    settings: Option<SenderPolicySettings>,
+    alias_address: Option<String>,
+    alias_redirect: Option<String>,
+}
+
+impl SenderPolicyContext {
+    pub fn account(&self) -> &SenderContext {
+        &self.account
+    }
+
+    pub fn settings(&self) -> Option<&SenderPolicySettings> {
+        self.settings.as_ref()
+    }
+
+    pub fn alias_address(&self) -> Option<&str> {
+        self.alias_address.as_deref()
+    }
+
+    pub fn alias_redirect(&self) -> Option<&str> {
+        self.alias_redirect.as_deref()
     }
 }
 
@@ -417,6 +481,140 @@ impl SmtpAuthenticator {
                     .map_err(|_| SmtpAuthError::Unavailable)?,
                 user_revision: row
                     .try_get("user_revision")
+                    .map_err(|_| SmtpAuthError::Unavailable)?,
+            }))
+        })
+        .await
+        .map_err(|_| SmtpAuthError::Timeout)??;
+        if Instant::now() >= deadline {
+            return Err(SmtpAuthError::Timeout);
+        }
+        Ok(result)
+    }
+
+    /// Read grant-bound account, global policy and an exact direct-alias
+    /// candidate in one fresh SQL snapshot. A missing policy is not a default;
+    /// callers must not interpret the context as an effective sender decision.
+    /// No normalization, recursive routing or policy/queue commit locks occur.
+    pub async fn read_sender_policy_context(
+        &self,
+        grant: &SmtpAuthGrant,
+        candidate: Option<&str>,
+    ) -> Result<Option<SenderPolicyContext>, SmtpAuthError> {
+        if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
+            return Ok(None);
+        }
+        if candidate.is_some_and(|address| {
+            address.is_empty()
+                || address.len() > 320
+                || address.bytes().any(|byte| byte.is_ascii_control())
+        }) {
+            return Err(SmtpAuthError::InvalidInput);
+        }
+        let deadline = Instant::now() + self.policy.total_timeout;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        let (kind, id) = match grant.origin.source {
+            CredentialSource::Main => ("main", None),
+            CredentialSource::Session(id) => ("session", Some(id)),
+        };
+        let result = timeout_at(deadline, async {
+            let mut connection = PgConnection::connect_with(&self.options)
+                .await
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            // Both optional joins preserve a valid grant when no policy or alias
+            // exists. Password material is not selected. Field caps are applied
+            // before transfer so oversized data cannot become a truncated match.
+            let row = sqlx::query("SELECT a.address,a.disabled,a.strict_from_disabled,a.user_revision,CASE WHEN octet_length(a.domain_name)<=1024 THEN a.domain_name ELSE NULL END AS domain_name,coalesce(octet_length(a.domain_name)>1024,false) AS domain_oversized,p.enabled AS policy_enabled,p.alias_profile AS policy_alias_profile,p.address_profile AS policy_address_profile,p.source_key AS policy_source_key,p.policy_version,r.address AS alias_address,CASE WHEN octet_length(r.redirect_to_legacy)<=65536 THEN r.redirect_to_legacy ELSE NULL END AS alias_redirect,coalesce(octet_length(r.redirect_to_legacy)>65536,false) AS redirect_oversized FROM mailtron.identity_smtp_credentials c JOIN mailtron.identity_sender_accounts a ON a.address=c.address AND a.generation_id=c.generation_id AND a.account_auth_version=c.account_auth_version AND a.generation_auth_version=c.generation_auth_version AND a.activation_auth_version=c.activation_auth_version LEFT JOIN mailtron.smtp_sender_policy_settings p ON true LEFT JOIN mailtron.identity_sender_aliases r ON r.generation_id=c.generation_id AND r.address=$9 WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.credential_kind=$6 AND c.credential_id IS NOT DISTINCT FROM $7 AND c.credential_auth_version=$8 AND c.disabled IS FALSE AND a.disabled IS FALSE LIMIT 1")
+                .bind(&grant.address)
+                .bind(grant.identity.generation_id)
+                .bind(grant.identity.account_version)
+                .bind(grant.identity.generation_version)
+                .bind(grant.identity.activation_version)
+                .bind(kind)
+                .bind(id)
+                .bind(grant.origin.version)
+                .bind(candidate)
+                .fetch_optional(&mut connection)
+                .await
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let domain_oversized: bool = row
+                .try_get("domain_oversized")
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            let redirect_oversized: bool = row
+                .try_get("redirect_oversized")
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            if domain_oversized || redirect_oversized {
+                return Err(SmtpAuthError::LimitExceeded);
+            }
+            let enabled: Option<bool> = row
+                .try_get("policy_enabled")
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            let alias_profile: Option<String> = row
+                .try_get("policy_alias_profile")
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            let address_profile: Option<String> = row
+                .try_get("policy_address_profile")
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            let source_key: Option<String> = row
+                .try_get("policy_source_key")
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            let version: Option<i64> = row
+                .try_get("policy_version")
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            let settings = match (enabled, alias_profile, address_profile, source_key, version) {
+                (None, None, None, None, None) => None,
+                (Some(enabled), Some(alias), Some(address), Some(source), Some(version))
+                    if version > 0
+                        && address == "HarakaJavascriptV1"
+                        && !source.is_empty()
+                        && source.len() <= 256 =>
+                {
+                    let alias_profile = match alias.as_str() {
+                        "LegacySqliteLikeV1" => MatchProfile::LegacySqliteLike,
+                        "LiteralListV1" => MatchProfile::Literal,
+                        _ => return Err(SmtpAuthError::Unavailable),
+                    };
+                    Some(SenderPolicySettings {
+                        enabled,
+                        alias_profile,
+                        address_profile: address,
+                        source_key: source,
+                        version,
+                    })
+                }
+                _ => return Err(SmtpAuthError::Unavailable),
+            };
+            Ok(Some(SenderPolicyContext {
+                account: SenderContext {
+                    address: row
+                        .try_get("address")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                    disabled: row
+                        .try_get("disabled")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                    strict_from_disabled: row
+                        .try_get("strict_from_disabled")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                    domain_name: row
+                        .try_get("domain_name")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                    user_revision: row
+                        .try_get("user_revision")
+                        .map_err(|_| SmtpAuthError::Unavailable)?,
+                },
+                settings,
+                alias_address: row
+                    .try_get("alias_address")
+                    .map_err(|_| SmtpAuthError::Unavailable)?,
+                alias_redirect: row
+                    .try_get("alias_redirect")
                     .map_err(|_| SmtpAuthError::Unavailable)?,
             }))
         })
@@ -763,6 +961,10 @@ mod tests {
         assert!(Arc::ptr_eq(&issuer.clone().issuer, &grant.issuer));
         assert_eq!(other.revalidate(&grant).await, Ok(false));
         assert!(matches!(other.read_sender_context(&grant).await, Ok(None)));
+        assert!(matches!(
+            other.read_sender_policy_context(&grant, None).await,
+            Ok(None)
+        ));
         let _held = issuer.permits.clone().acquire_many_owned(4).await.unwrap();
         assert_eq!(
             issuer.clone().revalidate(&grant).await,
@@ -770,6 +972,13 @@ mod tests {
         );
         assert!(matches!(
             issuer.clone().read_sender_context(&grant).await,
+            Err(SmtpAuthError::Busy)
+        ));
+        assert!(matches!(
+            issuer
+                .clone()
+                .read_sender_policy_context(&grant, None)
+                .await,
             Err(SmtpAuthError::Busy)
         ));
     }

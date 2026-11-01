@@ -178,6 +178,16 @@ try {
     $senderRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=7 FROM mailtron._sqlx_migrations WHERE success) AND NOT EXISTS(SELECT 1 FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2,3,4,5,6,7)) AND has_table_privilege('mailtron_app','mailtron.identity_smtp_credentials','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
     if ($senderRollback -ne 't') { throw 'Sender-context migration failure altered prior ledger or rights.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_sender_accounts' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.smtp_sender_policy_version_seq (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $policyRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=8 FROM mailtron._sqlx_migrations WHERE success) AND NOT EXISTS(SELECT 1 FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2,3,4,5,6,7,8)) AND to_regclass('mailtron.smtp_sender_policy') IS NULL AND has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','SELECT')"
+    if ($policyRollback -ne 't') { throw 'Early sender-policy migration failure altered prior objects/history.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.smtp_sender_policy_version_seq' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.identity_sender_aliases (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $latePolicyRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.smtp_sender_policy') IS NULL AND to_regclass('mailtron.smtp_sender_policy_version_seq') IS NULL AND to_regclass('mailtron.smtp_sender_policy_settings') IS NULL AND to_regprocedure('mailtron.smtp_sender_policy_version()') IS NULL AND (SELECT count(*)=8 FROM mailtron._sqlx_migrations WHERE success) AND NOT has_table_privilege('mailtron_app','mailtron.identity_sender_aliases','SELECT')"
+    if ($latePolicyRollback -ne 't') { throw 'Late sender-policy migration failure left partial objects.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_sender_aliases' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -266,7 +276,20 @@ try {
     }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '8') { throw 'Migration is not idempotent.' }
+    if ($applied -ne '9') { throw 'Migration is not idempotent.' }
+    if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.smtp_sender_policy_settings') -ne '0') { throw 'Migration invented effective sender policy.' }
+    if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.identity_sender_aliases') -ne '0') { throw 'Inactive alias rows exposed.' }
+    foreach ($view in @('smtp_sender_policy_settings','identity_sender_aliases')) {
+        Invoke-LabSql 'mailtron_dovecot' ('SELECT * FROM mailtron.'+$view) -ShouldFail
+        $rights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT has_table_privilege('mailtron_app','mailtron."+$view+"','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron."+$view+"','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')")
+        if ($rights -ne 't') { throw 'Sender policy view must be app-read-only.' }
+    }
+    foreach ($role in @('mailtron_app','mailtron_dovecot')) {
+        Invoke-LabSql $role 'SELECT * FROM mailtron.smtp_sender_policy' -ShouldFail
+        Invoke-LabSql $role "SELECT nextval('mailtron.smtp_sender_policy_version_seq')" -ShouldFail
+        $policyRights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT NOT has_function_privilege('"+$role+"','mailtron.smtp_sender_policy_version()','EXECUTE')")
+        if ($policyRights -ne 't') { throw 'Policy trigger function is not private.' }
+    }
     if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.identity_sender_accounts') -ne '0') { throw 'Inactive sender accounts exposed.' }
     Invoke-LabSql 'mailtron_dovecot' 'SELECT * FROM mailtron.identity_sender_accounts' -ShouldFail
     $senderRights = Invoke-LabSql 'mailtron_bootstrap' "SELECT has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND NOT has_table_privilege('mailtron_dovecot','mailtron.identity_sender_accounts','SELECT')"

@@ -9,6 +9,8 @@ mod credential_projection_probe;
 mod fixture;
 #[path = "support/sender_context_probe.rs"]
 mod sender_context_probe;
+#[path = "support/sender_policy_context_probe.rs"]
+mod sender_policy_context_probe;
 #[path = "support/smtp_grant_probe.rs"]
 mod smtp_grant_probe;
 #[path = "support/submission_probe.rs"]
@@ -275,6 +277,7 @@ async fn smtp_auth_postgres_contract() {
     auth_upgrade_probe::run(&mut owner).await;
     auth_version_probe::run(&mut owner, &mut app, &mut dovecot).await;
     credential_projection_probe::run(&mut owner, &mut app, &mut dovecot).await;
+    sender_policy_context_probe::run(&mut owner, generation).await;
     sender_context_probe::run(&mut owner, generation).await;
     smtp_grant_probe::run(&mut owner, generation).await;
     password_backend_contract(&mut owner, generation).await;
