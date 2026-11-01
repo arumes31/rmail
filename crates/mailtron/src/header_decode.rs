@@ -3,6 +3,9 @@
 //! sender, relay, MIME, message-stream or durable queue acceptance.
 mod budget;
 mod codec;
+mod encode;
+mod mutations;
+pub use mutations::{HeaderMutationOutcome, HeaderPlacement};
 mod rfc2047;
 mod rfc2231;
 
@@ -117,6 +120,8 @@ impl HeaderDecodeFactory {
             units: 0,
             revision: 0,
             raw_commit: None,
+            mutation_cursor: 0,
+            mutation_work: None,
             phase: HeaderDecodePhase::Ready,
         })
     }
@@ -154,6 +159,8 @@ pub struct HeaderDecodeSession {
     units: usize,
     revision: u64,
     raw_commit: Option<HeaderRawCommit>,
+    mutation_cursor: u64,
+    mutation_work: Option<HeaderMutationWork>,
     phase: HeaderDecodePhase,
 }
 
@@ -162,6 +169,12 @@ pub struct HeaderDecodeSession {
 #[derive(Clone, Copy)]
 pub(crate) struct HeaderRawCommit {
     pub(crate) revision: u64,
+    pub(crate) work_units: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderMutationWork {
+    pub(crate) cursor: u64,
     pub(crate) work_units: usize,
 }
 

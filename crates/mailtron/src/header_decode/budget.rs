@@ -6,6 +6,8 @@ pub(super) struct DecodeBudget {
     remaining: u64,
     codec_calls: u32,
     deadline: Option<tokio::time::Instant>,
+    #[cfg(test)]
+    expire_after_admission: bool,
 }
 
 impl DecodeBudget {
@@ -16,6 +18,8 @@ impl DecodeBudget {
             remaining: limits.work_units,
             codec_calls: 0,
             deadline: None,
+            #[cfg(test)]
+            expire_after_admission: false,
         })
     }
 
@@ -25,7 +29,18 @@ impl DecodeBudget {
             .remaining
             .checked_sub(units)
             .ok_or(HeaderDecodeError::LimitExceeded)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_after_admission) {
+            // Model expiry during synchronous work after an admitted scan.
+            // Production builds contain neither this field nor this seam.
+            self.deadline = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(1));
+        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_after_next_admission(&mut self) {
+        self.expire_after_admission = true;
     }
 
     pub(super) fn checked_value_len(

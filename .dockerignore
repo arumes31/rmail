@@ -13,6 +13,8 @@
 !LICENSES/haraka-utils-MIT.txt
 !LICENSES/haraka-MIT.txt
 !LICENSES/haraka-email-message-MIT.txt
+!LICENSES/libmime-MIT.txt
+!LICENSES/libqp3-MIT.txt
 crates/**/target
 crates/**/target/**
 crates/**/.env

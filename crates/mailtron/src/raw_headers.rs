@@ -5,6 +5,8 @@
 //! decoder, frame DATA, certify decoder completion or grant mail permissions.
 use crate::ecma_string;
 use std::{borrow::Cow, collections::HashMap};
+mod mutations;
+pub(crate) use mutations::{RawHeaderPlacement, RawMutationReceipt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawHeaderLimits {

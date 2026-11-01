@@ -8,7 +8,7 @@ use super::{
 use crate::{
     header_decode::{
         DecodedHeaderField, HeaderCompletion, HeaderDecodeError, HeaderDecodeFactory,
-        HeaderDecodeLimits, HeaderDecodeSession,
+        HeaderDecodeLimits, HeaderDecodeSession, HeaderMutationOutcome, HeaderPlacement,
     },
     raw_headers::{RawHeaderLimits, RawHeaders},
 };
@@ -161,8 +161,9 @@ impl DecodedDataHeaderCollector {
     }
 
     pub fn header_completion(&self) -> Option<DataHeaderCompletion<'_>> {
-        if matches!(self.core.phase, DataPhase::Decoding | DataPhase::Incomplete)
-            || self.parsed_generation != Some(self.core.capture_generation)
+        let fresh_capture = self.parsed_generation == Some(self.core.capture_generation)
+            || (self.core.capture_generation == 0 && self.core.header_lines.is_empty());
+        if matches!(self.core.phase, DataPhase::Decoding | DataPhase::Incomplete) || !fresh_capture
         {
             return None;
         }
@@ -178,6 +179,63 @@ impl DecodedDataHeaderCollector {
     ) -> Result<LineDisposition, DecodedDataError> {
         let step = self.core.seed(text, mime_count)?;
         self.apply_step(step).await
+    }
+
+    /// Change the same header owner used by DATA parsing. This does not parse
+    /// captured lines, finalize DATA, or grant SMTP acceptance.
+    pub async fn add_header(
+        &mut self,
+        key: &str,
+        value: &str,
+        placement: HeaderPlacement,
+    ) -> Result<HeaderMutationOutcome, DecodedDataError> {
+        let mut pending = self.begin_mutation()?;
+        let cap = pending.collector.core.remaining_work;
+        let result = pending
+            .collector
+            .session
+            .add_header_costed(key, value, placement, cap)
+            .await;
+        pending.complete(result)
+    }
+
+    pub async fn add_header_units(
+        &mut self,
+        key: &str,
+        value: &[u16],
+        placement: HeaderPlacement,
+    ) -> Result<HeaderMutationOutcome, DecodedDataError> {
+        let mut pending = self.begin_mutation()?;
+        let cap = pending.collector.core.remaining_work;
+        let result = pending
+            .collector
+            .session
+            .add_header_units_costed(key, value, placement, cap)
+            .await;
+        pending.complete(result)
+    }
+
+    pub fn remove_header(&mut self, key: &str) -> Result<HeaderMutationOutcome, DecodedDataError> {
+        let mut pending = self.begin_mutation()?;
+        let cap = pending.collector.core.remaining_work;
+        let result = pending.collector.session.remove_header_costed(key, cap);
+        pending.complete(result)
+    }
+
+    fn begin_mutation(&mut self) -> Result<PendingMutation<'_>, DecodedDataError> {
+        if matches!(self.core.phase, DataPhase::Decoding | DataPhase::Incomplete) {
+            return Err(DataError::InvalidState.into());
+        }
+        let resume_phase = self.core.phase;
+        let before_cursor = self.session.mutation_cursor();
+        self.core.phase = DataPhase::Decoding;
+        Ok(PendingMutation {
+            collector: self,
+            resume_phase,
+            before_cursor,
+            accounted: false,
+            finished: false,
+        })
     }
     pub fn reset_counter_after_354(&mut self) -> Result<(), DecodedDataError> {
         self.core.reset_counter_after_354().map_err(Into::into)
@@ -257,6 +315,68 @@ impl DecodedDataHeaderCollector {
         pending.collector.core.complete_parse(kind, raw_len);
         pending.finished = true;
         Ok(())
+    }
+}
+
+/// An actual mutation may commit its raw map before awaiting the decoder.
+/// Cancellation accounts that prefix once and never runs reset_headers.
+struct PendingMutation<'a> {
+    collector: &'a mut DecodedDataHeaderCollector,
+    resume_phase: DataPhase,
+    before_cursor: u64,
+    accounted: bool,
+    finished: bool,
+}
+impl PendingMutation<'_> {
+    fn account_raw_work(&mut self) -> Result<(), DataError> {
+        if self.accounted {
+            return Ok(());
+        }
+        self.accounted = true;
+        if let Some(receipt) = self
+            .collector
+            .session
+            .last_mutation_work()
+            .filter(|receipt| receipt.cursor > self.before_cursor)
+        {
+            // Mutations are not parse_headers calls; do not increment that
+            // counter or the capture-generation/decode-milestone counters.
+            self.collector.core.charge(receipt.work_units as u64)?;
+        }
+        Ok(())
+    }
+
+    fn complete(
+        &mut self,
+        result: Result<HeaderMutationOutcome, HeaderDecodeError>,
+    ) -> Result<HeaderMutationOutcome, DecodedDataError> {
+        self.account_raw_work()?;
+        match result {
+            Ok(outcome) => {
+                self.collector.core.phase = self.resume_phase;
+                if self.collector.core.separator_found {
+                    self.collector.core.header_position =
+                        self.collector.session.raw_headers().header_list().len();
+                }
+                self.finished = true;
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.collector.core.poison(DataError::DecoderFailure);
+                self.finished = true;
+                Err(error.into())
+            }
+        }
+    }
+}
+impl Drop for PendingMutation<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.account_raw_work();
+            if self.collector.core.phase != DataPhase::Incomplete {
+                self.collector.core.poison(DataError::Aborted);
+            }
+        }
     }
 }
 
