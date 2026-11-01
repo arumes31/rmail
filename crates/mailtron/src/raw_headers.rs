@@ -126,6 +126,14 @@ impl RawHeaders {
         lines: &[&str],
         limits: RawHeaderLimits,
     ) -> Result<(), RawHeaderError> {
+        self.parse_raw_costed(lines, limits).map(|_| ())
+    }
+
+    pub(crate) fn parse_raw_costed(
+        &mut self,
+        lines: &[&str],
+        limits: RawHeaderLimits,
+    ) -> Result<usize, RawHeaderError> {
         validate(limits)?;
         if lines.len() > limits.max_input_lines
             || self.state.entries() > limits.max_entries
@@ -222,7 +230,7 @@ impl RawHeaders {
         next.order = (0..k).collect();
         next.order.sort_unstable_by_key(|&index| keys[index]);
         self.state = next;
-        Ok(())
+        Ok(preflight + sort_work)
     }
 }
 
@@ -375,7 +383,7 @@ fn array_index(name: &str) -> Option<u32> {
     (value != u32::MAX).then_some(value)
 }
 
-fn validate(limits: RawHeaderLimits) -> Result<(), RawHeaderError> {
+pub(crate) fn validate(limits: RawHeaderLimits) -> Result<(), RawHeaderError> {
     if limits.max_input_bytes == 0
         || limits.max_input_bytes > 1_048_576
         || limits.max_input_lines == 0

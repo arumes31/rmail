@@ -55,6 +55,10 @@ impl DecodedInput {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+
+    pub(crate) fn into_string(self) -> String {
+        self.text
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
