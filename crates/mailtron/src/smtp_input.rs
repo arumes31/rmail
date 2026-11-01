@@ -4,6 +4,7 @@
 //! dispatch, session transitions, DATA framing or authorization.
 use crate::ecma_string;
 use std::ops::Range;
+use zeroize::Zeroizing;
 
 /// Explicit server-selected profile; Latin1 is Node's `binary`, not CP1252.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +73,11 @@ pub enum InputKind {
 /// Projection of the source's preliminary checks and CMD regex only.
 /// This does not assert that a method exists or that dispatch is permitted.
 pub struct CommandInput {
-    current_line: String,
+    current_line: Zeroizing<String>,
     kind: InputKind,
     command: Option<Range<usize>>,
     remaining: Option<Range<usize>>,
-    method: Option<String>,
+    method: Option<Zeroizing<String>>,
 }
 
 impl CommandInput {
@@ -93,7 +94,7 @@ impl CommandInput {
     }
 
     pub fn method(&self) -> Option<&str> {
-        self.method.as_deref()
+        self.method.as_ref().map(|method| method.as_str())
     }
 
     pub fn remaining(&self) -> Option<&str> {
@@ -152,7 +153,9 @@ pub fn project_command(
     helo_active: bool,
     limits: InputLimits,
 ) -> Result<CommandInput, InputError> {
-    let mut line = decode_buffer(input, encoding, limits)?.text;
+    // A command can contain a SASL initial response. Owned projection fields
+    // are erased on all return paths, including errors.
+    let mut line = Zeroizing::new(decode_buffer(input, encoding, limits)?.text);
     if let Some(lf) = line.find('\n') {
         let start = if lf > 0 && line.as_bytes()[lf - 1] == b'\r' {
             lf - 1
@@ -202,7 +205,23 @@ pub fn project_command(
     if line.len() + method_len > limits.max_output_bytes {
         return Err(InputError::LimitExceeded);
     }
-    result.method = Some(format!("cmd_{}", ecma_string::lowercase(command)));
+    let mut method = Zeroizing::new(String::with_capacity(method_len));
+    method.push_str("cmd_");
+    if command.is_ascii() {
+        // Includes AUTH and accidentally pasted Base64 response lines. Write
+        // directly into the capacity-bounded zeroizing destination, with no
+        // ordinary lowercase temporary or credential-bearing reallocation.
+        for byte in command.bytes() {
+            method.push(char::from(byte.to_ascii_lowercase()));
+        }
+    } else {
+        // Preserve contextual Unicode casing for other command names. Protect
+        // this owned temporary too; do not claim control over std's internal
+        // Unicode conversion allocations.
+        let lowercase = Zeroizing::new(ecma_string::lowercase(command));
+        method.push_str(&lowercase);
+    }
+    result.method = Some(method);
     result.command = Some(0..command_end);
     result.remaining = Some(remaining_start..line.len());
     Ok(result)
