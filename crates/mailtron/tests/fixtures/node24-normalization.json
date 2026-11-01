@@ -1,0 +1,718 @@
+{
+  "generated_at": "2026-11-01T01:56:25.243Z",
+  "scope": "Synthetic string oracle; runtime binding is recorded separately, not effective Legacy/Haraka hook behavior",
+  "runtime": {
+    "node": "v24.22.1",
+    "unicode": "17.0",
+    "icu": "78.3",
+    "punycode": "2.1.0"
+  },
+  "login_lowercase": [
+    {
+      "input": "User@EXAMPLE.INVALID",
+      "output": "user@example.invalid"
+    },
+    {
+      "input": "ΜΑΙΟΣ@EXAMPLE.INVALID",
+      "output": "μαιος@example.invalid"
+    },
+    {
+      "input": "ΟΣ@EXAMPLE.INVALID",
+      "output": "ος@example.invalid"
+    },
+    {
+      "input": "Σ@EXAMPLE.INVALID",
+      "output": "σ@example.invalid"
+    },
+    {
+      "input": "ΟΣΑ@EXAMPLE.INVALID",
+      "output": "οσα@example.invalid"
+    },
+    {
+      "input": "ΌΣ@EXAMPLE.INVALID",
+      "output": "ός@example.invalid"
+    },
+    {
+      "input": "İ@EXAMPLE.INVALID",
+      "output": "i̇@example.invalid"
+    },
+    {
+      "input": "I@EXAMPLE.INVALID",
+      "output": "i@example.invalid"
+    },
+    {
+      "input": "İ@EXAMPLE.INVALID",
+      "output": "i̇@example.invalid"
+    },
+    {
+      "input": "ẞ@EXAMPLE.INVALID",
+      "output": "ß@example.invalid"
+    },
+    {
+      "input": "ß@EXAMPLE.INVALID",
+      "output": "ß@example.invalid"
+    },
+    {
+      "input": "K@EXAMPLE.INVALID",
+      "output": "k@example.invalid"
+    },
+    {
+      "input": "ı@EXAMPLE.INVALID",
+      "output": "ı@example.invalid"
+    },
+    {
+      "input": "𐐀@EXAMPLE.INVALID",
+      "output": "𐐨@example.invalid"
+    },
+    {
+      "input": "𞤀@EXAMPLE.INVALID",
+      "output": "𞤢@example.invalid"
+    },
+    {
+      "input": " USER@EXAMPLE.INVALID ",
+      "output": " user@example.invalid "
+    },
+    {
+      "input": "Ᲊ@EXAMPLE.INVALID",
+      "output": "ᲊ@example.invalid"
+    },
+    {
+      "input": "Ɤ@EXAMPLE.INVALID",
+      "output": "ɤ@example.invalid"
+    },
+    {
+      "input": "User@BÜCHER.INVALID",
+      "output": "user@bücher.invalid"
+    },
+    {
+      "input": "User@XN--BCHER-KVA.INVALID",
+      "output": "user@xn--bcher-kva.invalid"
+    },
+    {
+      "input": "ͅΣ",
+      "output": "ͅσ"
+    },
+    {
+      "input": "AͅΣ",
+      "output": "aͅς"
+    },
+    {
+      "input": "AΣͅ",
+      "output": "aςͅ"
+    },
+    {
+      "input": "AΣͅB",
+      "output": "aσͅb"
+    },
+    {
+      "input": "ʰΣ",
+      "output": "ʰσ"
+    },
+    {
+      "input": "AΣʰ",
+      "output": "aςʰ"
+    }
+  ],
+  "envelope_host": [
+    {
+      "host": "EXAMPLE.INVALID",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "EXAMPLE.INVALID"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@example.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "example.invalid"
+      }
+    },
+    {
+      "host": "bücher.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--bcher-kva.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      }
+    },
+    {
+      "host": "BÜCHER.INVALID",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--BCHER-2pa.INVALID"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--bcher-2pa.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      }
+    },
+    {
+      "host": "faß.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--fa-hia.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--fa-hia.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--fa-hia.invalid"
+      }
+    },
+    {
+      "host": "ς.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--3xa.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--3xa.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--3xa.invalid"
+      }
+    },
+    {
+      "host": "σ.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--4xa.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--4xa.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--4xa.invalid"
+      }
+    },
+    {
+      "host": "Σ.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--7wa.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--7wa.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--4xa.invalid"
+      }
+    },
+    {
+      "host": "İ.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--bfa.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--bfa.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--i-9bb.invalid"
+      }
+    },
+    {
+      "host": "é.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--e-xbb.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--e-xbb.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--9ca.invalid"
+      }
+    },
+    {
+      "host": "é.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--9ca.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--9ca.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--9ca.invalid"
+      }
+    },
+    {
+      "host": "ＡＢＣ.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--ph7ccd.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--ph7ccd.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "abc.invalid"
+      }
+    },
+    {
+      "host": "bücher。invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--bcher-kva.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      }
+    },
+    {
+      "host": "bücher．invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--bcher-kva.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      }
+    },
+    {
+      "host": "bücher｡invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--bcher-kva.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      }
+    },
+    {
+      "host": "a‍b.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--ab-m1t.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--ab-m1t.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "a‌b.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--ab-j1t.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--ab-j1t.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "a..invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a..invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a..invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "a..invalid"
+      }
+    },
+    {
+      "host": ".invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": ".invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ".invalid"
+      }
+    },
+    {
+      "host": "invalid.",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "invalid."
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@invalid."
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "invalid."
+      }
+    },
+    {
+      "host": "_smtp.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "_smtp.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@_smtp.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "_smtp.invalid"
+      }
+    },
+    {
+      "host": "-x.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "-x.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@-x.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "-x.invalid"
+      }
+    },
+    {
+      "host": "x-.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "x-.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@x-.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "x-.invalid"
+      }
+    },
+    {
+      "host": "xn--.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--.invalid"
+      }
+    },
+    {
+      "host": "XN--BCHER-KVA.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "XN--BCHER-KVA.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--bcher-kva.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--bcher-kva.invalid"
+      }
+    },
+    {
+      "host": "[127.0.0.1]",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "[127.0.0.1]"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@[127.0.0.1]"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "[IPv6:::1]",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "[IPv6:::1]"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@[ipv6:::1]"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "x@bücher.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "x@xn--bcher-kva.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@x@xn--bcher-kva.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "😀.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--e28h.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--e28h.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "xn--e28h.invalid"
+      }
+    },
+    {
+      "host": "a@bücher.invalid@ignored",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a@xn--bcher-kva.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a@xn--bcher-kva.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "@bücher.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "@xn--bcher-kva.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@@xn--bcher-kva.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "a@@bücher.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a@"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a@"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "",
+      "punycode_ascii": {
+        "ok": true,
+        "value": ""
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "a\u0000b.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a\u0000b.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a\u0000b.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "a\u0001b.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a\u0001b.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a\u0001b.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "a\tb.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a\tb.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a\tb.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "ab.invalid"
+      }
+    },
+    {
+      "host": "a\nb.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a\nb.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a\nb.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "ab.invalid"
+      }
+    },
+    {
+      "host": "a\rb.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a\rb.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a\rb.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": "ab.invalid"
+      }
+    },
+    {
+      "host": "a\u001fb.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "a\u001fb.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@a\u001fb.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "ab.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "ab.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@ab.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    },
+    {
+      "host": "ab.invalid",
+      "punycode_ascii": {
+        "ok": true,
+        "value": "xn--ab-ba.invalid"
+      },
+      "comparison": {
+        "ok": true,
+        "value": "user@xn--ab-ba.invalid"
+      },
+      "url_domain_ascii_diagnostic": {
+        "ok": true,
+        "value": ""
+      }
+    }
+  ]
+}

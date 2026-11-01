@@ -8,6 +8,7 @@ pub mod identity_projection;
 pub mod migration;
 mod password_verify;
 pub mod redirect_membership;
+pub mod sender_normalization;
 pub mod sender_policy;
 pub mod smtp_auth;
 pub mod submission;

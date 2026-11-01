@@ -1,0 +1,15 @@
+{
+  "generator": "generate-js-lowercase.cjs",
+  "generator_sha256": "eaeabf126d48ee31bae7b1ed5f1c27a4f8a3cdda8813879a087c6d3bbc49a328",
+  "runtime": {
+    "node": "v24.22.1",
+    "unicode": "17.0",
+    "icu": "78.3"
+  },
+  "covered_scalar_values": 1112064,
+  "lowercase_mappings": 1488,
+  "cased_ranges": 158,
+  "case_ignorable_ranges": 464,
+  "rust_sha256": "4e083fe59287adebe1b4a666d01977b78742ee7896f153a70331c2acc7dc9796",
+  "scope": "Pinned-runtime scalar mappings/properties; contextual final sigma and parser behavior are separate contracts"
+}

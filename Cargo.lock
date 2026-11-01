@@ -1073,6 +1073,7 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.22.1",
+ "idna",
  "mailtron-config",
  "mailtron-legacy",
  "mailtron-tls",
