@@ -1114,4 +1114,241 @@ mod regression_tests {
         };
         assert_eq!(status, Err(HeaderDecodeError::UnsupportedProfile));
     }
+
+    async fn encoded_data_before_separator() -> (
+        HeaderDecodeFactory,
+        crate::data_headers::DecodedDataHeaderCollector,
+        Arc<ReadBarrier>,
+        usize,
+    ) {
+        use crate::data_headers::{
+            DataCollectionProfile, DataCollectorLimits, DecodedDataHeaderCollector, LineDisposition,
+        };
+        use crate::smtp_input::BufferEncoding;
+
+        let factory = HeaderDecodeFactory {
+            codec: CodecFactory::new()
+                .await
+                .expect("installed verified native bundle"),
+        };
+        let barrier = Arc::new(ReadBarrier::default());
+        factory.codec.inner.worker.lock().await.read_barrier = Some(barrier.clone());
+        let profile = DataCollectionProfile {
+            transaction_encoding: BufferEncoding::Utf8,
+            source_max_header_lines: Some(1_000),
+            max_message_bytes: None,
+            max_mime_parts: 1_000,
+        };
+        let mut collector = DecodedDataHeaderCollector::new(
+            &factory,
+            profile,
+            DataCollectorLimits::default(),
+            HeaderDecodeLimits::default(),
+        )
+        .await
+        .expect("bounded concrete decoder collector");
+        collector
+            .reset_counter_after_354()
+            .expect("explicit 354 boundary");
+        let original = b"Subject: =?UTF-8?Q?before_cancel?=\r\n";
+        assert_eq!(
+            collector
+                .observe_framed_line(original, 0)
+                .await
+                .expect("capture original header"),
+            LineDisposition::CapturedHeader
+        );
+        assert_eq!(collector.header_revision(), 0);
+        assert_eq!(collector.raw_parse_count(), 0);
+        assert_eq!(collector.completed_decode_count(), 0);
+        assert!(collector.header_completion().is_none());
+        (factory, collector, barrier, original.len() + 2)
+    }
+
+    #[tokio::test]
+    async fn cancelled_data_separator_after_real_codec_write_preserves_terminal_prefix() {
+        use crate::data_headers::{DataError, DataPhase, DecodedDataError};
+
+        let (factory, mut collector, barrier, expected_bytes) =
+            encoded_data_before_separator().await;
+        let captured_generation = collector.capture_generation();
+        let mut separator = Box::pin(collector.observe_framed_line(b"\r\n", 0));
+        let reached_after_write = tokio::select! {
+            () = barrier.arrived.notified() => true,
+            _ = &mut separator => false,
+            () = tokio::time::sleep(Duration::from_secs(2)) => false,
+        };
+        // Drop the actual adapter future after a flushed native codec request.
+        // The response may already be in the pipe; no fake backend or delay op.
+        drop(separator);
+        let phase = collector.phase();
+        let failure = collector.failure();
+        let position = collector.header_position();
+        let separated = collector.separator_found();
+        let recovered = collector.recovery_applied();
+        let proof = collector.header_completion().is_some();
+        let counts = (
+            collector.data_bytes(),
+            collector.input_bytes(),
+            collector.observed_lines(),
+            collector.remaining_work(),
+            collector.raw_parse_count(),
+            collector.header_revision(),
+            collector.completed_decode_count(),
+            collector.capture_generation(),
+            collector.parsed_capture_generation(),
+        );
+        let original_capture = collector.header_lines().to_vec();
+        let raw_fields = collector.raw_headers().fields().len();
+        let retry = collector.observe_framed_line(b"X:late\r\n", 0).await;
+        let counters_after_retry = (
+            collector.data_bytes(),
+            collector.input_bytes(),
+            collector.observed_lines(),
+            collector.remaining_work(),
+            collector.raw_parse_count(),
+            collector.header_revision(),
+            collector.completed_decode_count(),
+            collector.capture_generation(),
+            collector.parsed_capture_generation(),
+        );
+        let poisoned = matches!(
+            factory.codec.lease(Duration::from_secs(1)).await,
+            Err(HeaderDecodeError::CodecUnavailable)
+        );
+        let collector_cleanup = collector.close().await;
+        let worker_cleanup = factory.close().await;
+        let mut state = factory.codec.inner.worker.lock().await;
+        let reaped = state.closed
+            && state
+                .child
+                .try_wait()
+                .expect("owned child status")
+                .is_some();
+        drop(state);
+
+        assert!(
+            collector_cleanup.is_ok() && worker_cleanup.is_ok() && reaped,
+            "owned native worker cleanup"
+        );
+        assert!(
+            reached_after_write,
+            "must cancel only after actual codec write"
+        );
+        assert_eq!(phase, DataPhase::Incomplete);
+        assert_eq!(failure, Some(DataError::Aborted));
+        assert_eq!(position, 0);
+        assert!(!separated && !recovered && !proof);
+        assert_eq!(counts.0, expected_bytes as u64);
+        assert_eq!(counts.1, expected_bytes as u64);
+        assert_eq!(counts.2, 2, "separator observation remains counted");
+        assert_eq!(counts.4, 1, "raw commit precedes suspended codec read");
+        assert_eq!(counts.5, 1);
+        assert_eq!(counts.6, 0);
+        assert_eq!(counts.7, captured_generation);
+        assert_eq!(raw_fields, 1);
+        assert_eq!(original_capture, ["Subject: =?UTF-8?Q?before_cancel?=\n"]);
+        assert!(matches!(
+            retry,
+            Err(DecodedDataError::Collection(DataError::InvalidState))
+        ));
+        assert_eq!(
+            counts, counters_after_retry,
+            "rejected retry cannot advance counters or generations"
+        );
+        assert!(poisoned, "cancelled DATA must not reuse an unread response");
+    }
+
+    #[tokio::test]
+    async fn factory_close_during_data_separator_decode_leaves_no_postparse_flags() {
+        use crate::data_headers::{DataError, DataPhase, DecodedDataError};
+
+        let (factory, mut collector, barrier, expected_bytes) =
+            encoded_data_before_separator().await;
+        let mut separator = Box::pin(collector.observe_framed_line(b"\r\n", 0));
+        let reached_after_write = tokio::select! {
+            () = barrier.arrived.notified() => true,
+            _ = &mut separator => false,
+            () = tokio::time::sleep(Duration::from_secs(2)) => false,
+        };
+        if !reached_after_write {
+            drop(separator);
+            collector
+                .close()
+                .await
+                .expect("collector cleanup before failed barrier assertion");
+            factory
+                .close()
+                .await
+                .expect("worker cleanup before failed barrier assertion");
+            panic!("test must reach actual request write before close");
+        }
+        let (result, closed) = tokio::join!(&mut separator, factory.close());
+        drop(separator);
+        let phase = collector.phase();
+        let post_flags = (
+            collector.header_position(),
+            collector.separator_found(),
+            collector.recovery_applied(),
+        );
+        let proof = collector.header_completion().is_some();
+        let counts = (
+            collector.data_bytes(),
+            collector.input_bytes(),
+            collector.observed_lines(),
+            collector.remaining_work(),
+            collector.raw_parse_count(),
+            collector.header_revision(),
+            collector.completed_decode_count(),
+            collector.capture_generation(),
+            collector.parsed_capture_generation(),
+        );
+        let retry = collector.observe_framed_line(b"X:late\r\n", 0).await;
+        let counters_after_retry = (
+            collector.data_bytes(),
+            collector.input_bytes(),
+            collector.observed_lines(),
+            collector.remaining_work(),
+            collector.raw_parse_count(),
+            collector.header_revision(),
+            collector.completed_decode_count(),
+            collector.capture_generation(),
+            collector.parsed_capture_generation(),
+        );
+        let collector_cleanup = collector.close().await;
+        let worker_cleanup = factory.close().await;
+        let mut state = factory.codec.inner.worker.lock().await;
+        let reaped = state.closed
+            && state
+                .child
+                .try_wait()
+                .expect("owned child status")
+                .is_some();
+        drop(state);
+
+        assert!(
+            closed.is_ok() && collector_cleanup.is_ok() && worker_cleanup.is_ok() && reaped,
+            "close interrupts and reaps owned native worker"
+        );
+        assert!(matches!(
+            result,
+            Err(DecodedDataError::Decoder(
+                HeaderDecodeError::CodecUnavailable
+            ))
+        ));
+        assert_eq!(phase, DataPhase::Incomplete);
+        assert_eq!(post_flags, (0, false, false));
+        assert!(!proof);
+        assert_eq!(counts.0, expected_bytes as u64);
+        assert_eq!(counts.1, expected_bytes as u64);
+        assert_eq!(counts.2, 2);
+        assert_eq!(counts.4, 1);
+        assert_eq!(counts.5, 1);
+        assert_eq!(counts.6, 0);
+        assert!(matches!(
+            retry,
+            Err(DecodedDataError::Collection(DataError::InvalidState))
+        ));
+        assert_eq!(counts, counters_after_retry);
+    }
 }

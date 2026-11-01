@@ -41,7 +41,7 @@ impl Default for HeaderDecodeLimits {
     }
 }
 impl HeaderDecodeLimits {
-    fn validate(self) -> Result<(), HeaderDecodeError> {
+    pub(crate) fn validate(self) -> Result<(), HeaderDecodeError> {
         if raw_headers::validate(self.raw_headers).is_err()
             || self.max_value_units == 0
             || self.max_value_units > 1_048_576
@@ -116,6 +116,7 @@ impl HeaderDecodeFactory {
             values: 0,
             units: 0,
             revision: 0,
+            raw_commit: None,
             phase: HeaderDecodePhase::Ready,
         })
     }
@@ -152,7 +153,16 @@ pub struct HeaderDecodeSession {
     values: usize,
     units: usize,
     revision: u64,
+    raw_commit: Option<HeaderRawCommit>,
     phase: HeaderDecodePhase,
+}
+
+/// Private receipt for the DATA owner, including a commit followed by failure
+/// or cancellation. It carries no header value or acceptance authority.
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderRawCommit {
+    pub(crate) revision: u64,
+    pub(crate) work_units: usize,
 }
 
 pub struct HeaderCompletion<'a> {
@@ -199,6 +209,18 @@ impl HeaderDecodeSession {
         Ok(())
     }
     pub async fn parse_headers(&mut self, lines: &[&str]) -> Result<(), HeaderDecodeError> {
+        self.parse_headers_costed(lines, u64::MAX).await
+    }
+
+    pub(crate) fn last_raw_commit(&self) -> Option<HeaderRawCommit> {
+        self.raw_commit
+    }
+
+    pub(crate) async fn parse_headers_costed(
+        &mut self,
+        lines: &[&str],
+        raw_work_cap: u64,
+    ) -> Result<(), HeaderDecodeError> {
         if !matches!(
             self.phase,
             HeaderDecodePhase::Ready | HeaderDecodePhase::Complete
@@ -208,12 +230,17 @@ impl HeaderDecodeSession {
         // Set before the first await. Dropping a pending future never restores
         // an earlier completion or permits a later parse to heal that state.
         self.phase = HeaderDecodePhase::Decoding;
+        self.raw_commit = None;
         self.budget.start_parse(self.limits.parse_timeout);
-        let result =
-            match tokio::time::timeout(self.limits.parse_timeout, self.parse_inner(lines)).await {
-                Ok(result) => result,
-                Err(_) => Err(HeaderDecodeError::CodecTimeout),
-            };
+        let result = match tokio::time::timeout(
+            self.limits.parse_timeout,
+            self.parse_inner(lines, raw_work_cap),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(HeaderDecodeError::CodecTimeout),
+        };
         self.phase = if result.is_ok() {
             HeaderDecodePhase::Complete
         } else {
@@ -221,11 +248,16 @@ impl HeaderDecodeSession {
         };
         result
     }
-    async fn parse_inner(&mut self, lines: &[&str]) -> Result<(), HeaderDecodeError> {
+    async fn parse_inner(
+        &mut self,
+        lines: &[&str],
+        raw_work_cap: u64,
+    ) -> Result<(), HeaderDecodeError> {
         self.budget.charge(0)?;
         let mut limits = self.limits.raw_headers;
         limits.work_units = limits
             .work_units
+            .min(usize::try_from(raw_work_cap).unwrap_or(usize::MAX))
             .min(usize::try_from(self.budget.remaining()).unwrap_or(usize::MAX));
         let revision = self
             .revision
@@ -238,6 +270,10 @@ impl HeaderDecodeSession {
         // Raw committed even if a deadline expires during that synchronous
         // operation. Its revision must advance before the next checkpoint.
         self.revision = revision;
+        self.raw_commit = Some(HeaderRawCommit {
+            revision,
+            work_units: cost,
+        });
         self.budget.charge(cost as u64)?;
         let factory = self
             .factory
