@@ -1,9 +1,13 @@
-//! Bounded authentication-only SMTP submission transport.
+//! Bounded SMTP submission transport with optional explicit input profiles.
 //! No queue, relay grant, sender authorization or message acceptance exists here.
 //! RFC 3207 state reset and RFC 4954/4616 authentication framing are explicit.
 
+mod input;
+
 use crate::smtp_auth::{SmtpAuthError, SmtpAuthGrant, SmtpAuthenticator};
+use crate::smtp_input::{BufferEncoding, InputKind, InputLimits, project_command};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use mailtron_config::SmtpInputProfile;
 use std::{
     future::Future,
     pin::Pin,
@@ -50,6 +54,12 @@ impl Default for Limits {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SessionSettings {
+    limits: Limits,
+    input_profile: Option<SmtpInputProfile>,
+}
+
 type AuthFuture<'a, G> =
     Pin<Box<dyn Future<Output = Result<Option<G>, SmtpAuthError>> + Send + 'a>>;
 type RecheckFuture<'a> = Pin<Box<dyn Future<Output = Result<bool, SmtpAuthError>> + Send + 'a>>;
@@ -79,6 +89,20 @@ pub async fn serve(
     auth: SmtpAuthenticator,
     stop: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
+    serve_with_input_profile(listener, mode, tls, auth, stop, None).await
+}
+
+/// Enable a known parser profile without granting relay, sender or queue rights.
+/// The profile's strictness is resolved by the operator, never inferred from an
+/// AUTH proof. Missing settings retain the original authentication-only route.
+pub async fn serve_with_input_profile(
+    listener: TcpListener,
+    mode: SubmissionMode,
+    tls: watch::Receiver<Arc<rustls::ServerConfig>>,
+    auth: SmtpAuthenticator,
+    stop: watch::Receiver<bool>,
+    input_profile: Option<SmtpInputProfile>,
+) -> Result<(), &'static str> {
     static SESSIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     serve_inner(
         listener,
@@ -86,7 +110,10 @@ pub async fn serve(
         tls,
         auth,
         stop,
-        Limits::default(),
+        SessionSettings {
+            limits: Limits::default(),
+            input_profile,
+        },
         SESSIONS
             .get_or_init(|| Arc::new(Semaphore::new(128)))
             .clone(),
@@ -100,9 +127,29 @@ async fn serve_inner<B: Backend>(
     tls: watch::Receiver<Arc<rustls::ServerConfig>>,
     auth: B,
     mut stop: watch::Receiver<bool>,
-    limits: Limits,
+    settings: SessionSettings,
     permits: Arc<Semaphore>,
 ) -> Result<(), &'static str> {
+    let SessionSettings {
+        limits,
+        input_profile,
+    } = settings;
+    // Public Rust callers can construct config values without the ENV parser.
+    // Validate before spawning sessions or accepting any peer.
+    if input_profile.is_some_and(|p| {
+        p.max_message_bytes > 9_007_199_254_740_991 || !(2..=65_536).contains(&p.max_command_bytes)
+    }) {
+        return Err("invalid submission input configuration");
+    }
+    let limits = if let Some(profile) = input_profile {
+        Limits {
+            line: limits.line.max(profile.max_command_bytes),
+            command_line: profile.max_command_bytes,
+            ..limits
+        }
+    } else {
+        limits
+    };
     let mut sessions = JoinSet::new();
     let mut result = Ok(());
     loop {
@@ -140,7 +187,7 @@ async fn serve_inner<B: Backend>(
                 sessions.spawn(async move {
                     let _permit = permit;
                     let deadline = Instant::now() + limits.total;
-                    let _ = timeout_at(deadline, session(stream, mode, tls, auth, limits, deadline)).await;
+                    let _ = timeout_at(deadline, session(stream, mode, tls, auth, limits, deadline, input_profile)).await;
                 });
             }
         }
@@ -160,15 +207,28 @@ async fn serve_inner<B: Backend>(
 }
 
 struct State<G> {
+    // AUTH/STARTTLS require a current EHLO in this transport. This is separate
+    // from the copied core's ESMTP bit, which remains true across HELO.
     ehlo: bool,
+    greeting: Option<(GreetingVerb, String)>,
+    core_esmtp: bool,
+    encoding: BufferEncoding,
     grant: Option<G>,
     commands: usize,
     attempts: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GreetingVerb {
+    Helo,
+    Ehlo,
 }
 impl<G> Default for State<G> {
     fn default() -> Self {
         Self {
             ehlo: false,
+            greeting: None,
+            core_esmtp: false,
+            encoding: BufferEncoding::Utf8,
             grant: None,
             commands: 0,
             attempts: 0,
@@ -187,6 +247,7 @@ async fn session<B: Backend>(
     auth: B,
     limits: Limits,
     deadline: Instant,
+    input_profile: Option<SmtpInputProfile>,
 ) -> Result<(), ()> {
     let mut state = State::default();
     if matches!(mode, SubmissionMode::StartTls) {
@@ -198,7 +259,16 @@ async fn session<B: Backend>(
         )
         .await?;
         if matches!(
-            commands(&mut stream, false, &mut state, &auth, limits, deadline).await?,
+            commands(
+                &mut stream,
+                false,
+                &mut state,
+                &auth,
+                limits,
+                deadline,
+                input_profile
+            )
+            .await?,
             LoopEnd::Closed
         ) {
             return Ok(());
@@ -214,6 +284,9 @@ async fn session<B: Backend>(
         .map_err(|_| ())?;
     state.ehlo = false;
     state.grant = None;
+    state.greeting = None;
+    state.core_esmtp = false;
+    state.encoding = BufferEncoding::Utf8;
     if matches!(mode, SubmissionMode::ImplicitTls) {
         reply(
             &mut stream,
@@ -223,7 +296,16 @@ async fn session<B: Backend>(
         )
         .await?;
     }
-    let _ = commands(&mut stream, true, &mut state, &auth, limits, deadline).await?;
+    let _ = commands(
+        &mut stream,
+        true,
+        &mut state,
+        &auth,
+        limits,
+        deadline,
+        input_profile,
+    )
+    .await?;
     Ok(())
 }
 
@@ -316,6 +398,7 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
     auth: &B,
     limits: Limits,
     deadline: Instant,
+    input_profile: Option<SmtpInputProfile>,
 ) -> Result<LoopEnd, ()> {
     loop {
         if state.commands >= limits.commands {
@@ -330,21 +413,96 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
         }
         let line = next_line(stream, limits, deadline).await?;
         state.commands += 1;
-        let Ok(text) = std::str::from_utf8(&line) else {
-            reply(stream, b"500 5.5.2 Invalid command\r\n", limits, deadline).await?;
-            continue;
+        let projected;
+        let (verb, args) = if input_profile.is_some() {
+            let helo_active = state
+                .greeting
+                .as_ref()
+                .is_some_and(|g| g.0 == GreetingVerb::Helo);
+            projected =
+                match project_command(&line, state.encoding, helo_active, InputLimits::default()) {
+                    Ok(command) => command,
+                    Err(_) => {
+                        reply(
+                            stream,
+                            b"451 4.3.2 Command input limit exceeded\r\n",
+                            limits,
+                            deadline,
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+            match projected.kind() {
+                InputKind::TlsOnPlainSocket => {
+                    reply(
+                        stream,
+                        b"501 5.5.2 TLS data is not an SMTP command\r\n",
+                        limits,
+                        deadline,
+                    )
+                    .await?;
+                    return Ok(LoopEnd::Closed);
+                }
+                InputKind::HeloNonAscii => {
+                    reply(
+                        stream,
+                        b"501 5.5.2 Non-ASCII command after HELO\r\n",
+                        limits,
+                        deadline,
+                    )
+                    .await?;
+                    continue;
+                }
+                InputKind::UnrecognizedLine => {
+                    reply(
+                        stream,
+                        b"502 5.5.1 Command not implemented\r\n",
+                        limits,
+                        deadline,
+                    )
+                    .await?;
+                    continue;
+                }
+                InputKind::Command => {}
+            }
+            // Only the fixed handlers below are dispatchable; no dynamic method
+            // lookup or capability follows from this source expression result.
+            (
+                projected
+                    .method()
+                    .and_then(|name| name.strip_prefix("cmd_"))
+                    .unwrap_or(""),
+                projected.remaining().unwrap_or(""),
+            )
+        } else {
+            let Ok(text) = std::str::from_utf8(&line) else {
+                reply(stream, b"500 5.5.2 Invalid command\r\n", limits, deadline).await?;
+                continue;
+            };
+            if text.chars().any(|c| c.is_control()) {
+                reply(stream, b"500 5.5.2 Invalid command\r\n", limits, deadline).await?;
+                continue;
+            }
+            text.split_once(' ').unwrap_or((text, ""))
         };
-        if text.chars().any(|c| c.is_control()) {
-            reply(stream, b"500 5.5.2 Invalid command\r\n", limits, deadline).await?;
-            continue;
-        }
-        let (verb, args) = text.split_once(' ').unwrap_or((text, ""));
         if !verb.eq_ignore_ascii_case("AUTH") && line.len() + 2 > limits.command_line {
             reply(stream, b"500 5.5.2 Command too long\r\n", limits, deadline).await?;
             continue;
         }
         if verb.eq_ignore_ascii_case("EHLO") || verb.eq_ignore_ascii_case("HELO") {
-            if args.is_empty() || args.contains(' ') {
+            let host = if input_profile.is_some() {
+                args.split(' ').next().unwrap_or("")
+            } else {
+                args
+            };
+            let invalid_host = host.is_empty()
+                || if input_profile.is_some() {
+                    host.bytes().any(|b| b.is_ascii_control())
+                } else {
+                    host.contains(' ')
+                };
+            if invalid_host {
                 reply(
                     stream,
                     b"501 5.5.2 Expected greeting domain\r\n",
@@ -354,9 +512,12 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
                 .await?;
             } else if verb.eq_ignore_ascii_case("HELO") {
                 state.ehlo = false;
+                state.greeting = Some((GreetingVerb::Helo, host.to_owned()));
                 reply(stream, b"250 mailtron\r\n", limits, deadline).await?;
             } else {
                 state.ehlo = true;
+                state.greeting = Some((GreetingVerb::Ehlo, host.to_owned()));
+                state.core_esmtp = true;
                 let capabilities = if encrypted {
                     b"250-mailtron\r\n250-AUTH PLAIN LOGIN\r\n250 ENHANCEDSTATUSCODES\r\n"
                         .as_slice()
@@ -420,24 +581,86 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
             || verb.eq_ignore_ascii_case("RCPT")
             || verb.eq_ignore_ascii_case("DATA")
         {
+            if input_profile.is_some() && verb.eq_ignore_ascii_case("RCPT") {
+                // Every MAIL candidate still ends in refusal and is discarded.
+                // No rejected MAIL is installed as an accepted transaction.
+                reply(
+                    stream,
+                    b"503 5.5.1 Use MAIL before RCPT\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+                continue;
+            }
+            if input_profile.is_some()
+                && verb.eq_ignore_ascii_case("MAIL")
+                && state.greeting.is_none()
+            {
+                reply(
+                    stream,
+                    b"503 5.5.1 Use EHLO or HELO before MAIL\r\n",
+                    limits,
+                    deadline,
+                )
+                .await?;
+                continue;
+            }
             // A definite revocation clears the selected credential grant. A
             // transient recheck failure retains it for a later fresh check,
             // while refusing this command. Queue/sender authorization remains
             // separate, so even a current grant never accepts message data.
-            let response = if let Some(grant) = state.grant.as_ref() {
+            let refusal = if let Some(grant) = state.grant.as_ref() {
                 match timeout_at(
                     deadline.min(Instant::now() + limits.idle),
                     auth.revalidate(grant),
                 )
                 .await
                 {
-                    Ok(Ok(true)) => b"451 4.3.2 Message queue is not ready\r\n".as_slice(),
+                    Ok(Ok(true)) => None,
                     Ok(Ok(false)) => {
                         state.grant = None;
-                        b"530 5.7.0 Authentication required\r\n".as_slice()
+                        Some(b"530 5.7.0 Authentication required\r\n".as_slice())
                     }
                     Ok(Err(_)) | Err(_) => {
-                        b"454 4.7.0 Authentication temporarily unavailable\r\n".as_slice()
+                        Some(b"454 4.7.0 Authentication temporarily unavailable\r\n".as_slice())
+                    }
+                }
+            } else if input_profile.is_some() {
+                Some(b"530 5.7.0 Authentication required\r\n".as_slice())
+            } else {
+                None
+            };
+            if let Some(response) = refusal {
+                reply(stream, response, limits, deadline).await?;
+                continue;
+            }
+            let response = if let Some(profile) =
+                input_profile.filter(|_| verb.eq_ignore_ascii_case("MAIL"))
+            {
+                match input::validate_mail(args, state.core_esmtp, profile) {
+                    Ok(()) => {
+                        // All core pre-init stages succeeded. Preserve the HELO
+                        // connection-encoding side effect even though the mail
+                        // candidate is immediately refused and never accepted.
+                        if state
+                            .greeting
+                            .as_ref()
+                            .is_some_and(|g| g.0 == GreetingVerb::Helo)
+                        {
+                            state.encoding = BufferEncoding::Latin1;
+                        }
+                        b"451 4.3.2 Message queue is not ready\r\n".as_slice()
+                    }
+                    Err(input::MailInputError::Preparse | input::MailInputError::Address) => {
+                        b"501 5.5.2 Invalid MAIL syntax\r\n".as_slice()
+                    }
+                    Err(input::MailInputError::Esmtp) => {
+                        b"555 5.5.4 Parameters require ESMTP\r\n".as_slice()
+                    }
+                    Err(input::MailInputError::Size) => b"550 5.3.4 Message too big\r\n".as_slice(),
+                    Err(input::MailInputError::Resource) => {
+                        b"451 4.3.2 MAIL input limit exceeded\r\n".as_slice()
                     }
                 }
             } else {
@@ -733,6 +956,14 @@ mod tests {
     }
     impl Lab {
         async fn start(mode: SubmissionMode, limits: Limits, permits: Arc<Semaphore>) -> Self {
+            Self::start_profile(mode, limits, permits, None).await
+        }
+        async fn start_profile(
+            mode: SubmissionMode,
+            limits: Limits,
+            permits: Arc<Semaphore>,
+            input_profile: Option<mailtron_config::SmtpInputProfile>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let (config, cert) = certificate();
@@ -749,7 +980,10 @@ mod tests {
                 watched,
                 auth,
                 receiver,
-                limits,
+                SessionSettings {
+                    limits,
+                    input_profile,
+                },
                 permits.clone(),
             ));
             Self {
@@ -1340,6 +1574,368 @@ mod tests {
             .await
             .expect("session exceeded total deadline despite a longer idle timeout");
         assert!(matches!(result, Ok(0) | Err(_)));
+        lab.finish().await;
+    }
+
+    fn input_profile() -> mailtron_config::SmtpInputProfile {
+        mailtron_config::SmtpInputProfile {
+            rfc1869_strict: true,
+            address_profile: mailtron_config::SmtpAddressProfile::Strict,
+            max_message_bytes: 100,
+            max_command_bytes: 512,
+        }
+    }
+
+    async fn input_lab(profile: mailtron_config::SmtpInputProfile) -> Lab {
+        Lab::start_profile(
+            SubmissionMode::ImplicitTls,
+            Limits::default(),
+            Arc::new(Semaphore::new(128)),
+            Some(profile),
+        )
+        .await
+    }
+
+    async fn authenticated_input(lab: &Lab) -> TlsStream<TcpStream> {
+        let mut stream = lab.secure().await;
+        assert!(response(&mut stream).await.starts_with("220 "));
+        let greeting = exchange(&mut stream, b"EHLO localhost\r\n").await;
+        assert!(greeting.contains("AUTH PLAIN LOGIN"));
+        assert!(!greeting.contains("PIPELINING"));
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("235 ")
+        );
+        stream
+    }
+
+    #[tokio::test]
+    async fn input_profile_routes_mail_in_order_without_accepting_a_transaction() {
+        let lab = input_lab(input_profile()).await;
+        let mut stream = authenticated_input(&lab).await;
+        // A selected credential does not relax the explicitly configured parser.
+        for command in [
+            b"MAIL FROM:a@b SIZE=101\r\n".as_slice(),
+            b"MAIL FROM:<a@@b> SIZE=101\r\n",
+        ] {
+            assert!(exchange(&mut stream, command).await.starts_with("501 "));
+        }
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b> SIZE=101\r\n")
+                .await
+                .starts_with("550 ")
+        );
+        // JavaScript SIZE conversion and the last parameter value remain observable.
+        for command in [
+            b"MAIL FROM:<a@b> SIZE=garbage\r\n".as_slice(),
+            b"MAIL FROM:<a@b> SIZE=101 size=1\r\n",
+            b"mAiL   FROM:<a@b> SIZE=1\r\n",
+        ] {
+            assert!(exchange(&mut stream, command).await.starts_with("451 "));
+            assert!(
+                exchange(&mut stream, b"RCPT TO:<c@d>\r\n")
+                    .await
+                    .starts_with("503 ")
+            );
+        }
+        assert!(exchange(&mut stream, b"DATA\r\n").await.starts_with("451 "));
+        assert!(exchange(&mut stream, b"NOOP\r\n").await.starts_with("250 "));
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn absent_input_profile_retains_the_existing_refusal_route() {
+        let lab = Lab::normal(SubmissionMode::ImplicitTls).await;
+        let mut stream = authenticated_input(&lab).await;
+        assert!(
+            exchange(&mut stream, b"EHLO localhost ignored\r\n")
+                .await
+                .starts_with("501 ")
+        );
+        for command in [
+            b"MAIL FROM:a@@b SIZE=999999\r\n".as_slice(),
+            b"RCPT TO:<c@d>\r\n",
+            b"DATA\r\n",
+        ] {
+            assert!(exchange(&mut stream, command).await.starts_with("451 "));
+        }
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn input_profile_initialization_alone_makes_connection_latin1_sticky() {
+        let lab = input_lab(input_profile()).await;
+        let mut stream = authenticated_input(&lab).await;
+        let unicode_mail = format!("MAIL FROM:<{}@b>\r\n", "é".repeat(32));
+        // UTF8: exactly 64 local-part bytes; Latin1: the same wire becomes 128.
+        assert!(
+            exchange(&mut stream, unicode_mail.as_bytes())
+                .await
+                .starts_with("451 ")
+        );
+        assert!(
+            exchange(&mut stream, b"HELO localhost ignored\r\n")
+                .await
+                .starts_with("250 ")
+        );
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b> SIZE=101\r\n")
+                .await
+                .starts_with("550 ")
+        );
+        assert!(
+            exchange(&mut stream, b"EHLO localhost ignored\r\n")
+                .await
+                .starts_with("250-")
+        );
+        // The rejected SIZE command did not reach initialization.
+        assert!(
+            exchange(&mut stream, unicode_mail.as_bytes())
+                .await
+                .starts_with("451 ")
+        );
+        assert!(
+            exchange(&mut stream, b"HELO localhost\r\n")
+                .await
+                .starts_with("250 ")
+        );
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b>\r\n")
+                .await
+                .starts_with("451 ")
+        );
+        // This is the source HELO non-ASCII branch, before normal MAIL dispatch.
+        assert!(
+            exchange(&mut stream, unicode_mail.as_bytes())
+                .await
+                .starts_with("501 ")
+        );
+        assert!(
+            exchange(&mut stream, b"EHLO localhost\r\n")
+                .await
+                .starts_with("250-")
+        );
+        assert!(
+            exchange(&mut stream, unicode_mail.as_bytes())
+                .await
+                .starts_with("501 ")
+        );
+        assert!(exchange(&mut stream, b"RSET\r\n").await.starts_with("250 "));
+        assert!(
+            exchange(&mut stream, unicode_mail.as_bytes())
+                .await
+                .starts_with("501 ")
+        );
+        // Encoding belongs to the connection, not the shared listener.
+        let mut fresh = authenticated_input(&lab).await;
+        assert!(
+            exchange(&mut fresh, unicode_mail.as_bytes())
+                .await
+                .starts_with("451 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 2);
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn input_profile_selects_strict_or_postel_address_rules_explicitly() {
+        let long_local = format!("MAIL FROM:<{}@b>\r\n", "a".repeat(65));
+        for (address_profile, expected) in [
+            (mailtron_config::SmtpAddressProfile::Strict, "501 "),
+            (mailtron_config::SmtpAddressProfile::Postel, "451 "),
+        ] {
+            let lab = input_lab(mailtron_config::SmtpInputProfile {
+                address_profile,
+                ..input_profile()
+            })
+            .await;
+            let mut stream = authenticated_input(&lab).await;
+            assert!(
+                exchange(&mut stream, long_local.as_bytes())
+                    .await
+                    .starts_with(expected)
+            );
+            lab.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn input_profile_uses_resolved_rfc1869_strictness_despite_selected_grant() {
+        for (rfc1869_strict, expected) in [(true, "501 "), (false, "451 ")] {
+            let lab = input_lab(mailtron_config::SmtpInputProfile {
+                rfc1869_strict,
+                ..input_profile()
+            })
+            .await;
+            let mut stream = authenticated_input(&lab).await;
+            assert!(
+                exchange(&mut stream, b"MAIL FROM:a@b\r\n")
+                    .await
+                    .starts_with(expected)
+            );
+            assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
+            lab.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn input_profile_rechecks_grants_before_mail_syntax_and_keeps_auth_separate() {
+        let lab = input_lab(input_profile()).await;
+        let mut stream = authenticated_input(&lab).await;
+        lab.validity.store(2, Ordering::SeqCst);
+        assert!(
+            exchange(&mut stream, b"MAIL malformed\r\n")
+                .await
+                .starts_with("454 ")
+        );
+        lab.validity.store(0, Ordering::SeqCst);
+        assert!(
+            exchange(&mut stream, b"MAIL malformed\r\n")
+                .await
+                .starts_with("501 ")
+        );
+        lab.validity.store(1, Ordering::SeqCst);
+        assert!(
+            exchange(&mut stream, b"MAIL malformed\r\n")
+                .await
+                .starts_with("530 ")
+        );
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 3);
+        lab.validity.store(0, Ordering::SeqCst);
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b>\r\n")
+                .await
+                .starts_with("530 ")
+        );
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 3);
+        assert!(
+            exchange(&mut stream, b"HELO localhost\r\n")
+                .await
+                .starts_with("250 ")
+        );
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("503 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
+        exchange(&mut stream, b"EHLO localhost\r\n").await;
+        assert!(
+            exchange(&mut stream, b"AUTH   PLAIN\r\n")
+                .await
+                .starts_with("334 ")
+        );
+        let answer = format!("{}\r\n", STANDARD.encode(b"\0user\0pass"));
+        let result = exchange(&mut stream, answer.as_bytes()).await;
+        assert!(result.starts_with("235 "));
+        assert!(
+            !result.contains("user") && !result.contains("pass") && !result.contains(answer.trim())
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b>\r\n")
+                .await
+                .starts_with("451 ")
+        );
+        assert_eq!(lab.rechecks.load(Ordering::SeqCst), 4);
+        lab.finish().await;
+    }
+
+    #[tokio::test]
+    async fn input_profile_command_limit_includes_crlf_and_can_exceed_old_default() {
+        for max_command_bytes in [64, 1024] {
+            let lab = input_lab(mailtron_config::SmtpInputProfile {
+                max_command_bytes,
+                ..input_profile()
+            })
+            .await;
+            let mut stream = authenticated_input(&lab).await;
+            let exact = format!("NOOP {}\r\n", "x".repeat(max_command_bytes - 7));
+            assert_eq!(exact.len(), max_command_bytes);
+            assert!(
+                exchange(&mut stream, exact.as_bytes())
+                    .await
+                    .starts_with("250 ")
+            );
+            let over = format!("NOOP {}\r\n", "x".repeat(max_command_bytes - 6));
+            assert!(
+                exchange(&mut stream, over.as_bytes())
+                    .await
+                    .starts_with("500 ")
+            );
+            assert!(exchange(&mut stream, b"NOOP\r\n").await.starts_with("250 "));
+            lab.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn input_profile_starttls_keeps_transport_reset_and_sasl_boundaries() {
+        let lab = Lab::start_profile(
+            SubmissionMode::StartTls,
+            Limits::default(),
+            Arc::new(Semaphore::new(128)),
+            Some(input_profile()),
+        )
+        .await;
+        let mut socket = TcpStream::connect(lab.address).await.unwrap();
+        response(&mut socket).await;
+        assert!(
+            exchange(&mut socket, &plain("user", "pass"))
+                .await
+                .starts_with("530 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 0);
+        exchange(&mut socket, b"EHLO localhost\r\n").await;
+        assert!(
+            exchange(&mut socket, b"STARTTLS\r\n")
+                .await
+                .starts_with("220 ")
+        );
+        let mut stream = timeout(
+            Duration::from_secs(2),
+            lab.client
+                .connect(ServerName::try_from("localhost").unwrap(), socket),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            exchange(&mut stream, &plain("user", "pass"))
+                .await
+                .starts_with("503 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 0);
+        let capabilities = exchange(&mut stream, b"EHLO localhost\r\n").await;
+        assert!(!capabilities.contains("STARTTLS") && !capabilities.contains("PIPELINING"));
+        assert!(
+            exchange(&mut stream, b"AUTH LOGIN\r\n")
+                .await
+                .starts_with("334 ")
+        );
+        assert!(
+            exchange(&mut stream, b"dXNlcg==\r\n")
+                .await
+                .starts_with("334 ")
+        );
+        assert!(
+            exchange(&mut stream, b"cGFzcw==\r\n")
+                .await
+                .starts_with("235 ")
+        );
+        assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            exchange(&mut stream, b"MAIL FROM:<a@b>\r\n")
+                .await
+                .starts_with("451 ")
+        );
+        assert!(
+            exchange(&mut stream, b"RCPT TO:<c@d>\r\n")
+                .await
+                .starts_with("503 ")
+        );
+        assert!(exchange(&mut stream, b"DATA\r\n").await.starts_with("451 "));
         lab.finish().await;
     }
 }

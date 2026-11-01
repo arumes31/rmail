@@ -37,6 +37,13 @@ fn command() -> Command {
         "NPM_CERT_SYNC_ENABLED",
         "NPM_CERT_SOURCE_DIR",
         "NPM_CERT_SYNC_INTERVAL",
+        "SUBMISSION_BIND",
+        "SMTPS_BIND",
+        "SMTP_INPUT_PROFILE",
+        "SMTP_RFC1869_STRICT",
+        "SMTP_ADDRESS_PROFILE",
+        "SMTP_MAX_MESSAGE_BYTES",
+        "SMTP_COMMAND_LINE_BYTES",
     ] {
         command.env_remove(key);
     }
@@ -95,6 +102,116 @@ async fn http(address: SocketAddr, path: &str) -> String {
     })
     .await
     .expect("CLI loopback health request timed out")
+}
+
+#[tokio::test]
+async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
+    async fn smtp_code(stream: &mut (impl AsyncReadExt + Unpin)) -> u16 {
+        timeout(Duration::from_secs(3), async {
+            for _ in 0..16 {
+                let mut line = Vec::new();
+                while !line.ends_with(b"\r\n") {
+                    assert!(line.len() < 1024);
+                    line.push(stream.read_u8().await.unwrap());
+                }
+                assert!(line.len() >= 6 && line[..3].iter().all(u8::is_ascii_digit));
+                if line[3] == b' ' {
+                    return u16::from(line[0] - b'0') * 100
+                        + u16::from(line[1] - b'0') * 10
+                        + u16::from(line[2] - b'0');
+                }
+                assert_eq!(line[3], b'-');
+            }
+            panic!("too many SMTP response lines")
+        })
+        .await
+        .expect("SMTP executable reply timed out")
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let certificate = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_file = directory.path().join("cert.pem");
+    let key_file = directory.path().join("key.pem");
+    fs::write(&cert_file, certificate.cert.pem()).unwrap();
+    fs::write(&key_file, certificate.signing_key.serialize_pem()).unwrap();
+    let client = connector(&[&certificate]);
+    for enabled in [false, true] {
+        let reservations: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addresses: Vec<_> = reservations
+            .iter()
+            .map(|r| r.local_addr().unwrap())
+            .collect();
+        let mut server = command();
+        server
+            .arg("serve")
+            .env("DATABASE_URL", "postgresql://lab:synthetic@127.0.0.1:9/lab")
+            .env("HTTP_BIND", addresses[0].to_string())
+            .env("HEALTH_BIND", addresses[1].to_string())
+            .env("SMTPS_BIND", addresses[2].to_string())
+            .env("TLS_CERT_FILE", &cert_file)
+            .env("TLS_KEY_FILE", &key_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if enabled {
+            server
+                .env("SMTP_INPUT_PROFILE", "haraka-3.3.5")
+                .env("SMTP_RFC1869_STRICT", "true")
+                .env("SMTP_ADDRESS_PROFILE", "strict")
+                .env("SMTP_MAX_MESSAGE_BYTES", "100")
+                .env("SMTP_COMMAND_LINE_BYTES", "1024");
+        }
+        drop(reservations);
+        let mut process = Process(server.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let socket = loop {
+            assert!(
+                process.0.try_wait().unwrap().is_none(),
+                "serve exited before SMTPS startup"
+            );
+            if let Ok(socket) = TcpStream::connect(addresses[2]).await {
+                break socket;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "serve did not open SMTPS listener"
+            );
+            sleep(Duration::from_millis(20)).await;
+        };
+        let mut tls = timeout(
+            Duration::from_secs(3),
+            client.connect(ServerName::try_from("localhost").unwrap(), socket),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(smtp_code(&mut tls).await, 220);
+        let long_noop = format!("NOOP {}\r\n", "x".repeat(1017));
+        assert_eq!(long_noop.len(), 1024);
+        let commands: Vec<(&[u8], u16)> = vec![
+            (b"MAIL FROM:<a@b>\r\n", if enabled { 503 } else { 451 }),
+            (
+                b"EHLO client.invalid ignored\r\n",
+                if enabled { 250 } else { 501 },
+            ),
+            (b"EHLO client.invalid\r\n", 250),
+            (b"MAIL FROM:<a@b>\r\n", if enabled { 530 } else { 451 }),
+            (long_noop.as_bytes(), if enabled { 250 } else { 500 }),
+            (b"RCPT TO:<c@d>\r\n", if enabled { 503 } else { 451 }),
+            (b"DATA\r\n", if enabled { 530 } else { 451 }),
+            (b"QUIT\r\n", 221),
+        ];
+        for (bytes, expected) in commands {
+            tls.write_all(bytes).await.unwrap();
+            assert_eq!(
+                smtp_code(&mut tls).await,
+                expected,
+                "profile enabled: {enabled}"
+            );
+        }
+        assert!(process.0.try_wait().unwrap().is_none());
+    }
 }
 
 #[tokio::test]

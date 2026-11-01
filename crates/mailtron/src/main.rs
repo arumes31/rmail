@@ -203,12 +203,13 @@ async fn serve() -> Result<(), String> {
         });
         if let Some(auth) = auth {
             for (listener, mode) in mail_listeners {
-                services.spawn(mailtron::submission::serve(
+                services.spawn(mailtron::submission::serve_with_input_profile(
                     listener,
                     mode,
                     certificates.clone(),
                     auth.clone(),
                     stop.subscribe(),
+                    config.smtp_input,
                 ));
             }
         }
