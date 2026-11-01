@@ -11,6 +11,7 @@ pub mod identity_import;
 pub mod identity_projection;
 pub mod migration;
 mod password_verify;
+pub mod raw_headers;
 pub mod redirect_membership;
 pub mod sender_normalization;
 pub mod sender_policy;
