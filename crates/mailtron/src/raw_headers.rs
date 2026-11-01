@@ -222,10 +222,12 @@ impl RawHeaders {
             .fields
             .iter()
             .enumerate()
-            .map(|(index, field)| match array_index(&field.name) {
-                Some(number) => (0u8, number, index),
-                None => (1u8, 0, index),
-            })
+            .map(
+                |(index, field)| match ecma_string::array_index(&field.name) {
+                    Some(number) => (0u8, number, index),
+                    None => (1u8, 0, index),
+                },
+            )
             .collect();
         next.order = (0..k).collect();
         next.order.sort_unstable_by_key(|&index| keys[index]);
@@ -367,20 +369,6 @@ fn normalized_name(header: &str) -> &str {
 
 fn is_space(c: char) -> bool {
     ecma_string::is_whitespace(c as u32)
-}
-
-fn array_index(name: &str) -> Option<u32> {
-    if name.is_empty() || (name.len() > 1 && name.starts_with('0')) {
-        return None;
-    }
-    let mut value = 0u32;
-    for byte in name.bytes() {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
-    }
-    (value != u32::MAX).then_some(value)
 }
 
 pub(crate) fn validate(limits: RawHeaderLimits) -> Result<(), RawHeaderError> {

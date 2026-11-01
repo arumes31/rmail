@@ -8,6 +8,7 @@ mod ecma_string;
 pub mod envelope_address;
 mod envelope_idna;
 pub mod header_address;
+pub mod header_decode;
 pub mod identity_import;
 pub mod identity_projection;
 pub mod migration;

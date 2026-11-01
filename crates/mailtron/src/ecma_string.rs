@@ -11,6 +11,21 @@ pub(crate) fn lowercase(input: &str) -> String {
     input.to_lowercase()
 }
 
+/// Canonical ECMAScript array-index property names, excluding 2^32-1.
+pub(crate) fn array_index(name: &str) -> Option<u32> {
+    if name.is_empty() || (name.len() > 1 && name.starts_with('0')) {
+        return None;
+    }
+    let mut value = 0u32;
+    for byte in name.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+    }
+    (value != u32::MAX).then_some(value)
+}
+
 /// Exact UTF8 length in this pinned epoch. Contextual final sigma changes
 /// spelling, but both sigma forms occupy the same number of UTF8 bytes.
 pub(crate) fn lowercase_utf8_len(input: &str) -> usize {

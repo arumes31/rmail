@@ -13,19 +13,19 @@ axum-server = { version = "0.8.0", default-features = false, features = ["tls-ru
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate"] }
-tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util", "sync"] }
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util", "sync", "process"] }
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 sha-crypt = { version = "=0.6.0", default-features = false, features = ["password-hash"] }
 zeroize = "=1.9.1"
 base64 = "=0.22.1"
+sha2 = { version = "=0.11.0", default-features = false }
 idna = { version = "=1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
 idna_adapter = { version = "=1.2.1", features = ["compiled_data"] }
 url = { version = "=2.5.8", default-features = false, features = ["std"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
-sha2 = { version = "=0.11.0", default-features = false }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tower = { version = "0.5", features = ["util"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }

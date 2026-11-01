@@ -17,6 +17,12 @@ impl HeaderText {
         Self { units }
     }
 
+    /// Decoder-owned values are admitted only after a bounded output check.
+    /// Isolated UTF16 units remain valid data, not a UTF8 repair request.
+    pub(crate) fn from_decoder_units(units: Vec<u16>, maximum: usize) -> Option<Self> {
+        (units.len() <= maximum).then_some(Self { units })
+    }
+
     pub fn as_utf16(&self) -> &[u16] {
         &self.units
     }
