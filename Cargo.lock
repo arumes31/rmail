@@ -1074,6 +1074,7 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "idna",
+ "idna_adapter",
  "mailtron-config",
  "mailtron-legacy",
  "mailtron-tls",
@@ -1083,11 +1084,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha-crypt",
+ "sha2 0.11.0",
  "sqlx",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "tower",
+ "url",
  "zeroize",
 ]
 
