@@ -173,6 +173,11 @@ try {
     $lateState = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.identity_auth_version_seq') IS NULL AND NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='mailtron.identity_users'::regclass AND attname IN ('account_auth_version','password_auth_version') AND NOT attisdropped) AND (SELECT count(*)=1 FROM pg_proc WHERE pronamespace='mailtron'::regnamespace AND prorettype='trigger'::regtype) AND (SELECT count(*)=6 FROM mailtron._sqlx_migrations WHERE success)"
     if ($lateState -ne 't') { throw 'Late auth-version migration failure left partial DDL/backfill/history.' }
     Invoke-LabSql 'mailtron_migrator' 'DROP FUNCTION mailtron.identity_activation_auth_version()' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.identity_sender_accounts (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $senderRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=7 FROM mailtron._sqlx_migrations WHERE success) AND NOT EXISTS(SELECT 1 FROM mailtron._sqlx_migrations WHERE version NOT IN (1,2,3,4,5,6,7)) AND has_table_privilege('mailtron_app','mailtron.identity_smtp_credentials','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
+    if ($senderRollback -ne 't') { throw 'Sender-context migration failure altered prior ledger or rights.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_sender_accounts' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -261,7 +266,11 @@ try {
     }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '7') { throw 'Migration is not idempotent.' }
+    if ($applied -ne '8') { throw 'Migration is not idempotent.' }
+    if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.identity_sender_accounts') -ne '0') { throw 'Inactive sender accounts exposed.' }
+    Invoke-LabSql 'mailtron_dovecot' 'SELECT * FROM mailtron.identity_sender_accounts' -ShouldFail
+    $senderRights = Invoke-LabSql 'mailtron_bootstrap' "SELECT has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND NOT has_table_privilege('mailtron_dovecot','mailtron.identity_sender_accounts','SELECT')"
+    if ($senderRights -ne 't') { throw 'Sender context rights are not isolated.' }
     Write-Output 'PASS: transactional migration rollback/retry, idempotence and role separation'
 
     # Both missing and future schemas must make readiness fail without killing liveness.

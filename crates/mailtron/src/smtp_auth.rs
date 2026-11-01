@@ -59,6 +59,40 @@ pub struct SmtpAuthGrant {
     issuer: Arc<()>,
 }
 
+/// Current account metadata read in the same snapshot as a concrete grant check.
+/// This is neither an authentication proof nor permission to send or enqueue.
+/// Reading a getter does not revalidate the snapshot. Preserve this exact address
+/// separately from any normalized sender-comparison address.
+pub struct SenderContext {
+    address: String,
+    disabled: Option<bool>,
+    strict_from_disabled: Option<bool>,
+    domain_name: Option<String>,
+    user_revision: i64,
+}
+
+impl SenderContext {
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn disabled(&self) -> Option<bool> {
+        self.disabled
+    }
+
+    pub fn strict_from_disabled(&self) -> Option<bool> {
+        self.strict_from_disabled
+    }
+
+    pub fn domain_name(&self) -> Option<&str> {
+        self.domain_name.as_deref()
+    }
+
+    pub fn user_revision(&self) -> i64 {
+        self.user_revision
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GrantIdentity {
     generation_id: i64,
@@ -317,6 +351,81 @@ impl SmtpAuthenticator {
             return Err(SmtpAuthError::Timeout);
         }
         Ok(result.is_some())
+    }
+
+    /// Read current account policy metadata only while this issuer's exact
+    /// credential grant is valid in the same fresh statement snapshot. Policy
+    /// changes need not invalidate AUTH; subsequent calls observe their new
+    /// values. This does not hold policy/mutation locks for queue acceptance.
+    pub async fn read_sender_context(
+        &self,
+        grant: &SmtpAuthGrant,
+    ) -> Result<Option<SenderContext>, SmtpAuthError> {
+        if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + self.policy.total_timeout;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        let (kind, id) = match grant.origin.source {
+            CredentialSource::Main => ("main", None),
+            CredentialSource::Session(id) => ("session", Some(id)),
+        };
+        let result = timeout_at(deadline, async {
+            let mut connection = PgConnection::connect_with(&self.options)
+                .await
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            // The credential view supplies current activation and session
+            // expiry. No password column is selected. The domain cap applies
+            // before transmission; oversize values are errors, not truncation.
+            let row = sqlx::query("SELECT a.address,a.disabled,a.strict_from_disabled,a.user_revision,CASE WHEN octet_length(a.domain_name)<=1024 THEN a.domain_name ELSE NULL END AS domain_name,coalesce(octet_length(a.domain_name)>1024,false) AS oversized FROM mailtron.identity_smtp_credentials c JOIN mailtron.identity_sender_accounts a ON a.address=c.address AND a.generation_id=c.generation_id AND a.account_auth_version=c.account_auth_version AND a.generation_auth_version=c.generation_auth_version AND a.activation_auth_version=c.activation_auth_version WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.credential_kind=$6 AND c.credential_id IS NOT DISTINCT FROM $7 AND c.credential_auth_version=$8 AND c.disabled IS FALSE AND a.disabled IS FALSE LIMIT 1")
+                .bind(&grant.address)
+                .bind(grant.identity.generation_id)
+                .bind(grant.identity.account_version)
+                .bind(grant.identity.generation_version)
+                .bind(grant.identity.activation_version)
+                .bind(kind)
+                .bind(id)
+                .bind(grant.origin.version)
+                .fetch_optional(&mut connection)
+                .await
+                .map_err(|_| SmtpAuthError::Unavailable)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            if row
+                .try_get::<bool, _>("oversized")
+                .map_err(|_| SmtpAuthError::Unavailable)?
+            {
+                return Err(SmtpAuthError::LimitExceeded);
+            }
+            Ok(Some(SenderContext {
+                address: row
+                    .try_get("address")
+                    .map_err(|_| SmtpAuthError::Unavailable)?,
+                disabled: row
+                    .try_get("disabled")
+                    .map_err(|_| SmtpAuthError::Unavailable)?,
+                strict_from_disabled: row
+                    .try_get("strict_from_disabled")
+                    .map_err(|_| SmtpAuthError::Unavailable)?,
+                domain_name: row
+                    .try_get("domain_name")
+                    .map_err(|_| SmtpAuthError::Unavailable)?,
+                user_revision: row
+                    .try_get("user_revision")
+                    .map_err(|_| SmtpAuthError::Unavailable)?,
+            }))
+        })
+        .await
+        .map_err(|_| SmtpAuthError::Timeout)??;
+        if Instant::now() >= deadline {
+            return Err(SmtpAuthError::Timeout);
+        }
+        Ok(result)
     }
 
     async fn lookup_grant_candidates(
@@ -653,11 +762,16 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&issuer.clone().issuer, &grant.issuer));
         assert_eq!(other.revalidate(&grant).await, Ok(false));
+        assert!(matches!(other.read_sender_context(&grant).await, Ok(None)));
         let _held = issuer.permits.clone().acquire_many_owned(4).await.unwrap();
         assert_eq!(
             issuer.clone().revalidate(&grant).await,
             Err(SmtpAuthError::Busy)
         );
+        assert!(matches!(
+            issuer.clone().read_sender_context(&grant).await,
+            Err(SmtpAuthError::Busy)
+        ));
     }
 
     const RACE_HASH: &str = "$6$MailtronTest$CDf1EsS1JQHCMCbqPlUbCYMDvVHvCbIo02hJ7CCAeX10fLrxtIekp8Q65jIo2hNeOYHzMcjUDELXa1.Dwn8s60";
