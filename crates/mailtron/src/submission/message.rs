@@ -90,6 +90,7 @@ pub enum SenderHeaderState {
 pub struct SenderMessageInput {
     envelope: EnvelopeAddress,
     headers: DecodedDataHeaderCollector,
+    framed_line_limit: usize,
 }
 
 /// Keeps the message borrow and, when available, that collector's exact header
@@ -150,11 +151,18 @@ impl SenderMessageInput {
         )
         .await
         .map_err(SenderInputError::Headers)?;
-        Ok(Self { envelope, headers })
+        Ok(Self {
+            envelope,
+            headers,
+            framed_line_limit: settings.collection.max_line_bytes,
+        })
     }
 
     pub fn envelope(&self) -> &EnvelopeAddress {
         &self.envelope
+    }
+    pub(crate) fn framed_line_limit(&self) -> usize {
+        self.framed_line_limit
     }
     pub fn headers(&self) -> &DecodedDataHeaderCollector {
         &self.headers
