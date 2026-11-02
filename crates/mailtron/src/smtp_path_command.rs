@@ -63,6 +63,10 @@ impl PathCommandParts {
     pub fn parameters(&self) -> &[String] {
         &self.parameters
     }
+
+    pub(crate) fn into_parameters(self) -> Vec<String> {
+        self.parameters
+    }
 }
 
 /// Preserve the copied helper's string results within explicit resource limits.

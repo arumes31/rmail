@@ -1,12 +1,12 @@
 //! MAIL caller-stage validation adapted from Haraka 3.3.5 (MIT).
 //! See LICENSES/haraka-MIT.txt for the upstream notice.
 //!
-//! Only the nonempty-parameter predicate and the final SIZE value are observed.
+//! Raw ordered parameters and the final SIZE value are retained.
 //! The existing pre-parser guarantees ASCII keyword syntax and nonempty values
 //! without ECMAScript whitespace or `=`. Its tokens therefore all match the
 //! caller's parameter regex. A nonempty map is equivalent to a nonempty token
 //! list, and the last case-insensitive SIZE token supplies its value (or null).
-//! This avoids allocating a general map without claiming other map semantics.
+//! A borrowed last-value lookup avoids allocating a second parameter map.
 //! Success here is not transaction initialization, permission or mail acceptance.
 
 use crate::ecma_string;
@@ -23,6 +23,45 @@ pub(super) enum MailInputError {
     Resource,
 }
 
+/// The actual parser result and its grammar settings, never SMTP authority.
+/// Private construction and ownership prevent replacing the parsed envelope.
+pub(super) struct ParsedMailCommand {
+    envelope: EnvelopeAddress,
+    parameters: Vec<String>,
+    profile: SmtpInputProfile,
+    esmtp: bool,
+}
+
+impl ParsedMailCommand {
+    pub(super) fn envelope(&self) -> &EnvelopeAddress {
+        &self.envelope
+    }
+
+    pub(super) fn parameters(&self) -> &[String] {
+        &self.parameters
+    }
+
+    /// Outer None is absent; Some(None) is a present valueless parameter.
+    /// Case-insensitive last occurrence matches the source's parameter map.
+    pub(super) fn parameter(&self, name: &str) -> Option<Option<&str>> {
+        self.parameters.iter().rev().find_map(|parameter| {
+            let (key, value) = match parameter.split_once('=') {
+                Some((key, value)) => (key, Some(value)),
+                None => (parameter.as_str(), None),
+            };
+            key.eq_ignore_ascii_case(name).then_some(value)
+        })
+    }
+
+    pub(super) fn profile(&self) -> SmtpInputProfile {
+        self.profile
+    }
+
+    pub(super) fn esmtp(&self) -> bool {
+        self.esmtp
+    }
+}
+
 pub(super) fn validate_mail(
     args: &str,
     esmtp: bool,
@@ -37,7 +76,7 @@ pub(super) fn parse_mail_input(
     args: &str,
     esmtp: bool,
     profile: SmtpInputProfile,
-) -> Result<EnvelopeAddress, MailInputError> {
+) -> Result<ParsedMailCommand, MailInputError> {
     // The listener's maximum 65536 raw bytes can expand to three UTF8 bytes per
     // byte during Node-compatible decoding. Do not inherit the helper's smaller
     // default input/token limits. Its own hard limits and work guard still apply.
@@ -57,27 +96,26 @@ pub(super) fn parse_mail_input(
     };
     let envelope =
         parse_envelope(parts.address(), address_profile).map_err(|_| MailInputError::Address)?;
+    let mail = ParsedMailCommand {
+        envelope,
+        parameters: parts.into_parameters(),
+        profile,
+        esmtp,
+    };
 
     // This gate precedes every SIZE coercion, including valueless parameters.
-    if !esmtp && !parts.parameters().is_empty() {
+    if !mail.esmtp() && !mail.parameters().is_empty() {
         return Err(MailInputError::Esmtp);
     }
-    let mut size = None;
-    for parameter in parts.parameters() {
-        let (name, value) = match parameter.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (parameter.as_str(), None),
-        };
-        if name.eq_ignore_ascii_case("SIZE") {
-            size = value;
-        }
-    }
     if profile.max_message_bytes != 0
-        && size.is_some_and(|value| size_exceeds(value, profile.max_message_bytes))
+        && mail
+            .parameter("SIZE")
+            .flatten()
+            .is_some_and(|value| size_exceeds(value, profile.max_message_bytes))
     {
         return Err(MailInputError::Size);
     }
-    Ok(envelope)
+    Ok(mail)
 }
 
 fn size_exceeds(value: &str, maximum: u64) -> bool {
@@ -185,6 +223,45 @@ mod tests {
             max_message_bytes: 100,
             max_command_bytes: 65_536,
         }
+    }
+
+    #[test]
+    fn parsed_mail_preserves_order_and_last_value() {
+        let p = profile();
+        let mail = parse_mail_input(
+            "FROM:<sender@example.invalid> SIZE=999 size=100 X-Test=One x-test SMTPUTF8 BODY=8BITMIME",
+            true,
+            p,
+        )
+        .expect("the existing last SIZE gate accepts 100");
+        assert_eq!(mail.envelope().user(), "sender");
+        assert_eq!(mail.envelope().host(), "example.invalid");
+        assert_eq!(
+            mail.parameters(),
+            [
+                "SIZE=999",
+                "size=100",
+                "X-Test=One",
+                "x-test",
+                "SMTPUTF8",
+                "BODY=8BITMIME",
+            ]
+        );
+        assert_eq!(mail.parameter("SiZe"), Some(Some("100")));
+        assert_eq!(mail.parameter("X-TEST"), Some(None));
+        assert_eq!(mail.parameter("SMTPUTF8"), Some(None));
+        assert_eq!(mail.parameter("body"), Some(Some("8BITMIME")));
+        assert_eq!(mail.parameter("missing"), None);
+        assert_eq!(mail.profile(), p);
+        assert!(mail.esmtp());
+
+        let flag = parse_mail_input("FROM:<> SIZE=999 size", true, p)
+            .expect("the last valueless SIZE clears the earlier value");
+        assert!(flag.envelope().is_null());
+        assert_eq!(flag.parameter("SIZE"), Some(None));
+        let plain = parse_mail_input("FROM:<sender@example.invalid>", false, p).unwrap();
+        assert!(!plain.esmtp());
+        assert!(plain.parameters().is_empty());
     }
 
     #[test]

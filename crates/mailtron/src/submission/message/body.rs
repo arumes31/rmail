@@ -76,9 +76,20 @@ impl SenderMessageInput {
         settings: SenderInputSettings,
         stream: SenderStreamSettings<'_>,
     ) -> Result<Self, SenderInputError> {
+        let stream = PreparedSenderStream::new(stream)?;
+        Self::validate_settings(&settings)?;
+        let mail = parse_mail_input(args, esmtp, settings.mail)?;
+        Self::from_parsed_mail_with_body(body, mail, settings, stream).await
+    }
+
+    pub(in crate::submission) async fn from_parsed_mail_with_body(
+        body: &BodyFactory,
+        mail: ParsedMailCommand,
+        settings: SenderInputSettings,
+        stream: PreparedSenderStream,
+    ) -> Result<Self, SenderInputError> {
         let mut input =
-            Self::from_mail_command_with_stream(body.headers(), args, esmtp, settings, stream)
-                .await?;
+            Self::from_parsed_mail_with_stream(body.headers(), mail, settings, stream).await?;
         input.body = Some(BodyInput {
             factory: body.clone(),
             tree: None,

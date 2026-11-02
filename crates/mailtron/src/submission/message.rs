@@ -1,7 +1,7 @@
 //! One owner binds a parsed MAIL candidate to its own raw header observation.
 //! No accepted MAIL, authentication, DATA completion or queue grant is issued.
 mod body;
-use super::input::{MailInputError, parse_mail_input};
+use super::input::{MailInputError, ParsedMailCommand, parse_mail_input};
 use crate::{
     data_headers::{
         DataCollectionProfile, DataCollectorLimits, DataHeaderCompletion, DataPhase,
@@ -52,6 +52,31 @@ pub struct SenderStreamSettings<'a> {
     pub uuid: &'a str,
     pub profile: MessageStreamProfile,
     pub limits: StreamLimits,
+}
+
+/// One prepared spool, preserving the command constructors' resource order.
+/// This carries no parsed MAIL, authentication or acceptance authority.
+pub(in crate::submission) struct PreparedSenderStream {
+    stream: MessageStream,
+    max_line_bytes: usize,
+}
+
+impl PreparedSenderStream {
+    pub(in crate::submission) fn new(
+        settings: SenderStreamSettings<'_>,
+    ) -> Result<Self, SenderInputError> {
+        let stream = MessageStream::new(
+            settings.service,
+            settings.uuid,
+            settings.profile,
+            settings.limits,
+        )
+        .map_err(SenderInputError::Stream)?;
+        Ok(Self {
+            stream,
+            max_line_bytes: settings.limits.max_line_bytes,
+        })
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamInputError {
@@ -133,7 +158,7 @@ pub enum SenderHeaderState {
 /// Private fields prevent substituting an independently supplied envelope or
 /// collector. All header changes pass through this same owner.
 pub struct SenderMessageInput {
-    envelope: EnvelopeAddress,
+    mail: ParsedMailCommand,
     headers: DecodedDataHeaderCollector,
     framed_line_limit: usize,
     stream: Option<MessageStream>,
@@ -172,7 +197,7 @@ impl HeaderSenderCandidate<'_> {
         self.proof.as_ref().map(DataHeaderCompletion::profile_epoch)
     }
     pub fn is_null_reverse_path(&self) -> bool {
-        self.owner.envelope.is_null()
+        self.owner.envelope().is_null()
     }
 }
 
@@ -183,15 +208,32 @@ impl SenderMessageInput {
         esmtp: bool,
         settings: SenderInputSettings,
     ) -> Result<Self, SenderInputError> {
+        Self::validate_settings(&settings)?;
+        // The one parser retains the command's raw parameters and profile.
+        // No new socket framer or wire limit is introduced here.
+        let mail = parse_mail_input(args, esmtp, settings.mail)?;
+        Self::from_parsed_mail(factory, mail, settings).await
+    }
+
+    fn validate_settings(settings: &SenderInputSettings) -> Result<(), SenderInputError> {
         if settings.mail.max_message_bytes > 9_007_199_254_740_991
             || !(2..=65_536).contains(&settings.mail.max_command_bytes)
             || settings.data.max_message_bytes != NonZeroU64::new(settings.mail.max_message_bytes)
         {
             return Err(SenderInputError::InvalidProfile);
         }
-        // args are already command arguments. The existing parser retains its
-        // decoding-expansion budget; this constructor adds no socket framer.
-        let envelope = parse_mail_input(args, esmtp, settings.mail)?;
+        Ok(())
+    }
+
+    pub(in crate::submission) async fn from_parsed_mail(
+        factory: &HeaderDecodeFactory,
+        mail: ParsedMailCommand,
+        settings: SenderInputSettings,
+    ) -> Result<Self, SenderInputError> {
+        Self::validate_settings(&settings)?;
+        if mail.profile() != settings.mail {
+            return Err(SenderInputError::InvalidProfile);
+        }
         let headers = DecodedDataHeaderCollector::new(
             factory,
             settings.data,
@@ -201,7 +243,7 @@ impl SenderMessageInput {
         .await
         .map_err(SenderInputError::Headers)?;
         Ok(Self {
-            envelope,
+            mail,
             headers,
             framed_line_limit: settings.collection.max_line_bytes,
             stream: None,
@@ -218,12 +260,26 @@ impl SenderMessageInput {
         settings: SenderInputSettings,
         stream: SenderStreamSettings<'_>,
     ) -> Result<Self, SenderInputError> {
-        let spool = MessageStream::new(stream.service, stream.uuid, stream.profile, stream.limits)
-            .map_err(SenderInputError::Stream)?;
-        let mut input = Self::from_mail_command(factory, args, esmtp, settings).await?;
-        input.framed_line_limit = input.framed_line_limit.min(stream.limits.max_line_bytes);
-        input.stream = Some(spool);
+        let stream = PreparedSenderStream::new(stream)?;
+        Self::validate_settings(&settings)?;
+        let mail = parse_mail_input(args, esmtp, settings.mail)?;
+        Self::from_parsed_mail_with_stream(factory, mail, settings, stream).await
+    }
+
+    pub(in crate::submission) async fn from_parsed_mail_with_stream(
+        factory: &HeaderDecodeFactory,
+        mail: ParsedMailCommand,
+        settings: SenderInputSettings,
+        stream: PreparedSenderStream,
+    ) -> Result<Self, SenderInputError> {
+        let mut input = Self::from_parsed_mail(factory, mail, settings).await?;
+        input.framed_line_limit = input.framed_line_limit.min(stream.max_line_bytes);
+        input.stream = Some(stream.stream);
         Ok(input)
+    }
+
+    pub(in crate::submission) fn parsed_mail(&self) -> &ParsedMailCommand {
+        &self.mail
     }
     pub fn stream_metadata(&self) -> Option<&MessageStream> {
         self.stream.as_ref()
@@ -364,7 +420,7 @@ impl SenderMessageInput {
     }
 
     pub fn envelope(&self) -> &EnvelopeAddress {
-        &self.envelope
+        self.parsed_mail().envelope()
     }
     pub(crate) fn framed_line_limit(&self) -> usize {
         self.framed_line_limit
@@ -417,7 +473,7 @@ impl SenderMessageInput {
         {
             return Err(SenderCandidateError::Resource);
         }
-        let envelope_comparison = Some(comparison(self.envelope.user(), self.envelope.host())?);
+        let envelope_comparison = Some(comparison(self.envelope().user(), self.envelope().host())?);
         let (state, header_comparison) = match parsed {
             Err(error) => (SenderHeaderState::ParseFailure(error), None),
             Ok(items) => match items.first() {
@@ -605,4 +661,243 @@ fn comparison(user: &str, host: &str) -> Result<String, NormalizationError> {
     joined.push('@');
     joined.push_str(&host);
     javascript_lowercase(&joined)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod parsed_mail_tests {
+    use super::*;
+    use crate::mime_body::{BodyFactory, BodyLimits, BodyProfile};
+    use mailtron_config::SmtpAddressProfile;
+    use std::sync::Arc;
+
+    fn settings() -> SenderInputSettings {
+        SenderInputSettings {
+            mail: SmtpInputProfile {
+                rfc1869_strict: true,
+                address_profile: SmtpAddressProfile::Strict,
+                max_message_bytes: 0,
+                max_command_bytes: 65_536,
+            },
+            data: DataCollectionProfile {
+                transaction_encoding: BufferEncoding::Utf8,
+                source_max_header_lines: Some(1000),
+                max_message_bytes: None,
+                max_mime_parts: 1000,
+            },
+            collection: DataCollectorLimits::default(),
+            decoding: HeaderDecodeLimits::default(),
+        }
+    }
+
+    fn stream<'a>(service: &'a SpoolService, uuid: &'a str) -> SenderStreamSettings<'a> {
+        SenderStreamSettings {
+            service,
+            uuid,
+            profile: MessageStreamProfile::default(),
+            limits: StreamLimits {
+                max_line_bytes: 1024,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn parsed_body_owner_moves_envelope_and_parameters_without_reparse() {
+        let factory = Arc::new(HeaderDecodeFactory::new().await.unwrap());
+        let body = BodyFactory::new(
+            factory.clone(),
+            BodyProfile::default(),
+            BodyLimits::default(),
+        )
+        .unwrap();
+        let mut service = SpoolService::new(std::env::temp_dir(), 1).unwrap();
+        let configured = settings();
+        let mut args = String::from(
+            "FROM:<sender@example.invalid> SIZE=999 size=100 X-Test=one x-test SMTPUTF8",
+        );
+        let mail = parse_mail_input(&args, true, configured.mail).unwrap();
+        let envelope_allocations = (
+            mail.envelope().original().as_ptr() as usize,
+            mail.envelope().user().as_ptr() as usize,
+            mail.envelope().host().as_ptr() as usize,
+        );
+        let parameter_allocation = mail.parameters().as_ptr() as usize;
+        let token_allocations: Vec<_> = mail
+            .parameters()
+            .iter()
+            .map(|value| value.as_ptr() as usize)
+            .collect();
+        args.clear();
+        drop(args);
+        let prepared = PreparedSenderStream::new(stream(&service, "parsed-mail-body")).unwrap();
+        let mut input =
+            SenderMessageInput::from_parsed_mail_with_body(&body, mail, configured, prepared)
+                .await
+                .unwrap();
+        let retained = input.parsed_mail();
+        assert_eq!(retained.envelope().user(), "sender");
+        assert_eq!(retained.envelope().host(), "example.invalid");
+        assert_eq!(
+            (
+                retained.envelope().original().as_ptr() as usize,
+                retained.envelope().user().as_ptr() as usize,
+                retained.envelope().host().as_ptr() as usize,
+            ),
+            envelope_allocations
+        );
+        assert_eq!(
+            retained.parameters().as_ptr() as usize,
+            parameter_allocation
+        );
+        assert_eq!(
+            retained
+                .parameters()
+                .iter()
+                .map(|value| value.as_ptr() as usize)
+                .collect::<Vec<_>>(),
+            token_allocations
+        );
+        assert_eq!(retained.parameter("size"), Some(Some("100")));
+        assert_eq!(retained.parameter("X-TEST"), Some(None));
+        assert_eq!(retained.parameter("SMTPUTF8"), Some(None));
+        assert_eq!(retained.profile(), configured.mail);
+        assert!(retained.esmtp());
+        assert_eq!(input.headers().phase(), DataPhase::Before354);
+        assert!(!input.body_enabled());
+        assert_eq!(input.framed_line_limit, 1024);
+        assert_eq!(input.stream_metadata().unwrap().uuid(), "parsed-mail-body");
+        input.close().await.unwrap();
+
+        let mut postel = configured;
+        postel.mail.address_profile = SmtpAddressProfile::Postel;
+        let args = format!("FROM:<{}@example.invalid> BODY=8BITMIME", "x".repeat(65));
+        let mail = parse_mail_input(&args, true, postel.mail).unwrap();
+        assert_eq!(mail.envelope().user().len(), 65);
+        let prepared = PreparedSenderStream::new(stream(&service, "parsed-mail-postel")).unwrap();
+        let mut input =
+            SenderMessageInput::from_parsed_mail_with_body(&body, mail, postel, prepared)
+                .await
+                .unwrap();
+        assert_eq!(input.envelope().user().len(), 65);
+        assert_eq!(input.parsed_mail().profile(), postel.mail);
+        assert_eq!(
+            input.parsed_mail().parameter("BODY"),
+            Some(Some("8BITMIME"))
+        );
+        input.close().await.unwrap();
+        service.shutdown().await.unwrap();
+        factory.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parsed_profile_mismatch_precedes_invalid_decoder_setup() {
+        let factory = HeaderDecodeFactory::new().await.unwrap();
+        factory.close().await.unwrap();
+        let mut configured = settings();
+        // A session constructor is lazy: closing the worker does not prevent
+        // constructing its in-memory header state before any decode request.
+        let mail =
+            parse_mail_input("FROM:<sender@example.invalid>", true, configured.mail).unwrap();
+        let mut lazy = SenderMessageInput::from_parsed_mail(&factory, mail, configured)
+            .await
+            .expect("session construction does not lease the closed codec");
+        assert_eq!(lazy.headers().phase(), DataPhase::Before354);
+        lazy.close().await.unwrap();
+
+        // This exact error witnesses reaching actual decoder-session setup.
+        // Every mismatched MAIL profile below must take precedence instead.
+        configured.decoding.max_codec_calls = 0;
+        let mail =
+            parse_mail_input("FROM:<sender@example.invalid>", true, configured.mail).unwrap();
+        assert!(matches!(
+            SenderMessageInput::from_parsed_mail(&factory, mail, configured).await,
+            Err(SenderInputError::Headers(DecodedDataError::Decoder(
+                crate::header_decode::HeaderDecodeError::InvalidLimits
+            )))
+        ));
+        let mut profiles = [configured; 4];
+        profiles[0].mail.rfc1869_strict = false;
+        profiles[1].mail.address_profile = SmtpAddressProfile::Postel;
+        profiles[2].mail.max_message_bytes = 100;
+        profiles[2].data.max_message_bytes = NonZeroU64::new(100);
+        profiles[3].mail.max_command_bytes = 512;
+        for changed in profiles {
+            let mail =
+                parse_mail_input("FROM:<sender@example.invalid>", true, configured.mail).unwrap();
+            assert!(matches!(
+                SenderMessageInput::from_parsed_mail(&factory, mail, changed).await,
+                Err(SenderInputError::InvalidProfile)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn public_command_wrappers_preserve_spool_settings_and_parser_error_order() {
+        let factory = Arc::new(HeaderDecodeFactory::new().await.unwrap());
+        let body = BodyFactory::new(
+            factory.clone(),
+            BodyProfile::default(),
+            BodyLimits::default(),
+        )
+        .unwrap();
+        factory.close().await.unwrap();
+        let mut service = SpoolService::new(std::env::temp_dir(), 1).unwrap();
+        let configured = settings();
+        let mut invalid = configured;
+        invalid.mail.max_command_bytes = 1;
+        assert!(matches!(
+            SenderMessageInput::from_mail_command(&factory, "WRONG", true, invalid).await,
+            Err(SenderInputError::InvalidProfile)
+        ));
+        assert!(matches!(
+            SenderMessageInput::from_mail_command(&factory, "WRONG", true, configured).await,
+            Err(SenderInputError::Preparse)
+        ));
+        assert!(matches!(
+            SenderMessageInput::from_mail_command_with_stream(
+                &factory,
+                "WRONG",
+                true,
+                invalid,
+                stream(&service, "")
+            )
+            .await,
+            Err(SenderInputError::Stream(StreamError::InvalidLimits))
+        ));
+        assert!(matches!(
+            SenderMessageInput::from_mail_command_with_body(
+                &body,
+                "WRONG",
+                true,
+                invalid,
+                stream(&service, "")
+            )
+            .await,
+            Err(SenderInputError::Stream(StreamError::InvalidLimits))
+        ));
+        assert!(matches!(
+            SenderMessageInput::from_mail_command_with_body(
+                &body,
+                "WRONG",
+                true,
+                invalid,
+                stream(&service, "prepared-invalid-settings")
+            )
+            .await,
+            Err(SenderInputError::InvalidProfile)
+        ));
+        assert!(matches!(
+            SenderMessageInput::from_mail_command_with_body(
+                &body,
+                "WRONG",
+                true,
+                configured,
+                stream(&service, "prepared-invalid-parser")
+            )
+            .await,
+            Err(SenderInputError::Preparse)
+        ));
+        assert_eq!(service.active_files(), 0);
+        service.shutdown().await.unwrap();
+    }
 }
