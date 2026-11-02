@@ -115,17 +115,11 @@ pub async fn capture_identity_snapshot(
         .map_err(|_| ImportError::Database)?;
     let deadline = Instant::now() + limits.transaction_timeout;
     let before_commit = timeout_at(deadline, async {
-        let mut transaction = connection
-            .begin()
+        let mut transaction = crate::authority_guard::begin_writer(&mut connection)
             .await
             .map_err(|_| ImportError::Database)?;
-        // Inherited REPEATABLE READ/SERIALIZABLE would retain a snapshot taken
-        // before waiting for the advisory lock and miss the preceding winner.
-        // Choose the required statement-snapshot contract before any read.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *transaction)
-            .await
-            .map_err(|_| ImportError::Database)?;
+        // The common authority guard precedes even the history-table reads.
+        // Keep the narrower capture lock after it throughout this transaction.
         // No migrations or schema repair. The helper validates exact accepted
         // history and the separate capture contract, not runtime readiness.
         crate::migration::validate_capture_history(&mut transaction)

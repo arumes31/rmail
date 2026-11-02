@@ -223,12 +223,7 @@ async fn run(
         .map_err(|_| ProjectionStoreError::Database)?;
     let deadline = Instant::now() + limits.transaction_timeout;
     let before_commit = timeout_at(deadline, async {
-        let mut tx = connection
-            .begin()
-            .await
-            .map_err(|_| ProjectionStoreError::Database)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
+        let mut tx = crate::authority_guard::begin_writer(&mut connection)
             .await
             .map_err(|_| ProjectionStoreError::Database)?;
         crate::migration::validate_projection_history(&mut tx)

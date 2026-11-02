@@ -339,11 +339,11 @@ async fn complete_identity_activation_postgres_contract() {
         StageOutcome::Staged { generation_id, .. } => generation_id,
         _ => panic!("expected fresh race generation"),
     };
-    // Hold the same maintenance lock, prove both operations are waiting for it,
+    // Hold the common entry lock, prove both operations are waiting for it,
     // then permit either ordering. Activation may reject a not-yet-staged marker
     // or succeed after staging; it must never expose only part of the projection.
-    const LOCK: i64 = 0x4d54_524f_4e49_4443;
-    sqlx::query("SELECT pg_advisory_lock($1)")
+    const LOCK: i64 = 0x4d54_524f_4e41_5554;
+    sqlx::query("SELECT pg_catalog.pg_advisory_lock($1)")
         .bind(LOCK)
         .execute(&mut bootstrap)
         .await
@@ -351,13 +351,14 @@ async fn complete_identity_activation_postgres_contract() {
     let release = async {
         tokio::time::timeout(Duration::from_secs(5),async {
             loop {
-                let waiting:i64=sqlx::query_scalar("SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='advisory' AND NOT l.granted AND a.datname=current_database() AND a.usename='mailtron_migrator' AND a.query LIKE 'SELECT pg_advisory_xact_lock%'")
+                let waiting:i64=sqlx::query_scalar("SELECT count(*) FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='advisory' AND l.mode='ExclusiveLock' AND NOT l.granted AND l.classid::bigint=$1 AND l.objid::bigint=$2 AND l.objsubid=1 AND a.datname=pg_catalog.current_database() AND a.usename='mailtron_migrator'")
+                    .bind(LOCK >> 32).bind(LOCK & 0xffff_ffff)
                     .fetch_one(&mut bootstrap).await.unwrap_or_else(|_|panic!("fixture lock observation failed"));
                 if waiting==2{break;}
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.expect("staging and complete activation must wait for the same transaction lock");
-        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_catalog.pg_advisory_unlock($1)")
             .bind(LOCK)
             .fetch_one(&mut bootstrap)
             .await

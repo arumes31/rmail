@@ -62,9 +62,7 @@ pub async fn stage_webauthn_projection(
         .map_err(|_| Error::Database)?;
     let deadline = Instant::now() + limits.transaction_timeout;
     let (tx, outcome) = timeout_at(deadline, async {
-        let mut tx = connection.begin().await.map_err(|_| Error::Database)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
+        let mut tx = crate::authority_guard::begin_writer(&mut connection)
             .await
             .map_err(|_| Error::Database)?;
         crate::migration::validate_projection_history(&mut tx)

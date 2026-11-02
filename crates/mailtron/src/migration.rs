@@ -158,12 +158,21 @@ pub async fn run(url: &str) -> Result<(), &'static str> {
             .map_err(|_| "migration database connection timed out")?
             .map_err(|_| "migration database connection failed")?;
 
-    // A dedicated connection is dropped on failure/timeout, releasing the
-    // session lock and rolling back any uncommitted PostgreSQL transaction.
-    let result = tokio::time::timeout(Duration::from_secs(60), migrations().run(&mut connection))
-        .await
-        .map_err(|_| "database migration timed out")?
-        .map_err(|_| "database migration failed; verify permissions and migration history");
+    // The common maintenance session lock spans SQLx's individual migration
+    // commits. Acquire it before SQLx takes its own lock or reads history.
+    // Drop this dedicated connection on every outcome; never return it to a
+    // pool holding a session lock. The existing total deadline includes waiting.
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        crate::authority_guard::enter_schema_maintenance(&mut connection)
+            .await
+            .map_err(|_| "database authority maintenance lock failed")?;
+        migrations()
+            .run(&mut connection)
+            .await
+            .map_err(|_| "database migration failed; verify permissions and migration history")
+    })
+    .await
+    .map_err(|_| "database migration timed out")?;
     drop(connection);
     result
 }
