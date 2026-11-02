@@ -114,10 +114,21 @@ impl MailRcptCoreServices {
 
 /// Only the private concrete Backend adapter supplies this binding, retaining
 /// the exact Arc of the credential selected by actual AUTH on that connection.
+#[derive(Clone)]
 pub(super) struct CoreBinding {
     pub(super) auth: SmtpAuthenticator,
     pub(super) grant: Arc<SmtpAuthGrant>,
     pub(super) services: Arc<MailRcptCoreServices>,
+    pub(super) origin: Arc<super::AuthenticatedSubmissionOrigin>,
+}
+impl CoreBinding {
+    pub(super) fn effective_mail_profile(&self) -> mailtron_config::SmtpInputProfile {
+        // Source cmd_mail uses configured_strict && !actual relaying. This
+        // constructor is available only for the actual selected AUTH origin.
+        let mut profile = self.services.config.input.mail;
+        profile.rfc1869_strict = false;
+        profile
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,8 +159,9 @@ impl ParsedRcpt {
         if args.len() > config.max_recipient_bytes {
             return Err(CoreError::LimitExceeded);
         }
-        // Same installed parser and explicit profile as MAIL. AUTH does not
-        // silently relax RFC1869 preprocessing or the independent Address mode.
+        // Same installed parser and effective bound profile as MAIL. Source's
+        // AUTH relay origin resolved RFC1869 strictness upstream; the separate
+        // Address mode is unchanged.
         let parts = parse_path_command(
             PathCommand::Rcpt,
             args,
@@ -249,6 +261,9 @@ impl EnvelopeOwner {
         mail: ParsedMailCommand,
         encoding: BufferEncoding,
     ) -> Result<Self, CoreError> {
+        if !binding.origin.is_live() {
+            return Err(CoreError::InvalidState);
+        }
         static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
         // Use the stable compare/exchange primitive to retain our Rust 1.94
         // minimum while avoiding the fetch_update rename in newer toolchains.
@@ -271,6 +286,7 @@ impl EnvelopeOwner {
             limits: config.stream_limits,
         })?;
         let mut settings = config.input;
+        settings.mail = binding.effective_mail_profile();
         settings.data.transaction_encoding = encoding;
         let input = SenderMessageInput::from_parsed_mail_with_body(
             &binding.services.body,
@@ -301,7 +317,8 @@ impl EnvelopeOwner {
         if self.epoch.is_none() || self.pending.is_some() {
             return Err(CoreError::InvalidState);
         }
-        let config = self.binding.services.config;
+        let mut config = self.binding.services.config;
+        config.input.mail = self.input.parsed_mail().profile();
         let parsed = ParsedRcpt::parse(args, esmtp, config)?;
         if self.recipients.len() >= config.max_recipients {
             return Err(CoreError::LimitExceeded);
@@ -332,8 +349,8 @@ impl EnvelopeOwner {
         let outcome = self
             .binding
             .auth
-            .inspect_recipient(
-                &self.binding.grant,
+            .inspect_submission_recipient(
+                &self.binding.origin,
                 &parsed.envelope,
                 parsed.profile,
                 self.binding.services.config.recipient_limits,
@@ -345,6 +362,15 @@ impl EnvelopeOwner {
             RecipientResolution::Rejected(reason) => return Err(CoreError::Rejected(reason)),
             RecipientResolution::Resolved(plan) => plan,
         };
+        if !self
+            .binding
+            .auth
+            .submission_recipient_plan_is_current(&self.binding.origin, &plan)
+            .await
+            .map_err(CoreError::Recipient)?
+        {
+            return Err(CoreError::Recipient(RecipientError::Unavailable));
+        }
         let mut candidate = Candidate {
             epoch: Arc::clone(self.epoch.as_ref().ok_or(CoreError::InvalidState)?),
             operation,

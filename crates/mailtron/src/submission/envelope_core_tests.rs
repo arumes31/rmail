@@ -154,7 +154,7 @@ pub(super) fn core_config() -> MailRcptCoreConfig {
     }
 }
 
-fn certificate() -> (Arc<rustls::ServerConfig>, CertificateDer<'static>) {
+pub(super) fn certificate() -> (Arc<rustls::ServerConfig>, CertificateDer<'static>) {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let certificate = certified.cert.der().clone();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -171,7 +171,7 @@ fn certificate() -> (Arc<rustls::ServerConfig>, CertificateDer<'static>) {
     (Arc::new(config), certificate)
 }
 
-fn connector(certificate: CertificateDer<'static>) -> TlsConnector {
+pub(super) fn connector(certificate: CertificateDer<'static>) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(certificate).unwrap();
     let mut config =
@@ -212,7 +212,7 @@ async fn response<S: AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
     .expect("actual core reply timeout")
 }
 
-async fn expect<S: AsyncRead + Unpin>(stream: &mut S, code: &[u8; 3]) {
+pub(super) async fn expect<S: AsyncRead + Unpin>(stream: &mut S, code: &[u8; 3]) {
     let reply = response(stream).await;
     assert_eq!(&reply[..3], code, "unexpected actual core SMTP status");
     assert!(
@@ -221,7 +221,11 @@ async fn expect<S: AsyncRead + Unpin>(stream: &mut S, code: &[u8; 3]) {
     );
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8], code: &[u8; 3]) {
+pub(super) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    code: &[u8; 3],
+) {
     timeout(WAIT, stream.write_all(bytes))
         .await
         .expect("core command write timeout")
@@ -229,7 +233,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8
     expect(stream, code).await;
 }
 
-async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
+pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
     let mut credentials = Vec::new();
     credentials.push(0);
     credentials.extend_from_slice(USER.as_bytes());
@@ -239,7 +243,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
     exchange(stream, command.as_bytes(), b"235").await;
 }
 
-async fn set_fixture_disabled(disabled: bool) {
+pub(super) async fn set_fixture_disabled(disabled: bool) {
     let options = required("MAILTRON_TEST_MIGRATOR_URL")
         .parse::<PgConnectOptions>()
         .unwrap_or_else(|_| panic!("invalid isolated revocation configuration"))
@@ -279,9 +283,9 @@ async fn exercise_authenticated<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut 
     exchange(stream, b"RCPT TO:<a@example.invalid>\r\n", b"250").await;
     exchange(stream, b"RCPT TO:<missing@example.invalid>\r\n", b"550").await;
     exchange(stream, b"RCPT TO:<a@example.invalid>\r\n", b"250").await;
-    // NotLocal is missing downstream policy, not a permanent relay decision.
-    // Its temporary refusal must preserve the already accepted local RCPTs.
-    exchange(stream, b"RCPT TO:<outside@external.invalid>\r\n", b"451").await;
+    // Actual selected Source AUTH origin admits a remote observation, while
+    // the declared resolver-only fixture flag remains false.
+    exchange(stream, b"RCPT TO:<outside@external.invalid>\r\n", b"250").await;
     exchange(stream, b"DATA\r\n", b"451").await;
     // A new valid MAIL resets the actual old accepted-recipient set.
     exchange(stream, b"MAIL FROM:<next@example.invalid>\r\n", b"250").await;

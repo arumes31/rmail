@@ -12,7 +12,10 @@ use crate::{
 use std::{
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -105,16 +108,61 @@ impl std::error::Error for DataResponseError {}
 /// successful local write_all/flush acknowledgment. No SMTP state is invented.
 pub struct ConnectionIoActor<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     io: Option<BufferedIo<S>>,
-    identity: Arc<()>,
+    identity: Arc<ConnectionState>,
     acknowledgment: Option<Arc<()>>,
+}
+struct ConnectionState {
+    live: AtomicBool,
+}
+impl ConnectionState {
+    fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    fn close(&self) {
+        self.live.store(false, Ordering::Release);
+    }
 }
 /// A local write/flush completion, never peer receipt or message acceptance.
 /// Private construction and identity prevent transferring it to another actor.
 pub(crate) struct CommandWriteAck {
-    identity: Arc<()>,
+    identity: Arc<ConnectionState>,
     operation: Arc<()>,
 }
+/// Identity of this actual actor incarnation; no public constructor or wire
+/// representation. STARTTLS wrapping creates a distinct identity.
+#[derive(Clone)]
+pub(crate) struct ConnectionIdentity(Arc<ConnectionState>);
+impl ConnectionIdentity {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.is_live()
+    }
+}
+
+/// A taken command transport is never returned by a failed or cancelled write.
+/// Invalidate outstanding origins before the local I/O value is dropped.
+struct PendingCommandWrite {
+    identity: Arc<ConnectionState>,
+    restored: bool,
+}
+impl Drop for PendingCommandWrite {
+    fn drop(&mut self) {
+        if !self.restored {
+            self.identity.close();
+        }
+    }
+}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
+    pub(crate) fn transport_identity(&self) -> ConnectionIdentity {
+        ConnectionIdentity(self.identity.clone())
+    }
+    pub(crate) fn command_transport_available(&self) -> bool {
+        self.identity.is_live() && self.io.is_some()
+    }
     pub fn new(stream: S) -> Self {
         Self {
             io: Some(BufferedIo {
@@ -122,17 +170,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
                 prefix: Zeroizing::new(Vec::new()),
                 cursor: 0,
             }),
-            identity: Arc::new(()),
+            identity: Arc::new(ConnectionState {
+                live: AtomicBool::new(true),
+            }),
             acknowledgment: None,
         }
     }
     pub(crate) fn close(&mut self) {
+        self.identity.close();
         self.io = None;
         self.acknowledgment = None;
     }
 
     pub(crate) fn acknowledges(&mut self, ack: CommandWriteAck) -> bool {
-        let matches = self.io.is_some()
+        let matches = self.identity.is_live()
+            && self.io.is_some()
             && Arc::ptr_eq(&self.identity, &ack.identity)
             && self
                 .acknowledgment
@@ -153,7 +205,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
     ) -> io::Result<CommandWriteAck> {
         use tokio::io::AsyncWriteExt;
         self.acknowledgment = None;
+        if !self.identity.is_live() {
+            self.close();
+            return Err(closed());
+        }
         let mut io = self.io.take().ok_or_else(closed)?;
+        let mut pending = PendingCommandWrite {
+            identity: self.identity.clone(),
+            restored: false,
+        };
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -176,6 +236,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
         self.io = Some(io);
         let operation = Arc::new(());
         self.acknowledgment = Some(operation.clone());
+        pending.restored = true;
         Ok(CommandWriteAck {
             identity: self.identity.clone(),
             operation,
@@ -204,6 +265,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
             profile,
             response_limits,
             pristine: true,
+            restored: false,
         })
     }
     /// STARTTLS may take an unbuffered command transport. Deferred plaintext
@@ -216,6 +278,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
         Ok(io.stream)
     }
 }
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for ConnectionIoActor<S> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for ConnectionIoActor<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -224,10 +291,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for Connectio
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.acknowledgment = None;
-        match this.io.as_mut() {
+        let filled = buf.filled().len();
+        let can_read = buf.remaining() != 0;
+        let result = match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_read(cx, buf),
             None => Poll::Ready(Err(closed())),
+        };
+        if matches!(&result, Poll::Ready(Err(_)))
+            || (can_read && matches!(&result, Poll::Ready(Ok(()))) && buf.filled().len() == filled)
+        {
+            this.close();
         }
+        result
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for ConnectionIoActor<S> {
@@ -238,26 +313,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Connecti
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.acknowledgment = None;
-        match this.io.as_mut() {
+        let result = match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_write(cx, bytes),
             None => Poll::Ready(Err(closed())),
+        };
+        if matches!(&result, Poll::Ready(Err(_)))
+            || (!bytes.is_empty() && matches!(&result, Poll::Ready(Ok(0))))
+        {
+            this.close();
         }
+        result
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.acknowledgment = None;
-        match this.io.as_mut() {
+        let result = match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_flush(cx),
             None => Poll::Ready(Err(closed())),
+        };
+        if matches!(&result, Poll::Ready(Err(_))) {
+            this.close();
         }
+        result
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.acknowledgment = None;
-        match this.io.as_mut() {
+        let result = match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_shutdown(cx),
             None => Poll::Ready(Err(closed())),
+        };
+        if result.is_ready() {
+            this.close();
         }
+        result
     }
 }
 
@@ -319,6 +408,7 @@ pub struct DataIoGuard<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     profile: DataFramingProfile,
     response_limits: DataResponseLimits,
     pristine: bool,
+    restored: bool,
 }
 impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataIoGuard<'a, S> {
     pub async fn next_frame(&mut self) -> Result<DataFrame, DataResponseError> {
@@ -376,14 +466,22 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataIoGuard<'a, S> 
         }
         io.prefix = exchange.deferred;
         io.cursor = 0;
+        if !self.actor.identity.is_live() {
+            return Err(DataResponseError::Closed);
+        }
         self.actor.io = Some(io);
+        self.restored = true;
         Ok(exchange.summary)
     }
     fn abort(&mut self) {
+        if self.restored {
+            return;
+        }
         if let Some(reader) = self.reader.as_mut() {
             reader.cancel();
         }
         self.writer.take();
+        self.actor.close();
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for DataIoGuard<'_, S> {

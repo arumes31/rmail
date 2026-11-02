@@ -1,7 +1,10 @@
 //! Bounded SMTP submission transport with optional explicit input profiles.
-//! No queue, relay grant, sender authorization or message acceptance exists here.
+//! The explicit Core binds a real selected AUTH relay origin to its actor.
+//! No queue, final sender authorization or durable message acceptance exists.
 //! RFC 3207 state reset and RFC 4954/4616 authentication framing are explicit.
 
+#[cfg(test)]
+mod authenticated_origin_tests;
 #[cfg(test)]
 mod command_ack_tests;
 mod core;
@@ -11,14 +14,18 @@ mod envelope_core_tests;
 mod envelope_operation_tests;
 mod input;
 mod message;
+mod origin;
+#[cfg(all(test, target_os = "linux"))]
+mod origin_component_tests;
 pub use core::{MailRcptCoreConfig, MailRcptCoreConfigError, MailRcptCoreServices};
 pub use message::{
     HeaderSenderCandidate, SenderCandidateError, SenderHeaderState, SenderInputError,
     SenderInputSettings, SenderMessageInput, SenderStreamSettings, StreamInputError,
 };
+pub(crate) use origin::{AuthenticatedSubmissionOrigin, SubmissionStamp};
 
 use crate::smtp_auth::{SmtpAuthError, SmtpAuthGrant, SmtpAuthenticator};
-use crate::smtp_data::ConnectionIoActor;
+use crate::smtp_data::{ConnectionIdentity, ConnectionIoActor};
 use crate::smtp_input::{BufferEncoding, InputKind, InputLimits, project_command};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mailtron_config::SmtpInputProfile;
@@ -77,11 +84,25 @@ struct SessionSettings {
 type AuthFuture<'a, G> =
     Pin<Box<dyn Future<Output = Result<Option<G>, SmtpAuthError>> + Send + 'a>>;
 type RecheckFuture<'a> = Pin<Box<dyn Future<Output = Result<bool, SmtpAuthError>> + Send + 'a>>;
+/// Constructed only after the actual AUTH235 write/flush has succeeded.
+struct AuthenticatedSelection<G> {
+    grant: Arc<G>,
+    transport: ConnectionIdentity,
+    completion: crate::smtp_data::CommandWriteAck,
+}
+/// Created only when the current actual actor consumes the exact235 operation.
+struct ValidatedSelection<G> {
+    grant: Arc<G>,
+    transport: ConnectionIdentity,
+}
 trait Backend: Clone + Send + Sync + 'static {
     type Grant: Send + Sync + 'static;
     fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a, Self::Grant>;
     fn revalidate<'a>(&'a self, grant: &'a Self::Grant) -> RecheckFuture<'a>;
-    fn core_binding(&self, _grant: &Arc<Self::Grant>) -> Option<core::CoreBinding> {
+    fn bind_selected(
+        &self,
+        _selection: &ValidatedSelection<Self::Grant>,
+    ) -> Option<core::CoreBinding> {
         None
     }
 }
@@ -108,11 +129,15 @@ impl Backend for CoreBackend {
     fn revalidate<'a>(&'a self, grant: &'a Self::Grant) -> RecheckFuture<'a> {
         Box::pin(self.auth.revalidate(grant))
     }
-    fn core_binding(&self, grant: &Arc<Self::Grant>) -> Option<core::CoreBinding> {
+    fn bind_selected(
+        &self,
+        selection: &ValidatedSelection<Self::Grant>,
+    ) -> Option<core::CoreBinding> {
         Some(core::CoreBinding {
             auth: self.auth.clone(),
-            grant: grant.clone(),
+            grant: selection.grant.clone(),
             services: self.services.clone(),
+            origin: Arc::new(AuthenticatedSubmissionOrigin::new(selection)),
         })
     }
 }
@@ -284,6 +309,8 @@ struct State<G> {
     core_esmtp: bool,
     encoding: BufferEncoding,
     grant: Option<Arc<G>>,
+    core_binding: Option<core::CoreBinding>,
+    transport: Option<ConnectionIdentity>,
     envelope: Option<core::EnvelopeOwner>,
     epoch: Arc<()>,
     commands: usize,
@@ -302,6 +329,8 @@ impl<G> Default for State<G> {
             core_esmtp: false,
             encoding: BufferEncoding::Utf8,
             grant: None,
+            core_binding: None,
+            transport: None,
             envelope: None,
             epoch: Arc::new(()),
             commands: 0,
@@ -313,6 +342,68 @@ impl<G> State<G> {
     fn reset_envelope(&mut self) {
         self.envelope = None;
         self.epoch = Arc::new(());
+    }
+    fn clear_authority(&mut self) {
+        if let Some(binding) = self.core_binding.take() {
+            binding.origin.revoke();
+        }
+        self.grant = None;
+        self.reset_envelope();
+    }
+    fn reset_transport(&mut self) {
+        self.clear_authority();
+        self.transport = None;
+    }
+    fn bind_transport<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &mut self,
+        actor: &ConnectionIoActor<S>,
+    ) {
+        self.reset_transport();
+        self.transport = Some(actor.transport_identity());
+    }
+    fn install_selection<
+        B: Backend<Grant = G>,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    >(
+        &mut self,
+        backend: &B,
+        selection: Option<AuthenticatedSelection<G>>,
+        actor: &mut ConnectionIoActor<S>,
+    ) -> Result<(), ()> {
+        let actual = actor.transport_identity();
+        if !actor.command_transport_available()
+            || !self
+                .transport
+                .as_ref()
+                .is_some_and(|bound| bound.same_as(&actual))
+            || selection
+                .as_ref()
+                .is_some_and(|selected| !selected.transport.same_as(&actual))
+        {
+            return Err(());
+        }
+        let Some(selection) = selection else {
+            // A failed AUTH never erases an independently completed selection.
+            return Ok(());
+        };
+        if !actor.acknowledges(selection.completion) {
+            return Err(());
+        }
+        let validated = ValidatedSelection {
+            grant: selection.grant,
+            transport: selection.transport,
+        };
+        self.clear_authority();
+        self.core_binding = backend.bind_selected(&validated);
+        self.grant = Some(validated.grant);
+        Ok(())
+    }
+}
+impl<G> Drop for State<G> {
+    fn drop(&mut self) {
+        if let Some(binding) = &self.core_binding {
+            binding.origin.revoke();
+        }
     }
 }
 enum LoopEnd {
@@ -331,6 +422,7 @@ async fn session<B: Backend>(
 ) -> Result<(), ()> {
     let mut stream = crate::smtp_data::ConnectionIoActor::new(stream);
     let mut state = State::default();
+    state.bind_transport(&stream);
     if matches!(mode, SubmissionMode::StartTls) {
         reply(
             &mut stream,
@@ -365,9 +457,8 @@ async fn session<B: Backend>(
         .map_err(|_| ())?
         .map_err(|_| ())?;
     let mut stream = crate::smtp_data::ConnectionIoActor::new(stream);
-    state.reset_envelope();
+    state.bind_transport(&stream);
     state.ehlo = false;
-    state.grant = None;
     state.greeting = None;
     state.core_esmtp = false;
     state.encoding = BufferEncoding::Utf8;
@@ -484,6 +575,16 @@ async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
     deadline: Instant,
 ) -> Result<(), ()> {
     let mut operation = EnvelopeCommand::new(stream, state);
+    if !operation.state.transport.as_ref().is_some_and(|bound| {
+        binding.origin.matches(&binding.grant, bound)
+            && bound.same_as(&operation.stream.transport_identity())
+    }) {
+        operation.reset();
+        operation.state.clear_authority();
+        // clear_authority rotated the transaction; do not let an old operation
+        // send a reply or restore any old state across that incarnation.
+        return Err(());
+    }
     if verb.eq_ignore_ascii_case("MAIL") && operation.state.greeting.is_none() {
         return operation
             .respond(
@@ -511,7 +612,8 @@ async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
             operation.reset();
-            operation.state.grant = None;
+            operation.state.clear_authority();
+            operation.epoch = operation.state.epoch.clone();
             return operation
                 .respond(b"530 5.7.0 Authentication required\r\n", limits, deadline)
                 .await;
@@ -530,7 +632,7 @@ async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
         let parsed = match input::parse_mail_input(
             args,
             operation.state.core_esmtp,
-            binding.services.config.input.mail,
+            binding.effective_mail_profile(),
         ) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -914,18 +1016,14 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, B: Backend
                 return Ok(LoopEnd::Closed);
             } else {
                 state.attempts += 1;
-                state.grant = authenticate(stream, args, auth, limits, deadline)
-                    .await?
-                    .map(Arc::new);
+                let selection = authenticate(stream, args, auth, limits, deadline).await?;
+                state.install_selection(auth, selection, stream)?;
             }
         } else if verb.eq_ignore_ascii_case("MAIL")
             || verb.eq_ignore_ascii_case("RCPT")
             || verb.eq_ignore_ascii_case("DATA")
         {
-            let binding = state
-                .grant
-                .as_ref()
-                .and_then(|grant| auth.core_binding(grant));
+            let binding = state.core_binding.clone();
             if let Some(binding) = binding {
                 core_command(stream, state, binding, verb, args, limits, deadline).await?;
                 continue;
@@ -968,8 +1066,7 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, B: Backend
                 {
                     Ok(Ok(true)) => None,
                     Ok(Ok(false)) => {
-                        state.grant = None;
-                        state.reset_envelope();
+                        state.clear_authority();
                         Some(b"530 5.7.0 Authentication required\r\n".as_slice())
                     }
                     Ok(Err(_)) | Err(_) => {
@@ -1123,7 +1220,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, B: Bac
     auth: &B,
     limits: Limits,
     deadline: Instant,
-) -> Result<Option<B::Grant>, ()> {
+) -> Result<Option<AuthenticatedSelection<B::Grant>>, ()> {
     let (mechanism, initial) = args
         .split_once(' ')
         .map_or((args, None), |(m, data)| (m, Some(data)));
@@ -1201,8 +1298,17 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, B: Bac
             None,
         ),
     };
-    reply(stream, response, limits, deadline).await?;
-    Ok(grant)
+    if let Some(grant) = grant {
+        let completion = reply_ack(stream, response, limits, deadline).await?;
+        Ok(Some(AuthenticatedSelection {
+            grant: Arc::new(grant),
+            transport: stream.transport_identity(),
+            completion,
+        }))
+    } else {
+        reply(stream, response, limits, deadline).await?;
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

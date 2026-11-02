@@ -5,9 +5,13 @@ use super::{CredentialOrigin, CredentialSource, GrantIdentity, SmtpAuthGrant, Sm
 use crate::{
     envelope_address::{EnvelopeAddress, EnvelopeProfile, parse_envelope},
     sender_normalization::{javascript_lowercase, punycode_to_ascii},
+    submission::{AuthenticatedSubmissionOrigin, SubmissionStamp},
 };
 use sqlx::{Connection, PgConnection, Row, ValueRef, postgres::PgRow};
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{Arc, Weak},
+};
 use tokio::time::{Instant, timeout_at};
 
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +116,68 @@ pub struct RecipientPlan {
     grant_address: String,
     identity: GrantIdentity,
     origin: CredentialOrigin,
+    context: PlanContext,
+}
+
+enum PlanContext {
+    Observed,
+    Submission(Weak<SubmissionStamp>),
+}
+
+/// Relay derives from a real observation or the actual acknowledged AUTH
+/// origin. Callers cannot supply an independent permission boolean.
+enum RecipientContext<'a> {
+    Observed(&'a SmtpAuthGrant),
+    Submission(&'a AuthenticatedSubmissionOrigin),
+}
+impl RecipientContext<'_> {
+    fn grant(&self) -> &SmtpAuthGrant {
+        match self {
+            Self::Observed(grant) => grant,
+            Self::Submission(origin) => origin.grant(),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Observed(_) => true,
+            Self::Submission(origin) => origin.is_live(),
+        }
+    }
+
+    fn check_live(&self) -> Result<(), RecipientError> {
+        if self.is_live() {
+            Ok(())
+        } else {
+            Err(RecipientError::InvalidGrant)
+        }
+    }
+
+    fn relay(&self, state: &Snapshot) -> bool {
+        match self {
+            Self::Observed(_) => state.relay,
+            Self::Submission(_) => true,
+        }
+    }
+
+    fn plan_context(&self) -> PlanContext {
+        match self {
+            Self::Observed(_) => PlanContext::Observed,
+            Self::Submission(origin) => PlanContext::Submission(origin.stamp()),
+        }
+    }
+
+    fn matches_plan(&self, plan: &PlanContext) -> bool {
+        match (self, plan) {
+            (Self::Observed(_), PlanContext::Observed) => true,
+            (Self::Submission(origin), PlanContext::Submission(stamp)) => {
+                origin.is_live()
+                    && Weak::ptr_eq(stamp, &origin.stamp())
+                    && stamp.upgrade().is_some_and(|stamp| stamp.is_live())
+            }
+            _ => false,
+        }
+    }
 }
 impl RecipientPlan {
     pub fn targets(&self) -> &[RecipientTarget] {
@@ -808,6 +874,25 @@ impl SmtpAuthenticator {
         .await
     }
 
+    /// Actual Submission AUTH origin, not a caller-selected relay setting.
+    /// The selected grant, issuer and all policy/routing checks remain real.
+    pub(crate) async fn inspect_submission_recipient(
+        &self,
+        origin: &AuthenticatedSubmissionOrigin,
+        input: &EnvelopeAddress,
+        input_profile: EnvelopeProfile,
+        limits: RecipientLimits,
+    ) -> Result<RecipientResolution, RecipientError> {
+        self.inspect_recipient_in_context_after_snapshot(
+            RecipientContext::Submission(origin),
+            input,
+            input_profile,
+            limits,
+            std::future::ready(()),
+        )
+        .await
+    }
+
     /// Private deterministic interleaving seam. Production supplies Ready(());
     /// tests can commit a real writer between the snapshot and graph reads.
     pub(super) async fn inspect_recipient_after_snapshot<F: Future<Output = ()> + Send>(
@@ -818,6 +903,26 @@ impl SmtpAuthenticator {
         limits: RecipientLimits,
         after_snapshot: F,
     ) -> Result<RecipientResolution, RecipientError> {
+        self.inspect_recipient_in_context_after_snapshot(
+            RecipientContext::Observed(grant),
+            input,
+            input_profile,
+            limits,
+            after_snapshot,
+        )
+        .await
+    }
+
+    async fn inspect_recipient_in_context_after_snapshot<F: Future<Output = ()> + Send>(
+        &self,
+        context: RecipientContext<'_>,
+        input: &EnvelopeAddress,
+        input_profile: EnvelopeProfile,
+        limits: RecipientLimits,
+        after_snapshot: F,
+    ) -> Result<RecipientResolution, RecipientError> {
+        context.check_live()?;
+        let grant = context.grant();
         if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
             return Err(RecipientError::InvalidGrant);
         }
@@ -832,6 +937,7 @@ impl SmtpAuthenticator {
             let mut db = PgConnection::connect_with(&self.options)
                 .await
                 .map_err(unavailable)?;
+            context.check_live()?;
             // https://docs.rs/sqlx/0.9.0/sqlx/trait.Connection.html#method.begin_with
             // https://www.postgresql.org/docs/18/transaction-iso.html#XACT-REPEATABLE-READ
             // SQLx transaction owns rollback on every error/cancellation. Its
@@ -840,11 +946,14 @@ impl SmtpAuthenticator {
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
                 .map_err(unavailable)?;
+            context.check_live()?;
             let state = snapshot(&mut transaction, grant, &mut budget).await?;
+            context.check_live()?;
             if !state.enabled {
                 return Err(RecipientError::PolicyDisabled);
             }
             after_snapshot.await;
+            context.check_live()?;
             budget.checkpoint()?;
             let original = budget.copy(input.original())?;
             let value = AddressValue::from_envelope(input, &mut budget)?;
@@ -852,10 +961,11 @@ impl SmtpAuthenticator {
                 db: &mut transaction,
                 generation: grant.identity.generation_id,
                 budget,
-                relay: state.relay,
+                relay: context.relay(&state),
             };
             let outcome = resolver.direct(value).await?;
             resolver.budget.checkpoint()?;
+            context.check_live()?;
             let result = match outcome {
                 DirectOutcome::NotLocal => RecipientResolution::NotLocal,
                 DirectOutcome::Rejected(reason) => RecipientResolution::Rejected(reason),
@@ -875,10 +985,12 @@ impl SmtpAuthenticator {
                         grant_address: grant.address.clone(),
                         identity: grant.identity,
                         origin: grant.origin,
+                        context: context.plan_context(),
                     })
                 }
             };
             transaction.commit().await.map_err(unavailable)?;
+            context.check_live()?;
             Ok(result)
         })
         .await
@@ -886,6 +998,7 @@ impl SmtpAuthenticator {
         if Instant::now() >= deadline {
             return Err(RecipientError::Timeout);
         }
+        context.check_live()?;
         Ok(result)
     }
 
@@ -893,12 +1006,35 @@ impl SmtpAuthenticator {
     /// routing epoch together. It does not hold writer locks and cannot make a
     /// later queue commit atomic. Connection/transport owner checks remain
     /// mandatory before an observation can be consumed by an acceptance path.
+    /// Submission-origin plans require the separate origin-bound observation.
     pub async fn recipient_plan_is_current(
         &self,
         grant: &SmtpAuthGrant,
         plan: &RecipientPlan,
     ) -> Result<bool, RecipientError> {
-        if !Arc::ptr_eq(&self.issuer, &grant.issuer)
+        self.recipient_plan_is_current_in_context(RecipientContext::Observed(grant), plan)
+            .await
+    }
+
+    /// Fresh observation for the exact acknowledged Submission incarnation.
+    /// This still provides no writer fence or atomic publication authority.
+    pub(crate) async fn submission_recipient_plan_is_current(
+        &self,
+        origin: &AuthenticatedSubmissionOrigin,
+        plan: &RecipientPlan,
+    ) -> Result<bool, RecipientError> {
+        self.recipient_plan_is_current_in_context(RecipientContext::Submission(origin), plan)
+            .await
+    }
+
+    async fn recipient_plan_is_current_in_context(
+        &self,
+        context: RecipientContext<'_>,
+        plan: &RecipientPlan,
+    ) -> Result<bool, RecipientError> {
+        let grant = context.grant();
+        if !context.matches_plan(&plan.context)
+            || !Arc::ptr_eq(&self.issuer, &grant.issuer)
             || !Arc::ptr_eq(&self.issuer, &plan.issuer)
             || grant.address != plan.grant_address
             || grant.identity != plan.identity
@@ -918,6 +1054,9 @@ impl SmtpAuthenticator {
             let mut db = PgConnection::connect_with(&self.options)
                 .await
                 .map_err(unavailable)?;
+            if !context.is_live() {
+                return Ok(false);
+            }
             let state = match snapshot(&mut db, grant, &mut budget).await {
                 Ok(state) => state,
                 Err(RecipientError::InvalidGrant | RecipientError::MissingPolicy) => {
@@ -926,13 +1065,14 @@ impl SmtpAuthenticator {
                 Err(error) => return Err(error),
             };
             budget.checkpoint()?;
-            Ok(state.enabled
+            Ok(context.matches_plan(&plan.context)
+                && state.enabled
                 && state.policy_version == plan.policy_version
                 && state.routing_version == plan.routing_version)
         })
         .await
         .map_err(|_| RecipientError::Timeout)??;
         budget.checkpoint()?;
-        Ok(current)
+        Ok(current && context.matches_plan(&plan.context))
     }
 }

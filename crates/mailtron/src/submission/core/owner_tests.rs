@@ -3,19 +3,20 @@
 #![cfg(target_os = "linux")]
 
 use super::super::{
-    ConnectionIoActor, EnvelopeCommand, Limits, State,
+    ConnectionIoActor, CoreBackend, EnvelopeCommand, Limits, State, authenticate,
     envelope_core_tests::{PASSWORD, USER, core_config, prepare_database},
     input::parse_mail_input,
     reply_ack,
 };
-use super::{CoreBinding, CoreError, EnvelopeOwner, MailRcptCoreServices};
+use super::{CoreError, EnvelopeOwner, MailRcptCoreServices};
 use crate::{
     header_decode::HeaderDecodeFactory,
     message_stream::SpoolService,
     mime_body::{BodyFactory, BodyLimits, BodyProfile},
-    smtp_auth::{RecipientRejection, SmtpAuthGrant, SmtpAuthenticator},
+    smtp_auth::{RecipientRejection, SmtpAuthGrant},
     smtp_input::BufferEncoding,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, DuplexStream},
@@ -25,47 +26,28 @@ use tokio::{
 const WAIT: Duration = Duration::from_secs(10);
 const RCPT_OK: &[u8] = b"250 2.1.5 Recipient OK\r\n";
 
-fn binding(
-    auth: &SmtpAuthenticator,
-    grant: &Arc<SmtpAuthGrant>,
-    services: &Arc<MailRcptCoreServices>,
-) -> CoreBinding {
-    CoreBinding {
-        auth: auth.clone(),
-        grant: Arc::clone(grant),
-        services: Arc::clone(services),
-    }
-}
-
 async fn acknowledge_recipient(
     actor: &mut ConnectionIoActor<DuplexStream>,
     peer: &mut DuplexStream,
 ) {
-    let ack = reply_ack(actor, RCPT_OK, Limits::default(), Instant::now() + WAIT)
-        .await
-        .expect("actual bounded-duplex recipient reply write/flush");
-    assert!(
-        actor.acknowledges(ack),
-        "actual reply did not bind to its actor"
-    );
     let mut received = vec![0_u8; RCPT_OK.len()];
-    timeout(WAIT, peer.read_exact(&mut received))
-        .await
-        .expect("bounded component reply read timeout")
-        .expect("actual duplex recipient reply bytes");
+    let (ack, read) = timeout(WAIT, async {
+        tokio::join!(
+            reply_ack(actor, RCPT_OK, Limits::default(), Instant::now() + WAIT),
+            peer.read_exact(&mut received)
+        )
+    })
+    .await
+    .expect("bounded same-actor RCPT exchange timeout");
+    read.expect("actual duplex recipient bytes");
     assert_eq!(received, RCPT_OK);
+    assert!(actor.acknowledges(ack.expect("actual recipient write/flush")));
 }
 
 #[tokio::test]
 #[ignore = "requires fresh real isolated PostgreSQL, actual AUTH and actual Linux codec"]
 async fn mail_rcpt_owner_postgres_component_contract() {
     let auth = prepare_database().await;
-    let grant = Arc::new(
-        auth.authenticate_grant(USER, PASSWORD)
-            .await
-            .expect("actual PostgreSQL AUTH operation")
-            .expect("actual selected credential grant"),
-    );
     let factory = Arc::new(
         HeaderDecodeFactory::new()
             .await
@@ -81,7 +63,52 @@ async fn mail_rcpt_owner_postgres_component_contract() {
     let spool = SpoolService::new(directory.path().to_path_buf(), 4).unwrap();
     let mut config = core_config();
     config.max_recipients = 2;
+    config.input.mail.rfc1869_strict = false;
     let services = Arc::new(MailRcptCoreServices::new(body, spool, config).unwrap());
+    let backend = CoreBackend {
+        auth: auth.clone(),
+        services: services.clone(),
+    };
+    let (transport, mut peer) = tokio::io::duplex(1);
+    let mut actor = ConnectionIoActor::new(transport);
+    let mut credentials = vec![0];
+    credentials.extend_from_slice(USER.as_bytes());
+    credentials.push(0);
+    credentials.extend_from_slice(PASSWORD);
+    let arguments = format!("PLAIN {}", STANDARD.encode(credentials));
+    let mut auth_bytes = Vec::new();
+    let (selected, ()) = timeout(WAIT, async {
+        tokio::join!(
+            authenticate(
+                &mut actor,
+                &arguments,
+                &backend,
+                Limits::default(),
+                Instant::now() + WAIT
+            ),
+            async {
+                loop {
+                    assert!(auth_bytes.len() < 512);
+                    let byte = peer.read_u8().await.unwrap();
+                    auth_bytes.push(byte);
+                    if byte == b'\n' {
+                        break;
+                    }
+                }
+            }
+        )
+    })
+    .await
+    .expect("actual bounded AUTH235 exchange");
+    assert!(auth_bytes.starts_with(b"235 "));
+    let selection = selected.unwrap().expect("actual AUTH235 selection");
+    let grant = selection.grant.clone();
+    let mut state = State::<SmtpAuthGrant>::default();
+    state.bind_transport(&actor);
+    state
+        .install_selection(&backend, Some(selection), &mut actor)
+        .unwrap();
+    let binding_seed = state.core_binding.as_ref().unwrap().clone();
 
     let parsed = parse_mail_input(
         "FROM:<a@example.invalid> SIZE=0009 X-PROBE=first X-PROBE=second",
@@ -99,13 +126,9 @@ async fn mail_rcpt_owner_postgres_component_contract() {
     let original = parsed.envelope().original().to_owned();
     let parameters = parsed.parameters().to_vec();
     assert_eq!(parsed.parameter("X-PROBE"), Some(Some("second")));
-    let mut owner = EnvelopeOwner::new(
-        binding(&auth, &grant, &services),
-        parsed,
-        BufferEncoding::Utf8,
-    )
-    .await
-    .expect("actual same-parsed owner/body/spool construction");
+    let mut owner = EnvelopeOwner::new(binding_seed.clone(), parsed, BufferEncoding::Utf8)
+        .await
+        .expect("actual same-parsed owner/body/spool construction");
     let retained = owner.input.parsed_mail();
     assert_eq!(
         retained.parameters().as_ptr() as usize,
@@ -130,8 +153,6 @@ async fn mail_rcpt_owner_postgres_component_contract() {
     assert!(Arc::ptr_eq(&owner.binding.grant, &grant));
     assert!(Arc::ptr_eq(&owner.binding.services, &services));
 
-    let (transport, mut peer) = tokio::io::duplex(128);
-    let mut actor = ConnectionIoActor::new(transport);
     let first = owner
         .resolve("TO:<a@example.invalid> X-OWNER=first", true)
         .await
@@ -231,13 +252,9 @@ async fn mail_rcpt_owner_postgres_component_contract() {
     // Two actual owners with legitimate outstanding resolver candidates. Only
     // the private owner/operation incarnation differs; no fake candidate exists.
     let old_mail = parse_mail_input("FROM:<old@example.invalid>", true, config.input.mail).unwrap();
-    let mut old_owner = EnvelopeOwner::new(
-        binding(&auth, &grant, &services),
-        old_mail,
-        BufferEncoding::Utf8,
-    )
-    .await
-    .unwrap();
+    let mut old_owner = EnvelopeOwner::new(binding_seed.clone(), old_mail, BufferEncoding::Utf8)
+        .await
+        .unwrap();
     let stale = old_owner
         .resolve("TO:<a@example.invalid> X-OWNER=stale", true)
         .await
@@ -249,13 +266,10 @@ async fn mail_rcpt_owner_postgres_component_contract() {
         config.input.mail,
     )
     .unwrap();
-    let mut replacement = EnvelopeOwner::new(
-        binding(&auth, &grant, &services),
-        replacement_mail,
-        BufferEncoding::Utf8,
-    )
-    .await
-    .unwrap();
+    let mut replacement =
+        EnvelopeOwner::new(binding_seed.clone(), replacement_mail, BufferEncoding::Utf8)
+            .await
+            .unwrap();
     let current = replacement
         .resolve("TO:<a@example.invalid> X-OWNER=current", true)
         .await
@@ -279,25 +293,17 @@ async fn mail_rcpt_owner_postgres_component_contract() {
         .commit(current)
         .expect("foreign candidate did not consume fresh candidate");
     drop(replacement);
-    drop(actor);
-    drop(peer);
 
     // Move the SAME populated actual owner (A/A, real plans and retained MAIL)
     // into the real state/operation guard; there is no seeded fake grant/owner.
     let owner_epoch = Arc::clone(owner.epoch.as_ref().unwrap());
-    let mut state = State::<SmtpAuthGrant> {
-        grant: Some(Arc::clone(&grant)),
-        envelope: Some(owner),
-        ..State::default()
-    };
+    state.envelope = Some(owner);
     assert_eq!(state.envelope.as_ref().unwrap().recipients.len(), 2);
     assert!(Arc::ptr_eq(
         state.envelope.as_ref().unwrap().epoch.as_ref().unwrap(),
         &owner_epoch
     ));
     let state_epoch = Arc::clone(&state.epoch);
-    let (transport, mut peer) = tokio::io::duplex(1);
-    let mut actor = ConnectionIoActor::new(transport);
     let mut operation = EnvelopeCommand::new(&mut actor, &mut state);
     assert_eq!(operation.envelope.as_ref().unwrap().recipients.len(), 2);
     let mut response =
@@ -319,6 +325,10 @@ async fn mail_rcpt_owner_postgres_component_contract() {
         "transaction cancellation replaced connection AUTH grant"
     );
     assert!(actor.into_inner().is_err());
+    assert!(
+        !binding_seed.origin.is_live(),
+        "closed actual AUTH actor retained a live relay origin"
+    );
     let mut tail = Vec::new();
     timeout(WAIT, peer.read_to_end(&mut tail))
         .await
@@ -330,6 +340,8 @@ async fn mail_rcpt_owner_postgres_component_contract() {
     );
     drop(peer);
     drop(state);
+    drop(binding_seed);
+    drop(backend);
     assert_eq!(
         services.spool.active_files(),
         0,
