@@ -1,7 +1,14 @@
 //! SMTP password proof is distinct from permission to relay or send as an address.
+mod recipient;
+#[cfg(test)]
+mod recipient_race_tests;
 mod sender;
 use crate::password_verify::{PasswordError, prepare_sha512};
 use crate::redirect_membership::MatchProfile;
+pub use recipient::{
+    RecipientError, RecipientLimits, RecipientPlan, RecipientRejection, RecipientResolution,
+    RecipientTarget, RecipientTargetKind,
+};
 pub use sender::{SenderPreflight, SenderPreflightError, SenderPreflightOutcome};
 use sqlx::{ConnectOptions, Connection, PgConnection, Row, postgres::PgConnectOptions};
 use std::{

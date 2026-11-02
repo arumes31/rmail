@@ -7,6 +7,12 @@ mod auth_version_probe;
 mod credential_projection_probe;
 #[path = "support/projection_fixture.rs"]
 mod fixture;
+#[path = "support/recipient_context_probe.rs"]
+mod recipient_context_probe;
+#[path = "support/recipient_resolver_probe.rs"]
+mod recipient_resolver_probe;
+#[path = "support/recipient_source_probe.rs"]
+mod recipient_source_probe;
 #[path = "support/sender_context_probe.rs"]
 mod sender_context_probe;
 #[path = "support/sender_policy_context_probe.rs"]
@@ -276,6 +282,9 @@ async fn smtp_auth_postgres_contract() {
     .await;
     assert_eq!(count(&mut owner, "a@example.invalid").await, 0);
     execute(&mut owner, "ROLLBACK").await;
+    recipient_context_probe::run(&mut owner, &mut app, &mut dovecot).await;
+    recipient_resolver_probe::run(&mut owner, generation).await;
+    recipient_source_probe::run(&mut owner).await;
     auth_upgrade_probe::run(&mut owner).await;
     auth_version_probe::run(&mut owner, &mut app, &mut dovecot).await;
     credential_projection_probe::run(&mut owner, &mut app, &mut dovecot).await;

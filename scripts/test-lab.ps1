@@ -188,6 +188,16 @@ try {
     $latePolicyRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT to_regclass('mailtron.smtp_sender_policy') IS NULL AND to_regclass('mailtron.smtp_sender_policy_version_seq') IS NULL AND to_regclass('mailtron.smtp_sender_policy_settings') IS NULL AND to_regprocedure('mailtron.smtp_sender_policy_version()') IS NULL AND (SELECT count(*)=8 FROM mailtron._sqlx_migrations WHERE success) AND NOT has_table_privilege('mailtron_app','mailtron.identity_sender_aliases','SELECT')"
     if ($latePolicyRollback -ne 't') { throw 'Late sender-policy migration failure left partial objects.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_sender_aliases' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.smtp_recipient_policy_version_seq (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $recipientRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=9 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9]::bigint[] FROM mailtron._sqlx_migrations) AND to_regclass('mailtron.smtp_recipient_policy') IS NULL AND to_regclass('mailtron.smtp_recipient_routing') IS NULL AND has_table_privilege('mailtron_app','mailtron.identity_sender_aliases','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron.smtp_recipient_policy_version_seq','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
+    if ($recipientRollback -ne 't') { throw 'Early recipient migration failure altered prior objects/history.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.smtp_recipient_policy_version_seq' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.identity_recipient_users (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $lateRecipientRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=9 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9]::bigint[] FROM mailtron._sqlx_migrations) AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE NOT tgisinternal AND tgname IN ('identity_recipient_domains_changed','identity_recipient_users_changed','identity_recipient_domains_truncated','identity_recipient_users_truncated','smtp_recipient_policy_version','smtp_recipient_routing_version')) AND NOT EXISTS(SELECT 1 FROM pg_proc WHERE pronamespace='mailtron'::regnamespace AND proname IN ('smtp_recipient_policy_version','smtp_recipient_routing_version','identity_recipient_domains_changed','identity_recipient_users_changed','smtp_recipient_routing_truncated')) AND to_regclass('mailtron.smtp_recipient_policy') IS NULL AND to_regclass('mailtron.smtp_recipient_routing') IS NULL AND to_regclass('mailtron.smtp_recipient_policy_version_seq') IS NULL AND to_regclass('mailtron.smtp_recipient_routing_version_seq') IS NULL AND to_regclass('mailtron.smtp_recipient_policy_settings') IS NULL AND to_regclass('mailtron.smtp_recipient_routing_state') IS NULL AND to_regclass('mailtron.identity_recipient_domains') IS NULL AND NOT has_table_privilege('mailtron_app','mailtron.identity_recipient_users','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
+    if ($lateRecipientRollback -ne 't') { throw 'Late recipient migration failure left partial objects or rights.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_recipient_users' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -271,12 +281,14 @@ try {
     if ($authVersions -ne 't') { throw 'Auth-version backfill, sequence or credential columns are incorrect.' }
     foreach ($role in @('mailtron_app','mailtron_dovecot')) {
         Invoke-LabSql $role "SELECT nextval('mailtron.identity_auth_version_seq')" -ShouldFail
-        $authRights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT NOT has_sequence_privilege('" + $role + "','mailtron.identity_auth_version_seq','USAGE,SELECT,UPDATE') AND (SELECT count(*)=4 AND bool_and(NOT has_function_privilege('" + $role + "',p.oid,'EXECUTE')) FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid IN ('mailtron.identity_users'::regclass,'mailtron.identity_webauthn'::regclass,'mailtron.identity_generations'::regclass,'mailtron.identity_activation'::regclass) AND NOT t.tgisinternal)")
+        $authRights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT NOT has_sequence_privilege('" + $role + "','mailtron.identity_auth_version_seq','USAGE,SELECT,UPDATE') AND (SELECT count(*)=4 AND bool_and(NOT has_function_privilege('" + $role + "',p.oid,'EXECUTE')) FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid IN ('mailtron.identity_users'::regclass,'mailtron.identity_webauthn'::regclass,'mailtron.identity_generations'::regclass,'mailtron.identity_activation'::regclass) AND t.tgname IN ('identity_users_auth_versions','identity_webauthn_auth_version','identity_generations_auth_version','identity_activation_auth_version') AND NOT t.tgisinternal)")
         if ($authRights -ne 't') { throw 'Service role can access auth-version sequence or trigger functions.' }
     }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '9') { throw 'Migration is not idempotent.' }
+    if ($applied -ne '10') { throw 'Migration is not idempotent.' }
+    $exactHistory = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=10 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9,10]::bigint[] FROM mailtron._sqlx_migrations'
+    if ($exactHistory -ne 't') { throw 'Migration history must be exactly versions 1 through 10.' }
     if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.smtp_sender_policy_settings') -ne '0') { throw 'Migration invented effective sender policy.' }
     if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.identity_sender_aliases') -ne '0') { throw 'Inactive alias rows exposed.' }
     foreach ($view in @('smtp_sender_policy_settings','identity_sender_aliases')) {
@@ -294,6 +306,27 @@ try {
     Invoke-LabSql 'mailtron_dovecot' 'SELECT * FROM mailtron.identity_sender_accounts' -ShouldFail
     $senderRights = Invoke-LabSql 'mailtron_bootstrap' "SELECT has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron.identity_sender_accounts','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND NOT has_table_privilege('mailtron_dovecot','mailtron.identity_sender_accounts','SELECT')"
     if ($senderRights -ne 't') { throw 'Sender context rights are not isolated.' }
+    foreach ($view in @('smtp_recipient_policy_settings','identity_recipient_domains','identity_recipient_users')) {
+        if ((Invoke-LabSql 'mailtron_app' ('SELECT count(*) FROM mailtron.'+$view)) -ne '0') { throw 'Migration invented recipient policy or exposed inactive identities.' }
+    }
+    $routingEpoch = Invoke-LabSql 'mailtron_app' 'SELECT count(*)=1 AND bool_and(routing_version>0) FROM mailtron.smtp_recipient_routing_state'
+    if ($routingEpoch -ne 't') { throw 'Initial private recipient epoch is missing.' }
+    foreach ($view in @('smtp_recipient_policy_settings','smtp_recipient_routing_state','identity_recipient_domains','identity_recipient_users')) {
+        Invoke-LabSql 'mailtron_dovecot' ('SELECT * FROM mailtron.'+$view) -ShouldFail
+        $rights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT has_table_privilege('mailtron_app','mailtron."+$view+"','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron."+$view+"','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND coalesce(reloptions @> ARRAY['security_barrier=true'],false) FROM pg_class WHERE oid='mailtron."+$view+"'::regclass")
+        if ($rights -ne 't') { throw 'Recipient view must be an app-read-only security barrier.' }
+    }
+    foreach ($role in @('mailtron_app','mailtron_dovecot')) {
+        foreach ($table in @('smtp_recipient_policy','smtp_recipient_routing')) {
+            Invoke-LabSql $role ('SELECT * FROM mailtron.'+$table) -ShouldFail
+            Invoke-LabSql $role ('DELETE FROM mailtron.'+$table) -ShouldFail
+        }
+        foreach ($sequence in @('smtp_recipient_policy_version_seq','smtp_recipient_routing_version_seq')) {
+            Invoke-LabSql $role ("SELECT nextval('mailtron."+$sequence+"')") -ShouldFail
+        }
+        $recipientFunctions = Invoke-LabSql 'mailtron_bootstrap' ("SELECT count(*)=5 AND bool_and(NOT has_function_privilege('"+$role+"',oid,'EXECUTE')) FROM pg_proc WHERE pronamespace='mailtron'::regnamespace AND proname IN ('smtp_recipient_policy_version','smtp_recipient_routing_version','identity_recipient_domains_changed','identity_recipient_users_changed','smtp_recipient_routing_truncated')")
+        if ($recipientFunctions -ne 't') { throw 'Recipient trigger functions are not private.' }
+    }
     Write-Output 'PASS: transactional migration rollback/retry, idempotence and role separation'
 
     # Both missing and future schemas must make readiness fail without killing liveness.

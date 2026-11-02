@@ -76,6 +76,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0009_sender_policy.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            10,
+            "SMTP recipient context and routing versions".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0010_recipient_context.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");
@@ -159,4 +166,13 @@ pub async fn run(url: &str) -> Result<(), &'static str> {
         .map_err(|_| "database migration failed; verify permissions and migration history");
     drop(connection);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn recipient_context_migration_is_registered() {
+        let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
+        assert_eq!(versions, (1..=10).collect::<Vec<_>>());
+    }
 }
