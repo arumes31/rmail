@@ -309,6 +309,19 @@ impl EnvelopeOwner {
         self.epoch.is_some() && !self.recipients.is_empty()
     }
 
+    pub(super) async fn inspect_submission_limits(
+        &self,
+    ) -> Result<crate::smtp_auth::SubmissionLimitDecision, crate::smtp_auth::SubmissionLimitError>
+    {
+        if self.epoch.is_none() || self.pending.is_some() || self.recipients.is_empty() {
+            return Err(crate::smtp_auth::SubmissionLimitError::InvalidState);
+        }
+        self.binding
+            .auth
+            .inspect_submission_limits(&self.binding.origin, self.recipients.len())
+            .await
+    }
+
     pub(super) async fn resolve(
         &mut self,
         args: &str,

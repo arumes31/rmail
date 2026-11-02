@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 #[path = "../../tests/support/projection_fixture.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 use super::{
     MailRcptCoreConfig, MailRcptCoreServices, SenderInputSettings, SubmissionMode,

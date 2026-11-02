@@ -310,9 +310,21 @@ try {
     }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '12') { throw 'Migration is not idempotent.' }
-    $exactHistory = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=12 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9,10,11,12]::bigint[] FROM mailtron._sqlx_migrations'
-    if ($exactHistory -ne 't') { throw 'Migration history must be exactly versions 1 through 12.' }
+    if ($applied -ne '13') { throw 'Migration is not idempotent.' }
+    $exactHistory = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=13 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9,10,11,12,13]::bigint[] FROM mailtron._sqlx_migrations'
+    if ($exactHistory -ne 't') { throw 'Migration history must be exactly versions 1 through 13.' }
+    foreach ($view in @('smtp_submission_limits_settings','smtp_submission_box_limits_settings','smtp_submission_domain_limits_settings','smtp_submission_guards_state','smtp_submission_counters_state','smtp_submission_notices_state')) {
+        if ((Invoke-LabSql 'mailtron_app' ('SELECT count(*) FROM mailtron.'+$view)) -ne '0') { throw 'Migration invented effective Submission limits or runtime state.' }
+        Invoke-LabSql 'mailtron_dovecot' ('SELECT * FROM mailtron.'+$view) -ShouldFail
+        $rights = Invoke-LabSql 'mailtron_bootstrap' ("SELECT has_table_privilege('mailtron_app','mailtron."+$view+"','SELECT') AND NOT has_table_privilege('mailtron_app','mailtron."+$view+"','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')")
+        if ($rights -ne 't') { throw 'Submission limits view must be app-read-only.' }
+    }
+    foreach ($table in @('smtp_submission_limits_profile','smtp_submission_box_limits','smtp_submission_domain_limits','smtp_submission_guards','smtp_submission_counters','smtp_submission_notices','smtp_submission_limit_events')) {
+        foreach ($role in @('mailtron_app','mailtron_dovecot')) {
+            Invoke-LabSql $role ('SELECT * FROM mailtron.'+$table) -ShouldFail
+        }
+    }
+    Invoke-LabSql 'mailtron_app' "SELECT mailtron.smtp_submission_guard_hit('guard|not-an-authenticated-origin',1)" -ShouldFail
     $emptyBudget = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=1 AND bool_and(max_preparations=4096 AND max_bytes=1073741824 AND max_chunks=262144 AND used_preparations=0 AND used_bytes=0 AND used_chunks=0) FROM mailtron.queue_payload_budget'
     if ($emptyBudget -ne 't') { throw 'Fresh private budget has unexpected limits or usage.' }
     $reapOutput = Invoke-LabDocker ($composeArgs + @('run','--rm','--no-deps','migrate','reap-payloads','1','1','65536'))

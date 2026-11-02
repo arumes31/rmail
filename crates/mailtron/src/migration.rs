@@ -97,6 +97,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0012_queue_payload_budget.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            13,
+            "authoritative Submission sending limits and guard bookkeeping".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0013_submission_limits.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");
@@ -194,8 +201,8 @@ pub async fn run(url: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn queue_payload_budget_migration_is_registered() {
+    fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=12).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=13).collect::<Vec<_>>());
     }
 }

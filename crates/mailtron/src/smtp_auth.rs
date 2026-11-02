@@ -3,6 +3,8 @@ mod recipient;
 #[cfg(test)]
 mod recipient_race_tests;
 mod sender;
+mod submission_limits;
+mod submission_limits_service;
 use crate::password_verify::{PasswordError, prepare_sha512};
 use crate::redirect_membership::MatchProfile;
 pub use recipient::{
@@ -19,6 +21,8 @@ use std::{
     },
     time::Duration,
 };
+pub(crate) use submission_limits::SubmissionLimitError;
+pub(crate) use submission_limits_service::SubmissionLimitDecision;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},

@@ -17,6 +17,11 @@ mod message;
 mod origin;
 #[cfg(all(test, target_os = "linux"))]
 mod origin_component_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "smtp_auth/submission_limits_pg_tests.rs"]
+mod submission_limits_pg_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod submission_limits_tests;
 pub use core::{MailRcptCoreConfig, MailRcptCoreConfigError, MailRcptCoreServices};
 pub use message::{
     HeaderSenderCandidate, SenderCandidateError, SenderHeaderState, SenderInputError,
@@ -716,18 +721,87 @@ async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
             .map_err(|_| ())?;
         operation.finish()
     } else {
-        let response = if !args.is_empty() {
-            b"501 5.5.2 DATA takes no arguments\r\n".as_slice()
-        } else if !operation
+        if !args.is_empty() {
+            return operation
+                .respond(b"501 5.5.2 DATA takes no arguments\r\n", limits, deadline)
+                .await;
+        }
+        if !operation
             .envelope
             .as_ref()
             .is_some_and(core::EnvelopeOwner::has_recipients)
         {
-            b"503 5.5.1 Use RCPT before DATA\r\n".as_slice()
-        } else {
-            b"451 4.3.2 Message queue is not ready\r\n".as_slice()
+            return operation
+                .respond(b"503 5.5.1 Use RCPT before DATA\r\n", limits, deadline)
+                .await;
+        }
+        use crate::smtp_auth::{
+            SubmissionLimitDecision as Decision, SubmissionLimitError as Error,
         };
-        operation.respond(response, limits, deadline).await
+        let result = timeout_at(
+            deadline.min(Instant::now() + limits.idle),
+            operation
+                .envelope
+                .as_ref()
+                .ok_or(())?
+                .inspect_submission_limits(),
+        )
+        .await;
+        match result {
+            Ok(Ok(Decision::Allowed)) => {
+                operation
+                    .respond(
+                        b"451 4.3.2 Message queue is not ready\r\n",
+                        limits,
+                        deadline,
+                    )
+                    .await
+            }
+            Ok(Ok(denied @ (Decision::DeniedBox | Decision::DeniedDomain))) => {
+                operation.reset();
+                let response = match denied {
+                    Decision::DeniedBox => b"554 Please contact your system administrator. This email account sent too many emails.\r\n".as_slice(),
+                    _ => b"554 Please contact your system administrator. This domain sent too many emails.\r\n".as_slice(),
+                };
+                operation.respond(response, limits, deadline).await?;
+                operation.stream.close();
+                operation.state.clear_authority();
+                Ok(())
+            }
+            Ok(Err(Error::InvalidOrigin)) => {
+                operation.reset();
+                operation.state.clear_authority();
+                operation.epoch = operation.state.epoch.clone();
+                operation
+                    .respond(b"530 5.7.0 Authentication required\r\n", limits, deadline)
+                    .await
+            }
+            Ok(Err(Error::CommitOutcomeUnknown)) | Err(_) => {
+                // An outer cancellation may interrupt COMMIT too. Close the
+                // actual actor after its temporary reply; never replay effects
+                // or restore this envelope across the unknown outcome.
+                operation.reset();
+                operation
+                    .respond(
+                        b"451 4.3.2 Sending limits outcome unavailable\r\n",
+                        limits,
+                        deadline,
+                    )
+                    .await?;
+                operation.stream.close();
+                operation.state.clear_authority();
+                Ok(())
+            }
+            Ok(Err(_)) => {
+                operation
+                    .respond(
+                        b"451 4.3.2 Sending limits service unavailable\r\n",
+                        limits,
+                        deadline,
+                    )
+                    .await
+            }
+        }
     }
 }
 
