@@ -11,6 +11,7 @@ pub mod header_address;
 pub mod header_decode;
 pub mod identity_import;
 pub mod identity_projection;
+pub mod message_stream;
 pub mod migration;
 mod password_verify;
 pub mod raw_headers;

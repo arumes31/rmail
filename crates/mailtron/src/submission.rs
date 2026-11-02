@@ -6,7 +6,7 @@ mod input;
 mod message;
 pub use message::{
     HeaderSenderCandidate, SenderCandidateError, SenderHeaderState, SenderInputError,
-    SenderInputSettings, SenderMessageInput,
+    SenderInputSettings, SenderMessageInput, SenderStreamSettings, StreamInputError,
 };
 
 use crate::smtp_auth::{SmtpAuthError, SmtpAuthGrant, SmtpAuthenticator};

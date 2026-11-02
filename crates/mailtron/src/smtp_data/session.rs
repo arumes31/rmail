@@ -40,6 +40,9 @@ pub struct ObservedDataLine {
     disposition: LineDisposition,
 }
 impl ObservedDataLine {
+    pub(super) fn new(frame: DataFrame, disposition: LineDisposition) -> Self {
+        Self { frame, disposition }
+    }
     pub fn bytes(&self) -> &[u8] {
         self.frame.bytes()
     }

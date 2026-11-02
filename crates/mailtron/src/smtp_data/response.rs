@@ -63,6 +63,7 @@ impl DataResponseLimits {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataResponseError {
+    Stream(crate::submission::StreamInputError),
     Socket(super::DataSocketError),
     Session(DataSessionError),
     InvalidState,
@@ -81,6 +82,11 @@ impl From<super::DataSocketError> for DataResponseError {
 impl From<DataSessionError> for DataResponseError {
     fn from(value: DataSessionError) -> Self {
         Self::Session(value)
+    }
+}
+impl From<crate::submission::StreamInputError> for DataResponseError {
+    fn from(value: crate::submission::StreamInputError) -> Self {
+        Self::Stream(value)
     }
 }
 impl std::fmt::Display for DataResponseError {
@@ -327,6 +333,66 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataResponseSession<'_,
     pub fn input(&self) -> &SenderMessageInput {
         self.input
     }
+    pub async fn next_stream_line(&mut self) -> Result<ObservedDataLine, DataResponseError> {
+        if self.input.headers().phase() != DataPhase::Receiving
+            || self.input.stream_metadata().is_none()
+        {
+            return Err(DataResponseError::InvalidState);
+        }
+        let mut pending = PendingOwner {
+            session: self,
+            finished: false,
+        };
+        let frame = pending
+            .session
+            .io
+            .as_mut()
+            .ok_or(DataResponseError::Closed)?
+            .next_frame()
+            .await?;
+        let disposition = pending
+            .session
+            .input
+            .observe_stream_line(frame.bytes())
+            .await?;
+        match disposition {
+            crate::data_headers::LineDisposition::BareLfRejected => {
+                return Err(super::DataSocketError::BareLf.into());
+            }
+            crate::data_headers::LineDisposition::MimeLimitRejected => {
+                return Err(DataSessionError::MimeLimit.into());
+            }
+            _ => {}
+        }
+        pending.finished = true;
+        Ok(ObservedDataLine::new(frame, disposition))
+    }
+    pub async fn finish_stream(&mut self) -> Result<(), DataResponseError> {
+        let mut pending = PendingOwner {
+            session: self,
+            finished: false,
+        };
+        pending.session.input.finish_stream().await?;
+        pending.finished = true;
+        Ok(())
+    }
+    pub async fn replay_stream_to<W: AsyncWrite + Unpin>(
+        &mut self,
+        options: crate::message_stream::ReplayOptions,
+        destination: &mut W,
+    ) -> Result<crate::message_stream::ReplaySummary, DataResponseError> {
+        let mut pending = PendingOwner {
+            session: self,
+            finished: false,
+        };
+        let result = pending
+            .session
+            .input
+            .replay_stream_to(options, destination)
+            .await?;
+        pending.finished = true;
+        Ok(result)
+    }
     pub async fn next_line(
         &mut self,
         mime_count: u64,
@@ -374,6 +440,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataResponseSession<'_,
             return Err(DataResponseError::InvalidState);
         }
         let io = self.io.take().ok_or(DataResponseError::Closed)?;
+        if self.input.stream_metadata().is_some() {
+            self.input.close_stream().await?;
+        }
         let result = io.write_refusal(reply).await;
         // A negative final reply discards the transaction even if the same
         // authenticated connection remains usable for a fresh MAIL owner.

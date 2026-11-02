@@ -13,7 +13,12 @@ use crate::{
     header_decode::{
         HeaderDecodeFactory, HeaderDecodeLimits, HeaderMutationOutcome, HeaderPlacement,
     },
+    message_stream::{
+        MessageStream, MessageStreamProfile, ReplayOptions, ReplaySummary, SpoolService,
+        StreamError, StreamLimits,
+    },
     sender_normalization::{NormalizationError, javascript_lowercase, punycode_to_ascii},
+    smtp_input::BufferEncoding,
 };
 use mailtron_config::SmtpInputProfile;
 use std::num::NonZeroU64;
@@ -35,7 +40,39 @@ pub enum SenderInputError {
     Resource,
     InvalidProfile,
     Headers(DecodedDataError),
+    Stream(StreamError),
 }
+
+/// Explicit raw-stream profile: Source parse_body=false. Body processing is a
+/// separate required capability, never inferred from a zero MIME observation.
+pub struct SenderStreamSettings<'a> {
+    pub service: &'a SpoolService,
+    pub uuid: &'a str,
+    pub profile: MessageStreamProfile,
+    pub limits: StreamLimits,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamInputError {
+    Headers(DecodedDataError),
+    Stream(StreamError),
+    InvalidState,
+}
+impl From<DecodedDataError> for StreamInputError {
+    fn from(e: DecodedDataError) -> Self {
+        Self::Headers(e)
+    }
+}
+impl From<StreamError> for StreamInputError {
+    fn from(e: StreamError) -> Self {
+        Self::Stream(e)
+    }
+}
+impl std::fmt::Display for StreamInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "message stream input: {self:?}")
+    }
+}
+impl std::error::Error for StreamInputError {}
 
 impl std::fmt::Display for SenderInputError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -91,6 +128,8 @@ pub struct SenderMessageInput {
     envelope: EnvelopeAddress,
     headers: DecodedDataHeaderCollector,
     framed_line_limit: usize,
+    stream: Option<MessageStream>,
+    stream_encoding: BufferEncoding,
 }
 
 /// Keeps the message borrow and, when available, that collector's exact header
@@ -155,7 +194,161 @@ impl SenderMessageInput {
             envelope,
             headers,
             framed_line_limit: settings.collection.max_line_bytes,
+            stream: None,
+            stream_encoding: settings.data.transaction_encoding,
         })
+    }
+
+    pub async fn from_mail_command_with_stream(
+        factory: &HeaderDecodeFactory,
+        args: &str,
+        esmtp: bool,
+        settings: SenderInputSettings,
+        stream: SenderStreamSettings<'_>,
+    ) -> Result<Self, SenderInputError> {
+        let spool = MessageStream::new(stream.service, stream.uuid, stream.profile, stream.limits)
+            .map_err(SenderInputError::Stream)?;
+        let mut input = Self::from_mail_command(factory, args, esmtp, settings).await?;
+        input.framed_line_limit = input.framed_line_limit.min(stream.limits.max_line_bytes);
+        input.stream = Some(spool);
+        Ok(input)
+    }
+    pub fn stream_metadata(&self) -> Option<&MessageStream> {
+        self.stream.as_ref()
+    }
+
+    pub async fn seed_stream_received(
+        &mut self,
+        text: &str,
+    ) -> Result<LineDisposition, StreamInputError> {
+        if self.stream.is_none() {
+            return Err(StreamInputError::InvalidState);
+        }
+        let mut pending = PendingMessage {
+            input: self,
+            done: false,
+        };
+        let disposition = pending.input.headers.seed_received_string(text, 0).await?;
+        if forwards(disposition) {
+            let bytes = match pending.input.stream_encoding {
+                BufferEncoding::Utf8 => std::borrow::Cow::Borrowed(text.as_bytes()),
+                BufferEncoding::Latin1 => {
+                    let length = text.encode_utf16().count();
+                    if length > pending.input.framed_line_limit {
+                        return Err(StreamError::Resource.into());
+                    }
+                    std::borrow::Cow::Owned(
+                        text.encode_utf16().map(|c| c as u8).collect::<Vec<_>>(),
+                    )
+                }
+            };
+            pending
+                .input
+                .stream
+                .as_mut()
+                .ok_or(StreamInputError::InvalidState)?
+                .add_line(&bytes)
+                .await?;
+        }
+        pending.done = true;
+        Ok(disposition)
+    }
+    pub async fn observe_stream_line(
+        &mut self,
+        line: &[u8],
+    ) -> Result<LineDisposition, StreamInputError> {
+        if self.stream.is_none() {
+            return Err(StreamInputError::InvalidState);
+        }
+        let mut pending = PendingMessage {
+            input: self,
+            done: false,
+        };
+        let disposition = pending.input.headers.observe_framed_line(line, 0).await?;
+        if forwards(disposition) {
+            pending
+                .input
+                .stream
+                .as_mut()
+                .ok_or(StreamInputError::InvalidState)?
+                .add_line(line)
+                .await?;
+        }
+        pending.done = true;
+        Ok(disposition)
+    }
+    pub async fn finish_stream(&mut self) -> Result<(), StreamInputError> {
+        if self.stream.is_none() {
+            return Err(StreamInputError::InvalidState);
+        }
+        let mut pending = PendingMessage {
+            input: self,
+            done: false,
+        };
+        let recovery = !pending.input.headers.separator_found()
+            && !pending.input.headers.header_lines().is_empty();
+        pending.input.headers.finish_reference_headers().await?;
+        if recovery {
+            pending
+                .input
+                .stream
+                .as_mut()
+                .ok_or(StreamInputError::InvalidState)?
+                .add_line(b"\r\n")
+                .await?;
+            // The Source has already stored the original missing-separator
+            // lines. Its recovery appends EOH then these reclassified values.
+            for line in pending.input.headers.reclassified_body_lines() {
+                let cap = pending.input.framed_line_limit;
+                let body = recovery_wire(line, cap)?;
+                pending
+                    .input
+                    .stream
+                    .as_mut()
+                    .ok_or(StreamInputError::InvalidState)?
+                    .add_line(&body)
+                    .await?;
+            }
+        }
+        pending
+            .input
+            .stream
+            .as_mut()
+            .ok_or(StreamInputError::InvalidState)?
+            .finish()
+            .await?;
+        pending.done = true;
+        Ok(())
+    }
+    pub async fn replay_stream_to<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        options: ReplayOptions,
+        destination: &mut W,
+    ) -> Result<ReplaySummary, StreamInputError> {
+        if self.headers.phase() != DataPhase::RawFinished || self.stream.is_none() {
+            return Err(StreamInputError::InvalidState);
+        }
+        let mut pending = PendingMessage {
+            input: self,
+            done: false,
+        };
+        let input = &mut *pending.input;
+        let headers = input.headers.raw_headers().header_list();
+        let result = input
+            .stream
+            .as_mut()
+            .ok_or(StreamInputError::InvalidState)?
+            .replay_to(headers, options, destination)
+            .await?;
+        pending.done = true;
+        Ok(result)
+    }
+    pub async fn close_stream(&mut self) -> Result<(), StreamInputError> {
+        self.abort();
+        if let Some(stream) = self.stream.as_mut() {
+            stream.close().await?;
+        }
+        Ok(())
     }
 
     pub fn envelope(&self) -> &EnvelopeAddress {
@@ -237,6 +430,9 @@ impl SenderMessageInput {
         text: &str,
         mime_count: u64,
     ) -> Result<LineDisposition, DecodedDataError> {
+        if self.stream.is_some() {
+            return Err(crate::data_headers::DataError::InvalidState.into());
+        }
         self.headers.seed_received_string(text, mime_count).await
     }
     pub fn reset_counter_after_354(&mut self) -> Result<(), DecodedDataError> {
@@ -247,9 +443,15 @@ impl SenderMessageInput {
         line: &[u8],
         mime_count: u64,
     ) -> Result<LineDisposition, DecodedDataError> {
+        if self.stream.is_some() {
+            return Err(crate::data_headers::DataError::InvalidState.into());
+        }
         self.headers.observe_framed_line(line, mime_count).await
     }
     pub async fn finish_reference_headers(&mut self) -> Result<(), DecodedDataError> {
+        if self.stream.is_some() {
+            return Err(crate::data_headers::DataError::InvalidState.into());
+        }
         self.headers.finish_reference_headers().await
     }
     pub async fn add_header(
@@ -258,7 +460,17 @@ impl SenderMessageInput {
         value: &str,
         placement: HeaderPlacement,
     ) -> Result<HeaderMutationOutcome, DecodedDataError> {
-        self.headers.add_header(key, value, placement).await
+        let mut pending = PendingMessage {
+            input: self,
+            done: false,
+        };
+        let result = pending
+            .input
+            .headers
+            .add_header(key, value, placement)
+            .await?;
+        pending.done = true;
+        Ok(result)
     }
     pub async fn add_header_units(
         &mut self,
@@ -266,17 +478,98 @@ impl SenderMessageInput {
         value: &[u16],
         placement: HeaderPlacement,
     ) -> Result<HeaderMutationOutcome, DecodedDataError> {
-        self.headers.add_header_units(key, value, placement).await
+        let mut pending = PendingMessage {
+            input: self,
+            done: false,
+        };
+        let result = pending
+            .input
+            .headers
+            .add_header_units(key, value, placement)
+            .await?;
+        pending.done = true;
+        Ok(result)
     }
     pub fn remove_header(&mut self, key: &str) -> Result<HeaderMutationOutcome, DecodedDataError> {
-        self.headers.remove_header(key)
+        let result = self.headers.remove_header(key);
+        if result.is_err() {
+            self.abort();
+        }
+        result
     }
     pub fn abort(&mut self) {
         self.headers.abort();
+        if let Some(stream) = self.stream.as_mut() {
+            stream.abort();
+        }
     }
     pub async fn close(&mut self) -> Result<(), DecodedDataError> {
-        self.headers.close().await
+        let stream = self.close_stream().await;
+        let headers = self.headers.close().await;
+        stream
+            .map_err(|_| DecodedDataError::Collection(crate::data_headers::DataError::Aborted))?;
+        headers
     }
+}
+
+struct PendingMessage<'a> {
+    input: &'a mut SenderMessageInput,
+    done: bool,
+}
+impl Drop for PendingMessage<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.input.abort();
+        }
+    }
+}
+impl Drop for SenderMessageInput {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+fn forwards(disposition: LineDisposition) -> bool {
+    matches!(
+        disposition,
+        LineDisposition::CapturedHeader
+            | LineDisposition::HeaderDropped
+            | LineDisposition::Separator
+            | LineDisposition::Body
+    )
+}
+fn recovery_wire(line: &str, cap: usize) -> Result<Vec<u8>, StreamError> {
+    let text = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .or_else(|| line.strip_suffix('\r'))
+        .unwrap_or(line);
+    let mut maximum = 0usize;
+    let mut start = true;
+    let mut previous = None;
+    for byte in text.bytes().chain(std::iter::once(b'\n')) {
+        maximum = maximum
+            .checked_add(
+                1 + usize::from(start && byte == b'.')
+                    + usize::from(byte == b'\n' && previous != Some(b'\r')),
+            )
+            .filter(|n| *n <= cap)
+            .ok_or(StreamError::Resource)?;
+        previous = Some(byte);
+        start = byte == b'\n';
+    }
+    let mut out = Vec::with_capacity(maximum);
+    let mut start = true;
+    for byte in text.bytes().chain(std::iter::once(b'\n')) {
+        if start && byte == b'.' {
+            out.push(b'.');
+        }
+        if byte == b'\n' && out.last() != Some(&b'\r') {
+            out.push(b'\r');
+        }
+        out.push(byte);
+        start = byte == b'\n';
+    }
+    Ok(out)
 }
 
 fn comparison(user: &str, host: &str) -> Result<String, NormalizationError> {
