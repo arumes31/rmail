@@ -246,7 +246,7 @@ enum LoopEnd {
 }
 
 async fn session<B: Backend>(
-    mut stream: TcpStream,
+    stream: TcpStream,
     mode: SubmissionMode,
     tls: watch::Receiver<Arc<rustls::ServerConfig>>,
     auth: B,
@@ -254,6 +254,7 @@ async fn session<B: Backend>(
     deadline: Instant,
     input_profile: Option<SmtpInputProfile>,
 ) -> Result<(), ()> {
+    let mut stream = crate::smtp_data::ConnectionIoActor::new(stream);
     let mut state = State::default();
     if matches!(mode, SubmissionMode::StartTls) {
         reply(
@@ -283,10 +284,12 @@ async fn session<B: Backend>(
     // plaintext now becomes invalid TLS input, never post-TLS SMTP commands.
     let config = tls.borrow().clone();
     let handshake_deadline = deadline.min(Instant::now() + limits.handshake);
-    let mut stream = timeout_at(handshake_deadline, TlsAcceptor::from(config).accept(stream))
+    let stream = stream.into_inner().map_err(|_| ())?;
+    let stream = timeout_at(handshake_deadline, TlsAcceptor::from(config).accept(stream))
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;
+    let mut stream = crate::smtp_data::ConnectionIoActor::new(stream);
     state.ehlo = false;
     state.grant = None;
     state.greeting = None;

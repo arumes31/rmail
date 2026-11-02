@@ -1,16 +1,18 @@
 //! Owned asynchronous DATA reader; no SMTP command dispatch or message grant.
 //! The read task keeps observing the bounded post-Dot quarantine independently
 //! of the consumer's header/policy awaits. Reply handoff discards that remainder.
+use super::response::{DataResponseError, DataResponseLimits};
 use super::{
     DataFrame, DataFramer, DataFramingError, DataFramingLimits, DataFramingProfile, PostDataSummary,
 };
 use std::{future::poll_fn, pin::Pin, task::Poll, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DataSocketTimeouts {
@@ -46,6 +48,23 @@ pub struct DataSocketBoundary<R> {
     wire_bytes: u64,
     emitted_bytes: u64,
     line_length_exceeded: bool,
+    deferred: Zeroizing<Vec<u8>>,
+}
+
+pub(crate) struct ResponseExchange<R, W> {
+    pub(crate) reader: R,
+    pub(crate) writer: W,
+    pub(crate) summary: PostDataSummary,
+    pub(crate) deferred: Zeroizing<Vec<u8>>,
+}
+
+enum FinishRequest {
+    Boundary,
+    Response {
+        cutoff: oneshot::Sender<PostDataSummary>,
+        written: oneshot::Receiver<()>,
+        deferred_limit: usize,
+    },
 }
 impl<R> DataSocketBoundary<R> {
     pub fn summary(&self) -> PostDataSummary {
@@ -67,32 +86,59 @@ impl<R> DataSocketBoundary<R> {
 
 pub struct DataSocketReader<R: AsyncRead + Unpin + Send + 'static> {
     frames: mpsc::Receiver<DataFrame>,
-    task: Option<JoinHandle<Result<DataSocketBoundary<R>, DataSocketError>>>,
-    finish: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<Result<DataSocketBoundary<R>, DataResponseError>>>,
+    finish: Option<oneshot::Sender<FinishRequest>>,
     terminal: Option<DataSocketError>,
     dot_seen: bool,
+    total_end: Instant,
+}
+pub(crate) struct PreparedDataRead {
+    framer: DataFramer,
+    deadlines: Deadlines,
+    runtime: tokio::runtime::Handle,
 }
 impl<R: AsyncRead + Unpin + Send + 'static> DataSocketReader<R> {
+    pub(crate) fn prepare_start(
+        profile: DataFramingProfile,
+        limits: DataFramingLimits,
+        timeouts: DataSocketTimeouts,
+    ) -> Result<PreparedDataRead, DataSocketError> {
+        Ok(PreparedDataRead {
+            framer: DataFramer::new(profile, limits)?,
+            deadlines: Deadlines::new(timeouts)?,
+            runtime: tokio::runtime::Handle::try_current()
+                .map_err(|_| DataSocketError::InvalidState)?,
+        })
+    }
     pub fn start(
         reader: R,
         profile: DataFramingProfile,
         limits: DataFramingLimits,
         timeouts: DataSocketTimeouts,
     ) -> Result<Self, DataSocketError> {
-        let framer = DataFramer::new(profile, limits)?;
-        let deadlines = Deadlines::new(timeouts)?;
-        let runtime =
-            tokio::runtime::Handle::try_current().map_err(|_| DataSocketError::InvalidState)?;
+        Ok(Self::start_prepared(
+            reader,
+            Self::prepare_start(profile, limits, timeouts)?,
+        ))
+    }
+    pub(crate) fn start_prepared(reader: R, prepared: PreparedDataRead) -> Self {
+        let PreparedDataRead {
+            framer,
+            deadlines,
+            runtime,
+        } = prepared;
+        let total_end = deadlines.total_end;
         let (sender, frames) = mpsc::channel(1);
         let (finish, requested) = oneshot::channel();
         let task = runtime.spawn(run(reader, framer, sender, requested, deadlines));
-        Ok(Self {
+        Self {
             frames,
             task: Some(task),
             finish: Some(finish),
             terminal: None,
             dot_seen: false,
-        })
+            total_end,
+        }
     }
 
     pub async fn next_frame(&mut self) -> Result<DataFrame, DataSocketError> {
@@ -135,9 +181,114 @@ impl<R: AsyncRead + Unpin + Send + 'static> DataSocketReader<R> {
         if let Some(finish) = self.finish.take() {
             // A closed request receiver means the read task already failed;
             // its actual error is obtained below, not replaced by a send error.
-            let _ = finish.send(());
+            let _ = finish.send(FinishRequest::Boundary);
         }
         self.join().await
+    }
+
+    /// Private full-response handoff. The task retains the reader through the
+    /// actual writer acknowledgement; cancellation of this future aborts it.
+    pub(crate) async fn write_refusal<W: AsyncWrite + Unpin + Send>(
+        mut self,
+        mut writer: W,
+        primary: &'static [u8],
+        limits: DataResponseLimits,
+    ) -> Result<ResponseExchange<R, W>, DataResponseError> {
+        if let Some(error) = self.terminal {
+            return Err(DataResponseError::Socket(error));
+        }
+        if !self.dot_seen {
+            return Err(DataResponseError::InvalidState);
+        }
+        let now = Instant::now();
+        if limits.deferred_bytes == 0 || limits.reply_bytes == 0 || limits.write_timeout.is_zero() {
+            return Err(DataResponseError::InvalidLimits);
+        }
+        let write_end = now
+            .checked_add(limits.write_timeout)
+            .ok_or(DataResponseError::InvalidLimits)?
+            .min(self.total_end);
+        let (cutoff, observed) = oneshot::channel();
+        let (written, acknowledged) = oneshot::channel();
+        let finish = self.finish.take().ok_or(DataResponseError::InvalidState)?;
+        if finish
+            .send(FinishRequest::Response {
+                cutoff,
+                written: acknowledged,
+                deferred_limit: limits.deferred_bytes,
+            })
+            .is_err()
+        {
+            return Err(self.response_task_error().await);
+        }
+        // A dead/panicked task drops cutoff; join preserves the actual error.
+        let cutoff_result = timeout_at(write_end, observed).await;
+        if Instant::now() >= write_end {
+            return Err(DataResponseError::Timeout);
+        }
+        let summary = match cutoff_result.map_err(|_| DataResponseError::Timeout)? {
+            Ok(summary) => summary,
+            Err(_) => return Err(self.response_task_error().await),
+        };
+        const REFUSED: &[u8] = b"503 Bad sequence of commands - pipelined after end of DATA\r\n";
+        let refusals = summary.refused_commands;
+        let reply_len = refusals
+            .checked_mul(REFUSED.len())
+            .and_then(|extra| primary.len().checked_add(extra))
+            .filter(|length| *length <= limits.reply_bytes)
+            .ok_or(DataResponseError::ReplyLimit)?;
+        let mut reply = Zeroizing::new(Vec::new());
+        reply
+            .try_reserve_exact(reply_len)
+            .map_err(|_| DataResponseError::ReplyLimit)?;
+        reply.extend_from_slice(primary);
+        for _ in 0..refusals {
+            reply.extend_from_slice(REFUSED);
+        }
+        if Instant::now() >= write_end {
+            return Err(DataResponseError::Timeout);
+        }
+        let write_result = {
+            let write = timeout_at(write_end, async {
+                writer
+                    .write_all(&reply)
+                    .await
+                    .map_err(|_| DataResponseError::Io)?;
+                writer.flush().await.map_err(|_| DataResponseError::Io)
+            });
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                task = self.join_response() => {
+                    return Err(match task {
+                        Err(error) => error,
+                        Ok(_) => DataResponseError::InvalidState,
+                    });
+                }
+                result = &mut write => result.map_err(|_| DataResponseError::Timeout)?,
+            }
+        };
+        // A synchronous poll may return Ready only after the deadline. Tokio's
+        // timeout cannot preempt it; check before propagating either result arm.
+        if Instant::now() >= write_end {
+            return Err(DataResponseError::Timeout);
+        }
+        write_result?;
+        // No write success may conceal a task failure selected just afterward.
+        if written.send(()).is_err() {
+            return Err(self.response_task_error().await);
+        }
+        let boundary_result = timeout_at(write_end, self.join_response()).await;
+        if Instant::now() >= write_end {
+            return Err(DataResponseError::Timeout);
+        }
+        let boundary = boundary_result.map_err(|_| DataResponseError::Timeout)??;
+        Ok(ResponseExchange {
+            reader: boundary.reader,
+            writer,
+            summary: boundary.summary,
+            deferred: boundary.deferred,
+        })
     }
 
     pub fn cancel(&mut self) {
@@ -159,8 +310,15 @@ impl<R: AsyncRead + Unpin + Send + 'static> DataSocketReader<R> {
     }
 
     async fn join(&mut self) -> Result<DataSocketBoundary<R>, DataSocketError> {
+        self.join_response().await.map_err(|error| match error {
+            DataResponseError::Socket(error) => error,
+            _ => DataSocketError::InvalidState,
+        })
+    }
+
+    async fn join_response(&mut self) -> Result<DataSocketBoundary<R>, DataResponseError> {
         let Some(task) = self.task.as_mut() else {
-            return Err(DataSocketError::InvalidState);
+            return Err(DataResponseError::InvalidState);
         };
         // Await IN PLACE: cancellation must leave ownership of the handle in
         // self, so Drop can abort the task and its reader instead of detaching.
@@ -168,8 +326,17 @@ impl<R: AsyncRead + Unpin + Send + 'static> DataSocketReader<R> {
         self.task.take();
         match result {
             Ok(result) => result,
-            Err(error) if error.is_cancelled() => Err(DataSocketError::Aborted),
-            Err(_) => Err(DataSocketError::Io),
+            Err(error) if error.is_cancelled() => {
+                Err(DataResponseError::Socket(DataSocketError::Aborted))
+            }
+            Err(_) => Err(DataResponseError::Socket(DataSocketError::Io)),
+        }
+    }
+
+    async fn response_task_error(&mut self) -> DataResponseError {
+        match self.join_response().await {
+            Err(error) => error,
+            Ok(_) => DataResponseError::InvalidState,
         }
     }
 
@@ -248,9 +415,9 @@ async fn run<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     mut framer: DataFramer,
     sender: mpsc::Sender<DataFrame>,
-    finish: oneshot::Receiver<()>,
+    finish: oneshot::Receiver<FinishRequest>,
     mut deadlines: Deadlines,
-) -> Result<DataSocketBoundary<R>, DataSocketError> {
+) -> Result<DataSocketBoundary<R>, DataResponseError> {
     let mut buffer = [0u8; 4096];
     loop {
         deadlines.check()?;
@@ -260,7 +427,7 @@ async fn run<R: AsyncRead + Unpin + Send + 'static>(
             .map_err(|_| DataSocketError::Timeout)?
             .map_err(|_| DataSocketError::Io)?;
         if count == 0 {
-            return Err(DataSocketError::Closed);
+            return Err(DataResponseError::Socket(DataSocketError::Closed));
         }
         deadlines.received()?;
         let mut offset = 0;
@@ -268,16 +435,16 @@ async fn run<R: AsyncRead + Unpin + Send + 'static>(
             deadlines.check()?;
             let step = framer.feed(&buffer[offset..count]);
             deadlines.check()?;
-            let step = step?;
+            let step = step.map_err(DataSocketError::from)?;
             let consumed = step.consumed();
             if consumed > count - offset {
-                return Err(DataSocketError::InvalidState);
+                return Err(DataResponseError::Socket(DataSocketError::InvalidState));
             }
             offset += consumed;
             let Some(frame) = step.into_frame() else {
                 if offset < count {
                     if consumed == 0 {
-                        return Err(DataSocketError::InvalidState);
+                        return Err(DataResponseError::Socket(DataSocketError::InvalidState));
                     }
                     continue;
                 }
@@ -293,7 +460,7 @@ async fn run<R: AsyncRead + Unpin + Send + 'static>(
             let bare_lf = frame.is_bare_lf();
             send_frame(&sender, frame, &deadlines).await?;
             if bare_lf {
-                return Err(DataSocketError::BareLf);
+                return Err(DataResponseError::Socket(DataSocketError::BareLf));
             }
             // Even an empty suffix can emit an LF-bearing tail created by
             // source overlong-line wrapping. Do not wait for another read.
@@ -319,36 +486,128 @@ fn quarantine(
 async fn post_dot<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     mut framer: DataFramer,
-    mut finish: oneshot::Receiver<()>,
+    mut finish: oneshot::Receiver<FinishRequest>,
     mut deadlines: Deadlines,
     mut buffer: [u8; 4096],
-) -> Result<DataSocketBoundary<R>, DataSocketError> {
+) -> Result<DataSocketBoundary<R>, DataResponseError> {
     loop {
         deadlines.check()?;
         tokio::select! {
             biased;
             requested = &mut finish => {
-                requested.map_err(|_| DataSocketError::Aborted)?;
+                let requested = requested.map_err(|_| DataSocketError::Aborted)?;
                 deadlines.check()?;
                 drain_ready(&mut reader, &mut framer, &mut buffer, &mut deadlines).await?;
-                let summary = framer.reply_boundary()?;
+                let summary = framer.reply_boundary().map_err(DataSocketError::from)?;
                 deadlines.check()?;
+                let deferred = match requested {
+                    FinishRequest::Boundary => Zeroizing::new(Vec::new()),
+                    FinishRequest::Response { cutoff, written, deferred_limit } => {
+                        cutoff.send(summary).map_err(|_| DataSocketError::Aborted)?;
+                        after_cutoff(&mut reader, written, deferred_limit, &mut deadlines, &mut buffer).await?
+                    }
+                };
                 return Ok(DataSocketBoundary {
                     reader, summary, wire_bytes: framer.wire_bytes(),
                     emitted_bytes: framer.emitted_bytes(),
                     line_length_exceeded: framer.line_length_exceeded(),
+                    deferred,
                 });
             }
             result = timeout_at(deadlines.end(), reader.read(&mut buffer)) => {
                 deadlines.check()?;
                 let count = result.map_err(|_| DataSocketError::Timeout)?
                     .map_err(|_| DataSocketError::Io)?;
-                if count == 0 { return Err(DataSocketError::Closed); }
+                if count == 0 { return Err(DataResponseError::Socket(DataSocketError::Closed)); }
                 deadlines.received()?;
                 quarantine(&mut framer, &buffer[..count], &deadlines)?;
             }
         }
     }
+}
+
+/// The source cutoff has cleared the old quarantine. Continue observing a
+/// separate command buffer while the writer is pending, without dispatching it.
+async fn after_cutoff<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut written: oneshot::Receiver<()>,
+    limit: usize,
+    deadlines: &mut Deadlines,
+    buffer: &mut [u8; 4096],
+) -> Result<Zeroizing<Vec<u8>>, DataResponseError> {
+    let mut deferred = Zeroizing::new(Vec::new());
+    loop {
+        deadlines.check()?;
+        tokio::select! {
+            biased;
+            acknowledged = &mut written => {
+                acknowledged.map_err(|_| DataSocketError::Aborted)?;
+                deadlines.check()?;
+                // Pending bounds this observation, not physical kernel state.
+                loop {
+                    deadlines.check()?;
+                    let result = read_ready(reader, buffer).await;
+                    deadlines.check()?;
+                    match result? {
+                        None => return Ok(deferred),
+                        Some(0) => return Err(DataSocketError::Closed.into()),
+                        Some(count) => {
+                            deadlines.received()?;
+                            append_deferred(&mut deferred, &buffer[..count], limit)?;
+                        }
+                    }
+                }
+            }
+            result = timeout_at(deadlines.end(), reader.read(&mut *buffer)) => {
+                deadlines.check()?;
+                let count = result.map_err(|_| DataSocketError::Timeout)?
+                    .map_err(|_| DataSocketError::Io)?;
+                if count == 0 { return Err(DataSocketError::Closed.into()); }
+                deadlines.received()?;
+                append_deferred(&mut deferred, &buffer[..count], limit)?;
+            }
+        }
+    }
+}
+
+fn append_deferred(
+    deferred: &mut Zeroizing<Vec<u8>>,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(), DataResponseError> {
+    let needed = deferred
+        .len()
+        .checked_add(bytes.len())
+        .filter(|length| *length <= limit)
+        .ok_or(DataResponseError::DeferredLimit)?;
+    if needed > deferred.capacity() {
+        let capacity = deferred.capacity().saturating_mul(2).max(needed).min(limit);
+        let mut replacement = Zeroizing::new(Vec::new());
+        replacement
+            .try_reserve_exact(capacity)
+            .map_err(|_| DataResponseError::DeferredLimit)?;
+        replacement.extend_from_slice(deferred);
+        // Ordinary Vec reallocation would release old credential-bearing
+        // storage without zeroizing it. Drop the old wrapped allocation here.
+        *deferred = replacement;
+    }
+    deferred.extend_from_slice(bytes);
+    Ok(())
+}
+
+async fn read_ready<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut [u8; 4096],
+) -> Result<Option<usize>, DataSocketError> {
+    poll_fn(|cx| {
+        let mut output = ReadBuf::new(&mut *buffer);
+        match Pin::new(&mut *reader).poll_read(cx, &mut output) {
+            Poll::Pending => Poll::Ready(Ok(None)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(Some(output.filled().len()))),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(DataSocketError::Io)),
+        }
+    })
+    .await
 }
 
 async fn drain_ready<R: AsyncRead + Unpin>(
@@ -362,15 +621,7 @@ async fn drain_ready<R: AsyncRead + Unpin>(
         // One poll only: Pending ends the reply-boundary observation. There is
         // no blocking read or unbounded wait for future bytes. Continually ready
         // input is bounded by the framer's 8192-byte quarantine and work limit.
-        let result = poll_fn(|cx| {
-            let mut output = ReadBuf::new(&mut *buffer);
-            match Pin::new(&mut *reader).poll_read(cx, &mut output) {
-                Poll::Pending => Poll::Ready(Ok(None)),
-                Poll::Ready(Ok(())) => Poll::Ready(Ok(Some(output.filled().len()))),
-                Poll::Ready(Err(_)) => Poll::Ready(Err(DataSocketError::Io)),
-            }
-        })
-        .await;
+        let result = read_ready(reader, buffer).await;
         deadlines.check()?;
         match result? {
             None => return Ok(()),

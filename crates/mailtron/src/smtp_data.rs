@@ -1,7 +1,12 @@
 //! Bounded Haraka 3.3.5 DATA octet framing (MIT; LICENSES/haraka-MIT.txt).
 //! A wire Dot and a reply boundary are not MIME, hook or queue completion.
+mod response;
 mod session;
 mod socket;
+pub use response::{
+    ConnectionIoActor, DataIoGuard, DataResponseError, DataResponseLimits, DataResponseSession,
+    RefusalReply,
+};
 pub use session::{DataSessionError, DataSocketSession, ObservedDataLine};
 pub use socket::{DataSocketBoundary, DataSocketError, DataSocketReader, DataSocketTimeouts};
 

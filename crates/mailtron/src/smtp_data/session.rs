@@ -106,21 +106,9 @@ impl<'a, R: AsyncRead + Unpin + Send + 'static> DataSocketSession<'a, R> {
             .ok_or(DataSessionError::InvalidState)?
             .next_frame()
             .await?;
-        let disposition = pending
-            .session
-            .input
-            .observe_framed_line(frame.bytes(), mime_count)
-            .await?;
-        if disposition == LineDisposition::BareLfRejected {
-            return Err(DataSessionError::Socket(DataSocketError::BareLf));
-        }
-        if disposition == LineDisposition::MimeLimitRejected {
-            // The real collector supplies the protocol rejection. Aborting the
-            // transport prevents any later buffered bytes becoming commands.
-            return Err(DataSessionError::MimeLimit);
-        }
+        let line = observe_frame(pending.session.input, frame, mime_count).await?;
         pending.finished = true;
-        Ok(ObservedDataLine { frame, disposition })
+        Ok(line)
     }
 
     pub async fn finish_reference_headers(&mut self) -> Result<(), DataSessionError> {
@@ -162,6 +150,19 @@ impl<'a, R: AsyncRead + Unpin + Send + 'static> DataSocketSession<'a, R> {
         if let Some(reader) = self.reader.as_mut() {
             reader.cancel();
         }
+    }
+}
+
+pub(super) async fn observe_frame(
+    input: &mut SenderMessageInput,
+    frame: DataFrame,
+    mime_count: u64,
+) -> Result<ObservedDataLine, DataSessionError> {
+    let disposition = input.observe_framed_line(frame.bytes(), mime_count).await?;
+    match disposition {
+        LineDisposition::BareLfRejected => Err(DataSessionError::Socket(DataSocketError::BareLf)),
+        LineDisposition::MimeLimitRejected => Err(DataSessionError::MimeLimit),
+        _ => Ok(ObservedDataLine { frame, disposition }),
     }
 }
 impl<R: AsyncRead + Unpin + Send + 'static> Drop for DataSocketSession<'_, R> {
