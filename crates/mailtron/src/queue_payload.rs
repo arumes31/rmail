@@ -1,10 +1,12 @@
 //! Bounded, unpublished PostgreSQL payload preparation from the actual owner.
 //! Queueformat1 preserves CRLF and stored dot stuffing, without an ending Dot.
 //! No envelope, authorization, publication, delivery job or SMTP receipt exists here.
+mod maintenance;
 use crate::{
     message_stream::{LineEndings, ReplayOptions},
     submission::SenderMessageInput,
 };
+pub use maintenance::{ReapError, ReapLimits, ReapSummary, reap_expired};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::time::Duration;
@@ -62,6 +64,7 @@ pub enum PayloadError {
     Resource,
     Source,
     LimitExceeded,
+    BudgetExceeded,
     Rejected,
     PreparationOutcomeUnknown,
     Database,
@@ -89,7 +92,8 @@ pub struct PayloadSummary {
 /// Not cloneable/serializable. The actual message remains exclusively borrowed
 /// while this handle exists. This does not prove accepted envelope or epochs.
 /// Drop performs no database I/O; explicit abort or later privileged expiry
-/// cleanup is required. No global quota or publication cleanup gate exists yet.
+/// cleanup is required. The database enforces logical aggregate limits; a
+/// publication-linkage gate and unattended maintenance integration remain open.
 pub struct PreparedPayload<'a> {
     _owner: &'a mut SenderMessageInput,
     id: i64,
@@ -341,12 +345,16 @@ fn next_chain(previous: [u8; 32], offset: u64, bytes: &[u8]) -> [u8; 32] {
 }
 fn mutation_error(error: sqlx::Error) -> PayloadError {
     let code = error.as_database_error().and_then(|e| e.code());
-    mutation_outcome(code.as_deref())
+    let message = error.as_database_error().map(|e| e.message());
+    mutation_outcome(code.as_deref(), message)
 }
-fn mutation_outcome(code: Option<&str>) -> PayloadError {
-    match code {
+fn mutation_outcome(code: Option<&str>, message: Option<&str>) -> PayloadError {
+    match (code, message) {
+        (Some("54000"), Some("payload preparation budget exhausted")) => {
+            PayloadError::BudgetExceeded
+        }
         // Only our bounded validation/ACL rejection is a definite refusal.
-        Some("22023" | "42501") => PayloadError::Rejected,
+        (Some("22023" | "42501"), _) => PayloadError::Rejected,
         // Includes transaction_resolution_unknown/statement_completion_unknown,
         // connection/shutdown and transport/decode failures. Never infer rollback.
         _ => PayloadError::PreparationOutcomeUnknown,
@@ -369,13 +377,25 @@ mod tests {
             Some("40001"),
         ] {
             assert_eq!(
-                mutation_outcome(code),
+                mutation_outcome(code, None),
                 PayloadError::PreparationOutcomeUnknown
             );
         }
         for code in ["22023", "42501"] {
-            assert_eq!(mutation_outcome(Some(code)), PayloadError::Rejected);
+            assert_eq!(mutation_outcome(Some(code), None), PayloadError::Rejected);
         }
+        assert_eq!(
+            mutation_outcome(Some("54000"), Some("payload preparation budget exhausted")),
+            PayloadError::BudgetExceeded
+        );
+        assert_eq!(
+            mutation_outcome(Some("54000"), None),
+            PayloadError::PreparationOutcomeUnknown
+        );
+        assert_eq!(
+            mutation_outcome(Some("54000"), Some("other failure")),
+            PayloadError::PreparationOutcomeUnknown
+        );
     }
 
     #[test]

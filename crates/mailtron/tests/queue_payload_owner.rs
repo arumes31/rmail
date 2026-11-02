@@ -339,6 +339,101 @@ mod native {
                     .is_none()
             );
         }
+        // Real global admission failure precedes even private preparation
+        // allocation and must not consume/replay this finished source owner.
+        let directory = tempfile::tempdir().unwrap();
+        let mut service = SpoolService::new(directory.path().to_path_buf(), 1).unwrap();
+        let mut input = owner(&factory, &service, true).await;
+        input.reset_counter_after_354().unwrap();
+        for line in [
+            b"From: sender@example.test\r\n".as_slice(),
+            b"\r\n",
+            b"actual budget-denied body\r\n",
+        ] {
+            input.observe_stream_line(line).await.unwrap();
+        }
+        assert_eq!(
+            input.observe_stream_line(b".\r\n").await.unwrap(),
+            LineDisposition::EndSeen
+        );
+        input.finish_stream().await.unwrap();
+        assert!(input.stream_metadata().unwrap().is_finished());
+        assert_eq!(service.active_files(), 1);
+        let configured: i64 = sqlx::query_scalar(
+            "SELECT max_preparations FROM mailtron.queue_payload_budget WHERE singleton",
+        )
+        .fetch_one(&mut maintenance)
+        .await
+        .unwrap();
+        assert_eq!(
+            configured, 4096,
+            "fixture must start with the default parent budget"
+        );
+        let changed = sqlx::query(
+            "UPDATE mailtron.queue_payload_budget SET max_preparations=0 WHERE singleton",
+        )
+        .execute(&mut maintenance)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let before_sealed = sealed_count(&mut maintenance).await;
+        let before_parents: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM mailtron.queue_payload_preparations")
+                .fetch_one(&mut maintenance)
+                .await
+                .unwrap();
+        let before_usage: (i64, i64, i64) = sqlx::query_as(
+            "SELECT used_preparations,used_chunks,used_bytes FROM mailtron.queue_payload_budget WHERE singleton",
+        ).fetch_one(&mut maintenance).await.unwrap();
+        let result = prepare_message(&pool, &mut input, PayloadLimits::default()).await;
+        // Restore the explicitly controlled fixture setting before checking
+        // the returned category; this is never production configuration.
+        let restored = sqlx::query(
+            "UPDATE mailtron.queue_payload_budget SET max_preparations=4096 WHERE singleton",
+        )
+        .execute(&mut maintenance)
+        .await
+        .unwrap();
+        assert_eq!(restored.rows_affected(), 1);
+        match result {
+            Err(error) => assert_eq!(error, PayloadError::BudgetExceeded),
+            Ok(prepared) => {
+                prepared
+                    .abort(&pool)
+                    .await
+                    .expect("remove unexpected over-budget preparation");
+                panic!("zero parent budget admitted a new preparation");
+            }
+        }
+        assert_eq!(sealed_count(&mut maintenance).await, before_sealed);
+        let after_parents: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM mailtron.queue_payload_preparations")
+                .fetch_one(&mut maintenance)
+                .await
+                .unwrap();
+        assert_eq!(
+            after_parents, before_parents,
+            "budget refusal allocated a parent"
+        );
+        let after_usage: (i64, i64, i64) = sqlx::query_as(
+            "SELECT used_preparations,used_chunks,used_bytes FROM mailtron.queue_payload_budget WHERE singleton",
+        ).fetch_one(&mut maintenance).await.unwrap();
+        assert_eq!(
+            after_usage, before_usage,
+            "budget refusal changed aggregate usage"
+        );
+        assert_eq!(input.headers().phase(), DataPhase::RawFinished);
+        assert!(input.stream_metadata().unwrap().is_finished());
+        input.close().await.unwrap();
+        assert_eq!(service.active_files(), 0);
+        service.shutdown().await.unwrap();
+        assert!(
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+
         maintenance
             .close()
             .await

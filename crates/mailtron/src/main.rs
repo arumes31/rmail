@@ -1,4 +1,5 @@
 mod identity_cli;
+mod payload_cli;
 use mailtron::tls_server::TlsSource;
 use mailtron_config::Config;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -39,6 +40,7 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         (Some("serve"), 1) => serve().await,
+        (Some("reap-payloads"), _) => payload_cli::run(&args).await,
         (Some("migrate"), 1) => {
             let url = std::env::var("MIGRATION_DATABASE_URL")
                 .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
@@ -87,7 +89,7 @@ async fn run() -> Result<(), String> {
             println!("mailtron {} (development foundation)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: mailtron serve | migrate | check-config | inspect-sqlite <copy> | capture-identities <isolated-copy> <approved-descriptor> <source-key> | stage-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> | stage-webauthn <isolated-copy> <approved-descriptor> <approved-webauthn-mapping.json> <source-key> | activate-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> <activation-request-v2.json> <approved-webauthn-mapping.json> | healthcheck | --version".into()),
+        _ => Err("usage: mailtron serve | migrate | reap-payloads [max-parents max-chunks max-bytes] | check-config | inspect-sqlite <copy> | capture-identities <isolated-copy> <approved-descriptor> <source-key> | stage-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> | stage-webauthn <isolated-copy> <approved-descriptor> <approved-webauthn-mapping.json> <source-key> | activate-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> <activation-request-v2.json> <approved-webauthn-mapping.json> | healthcheck | --version".into()),
     }
 }
 

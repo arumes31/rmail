@@ -210,6 +210,18 @@ try {
     $latePayloadRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=10 AND bool_and(success) FROM mailtron._sqlx_migrations) AND to_regclass('mailtron.queue_payload_preparations') IS NULL AND to_regclass('mailtron.queue_payload_chunks') IS NULL AND to_regclass('mailtron.queue_payload_preparations_id_seq') IS NULL AND NOT EXISTS(SELECT 1 FROM pg_proc WHERE pronamespace='mailtron'::regnamespace AND proname IN ('queue_payload_lock','queue_payload_begin','queue_payload_append','queue_payload_seal','queue_payload_read')) AND NOT has_function_privilege('mailtron_app','mailtron.queue_payload_abort(bigint,bytea)','EXECUTE') AND NOT has_function_privilege('mailtron_dovecot','mailtron.queue_payload_abort(bigint,bytea)','EXECUTE')"
     if ($latePayloadRollback -ne 't') { throw 'Late payload migration failure left partial functions, storage or rights.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP FUNCTION mailtron.queue_payload_abort(bigint,bytea)' | Out-Null
+    # The offline budget upgrade must atomically install counters, helper order,
+    # state and reaper capabilities; no app service has started at this point.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.queue_payload_budget (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $budgetRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=11 AND bool_and(success) FROM mailtron._sqlx_migrations) AND to_regprocedure('mailtron.queue_payload_budget_lock()') IS NULL AND to_regprocedure('mailtron.queue_payload_reap(integer,integer,bigint)') IS NULL AND NOT has_table_privilege('mailtron_app','mailtron.queue_payload_budget','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
+    if ($budgetRollback -ne 't') { throw 'Early budget migration failure left partial capabilities or history.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.queue_payload_budget' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE FUNCTION mailtron.queue_payload_reap(integer,integer,bigint) RETURNS integer LANGUAGE sql AS ''SELECT 1''; REVOKE ALL ON FUNCTION mailtron.queue_payload_reap(integer,integer,bigint) FROM PUBLIC,mailtron_app,mailtron_dovecot' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $lateBudgetRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=11 AND bool_and(success) FROM mailtron._sqlx_migrations) AND to_regclass('mailtron.queue_payload_budget') IS NULL AND to_regprocedure('mailtron.queue_payload_budget_lock()') IS NULL AND position('queue_payload_budget_lock' IN pg_get_functiondef('mailtron.queue_payload_lock(bigint,bytea)'::regprocedure))=0 AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mailtron.queue_payload_preparations'::regclass AND conname='queue_payload_preparations_state_check' AND position('reaping' IN pg_get_constraintdef(oid))>0) AND NOT has_function_privilege('mailtron_app','mailtron.queue_payload_reap(integer,integer,bigint)','EXECUTE')"
+    if ($lateBudgetRollback -ne 't') { throw 'Late budget migration failure left partial accounting or function changes.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP FUNCTION mailtron.queue_payload_reap(integer,integer,bigint)' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -298,9 +310,13 @@ try {
     }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '11') { throw 'Migration is not idempotent.' }
-    $exactHistory = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=11 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9,10,11]::bigint[] FROM mailtron._sqlx_migrations'
-    if ($exactHistory -ne 't') { throw 'Migration history must be exactly versions 1 through 11.' }
+    if ($applied -ne '12') { throw 'Migration is not idempotent.' }
+    $exactHistory = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=12 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9,10,11,12]::bigint[] FROM mailtron._sqlx_migrations'
+    if ($exactHistory -ne 't') { throw 'Migration history must be exactly versions 1 through 12.' }
+    $emptyBudget = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=1 AND bool_and(max_preparations=4096 AND max_bytes=1073741824 AND max_chunks=262144 AND used_preparations=0 AND used_bytes=0 AND used_chunks=0) FROM mailtron.queue_payload_budget'
+    if ($emptyBudget -ne 't') { throw 'Fresh private budget has unexpected limits or usage.' }
+    $reapOutput = Invoke-LabDocker ($composeArgs + @('run','--rm','--no-deps','migrate','reap-payloads','1','1','65536'))
+    if (($reapOutput -join "`n") -notmatch 'parents_deleted=0 chunks_deleted=0 bytes_deleted=0 parents_started=0 more_expired=false') { throw 'Actual runtime reaper did not report one committed empty batch.' }
     if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.smtp_sender_policy_settings') -ne '0') { throw 'Migration invented effective sender policy.' }
     if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.identity_sender_aliases') -ne '0') { throw 'Inactive alias rows exposed.' }
     foreach ($view in @('smtp_sender_policy_settings','identity_sender_aliases')) {

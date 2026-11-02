@@ -90,6 +90,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0011_queue_payload.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            12,
+            "aggregate private payload budget and bounded expiry reaping".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0012_queue_payload_budget.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("mailtron._sqlx_migrations");
@@ -99,7 +106,7 @@ fn migrations() -> Migrator {
 /// Reads the complete embedded migration history without migrating. This assumes
 /// a trusted schema owner: a ledger is not an attestation of all current DDL or
 /// privileges. It never fetches source values, SQL text or stored checksums.
-async fn validate_history(connection: &mut PgConnection) -> Result<(), ()> {
+pub(crate) async fn validate_history(connection: &mut PgConnection) -> Result<(), ()> {
     let migrator = migrations();
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mailtron._sqlx_migrations")
         .fetch_one(&mut *connection)
@@ -187,8 +194,8 @@ pub async fn run(url: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn queue_payload_migration_is_registered() {
+    fn queue_payload_budget_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=11).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=12).collect::<Vec<_>>());
     }
 }
