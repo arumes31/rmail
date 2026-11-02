@@ -10,7 +10,7 @@
 //! Success here is not transaction initialization, permission or mail acceptance.
 
 use crate::ecma_string;
-use crate::envelope_address::{EnvelopeProfile, parse_envelope};
+use crate::envelope_address::{EnvelopeAddress, EnvelopeProfile, parse_envelope};
 use crate::smtp_path_command::{PathCommand, PreparseError, PreparseLimits, parse_path_command};
 use mailtron_config::{SmtpAddressProfile, SmtpInputProfile};
 
@@ -28,6 +28,16 @@ pub(super) fn validate_mail(
     esmtp: bool,
     profile: SmtpInputProfile,
 ) -> Result<(), MailInputError> {
+    parse_mail_input(args, esmtp, profile).map(drop)
+}
+
+/// Retain the one parsed envelope only after all existing caller gates pass.
+/// Neither the returned value nor its retention accepts a MAIL transaction.
+pub(super) fn parse_mail_input(
+    args: &str,
+    esmtp: bool,
+    profile: SmtpInputProfile,
+) -> Result<EnvelopeAddress, MailInputError> {
     // The listener's maximum 65536 raw bytes can expand to three UTF8 bytes per
     // byte during Node-compatible decoding. Do not inherit the helper's smaller
     // default input/token limits. Its own hard limits and work guard still apply.
@@ -45,7 +55,8 @@ pub(super) fn validate_mail(
         SmtpAddressProfile::Strict => EnvelopeProfile::Strict,
         SmtpAddressProfile::Postel => EnvelopeProfile::Postel,
     };
-    parse_envelope(parts.address(), address_profile).map_err(|_| MailInputError::Address)?;
+    let envelope =
+        parse_envelope(parts.address(), address_profile).map_err(|_| MailInputError::Address)?;
 
     // This gate precedes every SIZE coercion, including valueless parameters.
     if !esmtp && !parts.parameters().is_empty() {
@@ -66,7 +77,7 @@ pub(super) fn validate_mail(
     {
         return Err(MailInputError::Size);
     }
-    Ok(())
+    Ok(envelope)
 }
 
 fn size_exceeds(value: &str, maximum: u64) -> bool {

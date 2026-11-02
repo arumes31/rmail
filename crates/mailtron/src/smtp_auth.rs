@@ -1,6 +1,8 @@
 //! SMTP password proof is distinct from permission to relay or send as an address.
+mod sender;
 use crate::password_verify::{PasswordError, prepare_sha512};
 use crate::redirect_membership::MatchProfile;
+pub use sender::{SenderPreflight, SenderPreflightError, SenderPreflightOutcome};
 use sqlx::{ConnectOptions, Connection, PgConnection, Row, postgres::PgConnectOptions};
 use std::{
     future::Future,
@@ -1071,6 +1073,7 @@ mod tests {
             .await
             .unwrap()
             .expect("synthetic baseline grant");
+        super::sender::tests::policy_change_contract(&auth, &mut owner, &existing).await;
         let (request, release) = paused_grant(&auth).await;
         assert!(matches!(
             auth.authenticate_grant("race@example.invalid", RACE_PASSWORD)

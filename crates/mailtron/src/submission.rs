@@ -3,6 +3,11 @@
 //! RFC 3207 state reset and RFC 4954/4616 authentication framing are explicit.
 
 mod input;
+mod message;
+pub use message::{
+    HeaderSenderCandidate, SenderCandidateError, SenderHeaderState, SenderInputError,
+    SenderInputSettings, SenderMessageInput,
+};
 
 use crate::smtp_auth::{SmtpAuthError, SmtpAuthGrant, SmtpAuthenticator};
 use crate::smtp_input::{BufferEncoding, InputKind, InputLimits, project_command};

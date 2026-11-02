@@ -1,0 +1,289 @@
+//! One owner binds a parsed MAIL candidate to its own raw header observation.
+//! No accepted MAIL, authentication, DATA completion or queue grant is issued.
+use super::input::{MailInputError, parse_mail_input};
+use crate::{
+    data_headers::{
+        DataCollectionProfile, DataCollectorLimits, DataHeaderCompletion, DataPhase,
+        DecodedDataError, DecodedDataHeaderCollector, LineDisposition,
+    },
+    envelope_address::EnvelopeAddress,
+    header_address::{
+        HeaderError, HeaderErrorKind, HeaderItem, HeaderLimits, HeaderOptions, parse_header,
+    },
+    header_decode::{
+        HeaderDecodeFactory, HeaderDecodeLimits, HeaderMutationOutcome, HeaderPlacement,
+    },
+    sender_normalization::{NormalizationError, javascript_lowercase, punycode_to_ascii},
+};
+use mailtron_config::SmtpInputProfile;
+use std::num::NonZeroU64;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SenderInputSettings {
+    pub mail: SmtpInputProfile,
+    pub data: DataCollectionProfile,
+    pub collection: DataCollectorLimits,
+    pub decoding: HeaderDecodeLimits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderInputError {
+    Preparse,
+    Address,
+    Esmtp,
+    Size,
+    Resource,
+    InvalidProfile,
+    Headers(DecodedDataError),
+}
+
+impl std::fmt::Display for SenderInputError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "sender input: {self:?}")
+    }
+}
+impl std::error::Error for SenderInputError {}
+
+impl From<MailInputError> for SenderInputError {
+    fn from(error: MailInputError) -> Self {
+        match error {
+            MailInputError::Preparse => Self::Preparse,
+            MailInputError::Address => Self::Address,
+            MailInputError::Esmtp => Self::Esmtp,
+            MailInputError::Size => Self::Size,
+            MailInputError::Resource => Self::Resource,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderCandidateError {
+    HeaderUnavailable,
+    UnparsedCapture,
+    Normalization(NormalizationError),
+    Resource,
+}
+
+impl std::fmt::Display for SenderCandidateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "sender candidate: {self:?}")
+    }
+}
+impl std::error::Error for SenderCandidateError {}
+impl From<NormalizationError> for SenderCandidateError {
+    fn from(error: NormalizationError) -> Self {
+        Self::Normalization(error)
+    }
+}
+
+/// Source header observations, before any sender policy outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderHeaderState {
+    Missing,
+    Mailbox,
+    ParseFailure(HeaderError),
+    FirstGroup,
+}
+
+/// Private fields prevent substituting an independently supplied envelope or
+/// collector. All header changes pass through this same owner.
+pub struct SenderMessageInput {
+    envelope: EnvelopeAddress,
+    headers: DecodedDataHeaderCollector,
+}
+
+/// Keeps the message borrow and, when available, that collector's exact header
+/// proof alive during later awaits. Comparison strings are not account keys.
+pub struct HeaderSenderCandidate<'a> {
+    owner: &'a SenderMessageInput,
+    proof: Option<DataHeaderCompletion<'a>>,
+    state: SenderHeaderState,
+    envelope_comparison: Option<String>,
+    header_comparison: Option<String>,
+}
+
+impl HeaderSenderCandidate<'_> {
+    pub fn header_state(&self) -> SenderHeaderState {
+        self.state
+    }
+    pub fn envelope_comparison(&self) -> Option<&str> {
+        self.envelope_comparison.as_deref()
+    }
+    pub fn header_comparison(&self) -> Option<&str> {
+        self.header_comparison.as_deref()
+    }
+    pub fn header_revision(&self) -> u64 {
+        self.owner.headers.header_revision()
+    }
+    pub fn capture_generation(&self) -> u64 {
+        self.owner.headers.capture_generation()
+    }
+    pub fn profile_epoch(&self) -> Option<&str> {
+        self.proof.as_ref().map(DataHeaderCompletion::profile_epoch)
+    }
+    pub fn is_null_reverse_path(&self) -> bool {
+        self.owner.envelope.is_null()
+    }
+}
+
+impl SenderMessageInput {
+    pub async fn from_mail_command(
+        factory: &HeaderDecodeFactory,
+        args: &str,
+        esmtp: bool,
+        settings: SenderInputSettings,
+    ) -> Result<Self, SenderInputError> {
+        if settings.mail.max_message_bytes > 9_007_199_254_740_991
+            || !(2..=65_536).contains(&settings.mail.max_command_bytes)
+            || settings.data.max_message_bytes != NonZeroU64::new(settings.mail.max_message_bytes)
+        {
+            return Err(SenderInputError::InvalidProfile);
+        }
+        // args are already command arguments. The existing parser retains its
+        // decoding-expansion budget; this constructor adds no socket framer.
+        let envelope = parse_mail_input(args, esmtp, settings.mail)?;
+        let headers = DecodedDataHeaderCollector::new(
+            factory,
+            settings.data,
+            settings.collection,
+            settings.decoding,
+        )
+        .await
+        .map_err(SenderInputError::Headers)?;
+        Ok(Self { envelope, headers })
+    }
+
+    pub fn envelope(&self) -> &EnvelopeAddress {
+        &self.envelope
+    }
+    pub fn headers(&self) -> &DecodedDataHeaderCollector {
+        &self.headers
+    }
+
+    pub fn sender_candidate(
+        &self,
+        limits: HeaderLimits,
+    ) -> Result<HeaderSenderCandidate<'_>, SenderCandidateError> {
+        if matches!(
+            self.headers.phase(),
+            DataPhase::Incomplete | DataPhase::Decoding
+        ) {
+            return Err(SenderCandidateError::HeaderUnavailable);
+        }
+        let proof = self.headers.header_completion();
+        let raw_from = self.headers.raw_headers().from_joined();
+        if proof.is_none() {
+            if self.headers.capture_generation() != 0 || !self.headers.header_lines().is_empty() {
+                return Err(SenderCandidateError::UnparsedCapture);
+            }
+            // Only empty NeverParsed can be observed without a completion.
+            // Successful zero-capture mutators supply their actual proof.
+            if self.headers.header_revision() != 0 || !raw_from.is_empty() {
+                return Err(SenderCandidateError::HeaderUnavailable);
+            }
+        }
+        if raw_from.is_empty() {
+            return Ok(HeaderSenderCandidate {
+                owner: self,
+                proof,
+                state: SenderHeaderState::Missing,
+                envelope_comparison: None,
+                header_comparison: None,
+            });
+        }
+
+        // Parse the WHOLE generic list, then select the first top-level item.
+        // A trailing source parse failure must not become a first-item success.
+        let parsed = parse_header(raw_from, HeaderOptions::default(), limits);
+        if parsed
+            .as_ref()
+            .is_err_and(|error| error.kind() == HeaderErrorKind::LimitExceeded)
+        {
+            return Err(SenderCandidateError::Resource);
+        }
+        let envelope_comparison = Some(comparison(self.envelope.user(), self.envelope.host())?);
+        let (state, header_comparison) = match parsed {
+            Err(error) => (SenderHeaderState::ParseFailure(error), None),
+            Ok(items) => match items.first() {
+                Some(HeaderItem::Mailbox(mailbox)) => (
+                    SenderHeaderState::Mailbox,
+                    Some(comparison(mailbox.user(), mailbox.host())?),
+                ),
+                Some(HeaderItem::Group(_)) => (SenderHeaderState::FirstGroup, None),
+                // parse_header's successful nonempty-list contract precludes
+                // this branch. Never manufacture a policy-ready observation.
+                None => return Err(SenderCandidateError::Resource),
+            },
+        };
+        Ok(HeaderSenderCandidate {
+            owner: self,
+            proof,
+            state,
+            envelope_comparison,
+            header_comparison,
+        })
+    }
+
+    pub async fn seed_received_string(
+        &mut self,
+        text: &str,
+        mime_count: u64,
+    ) -> Result<LineDisposition, DecodedDataError> {
+        self.headers.seed_received_string(text, mime_count).await
+    }
+    pub fn reset_counter_after_354(&mut self) -> Result<(), DecodedDataError> {
+        self.headers.reset_counter_after_354()
+    }
+    pub async fn observe_framed_line(
+        &mut self,
+        line: &[u8],
+        mime_count: u64,
+    ) -> Result<LineDisposition, DecodedDataError> {
+        self.headers.observe_framed_line(line, mime_count).await
+    }
+    pub async fn finish_reference_headers(&mut self) -> Result<(), DecodedDataError> {
+        self.headers.finish_reference_headers().await
+    }
+    pub async fn add_header(
+        &mut self,
+        key: &str,
+        value: &str,
+        placement: HeaderPlacement,
+    ) -> Result<HeaderMutationOutcome, DecodedDataError> {
+        self.headers.add_header(key, value, placement).await
+    }
+    pub async fn add_header_units(
+        &mut self,
+        key: &str,
+        value: &[u16],
+        placement: HeaderPlacement,
+    ) -> Result<HeaderMutationOutcome, DecodedDataError> {
+        self.headers.add_header_units(key, value, placement).await
+    }
+    pub fn remove_header(&mut self, key: &str) -> Result<HeaderMutationOutcome, DecodedDataError> {
+        self.headers.remove_header(key)
+    }
+    pub fn abort(&mut self) {
+        self.headers.abort();
+    }
+    pub async fn close(&mut self) -> Result<(), DecodedDataError> {
+        self.headers.close().await
+    }
+}
+
+fn comparison(user: &str, host: &str) -> Result<String, NormalizationError> {
+    let host = punycode_to_ascii(host)?;
+    // This is the existing whole-string lowercase profile's input ceiling.
+    // Check the composed length BEFORE allocating it, including null path '@'.
+    let length = user
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(host.len()))
+        .filter(|&n| n <= 4_096)
+        .ok_or(NormalizationError::LimitExceeded)?;
+    let mut joined = String::with_capacity(length);
+    joined.push_str(user);
+    joined.push('@');
+    joined.push_str(&host);
+    javascript_lowercase(&joined)
+}
