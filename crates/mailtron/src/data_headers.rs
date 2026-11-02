@@ -72,6 +72,10 @@ impl std::error::Error for DataError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataPhase {
     Before354,
+    /// Declared Transaction.add_data observations, never a physical DATA entry.
+    ReferenceReceiving,
+    /// Reference end_data completed without inventing a wire Dot or 354.
+    ReferenceFinished,
     Receiving,
     EndSeen,
     RawFinished,

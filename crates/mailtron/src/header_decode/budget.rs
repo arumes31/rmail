@@ -73,6 +73,10 @@ impl DecodeBudget {
         self.remaining
     }
 
+    pub(super) fn codec_calls(&self) -> u32 {
+        self.codec_calls
+    }
+
     pub(super) fn codec(&mut self, input: usize) -> Result<(), HeaderDecodeError> {
         if self.codec_calls >= self.limits.max_codec_calls {
             return Err(HeaderDecodeError::LimitExceeded);

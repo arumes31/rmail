@@ -4,7 +4,11 @@ use super::{
     DataFrame, DataFramingLimits, DataFramingProfile, DataSessionError, DataSocketReader,
     DataSocketTimeouts, ObservedDataLine, PostDataSummary,
 };
-use crate::{data_headers::DataPhase, submission::SenderMessageInput};
+use crate::{
+    data_headers::DataPhase,
+    mime_body::{BodyError, BodyEvent, PartId},
+    submission::{SenderMessageInput, StreamInputError},
+};
 use std::{
     io,
     pin::Pin,
@@ -333,11 +337,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataResponseSession<'_,
     pub fn input(&self) -> &SenderMessageInput {
         self.input
     }
+    pub fn drain_body_events(&mut self) -> Vec<BodyEvent> {
+        self.input.drain_body_events()
+    }
+    pub fn pause_attachment(&mut self, part: PartId) -> Result<(), DataResponseError> {
+        self.input.pause_attachment(part).map_err(Into::into)
+    }
+    pub fn resume_attachment(&mut self, part: PartId) -> Result<(), DataResponseError> {
+        self.input.resume_attachment(part).map_err(Into::into)
+    }
+    pub fn force_attachment_end(&mut self, part: PartId) -> Result<(), DataResponseError> {
+        self.input.force_attachment_end(part).map_err(Into::into)
+    }
+    pub fn set_attachment_binary(&mut self, part: PartId) -> Result<(), DataResponseError> {
+        self.input.set_attachment_binary(part).map_err(Into::into)
+    }
     pub async fn next_stream_line(&mut self) -> Result<ObservedDataLine, DataResponseError> {
         if self.input.headers().phase() != DataPhase::Receiving
             || self.input.stream_metadata().is_none()
         {
             return Err(DataResponseError::InvalidState);
+        }
+        if self
+            .input
+            .body_metadata()
+            .is_some_and(|body| body.is_paused())
+        {
+            return Err(StreamInputError::Body(BodyError::Paused).into());
         }
         let mut pending = PendingOwner {
             session: self,

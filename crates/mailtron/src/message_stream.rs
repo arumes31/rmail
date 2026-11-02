@@ -1,5 +1,7 @@
 //! Bounded MessageStream storage/replay adapted from haraka-message-stream2.0.8.
 //! See LICENSES/haraka-message-stream-MIT.txt. No MIME, hook or queue authority.
+#[cfg(test)]
+mod body_buffer_tests;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -236,6 +238,15 @@ impl MessageStream {
         self.memory_len = 0;
     }
     pub async fn add_line(&mut self, line: &[u8]) -> Result<(), StreamError> {
+        self.add_buffer(line, false).await
+    }
+    /// A single Source add_line result can contain a buffered, filtered body.
+    /// Its logical call is indexed once; only byte storage is transported in
+    /// chunks. Internal chunk edges must never manufacture MIME index entries.
+    pub(crate) async fn add_body_buffer(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
+        self.add_buffer(bytes, true).await
+    }
+    async fn add_buffer(&mut self, line: &[u8], body_output: bool) -> Result<(), StreamError> {
         self.ready()?;
         if self.finished {
             return Err(StreamError::InvalidState);
@@ -245,8 +256,9 @@ impl MessageStream {
             done: false,
         };
         let deadline = tokio::time::Instant::now() + pending.stream.limits.operation_timeout;
-        if line.len() > pending.stream.limits.max_line_bytes
-            || line.len() > pending.stream.limits.transforms.max_buffer_bytes
+        if !body_output
+            && (line.len() > pending.stream.limits.max_line_bytes
+                || line.len() > pending.stream.limits.transforms.max_buffer_bytes)
         {
             return Err(StreamError::Resource);
         }
@@ -259,8 +271,18 @@ impl MessageStream {
         pending.stream.charge(line.len())?;
         pending.stream.bytes = size;
         pending.stream.record_index(line)?;
-        let chunks = pending.stream.emitter.feed(line)?;
-        pending.stream.store(chunks, deadline).await?;
+        let chunk_limit = pending
+            .stream
+            .limits
+            .max_line_bytes
+            .min(pending.stream.limits.transforms.max_buffer_bytes);
+        for part in line.chunks(chunk_limit) {
+            let chunks = pending.stream.emitter.feed(part)?;
+            pending.stream.store(chunks, deadline).await?;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(StreamError::Timeout);
+        }
         pending.done = true;
         Ok(())
     }

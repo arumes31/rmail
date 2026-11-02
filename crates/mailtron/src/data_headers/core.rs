@@ -239,6 +239,34 @@ impl CollectorCore {
         if self.end_oversize() != Some(false) {
             return Err(DataError::InvalidState);
         }
+        self.finish_recovery()
+    }
+
+    pub(super) fn observe_reference(&mut self, line: &[u8]) -> Result<Step, DataError> {
+        if !matches!(
+            self.phase,
+            DataPhase::Before354 | DataPhase::ReferenceReceiving
+        ) {
+            return Err(DataError::InvalidState);
+        }
+        self.phase = DataPhase::ReferenceReceiving;
+        // No Connection byte-count or framing/MIME/size gate is fabricated.
+        // Actual resource observations still accumulate under the same limits.
+        self.data_counter_coverage = DataCounterCoverage::PrefixOnly;
+        self.count_input(0, line.len(), 0)?;
+        self.add_buffer(line, false)
+    }
+
+    pub(super) fn finish_reference(&mut self) -> Result<Option<ParseKind>, DataError> {
+        if self.phase == DataPhase::Before354 {
+            self.phase = DataPhase::ReferenceReceiving;
+        }
+        self.require(DataPhase::ReferenceReceiving)?;
+        self.data_counter_coverage = DataCounterCoverage::PrefixOnly;
+        self.finish_recovery()
+    }
+
+    fn finish_recovery(&mut self) -> Result<Option<ParseKind>, DataError> {
         if !self.separator_found && !self.header_lines.is_empty() {
             self.charge(8 * self.capture_bytes as u64 + 32 * self.header_lines.len() as u64 + 32)?;
             // Preserve the source's first-invalid-at-zero splice(index + 1).
@@ -260,7 +288,11 @@ impl CollectorCore {
     }
 
     pub(super) fn finish_no_parse(&mut self) {
-        self.phase = DataPhase::RawFinished;
+        self.phase = if self.phase == DataPhase::ReferenceReceiving {
+            DataPhase::ReferenceFinished
+        } else {
+            DataPhase::RawFinished
+        };
     }
 
     pub(super) fn abort(&mut self) {
@@ -443,7 +475,7 @@ impl CollectorCore {
         self.separator_found = true;
         if matches!(kind, ParseKind::Recovery) {
             self.recovery_applied = true;
-            self.phase = DataPhase::RawFinished;
+            self.finish_no_parse();
         }
     }
 }

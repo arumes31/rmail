@@ -13,6 +13,7 @@ pub mod identity_import;
 pub mod identity_projection;
 pub mod message_stream;
 pub mod migration;
+pub mod mime_body;
 mod password_verify;
 pub mod raw_headers;
 pub mod redirect_membership;

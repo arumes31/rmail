@@ -171,39 +171,87 @@ impl ChunkEmitter {
         self.resources.end_result(result)
     }
     fn feed_inner(&mut self, input: &[u8]) -> Result<Vec<Vec<u8>>, StreamError> {
-        self.resources.begin(input.len(), self.pending.len())?;
-        let joined = Joined::new(&self.pending, input)?;
+        // Existing pending bytes stay in place. Only a capacity increase copies
+        // them, and that relocation is admitted separately below.
+        self.resources.begin(input.len(), 0)?;
+        let joined_len = self
+            .pending
+            .len()
+            .checked_add(input.len())
+            .ok_or(StreamError::Resource)?;
         // fill first appends input, THEN adds input.length again for this test.
         let active = self.active
-            || joined
-                .length
+            || joined_len
                 .checked_add(input.len())
                 .ok_or(StreamError::Resource)?
                 > self.buffer_size;
-        let events = if active && joined.length != 0 {
-            (joined.length - 1) / self.buffer_size
+        let events = if active && joined_len != 0 {
+            (joined_len - 1) / self.buffer_size
         } else {
             0
         };
         let emitted = events
             .checked_mul(self.buffer_size)
             .ok_or(StreamError::Resource)?;
-        let retained = joined.length - emitted;
-        let capacity = if active { self.buffer_size } else { retained };
+        let retained = joined_len - emitted;
+        let old_capacity = self.pending.capacity();
+        let required = if active { self.buffer_size } else { retained };
+        let capacity = if required > old_capacity {
+            // Before Source activates its fixed buffer, geometric growth keeps
+            // many short fill() calls linear as well. Active buffers retain the
+            // full Source capacity even when only their tail contains data.
+            required.max(old_capacity.saturating_mul(2).min(self.buffer_size))
+        } else {
+            old_capacity
+        };
+        let grows = capacity > old_capacity;
+        let final_capacity = if events == 0 {
+            capacity
+        } else {
+            // The first pending allocation moves into the first output event;
+            // all following events and the retained tail use full-size buffers.
+            emitted
+                .checked_add(self.buffer_size)
+                .and_then(|n| n.checked_add(capacity - self.buffer_size))
+                .ok_or(StreamError::Resource)?
+        };
+        let growth_peak = if grows {
+            old_capacity
+                .checked_add(capacity)
+                .ok_or(StreamError::Resource)?
+        } else {
+            old_capacity
+        };
+        let peak = final_capacity.max(growth_peak);
         self.resources.output(
             emitted,
             events,
-            capacity
-                .checked_add(self.pending.capacity())
-                .ok_or(StreamError::Resource)?,
+            peak.checked_sub(emitted).ok_or(StreamError::Resource)?,
         )?;
+        // Each event moves its full buffer and allocates the next one. Charge
+        // all allocation capacity and the sole possible old-byte relocation
+        // before allocating metadata or payload. begin() already charges the
+        // incoming-byte copy; no work is charged for merely retaining bytes.
+        let allocated = emitted
+            .checked_add(if grows { capacity } else { 0 })
+            .and_then(|n| n.checked_add(if grows { self.pending.len() } else { 0 }))
+            .ok_or(StreamError::Resource)?;
+        self.resources.charge(allocated as u64)?;
         let mut output = empty_with_capacity(events)?;
-        for index in 0..events {
-            let start = index * self.buffer_size;
-            output.push(joined.copy(start..start + self.buffer_size, self.buffer_size)?);
+        if grows {
+            let mut pending = empty_with_capacity(capacity)?;
+            pending.extend_from_slice(&self.pending);
+            self.pending = pending;
         }
-        let pending = joined.copy(emitted..joined.length, capacity)?;
-        self.pending = pending;
+        let mut remaining = input;
+        for _ in 0..events {
+            let count = self.buffer_size - self.pending.len();
+            self.pending.extend_from_slice(&remaining[..count]);
+            remaining = &remaining[count..];
+            output.push(std::mem::take(&mut self.pending));
+            self.pending = empty_with_capacity(self.buffer_size)?;
+        }
+        self.pending.extend_from_slice(remaining);
         self.active = active;
         Ok(output)
     }
@@ -212,7 +260,7 @@ impl ChunkEmitter {
         self.resources.end_result(result)
     }
     fn finish_inner(&mut self) -> Result<Vec<Vec<u8>>, StreamError> {
-        self.resources.begin(0, self.pending.len())?;
+        self.resources.begin(0, 0)?;
         let events = usize::from(!self.pending.is_empty());
         // The retained allocation is moved, not duplicated.
         self.resources.output(

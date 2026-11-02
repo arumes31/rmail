@@ -1,5 +1,6 @@
 //! One owner binds a parsed MAIL candidate to its own raw header observation.
 //! No accepted MAIL, authentication, DATA completion or queue grant is issued.
+mod body;
 use super::input::{MailInputError, parse_mail_input};
 use crate::{
     data_headers::{
@@ -41,6 +42,7 @@ pub enum SenderInputError {
     InvalidProfile,
     Headers(DecodedDataError),
     Stream(StreamError),
+    Body(crate::mime_body::BodyError),
 }
 
 /// Explicit raw-stream profile: Source parse_body=false. Body processing is a
@@ -55,6 +57,7 @@ pub struct SenderStreamSettings<'a> {
 pub enum StreamInputError {
     Headers(DecodedDataError),
     Stream(StreamError),
+    Body(crate::mime_body::BodyError),
     InvalidState,
 }
 impl From<DecodedDataError> for StreamInputError {
@@ -65,6 +68,11 @@ impl From<DecodedDataError> for StreamInputError {
 impl From<StreamError> for StreamInputError {
     fn from(e: StreamError) -> Self {
         Self::Stream(e)
+    }
+}
+impl From<crate::mime_body::BodyError> for StreamInputError {
+    fn from(e: crate::mime_body::BodyError) -> Self {
+        Self::Body(e)
     }
 }
 impl std::fmt::Display for StreamInputError {
@@ -130,6 +138,8 @@ pub struct SenderMessageInput {
     framed_line_limit: usize,
     stream: Option<MessageStream>,
     stream_encoding: BufferEncoding,
+    body: Option<body::BodyInput>,
+    discard_data: bool,
 }
 
 /// Keeps the message borrow and, when available, that collector's exact header
@@ -196,6 +206,8 @@ impl SenderMessageInput {
             framed_line_limit: settings.collection.max_line_bytes,
             stream: None,
             stream_encoding: settings.data.transaction_encoding,
+            body: None,
+            discard_data: false,
         })
     }
 
@@ -228,7 +240,16 @@ impl SenderMessageInput {
             input: self,
             done: false,
         };
-        let disposition = pending.input.headers.seed_received_string(text, 0).await?;
+        let before = pending.input.headers.header_position();
+        let mime = pending
+            .input
+            .body_metadata()
+            .map_or(0, crate::mime_body::BodyTree::mime_count);
+        let disposition = pending
+            .input
+            .headers
+            .seed_received_string(text, mime)
+            .await?;
         if forwards(disposition) {
             let bytes = match pending.input.stream_encoding {
                 BufferEncoding::Utf8 => std::borrow::Cow::Borrowed(text.as_bytes()),
@@ -242,12 +263,13 @@ impl SenderMessageInput {
                     )
                 }
             };
+            if bytes.len() > pending.input.framed_line_limit {
+                return Err(StreamError::Resource.into());
+            }
+            let mut bytes = bytes.into_owned();
             pending
                 .input
-                .stream
-                .as_mut()
-                .ok_or(StreamInputError::InvalidState)?
-                .add_line(&bytes)
+                .forward_body_line(&mut bytes, before, disposition)
                 .await?;
         }
         pending.done = true;
@@ -260,18 +282,29 @@ impl SenderMessageInput {
         if self.stream.is_none() {
             return Err(StreamInputError::InvalidState);
         }
+        self.check_body_pause()?;
         let mut pending = PendingMessage {
             input: self,
             done: false,
         };
-        let disposition = pending.input.headers.observe_framed_line(line, 0).await?;
+        let before = pending.input.headers.header_position();
+        let mime = pending
+            .input
+            .body_metadata()
+            .map_or(0, crate::mime_body::BodyTree::mime_count);
+        let disposition = pending
+            .input
+            .headers
+            .observe_framed_line(line, mime)
+            .await?;
         if forwards(disposition) {
+            if line.len() > pending.input.framed_line_limit {
+                return Err(StreamError::Resource.into());
+            }
+            let mut original = line.to_vec();
             pending
                 .input
-                .stream
-                .as_mut()
-                .ok_or(StreamInputError::InvalidState)?
-                .add_line(line)
+                .forward_body_line(&mut original, before, disposition)
                 .await?;
         }
         pending.done = true;
@@ -285,38 +318,7 @@ impl SenderMessageInput {
             input: self,
             done: false,
         };
-        let recovery = !pending.input.headers.separator_found()
-            && !pending.input.headers.header_lines().is_empty();
-        pending.input.headers.finish_reference_headers().await?;
-        if recovery {
-            pending
-                .input
-                .stream
-                .as_mut()
-                .ok_or(StreamInputError::InvalidState)?
-                .add_line(b"\r\n")
-                .await?;
-            // The Source has already stored the original missing-separator
-            // lines. Its recovery appends EOH then these reclassified values.
-            for line in pending.input.headers.reclassified_body_lines() {
-                let cap = pending.input.framed_line_limit;
-                let body = recovery_wire(line, cap)?;
-                pending
-                    .input
-                    .stream
-                    .as_mut()
-                    .ok_or(StreamInputError::InvalidState)?
-                    .add_line(&body)
-                    .await?;
-            }
-        }
-        pending
-            .input
-            .stream
-            .as_mut()
-            .ok_or(StreamInputError::InvalidState)?
-            .finish()
-            .await?;
+        pending.input.finish_body_stream(false).await?;
         pending.done = true;
         Ok(())
     }
@@ -325,7 +327,12 @@ impl SenderMessageInput {
         options: ReplayOptions,
         destination: &mut W,
     ) -> Result<ReplaySummary, StreamInputError> {
-        if self.headers.phase() != DataPhase::RawFinished || self.stream.is_none() {
+        if !matches!(
+            self.headers.phase(),
+            DataPhase::RawFinished | DataPhase::ReferenceFinished
+        ) || self.stream.is_none()
+            || self.discard_data
+        {
             return Err(StreamInputError::InvalidState);
         }
         let mut pending = PendingMessage {
@@ -345,10 +352,15 @@ impl SenderMessageInput {
     }
     pub async fn close_stream(&mut self) -> Result<(), StreamInputError> {
         self.abort();
+        let body = if let Some(body) = self.body.as_mut().and_then(|b| b.tree.as_mut()) {
+            body.close().await.map_err(StreamInputError::Body)
+        } else {
+            Ok(())
+        };
         if let Some(stream) = self.stream.as_mut() {
             stream.close().await?;
         }
-        Ok(())
+        body
     }
 
     pub fn envelope(&self) -> &EnvelopeAddress {
@@ -367,7 +379,10 @@ impl SenderMessageInput {
     ) -> Result<HeaderSenderCandidate<'_>, SenderCandidateError> {
         if matches!(
             self.headers.phase(),
-            DataPhase::Incomplete | DataPhase::Decoding
+            DataPhase::Incomplete
+                | DataPhase::Decoding
+                | DataPhase::ReferenceReceiving
+                | DataPhase::ReferenceFinished
         ) {
             return Err(SenderCandidateError::HeaderUnavailable);
         }
@@ -499,6 +514,9 @@ impl SenderMessageInput {
     }
     pub fn abort(&mut self) {
         self.headers.abort();
+        if let Some(body) = self.body.as_mut().and_then(|b| b.tree.as_mut()) {
+            body.abort();
+        }
         if let Some(stream) = self.stream.as_mut() {
             stream.abort();
         }

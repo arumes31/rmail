@@ -163,7 +163,13 @@ impl DecodedDataHeaderCollector {
     pub fn header_completion(&self) -> Option<DataHeaderCompletion<'_>> {
         let fresh_capture = self.parsed_generation == Some(self.core.capture_generation)
             || (self.core.capture_generation == 0 && self.core.header_lines.is_empty());
-        if matches!(self.core.phase, DataPhase::Decoding | DataPhase::Incomplete) || !fresh_capture
+        if matches!(
+            self.core.phase,
+            DataPhase::Decoding
+                | DataPhase::Incomplete
+                | DataPhase::ReferenceReceiving
+                | DataPhase::ReferenceFinished
+        ) || !fresh_capture
         {
             return None;
         }
@@ -249,6 +255,24 @@ impl DecodedDataHeaderCollector {
             .core
             .observe(line, mime_count, self.session.raw_headers())?;
         self.apply_step(step).await
+    }
+    pub(crate) async fn observe_declared_transaction_line(
+        &mut self,
+        line: &[u8],
+    ) -> Result<LineDisposition, DecodedDataError> {
+        let step = self.core.observe_reference(line)?;
+        self.apply_step(step).await
+    }
+    pub(crate) async fn finish_declared_transaction_headers(
+        &mut self,
+    ) -> Result<(), DecodedDataError> {
+        match self.core.finish_reference()? {
+            Some(kind) => self.parse(kind).await,
+            None => {
+                self.core.finish_no_parse();
+                Ok(())
+            }
+        }
     }
     pub async fn finish_reference_headers(&mut self) -> Result<(), DecodedDataError> {
         match self.core.finish()? {

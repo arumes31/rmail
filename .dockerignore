@@ -16,6 +16,7 @@
 !LICENSES/haraka-message-stream-MIT.txt
 !LICENSES/libmime-MIT.txt
 !LICENSES/libqp3-MIT.txt
+!LICENSES/libqp2-MIT.txt
 crates/**/target
 crates/**/target/**
 crates/**/.env
