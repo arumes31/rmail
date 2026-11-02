@@ -198,6 +198,18 @@ try {
     $lateRecipientRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=9 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9]::bigint[] FROM mailtron._sqlx_migrations) AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE NOT tgisinternal AND tgname IN ('identity_recipient_domains_changed','identity_recipient_users_changed','identity_recipient_domains_truncated','identity_recipient_users_truncated','smtp_recipient_policy_version','smtp_recipient_routing_version')) AND NOT EXISTS(SELECT 1 FROM pg_proc WHERE pronamespace='mailtron'::regnamespace AND proname IN ('smtp_recipient_policy_version','smtp_recipient_routing_version','identity_recipient_domains_changed','identity_recipient_users_changed','smtp_recipient_routing_truncated')) AND to_regclass('mailtron.smtp_recipient_policy') IS NULL AND to_regclass('mailtron.smtp_recipient_routing') IS NULL AND to_regclass('mailtron.smtp_recipient_policy_version_seq') IS NULL AND to_regclass('mailtron.smtp_recipient_routing_version_seq') IS NULL AND to_regclass('mailtron.smtp_recipient_policy_settings') IS NULL AND to_regclass('mailtron.smtp_recipient_routing_state') IS NULL AND to_regclass('mailtron.identity_recipient_domains') IS NULL AND NOT has_table_privilege('mailtron_app','mailtron.identity_recipient_users','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
     if ($lateRecipientRollback -ne 't') { throw 'Late recipient migration failure left partial objects or rights.' }
     Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.identity_recipient_users' | Out-Null
+    # Migration11 must roll back both an early table collision and a late
+    # routine collision without exposing partial storage/service capabilities.
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE TABLE mailtron.queue_payload_chunks (collision integer)' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $payloadRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=10 AND bool_and(success) FROM mailtron._sqlx_migrations) AND to_regclass('mailtron.queue_payload_preparations') IS NULL AND to_regclass('mailtron.queue_payload_preparations_id_seq') IS NULL AND to_regprocedure('mailtron.queue_payload_begin(bytea,bigint,integer)') IS NULL AND NOT has_table_privilege('mailtron_app','mailtron.queue_payload_chunks','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
+    if ($payloadRollback -ne 't') { throw 'Early payload migration failure left partial storage or rights.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP TABLE mailtron.queue_payload_chunks' | Out-Null
+    Invoke-LabSql 'mailtron_bootstrap' 'CREATE FUNCTION mailtron.queue_payload_abort(bigint,bytea) RETURNS integer LANGUAGE sql AS ''SELECT 1''; REVOKE ALL ON FUNCTION mailtron.queue_payload_abort(bigint,bytea) FROM PUBLIC,mailtron_app,mailtron_dovecot' | Out-Null
+    Invoke-LabMigration -ShouldFail
+    $latePayloadRollback = Invoke-LabSql 'mailtron_bootstrap' "SELECT (SELECT count(*)=10 AND bool_and(success) FROM mailtron._sqlx_migrations) AND to_regclass('mailtron.queue_payload_preparations') IS NULL AND to_regclass('mailtron.queue_payload_chunks') IS NULL AND to_regclass('mailtron.queue_payload_preparations_id_seq') IS NULL AND NOT EXISTS(SELECT 1 FROM pg_proc WHERE pronamespace='mailtron'::regnamespace AND proname IN ('queue_payload_lock','queue_payload_begin','queue_payload_append','queue_payload_seal','queue_payload_read')) AND NOT has_function_privilege('mailtron_app','mailtron.queue_payload_abort(bigint,bytea)','EXECUTE') AND NOT has_function_privilege('mailtron_dovecot','mailtron.queue_payload_abort(bigint,bytea)','EXECUTE')"
+    if ($latePayloadRollback -ne 't') { throw 'Late payload migration failure left partial functions, storage or rights.' }
+    Invoke-LabSql 'mailtron_bootstrap' 'DROP FUNCTION mailtron.queue_payload_abort(bigint,bytea)' | Out-Null
     Invoke-LabDocker ($composeArgs + @('up', '--no-build', '--detach', '--wait', '--wait-timeout', '90')) | Out-Null
     $mailId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'mailtron'))
     $dbId = Invoke-LabDocker ($composeArgs + @('ps', '-q', 'postgres'))
@@ -286,9 +298,9 @@ try {
     }
     Invoke-LabMigration
     $applied = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*) FROM mailtron._sqlx_migrations WHERE success'
-    if ($applied -ne '10') { throw 'Migration is not idempotent.' }
-    $exactHistory = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=10 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9,10]::bigint[] FROM mailtron._sqlx_migrations'
-    if ($exactHistory -ne 't') { throw 'Migration history must be exactly versions 1 through 10.' }
+    if ($applied -ne '11') { throw 'Migration is not idempotent.' }
+    $exactHistory = Invoke-LabSql 'mailtron_bootstrap' 'SELECT count(*)=11 AND bool_and(success) AND array_agg(version ORDER BY version)=ARRAY[1,2,3,4,5,6,7,8,9,10,11]::bigint[] FROM mailtron._sqlx_migrations'
+    if ($exactHistory -ne 't') { throw 'Migration history must be exactly versions 1 through 11.' }
     if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.smtp_sender_policy_settings') -ne '0') { throw 'Migration invented effective sender policy.' }
     if ((Invoke-LabSql 'mailtron_app' 'SELECT count(*) FROM mailtron.identity_sender_aliases') -ne '0') { throw 'Inactive alias rows exposed.' }
     foreach ($view in @('smtp_sender_policy_settings','identity_sender_aliases')) {

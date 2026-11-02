@@ -16,6 +16,7 @@ pub mod message_stream;
 pub mod migration;
 pub mod mime_body;
 mod password_verify;
+pub mod queue_payload;
 pub mod raw_headers;
 pub mod redirect_membership;
 pub mod sender_normalization;
