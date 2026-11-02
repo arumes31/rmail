@@ -2,14 +2,23 @@
 //! No queue, relay grant, sender authorization or message acceptance exists here.
 //! RFC 3207 state reset and RFC 4954/4616 authentication framing are explicit.
 
+#[cfg(test)]
+mod command_ack_tests;
+mod core;
+#[cfg(test)]
+mod envelope_core_tests;
+#[cfg(test)]
+mod envelope_operation_tests;
 mod input;
 mod message;
+pub use core::{MailRcptCoreConfig, MailRcptCoreConfigError, MailRcptCoreServices};
 pub use message::{
     HeaderSenderCandidate, SenderCandidateError, SenderHeaderState, SenderInputError,
     SenderInputSettings, SenderMessageInput, SenderStreamSettings, StreamInputError,
 };
 
 use crate::smtp_auth::{SmtpAuthError, SmtpAuthGrant, SmtpAuthenticator};
+use crate::smtp_data::ConnectionIoActor;
 use crate::smtp_input::{BufferEncoding, InputKind, InputLimits, project_command};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mailtron_config::SmtpInputProfile;
@@ -20,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
     task::JoinSet,
@@ -72,6 +81,9 @@ trait Backend: Clone + Send + Sync + 'static {
     type Grant: Send + Sync + 'static;
     fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a, Self::Grant>;
     fn revalidate<'a>(&'a self, grant: &'a Self::Grant) -> RecheckFuture<'a>;
+    fn core_binding(&self, _grant: &Arc<Self::Grant>) -> Option<core::CoreBinding> {
+        None
+    }
 }
 impl Backend for SmtpAuthenticator {
     type Grant = SmtpAuthGrant;
@@ -81,6 +93,62 @@ impl Backend for SmtpAuthenticator {
     fn revalidate<'a>(&'a self, grant: &'a Self::Grant) -> RecheckFuture<'a> {
         Box::pin(SmtpAuthenticator::revalidate(self, grant))
     }
+}
+
+#[derive(Clone)]
+struct CoreBackend {
+    auth: SmtpAuthenticator,
+    services: Arc<MailRcptCoreServices>,
+}
+impl Backend for CoreBackend {
+    type Grant = SmtpAuthGrant;
+    fn verify<'a>(&'a self, login: &'a str, password: &'a [u8]) -> AuthFuture<'a, Self::Grant> {
+        Box::pin(self.auth.authenticate_grant(login, password))
+    }
+    fn revalidate<'a>(&'a self, grant: &'a Self::Grant) -> RecheckFuture<'a> {
+        Box::pin(self.auth.revalidate(grant))
+    }
+    fn core_binding(&self, grant: &Arc<Self::Grant>) -> Option<core::CoreBinding> {
+        Some(core::CoreBinding {
+            auth: self.auth.clone(),
+            grant: grant.clone(),
+            services: self.services.clone(),
+        })
+    }
+}
+
+fn session_permits() -> Arc<Semaphore> {
+    static SESSIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SESSIONS
+        .get_or_init(|| Arc::new(Semaphore::new(128)))
+        .clone()
+}
+
+/// Explicit intermediate MAIL/RCPT core using this same transport dispatcher.
+/// Full hooks, relay policy and queue publication are not connected: DATA stays
+/// refused. Normal serve/Main listeners retain their existing refusal route.
+pub async fn serve_mail_rcpt_core(
+    listener: TcpListener,
+    mode: SubmissionMode,
+    tls: watch::Receiver<Arc<rustls::ServerConfig>>,
+    auth: SmtpAuthenticator,
+    services: Arc<MailRcptCoreServices>,
+    stop: watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    let input_profile = Some(services.config.input.mail);
+    serve_inner(
+        listener,
+        mode,
+        tls,
+        CoreBackend { auth, services },
+        stop,
+        SessionSettings {
+            limits: Limits::default(),
+            input_profile,
+        },
+        session_permits(),
+    )
+    .await
 }
 
 /// Run one optional listener. All public listeners in the process share the
@@ -108,7 +176,6 @@ pub async fn serve_with_input_profile(
     stop: watch::Receiver<bool>,
     input_profile: Option<SmtpInputProfile>,
 ) -> Result<(), &'static str> {
-    static SESSIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     serve_inner(
         listener,
         mode,
@@ -119,9 +186,7 @@ pub async fn serve_with_input_profile(
             limits: Limits::default(),
             input_profile,
         },
-        SESSIONS
-            .get_or_init(|| Arc::new(Semaphore::new(128)))
-            .clone(),
+        session_permits(),
     )
     .await
 }
@@ -218,7 +283,9 @@ struct State<G> {
     greeting: Option<(GreetingVerb, String)>,
     core_esmtp: bool,
     encoding: BufferEncoding,
-    grant: Option<G>,
+    grant: Option<Arc<G>>,
+    envelope: Option<core::EnvelopeOwner>,
+    epoch: Arc<()>,
     commands: usize,
     attempts: usize,
 }
@@ -235,9 +302,17 @@ impl<G> Default for State<G> {
             core_esmtp: false,
             encoding: BufferEncoding::Utf8,
             grant: None,
+            envelope: None,
+            epoch: Arc::new(()),
             commands: 0,
             attempts: 0,
         }
+    }
+}
+impl<G> State<G> {
+    fn reset_envelope(&mut self) {
+        self.envelope = None;
+        self.epoch = Arc::new(());
     }
 }
 enum LoopEnd {
@@ -290,6 +365,7 @@ async fn session<B: Backend>(
         .map_err(|_| ())?
         .map_err(|_| ())?;
     let mut stream = crate::smtp_data::ConnectionIoActor::new(stream);
+    state.reset_envelope();
     state.ehlo = false;
     state.grant = None;
     state.greeting = None;
@@ -317,19 +393,272 @@ async fn session<B: Backend>(
     Ok(())
 }
 
-async fn reply<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn reply<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: &mut ConnectionIoActor<S>,
     bytes: &[u8],
     limits: Limits,
     deadline: Instant,
 ) -> Result<(), ()> {
-    timeout_at(deadline.min(Instant::now() + limits.idle), async {
-        stream.write_all(bytes).await?;
-        stream.flush().await
-    })
+    let ack = reply_ack(stream, bytes, limits, deadline).await?;
+    stream.acknowledges(ack).then_some(()).ok_or(())
+}
+
+async fn reply_ack<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: &mut ConnectionIoActor<S>,
+    bytes: &[u8],
+    limits: Limits,
+    deadline: Instant,
+) -> Result<crate::smtp_data::CommandWriteAck, ()> {
+    stream
+        .write_command(bytes, deadline.min(Instant::now() + limits.idle))
+        .await
+        .map_err(|_| ())
+}
+
+/// Exclusive state/socket borrow spanning policy work and its actual reply.
+/// A dropped operation cannot return a half-updated owner or reusable socket.
+struct EnvelopeCommand<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G> {
+    stream: &'a mut ConnectionIoActor<S>,
+    state: &'a mut State<G>,
+    envelope: Option<core::EnvelopeOwner>,
+    epoch: Arc<()>,
+    acknowledged: bool,
+    completed: bool,
+}
+impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G> EnvelopeCommand<'a, S, G> {
+    fn new(stream: &'a mut ConnectionIoActor<S>, state: &'a mut State<G>) -> Self {
+        let envelope = state.envelope.take();
+        let epoch = state.epoch.clone();
+        Self {
+            stream,
+            state,
+            envelope,
+            epoch,
+            acknowledged: false,
+            completed: false,
+        }
+    }
+    fn reset(&mut self) {
+        self.envelope = None;
+        self.state.reset_envelope();
+        self.epoch = self.state.epoch.clone();
+    }
+    async fn acknowledge(
+        &mut self,
+        bytes: &[u8],
+        limits: Limits,
+        deadline: Instant,
+    ) -> Result<(), ()> {
+        if !Arc::ptr_eq(&self.epoch, &self.state.epoch) {
+            return Err(());
+        }
+        self.acknowledged = false;
+        let ack = reply_ack(self.stream, bytes, limits, deadline).await?;
+        if !Arc::ptr_eq(&self.epoch, &self.state.epoch) || !self.stream.acknowledges(ack) {
+            return Err(());
+        }
+        self.acknowledged = true;
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), ()> {
+        if !self.acknowledged || !Arc::ptr_eq(&self.epoch, &self.state.epoch) {
+            return Err(());
+        }
+        self.state.envelope = self.envelope.take();
+        self.completed = true;
+        Ok(())
+    }
+    async fn respond(&mut self, bytes: &[u8], limits: Limits, deadline: Instant) -> Result<(), ()> {
+        self.acknowledge(bytes, limits, deadline).await?;
+        self.finish()
+    }
+}
+
+async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
+    stream: &mut ConnectionIoActor<S>,
+    state: &mut State<G>,
+    binding: core::CoreBinding,
+    verb: &str,
+    args: &str,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<(), ()> {
+    let mut operation = EnvelopeCommand::new(stream, state);
+    if verb.eq_ignore_ascii_case("MAIL") && operation.state.greeting.is_none() {
+        return operation
+            .respond(
+                b"503 5.5.1 Use EHLO or HELO before MAIL\r\n",
+                limits,
+                deadline,
+            )
+            .await;
+    }
+    if !verb.eq_ignore_ascii_case("MAIL") && operation.envelope.is_none() {
+        return operation
+            .respond(
+                b"503 5.5.1 Use MAIL before RCPT or DATA\r\n",
+                limits,
+                deadline,
+            )
+            .await;
+    }
+    match timeout_at(
+        deadline.min(Instant::now() + limits.idle),
+        binding.auth.revalidate(&binding.grant),
+    )
     .await
-    .map_err(|_| ())?
-    .map_err(|_| ())
+    {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            operation.reset();
+            operation.state.grant = None;
+            return operation
+                .respond(b"530 5.7.0 Authentication required\r\n", limits, deadline)
+                .await;
+        }
+        Ok(Err(_)) | Err(_) => {
+            return operation
+                .respond(
+                    b"454 4.7.0 Authentication temporarily unavailable\r\n",
+                    limits,
+                    deadline,
+                )
+                .await;
+        }
+    }
+    if verb.eq_ignore_ascii_case("MAIL") {
+        let parsed = match input::parse_mail_input(
+            args,
+            operation.state.core_esmtp,
+            binding.services.config.input.mail,
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return operation
+                    .respond(mail_error_reply(error), limits, deadline)
+                    .await;
+            }
+        };
+        // All syntax/ESMTP/SIZE gates precede reset. Once valid, the old owner
+        // is destroyed even if construction or later policy fails.
+        operation.reset();
+        let encoding = if operation
+            .state
+            .greeting
+            .as_ref()
+            .is_some_and(|g| g.0 == GreetingVerb::Helo)
+        {
+            BufferEncoding::Latin1
+        } else {
+            operation.state.encoding
+        };
+        let owner = match timeout_at(
+            deadline.min(Instant::now() + limits.idle),
+            core::EnvelopeOwner::new(binding, parsed, encoding),
+        )
+        .await
+        {
+            Ok(Ok(owner)) => owner,
+            Ok(Err(error)) => {
+                return operation
+                    .respond(core_error_reply(error), limits, deadline)
+                    .await;
+            }
+            Err(_) => {
+                return operation
+                    .respond(
+                        b"451 4.3.2 MAIL initialization timeout\r\n",
+                        limits,
+                        deadline,
+                    )
+                    .await;
+            }
+        };
+        operation.envelope = Some(owner);
+        operation
+            .acknowledge(b"250 2.1.0 Sender OK\r\n", limits, deadline)
+            .await?;
+        operation.state.encoding = encoding;
+        operation.finish()
+    } else if verb.eq_ignore_ascii_case("RCPT") {
+        let owner = operation.envelope.as_mut().ok_or(())?;
+        let candidate = match timeout_at(
+            deadline.min(Instant::now() + limits.idle),
+            owner.resolve(args, operation.state.core_esmtp),
+        )
+        .await
+        {
+            Ok(Ok(candidate)) => candidate,
+            Ok(Err(error)) => {
+                return operation
+                    .respond(core_error_reply(error), limits, deadline)
+                    .await;
+            }
+            // A cancelled resolver is terminal for this owner. Do not resume
+            // policy against an unknown partially completed operation.
+            Err(_) => {
+                operation.reset();
+                return operation
+                    .respond(b"451 4.3.2 Recipient lookup timeout\r\n", limits, deadline)
+                    .await;
+            }
+        };
+        operation
+            .acknowledge(b"250 2.1.5 Recipient OK\r\n", limits, deadline)
+            .await?;
+        operation
+            .envelope
+            .as_mut()
+            .ok_or(())?
+            .commit(candidate)
+            .map_err(|_| ())?;
+        operation.finish()
+    } else {
+        let response = if !args.is_empty() {
+            b"501 5.5.2 DATA takes no arguments\r\n".as_slice()
+        } else if !operation
+            .envelope
+            .as_ref()
+            .is_some_and(core::EnvelopeOwner::has_recipients)
+        {
+            b"503 5.5.1 Use RCPT before DATA\r\n".as_slice()
+        } else {
+            b"451 4.3.2 Message queue is not ready\r\n".as_slice()
+        };
+        operation.respond(response, limits, deadline).await
+    }
+}
+
+fn mail_error_reply(error: input::MailInputError) -> &'static [u8] {
+    match error {
+        input::MailInputError::Preparse | input::MailInputError::Address => {
+            b"501 5.5.2 Invalid MAIL syntax\r\n"
+        }
+        input::MailInputError::Esmtp => b"555 5.5.4 Parameters require ESMTP\r\n",
+        input::MailInputError::Size => b"550 5.3.4 Message too big\r\n",
+        input::MailInputError::Resource => b"451 4.3.2 MAIL input limit exceeded\r\n",
+    }
+}
+
+fn core_error_reply(error: core::CoreError) -> &'static [u8] {
+    match error {
+        core::CoreError::Syntax => b"501 5.5.2 Invalid RCPT syntax\r\n",
+        core::CoreError::Esmtp => b"555 5.5.4 Parameters require ESMTP\r\n",
+        core::CoreError::Rejected(_) => b"550 5.1.1 Recipient unavailable\r\n",
+        core::CoreError::LimitExceeded => b"451 4.3.2 Recipient input limit exceeded\r\n",
+        core::CoreError::NotLocal => b"451 4.3.2 Recipient route policy is not ready\r\n",
+        core::CoreError::InvalidState
+        | core::CoreError::Input(_)
+        | core::CoreError::Recipient(_) => b"451 4.3.2 Envelope service unavailable\r\n",
+    }
+}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G> Drop for EnvelopeCommand<'_, S, G> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.stream.close();
+            self.state.reset_envelope();
+        }
+    }
 }
 
 enum ReadError {
@@ -374,8 +703,8 @@ async fn read_line<S: AsyncRead + Unpin>(
     }
 }
 
-async fn next_line<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn next_line<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: &mut ConnectionIoActor<S>,
     limits: Limits,
     deadline: Instant,
 ) -> Result<Zeroizing<Vec<u8>>, ()> {
@@ -399,8 +728,8 @@ async fn next_line<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
-    stream: &mut S,
+async fn commands<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, B: Backend>(
+    stream: &mut ConnectionIoActor<S>,
     encrypted: bool,
     state: &mut State<B::Grant>,
     auth: &B,
@@ -519,10 +848,12 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
                 )
                 .await?;
             } else if verb.eq_ignore_ascii_case("HELO") {
+                state.reset_envelope();
                 state.ehlo = false;
                 state.greeting = Some((GreetingVerb::Helo, host.to_owned()));
                 reply(stream, b"250 mailtron\r\n", limits, deadline).await?;
             } else {
+                state.reset_envelope();
                 state.ehlo = true;
                 state.greeting = Some((GreetingVerb::Ehlo, host.to_owned()));
                 state.core_esmtp = true;
@@ -583,12 +914,22 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
                 return Ok(LoopEnd::Closed);
             } else {
                 state.attempts += 1;
-                state.grant = authenticate(stream, args, auth, limits, deadline).await?;
+                state.grant = authenticate(stream, args, auth, limits, deadline)
+                    .await?
+                    .map(Arc::new);
             }
         } else if verb.eq_ignore_ascii_case("MAIL")
             || verb.eq_ignore_ascii_case("RCPT")
             || verb.eq_ignore_ascii_case("DATA")
         {
+            let binding = state
+                .grant
+                .as_ref()
+                .and_then(|grant| auth.core_binding(grant));
+            if let Some(binding) = binding {
+                core_command(stream, state, binding, verb, args, limits, deadline).await?;
+                continue;
+            }
             if input_profile.is_some() && verb.eq_ignore_ascii_case("RCPT") {
                 // Every MAIL candidate still ends in refusal and is discarded.
                 // No rejected MAIL is installed as an accepted transaction.
@@ -628,6 +969,7 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
                     Ok(Ok(true)) => None,
                     Ok(Ok(false)) => {
                         state.grant = None;
+                        state.reset_envelope();
                         Some(b"530 5.7.0 Authentication required\r\n".as_slice())
                     }
                     Ok(Err(_)) | Err(_) => {
@@ -692,6 +1034,7 @@ async fn commands<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
             } else {
                 // RSET clears mail transaction state, never authenticated state.
                 reply(stream, b"250 2.0.0 OK\r\n", limits, deadline).await?;
+                state.reset_envelope();
             }
         } else {
             reply(
@@ -759,8 +1102,8 @@ fn plain_credentials(payload: &[u8]) -> Result<Credentials<'_>, SaslError> {
     credentials(login, password)
 }
 
-async fn sasl_failure<S: AsyncWrite + Unpin, G>(
-    stream: &mut S,
+async fn sasl_failure<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
+    stream: &mut ConnectionIoActor<S>,
     error: SaslError,
     limits: Limits,
     deadline: Instant,
@@ -774,8 +1117,8 @@ async fn sasl_failure<S: AsyncWrite + Unpin, G>(
     Ok(None)
 }
 
-async fn authenticate<S: AsyncRead + AsyncWrite + Unpin, B: Backend>(
-    stream: &mut S,
+async fn authenticate<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, B: Backend>(
+    stream: &mut ConnectionIoActor<S>,
     args: &str,
     auth: &B,
     limits: Limits,
@@ -873,6 +1216,7 @@ mod tests {
         net::SocketAddr,
         sync::atomic::{AtomicUsize, Ordering},
     };
+    use tokio::io::AsyncWriteExt;
     use tokio_rustls::{TlsConnector, client::TlsStream};
 
     struct FakeGrant;

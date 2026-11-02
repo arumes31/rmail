@@ -12,6 +12,7 @@ use crate::{
 use std::{
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -104,6 +105,14 @@ impl std::error::Error for DataResponseError {}
 /// successful local write_all/flush acknowledgment. No SMTP state is invented.
 pub struct ConnectionIoActor<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     io: Option<BufferedIo<S>>,
+    identity: Arc<()>,
+    acknowledgment: Option<Arc<()>>,
+}
+/// A local write/flush completion, never peer receipt or message acceptance.
+/// Private construction and identity prevent transferring it to another actor.
+pub(crate) struct CommandWriteAck {
+    identity: Arc<()>,
+    operation: Arc<()>,
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
     pub fn new(stream: S) -> Self {
@@ -113,7 +122,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
                 prefix: Zeroizing::new(Vec::new()),
                 cursor: 0,
             }),
+            identity: Arc::new(()),
+            acknowledgment: None,
         }
+    }
+    pub(crate) fn close(&mut self) {
+        self.io = None;
+        self.acknowledgment = None;
+    }
+
+    pub(crate) fn acknowledges(&mut self, ack: CommandWriteAck) -> bool {
+        let matches = self.io.is_some()
+            && Arc::ptr_eq(&self.identity, &ack.identity)
+            && self
+                .acknowledgment
+                .as_ref()
+                .is_some_and(|operation| Arc::ptr_eq(operation, &ack.operation));
+        if matches {
+            self.acknowledgment = None;
+        }
+        matches
+    }
+
+    /// Taking the actual transport before the first await makes every error,
+    /// timeout and dropped future close it. Only a known local flush restores it.
+    pub(crate) async fn write_command(
+        &mut self,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> io::Result<CommandWriteAck> {
+        use tokio::io::AsyncWriteExt;
+        self.acknowledgment = None;
+        let mut io = self.io.take().ok_or_else(closed)?;
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "command reply timeout",
+            ));
+        }
+        tokio::time::timeout_at(deadline, async {
+            io.write_all(bytes).await?;
+            io.flush().await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "command reply timeout"))??;
+        // A synchronously ready write/flush can finish after the timer deadline.
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "command reply timeout",
+            ));
+        }
+        self.io = Some(io);
+        let operation = Arc::new(());
+        self.acknowledgment = Some(operation.clone());
+        Ok(CommandWriteAck {
+            identity: self.identity.clone(),
+            operation,
+        })
     }
     /// A transport declaration, not accepted MAIL/RCPT or a generated 354 reply.
     pub fn begin_declared_data(
@@ -127,6 +193,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
         // Validate before taking ownership out of the command path.
         let prepared =
             DataSocketReader::<ReadHalf<BufferedIo<S>>>::prepare_start(profile, limits, timeouts)?;
+        self.acknowledgment = None;
         let io = self.io.take().ok_or(DataResponseError::Closed)?;
         let (reader, writer) = tokio::io::split(io);
         let reader = DataSocketReader::start_prepared(reader, prepared);
@@ -155,7 +222,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for Connectio
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.get_mut().io.as_mut() {
+        let this = self.get_mut();
+        this.acknowledgment = None;
+        match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_read(cx, buf),
             None => Poll::Ready(Err(closed())),
         }
@@ -167,19 +236,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Connecti
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut().io.as_mut() {
+        let this = self.get_mut();
+        this.acknowledgment = None;
+        match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_write(cx, bytes),
             None => Poll::Ready(Err(closed())),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut().io.as_mut() {
+        let this = self.get_mut();
+        this.acknowledgment = None;
+        match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_flush(cx),
             None => Poll::Ready(Err(closed())),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut().io.as_mut() {
+        let this = self.get_mut();
+        this.acknowledgment = None;
+        match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_shutdown(cx),
             None => Poll::Ready(Err(closed())),
         }

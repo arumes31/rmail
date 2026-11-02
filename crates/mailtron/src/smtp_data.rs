@@ -3,6 +3,7 @@
 mod response;
 mod session;
 mod socket;
+pub(crate) use response::CommandWriteAck;
 pub use response::{
     ConnectionIoActor, DataIoGuard, DataResponseError, DataResponseLimits, DataResponseSession,
     RefusalReply,
