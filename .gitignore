@@ -4,7 +4,10 @@
 .env.*
 !.env.example
 /.lab/
+/.swarm/
 /artifacts/
+/lab/antispam/secrets/
+/lab/antispam/models/
 /docs/
 /tasks/
 *.pem
