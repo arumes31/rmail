@@ -16,6 +16,17 @@ impl SubmissionStamp {
     }
 }
 
+#[cfg(test)]
+impl SubmissionStamp {
+    #[allow(dead_code)]
+    pub(crate) fn test_live() -> Arc<Self> {
+        Arc::new(Self {
+            live: AtomicBool::new(true),
+            transport: ConnectionIdentity::test_live(),
+        })
+    }
+}
+
 /// Private construction requires the actual successful SMTP AUTH finalizer's
 /// selection. No public grant/bool constructor can manufacture this origin.
 pub(crate) struct AuthenticatedSubmissionOrigin {

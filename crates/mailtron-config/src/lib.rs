@@ -18,6 +18,30 @@ pub struct Config {
     pub tls: Option<TlsFiles>,
     pub npm_sync: Option<NpmSync>,
     pub tls_reload_interval_secs: u64,
+    /// Hostname advertised by client-discovery and monitoring endpoints.
+    pub mail_hostname: String,
+    /// the legacy server edition marker. Mailtron never gates functionality by it.
+    pub mode: String,
+    pub monitoring: MonitoringConfig,
+}
+
+/// Read-only monitoring API settings.
+///
+/// the legacy server keeps the token in `server.ini`; mailtron takes it from the
+/// environment so the value never enters the configuration database.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MonitoringConfig {
+    pub enabled: bool,
+    pub token: String,
+}
+
+impl MonitoringConfig {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            token: String::new(),
+        }
+    }
 }
 
 /// Explicit parser configuration, independent of AUTH, relay or queue rights.
@@ -78,6 +102,10 @@ impl fmt::Debug for Config {
             .field("tls", &self.tls)
             .field("npm_sync", &self.npm_sync)
             .field("tls_reload_interval_secs", &self.tls_reload_interval_secs)
+            .field("mail_hostname", &self.mail_hostname)
+            .field("mode", &self.mode)
+            .field("monitoring_enabled", &self.monitoring.enabled)
+            .field("monitoring_token", &"[REDACTED]")
             .finish()
     }
 }
@@ -129,6 +157,9 @@ impl Config {
             .unwrap_or_else(|| "127.0.0.1:8080".into())
             .parse()
             .map_err(|_| error("HTTP_BIND", "must be an IP address and port"))?;
+        let mail_hostname = advertised_hostname(&lookup)?;
+        let mode = legacy_mode(&lookup)?;
+        let monitoring = monitoring_config(&lookup)?;
         let tls_reload_interval_secs = interval(&lookup, "TLS_RELOAD_INTERVAL", 5, 3600)?;
         let health_bind: SocketAddr = lookup("HEALTH_BIND")
             .unwrap_or_else(|| "127.0.0.1:8081".into())
@@ -266,8 +297,71 @@ impl Config {
             tls,
             npm_sync,
             tls_reload_interval_secs,
+            mail_hostname,
+            mode,
+            monitoring,
         })
     }
+}
+
+fn advertised_hostname(lookup: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+    let value = lookup("MAIL_HOSTNAME").unwrap_or_else(|| "localhost".into());
+    if value.is_empty()
+        || value.len() > 253
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(error(
+            "MAIL_HOSTNAME",
+            "must be a nonempty hostname without whitespace or control characters",
+        ));
+    }
+    Ok(value)
+}
+
+fn legacy_mode(lookup: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+    let mode = lookup("MODE")
+        .unwrap_or_else(|| "FREE".into())
+        .to_ascii_uppercase();
+    match mode.as_str() {
+        "FREE" | "PRO" => Ok(mode),
+        _ => Err(error("MODE", "must be FREE or PRO")),
+    }
+}
+
+fn monitoring_config(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<MonitoringConfig, ConfigError> {
+    let enabled = match lookup("MONITORING_ENABLED").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            return Err(error("MONITORING_ENABLED", "must be true or false"));
+        }
+    };
+    if !enabled {
+        // Disabled optional settings are not read, so a broken token cannot
+        // prevent the service from starting while the API is off.
+        return Ok(MonitoringConfig::disabled());
+    }
+    let token = lookup("MONITORING_TOKEN").ok_or_else(|| {
+        error(
+            "MONITORING_TOKEN",
+            "is required when MONITORING_ENABLED is true",
+        )
+    })?;
+    if token.len() < 16
+        || token.len() > 256
+        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(error(
+            "MONITORING_TOKEN",
+            "must be 16 to 256 bytes without whitespace or control characters",
+        ));
+    }
+    Ok(MonitoringConfig {
+        enabled: true,
+        token,
+    })
 }
 
 fn error(field: &'static str, reason: &'static str) -> ConfigError {

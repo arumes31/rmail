@@ -408,6 +408,67 @@ fn reload_and_copy_intervals_have_independent_bounds() {
 }
 
 #[test]
+fn legacy_compatible_hostname_and_mode_have_safe_defaults() {
+    let config = parse(&[DB]).unwrap();
+    assert_eq!(config.mail_hostname, "localhost");
+    assert_eq!(config.mode, "FREE");
+    assert!(!config.monitoring.enabled);
+
+    let config = parse(&[DB, ("MAIL_HOSTNAME", "mail.example.test"), ("MODE", "pro")]).unwrap();
+    assert_eq!(config.mail_hostname, "mail.example.test");
+    assert_eq!(config.mode, "PRO");
+
+    for (field, value) in [
+        ("MAIL_HOSTNAME", ""),
+        ("MAIL_HOSTNAME", "mail example"),
+        ("MAIL_HOSTNAME", "mail\n.example"),
+        ("MODE", "ENTERPRISE"),
+    ] {
+        assert_eq!(parse(&[DB, (field, value)]).unwrap_err().field, field);
+    }
+}
+
+#[test]
+fn monitoring_is_opt_in_and_the_token_never_appears_in_debug_output() {
+    let disabled = parse(&[DB, ("MONITORING_TOKEN", "ignored-when-disabled")]).unwrap();
+    assert!(!disabled.monitoring.enabled);
+
+    let enabled = parse(&[
+        DB,
+        ("MONITORING_ENABLED", "true"),
+        ("MONITORING_TOKEN", "0123456789abcdef0123456789abcdef"),
+    ])
+    .unwrap();
+    assert!(enabled.monitoring.enabled);
+    assert!(!format!("{enabled:?}").contains("0123456789abcdef"));
+    assert!(format!("{enabled:?}").contains("[REDACTED]"));
+
+    for token in [
+        "",
+        "short",
+        "with whitespace 0123456789abcdef",
+        "line\nbreak0123456789abcdef",
+    ] {
+        assert_eq!(
+            parse(&[
+                DB,
+                ("MONITORING_ENABLED", "true"),
+                ("MONITORING_TOKEN", token),
+            ])
+            .unwrap_err()
+            .field,
+            "MONITORING_TOKEN"
+        );
+    }
+    assert_eq!(
+        parse(&[DB, ("MONITORING_ENABLED", "yes")])
+            .unwrap_err()
+            .field,
+        "MONITORING_ENABLED"
+    );
+}
+
+#[test]
 fn npm_copy_targets_cannot_alias_each_other_or_overwrite_the_source() {
     for (cert, key, source) in [
         ("/ssl/cert", "/ssl/nested/../cert", "/npm"),

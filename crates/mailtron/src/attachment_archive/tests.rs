@@ -42,6 +42,8 @@ fn caps() -> ArchiveHardCaps {
         temp_bytes: 8_388_608,
         temp_files: 32,
         commands: 64,
+        max_inflight_commands: 4,
+        max_pending_commands: 16,
         stdout_bytes: 65_536,
         stderr_bytes: 4096,
         member_units: 1024,

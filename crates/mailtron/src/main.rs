@@ -95,6 +95,21 @@ async fn run() -> Result<(), String> {
 
 async fn serve() -> Result<(), String> {
     let config = Config::from_env().map_err(|e| e.to_string())?;
+    let http_settings = mailtron::HttpSettings {
+        version: format!("mailtron {} {}", env!("CARGO_PKG_VERSION"), config.mode),
+        hostname: config.mail_hostname.clone(),
+        monitoring: config.monitoring.clone(),
+        storage_path: std::path::PathBuf::from("/data"),
+        certificate_file: config.tls.as_ref().map(|tls| tls.cert_file.clone()),
+        submission_enabled: config.submission_bind.is_some(),
+        smtps_enabled: config.smtps_bind.is_some(),
+        imap_enabled: false,
+        pop3_enabled: false,
+        sieve_enabled: false,
+        dav_enabled: false,
+        activesync_enabled: false,
+        started_at: std::time::Instant::now(),
+    };
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .acquire_timeout(Duration::from_secs(2))
@@ -188,7 +203,7 @@ async fn serve() -> Result<(), String> {
         let mut services = tokio::task::JoinSet::new();
         services.spawn(mailtron::tls_server::serve_tls_source_published(
             listener,
-            mailtron::status_router(pool.clone()),
+            mailtron::http_router(pool.clone(), http_settings.clone()),
             source,
             reload_interval,
             initial,
@@ -197,11 +212,15 @@ async fn serve() -> Result<(), String> {
         ));
         let health_stop = stop.subscribe();
         let health_pool = pool.clone();
+        let health_settings = http_settings.clone();
         services.spawn(async move {
-            axum::serve(health_listener, mailtron::status_router(health_pool))
-                .with_graceful_shutdown(stop_requested(health_stop))
-                .await
-                .map_err(|_| "loopback health server failed")
+            axum::serve(
+                health_listener,
+                mailtron::http_router(health_pool, health_settings),
+            )
+            .with_graceful_shutdown(stop_requested(health_stop))
+            .await
+            .map_err(|_| "loopback health server failed")
         });
         if let Some(auth) = auth {
             for (listener, mode) in mail_listeners {
@@ -252,10 +271,13 @@ async fn serve() -> Result<(), String> {
             "development HTTP status service listening on {}; mail functionality is not ready",
             config.http_bind
         );
-        axum::serve(listener, mailtron::status_router(pool.clone()))
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .map_err(|_| "HTTP server failed")
+        axum::serve(
+            listener,
+            mailtron::http_router(pool.clone(), http_settings.clone()),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|_| "HTTP server failed")
     };
     tokio::time::timeout(Duration::from_secs(3), pool.close())
         .await

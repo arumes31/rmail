@@ -260,6 +260,16 @@ impl ConnectionIdentity {
     }
 }
 
+#[cfg(test)]
+impl ConnectionIdentity {
+    #[allow(dead_code)]
+    pub(crate) fn test_live() -> Self {
+        Self(Arc::new(ConnectionState {
+            live: AtomicBool::new(true),
+        }))
+    }
+}
+
 /// A taken command transport is never returned by a failed or cancelled write.
 /// Invalidate outstanding origins before the local I/O value is dropped.
 struct PendingCommandWrite {

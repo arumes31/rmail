@@ -1,8 +1,10 @@
 //! Actual attachment observations over the same MIME/message owner. An Allowed
 //! stage observation never grants DATA, clean-mail, queue or delivery authority.
+#[cfg(all(test, target_os = "linux"))]
+use crate::attachment_archive::ProcessControl;
 use crate::attachment_archive::{
-    ArchiveDeadline, ArchiveError, ArchiveFileId, ArchiveRun, ArchiveStop, RawArchiveObservation,
-    VerifiedBsdtar,
+    ArchiveCommands, ArchiveDeadline, ArchiveError, ArchiveFileId, ArchiveRun, ArchiveStop,
+    ExtractedArchive, RawArchiveObservation, VerifiedBsdtar,
 };
 use crate::attachment_primitives::{
     AttachmentPrimitiveFactory, PrimitiveError, RegexResult, StringPrimitive,
@@ -154,6 +156,8 @@ struct Service {
     archives: VerifiedBsdtar,
     caps: AttachmentHardCaps,
     diagnostics: Mutex<DiagnosticRing>,
+    #[cfg(all(test, target_os = "linux"))]
+    barriers: Arc<ScanBarriers>,
 }
 
 impl AttachmentService {
@@ -176,8 +180,15 @@ impl AttachmentService {
                 archives,
                 caps,
                 diagnostics: Mutex::new(DiagnosticRing::default()),
+                #[cfg(all(test, target_os = "linux"))]
+                barriers: Arc::new(ScanBarriers::default()),
             }),
         })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_barriers(&self) -> Arc<ScanBarriers> {
+        Arc::clone(&self.inner.barriers)
     }
 
     /// Called before the SAME owner is allowed to enter DATA. No caller relay
@@ -252,6 +263,9 @@ impl AttachmentService {
             busy: false,
             finished: false,
             closed: false,
+            scan_tasks: tokio::task::JoinSet::new(),
+            #[cfg(all(test, target_os = "linux"))]
+            barriers: Arc::clone(&self.inner.barriers),
         })
     }
 
@@ -304,6 +318,9 @@ pub(crate) struct OwnerAttachments {
     busy: bool,
     finished: bool,
     closed: bool,
+    scan_tasks: tokio::task::JoinSet<TopLevelScanOutcome>,
+    #[cfg(all(test, target_os = "linux"))]
+    barriers: Arc<ScanBarriers>,
 }
 struct Part {
     id: PartId,
@@ -612,51 +629,35 @@ impl OwnerAttachments {
         push(&mut notes.attachments, item)?;
         if let Some(run) = part.archive.as_mut() {
             let file = run.finish_upload().await.map_err(archive_error)?;
-            let mut context = ArchiveContext::default();
+            let commands = run.commands().map_err(archive_error)?;
             let source_deadline = Instant::now() + self.compiled.policy.timeout;
-            let scan = scan_archive(
-                run,
-                file,
-                &part.filename,
-                ArchiveScan {
-                    primitives: &self.primitives,
-                    compiled: &self.compiled,
-                    caps: &self.service.caps,
-                    hard_deadline: self.deadline,
+            let filename = part.filename.clone();
+            let part_id = part.id;
+            let primitives = self.primitives.clone();
+            let compiled = self.compiled.clone();
+            let caps = self.service.caps;
+            let hard_deadline = self.deadline;
+            let stamp = self.stamp.clone();
+            #[cfg(all(test, target_os = "linux"))]
+            let barriers = Arc::clone(&self.barriers);
+
+            self.scan_tasks.spawn(async move {
+                scan_archive_task(TopLevelScanRequest {
+                    part_id,
+                    commands,
+                    file,
+                    filename,
+                    primitives,
+                    compiled,
+                    caps,
+                    hard_deadline,
                     source_deadline,
-                    context: &mut context,
-                    note_units: &mut self.note_units,
-                    output: &mut notes.archive_files,
-                    stamp: &self.stamp,
-                },
-            )
-            .await;
-            // The run stays inside the owner across every await. Cancellation
-            // cannot lose the cleanup handle or release its actual resources.
-            let cleanup = run.close().await;
-            cleanup.map_err(|_| AttachmentError::CleanupUnknown)?;
-            scan?;
-            if let Some(failure) = context.failure() {
-                let result = match failure {
-                    ArchiveFailure::Depth => Some(StageFailure::Deny(units(
-                        "Message contains nested archives exceeding the maximum depth",
-                    ))),
-                    ArchiveFailure::Bytes => Some(StageFailure::Deny(units(
-                        "Message contains an archive whose decompressed size exceeds the limit",
-                    ))),
-                    ArchiveFailure::Entries => Some(StageFailure::Deny(units(
-                        "Message contains an archive whose entry count exceeds the limit",
-                    ))),
-                    // Actual Source AUTH235 sets relaying. Source's generic
-                    // archive exception therefore continues with partial names.
-                    // In particular "archive encrypted" is NOT matched by its
-                    // different "Encrypted file is unsupported" catch regex.
-                    ArchiveFailure::Other => None,
-                };
-                if let Some(result) = result {
-                    self.stored_failure = Some(result);
-                }
-            }
+                    stamp,
+                    #[cfg(all(test, target_os = "linux"))]
+                    barriers,
+                })
+                .await
+            });
         }
         self.parts[index].ended = true;
         Ok(())
@@ -710,6 +711,45 @@ impl OwnerAttachments {
         &mut self,
         input: &SenderMessageInput,
     ) -> Result<AttachmentOutcome, AttachmentError> {
+        while let Some(res) = self.scan_tasks.join_next().await {
+            let outcome = res.map_err(|_| AttachmentError::Unavailable)?;
+            outcome.result?;
+            if let Some(run) = self
+                .parts
+                .iter_mut()
+                .find(|p| p.id == outcome.part_id)
+                .and_then(|p| p.archive.as_mut())
+            {
+                let cleanup = run.close().await;
+                cleanup.map_err(|_| AttachmentError::CleanupUnknown)?;
+            }
+            for item in outcome.items {
+                self.admit_units(item.len())?;
+                let max_files = self.service.caps.max_archive_files;
+                let notes = self.notes.as_mut().ok_or(AttachmentError::InvalidState)?;
+                if notes.archive_files.len() >= max_files {
+                    return Err(AttachmentError::Resource);
+                }
+                push(&mut notes.archive_files, item)?;
+            }
+            if let Some(failure) = outcome.context.failure() {
+                let result = match failure {
+                    ArchiveFailure::Depth => Some(StageFailure::Deny(units(
+                        "Message contains nested archives exceeding the maximum depth",
+                    ))),
+                    ArchiveFailure::Bytes => Some(StageFailure::Deny(units(
+                        "Message contains an archive whose decompressed size exceeds the limit",
+                    ))),
+                    ArchiveFailure::Entries => Some(StageFailure::Deny(units(
+                        "Message contains an archive whose entry count exceeds the limit",
+                    ))),
+                    ArchiveFailure::Other => None,
+                };
+                if let Some(result) = result {
+                    self.stored_failure = Some(result);
+                }
+            }
+        }
         if let Some(failure) = self.stored_failure.take() {
             return Ok(match failure {
                 StageFailure::Deny(text) => AttachmentOutcome::Denied(text),
@@ -828,6 +868,7 @@ impl OwnerAttachments {
     }
     pub(crate) async fn close(&mut self) -> Result<(), AttachmentError> {
         self.closed = true;
+        self.scan_tasks.shutdown().await;
         let mut result = Ok(());
         for part in &mut self.parts {
             if let Some(run) = part.archive.as_mut()
@@ -844,12 +885,18 @@ impl OwnerAttachments {
         }
         result
     }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_barriers(&self) -> Arc<ScanBarriers> {
+        Arc::clone(&self.barriers)
+    }
 }
 
 enum StageFailure {
     Deny(Vec<u16>),
     Soft(Vec<u16>),
 }
+#[derive(Clone)]
 struct CompiledPolicy {
     policy: AttachmentPolicy,
     archive_extensions: Vec<Vec<u16>>,
@@ -1088,234 +1135,537 @@ impl ArchiveContext {
     }
 }
 
-struct ArchiveLevel {
-    file: ArchiveFileId,
-    prefix: Vec<u16>,
-    depth: usize,
-}
-struct ArchiveEntry {
-    file: ArchiveFileId,
-    prefix: Vec<u16>,
-    name: Vec<u16>,
-    depth: usize,
-}
-enum ArchiveWork {
-    Level(ArchiveLevel),
-    Entry(ArchiveEntry),
-}
-struct ArchiveScan<'a> {
-    primitives: &'a AttachmentPrimitiveFactory,
-    compiled: &'a CompiledPolicy,
-    caps: &'a AttachmentHardCaps,
-    hard_deadline: Instant,
-    source_deadline: Instant,
-    context: &'a mut ArchiveContext,
-    note_units: &'a mut usize,
-    output: &'a mut Vec<Vec<u16>>,
-    stamp: &'a Weak<SubmissionStamp>,
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Default)]
+pub(crate) struct ScanBarriers {
+    pub(crate) extracts: Arc<Mutex<std::collections::HashMap<String, ProcessControl>>>,
+    pub(crate) lists: Arc<Mutex<std::collections::HashMap<String, ProcessControl>>>,
 }
 
-async fn scan_archive(
-    run: &mut ArchiveRun,
-    file: ArchiveFileId,
-    filename: &[u16],
-    mut scan: ArchiveScan<'_>,
-) -> Result<(), AttachmentError> {
-    let mut pending = vec![ArchiveWork::Level(ArchiveLevel {
-        file,
-        prefix: filename.to_vec(),
-        depth: 0,
-    })];
-    let mut pending_units = filename.len();
-    while let Some(work) = pending.pop() {
-        scan.live()?;
-        let released = match &work {
-            ArchiveWork::Level(level) => level.prefix.len(),
-            ArchiveWork::Entry(entry) => entry
-                .prefix
-                .len()
-                .checked_add(entry.name.len())
-                .ok_or(AttachmentError::Resource)?,
-        };
-        pending_units = pending_units
-            .checked_sub(released)
-            .ok_or(AttachmentError::InvalidState)?;
-        if Instant::now() >= scan.source_deadline {
-            scan.context.timeouted = true;
-        }
-        if scan.context.timeouted || scan.context.bytes_exceeded || scan.context.entries_exceeded {
-            break;
-        }
-        match work {
-            ArchiveWork::Level(level) => {
-                if level.depth as i64 >= scan.compiled.policy.max_depth {
-                    scan.context.depth_exceeded = true;
-                    continue;
-                }
-                if level.depth >= scan.caps.max_archive_depth {
-                    return Err(AttachmentError::Resource);
-                }
-                let observation = run
-                    .list(&level.file, scan.source_deadline)
-                    .await
-                    .map_err(archive_error)?;
-                let successful = scan.observation(&observation)?;
-                let files = if successful {
-                    archive_lines(&observation.stdout, scan.caps.max_archive_files)?
-                } else {
-                    Vec::new()
-                };
-                scan.context.total_entries = scan
-                    .context
-                    .total_entries
-                    .checked_add(files.len())
-                    .ok_or(AttachmentError::Resource)?;
-                if scan.context.total_entries as f64 > scan.compiled.policy.max_total_entries as f64
-                {
-                    scan.context.entries_exceeded = true;
-                    continue;
-                }
-                if pending
-                    .len()
-                    .checked_add(files.len())
-                    .is_none_or(|n| n > scan.caps.max_archive_files)
-                {
-                    return Err(AttachmentError::Resource);
-                }
-                // Source invokes every sibling processFile before awaiting
-                // Promise.all. Nonarchives finish synchronously before any
-                // extracting archive sibling's [ownName,...nested] group.
-                let mut archived = Vec::new();
-                for name in files {
-                    if scan.archive_name(&name).await? {
-                        pending_units = pending_units
-                            .checked_add(level.prefix.len())
-                            .and_then(|n| n.checked_add(name.len()))
-                            .filter(|n| *n <= scan.caps.max_note_units)
-                            .ok_or(AttachmentError::Resource)?;
-                        push(&mut archived, name)?;
-                    } else {
-                        let full = joined(&level.prefix, &name, scan.caps.max_note_units)?;
-                        scan.record(full)?;
-                    }
-                }
-                pending
-                    .try_reserve(archived.len())
-                    .map_err(|_| AttachmentError::Resource)?;
-                for name in archived.into_iter().rev() {
-                    pending.push(ArchiveWork::Entry(ArchiveEntry {
-                        file: level.file.clone(),
-                        prefix: level.prefix.clone(),
-                        name,
-                        depth: level.depth,
-                    }));
-                }
-            }
-            ArchiveWork::Entry(entry) => {
-                let full = joined(&entry.prefix, &entry.name, scan.caps.max_note_units)?;
-                scan.record(full.clone())?;
-                let extracted = run
-                    .extract(&entry.file, &entry.name, scan.source_deadline)
-                    .await
-                    .map_err(archive_error)?;
-                scan.observation(&extracted.observation)?;
-                scan.context.total_bytes = scan
-                    .context
-                    .total_bytes
-                    .checked_add(extracted.observation.output_bytes)
-                    .ok_or(AttachmentError::Resource)?;
-                if scan.context.total_bytes as f64 > scan.compiled.policy.max_total_bytes as f64 {
-                    scan.context.bytes_exceeded = true;
-                    continue;
-                }
-                pending_units = pending_units
-                    .checked_add(full.len())
-                    .filter(|n| *n <= scan.caps.max_note_units)
-                    .ok_or(AttachmentError::Resource)?;
-                pending
-                    .try_reserve(1)
-                    .map_err(|_| AttachmentError::Resource)?;
-                pending.push(ArchiveWork::Level(ArchiveLevel {
-                    file: extracted.file,
-                    prefix: full,
-                    depth: entry.depth + 1,
-                }));
-            }
-        }
+#[cfg(all(test, target_os = "linux"))]
+impl ScanBarriers {
+    pub(crate) fn set_extract(&self, name: &str, control: ProcessControl) {
+        self.extracts
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), control);
     }
-    if Instant::now() >= scan.source_deadline {
-        scan.context.timeouted = true;
+    pub(crate) fn get_extract_control(&self, name: &[u16]) -> ProcessControl {
+        let s = String::from_utf16_lossy(name);
+        self.extracts.lock().unwrap().remove(&s).unwrap_or_default()
     }
-    scan.live()
+    pub(crate) fn set_list(&self, prefix: &str, control: ProcessControl) {
+        self.lists
+            .lock()
+            .unwrap()
+            .insert(prefix.to_string(), control);
+    }
+    pub(crate) fn get_list_control(&self, prefix: &[u16]) -> ProcessControl {
+        let s = String::from_utf16_lossy(prefix);
+        self.lists.lock().unwrap().remove(&s).unwrap_or_default()
+    }
 }
-impl ArchiveScan<'_> {
-    async fn archive_name(&self, name: &[u16]) -> Result<bool, AttachmentError> {
-        let lower = self
-            .primitives
-            .string(StringPrimitive::Lowercase, name, self.duration()?)
-            .await
-            .map_err(primitive_error)?
-            .ok_or(AttachmentError::Protocol)?;
-        let extension = self
-            .primitives
-            .string(StringPrimitive::PosixExtname, &lower, self.duration()?)
-            .await
-            .map_err(primitive_error)?
-            .ok_or(AttachmentError::Protocol)?;
-        Ok(self.compiled.is_archive(&extension))
-    }
-    fn record(&mut self, full: Vec<u16>) -> Result<(), AttachmentError> {
-        if self.output.len() >= self.caps.max_archive_files {
-            return Err(AttachmentError::Resource);
+
+struct TopLevelScanOutcome {
+    part_id: PartId,
+    context: ArchiveContext,
+    items: Vec<Vec<u16>>,
+    result: Result<(), AttachmentError>,
+}
+
+enum ScanEvent {
+    ListDone {
+        group_id: usize,
+        result: Result<RawArchiveObservation, ArchiveError>,
+    },
+    ExtractDone {
+        group_id: usize,
+        result: Result<ExtractedArchive, ArchiveError>,
+    },
+}
+
+struct GroupNode {
+    parent_id: Option<usize>,
+    file: ArchiveFileId,
+    prefix: Vec<u16>,
+    depth: usize,
+    items: Vec<Vec<u16>>,
+    pending_children: usize,
+    listed: bool,
+}
+
+fn complete_group(mut id: usize, groups: &mut [GroupNode]) -> Option<usize> {
+    loop {
+        if !groups[id].listed || groups[id].pending_children != 0 {
+            return None;
         }
-        *self.note_units = self
-            .note_units
-            .checked_add(full.len())
-            .filter(|n| *n <= self.caps.max_note_units)
-            .ok_or(AttachmentError::Resource)?;
-        push(self.output, full)
+        if let Some(parent_id) = groups[id].parent_id {
+            let child_items = std::mem::take(&mut groups[id].items);
+            groups[parent_id].items.extend(child_items);
+            groups[parent_id].pending_children =
+                groups[parent_id].pending_children.saturating_sub(1);
+            id = parent_id;
+        } else {
+            return Some(id);
+        }
     }
-    fn live(&self) -> Result<(), AttachmentError> {
-        if !self.stamp.upgrade().is_some_and(|stamp| stamp.is_live()) {
+}
+
+async fn check_is_archive(
+    primitives: &AttachmentPrimitiveFactory,
+    compiled: &CompiledPolicy,
+    name: &[u16],
+    hard_deadline: Instant,
+    stamp: &Weak<SubmissionStamp>,
+    primitive_timeout: Duration,
+) -> Result<bool, AttachmentError> {
+    if !stamp.upgrade().is_some_and(|s| s.is_live()) {
+        return Err(AttachmentError::InvalidOrigin);
+    }
+    let duration = hard_deadline
+        .checked_duration_since(Instant::now())
+        .ok_or(AttachmentError::Resource)?
+        .min(primitive_timeout);
+    let lower = primitives
+        .string(StringPrimitive::Lowercase, name, duration)
+        .await
+        .map_err(primitive_error)?
+        .ok_or(AttachmentError::Protocol)?;
+    let extension = primitives
+        .string(StringPrimitive::PosixExtname, &lower, duration)
+        .await
+        .map_err(primitive_error)?
+        .ok_or(AttachmentError::Protocol)?;
+    Ok(compiled.is_archive(&extension))
+}
+
+fn check_observation(
+    observation: &RawArchiveObservation,
+    context: &mut ArchiveContext,
+    stamp: &Weak<SubmissionStamp>,
+    hard_deadline: Instant,
+) -> Result<bool, AttachmentError> {
+    if !stamp.upgrade().is_some_and(|s| s.is_live()) {
+        return Err(AttachmentError::InvalidOrigin);
+    }
+    if Instant::now() >= hard_deadline {
+        return Err(AttachmentError::Resource);
+    }
+    if observation
+        .stderr
+        .windows(b"Incorrect passphrase".len())
+        .any(|part| part == b"Incorrect passphrase")
+    {
+        context.encrypted = true;
+    }
+    match observation.stop {
+        ArchiveStop::Exited => Ok(observation.exit_code == Some(0) && observation.signal.is_none()),
+        ArchiveStop::Deadline(ArchiveDeadline::Caller) => {
+            context.timeouted = true;
+            Ok(false)
+        }
+        ArchiveStop::Deadline(_) | ArchiveStop::TargetCap(_) => Err(AttachmentError::Resource),
+        ArchiveStop::Cancelled => Err(AttachmentError::InvalidState),
+        ArchiveStop::Spawn | ArchiveStop::Io => Err(AttachmentError::Unavailable),
+    }
+}
+
+struct TopLevelScanRequest {
+    part_id: PartId,
+    commands: ArchiveCommands,
+    file: ArchiveFileId,
+    filename: Vec<u16>,
+    primitives: AttachmentPrimitiveFactory,
+    compiled: CompiledPolicy,
+    caps: AttachmentHardCaps,
+    hard_deadline: Instant,
+    source_deadline: Instant,
+    stamp: Weak<SubmissionStamp>,
+    #[cfg(all(test, target_os = "linux"))]
+    barriers: Arc<ScanBarriers>,
+}
+
+async fn scan_archive_task(req: TopLevelScanRequest) -> TopLevelScanOutcome {
+    let TopLevelScanRequest {
+        part_id,
+        commands,
+        file,
+        filename,
+        primitives,
+        compiled,
+        caps,
+        hard_deadline,
+        source_deadline,
+        stamp,
+        #[cfg(all(test, target_os = "linux"))]
+        barriers,
+    } = req;
+    let mut context = ArchiveContext::default();
+    let mut groups: Vec<GroupNode> = Vec::new();
+    let mut join_set: tokio::task::JoinSet<ScanEvent> = tokio::task::JoinSet::new();
+
+    let check_live = || -> Result<(), AttachmentError> {
+        if !stamp.upgrade().is_some_and(|s| s.is_live()) {
             return Err(AttachmentError::InvalidOrigin);
         }
-        if Instant::now() >= self.hard_deadline {
+        if Instant::now() >= hard_deadline {
             return Err(AttachmentError::Resource);
         }
         Ok(())
+    };
+    if let Err(e) = check_live() {
+        return TopLevelScanOutcome {
+            part_id,
+            context,
+            items: Vec::new(),
+            result: Err(e),
+        };
     }
-    fn duration(&self) -> Result<Duration, AttachmentError> {
-        self.live()?;
-        Ok(self
-            .hard_deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(AttachmentError::Resource)?
-            .min(self.caps.primitive_timeout))
+
+    groups.push(GroupNode {
+        parent_id: None,
+        file: file.clone(),
+        prefix: filename.clone(),
+        depth: 0,
+        items: Vec::new(),
+        pending_children: 0,
+        listed: false,
+    });
+
+    {
+        let cmd = commands.clone();
+        #[cfg(all(test, target_os = "linux"))]
+        let control = barriers.get_list_control(&filename);
+        join_set.spawn(async move {
+            #[cfg(all(test, target_os = "linux"))]
+            let res = cmd
+                .test_list_with_control(&file, source_deadline, control)
+                .await;
+            #[cfg(not(all(test, target_os = "linux")))]
+            let res = cmd.list(&file, source_deadline).await;
+            ScanEvent::ListDone {
+                group_id: 0,
+                result: res,
+            }
+        });
     }
-    fn observation(
-        &mut self,
-        observation: &RawArchiveObservation,
-    ) -> Result<bool, AttachmentError> {
-        self.live()?;
-        if observation
-            .stderr
-            .windows(b"Incorrect passphrase".len())
-            .any(|part| part == b"Incorrect passphrase")
-        {
-            self.context.encrypted = true;
+
+    let mut final_items = Vec::new();
+    let mut root_done = false;
+
+    while let Some(join_result) = join_set.join_next().await {
+        if let Err(e) = check_live() {
+            join_set.shutdown().await;
+            return TopLevelScanOutcome {
+                part_id,
+                context,
+                items: Vec::new(),
+                result: Err(e),
+            };
         }
-        match observation.stop {
-            ArchiveStop::Exited => {
-                Ok(observation.exit_code == Some(0) && observation.signal.is_none())
-            }
-            ArchiveStop::Deadline(ArchiveDeadline::Caller) => {
-                self.context.timeouted = true;
-                Ok(false)
-            }
-            ArchiveStop::Deadline(_) | ArchiveStop::TargetCap(_) => Err(AttachmentError::Resource),
-            ArchiveStop::Cancelled => Err(AttachmentError::InvalidState),
-            ArchiveStop::Spawn | ArchiveStop::Io => Err(AttachmentError::Unavailable),
+        if Instant::now() >= source_deadline {
+            context.timeouted = true;
         }
+
+        let event = match join_result {
+            Ok(ev) => ev,
+            Err(_) => {
+                join_set.shutdown().await;
+                return TopLevelScanOutcome {
+                    part_id,
+                    context,
+                    items: Vec::new(),
+                    result: Err(AttachmentError::Resource),
+                };
+            }
+        };
+
+        match event {
+            ScanEvent::ListDone { group_id, result } => {
+                let observation = match result {
+                    Ok(obs) => obs,
+                    Err(err) => {
+                        join_set.shutdown().await;
+                        return TopLevelScanOutcome {
+                            part_id,
+                            context,
+                            items: Vec::new(),
+                            result: Err(archive_error(err)),
+                        };
+                    }
+                };
+                let successful =
+                    match check_observation(&observation, &mut context, &stamp, hard_deadline) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            join_set.shutdown().await;
+                            return TopLevelScanOutcome {
+                                part_id,
+                                context,
+                                items: Vec::new(),
+                                result: Err(e),
+                            };
+                        }
+                    };
+                let files = if successful {
+                    match archive_lines(&observation.stdout, caps.max_archive_files) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            join_set.shutdown().await;
+                            return TopLevelScanOutcome {
+                                part_id,
+                                context,
+                                items: Vec::new(),
+                                result: Err(e),
+                            };
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                let new_total = match context.total_entries.checked_add(files.len()) {
+                    Some(t) => t,
+                    None => {
+                        join_set.shutdown().await;
+                        return TopLevelScanOutcome {
+                            part_id,
+                            context,
+                            items: Vec::new(),
+                            result: Err(AttachmentError::Resource),
+                        };
+                    }
+                };
+                context.total_entries = new_total;
+                if context.total_entries as f64 > compiled.policy.max_total_entries as f64 {
+                    context.entries_exceeded = true;
+                }
+
+                groups[group_id].listed = true;
+
+                if !context.entries_exceeded && !context.timeouted && !context.bytes_exceeded {
+                    let group_prefix = groups[group_id].prefix.clone();
+                    let group_depth = groups[group_id].depth;
+                    let parent_file = groups[group_id].file.clone();
+
+                    for name in files {
+                        let is_archive = match check_is_archive(
+                            &primitives,
+                            &compiled,
+                            &name,
+                            hard_deadline,
+                            &stamp,
+                            caps.primitive_timeout,
+                        )
+                        .await
+                        {
+                            Ok(isa) => isa,
+                            Err(e) => {
+                                join_set.shutdown().await;
+                                return TopLevelScanOutcome {
+                                    part_id,
+                                    context,
+                                    items: Vec::new(),
+                                    result: Err(e),
+                                };
+                            }
+                        };
+
+                        if !is_archive {
+                            let full = match joined(&group_prefix, &name, caps.max_note_units) {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    join_set.shutdown().await;
+                                    return TopLevelScanOutcome {
+                                        part_id,
+                                        context,
+                                        items: Vec::new(),
+                                        result: Err(e),
+                                    };
+                                }
+                            };
+                            groups[group_id].items.push(full);
+                        } else {
+                            if group_depth as i64 >= compiled.policy.max_depth {
+                                context.depth_exceeded = true;
+                                continue;
+                            }
+                            if group_depth >= caps.max_archive_depth {
+                                join_set.shutdown().await;
+                                return TopLevelScanOutcome {
+                                    part_id,
+                                    context,
+                                    items: Vec::new(),
+                                    result: Err(AttachmentError::Resource),
+                                };
+                            }
+                            let full = match joined(&group_prefix, &name, caps.max_note_units) {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    join_set.shutdown().await;
+                                    return TopLevelScanOutcome {
+                                        part_id,
+                                        context,
+                                        items: Vec::new(),
+                                        result: Err(e),
+                                    };
+                                }
+                            };
+                            let child_id = groups.len();
+                            groups[group_id].pending_children += 1;
+                            groups.push(GroupNode {
+                                parent_id: Some(group_id),
+                                file: parent_file.clone(),
+                                prefix: full.clone(),
+                                depth: group_depth + 1,
+                                items: vec![full],
+                                pending_children: 0,
+                                listed: false,
+                            });
+
+                            let cmd = commands.clone();
+                            let member_name = name.clone();
+                            let pf = parent_file.clone();
+                            #[cfg(all(test, target_os = "linux"))]
+                            let control = barriers.get_extract_control(&member_name);
+                            join_set.spawn(async move {
+                                #[cfg(all(test, target_os = "linux"))]
+                                let res = cmd
+                                    .test_extract_with_control(
+                                        &pf,
+                                        &member_name,
+                                        source_deadline,
+                                        control,
+                                    )
+                                    .await;
+                                #[cfg(not(all(test, target_os = "linux")))]
+                                let res = cmd.extract(&pf, &member_name, source_deadline).await;
+                                ScanEvent::ExtractDone {
+                                    group_id: child_id,
+                                    result: res,
+                                }
+                            });
+                        }
+                    }
+                }
+
+                if let Some(root) = complete_group(group_id, &mut groups) {
+                    final_items = std::mem::take(&mut groups[root].items);
+                    root_done = true;
+                    break;
+                }
+            }
+
+            ScanEvent::ExtractDone { group_id, result } => {
+                let extracted = match result {
+                    Ok(ext) => ext,
+                    Err(err) => {
+                        join_set.shutdown().await;
+                        return TopLevelScanOutcome {
+                            part_id,
+                            context,
+                            items: Vec::new(),
+                            result: Err(archive_error(err)),
+                        };
+                    }
+                };
+                let successful = match check_observation(
+                    &extracted.observation,
+                    &mut context,
+                    &stamp,
+                    hard_deadline,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        join_set.shutdown().await;
+                        return TopLevelScanOutcome {
+                            part_id,
+                            context,
+                            items: Vec::new(),
+                            result: Err(e),
+                        };
+                    }
+                };
+
+                let new_bytes = match context
+                    .total_bytes
+                    .checked_add(extracted.observation.output_bytes)
+                {
+                    Some(b) => b,
+                    None => {
+                        join_set.shutdown().await;
+                        return TopLevelScanOutcome {
+                            part_id,
+                            context,
+                            items: Vec::new(),
+                            result: Err(AttachmentError::Resource),
+                        };
+                    }
+                };
+                context.total_bytes = new_bytes;
+                if context.total_bytes as f64 > compiled.policy.max_total_bytes as f64 {
+                    context.bytes_exceeded = true;
+                }
+
+                let can_recurse = successful
+                    && !context.bytes_exceeded
+                    && !context.timeouted
+                    && !context.entries_exceeded;
+                let depth = groups[group_id].depth;
+
+                if can_recurse {
+                    if (depth as i64) < compiled.policy.max_depth && depth < caps.max_archive_depth
+                    {
+                        groups[group_id].file = extracted.file.clone();
+                        let cmd = commands.clone();
+                        let ext_file = extracted.file.clone();
+                        #[cfg(all(test, target_os = "linux"))]
+                        let control = barriers.get_list_control(&groups[group_id].prefix);
+                        join_set.spawn(async move {
+                            #[cfg(all(test, target_os = "linux"))]
+                            let res = cmd
+                                .test_list_with_control(&ext_file, source_deadline, control)
+                                .await;
+                            #[cfg(not(all(test, target_os = "linux")))]
+                            let res = cmd.list(&ext_file, source_deadline).await;
+                            ScanEvent::ListDone {
+                                group_id,
+                                result: res,
+                            }
+                        });
+                    } else {
+                        if depth as i64 >= compiled.policy.max_depth {
+                            context.depth_exceeded = true;
+                        }
+                        groups[group_id].listed = true;
+                        if let Some(root) = complete_group(group_id, &mut groups) {
+                            final_items = std::mem::take(&mut groups[root].items);
+                            root_done = true;
+                            break;
+                        }
+                    }
+                } else {
+                    groups[group_id].listed = true;
+                    if let Some(root) = complete_group(group_id, &mut groups) {
+                        final_items = std::mem::take(&mut groups[root].items);
+                        root_done = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !root_done && !groups.is_empty() {
+        final_items = std::mem::take(&mut groups[0].items);
+    }
+    join_set.shutdown().await;
+
+    TopLevelScanOutcome {
+        part_id,
+        context,
+        items: final_items,
+        result: Ok(()),
     }
 }
 fn archive_lines(bytes: &[u8], cap: usize) -> Result<Vec<Vec<u16>>, AttachmentError> {

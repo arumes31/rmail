@@ -24,6 +24,13 @@ use zeroize::Zeroizing;
 const CHUNK: usize = 65_536;
 const VERSION: &[u8] = b"bsdtar 3.6.2 - libarchive 3.6.2";
 static GLOBAL_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static GLOBAL_CHILD_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn global_child_slots() -> Arc<Semaphore> {
+    GLOBAL_CHILD_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(4)))
+        .clone()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArchiveError {
@@ -65,6 +72,8 @@ pub struct ArchiveHardCaps {
     pub temp_bytes: u64,
     pub temp_files: usize,
     pub commands: usize,
+    pub max_inflight_commands: usize,
+    pub max_pending_commands: usize,
     pub stdout_bytes: usize,
     pub stderr_bytes: usize,
     pub member_units: usize,
@@ -79,6 +88,9 @@ impl ArchiveHardCaps {
             || self.temp_bytes > 268_435_456
             || !(1..=4096).contains(&self.temp_files)
             || !(1..=65_536).contains(&self.commands)
+            || !(1..=32).contains(&self.max_inflight_commands)
+            || !(1..=128).contains(&self.max_pending_commands)
+            || self.max_inflight_commands > self.commands
             || !(1..=4_194_304).contains(&self.stdout_bytes)
             || !(1..=65_536).contains(&self.stderr_bytes)
             || !(1..=8192).contains(&self.member_units)
@@ -143,6 +155,16 @@ pub(crate) struct ArchiveFileId {
     run: Arc<()>,
     index: usize,
 }
+
+#[cfg(test)]
+impl ArchiveFileId {
+    pub(crate) fn test_new(index: usize) -> Self {
+        Self {
+            run: Arc::new(()),
+            index,
+        }
+    }
+}
 pub(crate) struct ExtractedArchive {
     pub(crate) file: ArchiveFileId,
     pub(crate) observation: RawArchiveObservation,
@@ -158,6 +180,7 @@ struct Factory {
     done: watch::Receiver<Option<Result<(), ArchiveError>>>,
     slots: Arc<Semaphore>,
     member_units: usize,
+    max_pending_commands: usize,
     #[cfg(all(test, target_os = "linux"))]
     startup_barrier: std::sync::Mutex<Option<Arc<StartupBarrier>>>,
 }
@@ -170,7 +193,8 @@ struct Open {
     permit: OwnedSemaphorePermit,
     global: OwnedSemaphorePermit,
     run: Arc<()>,
-    commands: mpsc::Receiver<Request>,
+    upload_requests: mpsc::Receiver<RunRequest>,
+    command_requests: mpsc::Receiver<CommandRequest>,
     cancel: watch::Receiver<bool>,
     cancel_sender: watch::Sender<bool>,
     done: watch::Sender<Option<Result<(), ArchiveError>>>,
@@ -180,17 +204,25 @@ struct Open {
 }
 pub(crate) struct ArchiveRun {
     run: Arc<()>,
-    requests: mpsc::Sender<Request>,
+    upload_requests: mpsc::Sender<RunRequest>,
+    command_requests: mpsc::Sender<CommandRequest>,
     cancel: watch::Sender<bool>,
     done: watch::Receiver<Option<Result<(), ArchiveError>>>,
     member_units: usize,
     started: Option<oneshot::Receiver<Result<(), ArchiveError>>>,
     startup: Option<Result<(), ArchiveError>>,
+    sealed: bool,
 }
 impl Drop for ArchiveRun {
     fn drop(&mut self) {
         self.cancel.send_replace(true);
     }
+}
+#[derive(Clone)]
+pub(crate) struct ArchiveCommands {
+    run: Arc<()>,
+    requests: mpsc::Sender<CommandRequest>,
+    member_units: usize,
 }
 struct Pending(watch::Sender<bool>, bool);
 impl Drop for Pending {
@@ -202,19 +234,19 @@ impl Drop for Pending {
 }
 type Reply<T> = oneshot::Sender<Result<T, ArchiveError>>;
 #[derive(Default)]
-struct ProcessControl {
+pub(crate) struct ProcessControl {
     #[cfg(all(test, target_os = "linux"))]
-    spawned: Option<Arc<SpawnBarrier>>,
+    pub(crate) spawned: Option<Arc<SpawnBarrier>>,
 }
 #[cfg(all(test, target_os = "linux"))]
 #[derive(Default)]
-struct SpawnBarrier {
-    started: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    pid: std::sync::atomic::AtomicU32,
-    hold_cleanup: std::sync::atomic::AtomicBool,
-    cleanup_started: tokio::sync::Notify,
-    cleanup_release: tokio::sync::Notify,
+pub(crate) struct SpawnBarrier {
+    pub(crate) started: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+    pub(crate) pid: std::sync::atomic::AtomicU32,
+    pub(crate) hold_cleanup: std::sync::atomic::AtomicBool,
+    pub(crate) cleanup_started: tokio::sync::Notify,
+    pub(crate) cleanup_release: tokio::sync::Notify,
 }
 #[cfg(all(test, target_os = "linux"))]
 #[derive(Default)]
@@ -224,11 +256,26 @@ pub(crate) struct StartupBarrier {
     pub(crate) cleanup_started: tokio::sync::Notify,
     pub(crate) cleanup_release: tokio::sync::Notify,
 }
-enum Request {
+enum RunRequest {
     Append(Zeroizing<Vec<u8>>, Reply<()>),
     Finish(Reply<ArchiveFileId>),
-    List(usize, Instant, ProcessControl, Reply<RawArchiveObservation>),
-    Extract(usize, String, Instant, Reply<ExtractedArchive>),
+}
+enum CommandRequest {
+    List {
+        file_index: usize,
+        deadline: Instant,
+        control: ProcessControl,
+        cancel: oneshot::Receiver<()>,
+        reply: Reply<RawArchiveObservation>,
+    },
+    Extract {
+        file_index: usize,
+        member: String,
+        deadline: Instant,
+        control: ProcessControl,
+        cancel: oneshot::Receiver<()>,
+        reply: Reply<ExtractedArchive>,
+    },
 }
 
 impl VerifiedBsdtar {
@@ -271,22 +318,27 @@ impl VerifiedBsdtar {
             command_timeout: Duration::from_secs(5),
             ..caps
         };
+        let child_slot = global_child_slots()
+            .try_acquire_owned()
+            .map_err(|_| ArchiveError::Busy)?;
         tokio::spawn(async move {
             let _slot = global;
+            let _child = child_slot;
             let mut output = None;
             let mut factory_cancel = cancellation.clone();
-            let observed = process(ProcessRequest {
+            let (_dummy_tx, mut dummy_rx) = oneshot::channel();
+            let (observed, _) = process(ProcessRequest {
                 launch: &probe_launch,
                 args: vec!["--version".into()],
                 cwd: &probe_launch.root,
                 output: &mut output,
-                temp_remaining: 0,
+                budget: None,
                 caps: probe_caps,
                 deadline: Instant::now() + probe_caps.command_timeout,
                 deadline_kind: ArchiveDeadline::TargetCommand,
                 cancel: &mut cancellation,
                 factory_cancel: &mut factory_cancel,
-                reply: &reply,
+                command_cancel: &mut dummy_rx,
                 control: ProcessControl::default(),
             })
             .await;
@@ -311,6 +363,7 @@ impl VerifiedBsdtar {
                 done,
                 slots: Arc::new(Semaphore::new(caps.runs)),
                 member_units: caps.member_units,
+                max_pending_commands: caps.max_pending_commands,
                 #[cfg(all(test, target_os = "linux"))]
                 startup_barrier: std::sync::Mutex::new(None),
             }),
@@ -340,7 +393,8 @@ impl VerifiedBsdtar {
             .try_acquire_owned()
             .map_err(|_| ArchiveError::Busy)?;
         let global = global_slot()?;
-        let (requests, commands) = mpsc::channel(1);
+        let (upload_requests, upload_rx) = mpsc::channel(1);
+        let (command_requests, command_rx) = mpsc::channel(self.inner.max_pending_commands);
         let (cancel, cancellation) = watch::channel(false);
         let (completed, done) = watch::channel(None);
         let run = Arc::new(());
@@ -358,7 +412,8 @@ impl VerifiedBsdtar {
                 permit,
                 global,
                 run: run.clone(),
-                commands,
+                upload_requests: upload_rx,
+                command_requests: command_rx,
                 cancel: cancellation,
                 cancel_sender: cancel.clone(),
                 done: completed,
@@ -372,12 +427,14 @@ impl VerifiedBsdtar {
             })?;
         Ok(ArchiveRun {
             run,
-            requests,
+            upload_requests,
+            command_requests,
             cancel,
             done,
             member_units: self.inner.member_units,
             started: Some(rx),
             startup: None,
+            sealed: false,
         })
     }
 
@@ -434,64 +491,101 @@ impl ArchiveRun {
             Ok(())
         }
     }
-    async fn request<T>(
-        &mut self,
-        make: impl FnOnce(Reply<T>) -> Request,
-    ) -> Result<T, ArchiveError> {
+    pub(crate) async fn append(&mut self, bytes: Vec<u8>) -> Result<(), ArchiveError> {
         self.check_open()?;
+        if self.sealed {
+            return Err(ArchiveError::InvalidInput);
+        }
+        if bytes.len() > CHUNK {
+            return Err(ArchiveError::Resource);
+        }
         let mut pending = Pending(self.cancel.clone(), false);
         let (tx, rx) = oneshot::channel();
-        self.requests
-            .send(make(tx))
+        self.upload_requests
+            .send(RunRequest::Append(Zeroizing::new(bytes), tx))
             .await
             .map_err(|_| ArchiveError::Closed)?;
         let result = rx.await.map_err(|_| ArchiveError::Closed)?;
         pending.1 = true;
         result
     }
-    pub(crate) async fn append(&mut self, bytes: Vec<u8>) -> Result<(), ArchiveError> {
-        self.check_open()?;
-        if bytes.len() > CHUNK {
-            return Err(ArchiveError::Resource);
-        }
-        self.request(|reply| Request::Append(Zeroizing::new(bytes), reply))
-            .await
-    }
     pub(crate) async fn finish_upload(&mut self) -> Result<ArchiveFileId, ArchiveError> {
-        self.request(Request::Finish).await
-    }
-    fn file(&self, id: &ArchiveFileId) -> Result<usize, ArchiveError> {
         self.check_open()?;
-        if !Arc::ptr_eq(&self.run, &id.run) {
+        if self.sealed {
             return Err(ArchiveError::InvalidInput);
         }
-        Ok(id.index)
+        let mut pending = Pending(self.cancel.clone(), false);
+        let (tx, rx) = oneshot::channel();
+        self.upload_requests
+            .send(RunRequest::Finish(tx))
+            .await
+            .map_err(|_| ArchiveError::Closed)?;
+        let result = rx.await.map_err(|_| ArchiveError::Closed)?;
+        pending.1 = true;
+        if result.is_ok() {
+            self.sealed = true;
+        }
+        result
     }
+    pub(crate) fn commands(&self) -> Result<ArchiveCommands, ArchiveError> {
+        self.check_open()?;
+        if !self.sealed {
+            return Err(ArchiveError::InvalidInput);
+        }
+        Ok(ArchiveCommands {
+            run: self.run.clone(),
+            requests: self.command_requests.clone(),
+            member_units: self.member_units,
+        })
+    }
+    #[allow(dead_code)]
     pub(crate) async fn list(
         &mut self,
         id: &ArchiveFileId,
         deadline: Instant,
     ) -> Result<RawArchiveObservation, ArchiveError> {
-        let index = self.file(id)?;
-        self.request(|reply| Request::List(index, deadline, ProcessControl::default(), reply))
-            .await
+        self.commands()?.list(id, deadline).await
     }
+    #[allow(dead_code)]
     pub(crate) async fn extract(
         &mut self,
         id: &ArchiveFileId,
         member: &[u16],
         deadline: Instant,
     ) -> Result<ExtractedArchive, ArchiveError> {
-        let index = self.file(id)?;
-        if member.len() > self.member_units {
-            return Err(ArchiveError::Resource);
+        self.commands()?.extract(id, member, deadline).await
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_request_list(
+        &mut self,
+        file: &ArchiveFileId,
+        deadline: Instant,
+        control: ProcessControl,
+    ) -> impl std::future::Future<Output = Result<RawArchiveObservation, ArchiveError>> {
+        let commands = self.commands();
+        async move {
+            let commands = commands?;
+            commands
+                .test_list_with_control(file, deadline, control)
+                .await
         }
-        let member = String::from_utf16_lossy(member);
-        if member.contains('\0') {
-            return Err(ArchiveError::InvalidInput);
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_request_extract(
+        &mut self,
+        file: &ArchiveFileId,
+        member: &[u16],
+        deadline: Instant,
+        control: ProcessControl,
+    ) -> impl std::future::Future<Output = Result<ExtractedArchive, ArchiveError>> {
+        let commands = self.commands();
+        let member = member.to_vec();
+        async move {
+            let commands = commands?;
+            commands
+                .test_extract_with_control(file, &member, deadline, control)
+                .await
         }
-        self.request(|reply| Request::Extract(index, member, deadline, reply))
-            .await
     }
     pub(crate) async fn close(&mut self) -> Result<(), ArchiveError> {
         self.cancel.send_replace(true);
@@ -508,6 +602,122 @@ impl ArchiveRun {
         })
         .await
         .map_err(|_| ArchiveError::CleanupUnknown)?
+    }
+}
+
+impl ArchiveCommands {
+    fn check_file(&self, file: &ArchiveFileId) -> Result<(), ArchiveError> {
+        if !Arc::ptr_eq(&self.run, &file.run) {
+            Err(ArchiveError::InvalidInput)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) async fn list(
+        &self,
+        file: &ArchiveFileId,
+        deadline: Instant,
+    ) -> Result<RawArchiveObservation, ArchiveError> {
+        self.test_list_internal(file, deadline, ProcessControl::default())
+            .await
+    }
+
+    pub(crate) async fn extract(
+        &self,
+        file: &ArchiveFileId,
+        member: &[u16],
+        deadline: Instant,
+    ) -> Result<ExtractedArchive, ArchiveError> {
+        self.test_extract_internal(file, member, deadline, ProcessControl::default())
+            .await
+    }
+
+    async fn test_extract_internal(
+        &self,
+        file: &ArchiveFileId,
+        member: &[u16],
+        deadline: Instant,
+        control: ProcessControl,
+    ) -> Result<ExtractedArchive, ArchiveError> {
+        self.check_file(file)?;
+        if member.len() > self.member_units {
+            return Err(ArchiveError::Resource);
+        }
+        let member = String::from_utf16_lossy(member);
+        if member.contains('\0') {
+            return Err(ArchiveError::InvalidInput);
+        }
+        let permit = match self.requests.try_reserve() {
+            Ok(p) => p,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return Err(ArchiveError::Busy),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return Err(ArchiveError::Closed);
+            }
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        permit.send(CommandRequest::Extract {
+            file_index: file.index,
+            member,
+            deadline,
+            control,
+            cancel: cancel_rx,
+            reply: reply_tx,
+        });
+        let result = reply_rx.await.map_err(|_| ArchiveError::Closed)?;
+        drop(cancel_tx);
+        result
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn test_extract_with_control(
+        &self,
+        file: &ArchiveFileId,
+        member: &[u16],
+        deadline: Instant,
+        control: ProcessControl,
+    ) -> Result<ExtractedArchive, ArchiveError> {
+        self.test_extract_internal(file, member, deadline, control)
+            .await
+    }
+
+    async fn test_list_internal(
+        &self,
+        file: &ArchiveFileId,
+        deadline: Instant,
+        control: ProcessControl,
+    ) -> Result<RawArchiveObservation, ArchiveError> {
+        self.check_file(file)?;
+        let permit = match self.requests.try_reserve() {
+            Ok(p) => p,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return Err(ArchiveError::Busy),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return Err(ArchiveError::Closed);
+            }
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        permit.send(CommandRequest::List {
+            file_index: file.index,
+            deadline,
+            control,
+            cancel: cancel_rx,
+            reply: reply_tx,
+        });
+        let result = reply_rx.await.map_err(|_| ArchiveError::Closed)?;
+        drop(cancel_tx);
+        result
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn test_list_with_control(
+        &self,
+        file: &ArchiveFileId,
+        deadline: Instant,
+        control: ProcessControl,
+    ) -> Result<RawArchiveObservation, ArchiveError> {
+        self.test_list_internal(file, deadline, control).await
     }
 }
 
@@ -600,6 +810,96 @@ async fn seal(file: &mut StoredFile) -> Result<(), ArchiveError> {
     Ok(())
 }
 
+struct RunBudget {
+    stored_bytes: u64,
+    reserved_write_bytes: u64,
+    temp_bytes_cap: u64,
+    temp_files: usize,
+    temp_files_cap: usize,
+}
+
+impl RunBudget {
+    fn new(temp_bytes_cap: u64, temp_files_cap: usize) -> Self {
+        Self {
+            stored_bytes: 0,
+            reserved_write_bytes: 0,
+            temp_bytes_cap,
+            temp_files: 1,
+            temp_files_cap,
+        }
+    }
+
+    fn reserve_file(&mut self) -> Result<(), ArchiveError> {
+        if self.temp_files >= self.temp_files_cap {
+            return Err(ArchiveError::Resource);
+        }
+        self.temp_files += 1;
+        Ok(())
+    }
+
+    fn reserve_write(&mut self, requested: usize) -> Result<usize, ArchiveCap> {
+        let total = self.stored_bytes.saturating_add(self.reserved_write_bytes);
+        if total >= self.temp_bytes_cap {
+            return Err(ArchiveCap::TempBytes);
+        }
+        let remaining = (self.temp_bytes_cap - total) as usize;
+        let grant = requested.min(remaining);
+        if grant == 0 {
+            return Err(ArchiveCap::TempBytes);
+        }
+        self.reserved_write_bytes += grant as u64;
+        Ok(grant)
+    }
+
+    fn commit_chunk(&mut self, reserved: usize, written: usize) {
+        self.reserved_write_bytes = self.reserved_write_bytes.saturating_sub(reserved as u64);
+        self.stored_bytes = self.stored_bytes.saturating_add(written as u64);
+    }
+
+    fn release_chunk_reservation(&mut self, reserved: usize) {
+        self.reserved_write_bytes = self.reserved_write_bytes.saturating_sub(reserved as u64);
+    }
+
+    fn release_file(&mut self, bytes: u64, retain_charge: bool) {
+        if !retain_charge {
+            self.stored_bytes = self.stored_bytes.saturating_sub(bytes);
+            self.temp_files = self.temp_files.saturating_sub(1);
+        }
+    }
+}
+
+#[allow(dead_code)]
+enum FileEntry {
+    Writing(PathBuf),
+    Sealed { path: TempPath, bytes: u64 },
+    Tombstone,
+}
+
+impl FileEntry {
+    fn sealed_path(&self) -> Result<&Path, ArchiveError> {
+        match self {
+            Self::Sealed { path, .. } => Ok(path.as_ref()),
+            _ => Err(ArchiveError::InvalidInput),
+        }
+    }
+}
+
+enum CommandOutcome {
+    List {
+        observation: RawArchiveObservation,
+        reply: Reply<RawArchiveObservation>,
+        was_command_cancel: bool,
+    },
+    Extract {
+        output_index: usize,
+        target_file: StoredFile,
+        observation: RawArchiveObservation,
+        result: Result<(), ArchiveError>,
+        reply: Reply<ExtractedArchive>,
+        was_command_cancel: bool,
+    },
+}
+
 async fn worker(
     launch: BsdtarLaunch,
     temp_root: PathBuf,
@@ -628,9 +928,9 @@ async fn worker(
         barrier.entered.notify_one();
         tokio::select! {
             biased;
-            _=open.cancel.changed()=>{},
-            _=factory_cancel.changed()=>{},
-            ()=barrier.release.notified()=>{},
+            _ = open.cancel.changed() => {},
+            _ = factory_cancel.changed() => {},
+            () = barrier.release.notified() => {},
         }
         if *open.cancel.borrow() || *factory_cancel.borrow() {
             barrier.cleanup_started.notify_one();
@@ -641,8 +941,8 @@ async fn worker(
         }
     }
     let first = temporary(directory.path());
-    let mut files = match first {
-        Ok(first) => vec![first],
+    let mut first_file = match first {
+        Ok(first) => first,
         Err(error) => {
             cleanup(directory).await;
             let _ = open.started.send(Err(error));
@@ -650,27 +950,29 @@ async fn worker(
         }
     };
     let end = Instant::now() + caps.run_timeout;
-    let mut total = 0u64;
-    let mut commands = 0usize;
-    let mut sealed = false;
-    #[cfg(all(test, target_os = "linux"))]
-    let mut cleanup_barrier: Option<Arc<SpawnBarrier>> = None;
     let _ = open.started.send(Ok(()));
+
+    // Phase 1: Upload (Append & Finish)
+    let mut upload_total = 0u64;
+    let mut upload_sealed = false;
     loop {
         if *open.cancel.borrow() || *factory_cancel.borrow() {
             break;
         }
         let request = tokio::select! {
             biased;
-            _=open.cancel.changed()=>break,
-            _=factory_cancel.changed()=>break,
-            _=tokio::time::sleep_until(end)=>break,
-            request=open.commands.recv()=>match request {Some(request)=>request,None=>break},
+            _ = open.cancel.changed() => break,
+            _ = factory_cancel.changed() => break,
+            _ = tokio::time::sleep_until(end) => break,
+            request = open.upload_requests.recv() => match request {
+                Some(r) => r,
+                None => break,
+            },
         };
         match request {
-            Request::Append(bytes, reply) => {
-                let next = total.checked_add(bytes.len() as u64);
-                if sealed {
+            RunRequest::Append(bytes, reply) => {
+                let next = upload_total.checked_add(bytes.len() as u64);
+                if upload_sealed {
                     let _ = reply.send(Err(ArchiveError::InvalidInput));
                     continue;
                 }
@@ -678,20 +980,20 @@ async fn worker(
                     let _ = reply.send(Err(ArchiveError::Resource));
                     continue;
                 }
-                let Some(write) = files[0].output.as_mut() else {
+                let Some(write) = first_file.output.as_mut() else {
                     let _ = reply.send(Err(ArchiveError::Closed));
                     break;
                 };
                 let result = tokio::select! {
                     biased;
-                    _=open.cancel.changed()=>Err(ArchiveError::Closed),
-                    _=factory_cancel.changed()=>Err(ArchiveError::Closed),
-                    _=tokio::time::sleep_until(end)=>Err(ArchiveError::Resource),
-                    result=write.write_all(&bytes)=>result.map_err(|_|ArchiveError::Io),
+                    _ = open.cancel.changed() => Err(ArchiveError::Closed),
+                    _ = factory_cancel.changed() => Err(ArchiveError::Closed),
+                    _ = tokio::time::sleep_until(end) => Err(ArchiveError::Resource),
+                    res = write.write_all(&bytes) => res.map_err(|_| ArchiveError::Io),
                 };
                 if result.is_ok() {
-                    total = next.unwrap_or(total);
-                    files[0].bytes = total;
+                    upload_total = next.unwrap_or(upload_total);
+                    first_file.bytes = upload_total;
                 }
                 let terminal = result.is_err();
                 if terminal {
@@ -702,147 +1004,318 @@ async fn worker(
                     break;
                 }
             }
-            Request::Finish(reply) => {
-                let result = seal(&mut files[0]).await;
-                sealed = result.is_ok();
-                let _ = reply.send(result.map(|()| ArchiveFileId {
-                    run: open.run.clone(),
-                    index: 0,
-                }));
-                if !sealed {
-                    break;
-                }
-            }
-            Request::List(index, deadline, control, reply) => {
-                #[cfg(all(test, target_os = "linux"))]
-                if let Some(barrier) = &control.spawned
-                    && barrier
-                        .hold_cleanup
-                        .load(std::sync::atomic::Ordering::Acquire)
-                {
-                    cleanup_barrier = Some(barrier.clone());
-                }
-                if !sealed || index >= files.len() {
-                    let _ = reply.send(Err(ArchiveError::InvalidInput));
-                    continue;
-                }
-                if commands >= caps.commands {
-                    let _ = reply.send(Err(ArchiveError::Resource));
-                    continue;
-                }
-                commands += 1;
-                let args = vec![
-                    "-tf".into(),
-                    files[index].path.to_path_buf().into_os_string(),
-                    "--passphrase".into(),
-                    "deliberately_invalid".into(),
-                ];
-                let (deadline, deadline_kind) =
-                    process_deadline(deadline, end, caps.command_timeout);
-                let observed = process(ProcessRequest {
-                    launch: &launch,
-                    args,
-                    cwd: directory.path(),
-                    output: &mut None,
-                    temp_remaining: 0,
-                    caps,
-                    deadline,
-                    deadline_kind,
-                    cancel: &mut open.cancel,
-                    factory_cancel: &mut factory_cancel,
-                    reply: &reply,
-                    control,
-                })
-                .await;
-                let terminal = observed.stop != ArchiveStop::Exited;
-                if terminal {
+            RunRequest::Finish(reply) => {
+                let seal_res = seal(&mut first_file).await;
+                if seal_res.is_err() {
+                    let _ = reply.send(Err(ArchiveError::Io));
                     open.cancel_sender.send_replace(true);
-                }
-                let _ = reply.send(Ok(observed));
-                if terminal {
                     break;
                 }
-            }
-            Request::Extract(index, member, deadline, reply) => {
-                if !sealed || index >= files.len() {
-                    let _ = reply.send(Err(ArchiveError::InvalidInput));
-                    continue;
-                }
-                if commands >= caps.commands
-                    || files.len() >= caps.temp_files
-                    || total >= caps.temp_bytes
-                {
-                    let _ = reply.send(Err(ArchiveError::Resource));
-                    continue;
-                }
-                let mut target = match temporary(directory.path()) {
-                    Ok(file) => file,
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        continue;
-                    }
-                };
-                commands += 1;
-                let args = vec![
-                    "-Oxf".into(),
-                    files[index].path.to_path_buf().into_os_string(),
-                    format!("--include={member}").into(),
-                    "--passphrase".into(),
-                    "deliberately_invalid".into(),
-                ];
-                let (deadline, deadline_kind) =
-                    process_deadline(deadline, end, caps.command_timeout);
-                let mut observed = process(ProcessRequest {
-                    launch: &launch,
-                    args,
-                    cwd: directory.path(),
-                    output: &mut target.output,
-                    temp_remaining: caps.temp_bytes - total,
-                    caps,
-                    deadline,
-                    deadline_kind,
-                    cancel: &mut open.cancel,
-                    factory_cancel: &mut factory_cancel,
-                    reply: &reply,
-                    control: ProcessControl::default(),
-                })
-                .await;
-                let result = seal(&mut target).await;
-                let result = match tokio::fs::metadata(&target.path).await {
-                    Ok(metadata) => {
-                        target.bytes = metadata.len();
-                        observed.output_bytes = target.bytes;
-                        result
+                match tokio::fs::metadata(&first_file.path).await {
+                    Ok(meta) => {
+                        first_file.bytes = meta.len();
+                        upload_total = meta.len();
+                        upload_sealed = true;
+                        let _ = reply.send(Ok(ArchiveFileId {
+                            run: open.run.clone(),
+                            index: 0,
+                        }));
+                        break;
                     }
                     Err(_) => {
-                        observed.stop = ArchiveStop::Io;
-                        Err(ArchiveError::Io)
+                        let _ = reply.send(Err(ArchiveError::Io));
+                        open.cancel_sender.send_replace(true);
+                        break;
                     }
-                };
-                let terminal = observed.stop != ArchiveStop::Exited || result.is_err();
-                if terminal {
-                    open.cancel_sender.send_replace(true);
-                }
-                total += target.bytes;
-                let index = files.len();
-                files.push(target);
-                let _ = reply.send(result.map(|()| ExtractedArchive {
-                    file: ArchiveFileId {
-                        run: open.run.clone(),
-                        index,
-                    },
-                    observation: observed,
-                }));
-                if terminal {
-                    break;
                 }
             }
         }
     }
-    open.cancel_sender.send_replace(true);
-    for file in &mut files {
-        let _ = seal(file).await;
+
+    if !upload_sealed {
+        open.cancel_sender.send_replace(true);
+        let _ = seal(&mut first_file).await;
+        cleanup(directory).await;
+        drop(_global);
+        drop(_permit);
+        return Ok(());
     }
+
+    // Phase 2: Concurrent Commands Coordinator
+    let mut files = vec![FileEntry::Sealed {
+        path: first_file.path,
+        bytes: upload_total,
+    }];
+    let budget = Arc::new(std::sync::Mutex::new(RunBudget::new(
+        caps.temp_bytes,
+        caps.temp_files,
+    )));
+    budget.lock().unwrap().stored_bytes = upload_total;
+
+    let mut inflight_commands = 0usize;
+    let mut total_commands = 0usize;
+    let mut join_set = JoinSet::<CommandOutcome>::new();
+    #[cfg(all(test, target_os = "linux"))]
+    let mut cleanup_barrier: Option<Arc<SpawnBarrier>> = None;
+
+    loop {
+        if *open.cancel.borrow() || *factory_cancel.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = open.cancel.changed() => break,
+            _ = factory_cancel.changed() => break,
+            _ = tokio::time::sleep_until(end) => break,
+            outcome = join_set.join_next(), if !join_set.is_empty() => {
+                if let Some(Ok(outcome)) = outcome {
+                    inflight_commands = inflight_commands.saturating_sub(1);
+                    match outcome {
+                        CommandOutcome::List { observation, reply, was_command_cancel } => {
+                            let terminal = observation.stop != ArchiveStop::Exited && !was_command_cancel;
+                            if terminal {
+                                open.cancel_sender.send_replace(true);
+                            }
+                            let _ = reply.send(Ok(observation));
+                            if terminal {
+                                break;
+                            }
+                        }
+                        CommandOutcome::Extract {
+                            output_index,
+                            target_file,
+                            observation,
+                            result,
+                            reply,
+                            was_command_cancel,
+                        } => {
+                            let success = result.is_ok() && observation.stop == ArchiveStop::Exited;
+                            if success {
+                                files[output_index] = FileEntry::Sealed {
+                                    path: target_file.path,
+                                    bytes: target_file.bytes,
+                                };
+                                let _ = reply.send(Ok(ExtractedArchive {
+                                    file: ArchiveFileId {
+                                        run: open.run.clone(),
+                                        index: output_index,
+                                    },
+                                    observation,
+                                }));
+                            } else {
+                                let removed = tokio::fs::remove_file(&target_file.path).await.is_ok();
+                                budget.lock().unwrap().release_file(target_file.bytes, !removed);
+                                files[output_index] = FileEntry::Tombstone;
+                                let terminal = observation.stop != ArchiveStop::Exited && !was_command_cancel;
+                                if terminal {
+                                    open.cancel_sender.send_replace(true);
+                                }
+                                let _ = reply.send(Err(result.err().unwrap_or(ArchiveError::Resource)));
+                                if terminal {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    inflight_commands = inflight_commands.saturating_sub(1);
+                }
+            }
+            request = open.command_requests.recv(), if inflight_commands < caps.max_inflight_commands => {
+                match request {
+                    Some(CommandRequest::List { file_index, deadline, control, mut cancel, reply }) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if file_index >= files.len() {
+                            let _ = reply.send(Err(ArchiveError::InvalidInput));
+                            continue;
+                        }
+                        let input_path = match files[file_index].sealed_path() {
+                            Ok(p) => p.to_path_buf(),
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                continue;
+                            }
+                        };
+                        if total_commands >= caps.commands {
+                            let _ = reply.send(Err(ArchiveError::Resource));
+                            continue;
+                        }
+                        #[cfg(all(test, target_os = "linux"))]
+                        if let Some(barrier) = &control.spawned
+                            && barrier.hold_cleanup.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            cleanup_barrier = Some(barrier.clone());
+                        }
+                        total_commands += 1;
+                        inflight_commands += 1;
+                        let launch_clone = launch.clone();
+                        let dir_path = directory.path().to_path_buf();
+                        let mut cancel_watch = open.cancel.clone();
+                        let mut factory_watch = factory_cancel.clone();
+                        join_set.spawn(async move {
+                            let (deadline, deadline_kind) = process_deadline(deadline, end, caps.command_timeout);
+                            let mut observation = RawArchiveObservation::empty(ArchiveStop::Exited);
+                            let child_permit = tokio::select! {
+                                biased;
+                                _ = cancel_watch.changed() => { observation.stop = ArchiveStop::Cancelled; return CommandOutcome::List { observation, reply, was_command_cancel: false }; }
+                                _ = factory_watch.changed() => { observation.stop = ArchiveStop::Cancelled; return CommandOutcome::List { observation, reply, was_command_cancel: false }; }
+                                _ = &mut cancel => { observation.stop = ArchiveStop::Cancelled; return CommandOutcome::List { observation, reply, was_command_cancel: true }; }
+                                _ = tokio::time::sleep_until(deadline) => { observation.stop = ArchiveStop::Deadline(deadline_kind); return CommandOutcome::List { observation, reply, was_command_cancel: false }; }
+                                permit = global_child_slots().acquire_owned() => match permit {
+                                    Ok(p) => p,
+                                    Err(_) => { observation.stop = ArchiveStop::Io; return CommandOutcome::List { observation, reply, was_command_cancel: false }; }
+                                },
+                            };
+                            let args = vec![
+                                "-tf".into(),
+                                input_path.into_os_string(),
+                                "--passphrase".into(),
+                                "deliberately_invalid".into(),
+                            ];
+                            let mut output = None;
+                            let (observed, was_command_cancel) = process(ProcessRequest {
+                                launch: &launch_clone,
+                                args,
+                                cwd: &dir_path,
+                                output: &mut output,
+                                budget: None,
+                                caps,
+                                deadline,
+                                deadline_kind,
+                                cancel: &mut cancel_watch,
+                                factory_cancel: &mut factory_watch,
+                                command_cancel: &mut cancel,
+                                control,
+                            }).await;
+                            drop(child_permit);
+                            CommandOutcome::List { observation: observed, reply, was_command_cancel }
+                        });
+                    }
+                    Some(CommandRequest::Extract {
+                        file_index,
+                        member,
+                        deadline,
+                        control,
+                        mut cancel,
+                        reply,
+                    }) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if file_index >= files.len() {
+                            let _ = reply.send(Err(ArchiveError::InvalidInput));
+                            continue;
+                        }
+                        let input_path = match files[file_index].sealed_path() {
+                            Ok(p) => p.to_path_buf(),
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                continue;
+                            }
+                        };
+                        if total_commands >= caps.commands {
+                            let _ = reply.send(Err(ArchiveError::Resource));
+                            continue;
+                        }
+                        if let Err(e) = budget.lock().unwrap().reserve_file() {
+                            let _ = reply.send(Err(e));
+                            continue;
+                        }
+                        let mut target_file = match temporary(directory.path()) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                budget.lock().unwrap().release_file(0, false);
+                                let _ = reply.send(Err(e));
+                                continue;
+                            }
+                        };
+                        let output_index = files.len();
+                        files.push(FileEntry::Writing(target_file.path.to_path_buf()));
+                        total_commands += 1;
+                        inflight_commands += 1;
+                        let launch_clone = launch.clone();
+                        let dir_path = directory.path().to_path_buf();
+                        let mut cancel_watch = open.cancel.clone();
+                        let mut factory_watch = factory_cancel.clone();
+                        let budget_clone = budget.clone();
+                        join_set.spawn(async move {
+                            let (deadline, deadline_kind) = process_deadline(deadline, end, caps.command_timeout);
+                            let mut observation = RawArchiveObservation::empty(ArchiveStop::Exited);
+                            let child_permit = tokio::select! {
+                                biased;
+                                _ = cancel_watch.changed() => { observation.stop = ArchiveStop::Cancelled; return CommandOutcome::Extract { output_index, target_file, observation, result: Err(ArchiveError::Closed), reply, was_command_cancel: false }; }
+                                _ = factory_watch.changed() => { observation.stop = ArchiveStop::Cancelled; return CommandOutcome::Extract { output_index, target_file, observation, result: Err(ArchiveError::Closed), reply, was_command_cancel: false }; }
+                                _ = &mut cancel => { observation.stop = ArchiveStop::Cancelled; return CommandOutcome::Extract { output_index, target_file, observation, result: Err(ArchiveError::Closed), reply, was_command_cancel: true }; }
+                                _ = tokio::time::sleep_until(deadline) => { observation.stop = ArchiveStop::Deadline(deadline_kind); return CommandOutcome::Extract { output_index, target_file, observation, result: Err(ArchiveError::Resource), reply, was_command_cancel: false }; }
+                                permit = global_child_slots().acquire_owned() => match permit {
+                                    Ok(p) => p,
+                                    Err(_) => { observation.stop = ArchiveStop::Io; return CommandOutcome::Extract { output_index, target_file, observation, result: Err(ArchiveError::Io), reply, was_command_cancel: false }; }
+                                },
+                            };
+                            let args = vec![
+                                "-Oxf".into(),
+                                input_path.into_os_string(),
+                                format!("--include={member}").into(),
+                                "--passphrase".into(),
+                                "deliberately_invalid".into(),
+                            ];
+                            let (mut observed, was_command_cancel) = process(ProcessRequest {
+                                launch: &launch_clone,
+                                args,
+                                cwd: &dir_path,
+                                output: &mut target_file.output,
+                                budget: Some(&budget_clone),
+                                caps,
+                                deadline,
+                                deadline_kind,
+                                cancel: &mut cancel_watch,
+                                factory_cancel: &mut factory_watch,
+                                command_cancel: &mut cancel,
+                                control,
+                            }).await;
+                            drop(child_permit);
+                            let seal_result = seal(&mut target_file).await;
+                            let (_bytes, result) = if seal_result.is_ok() {
+                                match tokio::fs::metadata(&target_file.path).await {
+                                    Ok(meta) => {
+                                        target_file.bytes = meta.len();
+                                        observed.output_bytes = meta.len();
+                                        (meta.len(), Ok(()))
+                                    }
+                                    Err(_) => {
+                                        observed.stop = ArchiveStop::Io;
+                                        (0, Err(ArchiveError::Io))
+                                    }
+                                }
+                            } else {
+                                observed.stop = ArchiveStop::Io;
+                                (0, Err(ArchiveError::Io))
+                            };
+                            CommandOutcome::Extract {
+                                output_index,
+                                target_file,
+                                observation: observed,
+                                result,
+                                reply,
+                                was_command_cancel,
+                            }
+                        });
+                    }
+                    None => {
+                        if join_set.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    open.cancel_sender.send_replace(true);
+    join_set.shutdown().await;
+    while join_set.join_next().await.is_some() {}
     drop(files);
     #[cfg(all(test, target_os = "linux"))]
     if let Some(barrier) = cleanup_barrier {
@@ -909,50 +1382,58 @@ fn process_deadline(
 /// One admitted process operation borrows its actual run-owned files and
 /// cancellation channels. Caps come from the validated factory; extraction's
 /// remaining bytes come from that same run's accounting immediately above.
-struct ProcessRequest<'a, T> {
+struct ProcessRequest<'a> {
     launch: &'a BsdtarLaunch,
     args: Vec<std::ffi::OsString>,
     cwd: &'a Path,
     output: &'a mut Option<File>,
-    temp_remaining: u64,
+    budget: Option<&'a Arc<std::sync::Mutex<RunBudget>>>,
     caps: ArchiveHardCaps,
     deadline: Instant,
     deadline_kind: ArchiveDeadline,
     cancel: &'a mut watch::Receiver<bool>,
     factory_cancel: &'a mut watch::Receiver<bool>,
-    reply: &'a Reply<T>,
+    command_cancel: &'a mut oneshot::Receiver<()>,
     control: ProcessControl,
 }
 
-async fn process<T>(request: ProcessRequest<'_, T>) -> RawArchiveObservation {
+async fn process(request: ProcessRequest<'_>) -> (RawArchiveObservation, bool) {
     let ProcessRequest {
         launch,
         args,
         cwd,
         output,
-        temp_remaining,
+        budget,
         caps,
         deadline,
         deadline_kind,
         cancel,
         factory_cancel,
-        reply,
+        command_cancel,
         control,
     } = request;
     let mut observed = RawArchiveObservation::empty(ArchiveStop::Exited);
+    let mut command_cancelled = false;
     if Instant::now() >= deadline {
         observed.stop = ArchiveStop::Deadline(deadline_kind);
-        return observed;
+        return (observed, false);
     }
-    if *cancel.borrow() || *factory_cancel.borrow() || reply.is_closed() {
+    if *cancel.borrow() || *factory_cancel.borrow() {
         observed.stop = ArchiveStop::Cancelled;
-        return observed;
+        return (observed, false);
+    }
+    if matches!(
+        command_cancel.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ) {
+        observed.stop = ArchiveStop::Cancelled;
+        return (observed, true);
     }
     let mut child = match command(launch).args(args).current_dir(cwd).spawn() {
         Ok(child) => child,
         Err(_) => {
             observed.stop = ArchiveStop::Spawn;
-            return observed;
+            return (observed, false);
         }
     };
     #[cfg(all(test, target_os = "linux"))]
@@ -964,10 +1445,14 @@ async fn process<T>(request: ProcessRequest<'_, T>) -> RawArchiveObservation {
         barrier.started.notify_one();
         tokio::select! {
             biased;
-            _=cancel.changed()=>observed.stop=ArchiveStop::Cancelled,
-            _=factory_cancel.changed()=>observed.stop=ArchiveStop::Cancelled,
-            _=tokio::time::sleep_until(deadline)=>observed.stop=ArchiveStop::Deadline(deadline_kind),
-            ()=barrier.release.notified()=>{},
+            _ = cancel.changed() => observed.stop = ArchiveStop::Cancelled,
+            _ = factory_cancel.changed() => observed.stop = ArchiveStop::Cancelled,
+            _ = &mut *command_cancel => {
+                observed.stop = ArchiveStop::Cancelled;
+                command_cancelled = true;
+            }
+            _ = tokio::time::sleep_until(deadline) => observed.stop = ArchiveStop::Deadline(deadline_kind),
+            () = barrier.release.notified() => {},
         }
         if observed.stop != ArchiveStop::Exited {
             let _ = child.start_kill();
@@ -978,7 +1463,7 @@ async fn process<T>(request: ProcessRequest<'_, T>) -> RawArchiveObservation {
             } else {
                 observed.stop = ArchiveStop::Io;
             }
-            return observed;
+            return (observed, command_cancelled);
         }
     }
     #[cfg(not(all(test, target_os = "linux")))]
@@ -986,12 +1471,12 @@ async fn process<T>(request: ProcessRequest<'_, T>) -> RawArchiveObservation {
     let Some(mut stdout) = child.stdout.take() else {
         reap(&mut child).await;
         observed.stop = ArchiveStop::Io;
-        return observed;
+        return (observed, false);
     };
     let Some(mut stderr) = child.stderr.take() else {
         reap(&mut child).await;
         observed.stop = ArchiveStop::Io;
-        return observed;
+        return (observed, false);
     };
     let mut out = [0u8; 16_384];
     let mut err = [0u8; 4096];
@@ -1004,41 +1489,90 @@ async fn process<T>(request: ProcessRequest<'_, T>) -> RawArchiveObservation {
         }
         tokio::select! {
             biased;
-            _=cancel.changed()=>{observed.stop=ArchiveStop::Cancelled;break;}
-            _=factory_cancel.changed()=>{observed.stop=ArchiveStop::Cancelled;break;}
-            _=tokio::time::sleep_until(deadline)=>{observed.stop=ArchiveStop::Deadline(deadline_kind);break;}
-            result=child.wait(),if status.is_none()=>match result {
-                Ok(value)=>status=Some(value),Err(_)=>{observed.stop=ArchiveStop::Io;break;}
+            _ = cancel.changed() => { observed.stop = ArchiveStop::Cancelled; break; }
+            _ = factory_cancel.changed() => { observed.stop = ArchiveStop::Cancelled; break; }
+            _ = &mut *command_cancel => {
+                observed.stop = ArchiveStop::Cancelled;
+                command_cancelled = true;
+                break;
+            }
+            _ = tokio::time::sleep_until(deadline) => { observed.stop = ArchiveStop::Deadline(deadline_kind); break; }
+            result = child.wait(), if status.is_none() => match result {
+                Ok(value) => status = Some(value),
+                Err(_) => { observed.stop = ArchiveStop::Io; break; }
             },
-            result=stdout.read(&mut out),if !stdout_closed=>match result {
-                Ok(0)=>stdout_closed=true,
-                Ok(n)=>{
-                    let remaining=if output.is_some() {temp_remaining.saturating_sub(observed.output_bytes)}
-                        else {(caps.stdout_bytes-observed.stdout.len()) as u64};
-                    let keep=n.min(usize::try_from(remaining).unwrap_or(usize::MAX));
-                    if let Some(file)=output.as_mut() {
-                        let written=tokio::select! {
-                            biased;
-                            _=cancel.changed()=>{observed.stop=ArchiveStop::Cancelled;break;}
-                            _=factory_cancel.changed()=>{observed.stop=ArchiveStop::Cancelled;break;}
-                            _=tokio::time::sleep_until(deadline)=>{observed.stop=ArchiveStop::Deadline(deadline_kind);break;}
-                            result=file.write_all(&out[..keep])=>result,
+            result = stdout.read(&mut out), if !stdout_closed => match result {
+                Ok(0) => stdout_closed = true,
+                Ok(n) => {
+                    if let Some(file) = output.as_mut() {
+                        let b = budget.expect("budget required for file extraction");
+                        let granted = match b.lock().unwrap().reserve_write(n) {
+                            Ok(grant) => grant,
+                            Err(cap) => {
+                                observed.stop = ArchiveStop::TargetCap(cap);
+                                break;
+                            }
                         };
-                        if written.is_err() {observed.stop=ArchiveStop::Io;break;}
-                    } else {observed.stdout.extend_from_slice(&out[..keep]);}
-                    observed.output_bytes+=keep as u64;
-                    if keep<n {observed.stop=ArchiveStop::TargetCap(if output.is_some(){ArchiveCap::TempBytes}else{ArchiveCap::Stdout});break;}
+                        let written = tokio::select! {
+                            biased;
+                            _ = cancel.changed() => {
+                                b.lock().unwrap().release_chunk_reservation(granted);
+                                observed.stop = ArchiveStop::Cancelled;
+                                break;
+                            }
+                            _ = factory_cancel.changed() => {
+                                b.lock().unwrap().release_chunk_reservation(granted);
+                                observed.stop = ArchiveStop::Cancelled;
+                                break;
+                            }
+                            _ = &mut *command_cancel => {
+                                b.lock().unwrap().release_chunk_reservation(granted);
+                                observed.stop = ArchiveStop::Cancelled;
+                                command_cancelled = true;
+                                break;
+                            }
+                            _ = tokio::time::sleep_until(deadline) => {
+                                b.lock().unwrap().release_chunk_reservation(granted);
+                                observed.stop = ArchiveStop::Deadline(deadline_kind);
+                                break;
+                            }
+                            res = file.write_all(&out[..granted]) => res,
+                        };
+                        if written.is_err() {
+                            b.lock().unwrap().release_chunk_reservation(granted);
+                            observed.stop = ArchiveStop::Io;
+                            break;
+                        }
+                        b.lock().unwrap().commit_chunk(granted, granted);
+                        observed.output_bytes += granted as u64;
+                        if granted < n {
+                            observed.stop = ArchiveStop::TargetCap(ArchiveCap::TempBytes);
+                            break;
+                        }
+                    } else {
+                        let remaining = caps.stdout_bytes.saturating_sub(observed.stdout.len());
+                        let keep = n.min(remaining);
+                        observed.stdout.extend_from_slice(&out[..keep]);
+                        observed.output_bytes += keep as u64;
+                        if keep < n {
+                            observed.stop = ArchiveStop::TargetCap(ArchiveCap::Stdout);
+                            break;
+                        }
+                    }
                 }
-                Err(_)=>{observed.stop=ArchiveStop::Io;break;}
+                Err(_) => { observed.stop = ArchiveStop::Io; break; }
             },
-            result=stderr.read(&mut err),if !stderr_closed=>match result {
-                Ok(0)=>stderr_closed=true,
-                Ok(n)=>{
-                    let keep=n.min(caps.stderr_bytes-observed.stderr.len());
+            result = stderr.read(&mut err), if !stderr_closed => match result {
+                Ok(0) => stderr_closed = true,
+                Ok(n) => {
+                    let keep = n.min(caps.stderr_bytes - observed.stderr.len());
                     observed.stderr.extend_from_slice(&err[..keep]);
-                    if keep<n {observed.stop=ArchiveStop::TargetCap(ArchiveCap::Stderr);break;}
+                    if keep < n {
+                        observed.stop = ArchiveStop::TargetCap(ArchiveCap::Stderr);
+                        break;
+                    }
                 }
-                Err(_)=>{observed.stop=ArchiveStop::Io;break;}
+                Err(_) => { observed.stop = ArchiveStop::Io; break; }
             },
         }
     }
@@ -1057,7 +1591,7 @@ async fn process<T>(request: ProcessRequest<'_, T>) -> RawArchiveObservation {
             observed.signal = status.signal();
         }
     }
-    observed
+    (observed, command_cancelled)
 }
 async fn reap(child: &mut Child) {
     let _ = child.start_kill();

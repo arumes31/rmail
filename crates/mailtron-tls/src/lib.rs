@@ -115,6 +115,23 @@ impl fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
+/// Read the leaf certificate expiration from a PEM file without building a
+/// TLS configuration. Used by the read-only monitoring surface.
+pub fn certificate_not_after(path: &Path) -> Result<std::time::SystemTime, TlsError> {
+    let pem = read_file(path)?;
+    let certificates = certificates(&pem)?;
+    let certificate = certificates.first().ok_or(TlsError::MissingCertificate)?;
+    let (_, certificate) = X509Certificate::from_der(certificate.as_ref())
+        .map_err(|_| TlsError::InvalidCertificate)?;
+    let timestamp = certificate.validity().not_after.timestamp();
+    if timestamp < 0 {
+        return Err(TlsError::InvalidValidity);
+    }
+    std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(timestamp as u64))
+        .ok_or(TlsError::InvalidValidity)
+}
+
 /// Read a stable complete snapshot and validate it before publishing a TLS configuration.
 ///
 /// This checks the supplied chain, without requiring a public root or fetching issuers.
@@ -445,5 +462,24 @@ mod tests {
                 valid
             );
         }
+    }
+
+    #[test]
+    fn certificate_not_after_reads_the_leaf() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(1_700_000_100).unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cert.pem");
+        fs::write(&path, certificate.pem()).unwrap();
+        assert_eq!(
+            certificate_not_after(&path)
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_700_000_100
+        );
     }
 }
