@@ -1079,6 +1079,7 @@ dependencies = [
  "mailtron-config",
  "mailtron-legacy",
  "mailtron-tls",
+ "md-5",
  "rcgen",
  "rusqlite",
  "rustls",

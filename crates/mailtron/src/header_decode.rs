@@ -5,6 +5,7 @@ mod body_codec;
 mod budget;
 pub(crate) use body_codec::{BodyCodecLimits, BodyCodecs, CharsetBranch, EncodedCharset};
 mod codec;
+pub(crate) use codec::VerifiedNodeRuntime;
 mod encode;
 mod mutations;
 pub use mutations::{HeaderMutationOutcome, HeaderPlacement};

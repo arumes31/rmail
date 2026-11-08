@@ -174,6 +174,25 @@ async fn authenticated_origin_component_postgres_contract() {
     let first_grant = Arc::clone(state.grant.as_ref().expect("installed actual credential"));
     assert!(first.is_live());
     assert!(first.matches(&first_grant, state.transport.as_ref().unwrap()));
+    // Actual MAIL-domain observation for Source SRS: domain existence is
+    // independent of the authenticated mailbox and external RCPT plans.
+    assert!(
+        auth.submission_sender_domain_is_local(&first, "example.invalid")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !auth
+            .submission_sender_domain_is_local(&first, "absent.invalid")
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        auth.submission_sender_domain_is_local(&first, &"x".repeat(1025))
+            .await,
+        Err(crate::smtp_auth::SmtpAuthError::LimitExceeded)
+    ));
+
     // Only another real actor can supply the foreign transport identity.
     let (other_peer, other_stream) = tokio::io::duplex(512);
     let mut other_actor = ConnectionIoActor::new(other_stream);
@@ -284,6 +303,12 @@ async fn authenticated_origin_component_postgres_contract() {
     .unwrap();
     assert!(matches!(
         foreign
+            .submission_sender_domain_is_local(&first, "example.invalid")
+            .await,
+        Err(crate::smtp_auth::SmtpAuthError::InvalidInput)
+    ));
+    assert!(matches!(
+        foreign
             .inspect_submission_recipient(
                 &first,
                 &remote,
@@ -333,6 +358,11 @@ async fn authenticated_origin_component_postgres_contract() {
         !first.is_live(),
         "replaced selection left old AUTH origin live"
     );
+    assert!(matches!(
+        auth.submission_sender_domain_is_local(&first, "example.invalid")
+            .await,
+        Err(crate::smtp_auth::SmtpAuthError::InvalidInput)
+    ));
     let second_plan = submission_plan(&auth, &second, "outside@external.invalid").await;
     assert!(
         auth.submission_recipient_plan_is_current(&second, &second_plan)

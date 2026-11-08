@@ -25,6 +25,58 @@ const WORKER: &[u8] = include_bytes!("../../../../codec/worker.cjs");
 const COMPONENTS: &[u8] = include_bytes!("../../../../codec/components.json");
 static PROCESS_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
+/// Verified runtime identity for separate primitive workers. This grants no
+/// Header/Body or SMTP completion and does not change the codec protocol.
+pub(crate) struct VerifiedNodeRuntime {
+    root: std::path::PathBuf,
+    epoch: String,
+}
+
+impl VerifiedNodeRuntime {
+    pub(crate) fn verify() -> Result<Self, HeaderDecodeError> {
+        Self::verify_at(Path::new(ROOT))
+    }
+
+    fn verify_at(root: &Path) -> Result<Self, HeaderDecodeError> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(HeaderDecodeError::UnsupportedProfile);
+        }
+        verify_component_files(root)?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            epoch: digest(COMPONENTS),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_test_root(root: &Path) -> Result<Self, HeaderDecodeError> {
+        Self::verify_at(root)
+    }
+
+    pub(crate) fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        let runtime = self.root.join("runtime");
+        let mut command = Command::new(runtime.join("ld-linux-x86-64.so.2"));
+        command
+            .arg("--library-path")
+            .arg(&runtime)
+            .arg(runtime.join("node"))
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct CodecFactory {
     inner: Arc<FactoryInner>,

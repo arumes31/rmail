@@ -2,6 +2,8 @@
 //! MIME state, transfer framing and filters are Rust-owned. No queue authority.
 mod engine;
 #[cfg(all(test, target_os = "linux"))]
+mod observed_content_type_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 mod text;
 mod transfer;
@@ -143,6 +145,29 @@ pub struct BodyPartView<'a> {
     pub body_encoding: Option<&'a [u16]>,
     pub content_type: Option<&'a [u16]>,
     pub children: &'a [PartId],
+}
+
+/// Borrowed raw Header.get("content-type") input, without the MIME parser's
+/// default, eager header decoding, case conversion or a copied joined string.
+/// Presence alone does not prove header completion or any policy decision.
+pub(crate) struct ObservedContentType<'a> {
+    values: &'a [String],
+}
+impl<'a> ObservedContentType<'a> {
+    pub(crate) fn values(&self) -> &'a [String] {
+        self.values
+    }
+
+    /// Source Header.get joins the stored raw values with one additional LF;
+    /// each value retains its own folding and trailing newline unchanged.
+    pub(crate) fn source_utf16(&self) -> impl Iterator<Item = u16> + 'a {
+        self.values().iter().enumerate().flat_map(|(index, value)| {
+            (index != 0)
+                .then_some(10)
+                .into_iter()
+                .chain(value.encode_utf16())
+        })
+    }
 }
 pub enum BodyEvent {
     AttachmentStart {
@@ -312,6 +337,13 @@ pub struct BodyTree {
     owner_config_bytes: usize,
 }
 impl BodyTree {
+    pub(crate) fn attachment_event_barrier(&self) -> (bool, u64, bool) {
+        (
+            self.options.attachment_events,
+            self.budget.events,
+            !self.events.is_empty(),
+        )
+    }
     pub fn new(factory: &BodyFactory, options: BodyOptions) -> Result<Self, BodyError> {
         Self::new_with_owner_config(factory, options, 0, 0)
     }

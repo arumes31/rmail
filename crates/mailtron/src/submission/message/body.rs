@@ -117,11 +117,26 @@ impl SenderMessageInput {
     pub fn body_metadata(&self) -> Option<&BodyTree> {
         self.body.as_ref().and_then(|b| b.tree.as_ref())
     }
+    pub(crate) fn observed_content_type(
+        &self,
+        part: PartId,
+    ) -> Result<Option<crate::mime_body::ObservedContentType<'_>>, StreamInputError> {
+        self.body_metadata()
+            .ok_or(StreamInputError::InvalidState)?
+            .observed_content_type(part, &self.headers)
+            .map_err(Into::into)
+    }
     pub fn drain_body_events(&mut self) -> Vec<BodyEvent> {
         self.body
             .as_mut()
             .and_then(|b| b.tree.as_mut())
             .map_or_else(Vec::new, BodyTree::drain_events)
+    }
+    pub(crate) fn drain_attachment_events(&mut self) -> AttachmentEventBatch {
+        AttachmentEventBatch {
+            identity: self.identity(),
+            events: self.drain_body_events(),
+        }
     }
     pub fn enable_attachment_events(&mut self) -> Result<(), StreamInputError> {
         let body = self.body_config()?;

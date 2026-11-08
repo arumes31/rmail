@@ -29,14 +29,106 @@ use zeroize::{Zeroize, Zeroizing};
 pub enum RefusalReply {
     TemporaryFailure,
     Denied,
+    SoftFailure,
 }
 impl RefusalReply {
     fn bytes(self) -> &'static [u8] {
         match self {
             Self::TemporaryFailure => b"451 Internal Server Error\r\n",
             Self::Denied => b"550 Message denied\r\n",
+            Self::SoftFailure => b"450 Message denied temporarily\r\n",
         }
     }
+}
+
+/// Bounded negative policy text, not arbitrary SMTP bytes or policy readiness.
+/// Construction preserves the captured response line formatting and Node's
+/// UTF-16 replacement encoding. Rejecting CR/control characters and an empty
+/// resulting response is explicit target hardening over Source `respond`.
+pub(crate) struct PreparedPolicyRefusal {
+    bytes: Zeroizing<Vec<u8>>,
+}
+impl PreparedPolicyRefusal {
+    pub(crate) fn new(
+        reply: RefusalReply,
+        message: &[u16],
+        message_limit: usize,
+    ) -> Result<Self, DataResponseError> {
+        if message_limit == 0 || message_limit > 1_048_576 {
+            return Err(DataResponseError::InvalidLimits);
+        }
+        // Bound preparation work even for text later discarded as blank.
+        // The same limit also bounds the complete encoded primary reply.
+        if message.len() > message_limit {
+            return Err(DataResponseError::ReplyLimit);
+        }
+        if message.iter().any(|&unit| {
+            (unit < 0x20 && unit != 0x09 && unit != 0x0a) || (0x7f..=0x9f).contains(&unit)
+        }) {
+            return Err(DataResponseError::InvalidState);
+        }
+        let mut lines = 0_usize;
+        let mut wire_bytes = 0_usize;
+        for line in message
+            .split(|&unit| unit == 0x0a)
+            .filter(|line| policy_nonblank(line))
+        {
+            lines += 1;
+            wire_bytes = wire_bytes
+                .checked_add(6)
+                .ok_or(DataResponseError::ReplyLimit)?;
+            for character in char::decode_utf16(line.iter().copied()) {
+                let character = character.unwrap_or(char::REPLACEMENT_CHARACTER);
+                wire_bytes = wire_bytes
+                    .checked_add(character.len_utf8())
+                    .ok_or(DataResponseError::ReplyLimit)?;
+                if wire_bytes > message_limit {
+                    return Err(DataResponseError::ReplyLimit);
+                }
+            }
+        }
+        if lines == 0 {
+            return Err(DataResponseError::InvalidState);
+        }
+        if wire_bytes > message_limit {
+            return Err(DataResponseError::ReplyLimit);
+        }
+        let code = match reply {
+            RefusalReply::TemporaryFailure => b"451",
+            RefusalReply::Denied => b"550",
+            RefusalReply::SoftFailure => b"450",
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(wire_bytes)
+            .map_err(|_| DataResponseError::ReplyLimit)?;
+        for (index, line) in message
+            .split(|&unit| unit == 0x0a)
+            .filter(|line| policy_nonblank(line))
+            .enumerate()
+        {
+            bytes.extend_from_slice(code);
+            bytes.push(if index + 1 == lines { b' ' } else { b'-' });
+            for character in char::decode_utf16(line.iter().copied()) {
+                let character = character.unwrap_or(char::REPLACEMENT_CHARACTER);
+                let mut encoded = [0_u8; 4];
+                bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+            }
+            bytes.extend_from_slice(b"\r\n");
+        }
+        Ok(Self { bytes })
+    }
+}
+
+fn policy_nonblank(line: &[u16]) -> bool {
+    // ECMAScript WhiteSpace + LineTerminator, not Rust's broader whitespace
+    // predicate. Only LF splits Source's response string into separate lines.
+    line.iter().any(|&unit| {
+        !matches!(unit,
+            0x0009..=0x000d | 0x0020 | 0x00a0 | 0x1680 | 0x2000..=0x200a
+            | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff
+        )
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +221,31 @@ pub(crate) struct CommandWriteAck {
     identity: Arc<ConnectionState>,
     operation: Arc<()>,
 }
+/// Only an actual final refusal write/flush and restoration can construct this
+/// completion. A post-Dot summary or an earlier354 ACK is insufficient.
+pub(crate) struct FinalRefusalCompletion {
+    acknowledgment: Option<CommandWriteAck>,
+    summary: PostDataSummary,
+    connection_deadline: Option<Instant>,
+}
+impl Drop for FinalRefusalCompletion {
+    fn drop(&mut self) {
+        if let Some(acknowledgment) = &self.acknowledgment {
+            acknowledgment.identity.close();
+        }
+    }
+}
+
+/// A bounded transport/input preparation, not policy readiness or SMTP
+/// admission authority. No DATA clock, socket read or counter reset starts here.
+pub(crate) struct PreparedDataEntry<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
+    actor: Option<&'a mut ConnectionIoActor<S>>,
+    input: Option<&'a mut SenderMessageInput>,
+    prepared: Option<super::socket::PreparedDataRead>,
+    profile: DataFramingProfile,
+    response_limits: DataResponseLimits,
+    connection_deadline: Instant,
+}
 /// Identity of this actual actor incarnation; no public constructor or wire
 /// representation. STARTTLS wrapping creates a distinct identity.
 #[derive(Clone)]
@@ -196,6 +313,67 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
         matches
     }
 
+    pub(crate) fn complete_final_refusal(
+        &mut self,
+        mut completion: FinalRefusalCompletion,
+    ) -> Result<PostDataSummary, DataResponseError> {
+        if completion
+            .connection_deadline
+            .is_some_and(|end| Instant::now() >= end)
+        {
+            self.close();
+            return Err(DataResponseError::Timeout);
+        }
+        let ack = completion
+            .acknowledgment
+            .take()
+            .ok_or(DataResponseError::InvalidState)?;
+        let identity = ack.identity.clone();
+        if !self.acknowledges(ack) {
+            self.close();
+            identity.close();
+            return Err(DataResponseError::InvalidState);
+        }
+        Ok(completion.summary)
+    }
+
+    pub(crate) fn prepare_data_entry<'a>(
+        &'a mut self,
+        input: &'a mut SenderMessageInput,
+        profile: DataFramingProfile,
+        limits: DataFramingLimits,
+        timeouts: DataSocketTimeouts,
+        response_limits: DataResponseLimits,
+        connection_deadline: Instant,
+    ) -> Result<PreparedDataEntry<'a, S>, DataResponseError> {
+        response_limits.validate()?;
+        if response_limits.reply_bytes < b"354 go ahead, make my day\r\n".len() {
+            return Err(DataResponseError::ReplyLimit);
+        }
+        if !self.command_transport_available() {
+            return Err(DataResponseError::Closed);
+        }
+        if Instant::now() >= connection_deadline {
+            return Err(DataResponseError::Timeout);
+        }
+        if input.headers().phase() != DataPhase::Before354 {
+            return Err(DataResponseError::InvalidState);
+        }
+        if profile.line_length > input.framed_line_limit() {
+            return Err(DataSessionError::LineProfileMismatch.into());
+        }
+        let prepared =
+            DataSocketReader::<ReadHalf<BufferedIo<S>>>::prepare_start(profile, limits, timeouts)?;
+        Ok(PreparedDataEntry {
+            actor: Some(self),
+            input: Some(input),
+            prepared: Some(prepared),
+            profile,
+            response_limits,
+            connection_deadline,
+        })
+    }
+
     /// Taking the actual transport before the first await makes every error,
     /// timeout and dropped future close it. Only a known local flush restores it.
     pub(crate) async fn write_command(
@@ -254,16 +432,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
         // Validate before taking ownership out of the command path.
         let prepared =
             DataSocketReader::<ReadHalf<BufferedIo<S>>>::prepare_start(profile, limits, timeouts)?;
+        if !self.identity.is_live() {
+            self.close();
+            return Err(DataResponseError::Closed);
+        }
         self.acknowledgment = None;
         let io = self.io.take().ok_or(DataResponseError::Closed)?;
         let (reader, writer) = tokio::io::split(io);
-        let reader = DataSocketReader::start_prepared(reader, prepared);
+        let reader = match DataSocketReader::start_prepared(reader, prepared) {
+            Ok(reader) => reader,
+            Err(error) => {
+                self.close();
+                return Err(error.into());
+            }
+        };
         Ok(DataIoGuard {
             actor: self,
             reader: Some(reader),
             writer: Some(writer),
             profile,
             response_limits,
+            connection_deadline: None,
             pristine: true,
             restored: false,
         })
@@ -271,11 +460,89 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectionIoActor<S> {
     /// STARTTLS may take an unbuffered command transport. Deferred plaintext
     /// must never be silently dropped or carried across the TLS boundary.
     pub fn into_inner(mut self) -> Result<S, DataResponseError> {
+        if !self.identity.is_live() {
+            self.close();
+            return Err(DataResponseError::Closed);
+        }
         let io = self.io.take().ok_or(DataResponseError::Closed)?;
         if io.remaining() != 0 {
             return Err(DataResponseError::InvalidState);
         }
         Ok(io.stream)
+    }
+}
+impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PreparedDataEntry<'a, S> {
+    pub(crate) async fn write_354_and_start(
+        mut self,
+    ) -> Result<DataResponseSession<'a, S>, DataResponseError> {
+        let write_end = Instant::now()
+            .checked_add(self.response_limits.write_timeout)
+            .ok_or(DataResponseError::InvalidLimits)?
+            .min(self.connection_deadline);
+        let actor = self.actor.as_deref_mut().ok_or(DataResponseError::Closed)?;
+        let ack = actor
+            .write_command(b"354 go ahead, make my day\r\n", write_end)
+            .await
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::TimedOut {
+                    DataResponseError::Timeout
+                } else {
+                    DataResponseError::Io
+                }
+            })?;
+        if !actor.acknowledges(ack) {
+            return Err(DataResponseError::InvalidState);
+        }
+        if Instant::now() >= self.connection_deadline {
+            return Err(DataResponseError::Timeout);
+        }
+        // This is the only reset in this entry path. All reset/start failures
+        // still leave both borrows owned by self's aborting Drop implementation.
+        self.input
+            .as_deref_mut()
+            .ok_or(DataResponseError::Closed)?
+            .reset_counter_after_354()
+            .map_err(DataSessionError::from)?;
+        let io = actor.io.take().ok_or(DataResponseError::Closed)?;
+        let (reader, writer) = tokio::io::split(io);
+        let prepared = self
+            .prepared
+            .take()
+            .ok_or(DataResponseError::InvalidState)?;
+        let reader = DataSocketReader::start_prepared_bounded(
+            reader,
+            prepared,
+            Some(self.connection_deadline),
+        )?;
+        let actor = self.actor.take().ok_or(DataResponseError::Closed)?;
+        let input = self.input.take().ok_or(DataResponseError::Closed)?;
+        let transport = actor.transport_identity();
+        Ok(DataResponseSession {
+            io: Some(DataIoGuard {
+                actor,
+                reader: Some(reader),
+                writer: Some(writer),
+                profile: self.profile,
+                response_limits: self.response_limits,
+                connection_deadline: Some(self.connection_deadline),
+                pristine: false,
+                restored: false,
+            }),
+            input,
+            transport,
+            stream_dot_seen: false,
+            stream_finished: false,
+        })
+    }
+}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for PreparedDataEntry<'_, S> {
+    fn drop(&mut self) {
+        if let Some(input) = self.input.as_deref_mut() {
+            input.abort();
+        }
+        if let Some(actor) = self.actor.as_deref_mut() {
+            actor.close();
+        }
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for ConnectionIoActor<S> {
@@ -290,6 +557,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for Connectio
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.identity.is_live() {
+            this.close();
+            return Poll::Ready(Err(closed()));
+        }
         this.acknowledgment = None;
         let filled = buf.filled().len();
         let can_read = buf.remaining() != 0;
@@ -312,6 +583,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Connecti
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if !this.identity.is_live() {
+            this.close();
+            return Poll::Ready(Err(closed()));
+        }
         this.acknowledgment = None;
         let result = match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_write(cx, bytes),
@@ -326,6 +601,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Connecti
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.identity.is_live() {
+            this.close();
+            return Poll::Ready(Err(closed()));
+        }
         this.acknowledgment = None;
         let result = match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_flush(cx),
@@ -338,6 +617,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Connecti
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.identity.is_live() {
+            this.close();
+            return Poll::Ready(Err(closed()));
+        }
         this.acknowledgment = None;
         let result = match this.io.as_mut() {
             Some(io) => Pin::new(io).poll_shutdown(cx),
@@ -407,6 +690,7 @@ pub struct DataIoGuard<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     writer: Option<WriteHalf<BufferedIo<S>>>,
     profile: DataFramingProfile,
     response_limits: DataResponseLimits,
+    connection_deadline: Option<Instant>,
     pristine: bool,
     restored: bool,
 }
@@ -446,19 +730,51 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataIoGuard<'a, S> 
         input
             .reset_counter_after_354()
             .map_err(DataSessionError::from)?;
+        let transport = self.actor.transport_identity();
         Ok(DataResponseSession {
             io: Some(self),
             input,
+            transport,
+            stream_dot_seen: false,
+            stream_finished: false,
         })
     }
     pub async fn write_refusal(
         mut self,
         reply: RefusalReply,
     ) -> Result<PostDataSummary, DataResponseError> {
+        let completion = self.write_refusal_inner(reply.bytes()).await?;
+        self.actor.complete_final_refusal(completion)
+    }
+    // Fixed-text convenience for actual completion-boundary tests. The Core
+    // uses the bounded policy-text path and the same private write/flush core.
+    #[cfg(test)]
+    pub(crate) async fn write_final_refusal(
+        mut self,
+        reply: RefusalReply,
+    ) -> Result<FinalRefusalCompletion, DataResponseError> {
+        self.write_refusal_inner(reply.bytes()).await
+    }
+    pub(crate) async fn write_policy_refusal(
+        mut self,
+        reply: PreparedPolicyRefusal,
+    ) -> Result<FinalRefusalCompletion, DataResponseError> {
+        self.write_refusal_inner(&reply.bytes).await
+    }
+    async fn write_refusal_inner(
+        &mut self,
+        primary: &[u8],
+    ) -> Result<FinalRefusalCompletion, DataResponseError> {
+        if self
+            .connection_deadline
+            .is_some_and(|end| Instant::now() >= end)
+        {
+            return Err(DataResponseError::Timeout);
+        }
         let reader = self.reader.take().ok_or(DataResponseError::Closed)?;
         let writer = self.writer.take().ok_or(DataResponseError::Closed)?;
         let exchange = reader
-            .write_refusal(writer, reply.bytes(), self.response_limits)
+            .write_refusal(writer, primary, self.response_limits)
             .await?;
         let mut io = exchange.reader.unsplit(exchange.writer);
         if io.remaining() != 0 {
@@ -470,8 +786,25 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataIoGuard<'a, S> 
             return Err(DataResponseError::Closed);
         }
         self.actor.io = Some(io);
+        if self
+            .connection_deadline
+            .is_some_and(|end| Instant::now() >= end)
+        {
+            self.actor.close();
+            return Err(DataResponseError::Timeout);
+        }
+        let operation = Arc::new(());
+        self.actor.acknowledgment = Some(operation.clone());
+        let acknowledgment = CommandWriteAck {
+            identity: self.actor.identity.clone(),
+            operation,
+        };
         self.restored = true;
-        Ok(exchange.summary)
+        Ok(FinalRefusalCompletion {
+            acknowledgment: Some(acknowledgment),
+            summary: exchange.summary,
+            connection_deadline: self.connection_deadline,
+        })
     }
     fn abort(&mut self) {
         if self.restored {
@@ -505,13 +838,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for PendingIo<'_, 
 pub struct DataResponseSession<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     io: Option<DataIoGuard<'a, S>>,
     input: &'a mut SenderMessageInput,
+    transport: ConnectionIdentity,
+    stream_dot_seen: bool,
+    stream_finished: bool,
+}
+/// Point-in-time observation of this session's actual stream Dot, completed
+/// same input and live owned transport. It is neither a final write completion
+/// nor a queue/durability receipt. Only the session can mint this readonly view.
+pub(crate) struct FinishedDataInput<'a> {
+    input: &'a SenderMessageInput,
+}
+impl FinishedDataInput<'_> {
+    pub(crate) fn input(&self) -> &SenderMessageInput {
+        self.input
+    }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataResponseSession<'_, S> {
     pub fn input(&self) -> &SenderMessageInput {
         self.input
     }
+    pub(crate) fn finished_input(&self) -> Result<FinishedDataInput<'_>, DataResponseError> {
+        let io = self.io.as_ref().ok_or(DataResponseError::Closed)?;
+        if !self.stream_dot_seen
+            || !self.stream_finished
+            || self.input.headers().phase() != DataPhase::RawFinished
+            || !self
+                .input
+                .stream_metadata()
+                .is_some_and(|stream| stream.is_finished())
+            || !self.transport.is_live()
+            || !self.transport.same_as(&io.actor.transport_identity())
+            || io.actor.io.is_some()
+            || io.restored
+            || io.writer.is_none()
+            || !io
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.awaiting_reply_is_live())
+        {
+            return Err(DataResponseError::InvalidState);
+        }
+        if io
+            .connection_deadline
+            .is_some_and(|end| Instant::now() >= end)
+        {
+            return Err(DataResponseError::Timeout);
+        }
+        Ok(FinishedDataInput { input: self.input })
+    }
     pub fn drain_body_events(&mut self) -> Vec<BodyEvent> {
         self.input.drain_body_events()
+    }
+    pub(crate) fn drain_attachment_events(&mut self) -> crate::submission::AttachmentEventBatch {
+        self.input.drain_attachment_events()
     }
     pub fn pause_attachment(&mut self, part: PartId) -> Result<(), DataResponseError> {
         self.input.pause_attachment(part).map_err(Into::into)
@@ -563,6 +942,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataResponseSession<'_,
             }
             _ => {}
         }
+        if frame.is_dot() {
+            if disposition != crate::data_headers::LineDisposition::EndSeen {
+                return Err(DataResponseError::InvalidState);
+            }
+            pending.session.stream_dot_seen = true;
+        }
         pending.finished = true;
         Ok(ObservedDataLine::new(frame, disposition))
     }
@@ -572,6 +957,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataResponseSession<'_,
             finished: false,
         };
         pending.session.input.finish_stream().await?;
+        pending.session.stream_finished = pending.session.stream_dot_seen;
         pending.finished = true;
         Ok(())
     }
@@ -648,7 +1034,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> DataResponseSession<'_,
         self.input.abort();
         result
     }
+    // Fixed-text convenience for actual completion-boundary tests. The Core
+    // uses the bounded policy-text path and the same private write/flush core.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn write_final_refusal(
+        mut self,
+        reply: RefusalReply,
+    ) -> Result<FinalRefusalCompletion, DataResponseError> {
+        if !matches!(
+            self.input.headers().phase(),
+            DataPhase::EndSeen | DataPhase::RawFinished
+        ) {
+            return Err(DataResponseError::InvalidState);
+        }
+        let io = self.io.take().ok_or(DataResponseError::Closed)?;
+        if self.input.stream_metadata().is_some() {
+            self.input.close_stream().await?;
+        }
+        let result = io.write_final_refusal(reply).await;
+        self.input.abort();
+        result
+    }
+    pub(crate) async fn write_policy_refusal(
+        mut self,
+        reply: PreparedPolicyRefusal,
+    ) -> Result<FinalRefusalCompletion, DataResponseError> {
+        if !matches!(
+            self.input.headers().phase(),
+            DataPhase::EndSeen | DataPhase::RawFinished
+        ) {
+            return Err(DataResponseError::InvalidState);
+        }
+        let io = self.io.take().ok_or(DataResponseError::Closed)?;
+        if self.input.stream_metadata().is_some() {
+            self.input.close_stream().await?;
+        }
+        let result = io.write_policy_refusal(reply).await;
+        self.input.abort();
+        result
+    }
     fn abort(&mut self) {
+        self.stream_dot_seen = false;
+        self.stream_finished = false;
         self.input.abort();
         if let Some(io) = self.io.as_mut() {
             io.abort();
@@ -671,6 +1098,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for PendingOwner<'
         }
     }
 }
+
+#[cfg(test)]
+#[path = "entry_transition_tests.rs"]
+mod entry_transition_tests;
+
+#[cfg(test)]
+#[path = "policy_refusal_tests.rs"]
+mod policy_refusal_tests;
+
+#[cfg(test)]
+#[path = "finished_input_tests.rs"]
+mod finished_input_tests;
 
 #[cfg(test)]
 mod tests {

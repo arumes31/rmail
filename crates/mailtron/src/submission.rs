@@ -8,6 +8,11 @@ mod authenticated_origin_tests;
 #[cfg(test)]
 mod command_ack_tests;
 mod core;
+mod data;
+#[cfg(all(test, target_os = "linux"))]
+mod data_entry_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod domain_expiry_tests;
 #[cfg(test)]
 mod envelope_core_tests;
 #[cfg(test)]
@@ -17,12 +22,31 @@ mod message;
 mod origin;
 #[cfg(all(test, target_os = "linux"))]
 mod origin_component_tests;
+mod received;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "smtp_auth/submission_limits_pg_tests.rs"]
 mod submission_limits_pg_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod submission_limits_tests;
+pub use crate::attachment::{
+    AttachmentDiagnosticDisposition as MailRcptAttachmentDiagnosticDisposition,
+    AttachmentDiagnosticRecord as MailRcptAttachmentDiagnosticRecord,
+    AttachmentDiagnosticSnapshot as MailRcptAttachmentDiagnosticSnapshot,
+    AttachmentDiagnosticText as MailRcptAttachmentDiagnosticText,
+};
+pub use crate::attachment::{
+    AttachmentHardCaps as MailRcptAttachmentHardCaps, AttachmentPolicy as MailRcptAttachmentPolicy,
+};
+pub use crate::attachment_archive::{
+    ArchiveComponent as MailRcptArchiveComponent, ArchiveHardCaps as MailRcptArchiveHardCaps,
+    BsdtarLaunch as MailRcptBsdtarLaunch,
+};
 pub use core::{MailRcptCoreConfig, MailRcptCoreConfigError, MailRcptCoreServices};
+pub use data::{
+    MailRcptAttachmentDiagnosticsError, MailRcptDataConfig, MailRcptDataConfigurationError,
+    MailRcptReceivedConfig,
+};
+pub(crate) use message::{AttachmentEventBatch, MessageInputIdentity};
 pub use message::{
     HeaderSenderCandidate, SenderCandidateError, SenderHeaderState, SenderInputError,
     SenderInputSettings, SenderMessageInput, SenderStreamSettings, StreamInputError,
@@ -155,8 +179,9 @@ fn session_permits() -> Arc<Semaphore> {
 }
 
 /// Explicit intermediate MAIL/RCPT core using this same transport dispatcher.
-/// Full hooks, relay policy and queue publication are not connected: DATA stays
-/// refused. Normal serve/Main listeners retain their existing refusal route.
+/// Optional private DATA resources connect actual MIME/attachment refusal.
+/// Full hooks and queue publication remain unavailable; there is no final250.
+/// Normal serve/Main listeners retain their existing refusal route.
 pub async fn serve_mail_rcpt_core(
     listener: TcpListener,
     mode: SubmissionMode,
@@ -316,6 +341,8 @@ struct State<G> {
     grant: Option<Arc<G>>,
     core_binding: Option<core::CoreBinding>,
     transport: Option<ConnectionIdentity>,
+    connection: Option<received::SessionMetadata>,
+    transaction_count: u64,
     envelope: Option<core::EnvelopeOwner>,
     epoch: Arc<()>,
     commands: usize,
@@ -328,6 +355,11 @@ enum GreetingVerb {
 }
 impl<G> Default for State<G> {
     fn default() -> Self {
+        Self::initial(None)
+    }
+}
+impl<G> State<G> {
+    fn initial(connection: Option<received::SessionMetadata>) -> Self {
         Self {
             ehlo: false,
             greeting: None,
@@ -336,6 +368,8 @@ impl<G> Default for State<G> {
             grant: None,
             core_binding: None,
             transport: None,
+            connection,
+            transaction_count: 0,
             envelope: None,
             epoch: Arc::new(()),
             commands: 0,
@@ -425,8 +459,9 @@ async fn session<B: Backend>(
     deadline: Instant,
     input_profile: Option<SmtpInputProfile>,
 ) -> Result<(), ()> {
+    let metadata = received::SessionMetadata::accepted(&stream).map_err(|_| ())?;
     let mut stream = crate::smtp_data::ConnectionIoActor::new(stream);
-    let mut state = State::default();
+    let mut state = State::initial(Some(metadata));
     state.bind_transport(&stream);
     if matches!(mode, SubmissionMode::StartTls) {
         reply(
@@ -460,6 +495,12 @@ async fn session<B: Backend>(
     let stream = timeout_at(handshake_deadline, TlsAcceptor::from(config).accept(stream))
         .await
         .map_err(|_| ())?
+        .map_err(|_| ())?;
+    state
+        .connection
+        .as_mut()
+        .ok_or(())?
+        .note_tls(stream.get_ref().1)
         .map_err(|_| ())?;
     let mut stream = crate::smtp_data::ConnectionIoActor::new(stream);
     state.bind_transport(&stream);
@@ -568,6 +609,24 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G> EnvelopeCommand<
         self.acknowledge(bytes, limits, deadline).await?;
         self.finish()
     }
+    fn finish_refusal(
+        &mut self,
+        completion: crate::smtp_data::FinalRefusalCompletion,
+    ) -> Result<(), ()> {
+        if !Arc::ptr_eq(&self.epoch, &self.state.epoch) {
+            return Err(());
+        }
+        self.stream
+            .complete_final_refusal(completion)
+            .map_err(|_| ())?;
+        // This consumes the actual FINAL operation, never an earlier354 flag
+        // or summary. No await separates it from invalidating this transaction.
+        self.envelope = None;
+        self.state.reset_envelope();
+        self.epoch = self.state.epoch.clone();
+        self.completed = true;
+        Ok(())
+    }
 }
 
 async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
@@ -649,6 +708,15 @@ async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
         // All syntax/ESMTP/SIZE gates precede reset. Once valid, the old owner
         // is destroyed even if construction or later policy fails.
         operation.reset();
+        operation.state.transaction_count =
+            operation.state.transaction_count.checked_add(1).ok_or(())?;
+        let transaction_id = operation
+            .state
+            .connection
+            .as_ref()
+            .map(|metadata| metadata.transaction_id(operation.state.transaction_count))
+            .transpose()
+            .map_err(|_| ())?;
         let encoding = if operation
             .state
             .greeting
@@ -661,7 +729,7 @@ async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
         };
         let owner = match timeout_at(
             deadline.min(Instant::now() + limits.idle),
-            core::EnvelopeOwner::new(binding, parsed, encoding),
+            core::EnvelopeOwner::new_for_session(binding, parsed, encoding, transaction_id),
         )
         .await
         {
@@ -734,6 +802,9 @@ async fn core_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, G>(
             return operation
                 .respond(b"503 5.5.1 Use RCPT before DATA\r\n", limits, deadline)
                 .await;
+        }
+        if binding.services.data.is_some() {
+            return data::run(&mut operation, binding, limits, deadline).await;
         }
         use crate::smtp_auth::{
             SubmissionLimitDecision as Decision, SubmissionLimitError as Error,

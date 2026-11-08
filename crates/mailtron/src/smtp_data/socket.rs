@@ -94,18 +94,26 @@ pub struct DataSocketReader<R: AsyncRead + Unpin + Send + 'static> {
 }
 pub(crate) struct PreparedDataRead {
     framer: DataFramer,
-    deadlines: Deadlines,
+    timeouts: DataSocketTimeouts,
     runtime: tokio::runtime::Handle,
 }
 impl<R: AsyncRead + Unpin + Send + 'static> DataSocketReader<R> {
+    pub(crate) fn awaiting_reply_is_live(&self) -> bool {
+        self.dot_seen
+            && self.terminal.is_none()
+            && self.finish.is_some()
+            && self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
     pub(crate) fn prepare_start(
         profile: DataFramingProfile,
         limits: DataFramingLimits,
         timeouts: DataSocketTimeouts,
     ) -> Result<PreparedDataRead, DataSocketError> {
+        let framer = DataFramer::new(profile, limits)?;
+        Deadlines::validate(timeouts)?;
         Ok(PreparedDataRead {
-            framer: DataFramer::new(profile, limits)?,
-            deadlines: Deadlines::new(timeouts)?,
+            framer,
+            timeouts,
             runtime: tokio::runtime::Handle::try_current()
                 .map_err(|_| DataSocketError::InvalidState)?,
         })
@@ -116,29 +124,42 @@ impl<R: AsyncRead + Unpin + Send + 'static> DataSocketReader<R> {
         limits: DataFramingLimits,
         timeouts: DataSocketTimeouts,
     ) -> Result<Self, DataSocketError> {
-        Ok(Self::start_prepared(
-            reader,
-            Self::prepare_start(profile, limits, timeouts)?,
-        ))
+        Self::start_prepared(reader, Self::prepare_start(profile, limits, timeouts)?)
     }
-    pub(crate) fn start_prepared(reader: R, prepared: PreparedDataRead) -> Self {
+    pub(crate) fn start_prepared(
+        reader: R,
+        prepared: PreparedDataRead,
+    ) -> Result<Self, DataSocketError> {
+        Self::start_prepared_bounded(reader, prepared, None)
+    }
+    pub(crate) fn start_prepared_bounded(
+        reader: R,
+        prepared: PreparedDataRead,
+        connection_deadline: Option<Instant>,
+    ) -> Result<Self, DataSocketError> {
         let PreparedDataRead {
             framer,
-            deadlines,
+            timeouts,
             runtime,
         } = prepared;
+        // Preparation validates durations, but only activation anchors DATA
+        // time. In the real entry path this is strictly after the 354 ACK.
+        let mut deadlines = Deadlines::new(timeouts)?;
+        if let Some(connection_deadline) = connection_deadline {
+            deadlines.total_end = deadlines.total_end.min(connection_deadline);
+        }
         let total_end = deadlines.total_end;
         let (sender, frames) = mpsc::channel(1);
         let (finish, requested) = oneshot::channel();
         let task = runtime.spawn(run(reader, framer, sender, requested, deadlines));
-        Self {
+        Ok(Self {
             frames,
             task: Some(task),
             finish: Some(finish),
             terminal: None,
             dot_seen: false,
             total_end,
-        }
+        })
     }
 
     pub async fn next_frame(&mut self) -> Result<DataFrame, DataSocketError> {
@@ -191,7 +212,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> DataSocketReader<R> {
     pub(crate) async fn write_refusal<W: AsyncWrite + Unpin + Send>(
         mut self,
         mut writer: W,
-        primary: &'static [u8],
+        primary: &[u8],
         limits: DataResponseLimits,
     ) -> Result<ResponseExchange<R, W>, DataResponseError> {
         if let Some(error) = self.terminal {
@@ -363,10 +384,18 @@ struct Deadlines {
     total_end: Instant,
 }
 impl Deadlines {
-    fn new(timeouts: DataSocketTimeouts) -> Result<Self, DataSocketError> {
+    fn validate(timeouts: DataSocketTimeouts) -> Result<(), DataSocketError> {
         if timeouts.idle.is_zero() || timeouts.total.is_zero() {
             return Err(DataFramingError::InvalidLimits.into());
         }
+        let now = Instant::now();
+        if now.checked_add(timeouts.idle).is_none() || now.checked_add(timeouts.total).is_none() {
+            return Err(DataFramingError::InvalidLimits.into());
+        }
+        Ok(())
+    }
+    fn new(timeouts: DataSocketTimeouts) -> Result<Self, DataSocketError> {
+        Self::validate(timeouts)?;
         let now = Instant::now();
         let idle_end = now
             .checked_add(timeouts.idle)

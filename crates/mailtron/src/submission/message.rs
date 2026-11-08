@@ -23,6 +23,7 @@ use crate::{
 };
 use mailtron_config::SmtpInputProfile;
 use std::num::NonZeroU64;
+use std::sync::{Arc, Weak};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SenderInputSettings {
@@ -158,6 +159,7 @@ pub enum SenderHeaderState {
 /// Private fields prevent substituting an independently supplied envelope or
 /// collector. All header changes pass through this same owner.
 pub struct SenderMessageInput {
+    identity: Arc<()>,
     mail: ParsedMailCommand,
     headers: DecodedDataHeaderCollector,
     framed_line_limit: usize,
@@ -165,6 +167,39 @@ pub struct SenderMessageInput {
     stream_encoding: BufferEncoding,
     body: Option<body::BodyInput>,
     discard_data: bool,
+}
+
+/// Stable across moves and header changes; a weak observation cannot keep an
+/// old message alive or bind another message from the same authenticated actor.
+#[derive(Clone)]
+pub(crate) struct MessageInputIdentity {
+    value: Weak<()>,
+}
+/// An actual drained batch; callers cannot replace its events or input stamp.
+pub(crate) struct AttachmentEventBatch {
+    identity: MessageInputIdentity,
+    events: Vec<crate::mime_body::BodyEvent>,
+}
+impl AttachmentEventBatch {
+    pub(crate) fn identity(&self) -> &MessageInputIdentity {
+        &self.identity
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+    pub(crate) fn into_events(self) -> std::vec::IntoIter<crate::mime_body::BodyEvent> {
+        self.events.into_iter()
+    }
+}
+impl MessageInputIdentity {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.value.ptr_eq(&other.value) && self.value.upgrade().is_some()
+    }
+    pub(crate) fn matches(&self, input: &SenderMessageInput) -> bool {
+        self.value
+            .upgrade()
+            .is_some_and(|value| Arc::ptr_eq(&value, &input.identity))
+    }
 }
 
 /// Keeps the message borrow and, when available, that collector's exact header
@@ -243,6 +278,7 @@ impl SenderMessageInput {
         .await
         .map_err(SenderInputError::Headers)?;
         Ok(Self {
+            identity: Arc::new(()),
             mail,
             headers,
             framed_line_limit: settings.collection.max_line_bytes,
@@ -280,6 +316,11 @@ impl SenderMessageInput {
 
     pub(in crate::submission) fn parsed_mail(&self) -> &ParsedMailCommand {
         &self.mail
+    }
+    pub(crate) fn identity(&self) -> MessageInputIdentity {
+        MessageInputIdentity {
+            value: Arc::downgrade(&self.identity),
+        }
     }
     pub fn stream_metadata(&self) -> Option<&MessageStream> {
         self.stream.as_ref()

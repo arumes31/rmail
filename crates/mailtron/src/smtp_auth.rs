@@ -3,6 +3,7 @@ mod recipient;
 #[cfg(test)]
 mod recipient_race_tests;
 mod sender;
+mod submission_domain;
 mod submission_limits;
 mod submission_limits_service;
 use crate::password_verify::{PasswordError, prepare_sha512};

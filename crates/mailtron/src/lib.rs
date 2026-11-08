@@ -3,6 +3,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
 
+mod attachment;
+mod attachment_archive;
+mod attachment_primitives;
 mod authority_guard;
 pub mod data_headers;
 mod ecma_string;

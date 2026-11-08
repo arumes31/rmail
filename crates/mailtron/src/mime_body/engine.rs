@@ -3,6 +3,31 @@ use crate::header_decode::{CharsetBranch, DecodedHeaderField, EncodedCharset};
 use base64::Engine;
 
 impl BodyTree {
+    /// Observe the existing bounded raw header owner. Root headers live in the
+    /// supplied collector; child headers live in this tree. Callers must supply
+    /// their same message's collector; this borrowed view is no ownership,
+    /// completion, DATA acknowledgment or attachment-policy proof.
+    pub(crate) fn observed_content_type<'a>(
+        &'a self,
+        id: PartId,
+        root: &'a DecodedDataHeaderCollector,
+    ) -> Result<Option<ObservedContentType<'a>>, BodyError> {
+        let part = self.parts.get(id).ok_or(BodyError::InvalidState)?;
+        let raw = if id == self.root() {
+            root.raw_headers()
+        } else if let Some(headers) = &part.headers {
+            headers.raw_headers()
+        } else {
+            return Ok(None);
+        };
+        Ok(raw
+            .fields()
+            .find(|field| field.name() == "content-type")
+            .map(|field| ObservedContentType {
+                values: field.values(),
+            }))
+    }
+
     pub(super) fn check_time(&self) -> Result<(), BodyError> {
         if self
             .budget

@@ -1,5 +1,6 @@
 //! Concrete, deliberately limited MAIL/RCPT core admission for the existing listener.
-//! No full hook pipeline, DATA entry, queue publication or durable receipt is issued.
+//! The private DATA resources connect a real negative attachment path. Full
+//! hooks, queue publication and durable acceptance remain unavailable.
 #[cfg(all(test, target_os = "linux"))]
 mod owner_tests;
 use super::{
@@ -59,6 +60,7 @@ pub struct MailRcptCoreServices {
     body: BodyFactory,
     spool: SpoolService,
     pub(super) config: MailRcptCoreConfig,
+    pub(super) data: Option<super::data::SubmissionDataServices>,
 }
 impl MailRcptCoreServices {
     pub fn new(
@@ -104,11 +106,47 @@ impl MailRcptCoreServices {
             body,
             spool,
             config,
+            data: None,
         })
     }
 
+    /// Configure actual providers on this existing Core before sharing it with
+    /// a listener. Configuration does not complete the full hooks or permit a
+    /// final message250. Reconfiguration is rejected without replacing state.
+    pub async fn configure_data(
+        &mut self,
+        config: super::data::MailRcptDataConfig,
+    ) -> Result<(), super::data::MailRcptDataConfigurationError> {
+        super::data::configure(self, config).await
+    }
+
+    /// Bounded local attachment/policy observations for status/admin readers.
+    /// Missing DATA configuration is None; this snapshot conveys no AUTH,
+    /// clean-mail, final-write or queue receipt authority.
+    pub fn attachment_diagnostics(
+        &self,
+    ) -> Result<
+        Option<super::MailRcptAttachmentDiagnosticSnapshot>,
+        super::MailRcptAttachmentDiagnosticsError,
+    > {
+        self.data
+            .as_ref()
+            .map(|data| {
+                data.attachment
+                    .diagnostics()
+                    .map_err(|_| super::MailRcptAttachmentDiagnosticsError)
+            })
+            .transpose()
+    }
+
     pub async fn shutdown(&mut self) -> Result<(), StreamError> {
-        self.spool.shutdown().await
+        let attachment = if let Some(data) = &self.data {
+            data.shutdown().await
+        } else {
+            Ok(())
+        };
+        let spool = self.spool.shutdown().await;
+        attachment.and(spool)
     }
 }
 
@@ -248,6 +286,7 @@ impl Candidate {
 pub(super) struct EnvelopeOwner {
     binding: CoreBinding,
     input: SenderMessageInput,
+    transaction_id: String,
     epoch: Option<Arc<()>>,
     pending: Option<Arc<()>>,
     // Container membership is the private committed status. Preserve the
@@ -255,11 +294,71 @@ pub(super) struct EnvelopeOwner {
     recipients: Vec<Candidate>,
     recipient_bytes: usize,
 }
+
+/// Immutable, origin-bound recipient evidence split from the SAME input's
+/// exclusive borrow. Fresh observations here never authorize queue publication.
+pub(super) struct DataRecipients<'a> {
+    binding: &'a CoreBinding,
+    recipients: &'a [Candidate],
+}
+impl DataRecipients<'_> {
+    pub(super) fn origin(&self) -> &super::AuthenticatedSubmissionOrigin {
+        &self.binding.origin
+    }
+    pub(super) async fn origin_is_current(&self) -> Result<bool, crate::smtp_auth::SmtpAuthError> {
+        if !self.binding.origin.is_live() {
+            return Ok(false);
+        }
+        let current = self.binding.auth.revalidate(&self.binding.grant).await?;
+        Ok(current && self.binding.origin.is_live())
+    }
+    pub(super) async fn are_current(&self) -> Result<bool, RecipientError> {
+        if !self.binding.origin.is_live() {
+            return Ok(false);
+        }
+        for recipient in self.recipients {
+            if !self
+                .binding
+                .auth
+                .submission_recipient_plan_is_current(&self.binding.origin, &recipient.plan)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(self.binding.origin.is_live())
+    }
+    pub(super) async fn sender_domain_is_local(
+        &self,
+        name: &str,
+    ) -> Result<bool, crate::smtp_auth::SmtpAuthError> {
+        self.binding
+            .auth
+            .submission_sender_domain_is_local(&self.binding.origin, name)
+            .await
+    }
+}
+pub(super) struct DataOwnerParts<'a> {
+    pub(super) input: &'a mut SenderMessageInput,
+    pub(super) recipients: DataRecipients<'a>,
+    pub(super) transaction_id: &'a str,
+}
 impl EnvelopeOwner {
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) async fn new(
         binding: CoreBinding,
         mail: ParsedMailCommand,
         encoding: BufferEncoding,
+    ) -> Result<Self, CoreError> {
+        Self::new_for_session(binding, mail, encoding, None).await
+    }
+
+    pub(super) async fn new_for_session(
+        binding: CoreBinding,
+        mail: ParsedMailCommand,
+        encoding: BufferEncoding,
+        transaction_id: Option<String>,
     ) -> Result<Self, CoreError> {
         if !binding.origin.is_live() {
             return Err(CoreError::InvalidState);
@@ -277,7 +376,19 @@ impl EnvelopeOwner {
                 break current;
             }
         };
-        let uuid = format!("core-{sequence}"); // Diagnostic name, never the authority identity.
+        let uuid = match transaction_id {
+            Some(id)
+                if !id.is_empty()
+                    && id.len() <= 80
+                    && id.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.')
+                    }) =>
+            {
+                id
+            }
+            Some(_) => return Err(CoreError::InvalidState),
+            None => format!("core-{sequence}"), // Component-only diagnostic; never an authority.
+        };
         let config = binding.services.config;
         let stream = PreparedSenderStream::new(SenderStreamSettings {
             service: &binding.services.spool,
@@ -298,6 +409,7 @@ impl EnvelopeOwner {
         Ok(Self {
             binding,
             input,
+            transaction_id: uuid,
             epoch: Some(Arc::new(())),
             pending: None,
             recipients: Vec::new(),
@@ -307,6 +419,20 @@ impl EnvelopeOwner {
 
     pub(super) fn has_recipients(&self) -> bool {
         self.epoch.is_some() && !self.recipients.is_empty()
+    }
+
+    pub(super) fn data_parts(&mut self) -> Result<DataOwnerParts<'_>, CoreError> {
+        if self.epoch.is_none() || self.pending.is_some() || self.recipients.is_empty() {
+            return Err(CoreError::InvalidState);
+        }
+        Ok(DataOwnerParts {
+            input: &mut self.input,
+            recipients: DataRecipients {
+                binding: &self.binding,
+                recipients: &self.recipients,
+            },
+            transaction_id: &self.transaction_id,
+        })
     }
 
     pub(super) async fn inspect_submission_limits(

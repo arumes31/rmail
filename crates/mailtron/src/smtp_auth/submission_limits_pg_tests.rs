@@ -6,6 +6,7 @@ use super::envelope_core_tests::fixture;
 #[allow(dead_code)]
 #[path = "../../tests/support/webauthn_fixture.rs"]
 mod webauthn_fixture;
+pub(super) use webauthn_fixture::PASSWORD as SESSION_PASSWORD;
 
 use super::{
     CoreBackend, Limits, MailRcptCoreServices, State,
@@ -622,7 +623,7 @@ async fn submission_limits_postgres_component_contract() {
     );
 }
 
-async fn prepare_session_database() -> crate::smtp_auth::SmtpAuthenticator {
+pub(super) async fn prepare_session_database() -> crate::smtp_auth::SmtpAuthenticator {
     use crate::{
         identity_import::{ImportLimits, capture_identity_snapshot},
         identity_projection::{
@@ -801,7 +802,7 @@ async fn submission_limits_session_expiry_postgres_contract() {
     let mut plain = vec![0];
     plain.extend_from_slice(USER.as_bytes());
     plain.push(0);
-    plain.extend_from_slice(webauthn_fixture::PASSWORD.as_bytes());
+    plain.extend_from_slice(SESSION_PASSWORD.as_bytes());
     let args = format!("PLAIN {}", STANDARD.encode(plain));
     let authenticate = super::authenticate(
         &mut actor,
