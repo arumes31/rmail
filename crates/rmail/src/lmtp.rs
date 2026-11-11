@@ -328,6 +328,7 @@ pub struct Session<S> {
     authenticated: bool,
     auth_step: Option<AuthStep>,
     auth_failures: u8,
+    recorder: Option<crate::stats::StatsRecorder>,
 }
 
 #[derive(Debug)]
@@ -364,7 +365,20 @@ where
             authenticated: false,
             auth_step: None,
             auth_failures: 0,
+            recorder: None,
         })
+    }
+
+    /// SMTP: count recipients, messages, rejects, AUTH and TLS sessions.
+    pub fn with_recorder(mut self, recorder: crate::stats::StatsRecorder) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    fn count(&self, counter: crate::stats::Counter) {
+        if let Some(recorder) = &self.recorder {
+            recorder.add(counter, 1);
+        }
     }
 
     /// SMTP: record the connecting peer for the Received header.
@@ -383,6 +397,7 @@ where
     pub fn tls_started(&mut self) {
         self.starttls_pending = false;
         self.tls = true;
+        self.count(crate::stats::Counter::TlsSessions);
         self.saw_lhlo = false;
         self.authenticated = false;
         self.auth_step = None;
@@ -670,6 +685,7 @@ where
         match self.sink.authenticate(login, password) {
             AuthResult::Accepted => {
                 self.authenticated = true;
+                self.count(crate::stats::Counter::AuthSuccess);
                 reply(out, 235, "2.7.0", "Authentication successful");
             }
             AuthResult::Rejected => self.auth_failed(out),
@@ -679,6 +695,7 @@ where
 
     fn auth_failed(&mut self, out: &mut Vec<u8>) {
         self.auth_failures += 1;
+        self.count(crate::stats::Counter::AuthFailure);
         reply(out, 535, "5.7.8", "Authentication credentials invalid");
         if self.auth_failures >= MAX_AUTH_FAILURES {
             reply(out, 421, "4.7.0", "Too many authentication failures");
@@ -748,10 +765,14 @@ where
         }
         match self.sink.rcpt(&parsed.address) {
             RcptResult::Accepted => {
+                self.count(crate::stats::Counter::SmtpRecipients);
                 self.transaction.recipients.push(parsed.address);
                 reply(out, 250, "2.1.5", "Ok");
             }
-            RcptResult::Rejected(failure) => write_failure(out, &failure, &parsed.address),
+            RcptResult::Rejected(failure) => {
+                self.count(crate::stats::Counter::SmtpRejected);
+                write_failure(out, &failure, &parsed.address)
+            }
         }
     }
 
@@ -893,6 +914,17 @@ where
 
     /// SMTP has one final reply for the whole transaction.
     fn finish_smtp_data(&mut self, data: DataState, out: &mut Vec<u8>) {
+        let before = out.len();
+        self.finish_smtp_transaction(data, out);
+        let counter = if out[before..].starts_with(b"250 ") {
+            crate::stats::Counter::SmtpMessages
+        } else {
+            crate::stats::Counter::SmtpRejected
+        };
+        self.count(counter);
+    }
+
+    fn finish_smtp_transaction(&mut self, data: DataState, out: &mut Vec<u8>) {
         let recipients = std::mem::take(&mut self.transaction.recipients);
         self.transaction.mail_from = None;
         if data.bare_line_ending {

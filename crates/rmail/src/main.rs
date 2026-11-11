@@ -223,6 +223,12 @@ async fn serve() -> Result<(), String> {
             });
     let dovecot_stats = std::sync::Arc::new(rmail::dovecot_stats::DovecotStats::new());
     let stats_registry = std::sync::Arc::new(rmail::stats::StatsRegistry::new());
+    let daily_stats = std::sync::Arc::new(
+        rmail::stats::DailyStats::new(rmail::stats::DEFAULT_DAILY_DAYS)
+            .ok_or("invalid daily stats configuration")?,
+    );
+    let stats_recorder =
+        rmail::stats::StatsRecorder::new(stats_registry.clone(), daily_stats.clone());
     let connections = std::sync::Arc::new(
         rmail::connection_registry::ConnectionRegistry::new(
             rmail::connection_registry::RegistryLimits::default(),
@@ -516,10 +522,7 @@ async fn serve() -> Result<(), String> {
             };
             let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
                 .map_err(|_| "cannot open the admin queue spool".to_string())?;
-            let daily = std::sync::Arc::new(
-                rmail::stats::DailyStats::new(rmail::stats::DEFAULT_DAILY_DAYS)
-                    .ok_or("invalid admin daily stats configuration")?,
-            );
+            let daily = daily_stats.clone();
             let redis: Option<std::sync::Arc<dyn rmail::redis_admin::RedisAdmin>> =
                 match std::env::var("REDIS_ADMIN_URL") {
                     Ok(url) => {
@@ -844,6 +847,7 @@ async fn serve() -> Result<(), String> {
                     rmail::connection_diagnostics::Service::Smtp,
                     certificates.clone(),
                     Some(connections.clone()),
+                    Some(stats_recorder.clone()),
                     stop.subscribe(),
                 ));
             }
@@ -873,13 +877,18 @@ async fn serve() -> Result<(), String> {
                         rmail::connection_diagnostics::Service::Submission,
                         certificates.clone(),
                         Some(connections.clone()),
+                        Some(stats_recorder.clone()),
                         stop.subscribe(),
                     ));
                 }
             }
         }
         if let Some(service) = queue {
-            services.spawn(service.serve(stop.subscribe()));
+            services.spawn(
+                service
+                    .with_stats(stats_recorder.clone())
+                    .serve(stop.subscribe()),
+            );
         }
         eprintln!(
             "development HTTPS status service listening on {}; loopback health on {}; message acceptance is not ready",

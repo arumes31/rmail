@@ -511,6 +511,7 @@ pub async fn serve<S, F>(
     service: crate::connection_diagnostics::Service,
     tls: watch::Receiver<Arc<rustls::ServerConfig>>,
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
+    stats: Option<crate::stats::StatsRecorder>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), &'static str>
 where
@@ -555,12 +556,17 @@ where
                 let make_sink = make_sink.clone();
                 let tls = tls.borrow().clone();
                 let registry = registry.clone();
+                let stats = stats.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
                     let tracked = registry
                         .as_ref()
                         .and_then(|registry| registry.open(service, peer.ip(), false));
-                    let Ok(session) = Session::new(config, make_sink()) else { return };
+                    let Ok(mut session) = Session::new(config, make_sink()) else { return };
+                    if let Some(stats) = stats {
+                        stats.add(crate::stats::Counter::SmtpConnections, 1);
+                        session = session.with_recorder(stats);
+                    }
                     let session = session.with_peer(peer.ip());
                     let _ = handle_connection(stream, session, mode, tls, tracked.as_ref()).await;
                 });
@@ -805,6 +811,11 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let queue = Arc::new(Queue::default());
         let wake = Arc::new(Notify::new());
+        let registry = Arc::new(crate::stats::StatsRegistry::new());
+        let stats = crate::stats::StatsRecorder::new(
+            registry.clone(),
+            Arc::new(crate::stats::DailyStats::new(2).unwrap()),
+        );
         let (_tls_tx, tls_rx) = watch::channel(test_tls());
         let (stop_tx, stop_rx) = watch::channel(false);
         let server = tokio::spawn(serve(
@@ -821,6 +832,7 @@ mod tests {
             crate::connection_diagnostics::Service::Smtp,
             tls_rx,
             None,
+            Some(stats.clone()),
             stop_rx,
         ));
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -851,6 +863,11 @@ mod tests {
             "{transcript}"
         );
         assert_eq!(queue.0.lock().unwrap().len(), 1);
+        use crate::stats::Counter;
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.get(Counter::SmtpConnections), 1);
+        assert_eq!(snapshot.get(Counter::SmtpRecipients), 1);
+        assert_eq!(snapshot.get(Counter::SmtpMessages), 1);
         stop_tx.send(true).unwrap();
         server.await.unwrap().unwrap();
     }

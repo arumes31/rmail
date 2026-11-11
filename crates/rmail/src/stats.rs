@@ -144,6 +144,30 @@ impl StatsRegistry {
 
 /// Bounded UTC-day counters. At most `max_days` buckets are retained; a new day
 /// evicts the oldest bucket. No labels or per-user keys exist here.
+/// Process counters plus the UTC-day buckets the admin dashboard reads.
+#[derive(Clone, Debug)]
+pub struct StatsRecorder {
+    registry: std::sync::Arc<StatsRegistry>,
+    daily: std::sync::Arc<DailyStats>,
+}
+
+impl StatsRecorder {
+    pub fn new(registry: std::sync::Arc<StatsRegistry>, daily: std::sync::Arc<DailyStats>) -> Self {
+        Self { registry, daily }
+    }
+
+    pub fn add(&self, counter: Counter, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        self.registry.increment(counter, amount);
+        // A poisoned bucket lock only loses the daily view, never the counter.
+        let _ = self
+            .daily
+            .record(utc_day(SystemTime::now()), counter, amount);
+    }
+}
+
 #[derive(Debug)]
 pub struct DailyStats {
     max_days: usize,

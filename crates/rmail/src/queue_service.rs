@@ -153,6 +153,7 @@ pub struct QueueService {
     outbound: Option<Outbound>,
     local: Option<LocalRoute>,
     wake: Arc<Notify>,
+    stats: Option<crate::stats::StatsRecorder>,
     config: QueueServiceConfig,
 }
 
@@ -169,6 +170,7 @@ impl QueueService {
             outbound: Some(Outbound { resolver, client }),
             local: None,
             wake: Arc::new(Notify::new()),
+            stats: None,
             config,
         })
     }
@@ -186,8 +188,15 @@ impl QueueService {
             outbound: None,
             local: Some(local),
             wake: Arc::new(Notify::new()),
+            stats: None,
             config,
         })
+    }
+
+    /// Count delivered, deferred and bounced jobs per cycle.
+    pub fn with_stats(mut self, stats: crate::stats::StatsRecorder) -> Self {
+        self.stats = Some(stats);
+        self
     }
 
     pub fn with_local(mut self, local: LocalRoute) -> Self {
@@ -310,6 +319,7 @@ impl QueueService {
             }),
             local: None,
             wake: Arc::new(Notify::new()),
+            stats: None,
             config,
         }))
     }
@@ -361,6 +371,12 @@ impl QueueService {
             let now = unix_now();
             match self.run_once(now).await {
                 Ok(summary) => {
+                    if let Some(stats) = &self.stats {
+                        use crate::stats::Counter;
+                        stats.add(Counter::Delivered, summary.delivered as u64);
+                        stats.add(Counter::Deferred, summary.deferred as u64);
+                        stats.add(Counter::Bounced, summary.failed as u64);
+                    }
                     if summary.attempted > 0 || summary.dsns_enqueued > 0 {
                         eprintln!(
                             "queue cycle: listed={} attempted={} delivered={} deferred={} failed={} skipped={} dsns={} duplicates={}",
