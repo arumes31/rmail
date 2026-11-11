@@ -23,6 +23,8 @@ pub struct SubmitServices {
     pub directory: Arc<dyn RecipientDirectory>,
     pub queue: Arc<dyn AliasForwarder + Send + Sync>,
     pub wake: Arc<Notify>,
+    /// Signs with the `From:` domain key before queueing (`DKIM_KEY_DIR`).
+    pub dkim: Option<Arc<crate::dkim::DkimSigner>>,
 }
 
 impl SubmitServices {
@@ -164,6 +166,24 @@ impl RecipientSink for SubmitSink {
                 targets.push(recipient);
             }
         }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // A broken key must not stop mail: it goes out unsigned and is logged.
+        let signed = match self
+            .services
+            .dkim
+            .as_ref()
+            .map(|dkim| dkim.sign(message, now))
+        {
+            Some(Ok(Some(signed))) => Some(signed),
+            Some(Err(error)) => {
+                eprintln!("DKIM signing skipped: {error}");
+                None
+            }
+            _ => None,
+        };
+        let message = signed.as_deref().unwrap_or(message);
         if self
             .services
             .queue

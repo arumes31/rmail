@@ -27,6 +27,7 @@ pub mod data_headers;
 pub mod data_layout;
 pub mod dav;
 pub mod diagnostics_web;
+pub mod dkim;
 pub mod dmarc;
 pub mod dmarc_report;
 pub mod dns;

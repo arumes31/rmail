@@ -1,0 +1,464 @@
+//! DKIM signing for submitted mail (RFC 6376 relaxed/relaxed canonicalization,
+//! RSA-SHA256, and Ed25519-SHA256 from RFC 8463).
+//!
+//! Keys use the Haraka `dkim_sign` layout the legacy server also uses, so imported keys
+//! sign unchanged: `<DKIM_KEY_DIR>/<domain>/private` (PEM, PKCS#1 or PKCS#8)
+//! and `<DKIM_KEY_DIR>/<domain>/selector`. The signing domain is the domain of
+//! the `From:` header so the signature aligns for DMARC.
+
+use std::path::PathBuf;
+
+use base64::Engine as _;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
+use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::pem::PemObject;
+use sha2::{Digest, Sha256};
+
+/// Header fields signed when present; `from` is also over-signed so a second
+/// `From:` cannot be added without breaking the signature.
+const SIGNED_HEADERS: &[&str] = &[
+    "from",
+    "to",
+    "cc",
+    "subject",
+    "date",
+    "message-id",
+    "reply-to",
+    "in-reply-to",
+    "references",
+    "mime-version",
+    "content-type",
+    "content-transfer-encoding",
+];
+const MAX_KEY_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DkimError {
+    /// The key file is unreadable or not a supported private key.
+    InvalidKey,
+    /// The selector file is missing or malformed.
+    InvalidSelector,
+    /// The message has no header section to sign.
+    InvalidMessage,
+    Signing,
+}
+
+impl std::fmt::Display for DkimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dkim: {self:?}")
+    }
+}
+
+impl std::error::Error for DkimError {}
+
+pub enum DkimKey {
+    Rsa(RsaKeyPair),
+    Ed25519(Ed25519KeyPair),
+}
+
+impl DkimKey {
+    pub fn from_pem(pem: &[u8]) -> Result<Self, DkimError> {
+        match PrivateKeyDer::from_pem_slice(pem).map_err(|_| DkimError::InvalidKey)? {
+            PrivateKeyDer::Pkcs1(der) => RsaKeyPair::from_der(der.secret_pkcs1_der())
+                .map(Self::Rsa)
+                .map_err(|_| DkimError::InvalidKey),
+            PrivateKeyDer::Pkcs8(der) => {
+                let der = der.secret_pkcs8_der();
+                RsaKeyPair::from_pkcs8(der)
+                    .map(Self::Rsa)
+                    .or_else(|_| Ed25519KeyPair::from_pkcs8_maybe_unchecked(der).map(Self::Ed25519))
+                    .map_err(|_| DkimError::InvalidKey)
+            }
+            _ => Err(DkimError::InvalidKey),
+        }
+    }
+
+    fn algorithm(&self) -> &'static str {
+        match self {
+            Self::Rsa(_) => "rsa-sha256",
+            Self::Ed25519(_) => "ed25519-sha256",
+        }
+    }
+
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, DkimError> {
+        match self {
+            Self::Rsa(key) => {
+                let mut signature = vec![0; key.public().modulus_len()];
+                key.sign(
+                    &RSA_PKCS1_SHA256,
+                    &SystemRandom::new(),
+                    data,
+                    &mut signature,
+                )
+                .map_err(|_| DkimError::Signing)?;
+                Ok(signature)
+            }
+            // RFC 8463: Ed25519 signs the SHA-256 hash of the header data.
+            Self::Ed25519(key) => Ok(key.sign(&Sha256::digest(data)).as_ref().to_vec()),
+        }
+    }
+}
+
+/// Signs with the key of the message's `From:` domain, when one exists.
+pub struct DkimSigner {
+    dir: PathBuf,
+}
+
+impl DkimSigner {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Returns the message with a `DKIM-Signature` prepended, or `None` when
+    /// no key is configured for the `From:` domain.
+    // shortcut: key files are read per message (small, page-cached); cache by mtime if this shows up in profiles.
+    pub fn sign(&self, message: &[u8], now: u64) -> Result<Option<Vec<u8>>, DkimError> {
+        let Some(domain) = from_domain(message) else {
+            return Ok(None);
+        };
+        let dir = self.dir.join(&domain);
+        let Ok(meta) = std::fs::metadata(dir.join("private")) else {
+            return Ok(None);
+        };
+        if meta.len() > MAX_KEY_BYTES {
+            return Err(DkimError::InvalidKey);
+        }
+        let key = std::fs::read(dir.join("private")).map_err(|_| DkimError::InvalidKey)?;
+        let key = DkimKey::from_pem(&key)?;
+        let selector = std::fs::read_to_string(dir.join("selector"))
+            .map_err(|_| DkimError::InvalidSelector)?;
+        let selector = selector.trim();
+        if selector.is_empty()
+            || selector.len() > 63
+            || !selector
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        {
+            return Err(DkimError::InvalidSelector);
+        }
+        let header = signature_header(message, &domain, selector, &key, now)?;
+        let mut signed = header.into_bytes();
+        signed.extend_from_slice(message);
+        Ok(Some(signed))
+    }
+}
+
+/// Build the complete `DKIM-Signature: ...\r\n` header line.
+pub fn signature_header(
+    message: &[u8],
+    domain: &str,
+    selector: &str,
+    key: &DkimKey,
+    now: u64,
+) -> Result<String, DkimError> {
+    let (headers, body) = split_message(message).ok_or(DkimError::InvalidMessage)?;
+    let body_hash =
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(relaxed_body(body)));
+    let mut names: Vec<&str> = SIGNED_HEADERS
+        .iter()
+        .copied()
+        .filter(|name| {
+            headers
+                .iter()
+                .any(|field| field_name(field).eq_ignore_ascii_case(name))
+        })
+        .collect();
+    if !names.contains(&"from") {
+        return Err(DkimError::InvalidMessage);
+    }
+    names.push("from");
+    let unsigned = format!(
+        "DKIM-Signature: v=1; a={}; c=relaxed/relaxed; d={domain}; s={selector};\r\n\tt={now}; h={};\r\n\tbh={body_hash};\r\n\tb=",
+        key.algorithm(),
+        names.join(":")
+    );
+    let data = header_hash_input(&headers, &names, &unsigned);
+    let signature = base64::engine::general_purpose::STANDARD.encode(key.sign(&data)?);
+    Ok(format!("{unsigned}{signature}\r\n"))
+}
+
+/// Canonical header data: the selected fields (bottom-up per name) followed
+/// by the signature field itself with an empty `b=` and no trailing CRLF.
+pub(crate) fn header_hash_input(headers: &[&str], names: &[&str], signature: &str) -> Vec<u8> {
+    let mut used = vec![false; headers.len()];
+    let mut data = Vec::new();
+    for name in names {
+        // Each listing consumes the next unused instance from the bottom;
+        // a missing instance contributes nothing (over-signing).
+        if let Some(index) = (0..headers.len())
+            .rev()
+            .find(|&i| !used[i] && field_name(headers[i]).eq_ignore_ascii_case(name.trim()))
+        {
+            used[index] = true;
+            data.extend_from_slice(relaxed_header(headers[index]).as_bytes());
+            data.extend_from_slice(b"\r\n");
+        }
+    }
+    data.extend_from_slice(relaxed_header(signature.trim_end_matches("\r\n")).as_bytes());
+    data
+}
+
+/// Header fields (with folding, without the final CRLF) and the body.
+pub(crate) fn split_message(message: &[u8]) -> Option<(Vec<&str>, &[u8])> {
+    let end = message.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&message[..end]).ok()?;
+    let body = &message[end + 4..];
+    let mut fields: Vec<&str> = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    for line in head.split("\r\n") {
+        if offset > 0 && !line.starts_with([' ', '\t']) {
+            fields.push(&head[start..offset - 2]);
+            start = offset;
+        }
+        offset += line.len() + 2;
+    }
+    fields.push(&head[start..]);
+    Some((fields, body))
+}
+
+fn field_name(field: &str) -> &str {
+    field
+        .split_once(':')
+        .map_or("", |(name, _)| name.trim_end())
+}
+
+/// RFC 6376 3.4.2 relaxed header canonicalization (no trailing CRLF).
+pub(crate) fn relaxed_header(field: &str) -> String {
+    let (name, value) = field.split_once(':').unwrap_or((field, ""));
+    let unfolded = value.replace("\r\n", "");
+    let mut out = name.trim_end().to_ascii_lowercase();
+    out.push(':');
+    let mut space = false;
+    for c in unfolded.trim_matches([' ', '\t']).chars() {
+        if c == ' ' || c == '\t' {
+            space = true;
+        } else {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// RFC 6376 3.4.4 relaxed body canonicalization.
+pub(crate) fn relaxed_body(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut lines: Vec<&[u8]> = body.split(|&b| b == b'\n').collect();
+    // A body ending in CRLF yields a final empty piece; it is not a line.
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let mut space = false;
+        let mut text = Vec::with_capacity(line.len());
+        for &b in line {
+            if b == b' ' || b == b'\t' {
+                space = true;
+            } else {
+                if space {
+                    text.push(b' ');
+                    space = false;
+                }
+                text.push(b);
+            }
+        }
+        out.extend_from_slice(&text);
+        out.extend_from_slice(b"\r\n");
+    }
+    // Ignore all empty lines at the end of the body.
+    while out.ends_with(b"\r\n\r\n") {
+        out.truncate(out.len() - 2);
+    }
+    if out == b"\r\n" {
+        out.clear();
+    }
+    out
+}
+
+/// Lower-case domain of the (last) `From:` header address.
+fn from_domain(message: &[u8]) -> Option<String> {
+    let (headers, _) = split_message(message)?;
+    let field = headers
+        .iter()
+        .rev()
+        .find(|field| field_name(field).eq_ignore_ascii_case("from"))?;
+    let value = field.split_once(':')?.1.replace("\r\n", "");
+    let address = match (value.rfind('<'), value.rfind('>')) {
+        (Some(open), Some(close)) if open < close => value[open + 1..close].to_owned(),
+        _ => value
+            .split_whitespace()
+            .find(|token| token.contains('@'))?
+            .to_owned(),
+    };
+    let domain = address.rsplit_once('@')?.1.trim().trim_end_matches('.');
+    (!domain.is_empty()
+        && domain.len() <= 253
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    .then(|| domain.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{
+        ED25519, RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, UnparsedPublicKey,
+    };
+
+    /// Independent check: verify a signed message's first DKIM-Signature.
+    fn verify(message: &[u8], public_key: &[u8], rsa: bool) -> bool {
+        let (headers, body) = split_message(message).unwrap();
+        let signature = headers[0];
+        let tags: std::collections::HashMap<String, String> = signature
+            .split_once(':')
+            .unwrap()
+            .1
+            .replace("\r\n", "")
+            .split(';')
+            .filter_map(|tag| {
+                let (k, v) = tag.split_once('=')?;
+                Some((
+                    k.trim().to_owned(),
+                    v.chars().filter(|c| !c.is_whitespace()).collect(),
+                ))
+            })
+            .collect();
+        let bh =
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(relaxed_body(body)));
+        if tags["bh"] != bh {
+            return false;
+        }
+        let names: Vec<&str> = tags["h"].split(':').collect();
+        // The signature field with its b= value removed.
+        let b_start = signature
+            .match_indices("b=")
+            .find(|(i, _)| {
+                *i > 0 && matches!(signature.as_bytes()[i - 1], b' ' | b'\t' | b'\n' | b';')
+            })
+            .unwrap()
+            .0
+            + 2;
+        let b_end = signature[b_start..]
+            .find(';')
+            .map_or(signature.len(), |i| b_start + i);
+        let unsigned = format!("{}{}", &signature[..b_start], &signature[b_end..]);
+        let data = header_hash_input(&headers[1..], &names, &unsigned);
+        let sig = base64::engine::general_purpose::STANDARD
+            .decode(&tags["b"])
+            .unwrap();
+        if rsa {
+            UnparsedPublicKey::new(&RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, public_key)
+                .verify(&data, &sig)
+                .is_ok()
+        } else {
+            UnparsedPublicKey::new(&ED25519, public_key)
+                .verify(&Sha256::digest(&data), &sig)
+                .is_ok()
+        }
+    }
+
+    const RFC8463_BODY: &str = "From: Joe SixPack <joe@football.example.com>\r\nTo: Suzie Q <suzie@shopping.example.net>\r\nSubject: Is dinner ready?\r\nDate: Fri, 11 Jul 2003 21:00:37 -0700 (PDT)\r\nMessage-ID: <20030712040037.46341.5F8J@football.example.com>\r\n\r\nHi.\r\n\r\nWe lost the game.  Are you hungry yet?\r\n\r\nJoe.\r\n\r\n";
+    const RFC8463_ED25519_SIG: &str = "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed;\r\n d=football.example.com; i=@football.example.com;\r\n q=dns/txt; s=brisbane; t=1528637909; h=from : to :\r\n subject : date : message-id : from : subject : date;\r\n bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=;\r\n b=/gCrinpcQOoIfuHNQIbq4pgh9kyIK3AQUdt9OdqQehSwhEIug4D11Bus\r\n Fa3bT3FY5OsU7ZbnKELq+eXdp1Q1Dw==\r\n";
+    const RFC8463_RSA_SIG: &str = "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;\r\n d=football.example.com; i=@football.example.com;\r\n q=dns/txt; s=test; t=1528637909; h=from : to : subject :\r\n date : message-id : from : subject : date;\r\n bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=;\r\n b=F45dVWDfMbQDGHJFlXUNB2HKfbCeLRyhDXgFpEL8GwpsRe0IeIixNTe3\r\n DhCVlUrSjV4BwcVcOF6+FF3Zo9Rpo1tFOeS9mPYQTnGdaSGsgeefOsk2Jz\r\n dA+L10TeYt9BgDfQNZtKdN1WO//KgIqXP7OdEFE4LjFYNcUxZQ4FADY+8=\r\n";
+    const RFC8463_ED25519_PUB: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+    const RFC8463_ED25519_SEED: &str = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=";
+    // SubjectPublicKeyInfo from the RFC; ring wants the inner RSAPublicKey.
+    const RFC8463_RSA_SPKI: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDkHlOQoBTzWRiGs5V6NpP3idY6Wk08a5qhdR6wy5bdOKb2jLQiY/J16JYi0Qvx/byYzCNb3W91y3FutACDfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqMKrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB";
+
+    fn b64(value: &str) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .unwrap()
+    }
+
+    #[test]
+    fn canonicalization_verifies_the_rfc8463_reference_signatures() {
+        let ed = format!("{RFC8463_ED25519_SIG}{RFC8463_BODY}");
+        assert!(verify(ed.as_bytes(), &b64(RFC8463_ED25519_PUB), false));
+        let rsa = format!("{RFC8463_RSA_SIG}{RFC8463_BODY}");
+        // Skip the 22-byte SPKI prefix of a 1024-bit key to get RSAPublicKey.
+        assert!(verify(rsa.as_bytes(), &b64(RFC8463_RSA_SPKI)[22..], true));
+        // A changed body breaks the reference signature.
+        let tampered = rsa.replace("hungry", "Hungry");
+        assert!(!verify(
+            tampered.as_bytes(),
+            &b64(RFC8463_RSA_SPKI)[22..],
+            true
+        ));
+    }
+
+    #[test]
+    fn signer_output_verifies_and_oversigns_from() {
+        let seed = b64(RFC8463_ED25519_SEED);
+        let key = DkimKey::Ed25519(
+            Ed25519KeyPair::from_seed_and_public_key(&seed, &b64(RFC8463_ED25519_PUB)).unwrap(),
+        );
+        let message = "Received: from x\r\n\tby y; now\r\nFrom: Joe <joe@football.example.com>\r\nTo: a@b.example\r\nSubject:   folded\r\n  subject \r\n\r\nbody  text \r\n\r\n\r\n";
+        let header = signature_header(
+            message.as_bytes(),
+            "football.example.com",
+            "brisbane",
+            &key,
+            1,
+        )
+        .unwrap();
+        assert!(header.contains("h=from:to:subject:from;"), "{header}");
+        assert!(header.lines().all(|line| line.len() < 998));
+        let signed = format!("{header}{message}");
+        assert!(verify(signed.as_bytes(), &b64(RFC8463_ED25519_PUB), false));
+        // Adding a second From header (an injection) breaks it.
+        let injected = signed.replace("To: a@b.example", "To: a@b.example\r\nFrom: evil@x.example");
+        assert!(!verify(
+            injected.as_bytes(),
+            &b64(RFC8463_ED25519_PUB),
+            false
+        ));
+    }
+
+    #[test]
+    fn signer_uses_the_haraka_key_layout_and_skips_unknown_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = dir.path().join("example.test");
+        std::fs::create_dir(&domain).unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref())
+        );
+        std::fs::write(domain.join("private"), pem).unwrap();
+        std::fs::write(domain.join("selector"), "mail\n").unwrap();
+        let signer = DkimSigner::new(dir.path());
+        let message = b"From: \"A\" <a@Example.TEST>\r\nSubject: s\r\n\r\nx\r\n";
+        let signed = String::from_utf8(signer.sign(message, 5).unwrap().unwrap()).unwrap();
+        assert!(signed.starts_with(
+            "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.test; s=mail;"
+        ));
+        let public = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        assert!(verify(
+            signed.as_bytes(),
+            ring::signature::KeyPair::public_key(&public).as_ref(),
+            false
+        ));
+        assert_eq!(
+            signer.sign(b"From: b@other.test\r\n\r\nx\r\n", 5).unwrap(),
+            None
+        );
+        std::fs::write(domain.join("selector"), "bad selector").unwrap();
+        assert_eq!(signer.sign(message, 5), Err(DkimError::InvalidSelector));
+    }
+
+    #[test]
+    fn relaxed_body_rules() {
+        assert_eq!(relaxed_body(b""), b"");
+        assert_eq!(relaxed_body(b"\r\n\r\n"), b"");
+        assert_eq!(relaxed_body(b" a \t b \r\n\r\n"), b" a b\r\n");
+        assert_eq!(relaxed_body(b"no newline"), b"no newline\r\n");
+    }
+}

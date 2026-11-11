@@ -187,6 +187,7 @@ async fn mx_directory_postgres_contract() {
         directory: directory.clone(),
         queue: queue.clone(),
         wake: Arc::new(tokio::sync::Notify::new()),
+        dkim: None,
     }
     .sink_factory();
     let transcript = tokio::task::spawn_blocking(move || {

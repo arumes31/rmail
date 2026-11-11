@@ -1601,6 +1601,7 @@ dependencies = [
  "libc",
  "md-5",
  "rcgen",
+ "ring",
  "rmail-config",
  "rmail-legacy",
  "rmail-tls",

@@ -866,6 +866,8 @@ async fn serve() -> Result<(), String> {
                             directory: route.directory.clone(),
                             queue: forwarder.clone(),
                             wake: queue.wake(),
+                            dkim: std::env::var_os("DKIM_KEY_DIR")
+                                .map(|dir| std::sync::Arc::new(rmail::dkim::DkimSigner::new(dir))),
                         }
                         .sink_factory(),
                         rmail::connection_diagnostics::Service::Submission,
