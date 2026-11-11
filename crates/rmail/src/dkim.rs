@@ -283,6 +283,28 @@ pub(crate) fn relaxed_body(body: &[u8]) -> Vec<u8> {
 
 /// Lower-case domain of the (last) `From:` header address.
 fn from_domain(message: &[u8]) -> Option<String> {
+    let address = from_address(message)?;
+    let domain = address.rsplit_once('@')?.1.trim_end_matches('.').to_owned();
+    (!domain.is_empty()
+        && domain.len() <= 253
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    .then_some(domain)
+}
+
+/// Number of `From:` header fields (RFC 5322 allows exactly one).
+pub(crate) fn from_count(message: &[u8]) -> usize {
+    split_message(message).map_or(0, |(headers, _)| {
+        headers
+            .iter()
+            .filter(|field| field_name(field).eq_ignore_ascii_case("from"))
+            .count()
+    })
+}
+
+/// Lower-case address of the (last) `From:` header, if it has one.
+pub(crate) fn from_address(message: &[u8]) -> Option<String> {
     let (headers, _) = split_message(message)?;
     let field = headers
         .iter()
@@ -296,13 +318,9 @@ fn from_domain(message: &[u8]) -> Option<String> {
             .find(|token| token.contains('@'))?
             .to_owned(),
     };
-    let domain = address.rsplit_once('@')?.1.trim().trim_end_matches('.');
-    (!domain.is_empty()
-        && domain.len() <= 253
-        && domain
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
-    .then(|| domain.to_ascii_lowercase())
+    let address = address.trim().to_ascii_lowercase();
+    let (local, domain) = address.rsplit_once('@')?;
+    (!local.is_empty() && !domain.is_empty()).then_some(address)
 }
 
 #[cfg(test)]

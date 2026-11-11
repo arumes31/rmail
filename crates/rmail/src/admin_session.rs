@@ -166,38 +166,29 @@ struct Session {
     checked_at: u64,
 }
 
-/// Failure counters live in fixed slots keyed by a per-process secret hash of
-/// the username. Existing and unknown accounts share them, so a 429 never
-/// reveals whether an account exists, memory stays bounded without ever
-/// clearing real admins' counters, and an attacker cannot aim collisions at a
-/// chosen admin without the secret.
-const FAILURE_SLOTS: usize = 65_536;
-
 struct StoreState {
     sessions: BTreeMap<[u8; 32], Session>,
-    failures: Vec<(u32, u64)>,
 }
 
 pub struct SessionStore {
     limits: SessionLimits,
-    failure_key: [u8; 32],
+    failures: crate::failure_throttle::FailureThrottle,
     state: Mutex<StoreState>,
 }
 
 impl SessionStore {
     pub fn new(limits: SessionLimits) -> Result<Self, SessionError> {
         limits.validate()?;
-        let mut failure_key = [0u8; 32];
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut failure_key)
-            .map_err(|_| SessionError::Verifier)?;
+        let failures = crate::failure_throttle::FailureThrottle::new(
+            limits.max_failures,
+            limits.failure_window,
+        )
+        .map_err(|_| SessionError::Verifier)?;
         Ok(Self {
             limits,
-            failure_key,
+            failures,
             state: Mutex::new(StoreState {
                 sessions: BTreeMap::new(),
-                failures: vec![(0, 0); FAILURE_SLOTS],
             }),
         })
     }
@@ -388,46 +379,24 @@ impl SessionStore {
         self.len() == 0
     }
 
-    fn failure_slot(&self, username: &str) -> usize {
-        let digest = Sha256::new()
-            .chain_update(self.failure_key)
-            .chain_update(username.as_bytes())
-            .finalize();
-        u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize % FAILURE_SLOTS
-    }
-
     /// Refuse when throttled, otherwise count this attempt as a failure until
     /// it is proven successful.
     fn reserve_attempt(&self, username: &str, now_ms: u64) -> Result<(), SessionError> {
-        let slot = self.failure_slot(username);
-        let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
-        let window = self.limits.failure_window.as_millis() as u64;
-        let entry = &mut state.failures[slot];
-        if entry.0 == 0 || now_ms.saturating_sub(entry.1) >= window {
-            *entry = (0, now_ms);
-        }
-        if entry.0 >= self.limits.max_failures {
-            return Err(SessionError::Throttled);
-        }
-        entry.0 = entry.0.saturating_add(1);
-        if entry.0 >= self.limits.max_failures {
-            entry.1 = now_ms;
-        }
-        Ok(())
+        use crate::failure_throttle::ThrottleError;
+        self.failures
+            .reserve(username, now_ms)
+            .map_err(|error| match error {
+                ThrottleError::Throttled => SessionError::Throttled,
+                ThrottleError::Unavailable => SessionError::Verifier,
+            })
     }
 
     fn release_attempt(&self, username: &str) {
-        let slot = self.failure_slot(username);
-        if let Ok(mut state) = self.state.lock() {
-            state.failures[slot].0 = state.failures[slot].0.saturating_sub(1);
-        }
+        self.failures.release(username);
     }
 
     fn clear_failures(&self, username: &str) {
-        let slot = self.failure_slot(username);
-        if let Ok(mut state) = self.state.lock() {
-            state.failures[slot] = (0, 0);
-        }
+        self.failures.clear(username);
     }
 }
 

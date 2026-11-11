@@ -21,6 +21,8 @@ use crate::lmtp::{Config, DeliveryResult, Failure, RcptResult, RecipientSink, Se
 
 /// Most redirect targets one recipient may expand to.
 const MAX_TARGETS: usize = 100;
+/// Most delivery targets one accepted message may expand to (queue job limit).
+const MAX_JOB_TARGETS: usize = 1_000;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where one envelope recipient goes.
@@ -331,6 +333,76 @@ impl ContentFilter {
     }
 }
 
+/// Sender Rewriting Scheme for mail forwarded to external targets.
+#[derive(Clone)]
+pub struct SrsRewriter {
+    srs: Arc<crate::srs::Srs>,
+    domain: String,
+}
+
+impl SrsRewriter {
+    /// `SRS_SECRET` (or comma-separated `SRS_SECRETS`, first signs) enables
+    /// SRS; `SRS_DOMAIN` defaults to the mail hostname.
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+        hostname: &str,
+    ) -> Result<Option<Self>, &'static str> {
+        let secrets: Vec<String> = lookup("SRS_SECRETS")
+            .or_else(|| lookup("SRS_SECRET"))
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if secrets.is_empty() {
+            return Ok(None);
+        }
+        let srs = crate::srs::Srs::with_secrets(secrets, crate::srs::SrsConfig::default())
+            .map_err(|_| "invalid SRS_SECRET")?;
+        let domain = lookup("SRS_DOMAIN").unwrap_or_else(|| hostname.to_owned());
+        Ok(Some(Self {
+            srs: Arc::new(srs),
+            domain: domain.to_ascii_lowercase(),
+        }))
+    }
+
+    pub fn new(srs: crate::srs::Srs, domain: &str) -> Self {
+        Self {
+            srs: Arc::new(srs),
+            domain: domain.to_ascii_lowercase(),
+        }
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    /// The original address behind one of our SRS addresses, if valid.
+    fn reverse(&self, address: &str) -> Option<Result<String, ()>> {
+        let (_, domain) = address.rsplit_once('@')?;
+        if !domain.eq_ignore_ascii_case(&self.domain) || !crate::srs::is_srs_address(address) {
+            return None;
+        }
+        Some(
+            self.srs
+                .reverse(address, Self::now())
+                .map(|r| r.address)
+                .map_err(|_| ()),
+        )
+    }
+
+    fn forward(&self, sender: &str) -> Result<String, ()> {
+        self.srs
+            .forward(sender, &self.domain, Self::now())
+            .map(|f| f.address)
+            .map_err(|_| ())
+    }
+}
+
 /// Session sink: validates recipients, then publishes one queue job.
 pub struct MxSink {
     directory: Arc<dyn RecipientDirectory>,
@@ -342,9 +414,15 @@ pub struct MxSink {
     filter: ContentFilter,
     runtime: Option<tokio::runtime::Handle>,
     client: (Option<std::net::IpAddr>, String),
+    srs: Option<SrsRewriter>,
 }
 
 impl MxSink {
+    pub fn with_srs(mut self, srs: Option<SrsRewriter>) -> Self {
+        self.srs = srs;
+        self
+    }
+
     /// Run `filter` (async scanners) before acceptance, on `runtime`.
     pub fn with_filter(mut self, filter: ContentFilter, runtime: tokio::runtime::Handle) -> Self {
         self.filter = filter;
@@ -368,29 +446,45 @@ impl MxSink {
             filter: ContentFilter::default(),
             runtime: None,
             client: (None, String::new()),
+            srs: None,
         }
     }
 }
 
 impl RecipientSink for MxSink {
     fn rcpt(&mut self, address: &str) -> RcptResult {
-        // RFC 5321 4.5.1: the bare postmaster mailbox must be accepted.
-        let lookup = if address.eq_ignore_ascii_case("postmaster") {
-            format!("postmaster@{}", self.hostname)
+        // A bounce to one of our SRS addresses goes back to the original sender.
+        let targets = if let Some(reversed) = self.srs.as_ref().and_then(|srs| srs.reverse(address))
+        {
+            let Ok(original) = reversed else {
+                return RcptResult::Rejected(Failure::permanent("5.1.1", "Invalid SRS address"));
+            };
+            vec![original]
         } else {
-            address.to_owned()
-        };
-        let targets = match self.directory.route(&lookup) {
-            Ok(Route::Deliver(targets)) => targets,
-            Ok(Route::Discard) => Vec::new(),
-            Ok(Route::Rejected(failure)) => return RcptResult::Rejected(failure),
-            Err(LookupError) => {
-                return RcptResult::Rejected(Failure::temporary(
-                    "4.3.0",
-                    "Recipient lookup unavailable",
-                ));
+            // RFC 5321 4.5.1: the bare postmaster mailbox must be accepted.
+            let lookup = if address.eq_ignore_ascii_case("postmaster") {
+                format!("postmaster@{}", self.hostname)
+            } else {
+                address.to_owned()
+            };
+            match self.directory.route(&lookup) {
+                Ok(Route::Deliver(targets)) => targets,
+                Ok(Route::Discard) => Vec::new(),
+                Ok(Route::Rejected(failure)) => return RcptResult::Rejected(failure),
+                Err(LookupError) => {
+                    return RcptResult::Rejected(Failure::temporary(
+                        "4.3.0",
+                        "Recipient lookup unavailable",
+                    ));
+                }
             }
         };
+        // The queue takes at most 1,000 recipients per job: refuse further
+        // recipients with 452 so the client sends them in a later transaction.
+        let total: usize = self.routes.values().map(Vec::len).sum();
+        if total + targets.len() > MAX_JOB_TARGETS {
+            return RcptResult::Rejected(Failure::new(452, "4.5.3", "Too many recipients"));
+        }
         self.routes.insert(address.to_ascii_lowercase(), targets);
         RcptResult::Accepted
     }
@@ -450,12 +544,46 @@ impl RecipientSink for MxSink {
         if targets.is_empty() {
             return DeliveryResult::Delivered;
         }
-        if self
-            .queue
-            .publish(self.sender.as_deref(), &targets, message)
-            .is_err()
-        {
-            return DeliveryResult::Failed(Failure::temporary("4.3.0", "Queue unavailable"));
+        // External targets get the SRS-rewritten sender so SPF passes at the
+        // receiver; local targets keep the original sender.
+        let mut jobs: Vec<(Option<String>, Vec<String>)> = vec![(self.sender.clone(), targets)];
+        if let (Some(srs), Some(sender)) = (&self.srs, self.sender.as_deref()) {
+            let mut local = Vec::new();
+            let mut remote = Vec::new();
+            for target in std::mem::take(&mut jobs[0].1) {
+                let domain = target.rsplit_once('@').map_or("", |(_, d)| d);
+                match self.directory.is_local_domain(domain) {
+                    Ok(true) => local.push(target),
+                    Ok(false) => remote.push(target),
+                    Err(_) => {
+                        return DeliveryResult::Failed(Failure::temporary(
+                            "4.3.0",
+                            "Recipient lookup unavailable",
+                        ));
+                    }
+                }
+            }
+            jobs[0].1 = local;
+            if !remote.is_empty() {
+                let Ok(rewritten) = srs.forward(sender) else {
+                    return DeliveryResult::Failed(Failure::temporary(
+                        "4.3.0",
+                        "SRS rewrite failed",
+                    ));
+                };
+                jobs.push((Some(rewritten), remote));
+            }
+        }
+        // shortcut: two jobs are not atomic; a failure on the second makes the
+        // client retry and the first set may receive a duplicate (rare, local disk).
+        for (sender, targets) in jobs.iter().filter(|(_, targets)| !targets.is_empty()) {
+            if self
+                .queue
+                .publish(sender.as_deref(), targets, message)
+                .is_err()
+            {
+                return DeliveryResult::Failed(Failure::temporary("4.3.0", "Queue unavailable"));
+            }
         }
         self.wake.notify_one();
         DeliveryResult::Delivered
@@ -468,6 +596,7 @@ pub struct MxServices {
     pub queue: Arc<dyn AliasForwarder + Send + Sync>,
     pub wake: Arc<Notify>,
     pub filter: ContentFilter,
+    pub srs: Option<SrsRewriter>,
 }
 
 impl MxServices {
@@ -483,6 +612,7 @@ impl MxServices {
                 hostname.clone(),
             )
             .with_filter(self.filter.clone(), runtime.clone())
+            .with_srs(self.srs.clone())
         }
     }
 }
@@ -827,6 +957,7 @@ mod tests {
                 queue: queue.clone(),
                 wake: wake.clone(),
                 filter: ContentFilter::default(),
+                srs: None,
             }
             .sink_factory("mx.test".into()),
             crate::connection_diagnostics::Service::Smtp,
@@ -975,6 +1106,82 @@ mod tests {
             ),
             "{message}"
         );
+    }
+
+    #[test]
+    fn srs_rewrites_external_forwards_and_reverses_bounces() {
+        let queue = Arc::new(Queue::default());
+        let srs = SrsRewriter::new(
+            crate::srs::Srs::new("secret-one-for-tests").unwrap(),
+            "mx.test",
+        );
+        let sink = MxSink::new(
+            Arc::new(Directory),
+            queue.clone(),
+            Arc::new(Notify::new()),
+            "mx.test",
+        )
+        .with_srs(Some(srs.clone()));
+        let mut s = Session::new(Config::smtp("mx.test", false), sink).unwrap();
+        s.feed(b"EHLO c.example\r\nMAIL FROM:<x@sender.example>\r\n");
+        s.feed(b"RCPT TO:<list@example.test>\r\nDATA\r\n");
+        assert!(text(s.feed(b"hi\r\n.\r\n")).starts_with("250 "));
+        {
+            let jobs = queue.0.lock().unwrap();
+            assert_eq!(jobs.len(), 2);
+            assert_eq!(jobs[0].0.as_deref(), Some("x@sender.example"));
+            assert_eq!(jobs[0].1, ["alice@example.test"]);
+            let rewritten = jobs[1].0.clone().unwrap();
+            assert!(
+                rewritten.starts_with("SRS0=") && rewritten.ends_with("@mx.test"),
+                "{rewritten}"
+            );
+            assert_eq!(jobs[1].1, ["bob@remote.example"]);
+            // A bounce to the rewritten address reaches the original sender.
+            s.feed(b"MAIL FROM:<>\r\n");
+            let rcpt = format!("RCPT TO:<{rewritten}>\r\n");
+            drop(jobs);
+            assert!(text(s.feed(rcpt.as_bytes())).starts_with("250 "));
+            s.feed(b"DATA\r\n");
+            assert!(text(s.feed(b"bounce\r\n.\r\n")).starts_with("250 "));
+        }
+        let jobs = queue.0.lock().unwrap();
+        assert_eq!(jobs[2].0, None);
+        assert_eq!(jobs[2].1, ["x@sender.example"]);
+        drop(jobs);
+        s.feed(b"MAIL FROM:<>\r\n");
+        assert!(
+            text(s.feed(b"RCPT TO:<SRS0=AAAA=AA=evil.example=x@mx.test>\r\n"))
+                .starts_with("550 5.1.1")
+        );
+    }
+
+    #[test]
+    fn target_expansion_is_capped_at_the_queue_job_limit() {
+        struct Wide;
+        impl RecipientDirectory for Wide {
+            fn route(&self, address: &str) -> Result<Route, LookupError> {
+                Ok(Route::Deliver(
+                    (0..100).map(|i| format!("t{i}.{address}")).collect(),
+                ))
+            }
+            fn is_local_domain(&self, _domain: &str) -> Result<bool, LookupError> {
+                Ok(false)
+            }
+        }
+        let sink = MxSink::new(
+            Arc::new(Wide),
+            Arc::new(Queue::default()),
+            Arc::new(Notify::new()),
+            "mx.test",
+        );
+        let mut s = Session::new(Config::smtp("mx.test", false), sink).unwrap();
+        s.feed(b"EHLO c.example\r\nMAIL FROM:<a@b.example>\r\n");
+        for i in 0..10 {
+            let reply = text(s.feed(format!("RCPT TO:<l{i}@example.test>\r\n").as_bytes()));
+            assert!(reply.starts_with("250 "), "{i}: {reply}");
+        }
+        assert!(text(s.feed(b"RCPT TO:<l10@example.test>\r\n")).starts_with("452 4.5.3"));
     }
 
     #[test]

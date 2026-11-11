@@ -483,10 +483,14 @@ impl QueueSpool {
         }
         require_dir(&self.root.join("jobs"))?;
         let mut listing = QueueListing::default();
-        let entries = fs::read_dir(self.root.join("jobs")).map_err(|_| QueueError::Io)?;
-        for entry in entries {
-            let entry = entry.map_err(|_| QueueError::Io)?;
-            let path = entry.path();
+        // Sort names before applying the bound: directory order is filesystem
+        // dependent, and a stable hash order would starve the same jobs.
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(self.root.join("jobs")).map_err(|_| QueueError::Io)? {
+            paths.push(entry.map_err(|_| QueueError::Io)?.path());
+        }
+        paths.sort();
+        for path in paths {
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(_) => {

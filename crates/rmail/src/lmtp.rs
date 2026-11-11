@@ -178,6 +178,10 @@ pub trait RecipientSink {
     fn check_mail(&mut self, _sender: Option<&str>) -> Option<Failure> {
         None
     }
+    /// SMTP: refuse `DATA` for this recipient set (e.g. sending limits).
+    fn check_data(&mut self, _recipients: &[String]) -> Option<Failure> {
+        None
+    }
     /// SMTP: the connecting client after each EHLO/HELO (for content filters).
     fn set_client(&mut self, _peer: Option<std::net::IpAddr>, _helo: &str) {}
     /// SMTP mode: accept the whole transaction with one reply. The default
@@ -788,6 +792,11 @@ where
         if self.transaction.recipients.is_empty() {
             reply(out, 503, "5.5.1", "No valid recipients");
             return;
+        }
+        if let Some(failure) = self.sink.check_data(&self.transaction.recipients) {
+            self.transaction = Transaction::default();
+            self.count(crate::stats::Counter::SmtpRejected);
+            return reply(out, failure.code, &failure.status, &failure.text);
         }
         self.data = Some(DataState::new());
         out.extend_from_slice(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n");

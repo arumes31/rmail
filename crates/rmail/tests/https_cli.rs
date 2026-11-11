@@ -165,6 +165,21 @@ async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
         drop(reservations);
         let mut process = Process(server.spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(5);
+        if enabled {
+            // The removed parser's settings are refused at startup.
+            let status = loop {
+                if let Some(status) = process.0.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "serve kept running with SMTP_INPUT_PROFILE"
+                );
+                sleep(Duration::from_millis(20)).await;
+            };
+            assert!(!status.success());
+            continue;
+        }
         let socket = loop {
             assert!(
                 process.0.try_wait().unwrap().is_none(),
@@ -187,19 +202,15 @@ async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
         .unwrap()
         .unwrap();
         assert_eq!(smtp_code(&mut tls).await, 220);
-        let long_noop = format!("NOOP {}\r\n", "x".repeat(1017));
-        assert_eq!(long_noop.len(), 1024);
+        // SMTPS runs the shared submission session; the legacy Haraka input
+        // profile no longer changes the wire behaviour.
         let commands: Vec<(&[u8], u16)> = vec![
-            (b"MAIL FROM:<a@b>\r\n", if enabled { 503 } else { 451 }),
-            (
-                b"EHLO client.invalid ignored\r\n",
-                if enabled { 250 } else { 501 },
-            ),
+            (b"MAIL FROM:<a@b>\r\n", 503),
+            (b"EHLO client.invalid ignored\r\n", 501),
             (b"EHLO client.invalid\r\n", 250),
-            (b"MAIL FROM:<a@b>\r\n", if enabled { 530 } else { 451 }),
-            (long_noop.as_bytes(), if enabled { 250 } else { 500 }),
-            (b"RCPT TO:<c@d>\r\n", if enabled { 503 } else { 451 }),
-            (b"DATA\r\n", if enabled { 530 } else { 451 }),
+            (b"MAIL FROM:<a@b>\r\n", 530),
+            (b"RCPT TO:<c@d>\r\n", 503),
+            (b"DATA\r\n", 503),
             (b"QUIT\r\n", 221),
         ];
         for (bytes, expected) in commands {

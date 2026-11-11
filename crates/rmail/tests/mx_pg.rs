@@ -188,6 +188,7 @@ async fn mx_directory_postgres_contract() {
         queue: queue.clone(),
         wake: Arc::new(tokio::sync::Notify::new()),
         dkim: None,
+        throttle: rmail::submit::default_throttle(),
     }
     .sink_factory();
     let transcript = tokio::task::spawn_blocking(move || {
@@ -222,12 +223,181 @@ async fn mx_directory_postgres_contract() {
         "{transcript:?}"
     );
     assert!(transcript[0].contains("250-AUTH PLAIN LOGIN"));
-    let jobs = queue.0.lock().unwrap();
-    assert_eq!(
-        *jobs,
-        [(
-            Some("sales@example.test".to_owned()),
-            vec!["someone@remote.example".to_owned()]
-        )]
+    {
+        let jobs = queue.0.lock().unwrap();
+        assert_eq!(
+            *jobs,
+            [(
+                Some("sales@example.test".to_owned()),
+                vec!["someone@remote.example".to_owned()]
+            )]
+        );
+    }
+
+    // Sending limits: one message per day for alice; the second is refused at
+    // DATA, and the counter is charged only after the first was queued.
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.smtp_submission_limits_profile
+            (singleton,enabled,profile,source_key,timezone,policy_version)
+         VALUES(true,true,'LegacySubmissionLimitsV1','mx-contract','UTC',1)",
+    )
+    .await;
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.smtp_submission_box_limits
+            (identifier,day_limit,block,notify_admin,notify_domain_admin,notify_box)
+         VALUES('alice@example.test',1,false,false,false,false)",
+    )
+    .await;
+    let limited_sink = SubmitServices {
+        auth: SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default()).expect("authenticator"),
+        directory: directory.clone(),
+        queue: queue.clone(),
+        wake: Arc::new(tokio::sync::Notify::new()),
+        dkim: None,
+        throttle: rmail::submit::default_throttle(),
+    }
+    .sink_factory();
+    let replies = tokio::task::spawn_blocking(move || {
+        use base64::Engine as _;
+        let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
+        let mut session = Session::new(Config::smtp("mx.test", true), limited_sink()).unwrap();
+        session.tls_started();
+        let mut feed = |line: String| String::from_utf8(session.feed(line.as_bytes())).unwrap();
+        feed("EHLO client.example\r\n".into());
+        feed(format!(
+            "AUTH PLAIN {}\r\n",
+            b64(b"\0alice@example.test\0Rmail-synthetic-login-42")
+        ));
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            feed("MAIL FROM:<alice@example.test>\r\n".into());
+            feed("RCPT TO:<x@remote.example>\r\n".into());
+            let data = feed("DATA\r\n".into());
+            if data.starts_with("354") {
+                replies.push(feed("x\r\n.\r\n".into()));
+            } else {
+                replies.push(data);
+            }
+        }
+        replies
+    })
+    .await
+    .unwrap();
+    assert!(replies[0].starts_with("250 "), "{replies:?}");
+    assert!(
+        replies[1].starts_with("554 5.7.1 Please contact your system administrator. This email account sent too many emails."),
+        "{replies:?}"
     );
+    let counter: i64 = sqlx::query_scalar(
+        "SELECT convert_from(raw_value,'UTF8')::bigint FROM rmail.smtp_submission_counters
+         WHERE counter_key LIKE 'limit|alice@example.test|%'",
+    )
+    .fetch_one(&mut owner)
+    .await
+    .expect("box counter");
+    assert_eq!(counter, 1);
+
+    // Strict-from: with the imported sender policy enabled, the From header
+    // must belong to the account too (own address or redirecting alias).
+    exec(&mut owner, "DELETE FROM rmail.smtp_submission_box_limits").await;
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.smtp_sender_policy
+            (singleton,enabled,alias_profile,address_profile,source_key,policy_version)
+         VALUES(true,true,'LiteralListV1','HarakaJavascriptV1','mx-contract',1)",
+    )
+    .await;
+    let strict_sink = SubmitServices {
+        auth: SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default()).expect("authenticator"),
+        directory: directory.clone(),
+        queue: queue.clone(),
+        wake: Arc::new(tokio::sync::Notify::new()),
+        dkim: None,
+        throttle: rmail::submit::default_throttle(),
+    }
+    .sink_factory();
+    let replies = tokio::task::spawn_blocking(move || {
+        use base64::Engine as _;
+        let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
+        let mut session = Session::new(Config::smtp("mx.test", true), strict_sink()).unwrap();
+        session.tls_started();
+        let mut feed = |line: String| String::from_utf8(session.feed(line.as_bytes())).unwrap();
+        feed("EHLO client.example\r\n".into());
+        feed(format!(
+            "AUTH PLAIN {}\r\n",
+            b64(b"\0alice@example.test\0Rmail-synthetic-login-42")
+        ));
+        let mut replies = Vec::new();
+        for from in [
+            "Bob <bob@example.test>",
+            "Sales <sales@example.test>",
+            "",
+            "Boss <bob@example.test>\r\nFrom: alice@example.test",
+        ] {
+            feed("MAIL FROM:<alice@example.test>\r\n".into());
+            feed("RCPT TO:<x@remote.example>\r\n".into());
+            feed("DATA\r\n".into());
+            let header = if from.is_empty() {
+                String::new()
+            } else {
+                format!("From: {from}\r\n")
+            };
+            replies.push(feed(format!("{header}Subject: s\r\n\r\nx\r\n.\r\n")));
+        }
+        replies
+    })
+    .await
+    .unwrap();
+    assert!(
+        replies[0].starts_with("550 5.7.1 From header not owned"),
+        "{replies:?}"
+    );
+    assert!(replies[1].starts_with("250 "), "{replies:?}");
+    assert!(
+        replies[2].starts_with("550 5.7.1 Missing From header"),
+        "{replies:?}"
+    );
+    assert!(
+        replies[3].starts_with("550 5.7.1 Multiple From headers"),
+        "{replies:?}"
+    );
+
+    // Brute force across connections: ten failures for one account, then
+    // even the right password is refused with 454 (no backend check).
+    let throttled_sink = SubmitServices {
+        auth: SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default()).expect("authenticator"),
+        directory: directory.clone(),
+        queue: queue.clone(),
+        wake: Arc::new(tokio::sync::Notify::new()),
+        dkim: None,
+        throttle: rmail::submit::default_throttle(),
+    }
+    .sink_factory();
+    let codes = tokio::task::spawn_blocking(move || {
+        use base64::Engine as _;
+        let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
+        let mut codes = Vec::new();
+        for password in [&b"wrong-one"[..]; 10]
+            .iter()
+            .chain([&b"Rmail-synthetic-login-42"[..]].iter())
+        {
+            // A fresh connection per attempt, as an attacker would reconnect.
+            let mut session = Session::new(Config::smtp("mx.test", true), throttled_sink())
+                .unwrap()
+                .with_peer("198.51.100.7".parse().unwrap());
+            session.tls_started();
+            session.feed(b"EHLO attacker.example\r\n");
+            let mut credentials = b"\0alice@example.test\0".to_vec();
+            credentials.extend_from_slice(password);
+            let reply = session.feed(format!("AUTH PLAIN {}\r\n", b64(&credentials)).as_bytes());
+            codes.push(String::from_utf8(reply).unwrap()[..3].to_owned());
+        }
+        codes
+    })
+    .await
+    .unwrap();
+    assert_eq!(codes[..10], ["535"; 10], "{codes:?}");
+    assert_eq!(codes[10], "454", "{codes:?}");
 }

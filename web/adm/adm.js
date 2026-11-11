@@ -199,6 +199,9 @@
     dashboard: { title: "dashboard", load: loadDashboard },
     "mailflow/queue": { title: "queue", description: "Messages waiting for outbound delivery.", load: loadQueue },
     "protection/quarantine": { title: "quarantine", description: "Messages held by the antispam policy.", load: loadQuarantine },
+    "protection/dkim": { title: "DKIM", description: "Signing keys per domain and the DNS records to publish.", load: loadDkim },
+    "recipients/mailboxes": { title: "mailboxes", description: "User mailboxes, forwarding and access.", load: loadMailboxes },
+    "mailflow/accepteddomains": { title: "accepted domains", description: "Domains this server receives mail for.", load: loadDomains },
     "reporting/mailboxusage": { title: "mailbox usage", description: "Storage quotas per mailbox and domain.", load: loadQuota },
     "reporting/status": { title: "server status", description: "Queue, daily counters, service connections and monitoring thresholds.", load: loadStatus },
     "servers/haraka": { title: "SMTP status", description: "Imported Haraka configuration and live SMTP counters.", load: loadHaraka },
@@ -458,6 +461,21 @@
     box.appendChild(control);
     if (help) box.appendChild(node("div", "adm-field__help", help));
     row.append(label, box);
+    form.appendChild(row);
+    return control;
+  }
+
+  // A labelled checkbox row in the shared mt-check style; returns the input.
+  function checkbox(form, labelText, checked) {
+    const row = node("div", "adm-field");
+    const box = node("div", "adm-field__control");
+    const label = node("label", "mt-check");
+    const control = document.createElement("input");
+    control.type = "checkbox";
+    control.checked = Boolean(checked);
+    label.append(control, document.createTextNode(labelText));
+    box.appendChild(label);
+    row.append(node("span", "adm-field__label", ""), box);
     form.appendChild(row);
     return control;
   }
@@ -723,6 +741,310 @@
       ["Payload SHA-256", job.payload_sha256],
       ["Snapshot digest", job.snapshot_digest],
     ]);
+  }
+
+  async function loadDkim(main) {
+    const data = await api("/dkim");
+    const rows = (data.keys || []).map((key) => ({ id: key.domain, domain: key.domain, selector: key.selector, algorithm: key.algorithm, state: key.pending ? "rotation pending" : "active", key }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const remove = () => {
+      const row = selected();
+      if (!row) return toast("Select a domain first.", "warning");
+      showConfirm("Delete DKIM key?", `Mail from ${row.domain} is sent unsigned until a new key is generated. Remove the DNS record afterwards.`, "Delete", async () => {
+        try {
+          await api(`/dkim/${encodeURIComponent(row.domain)}`, "DELETE");
+          state.selectedId = null;
+          toast("DKIM key deleted.");
+          render();
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      });
+    };
+    const activate = () => {
+      const row = selected();
+      if (!row || !row.key.pending) return toast("Select a domain with a pending key.", "warning");
+      showConfirm("Activate new key?", `Mail from ${row.domain} is signed with selector ${row.key.pending.selector} from now on. Make sure its DNS record is published.`, "Activate", async () => {
+        try {
+          await api(`/dkim/${encodeURIComponent(row.domain)}/activate`, "POST");
+          toast("New key active.");
+          render();
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New key", icon: "Add", run: () => dkimDialog(selected()) },
+          { label: "Activate", icon: "CheckMark", run: activate },
+          { label: "Delete", icon: "Delete", run: remove },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "domain", label: "Domain", width: "40%" },
+        { key: "selector", label: "Selector", width: "20%" },
+        { key: "algorithm", label: "Algorithm", width: "20%" },
+        { key: "state", label: "State", status: true },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.domain, `selector ${row.selector}`, row.algorithm);
+        detailSection(pane, "DNS record (TXT)", [
+          ["Name", row.key.dns_name],
+          ["Value", row.key.dns_value],
+        ]);
+        if (row.key.pending) {
+          detailSection(pane, "pending key: publish this record, then activate", [
+            ["Name", row.key.pending.dns_name],
+            ["Value", row.key.pending.dns_value],
+          ]);
+        }
+        const actions = node("div", "adm-form__actions");
+        actions.appendChild(
+          button(row.key.pending ? "Copy pending record value" : "Copy record value", "mt-btn", async () => {
+            try {
+              await navigator.clipboard.writeText((row.key.pending || row.key).dns_value);
+              toast("Record value copied.");
+            } catch {
+              toast("Copy failed; select the value manually.", "warning");
+            }
+          })
+        );
+        pane.appendChild(actions);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  async function loadDomains(main) {
+    const data = await api("/domains");
+    const rows = (data.domains || []).map((domain) => ({ id: domain.name, name: domain.name, state: domain.disabled ? "disabled" : "active", mailboxes: domain.mailboxes, domain }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const remove = () => {
+      const row = selected();
+      if (!row) return toast("Select a domain first.", "warning");
+      showConfirm("Remove domain?", `${row.name} stops receiving mail. Domains with mailboxes cannot be removed.`, "Remove", async () => {
+        try {
+          await api(`/domains/${encodeURIComponent(row.name)}`, "DELETE");
+          state.selectedId = null;
+          toast("Domain removed.");
+          render();
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: () => domainDialog() },
+          { label: "Edit", icon: "Edit", run: () => (selected() ? domainDialog(selected()) : toast("Select a domain first.", "warning")) },
+          { label: "Remove", icon: "Delete", run: remove },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "name", label: "Domain", width: "50%" },
+        { key: "state", label: "State", width: "20%", status: true },
+        { key: "mailboxes", label: "Mailboxes" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.name, "accepted domain", row.state);
+        detailSection(pane, "domain", [
+          ["Mailboxes", row.mailboxes],
+          ["Receives mail", row.domain.disabled ? "No" : "Yes"],
+        ]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  function domainDialog(row) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const name = field(wrapper, "Domain", input("text", row ? row.name : ""));
+    name.readOnly = Boolean(row);
+    const disabled = checkbox(wrapper, "Disabled (reject mail for this domain)", row ? row.domain.disabled : false);
+    showDialog({
+      title: row ? `Edit ${row.name}` : "New accepted domain",
+      body: wrapper,
+      confirmLabel: "Save",
+      onConfirm: async () => {
+        if (!name.value.trim()) {
+          toast("Enter a domain.", "warning");
+          return false;
+        }
+        try {
+          await api("/domains", "POST", { name: name.value.trim(), disabled: disabled.checked });
+          toast("Domain saved.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
+  }
+
+  async function loadMailboxes(main) {
+    const data = await api("/mailboxes");
+    const rows = (data.mailboxes || []).map((box) => ({
+      id: box.address,
+      name: box.name || box.address.split("@")[0],
+      address: box.address,
+      type: box.redirect_only ? "forward only" : box.redirect_to ? "mailbox + forward" : "mailbox",
+      state: box.disabled ? "disabled" : "active",
+      box,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const remove = () => {
+      const row = selected();
+      if (!row) return toast("Select a mailbox first.", "warning");
+      showConfirm("Delete mailbox?", `${row.address} can no longer sign in or receive mail. Stored messages stay on disk.`, "Delete", async () => {
+        try {
+          await api(`/mailboxes/${encodeURIComponent(row.address)}`, "DELETE");
+          state.selectedId = null;
+          toast("Mailbox deleted.");
+          render();
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: () => mailboxDialog() },
+          { label: "Edit", icon: "Edit", run: () => (selected() ? mailboxDialog(selected()) : toast("Select a mailbox first.", "warning")) },
+          { label: "Delete", icon: "Delete", run: remove },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "name", label: "Display name", width: "24%" },
+        { key: "address", label: "Email address", width: "36%" },
+        { key: "type", label: "Type", width: "20%" },
+        { key: "state", label: "State", status: true },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.name, row.address, row.state);
+        detailSection(pane, "mailbox", [
+          ["Type", row.type],
+          ["Forwards to", row.box.redirect_to || "-"],
+          ["Domain admin", row.box.domain_admin ? "Yes" : "No"],
+          ["Super admin", row.box.super_admin ? "Yes" : "No"],
+          ["Password set", row.box.has_password ? "Yes" : "No"],
+        ]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  function mailboxDialog(row) {
+    const box = row ? row.box : {};
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const address = field(wrapper, "Email address", input("email", row ? row.address : ""));
+    address.readOnly = Boolean(row);
+    const name = field(wrapper, "Display name", input("text", box.name || ""));
+    const password = field(wrapper, row ? "New password" : "Password", input("password", ""), row ? "Leave empty to keep the current password." : "At least 12 characters.");
+    password.autocomplete = "new-password";
+    const forward = field(wrapper, "Forward to", input("text", box.redirect_to || ""), "Comma-separated addresses; leave empty for no forwarding.");
+    const forwardOnly = checkbox(wrapper, "Forward only (no mailbox storage)", Boolean(box.redirect_only));
+    const domainAdmin = checkbox(wrapper, "Domain administrator", Boolean(box.domain_admin));
+    const disabled = checkbox(wrapper, "Disabled (no sign-in, no mail)", Boolean(box.disabled));
+    showDialog({
+      title: row ? `Edit ${row.address}` : "New mailbox",
+      body: wrapper,
+      confirmLabel: "Save",
+      onConfirm: async () => {
+        if (!address.value.trim()) {
+          toast("Enter an email address.", "warning");
+          return false;
+        }
+        const body = {
+          address: address.value.trim(),
+          name: name.value.trim(),
+          disabled: disabled.checked,
+          redirect_to: forward.value.trim(),
+          redirect_only: forwardOnly.checked,
+          domain_admin: domainAdmin.checked,
+        };
+        if (password.value) body.password = password.value;
+        try {
+          await api("/mailboxes", "POST", body);
+          password.value = "";
+          toast("Mailbox saved.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
+  }
+
+  function dkimDialog(row) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const domain = field(wrapper, "Domain", input("text", row ? row.domain : ""));
+    domain.readOnly = Boolean(row);
+    const bits = document.createElement("select");
+    bits.className = "mt-select";
+    for (const value of ["2048", "1024", "4096"]) {
+      const option = node("option", "", `RSA ${value} bit`);
+      option.value = value;
+      bits.appendChild(option);
+    }
+    field(wrapper, "Key size", bits, "2048 bit fits most DNS providers; some need the value split into 255-character strings.");
+    const selector = field(wrapper, "Selector", input("text", ""), "Leave empty for a dated selector. An existing key keeps signing until you activate the new one.");
+    showDialog({
+      title: row ? `New key for ${row.domain}` : "New DKIM key",
+      body: wrapper,
+      confirmLabel: "Generate",
+      onConfirm: async () => {
+        const name = domain.value.trim().toLowerCase();
+        if (!name) {
+          toast("Enter a domain.", "warning");
+          return false;
+        }
+        const body = { bits: Number(bits.value) };
+        if (selector.value.trim()) body.selector = selector.value.trim();
+        try {
+          const entry = await api(`/dkim/${encodeURIComponent(name)}`, "POST", body);
+          state.selectedId = entry.domain;
+          toast(entry.pending ? "New key staged. Publish its DNS record, then activate it." : "Key generated. Publish the DNS record shown in the details.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
   }
 
   async function loadQuota(main) {

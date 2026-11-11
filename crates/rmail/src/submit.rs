@@ -25,6 +25,17 @@ pub struct SubmitServices {
     pub wake: Arc<Notify>,
     /// Signs with the `From:` domain key before queueing (`DKIM_KEY_DIR`).
     pub dkim: Option<Arc<crate::dkim::DkimSigner>>,
+    /// Failed AUTH attempts per login and per client IP, shared by all
+    /// submission listeners (the session alone only limits one connection).
+    pub throttle: Arc<crate::failure_throttle::FailureThrottle>,
+}
+
+/// 10 failures per login or client IP within 15 minutes.
+pub fn default_throttle() -> Arc<crate::failure_throttle::FailureThrottle> {
+    Arc::new(
+        crate::failure_throttle::FailureThrottle::new(10, std::time::Duration::from_secs(900))
+            .expect("valid static throttle limits"),
+    )
 }
 
 impl SubmitServices {
@@ -36,6 +47,7 @@ impl SubmitServices {
             runtime: runtime.clone(),
             account: None,
             sender: None,
+            peer: None,
         }
     }
 }
@@ -44,6 +56,9 @@ struct Account {
     grant: SmtpAuthGrant,
     address: String,
     any_sender: bool,
+    /// The imported sender policy is enabled: the `From:` header must also
+    /// belong to the account (Legacy strict-from).
+    check_header: bool,
 }
 
 pub struct SubmitSink {
@@ -51,6 +66,7 @@ pub struct SubmitSink {
     runtime: tokio::runtime::Handle,
     account: Option<Account>,
     sender: Option<String>,
+    peer: Option<std::net::IpAddr>,
 }
 
 impl SubmitSink {
@@ -70,7 +86,31 @@ impl RecipientSink for SubmitSink {
         true
     }
 
+    fn set_client(&mut self, peer: Option<std::net::IpAddr>, _helo: &str) {
+        self.peer = peer;
+    }
+
     fn authenticate(&mut self, login: &str, password: &[u8]) -> AuthResult {
+        let throttle = self.services.throttle.clone();
+        let login_key = format!("login:{}", login.to_ascii_lowercase());
+        let ip_key = self.peer.map(|ip| format!("ip:{ip}"));
+        let now = crate::failure_throttle::now_ms();
+        // Throttled attempts get 454 without touching the password backend.
+        if throttle.reserve(&login_key, now).is_err() {
+            return AuthResult::Unavailable;
+        }
+        if let Some(ip_key) = &ip_key
+            && throttle.reserve(ip_key, now).is_err()
+        {
+            throttle.release(&login_key);
+            return AuthResult::Unavailable;
+        }
+        let release = || {
+            throttle.release(&login_key);
+            if let Some(ip_key) = &ip_key {
+                throttle.release(ip_key);
+            }
+        };
         let auth = &self.services.auth;
         let grant = match self
             .runtime
@@ -85,13 +125,28 @@ impl RecipientSink for SubmitSink {
             ) => {
                 return AuthResult::Rejected;
             }
-            Err(_) => return AuthResult::Unavailable,
+            Err(_) => {
+                release();
+                return AuthResult::Unavailable;
+            }
         };
-        match self.runtime.block_on(auth.read_sender_context(&grant)) {
-            Ok(Some(context)) if context.disabled() != Some(true) => {
+        // Success clears the account counter; the IP keeps earlier failures.
+        throttle.clear(&login_key);
+        if let Some(ip_key) = &ip_key {
+            throttle.release(ip_key);
+        }
+        match self
+            .runtime
+            .block_on(auth.read_sender_policy_context(&grant, None))
+        {
+            Ok(Some(policy)) if policy.account().disabled() != Some(true) => {
+                let context = policy.account();
+                let any_sender = context.strict_from_disabled() == Some(true);
                 self.account = Some(Account {
                     address: context.address().to_owned(),
-                    any_sender: context.strict_from_disabled() == Some(true),
+                    check_header: !any_sender
+                        && policy.settings().is_some_and(|settings| settings.enabled()),
+                    any_sender,
                     grant,
                 });
                 AuthResult::Accepted
@@ -143,6 +198,35 @@ impl RecipientSink for SubmitSink {
         self.sender = sender.filter(|s| !s.is_empty()).map(str::to_owned);
     }
 
+    fn check_data(&mut self, recipients: &[String]) -> Option<Failure> {
+        use crate::smtp_auth::SubmissionLimitDecision as Decision;
+        let account = self.account.as_ref()?;
+        let verdict = self.runtime.block_on(
+            self.services
+                .auth
+                .submission_limit(&account.grant, recipients.len()),
+        );
+        // the legacy server's wording for the box/domain day limits.
+        match verdict {
+            Ok(None | Some(Decision::Allowed)) => None,
+            Ok(Some(Decision::DeniedBox)) => Some(Failure::new(
+                554,
+                "5.7.1",
+                "Please contact your system administrator. This email account sent too many emails.",
+            )),
+            Ok(Some(Decision::DeniedDomain)) => Some(Failure::new(
+                554,
+                "5.7.1",
+                "Please contact your system administrator. This domain sent too many emails.",
+            )),
+            Err(_) => Some(Failure::new(
+                451,
+                "4.3.2",
+                "Sending limits service unavailable",
+            )),
+        }
+    }
+
     fn rcpt(&mut self, _address: &str) -> RcptResult {
         // MAIL already required a valid account; submission relays anywhere.
         if self.account.is_none() {
@@ -159,6 +243,32 @@ impl RecipientSink for SubmitSink {
     }
 
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        if let Some(account) = self.account.as_ref().filter(|account| account.check_header) {
+            // Only one From may exist: clients may show the first while the
+            // check below and DKIM look at the last.
+            if crate::dkim::from_count(message) > 1 {
+                return DeliveryResult::Failed(Failure::new(550, "5.7.1", "Multiple From headers"));
+            }
+            let Some(from) = crate::dkim::from_address(message) else {
+                return DeliveryResult::Failed(Failure::new(550, "5.7.1", "Missing From header"));
+            };
+            match self.sender_allowed(account, &from) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return DeliveryResult::Failed(Failure::new(
+                        550,
+                        "5.7.1",
+                        "From header not owned by the authenticated user",
+                    ));
+                }
+                Err(()) => {
+                    return DeliveryResult::Failed(Failure::temporary(
+                        "4.3.0",
+                        "Sender lookup unavailable",
+                    ));
+                }
+            }
+        }
         let mut targets: Vec<String> = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             let recipient = recipient.to_ascii_lowercase();
@@ -193,6 +303,17 @@ impl RecipientSink for SubmitSink {
             return DeliveryResult::Failed(Failure::temporary("4.3.0", "Queue unavailable"));
         }
         self.services.wake.notify_one();
+        // Charge only after the durable publish; the mail is already accepted,
+        // so a failed charge is logged instead of refusing it.
+        if let Some(account) = self.account.as_ref()
+            && let Err(error) = self.runtime.block_on(
+                self.services
+                    .auth
+                    .charge_submission(&account.grant, recipients.len()),
+            )
+        {
+            eprintln!("submission counter charge failed: {error:?}");
+        }
         DeliveryResult::Delivered
     }
 }

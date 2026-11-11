@@ -39,6 +39,40 @@ impl SubmissionLimitVerdict {
     }
 }
 
+/// Who is being limited: the old core's live AUTH origin, or a plain grant
+/// held by the shared submission session (revalidated by the caller).
+pub(crate) trait LimitSubject: Send + Sync {
+    fn grant(&self) -> &SmtpAuthGrant;
+    fn is_live(&self) -> bool;
+}
+
+impl LimitSubject for AuthenticatedSubmissionOrigin {
+    fn grant(&self) -> &SmtpAuthGrant {
+        AuthenticatedSubmissionOrigin::grant(self)
+    }
+    fn is_live(&self) -> bool {
+        AuthenticatedSubmissionOrigin::is_live(self)
+    }
+}
+
+impl<T: LimitSubject + ?Sized> LimitSubject for Arc<T> {
+    fn grant(&self) -> &SmtpAuthGrant {
+        (**self).grant()
+    }
+    fn is_live(&self) -> bool {
+        (**self).is_live()
+    }
+}
+
+impl LimitSubject for SmtpAuthGrant {
+    fn grant(&self) -> &SmtpAuthGrant {
+        self
+    }
+    fn is_live(&self) -> bool {
+        true
+    }
+}
+
 struct Policy<'a> {
     timezone: &'a str,
     version: i64,
@@ -49,7 +83,7 @@ impl SmtpAuthenticator {
     /// including duplicates. Do not pass expanded delivery target counts here.
     pub(crate) async fn inspect_submission_limits(
         &self,
-        origin: &AuthenticatedSubmissionOrigin,
+        origin: &dyn LimitSubject,
         recipients: usize,
     ) -> Result<SubmissionLimitDecision, SubmissionLimitError> {
         match self
@@ -66,7 +100,7 @@ impl SmtpAuthenticator {
     /// identifier supplied by the caller; this method never infers one.
     pub(crate) async fn inspect_submission_limits_relay(
         &self,
-        origin: &AuthenticatedSubmissionOrigin,
+        origin: &dyn LimitSubject,
         recipients: usize,
         relay: Option<&RelayIdentifier>,
     ) -> Result<SubmissionLimitVerdict, SubmissionLimitError> {
@@ -154,6 +188,104 @@ impl SmtpAuthenticator {
     }
 }
 
+/// Grant-level API for the shared submission session (`rmail::submit`).
+impl SmtpAuthenticator {
+    /// Box/domain day-limit verdict for `recipients` accepted RCPTs.
+    /// `Ok(None)` when no enabled limits profile exists.
+    pub(crate) async fn submission_limit(
+        &self,
+        grant: &SmtpAuthGrant,
+        recipients: usize,
+    ) -> Result<Option<SubmissionLimitDecision>, SubmissionLimitError> {
+        match self
+            .inspect_submission_limits_relay(grant, recipients, None)
+            .await
+        {
+            Ok(verdict) => verdict
+                .decision()
+                .map(Some)
+                .ok_or(SubmissionLimitError::InvalidState),
+            Err(SubmissionLimitError::MissingPolicy | SubmissionLimitError::InvalidPolicy) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Charge the box and domain day counters after a message was queued.
+    /// A missing or disabled profile charges nothing.
+    pub(crate) async fn charge_submission(
+        &self,
+        grant: &SmtpAuthGrant,
+        recipients: usize,
+    ) -> Result<(), SubmissionLimitError> {
+        if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
+            return Err(SubmissionLimitError::InvalidOrigin);
+        }
+        if !(1..=4096).contains(&recipients) {
+            return Err(SubmissionLimitError::Resource);
+        }
+        let deadline = Instant::now() + self.policy.total_timeout;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SubmissionLimitError::Busy)?;
+        let mut commit_started = false;
+        let result = timeout_at(deadline, async {
+            let mut connection = PgConnection::connect_with(&self.options)
+                .await
+                .map_err(db_error)?;
+            let mut tx = authority_guard::begin_writer(&mut connection)
+                .await
+                .map_err(db_error)?;
+            let settings = sqlx::query(
+                "SELECT enabled,timezone,policy_version
+                 FROM rmail.smtp_submission_limits_settings WHERE singleton",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            let Some(settings) = settings else {
+                return Ok(());
+            };
+            let enabled: bool = settings.try_get("enabled").map_err(db_error)?;
+            if !enabled {
+                return Ok(());
+            }
+            let timezone: String = settings.try_get("timezone").map_err(db_error)?;
+            let version: i64 = settings.try_get("policy_version").map_err(db_error)?;
+            let amount = i64::try_from(recipients).map_err(|_| SubmissionLimitError::Resource)?;
+            let mut targets = vec![grant.address.clone()];
+            if let Some(domain) = grant.address.split('@').nth(1) {
+                targets.push(format!("@{domain}"));
+            }
+            for target in targets {
+                let _: i64 =
+                    sqlx::query_scalar("SELECT rmail.smtp_submission_counter_charge($1,$2,$3,$4)")
+                        .bind(version)
+                        .bind(&timezone)
+                        .bind(target)
+                        .bind(amount)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+            }
+            commit_started = true;
+            tx.commit()
+                .await
+                .map_err(|_| SubmissionLimitError::CommitOutcomeUnknown)?;
+            Ok(())
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) if commit_started => Err(SubmissionLimitError::CommitOutcomeUnknown),
+            Err(_) => Err(SubmissionLimitError::Timeout),
+        }
+    }
+}
+
 /// Charge accepted RCPT recipients against the relay day counter.
 ///
 /// The caller invokes this only after the SMTP hook accepted the recipients.
@@ -166,7 +298,7 @@ impl SmtpAuthenticator {
     #[allow(dead_code)]
     pub(crate) async fn charge_relay_recipients(
         &self,
-        origin: &AuthenticatedSubmissionOrigin,
+        origin: &dyn LimitSubject,
         relay: &RelayIdentifier,
         recipients: usize,
     ) -> Result<(), SubmissionLimitError> {
@@ -241,7 +373,7 @@ impl SmtpAuthenticator {
 /// true means the exact Source relay denial.
 async fn check_relay(
     tx: &mut Transaction<'_, Postgres>,
-    origin: &AuthenticatedSubmissionOrigin,
+    origin: &dyn LimitSubject,
     selector: &str,
     relay: &RelayIdentifier,
     policy: &Policy<'_>,
@@ -354,7 +486,7 @@ async fn require_current(
     }
 }
 
-fn require_live(origin: &AuthenticatedSubmissionOrigin) -> Result<(), SubmissionLimitError> {
+fn require_live(origin: &dyn LimitSubject) -> Result<(), SubmissionLimitError> {
     if origin.is_live() {
         Ok(())
     } else {
@@ -374,7 +506,7 @@ fn db_error(error: sqlx::Error) -> SubmissionLimitError {
 /// or had no rule in the explicitly present, enabled, validated policy.
 async fn check_scope(
     tx: &mut Transaction<'_, Postgres>,
-    origin: &AuthenticatedSubmissionOrigin,
+    origin: &dyn LimitSubject,
     identifier: &str,
     box_domain: Option<&str>,
     domain: bool,
@@ -477,7 +609,7 @@ async fn check_scope(
 /// true when an active unexpired guard blocks this key; records the hit.
 async fn guard_denies(
     tx: &mut Transaction<'_, Postgres>,
-    origin: &AuthenticatedSubmissionOrigin,
+    origin: &dyn LimitSubject,
     guard_key: &str,
     policy: &Policy<'_>,
 ) -> Result<bool, SubmissionLimitError> {

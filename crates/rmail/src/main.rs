@@ -98,6 +98,15 @@ async fn run() -> Result<(), String> {
 
 async fn serve() -> Result<(), String> {
     let config = Config::from_env().map_err(|e| e.to_string())?;
+    // These configured the removed Haraka-parity submission parser; refuse
+    // them instead of silently ignoring a setting the operator relies on.
+    if config.smtp_input.is_some() {
+        return Err(
+            "SMTP_INPUT_PROFILE (and SMTP_RFC1869_STRICT, SMTP_ADDRESS_PROFILE, \
+             SMTP_MAX_MESSAGE_BYTES, SMTP_COMMAND_LINE_BYTES) are no longer used; remove them"
+                .into(),
+        );
+    }
     let data_root = std::env::var("RMAIL_DATA_DIR")
         .or_else(|_| std::env::var("DATA_DIR"))
         .unwrap_or_else(|_| "/data".into());
@@ -574,6 +583,7 @@ async fn serve() -> Result<(), String> {
             let acme_admin = acme
                 .as_ref()
                 .map(|manager| manager.clone().admin_router(authorizer.clone()));
+            let dkim_authorizer = authorizer.clone();
             let parts = rmail::admin_api::AdminApiParts {
                 authorizer,
                 pool: Some(pool.clone()),
@@ -594,6 +604,24 @@ async fn serve() -> Result<(), String> {
                 .merge(session_router);
             let admin_router = match acme_admin {
                 Some(acme_admin) => admin_router.merge(acme_admin),
+                None => admin_router,
+            };
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::mailbox_admin::MailboxAdminState::new(
+                    pool.clone(),
+                    dkim_authorizer.clone(),
+                    layout.mail.clone(),
+                ))
+                .router(),
+            );
+            let admin_router = match std::env::var_os("DKIM_KEY_DIR") {
+                Some(dir) => admin_router.merge(
+                    std::sync::Arc::new(rmail::dkim_admin::DkimAdminState::new(
+                        rmail::dkim_admin::DkimStore::new(dir),
+                        dkim_authorizer,
+                    ))
+                    .router(),
+                ),
                 None => admin_router,
             };
             // Rate-limit the whole admin surface (login included) per client IP.
@@ -842,6 +870,10 @@ async fn serve() -> Result<(), String> {
                         filter: rmail::mx::ContentFilter::from_lookup(|key| {
                             std::env::var(key).ok()
                         })?,
+                        srs: rmail::mx::SrsRewriter::from_lookup(
+                            |key| std::env::var(key).ok(),
+                            &config.mail_hostname,
+                        )?,
                     }
                     .sink_factory(config.mail_hostname.clone()),
                     rmail::connection_diagnostics::Service::Smtp,
@@ -852,6 +884,7 @@ async fn serve() -> Result<(), String> {
                 ));
             }
             if let Some(auth) = auth {
+                let throttle = rmail::submit::default_throttle();
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;
@@ -872,6 +905,7 @@ async fn serve() -> Result<(), String> {
                             wake: queue.wake(),
                             dkim: std::env::var_os("DKIM_KEY_DIR")
                                 .map(|dir| std::sync::Arc::new(rmail::dkim::DkimSigner::new(dir))),
+                            throttle: throttle.clone(),
                         }
                         .sink_factory(),
                         rmail::connection_diagnostics::Service::Submission,
