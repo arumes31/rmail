@@ -178,6 +178,8 @@ pub trait RecipientSink {
     fn check_mail(&mut self, _sender: Option<&str>) -> Option<Failure> {
         None
     }
+    /// SMTP: the connecting client after each EHLO/HELO (for content filters).
+    fn set_client(&mut self, _peer: Option<std::net::IpAddr>, _helo: &str) {}
     /// SMTP mode: accept the whole transaction with one reply. The default
     /// delivers per recipient and reports the first failure.
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
@@ -536,6 +538,7 @@ where
         self.saw_lhlo = true;
         self.helo = domain.to_owned();
         self.transaction = Transaction::default();
+        self.sink.set_client(self.peer, domain);
         if !extended {
             out.extend_from_slice(format!("250 {}\r\n", self.config.hostname).as_bytes());
             return;

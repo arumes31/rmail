@@ -215,6 +215,122 @@ impl RecipientDirectory for PgDirectory {
     }
 }
 
+/// Inbound content checks before acceptance: rspamd `/checkv2` (spam score,
+/// SPF/DKIM/DMARC when rspamd is configured for it) and ClamAV INSTREAM.
+/// A configured scanner that cannot answer fails closed with `451`.
+#[derive(Clone, Default)]
+pub struct ContentFilter {
+    rspamd: Option<Arc<crate::rspamd::RspamdClient>>,
+    clamav: Option<Arc<crate::clamav::ClamAvClient>>,
+}
+
+impl ContentFilter {
+    pub fn new(
+        rspamd: Option<crate::rspamd::RspamdClient>,
+        clamav: Option<crate::clamav::ClamAvClient>,
+    ) -> Self {
+        Self {
+            rspamd: rspamd.map(Arc::new),
+            clamav: clamav.map(Arc::new),
+        }
+    }
+
+    /// `RSPAMD_HOST`/`RSPAMD_PORT` and `CLAMAV_HOST`/`CLAMAV_PORT` enable a
+    /// scanner; `DISABLE_RSPAMD`/`DISABLE_CLAMAV` switch it off again.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, &'static str> {
+        let truthy = |key: &str| {
+            lookup(key).is_some_and(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                !v.is_empty() && !matches!(v.as_str(), "0" | "false" | "no" | "off")
+            })
+        };
+        let port = |key: &str, default: u16| -> Result<u16, &'static str> {
+            lookup(key).map_or(Ok(default), |v| {
+                v.trim().parse().map_err(|_| "invalid scanner port")
+            })
+        };
+        let rspamd = match lookup("RSPAMD_HOST") {
+            Some(host) if !truthy("DISABLE_RSPAMD") => Some(
+                crate::rspamd::RspamdClient::new(crate::rspamd::RspamdConfig {
+                    host,
+                    port: port("RSPAMD_PORT", 11_333)?,
+                    ..Default::default()
+                })
+                .map_err(|_| "invalid rspamd configuration")?,
+            ),
+            _ => None,
+        };
+        let clamav = match lookup("CLAMAV_HOST") {
+            Some(host) if !truthy("DISABLE_CLAMAV") => Some(
+                crate::clamav::ClamAvClient::new(crate::clamav::ClamAvConfig {
+                    host,
+                    port: port("CLAMAV_PORT", 3_310)?,
+                    ..Default::default()
+                })
+                .map_err(|_| "invalid ClamAV configuration")?,
+            ),
+            _ => None,
+        };
+        Ok(Self::new(rspamd, clamav))
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.rspamd.is_some() || self.clamav.is_some()
+    }
+
+    /// Returns header lines to prepend, or the refusal.
+    pub async fn check(
+        &self,
+        message: &[u8],
+        sender: Option<&str>,
+        recipients: &[&str],
+        helo: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Result<String, Failure> {
+        if let Some(clamav) = &self.clamav {
+            match clamav.scan(message).await {
+                crate::clamav::ScanResult::Clean => {}
+                crate::clamav::ScanResult::Infected(_) => {
+                    return Err(Failure::new(554, "5.7.1", "Message rejected: virus found"));
+                }
+                _ => return Err(Failure::temporary("4.3.0", "Virus scanner unavailable")),
+            }
+        }
+        let Some(rspamd) = &self.rspamd else {
+            return Ok(String::new());
+        };
+        let request = crate::rspamd::CheckRequest {
+            message,
+            sender,
+            recipients,
+            helo,
+            client_ip,
+        };
+        let Ok(result) = rspamd.check(&request).await else {
+            return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
+        };
+        use crate::rspamd::RspamdPolicy;
+        let score = format!(
+            "X-Spam-Score: {:.2} / {:.2}\r\n",
+            result.score, result.required_score
+        );
+        match result.effective_policy() {
+            RspamdPolicy::Accept => Ok(score),
+            RspamdPolicy::AddHeader => Ok(format!("X-Spam: Yes\r\nX-Spam-Flag: YES\r\n{score}")),
+            RspamdPolicy::Greylist => Err(Failure::new(
+                451,
+                "4.7.1",
+                "Greylisted, please try again later",
+            )),
+            RspamdPolicy::SoftReject => Err(Failure::new(451, "4.7.1", "Try again later")),
+            RspamdPolicy::Reject => Err(Failure::new(554, "5.7.1", "Message rejected as spam")),
+            RspamdPolicy::Unavailable => {
+                Err(Failure::temporary("4.3.0", "Spam filter unavailable"))
+            }
+        }
+    }
+}
+
 /// Session sink: validates recipients, then publishes one queue job.
 pub struct MxSink {
     directory: Arc<dyn RecipientDirectory>,
@@ -223,9 +339,19 @@ pub struct MxSink {
     hostname: String,
     sender: Option<String>,
     routes: HashMap<String, Vec<String>>,
+    filter: ContentFilter,
+    runtime: Option<tokio::runtime::Handle>,
+    client: (Option<std::net::IpAddr>, String),
 }
 
 impl MxSink {
+    /// Run `filter` (async scanners) before acceptance, on `runtime`.
+    pub fn with_filter(mut self, filter: ContentFilter, runtime: tokio::runtime::Handle) -> Self {
+        self.filter = filter;
+        self.runtime = Some(runtime);
+        self
+    }
+
     pub fn new(
         directory: Arc<dyn RecipientDirectory>,
         queue: Arc<dyn AliasForwarder + Send + Sync>,
@@ -239,6 +365,9 @@ impl MxSink {
             hostname: hostname.into(),
             sender: None,
             routes: HashMap::new(),
+            filter: ContentFilter::default(),
+            runtime: None,
+            client: (None, String::new()),
         }
     }
 }
@@ -279,7 +408,32 @@ impl RecipientSink for MxSink {
         self.routes.clear();
     }
 
+    fn set_client(&mut self, peer: Option<std::net::IpAddr>, helo: &str) {
+        self.client = (peer, helo.to_owned());
+    }
+
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        let mut filtered;
+        let mut message = message;
+        if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
+            let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
+            let verdict = runtime.block_on(self.filter.check(
+                message,
+                self.sender.as_deref(),
+                &rcpts,
+                Some(self.client.1.as_str()).filter(|h| !h.is_empty()),
+                self.client.0,
+            ));
+            match verdict {
+                Ok(headers) if headers.is_empty() => {}
+                Ok(headers) => {
+                    filtered = headers.into_bytes();
+                    filtered.extend_from_slice(message);
+                    message = &filtered;
+                }
+                Err(failure) => return DeliveryResult::Failed(failure),
+            }
+        }
         let mut targets: Vec<String> = Vec::new();
         for recipient in recipients {
             for target in self
@@ -313,11 +467,14 @@ pub struct MxServices {
     pub directory: Arc<dyn RecipientDirectory>,
     pub queue: Arc<dyn AliasForwarder + Send + Sync>,
     pub wake: Arc<Notify>,
+    pub filter: ContentFilter,
 }
 
 impl MxServices {
     /// One fresh MX sink per connection.
+    /// Must be called inside the Tokio runtime that serves the sessions.
     pub fn sink_factory(self, hostname: String) -> impl Fn() -> MxSink + Send + Sync + 'static {
+        let runtime = tokio::runtime::Handle::current();
         move || {
             MxSink::new(
                 self.directory.clone(),
@@ -325,6 +482,7 @@ impl MxServices {
                 self.wake.clone(),
                 hostname.clone(),
             )
+            .with_filter(self.filter.clone(), runtime.clone())
         }
     }
 }
@@ -657,6 +815,7 @@ mod tests {
                 directory: Arc::new(Directory),
                 queue: queue.clone(),
                 wake: wake.clone(),
+                filter: ContentFilter::default(),
             }
             .sink_factory("mx.test".into()),
             crate::connection_diagnostics::Service::Smtp,
@@ -694,6 +853,111 @@ mod tests {
         assert_eq!(queue.0.lock().unwrap().len(), 1);
         stop_tx.send(true).unwrap();
         server.await.unwrap().unwrap();
+    }
+
+    /// Answers each rspamd request with the next JSON body, then closes.
+    fn fake_rspamd(bodies: Vec<&'static str>) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length: usize = text[..end]
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .map_or(0, |v| v.trim().parse().unwrap());
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    if read == 0 {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        port
+    }
+
+    fn rspamd_filter(port: u16) -> ContentFilter {
+        ContentFilter::new(
+            Some(
+                crate::rspamd::RspamdClient::new(crate::rspamd::RspamdConfig {
+                    port,
+                    connect_timeout: Duration::from_secs(2),
+                    request_timeout: Duration::from_secs(2),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            None,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn content_filter_tags_rejects_and_fails_closed() {
+        let port = fake_rspamd(vec![
+            r#"{"score": 7.5, "required_score": 15.0, "action": "add header"}"#,
+            r#"{"score": 20.0, "required_score": 15.0, "action": "reject"}"#,
+        ]);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let runtime = tokio::runtime::Handle::current();
+        let queue = Arc::new(Queue::default());
+        let replies = {
+            let queue = queue.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut replies = Vec::new();
+                for filter in [
+                    rspamd_filter(port),
+                    rspamd_filter(port),
+                    rspamd_filter(closed_port),
+                ] {
+                    let sink = MxSink::new(
+                        Arc::new(Directory),
+                        queue.clone(),
+                        Arc::new(Notify::new()),
+                        "mx.test",
+                    )
+                    .with_filter(filter, runtime.clone());
+                    let mut s = Session::new(Config::smtp("mx.test", false), sink)
+                        .unwrap()
+                        .with_peer("192.0.2.9".parse().unwrap());
+                    s.feed(b"EHLO c.example\r\nMAIL FROM:<a@b.example>\r\n");
+                    s.feed(b"RCPT TO:<alice@example.test>\r\nDATA\r\n");
+                    replies.push(String::from_utf8(s.feed(b"hi\r\n.\r\n")).unwrap());
+                }
+                replies
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(replies[0], "250 2.0.0 Ok: queued\r\n");
+        assert_eq!(replies[1], "554 5.7.1 Message rejected as spam\r\n");
+        assert_eq!(replies[2], "451 4.3.0 Spam filter unavailable\r\n");
+        let jobs = queue.0.lock().unwrap();
+        assert_eq!(jobs.len(), 1, "only the tagged message is queued");
+        let message = String::from_utf8(jobs[0].2.clone()).unwrap();
+        assert!(
+            message.starts_with(
+                "X-Spam: Yes\r\nX-Spam-Flag: YES\r\nX-Spam-Score: 7.50 / 15.00\r\nReceived: "
+            ),
+            "{message}"
+        );
     }
 
     #[test]

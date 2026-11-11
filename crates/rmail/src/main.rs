@@ -836,6 +836,9 @@ async fn serve() -> Result<(), String> {
                         directory: route.directory.clone(),
                         queue: forwarder.clone(),
                         wake: queue.wake(),
+                        filter: rmail::mx::ContentFilter::from_lookup(|key| {
+                            std::env::var(key).ok()
+                        })?,
                     }
                     .sink_factory(config.mail_hostname.clone()),
                     rmail::connection_diagnostics::Service::Smtp,
