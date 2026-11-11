@@ -1,0 +1,1336 @@
+mod identity_cli;
+mod payload_cli;
+use rmail::tls_server::TlsSource;
+use rmail_config::Config;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use std::{process::ExitCode, sync::Arc, time::Duration};
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("rmail: cannot start asynchronous runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(run());
+    // A kernel-blocked filesystem read cannot be cancelled by Tokio. Do not let
+    // a stalled operator mount prevent process termination indefinitely.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("rmail: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match (args.first().and_then(|s| s.to_str()), args.len()) {
+        (Some("check-config"), 1) => {
+            let config = Config::from_env().map_err(|e| e.to_string())?;
+            config.database_url.parse::<PgConnectOptions>()
+                .map_err(|_| "invalid PostgreSQL connection configuration")?;
+            println!("configuration valid (syntax only; no services contacted)");
+            Ok(())
+        }
+        (Some("serve"), 1) => serve().await,
+        (Some("reap-payloads"), _) => payload_cli::run(&args).await,
+        (Some("quota"), _) => rmail::quota_cli::run(&args).await,
+        (Some("admin"), _) => rmail::admin_users::run(&args).await,
+        (Some("migrate"), 1) => {
+            let url = std::env::var("MIGRATION_DATABASE_URL")
+                .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
+            rmail::migration::run(&url).await.map_err(str::to_owned)?;
+            println!("database migrations complete");
+            Ok(())
+        }
+        (Some("inspect-sqlite"), 2) => {
+            let inventory = rmail_legacy::inspect_sqlite(&args[1])
+                .map_err(|_| "SQLite inventory failed; use a valid isolated copy")?;
+            serde_json::to_writer_pretty(std::io::stdout().lock(), &inventory)
+                .map_err(|_| "could not write SQLite inventory".into())
+        }
+        (Some("capture-identities"), 4) => {
+            let url = std::env::var("MIGRATION_DATABASE_URL")
+                .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
+            let source_key = args[3].to_str().ok_or("invalid identity capture source key")?;
+            // Operator supplies an independently reviewed binary descriptor.
+            // Never derive or approve it from the candidate being imported.
+            let expected = identity_cli::read_descriptor(std::path::Path::new(&args[2]))
+                .map_err(|_| "identity descriptor is invalid or unavailable")?;
+            let snapshot = rmail_legacy::snapshot::read_snapshot(
+                &args[1], rmail_legacy::snapshot::SnapshotLimits::default(),
+            ).map_err(|_| "identity snapshot failed; use a valid isolated copy")?;
+            let validated = rmail_legacy::descriptor::validate_descriptor(
+                &snapshot, &expected, rmail_legacy::descriptor::DescriptorLimits::default(),
+            ).map_err(|_| "identity descriptor does not match isolated copy")?;
+            let outcome = rmail::identity_import::capture_identity_snapshot(
+                &url, source_key, &validated, rmail::identity_import::ImportLimits::default(),
+            ).await.map_err(|error| error.to_string())?;
+            match outcome {
+                rmail::identity_import::CaptureOutcome::Captured { import_id, tables, rows } => {
+                    println!("identity capture stored: id={import_id} tables={tables} rows={rows}");
+                }
+                rmail::identity_import::CaptureOutcome::AlreadyCaptured { import_id } => {
+                    println!("identity capture already stored: id={import_id}");
+                }
+            }
+            Ok(())
+        }
+        (Some("stage-identities"), 5) => identity_cli::run(&args, false).await,
+        (Some("stage-webauthn"), 5) => identity_cli::run_webauthn(&args).await,
+        (Some("activate-identities"), 7) => identity_cli::run(&args, true).await,
+        (Some("healthcheck"), 1) => healthcheck(None).await,
+        (Some("healthcheck"), 2) => healthcheck(args.get(1).and_then(|s| s.to_str())).await,
+        (Some("--version"), 1) => {
+            println!("rmail {} (development foundation)", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => Err("usage: rmail serve | migrate | reap-payloads [max-parents max-chunks max-bytes] | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | inspect-sqlite <copy> | capture-identities <isolated-copy> <approved-descriptor> <source-key> | stage-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> | stage-webauthn <isolated-copy> <approved-descriptor> <approved-webauthn-mapping.json> <source-key> | activate-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> <activation-request-v2.json> <approved-webauthn-mapping.json> | healthcheck [target] | --version".into()),
+    }
+}
+
+async fn serve() -> Result<(), String> {
+    let config = Config::from_env().map_err(|e| e.to_string())?;
+    let data_root = std::env::var("RMAIL_DATA_DIR")
+        .or_else(|_| std::env::var("DATA_DIR"))
+        .unwrap_or_else(|_| "/data".into());
+    let layout = rmail::data_layout::DataLayout::new(&data_root);
+    match layout.initialize() {
+        Ok(summary) => {
+            eprintln!(
+                "rmail: data directory initialized at {} (instance id: {}, verified {} directories)",
+                summary.root.display(),
+                summary.instance_id,
+                summary.directories_created_or_verified
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "rmail: data directory initialization warning at {}: {err}",
+                layout.root.display()
+            );
+        }
+    }
+    if let Some(settings) = rmail::dovecot_performance::LiveSettings::from_env()
+        .map_err(|_| "invalid Dovecot high-performance configuration".to_string())?
+    {
+        rmail::dovecot_performance::apply(
+            &settings,
+            &mut rmail::dovecot_performance::ProcessReloadRunner,
+        )
+        .map_err(|_| "cannot apply the Dovecot high-performance configuration".to_string())?;
+    }
+    let http_settings = rmail::HttpSettings {
+        version: format!("rmail {} {}", env!("CARGO_PKG_VERSION"), config.mode),
+        hostname: config.mail_hostname.clone(),
+        monitoring: config.monitoring.clone(),
+        storage_path: layout.root.clone(),
+        certificate_file: config.tls.as_ref().map(|tls| tls.cert_file.clone()),
+        submission_enabled: config.submission_bind.is_some(),
+        smtps_enabled: config.smtps_bind.is_some(),
+        submission_bind: config.submission_bind,
+        smtps_bind: config.smtps_bind,
+        smtp_bind: config.smtp_bind,
+        imap_bind: config.imap_bind,
+        imaps_bind: config.imaps_bind,
+        pop3_bind: config.pop3_bind,
+        pop3s_bind: config.pop3s_bind,
+        sieve_bind: config.sieve_bind,
+        smtp_enabled: config.smtp_bind.is_some(),
+        imap_enabled: config.imap_bind.is_some() || config.imaps_bind.is_some(),
+        pop3_enabled: config.pop3_bind.is_some() || config.pop3s_bind.is_some(),
+        sieve_enabled: config.sieve_bind.is_some(),
+        disable_clamav: config.legacy.disable_clamav,
+        disable_rspamd: config.legacy.disable_rspamd,
+        dav_enabled: false,
+        activesync_enabled: false,
+        started_at: std::time::Instant::now(),
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_lazy(&config.database_url)
+        .map_err(|_| "invalid PostgreSQL connection configuration")?;
+    let mut dovecot_pool: Option<sqlx::PgPool> = None;
+    let passdb = match &config.dovecot_database_url {
+        Some(url) => {
+            let connected = PgPoolOptions::new()
+                .max_connections(4)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect(url)
+                .await
+                .map_err(|_| "cannot connect the Dovecot passdb database")?;
+            let auth = rmail::login_passdb::PassdbAuth::new(
+                connected.clone(),
+                rmail::login_passdb::PassdbPolicy {
+                    default_domain: config.auth_default_domain.clone(),
+                    require_tls: config.auth_require_tls,
+                    ..rmail::login_passdb::PassdbPolicy::default()
+                },
+            )
+            .map_err(|_| "invalid Dovecot passdb policy")?;
+            dovecot_pool = Some(connected);
+            Some(auth)
+        }
+        None => None,
+    };
+    let login_audit = std::sync::Arc::new(rmail::login_audit::LoginAuditor::default());
+    // One pool and one validated `identity_userdb.home` map for every login
+    // and delivery path. Both are loaded before any listener starts.
+    let home = match std::env::var_os("HOME_OVERRIDE_ROOTS") {
+        Some(raw) => {
+            let roots: Vec<std::path::PathBuf> = raw
+                .to_str()
+                .ok_or("HOME_OVERRIDE_ROOTS must be valid Unicode")?
+                .split(',')
+                .map(str::trim)
+                .filter(|root| !root.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect();
+            let pool = dovecot_pool
+                .clone()
+                .ok_or("HOME_OVERRIDE_ROOTS requires DOVECOT_DATABASE_URL")?;
+            let overrides = rmail::mail_home_db::load(
+                &pool,
+                roots.clone(),
+                rmail::mail_home_db::HomeLoadLimits::default(),
+            )
+            .await
+            .map_err(|_| "invalid identity_userdb home overrides")?;
+            let lookup = rmail::mail_home_db::HomeLookup::new(
+                pool,
+                roots.clone(),
+                rmail::mail_home_db::HomeLoadLimits::default(),
+            )
+            .map_err(|_| "invalid identity_userdb home lookup")?;
+            Some((std::sync::Arc::new(lookup), roots, overrides))
+        }
+        None => None,
+    };
+    let home_lookup = home.as_ref().map(|(lookup, _, _)| lookup.clone());
+    let home_delivery =
+        home.as_ref()
+            .map(|(_, roots, overrides)| rmail::lmtp_server::HomeDelivery {
+                overrides: std::sync::Arc::new(overrides.clone()),
+                roots: roots.clone(),
+            });
+    let dovecot_stats = std::sync::Arc::new(rmail::dovecot_stats::DovecotStats::new());
+    let stats_registry = std::sync::Arc::new(rmail::stats::StatsRegistry::new());
+    let connections = std::sync::Arc::new(
+        rmail::connection_registry::ConnectionRegistry::new(
+            rmail::connection_registry::RegistryLimits::default(),
+        )
+        .map_err(|_| "invalid connection registry configuration")?,
+    );
+    let result = if let Some(files) = config.tls.clone() {
+        // ACME is the single writer: give the listeners a temporary certificate
+        // when none exists yet; the first ACME run replaces it.
+        if let Some(acme) = config.acme.as_ref()
+            && rmail::acme::bootstrap_placeholder(&files, &acme.domains)?
+        {
+            eprintln!("rmail: wrote a temporary self-signed certificate until ACME issues one");
+        }
+        // Fail before opening even the private probe when initial material is invalid.
+        let reload_interval = Duration::from_secs(
+            config
+                .npm_sync
+                .as_ref()
+                .map_or(config.tls_reload_interval_secs, |npm| npm.interval_secs),
+        );
+        let npm_sync = config.npm_sync;
+        let (source, initial) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || -> Result<_, &'static str> {
+                if let Some(npm) = npm_sync {
+                    let copier = Arc::new(
+                        rmail_tls::npm::NpmCopier::open(&npm.source_dir, &files)
+                            .map_err(|_| "TLS NPM copier initialization failed")?,
+                    );
+                    let initial = match copier.refresh() {
+                        Ok(loaded) => loaded,
+                        Err(error) if !error.is_fatal() => {
+                            let loaded = copier.load_current().map_err(
+                                |_| "TLS NPM source and current generation are unavailable",
+                            )?;
+                            eprintln!(
+                                "TLS NPM source rejected; using the current valid generation"
+                            );
+                            loaded
+                        }
+                        Err(_) => return Err("TLS NPM certificate source integrity failed"),
+                    };
+                    Ok((TlsSource::Npm(copier), initial))
+                } else {
+                    // Disabled NPM never opens a copier or touches its source/state.
+                    let initial = rmail_tls::load(&files)
+                        .map_err(|_| "TLS initial material is invalid or unavailable")?;
+                    Ok((TlsSource::File(files), initial))
+                }
+            }),
+        )
+        .await
+        .map_err(|_| "TLS initial material read timed out")?
+        .map_err(|_| "TLS initial material task failed")?
+        .map_err(str::to_owned)?;
+        let listener = tokio::net::TcpListener::bind(config.http_bind)
+            .await
+            .map_err(|_| "cannot bind TLS listener")?
+            .into_std()
+            .map_err(|_| "cannot prepare TLS listener")?;
+        let health_listener = tokio::net::TcpListener::bind(config.health_bind)
+            .await
+            .map_err(|_| "cannot bind loopback health listener")?;
+        // Bind every enabled endpoint before starting any task. A collision must
+        // fail startup rather than leave a partially running mail/status service.
+        let mut mail_listeners = Vec::new();
+        for (address, mode) in [
+            (
+                config.smtp_bind,
+                rmail::submission::SubmissionMode::StartTls,
+            ),
+            (
+                config.submission_bind,
+                rmail::submission::SubmissionMode::StartTls,
+            ),
+            (
+                config.smtps_bind,
+                rmail::submission::SubmissionMode::ImplicitTls,
+            ),
+        ] {
+            if let Some(address) = address {
+                let listener = tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind SMTP/submission listener")?;
+                mail_listeners.push((listener, mode));
+            }
+        }
+        let imap_listener = if let Some(address) = config.imap_bind {
+            Some(
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind IMAP listener")?,
+            )
+        } else {
+            None
+        };
+        let imaps_listener = if let Some(address) = config.imaps_bind {
+            Some(
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind IMAPS listener")?,
+            )
+        } else {
+            None
+        };
+        let pop3_listener = if let Some(address) = config.pop3_bind {
+            Some(
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind POP3 listener")?,
+            )
+        } else {
+            None
+        };
+        let pop3s_listener = if let Some(address) = config.pop3s_bind {
+            Some(
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind POP3S listener")?,
+            )
+        } else {
+            None
+        };
+        let sieve_listener = if let Some(address) = config.sieve_bind {
+            Some(
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind ManageSieve listener")?,
+            )
+        } else {
+            None
+        };
+        let lmtp_listener = if let Some(address) = config.lmtp_bind {
+            Some(
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind LMTP listener")?,
+            )
+        } else {
+            None
+        };
+        // One backend across all listeners: cloning preserves the shared CPU cap.
+        let auth = if mail_listeners.is_empty() {
+            None
+        } else {
+            Some(
+                rmail::smtp_auth::SmtpAuthenticator::new(
+                    &config.database_url,
+                    rmail::smtp_auth::SmtpAuthPolicy::default(),
+                )
+                .map_err(|_| "invalid submission authentication configuration")?,
+            )
+        };
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let (published, certificates) = tokio::sync::watch::channel(initial.server_config.clone());
+        let mut services = tokio::task::JoinSet::new();
+        if let Some(heartbeat) = config.heartbeat.clone() {
+            services.spawn(rmail::heartbeat::run(
+                heartbeat.url,
+                Duration::from_secs(heartbeat.interval_secs),
+                stop.subscribe(),
+            ));
+        }
+        if let Some(cleaning) = config.cleaning {
+            services.spawn(rmail::cleaning::run(
+                layout.root.clone(),
+                Duration::from_secs(cleaning.interval_secs),
+                rmail::cleaning::CleaningPolicy {
+                    log_retention: Duration::from_secs(
+                        cleaning.log_retention_days.saturating_mul(86_400),
+                    ),
+                    rotated_retention: Duration::from_secs(
+                        cleaning.rotated_retention_days.saturating_mul(86_400),
+                    ),
+                },
+                rmail::cleaning::RotationPolicy {
+                    max_bytes: cleaning.log_max_bytes,
+                    max_age: Duration::from_secs(cleaning.log_max_age_days.saturating_mul(86_400)),
+                    generations: cleaning.log_generations,
+                },
+                stop.subscribe(),
+            ));
+        }
+        if let Some(maintenance) = config.quarantine_maintenance.clone() {
+            services.spawn(rmail::antispam::quarantine_retention::run(
+                maintenance.migrator_url,
+                Duration::from_secs(maintenance.interval_secs),
+                rmail::antispam::quarantine_retention::RetentionLimits {
+                    max_expire: maintenance.max_expire,
+                    max_purge: maintenance.max_purge,
+                    tombstone_age: Duration::from_secs(
+                        maintenance.tombstone_age_days.saturating_mul(86_400),
+                    ),
+                    transaction_timeout: Duration::from_secs(30),
+                },
+                stop.subscribe(),
+            ));
+        }
+        let mut router = rmail::http_router(pool.clone(), http_settings.clone());
+        let acme = match config.acme.clone() {
+            Some(acme) => {
+                let http_bind = acme.http_bind;
+                let manager = rmail::acme::AcmeManager::new(
+                    acme,
+                    config.tls.clone().ok_or("ACME requires TLS_CERT_FILE")?,
+                    &layout.root,
+                )?;
+                router = router.merge(manager.tokens().router());
+                if let Some(bind) = http_bind {
+                    let listener = tokio::net::TcpListener::bind(bind)
+                        .await
+                        .map_err(|_| "cannot bind ACME_HTTP_BIND listener")?;
+                    let challenges = manager.tokens().router();
+                    let acme_stop = stop.subscribe();
+                    services.spawn(async move {
+                        axum::serve(listener, challenges)
+                            .with_graceful_shutdown(stop_requested(acme_stop))
+                            .await
+                            .map_err(|_| "ACME http-01 listener failed")
+                    });
+                }
+                services.spawn(manager.clone().run(stop.subscribe()));
+                Some(manager)
+            }
+            None => None,
+        };
+        let static_authorizer: Option<
+            std::sync::Arc<dyn rmail::admin_auth::AdminAuthorizer + Send + Sync>,
+        > = match std::env::var_os("ADMIN_API_TOKEN") {
+            Some(raw) => {
+                let token = raw
+                    .to_str()
+                    .ok_or("ADMIN_API_TOKEN must be valid Unicode")?;
+                Some(std::sync::Arc::new(
+                    rmail::admin_auth::StaticToken::new(token)
+                        .map_err(|_| "invalid ADMIN_API_TOKEN")?,
+                ))
+            }
+            None => None,
+        };
+        // Session login for dedicated admin accounts (`rmail admin add`) is
+        // always available; ADMIN_API_TOKEN stays an optional machine credential.
+        {
+            let store = std::sync::Arc::new(
+                rmail::admin_session::SessionStore::new(
+                    rmail::admin_session::SessionLimits::default(),
+                )
+                .map_err(|_| "invalid admin session configuration")?,
+            );
+            let admin_lookup: std::sync::Arc<dyn rmail::admin_session::AdminUserLookup> =
+                std::sync::Arc::new(rmail::admin_users::PgAdminUsers::new(pool.clone()));
+            services.spawn(rmail::admin_session::revalidate_periodically(
+                store.clone(),
+                admin_lookup.clone(),
+                stop.subscribe(),
+            ));
+            let mut authorizers: Vec<
+                std::sync::Arc<dyn rmail::admin_auth::AdminAuthorizer + Send + Sync>,
+            > = vec![std::sync::Arc::new(
+                rmail::admin_session::SessionAuthorizer::new(
+                    store.clone(),
+                    rmail::admin_session::Role::Admin,
+                ),
+            )];
+            if let Some(authorizer) = static_authorizer {
+                authorizers.push(authorizer);
+            }
+            let session_router = std::sync::Arc::new(rmail::admin_session::SessionWebState::new(
+                store,
+                admin_lookup,
+            ))
+            .router();
+            let authorizer: std::sync::Arc<dyn rmail::admin_auth::AdminAuthorizer + Send + Sync> =
+                if authorizers.len() == 1 {
+                    authorizers.remove(0)
+                } else {
+                    std::sync::Arc::new(rmail::admin_auth::AnyAuthorizer::new(authorizers))
+                };
+            let quota_store = match std::env::var_os("QUOTA_STORE_DIR") {
+                Some(dir) => Some(
+                    rmail::quota_store::QuotaStore::open(std::path::PathBuf::from(dir))
+                        .map_err(|_| "invalid admin quota store")?,
+                ),
+                None => None,
+            };
+            let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
+                .map_err(|_| "cannot open the admin queue spool".to_string())?;
+            let daily = std::sync::Arc::new(
+                rmail::stats::DailyStats::new(rmail::stats::DEFAULT_DAILY_DAYS)
+                    .ok_or("invalid admin daily stats configuration")?,
+            );
+            let redis: Option<std::sync::Arc<dyn rmail::redis_admin::RedisAdmin>> =
+                match std::env::var("REDIS_ADMIN_URL") {
+                    Ok(url) => {
+                        let target = rmail::stats_redis::RedisStatsTarget::parse(&url)
+                            .map_err(|_| "invalid REDIS_ADMIN_URL")?;
+                        let client = rmail::redis_admin::RedisFlushClient::new(
+                            target,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                        .map_err(|_| "cannot resolve REDIS_ADMIN_URL")?;
+                        Some(std::sync::Arc::new(client))
+                    }
+                    Err(_) => None,
+                };
+            // With ACME enabled it is the only certificate writer: no manual upload.
+            let tls = match config.tls.as_ref().filter(|_| config.acme.is_none()) {
+                Some(files) => Some(std::sync::Arc::new(rmail::tls_admin::TlsAdminState::new(
+                    std::sync::Arc::new(
+                        rmail::tls_admin::TlsUploader::new(
+                            files.clone(),
+                            rmail::tls_admin::TlsAdminLimits::default(),
+                        )
+                        .map_err(|_| "invalid TLS upload configuration")?,
+                    ),
+                    authorizer.clone(),
+                ))),
+                None => None,
+            };
+            let haraka_status = match std::env::var_os("HARAKA_CONFIG_DIR") {
+                Some(dir) => {
+                    let import = rmail::haraka_import::load(
+                        std::path::Path::new(&dir),
+                        rmail::haraka_import::HarakaLimits::default(),
+                    )
+                    .map_err(|_| "invalid HARAKA_CONFIG_DIR overrides")?;
+                    Some(std::sync::Arc::new(
+                        rmail::haraka_status_web::HarakaStatusWebState::new(
+                            std::sync::Arc::new(import),
+                            stats_registry.clone(),
+                            authorizer.clone(),
+                            rmail::haraka_status::StatusLimits::default(),
+                        )
+                        .map_err(|_| "invalid Haraka status configuration")?,
+                    ))
+                }
+                None => None,
+            };
+            let acme_admin = acme
+                .as_ref()
+                .map(|manager| manager.clone().admin_router(authorizer.clone()));
+            let parts = rmail::admin_api::AdminApiParts {
+                authorizer,
+                pool: Some(pool.clone()),
+                quota_store,
+                mail_root: layout.mail.clone(),
+                spool,
+                daily,
+                dovecot: dovecot_stats.clone(),
+                policy: rmail::queue_spool::QueuePolicy::default(),
+                redis,
+                connections: Some(connections.clone()),
+                haraka_status,
+                tls,
+                thresholds: Some(rmail::monitoring_thresholds::Thresholds::default()),
+            };
+            let admin_router = rmail::admin_api::router(parts)
+                .map_err(|_| "invalid admin API configuration".to_string())?
+                .merge(session_router);
+            let admin_router = match acme_admin {
+                Some(acme_admin) => admin_router.merge(acme_admin),
+                None => admin_router,
+            };
+            // Rate-limit the whole admin surface (login included) per client IP.
+            let guard = std::sync::Arc::new(
+                rmail::http_guard::GuardState::new(
+                    config.http_trusted_proxies.clone(),
+                    8,
+                    rmail::http_rate_limit::RateLimitPolicy::default(),
+                    "admin",
+                )
+                .map_err(|_| "invalid admin rate limit configuration")?,
+            );
+            router = router.merge(rmail::admin_api::with_guard(admin_router, guard));
+        }
+        services.spawn(rmail::tls_server::serve_tls_source_published(
+            listener,
+            router,
+            source,
+            reload_interval,
+            initial,
+            published,
+            stop_requested(stop.subscribe()),
+        ));
+        let health_stop = stop.subscribe();
+        let health_pool = pool.clone();
+        let health_settings = http_settings.clone();
+        services.spawn(async move {
+            axum::serve(
+                health_listener,
+                rmail::http_router(health_pool, health_settings),
+            )
+            .with_graceful_shutdown(stop_requested(health_stop))
+            .await
+            .map_err(|_| "loopback health server failed")
+        });
+        if let Some(auth) = auth {
+            for (listener, mode) in mail_listeners {
+                services.spawn(rmail::submission::serve_with_input_profile(
+                    listener,
+                    mode,
+                    certificates.clone(),
+                    auth.clone(),
+                    stop.subscribe(),
+                    config.smtp_input,
+                ));
+            }
+        }
+        if let Some(listener) = imap_listener {
+            services.spawn(rmail::imap::serve(
+                listener,
+                false,
+                config.auth_require_tls,
+                passdb.clone(),
+                Some(layout.mail.clone()),
+                Some(login_audit.clone()),
+                home_lookup.clone(),
+                Some(dovecot_stats.clone()),
+                Some(connections.clone()),
+                certificates.clone(),
+                stop.subscribe(),
+            ));
+        }
+        if let Some(listener) = imaps_listener {
+            services.spawn(rmail::imap::serve(
+                listener,
+                true,
+                config.auth_require_tls,
+                passdb.clone(),
+                Some(layout.mail.clone()),
+                Some(login_audit.clone()),
+                home_lookup.clone(),
+                Some(dovecot_stats.clone()),
+                Some(connections.clone()),
+                certificates.clone(),
+                stop.subscribe(),
+            ));
+        }
+        if let Some(listener) = pop3_listener {
+            services.spawn(rmail::pop3::serve(
+                listener,
+                false,
+                config.auth_require_tls,
+                passdb.clone(),
+                Some(layout.mail.clone()),
+                Some(login_audit.clone()),
+                home_lookup.clone(),
+                Some(dovecot_stats.clone()),
+                Some(connections.clone()),
+                certificates.clone(),
+                stop.subscribe(),
+            ));
+        }
+        if let Some(listener) = pop3s_listener {
+            services.spawn(rmail::pop3::serve(
+                listener,
+                true,
+                config.auth_require_tls,
+                passdb.clone(),
+                Some(layout.mail.clone()),
+                Some(login_audit.clone()),
+                home_lookup.clone(),
+                Some(dovecot_stats.clone()),
+                Some(connections.clone()),
+                certificates.clone(),
+                stop.subscribe(),
+            ));
+        }
+        if let Some(listener) = sieve_listener {
+            services.spawn(rmail::managesieve::serve(
+                listener,
+                certificates.clone(),
+                stop.subscribe(),
+                config.auth_require_tls,
+                Some(dovecot_stats.clone()),
+            ));
+        }
+        let quota_store = std::env::var_os("QUOTA_STORE_DIR").map(std::path::PathBuf::from);
+        if let Some(raw) = std::env::var_os("QUOTA_STATE_INTERVAL_SECS") {
+            let Some(store_dir) = quota_store.as_ref() else {
+                return Err("QUOTA_STATE_INTERVAL_SECS requires QUOTA_STORE_DIR".to_string());
+            };
+            let raw = raw
+                .to_str()
+                .ok_or("QUOTA_STATE_INTERVAL_SECS must be valid Unicode")?;
+            let secs: u64 = raw
+                .parse()
+                .map_err(|_| "invalid QUOTA_STATE_INTERVAL_SECS".to_string())?;
+            let interval = Duration::from_secs(secs);
+            rmail::quota_cli::validate_refresh_interval(interval).map_err(str::to_owned)?;
+            let layout_mail = layout.mail.clone();
+            let stop_rx = stop.subscribe();
+            let store_dir = store_dir.to_path_buf();
+            services.spawn(async move {
+                if let Err(error) =
+                    rmail::quota_cli::refresh_loop(store_dir, layout_mail, interval, stop_rx).await
+                {
+                    eprintln!("quota state refresh loop stopped: {error}");
+                    Err("quota state refresh loop stopped")
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        if let Some(raw) = std::env::var_os("PAYLOAD_REAP_INTERVAL_SECS") {
+            let url = std::env::var("MIGRATION_DATABASE_URL").map_err(|_| {
+                "PAYLOAD_REAP_INTERVAL_SECS requires MIGRATION_DATABASE_URL".to_string()
+            })?;
+            let raw = raw
+                .to_str()
+                .ok_or("PAYLOAD_REAP_INTERVAL_SECS must be valid Unicode")?;
+            let secs: u64 = raw
+                .parse()
+                .map_err(|_| "invalid PAYLOAD_REAP_INTERVAL_SECS".to_string())?;
+            let interval = Duration::from_secs(secs);
+            rmail::queue_payload::validate_reap_interval(interval)
+                .map_err(|_| "invalid PAYLOAD_REAP_INTERVAL_SECS".to_string())?;
+            let stop_rx = stop.subscribe();
+            services.spawn(async move {
+                if let Err(error) = rmail::queue_payload::reap_loop(
+                    url,
+                    rmail::queue_payload::ReapLimits::default(),
+                    interval,
+                    stop_rx,
+                )
+                .await
+                {
+                    eprintln!("payload reaper stopped: {error}");
+                    Err("payload reaper stopped")
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let alias_store = std::env::var_os("ALIAS_STORE_DIR").map(std::path::PathBuf::from);
+        let alias_forwarder: Option<
+            std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync>,
+        > = if alias_store.is_some() {
+            let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
+                .map_err(|_| "cannot open the alias forwarding queue spool".to_string())?;
+            let forwarder = rmail::alias_forward::QueueForwarder::new(
+                spool,
+                rmail::queue_spool::QueuePolicy::default(),
+            )
+            .map_err(|_| "invalid alias forwarding policy".to_string())?;
+            Some(std::sync::Arc::new(forwarder))
+        } else {
+            None
+        };
+        let home = home_delivery.clone();
+        let sieve_store = std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from);
+        if let Some(listener) = lmtp_listener {
+            services.spawn(rmail::lmtp_server::serve(
+                listener,
+                layout.mail.clone(),
+                rmail::lmtp::Config::new(config.mail_hostname.clone()),
+                rmail::lmtp_server::ListenerLimits::default(),
+                quota_store,
+                alias_store,
+                alias_forwarder,
+                sieve_store,
+                home,
+                Some(dovecot_stats.clone()),
+                Some(connections.clone()),
+                stop.subscribe(),
+            ));
+        }
+        if let Some(service) =
+            rmail::queue_service::QueueService::from_env(&layout.queue, &config.mail_hostname)
+                .map_err(|_| "invalid outbound queue configuration".to_string())?
+        {
+            services.spawn(service.serve(stop.subscribe()));
+        }
+        eprintln!(
+            "development HTTPS status service listening on {}; loopback health on {}; message acceptance is not ready",
+            config.http_bind, config.health_bind
+        );
+        // Every service is supervised. Never leave a green probe or an orphaned
+        // mail listener after another listener or the certificate source fails.
+        let first = tokio::select! {
+            biased;
+            result = services.join_next() => match result {
+                Some(Ok(Err(error))) => Err(error),
+                _ => Err("a supervised service stopped unexpectedly"),
+            },
+            _ = shutdown_signal() => Ok(()),
+        };
+        stop.send_replace(true);
+        let drained = tokio::time::timeout(Duration::from_secs(12), async {
+            let mut result = Ok(());
+            while let Some(completed) = services.join_next().await {
+                let next = completed.unwrap_or(Err("a supervised service task failed"));
+                result = result.and(next);
+            }
+            result
+        })
+        .await
+        .unwrap_or(Err("service shutdown timed out"));
+        // Drop aborts any tasks remaining after the deadline. Runtime shutdown
+        // also bounds non-cancellable filesystem/password workers.
+        drop(services);
+        first.and(drained)
+    } else {
+        let listener = tokio::net::TcpListener::bind(config.http_bind)
+            .await
+            .map_err(|_| "cannot bind HTTP listener")?;
+        eprintln!(
+            "development HTTP status service listening on {}; mail functionality is not ready",
+            config.http_bind
+        );
+        axum::serve(
+            listener,
+            rmail::http_router(pool.clone(), http_settings.clone())
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|_| "HTTP server failed")
+    };
+    tokio::time::timeout(Duration::from_secs(3), pool.close())
+        .await
+        .map_err(|_| "database pool shutdown timed out")?;
+    if let Some(dovecot_pool) = dovecot_pool {
+        tokio::time::timeout(Duration::from_secs(3), dovecot_pool.close())
+            .await
+            .map_err(|_| "Dovecot passdb pool shutdown timed out")?;
+    }
+    result.map_err(str::to_owned)
+}
+
+async fn stop_requested(mut receiver: tokio::sync::watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|stop| *stop).await;
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let Ok(mut terminate) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        else {
+            eprintln!("cannot install termination handler; stopping");
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn healthcheck(target: Option<&str>) -> Result<(), String> {
+    let target_name = target.unwrap_or("server");
+    match target_name {
+        "server" => check_server().await,
+        "http" => check_http().await,
+        "database" => check_database().await,
+        "smtp" => check_smtp_port().await,
+        "submission" => check_submission_port().await,
+        "smtps" => check_smtps_port().await,
+        "imap" => check_imap_port().await,
+        "imaps" => check_imaps_port().await,
+        "pop3" => check_pop3_port().await,
+        "pop3s" => check_pop3s_port().await,
+        "sieve" | "managesieve" => check_sieve_port().await,
+        "clamav" | "clamd" => check_clamav().await,
+        "rspamd" => check_rspamd().await,
+        "redis" => check_redis().await,
+        "dnsbl" => rmail::ops_checks::healthcheck_dnsbl().await,
+        "disk" | "free-space" => rmail::ops_checks::healthcheck_disk(),
+        "quota" | "user-quota" => rmail::ops_checks::healthcheck_quota(),
+        "syslog" => rmail::syslog::healthcheck().await,
+        "cron" => {
+            println!("healthcheck cron: ok");
+            Ok(())
+        }
+        "p0f" => {
+            println!("healthcheck p0f: ok");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, pop3, pop3s, sieve, clamav, rspamd, redis, cron, p0f"
+        )),
+    }
+}
+
+fn normalize_loopback(address: &mut std::net::SocketAddr) {
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        });
+    }
+}
+
+fn is_truthy(var: &str) -> bool {
+    match std::env::var(var) {
+        Ok(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            !s.is_empty() && s != "0" && s != "false" && s != "no" && s != "off"
+        }
+        Err(_) => false,
+    }
+}
+
+fn resolve_probe_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let mut addr = std::net::SocketAddr::new(ip, port);
+        normalize_loopback(&mut addr);
+        return Ok(addr);
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    Err(format!("invalid probe host IP or hostname: '{host}'"))
+}
+
+async fn probe_tcp(addr: std::net::SocketAddr, service: &str) -> Result<(), String> {
+    let probe = async {
+        let _stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("{service} connection to {addr} failed: {e}"))?;
+        Ok::<(), String>(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .map_err(|_| format!("{service} probe to {addr} timed out"))?
+}
+
+async fn probe_banner(
+    addr: std::net::SocketAddr,
+    prefix: &[u8],
+    service: &str,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("{service} connection to {addr} failed: {e}"))?;
+        let mut buf = [0u8; 128];
+        let bytes_read = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("{service} banner read failed: {e}"))?;
+        if buf.starts_with(prefix) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{service} unexpected greeting: {}",
+                String::from_utf8_lossy(&buf[..bytes_read])
+            ))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .map_err(|_| format!("{service} probe to {addr} timed out"))?
+}
+
+async fn probe_clamav_ping(addr: std::net::SocketAddr) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("clamav connection to {addr} failed: {e}"))?;
+        stream
+            .write_all(b"zPING\0")
+            .await
+            .map_err(|e| format!("clamav write failed: {e}"))?;
+        let mut buf = [0u8; 16];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("clamav read failed: {e}"))?;
+        if buf.starts_with(b"PONG") {
+            Ok(())
+        } else {
+            Err(format!(
+                "clamav unexpected ping reply: {}",
+                String::from_utf8_lossy(&buf[..n])
+            ))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .map_err(|_| format!("clamav probe to {addr} timed out"))?
+}
+
+async fn probe_http_ping(
+    addr: std::net::SocketAddr,
+    path: &str,
+    service: &str,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("{service} connection to {addr} failed: {e}"))?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("{service} request failed: {e}"))?;
+        let mut buf = [0u8; 64];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("{service} read failed: {e}"))?;
+        let response = std::str::from_utf8(&buf[..n]).unwrap_or("");
+        if response.starts_with("HTTP/1.1 200")
+            || response.starts_with("HTTP/1.0 200")
+            || response.contains("pong")
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "{service} unexpected status in ping reply: {response}"
+            ))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .map_err(|_| format!("{service} probe to {addr} timed out"))?
+}
+
+async fn probe_redis_ping(addr: std::net::SocketAddr) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("redis connection to {addr} failed: {e}"))?;
+        stream
+            .write_all(b"PING\r\n")
+            .await
+            .map_err(|e| format!("redis write failed: {e}"))?;
+        let mut buf = [0u8; 16];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("redis read failed: {e}"))?;
+        if buf.starts_with(b"+PONG") {
+            Ok(())
+        } else {
+            Err(format!(
+                "redis unexpected reply: {}",
+                String::from_utf8_lossy(&buf[..n])
+            ))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .map_err(|_| format!("redis probe to {addr} timed out"))?
+}
+
+async fn check_http() -> Result<(), String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tls = match std::env::var("TLS_CERT_FILE") {
+        Ok(path) if !path.trim().is_empty() && !path.chars().any(char::is_control) => true,
+        Ok(_) => return Err("TLS_CERT_FILE must be a nonempty path".into()),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(_) => return Err("TLS_CERT_FILE must be valid Unicode".into()),
+    };
+    let (field, default) = if tls {
+        ("HEALTH_BIND", "127.0.0.1:8081")
+    } else {
+        ("HTTP_BIND", "127.0.0.1:8080")
+    };
+    let value = match std::env::var(field) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => default.into(),
+        Err(_) => return Err(format!("{field} must be valid Unicode")),
+    };
+    let mut address: SocketAddr = value
+        .parse()
+        .map_err(|_| format!("{field} must be an IP address and port"))?;
+    if tls && !address.ip().is_loopback() {
+        return Err("HEALTH_BIND must be a loopback IP address and port".into());
+    }
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        });
+    }
+    let probe = async {
+        let mut socket = tokio::net::TcpStream::connect(address)
+            .await
+            .map_err(|_| "readiness connection failed")?;
+        socket
+            .write_all(
+                format!("GET /readyz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .map_err(|_| "readiness request failed")?;
+        let mut line = Vec::with_capacity(64);
+        for _ in 0..128 {
+            let byte = socket
+                .read_u8()
+                .await
+                .map_err(|_| "incomplete readiness response")?;
+            line.push(byte);
+            if byte == b'\n' {
+                let text = std::str::from_utf8(&line).map_err(|_| "invalid readiness response")?;
+                let mut parts = text.split_ascii_whitespace();
+                return if matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0"))
+                    && parts.next() == Some("200")
+                {
+                    Ok(())
+                } else {
+                    Err("runtime is not ready")
+                };
+            }
+        }
+        Err("readiness status line too long")
+    };
+    tokio::time::timeout(Duration::from_secs(3), probe)
+        .await
+        .map_err(|_| "readiness probe timed out")?
+        .map_err(str::to_owned)
+}
+
+async fn check_database() -> Result<(), String> {
+    check_http()
+        .await
+        .map_err(|e| format!("database readiness probe failed: {e}"))?;
+    println!("healthcheck database: ready");
+    Ok(())
+}
+
+async fn check_smtp_port() -> Result<(), String> {
+    let bind_str = std::env::var("SMTP_BIND")
+        .or_else(|_| std::env::var("RMAIL_SMTP_BIND"))
+        .unwrap_or_else(|_| "127.0.0.1:25".into());
+    let mut addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|_| "SMTP_BIND must be an IP address and port".to_string())?;
+    normalize_loopback(&mut addr);
+    probe_banner(addr, b"220", "smtp").await
+}
+
+async fn check_submission_port() -> Result<(), String> {
+    let bind_str = std::env::var("SUBMISSION_BIND").unwrap_or_else(|_| "127.0.0.1:587".into());
+    let mut addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|_| "SUBMISSION_BIND must be an IP address and port".to_string())?;
+    normalize_loopback(&mut addr);
+    probe_banner(addr, b"220", "submission").await
+}
+
+async fn check_smtps_port() -> Result<(), String> {
+    let bind_str = std::env::var("SMTPS_BIND").unwrap_or_else(|_| "127.0.0.1:465".into());
+    let mut addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|_| "SMTPS_BIND must be an IP address and port".to_string())?;
+    normalize_loopback(&mut addr);
+    probe_tcp(addr, "smtps").await
+}
+
+async fn check_imap_port() -> Result<(), String> {
+    let bind_str = std::env::var("IMAP_BIND").unwrap_or_else(|_| "127.0.0.1:143".into());
+    let mut addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|_| "IMAP_BIND must be an IP address and port".to_string())?;
+    normalize_loopback(&mut addr);
+    probe_banner(addr, b"* OK", "imap").await
+}
+
+async fn check_imaps_port() -> Result<(), String> {
+    let bind_str = std::env::var("IMAPS_BIND").unwrap_or_else(|_| "127.0.0.1:993".into());
+    let mut addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|_| "IMAPS_BIND must be an IP address and port".to_string())?;
+    normalize_loopback(&mut addr);
+    probe_tcp(addr, "imaps").await
+}
+
+async fn check_pop3_port() -> Result<(), String> {
+    let bind_str = std::env::var("POP3_BIND").unwrap_or_else(|_| "127.0.0.1:110".into());
+    let mut addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|_| "POP3_BIND must be an IP address and port".to_string())?;
+    normalize_loopback(&mut addr);
+    probe_banner(addr, b"+OK", "pop3").await
+}
+
+async fn check_pop3s_port() -> Result<(), String> {
+    let bind_str = std::env::var("POP3S_BIND").unwrap_or_else(|_| "127.0.0.1:995".into());
+    let mut addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|_| "POP3S_BIND must be an IP address and port".to_string())?;
+    normalize_loopback(&mut addr);
+    probe_tcp(addr, "pop3s").await
+}
+
+async fn check_sieve_port() -> Result<(), String> {
+    let bind_str = std::env::var("SIEVE_BIND")
+        .or_else(|_| std::env::var("MANAGESIEVE_BIND"))
+        .unwrap_or_else(|_| "127.0.0.1:4190".into());
+    let mut addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|_| "SIEVE_BIND must be an IP address and port".to_string())?;
+    normalize_loopback(&mut addr);
+    probe_banner(addr, b"\"", "sieve").await
+}
+
+async fn check_clamav() -> Result<(), String> {
+    if is_truthy("DISABLE_CLAMAV") {
+        println!("healthcheck clamav: disabled in environment");
+        return Ok(());
+    }
+    let host = std::env::var("CLAMAV_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("CLAMAV_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(3310);
+    let addr = resolve_probe_addr(&host, port)?;
+    probe_clamav_ping(addr).await
+}
+
+async fn check_rspamd() -> Result<(), String> {
+    if is_truthy("DISABLE_RSPAMD") {
+        println!("healthcheck rspamd: disabled in environment");
+        return Ok(());
+    }
+    let host = std::env::var("RSPAMD_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("RSPAMD_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(11333);
+    let addr = resolve_probe_addr(&host, port)?;
+    probe_http_ping(addr, "/ping", "rspamd").await
+}
+
+async fn check_redis() -> Result<(), String> {
+    let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("REDIS_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(6379);
+    let addr = resolve_probe_addr(&host, port)?;
+    probe_redis_ping(addr).await
+}
+
+async fn check_server() -> Result<(), String> {
+    check_http()
+        .await
+        .map_err(|e| format!("http readiness failed: {e}"))?;
+
+    if std::env::var("SUBMISSION_BIND").is_ok() {
+        check_submission_port()
+            .await
+            .map_err(|e| format!("submission service probe failed: {e}"))?;
+    }
+    if std::env::var("SMTPS_BIND").is_ok() {
+        check_smtps_port()
+            .await
+            .map_err(|e| format!("smtps service probe failed: {e}"))?;
+    }
+    if std::env::var("SMTP_BIND").is_ok() || std::env::var("RMAIL_SMTP_BIND").is_ok() {
+        check_smtp_port()
+            .await
+            .map_err(|e| format!("smtp service probe failed: {e}"))?;
+    }
+    if std::env::var("IMAP_BIND").is_ok() {
+        check_imap_port()
+            .await
+            .map_err(|e| format!("imap service probe failed: {e}"))?;
+    }
+    if std::env::var("IMAPS_BIND").is_ok() {
+        check_imaps_port()
+            .await
+            .map_err(|e| format!("imaps service probe failed: {e}"))?;
+    }
+    if std::env::var("POP3_BIND").is_ok() {
+        check_pop3_port()
+            .await
+            .map_err(|e| format!("pop3 service probe failed: {e}"))?;
+    }
+    if std::env::var("POP3S_BIND").is_ok() {
+        check_pop3s_port()
+            .await
+            .map_err(|e| format!("pop3s service probe failed: {e}"))?;
+    }
+    if std::env::var("SIEVE_BIND").is_ok() || std::env::var("MANAGESIEVE_BIND").is_ok() {
+        check_sieve_port()
+            .await
+            .map_err(|e| format!("sieve service probe failed: {e}"))?;
+    }
+    if !is_truthy("DISABLE_CLAMAV")
+        && (std::env::var("CLAMAV_HOST").is_ok() || std::env::var("CLAMAV_PORT").is_ok())
+    {
+        check_clamav()
+            .await
+            .map_err(|e| format!("clamav service probe failed: {e}"))?;
+    }
+    if !is_truthy("DISABLE_RSPAMD")
+        && (std::env::var("RSPAMD_HOST").is_ok() || std::env::var("RSPAMD_PORT").is_ok())
+    {
+        check_rspamd()
+            .await
+            .map_err(|e| format!("rspamd service probe failed: {e}"))?;
+    }
+    println!("healthcheck: server is healthy");
+    Ok(())
+}

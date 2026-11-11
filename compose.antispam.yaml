@@ -1,0 +1,90 @@
+# Optional local antispam sidecars: tier-1 classifier (laya) and tier-2 LLM (llama).
+#
+# NOT YET VERIFIED. This file has never been run end to end. Base images and
+# model files are pinned or hash-verified at build time, but the Laya transitive
+# Python set is not locked, so no runtime, reproducibility, or accuracy claim is
+# made. The sidecars must be exercised against the contract in
+# .lab/antispam-contract.md first. No production use.
+#
+# No egress: the only network is `antispam`, which is internal, and neither
+# service publishes ports. Models are baked into the images at build time (see
+# lab/antispam/laya.Dockerfile and lab/antispam/llama.Dockerfile), so nothing is
+# downloaded at runtime and no model volume may shadow /models. The future
+# `rmail` service must join the `antispam` network explicitly; it is not
+# defined here because the live listener is not wired yet.
+#
+# Secrets: ./lab/antispam/secrets/laya_api_key.txt is gitignored and must be
+# generated locally, never committed. Example:
+#   python -c "import secrets; print(secrets.token_hex(32))"
+name: rmail-antispam
+
+services:
+  laya:
+    image: rmail-laya:lab
+    build:
+      context: ./lab/antispam
+      dockerfile: laya.Dockerfile
+      args:
+        # Reviewed multilingual weights revision: exactly 40 lowercase hex
+        # characters. Required because the Dockerfile deliberately has no moving
+        # default; the build also verifies the model.safetensors SHA-256.
+        LAYA_REVISION: ${LAYA_REVISION:?Set LAYA_REVISION to the reviewed commit sha}
+    environment:
+      LAYA_DEVICE: cpu
+      LAYA_PRELOAD: "1"
+      LAYA_MODELS: multilingual
+      LAYA_THREADS: "4"
+      LAYA_JEV_STRICT: "1"
+      LAYA_API_KEY_FILE: /run/secrets/laya_api_key
+      # Offline-only model cache; it is part of the image and read-only here.
+      HF_HUB_OFFLINE: "1"
+      HF_HOME: /models/hf
+      # Keep incidental writes inside the tmpfs: the root filesystem is read-only.
+      HOME: /tmp
+      TMPDIR: /tmp
+    secrets:
+      - laya_api_key
+    networks: [antispam]
+    # PyTorch CPU plus the 614 MB multilingual checkpoint. 4 GiB leaves room
+    # for the runtime and the forward pass; this is a starting limit, not a
+    # measured guarantee.
+    mem_limit: 4g
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    pids_limit: 128
+    stop_grace_period: 30s
+    restart: "no"
+
+  llama:
+    image: rmail-llama:lab
+    build:
+      context: ./lab/antispam
+      dockerfile: llama.Dockerfile
+    environment:
+      LLAMA_THREADS: "4"
+      HOME: /tmp
+      TMPDIR: /tmp
+    networks: [antispam]
+    mem_limit: 2g
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    pids_limit: 128
+    stop_grace_period: 30s
+    restart: "no"
+
+networks:
+  antispam:
+    internal: true
+    driver: bridge
+
+secrets:
+  laya_api_key:
+    file: ./lab/antispam/secrets/laya_api_key.txt

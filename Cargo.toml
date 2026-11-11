@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mailtron", "crates/mailtron-config", "crates/mailtron-legacy", "crates/mailtron-tls"]
+members = ["crates/rmail", "crates/rmail-config", "crates/rmail-legacy", "crates/rmail-ownership", "crates/rmail-tls"]
 
 [workspace.package]
 version = "0.1.0"

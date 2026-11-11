@@ -6,9 +6,13 @@
 !crates/**
 !codec/
 !codec/**
+!web/
+!web/**
 !LICENSES/
 !LICENSES/Unicode-3.0.txt
 !LICENSES/ada-MIT.txt
+!LICENSES/fluentui-icons-MIT.txt
+!LICENSES/selawik-OFL-1.1.txt
 !LICENSES/haraka-email-address-MIT.txt
 !LICENSES/haraka-utils-MIT.txt
 !LICENSES/haraka-MIT.txt

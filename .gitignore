@@ -19,3 +19,11 @@
 *.db-shm
 *.rdb
 *.eml
+/lab/antispam/tls/*.crt
+/lab/antispam/tls/*.csr
+/lab/antispam/tls/*.srl
+.stfolder/
+.stignore
+
+# generated knowledge graph
+graphify-out/

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Mail - Rmail</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230072c6'/%3E%3Cpath d='M3 5h10v6H3z' fill='white'/%3E%3Cpath d='M3 5l5 4 5-4' fill='none' stroke='%230072c6'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/assets/base.css" />
+    <link rel="stylesheet" href="/assets/icons.css" />
+    <link rel="stylesheet" href="/assets/web.css" />
+  </head>
+  <body class="web">
+    <a class="mt-visually-hidden" href="#web-list">Skip to message list</a>
+
+    <div class="web-app">
+      <header class="web-topbar" role="banner">
+        <button class="web-topbar__waffle" type="button" aria-label="App launcher" title="App launcher" data-action="app-launcher">
+          <span class="ms-Icon ms-Icon--GlobalNavButton" aria-hidden="true"></span>
+        </button>
+
+        <a class="web-brand" href="/web/" aria-label="Rmail Mail">
+          <span class="web-brand__name">Rmail</span>
+          <span class="web-brand__product">Mail</span>
+        </a>
+        <span class="web-delegated" id="web-delegated" hidden>Delegated</span>
+
+        <div class="web-search" role="search">
+          <span class="ms-Icon ms-Icon--Search" aria-hidden="true"></span>
+          <input
+            id="web-search"
+            name="search"
+            disabled
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Search mail and people"
+            aria-label="Search mail and people"
+          />
+          <button class="web-search__clear" type="button" aria-label="Clear search" title="Clear search" id="web-search-clear" data-action="clear-search" hidden>
+            <span class="ms-Icon ms-Icon--ChromeClose" aria-hidden="true"></span>
+          </button>
+        </div>
+
+        <div class="web-topbar__right">
+          <button class="web-topbar__button" type="button" aria-label="Notifications" title="Notifications" data-action="notifications">
+            <span class="ms-Icon ms-Icon--Ringer" aria-hidden="true"></span>
+          </button>
+          <button class="web-topbar__button" type="button" aria-label="Settings" title="Settings" data-action="settings">
+            <span class="ms-Icon ms-Icon--Settings" aria-hidden="true"></span>
+          </button>
+          <button class="web-topbar__button" type="button" aria-label="Help" title="Help" data-action="help">
+            <span class="ms-Icon ms-Icon--Help" aria-hidden="true"></span>
+          </button>
+          <button class="web-me" type="button" aria-label="Account manager" data-action="me">
+            <span class="mt-avatar" id="web-me-avatar"><span class="ms-Icon ms-Icon--Contact" aria-hidden="true"></span></span>
+            <span class="web-me__name" id="web-me-name">Not signed in</span>
+            <span class="ms-Icon ms-Icon--ChevronDownSmall" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
+
+      <div class="web-commandbar" role="toolbar" aria-label="Message commands">
+        <div class="web-commandbar__primary">
+          <button disabled class="web-cmd web-cmd--primary" type="button" data-action="compose">
+            <span class="ms-Icon ms-Icon--Add" aria-hidden="true"></span>
+            <span>New</span>
+            <span class="web-cmd__caret ms-Icon ms-Icon--CaretDown8" aria-hidden="true"></span>
+          </button>
+          <span class="web-commandbar__divider" aria-hidden="true"></span>
+          <button disabled class="web-cmd" type="button" data-action="delete">
+            <span class="ms-Icon ms-Icon--Delete" aria-hidden="true"></span>
+            <span>Delete</span>
+          </button>
+          <button disabled class="web-cmd" type="button" data-action="archive">
+            <span class="ms-Icon ms-Icon--Archive" aria-hidden="true"></span>
+            <span>Archive</span>
+          </button>
+          <button disabled class="web-cmd" type="button" data-action="reply">
+            <span class="ms-Icon ms-Icon--Reply" aria-hidden="true"></span>
+            <span>Reply</span>
+          </button>
+          <button disabled class="web-cmd" type="button" data-action="reply-all">
+            <span class="ms-Icon ms-Icon--ReplyAll" aria-hidden="true"></span>
+            <span>Reply all</span>
+          </button>
+          <button disabled class="web-cmd" type="button" data-action="forward">
+            <span class="ms-Icon ms-Icon--Forward" aria-hidden="true"></span>
+            <span>Forward</span>
+          </button>
+          <button disabled class="web-cmd web-cmd--icon" type="button" aria-label="More actions" title="More actions" data-action="more-actions">
+            <span class="ms-Icon ms-Icon--More" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div class="web-commandbar__secondary">
+          <button disabled class="web-cmd web-cmd--quiet" type="button" data-action="filter">
+            <span class="ms-Icon ms-Icon--Filter" aria-hidden="true"></span>
+            <span>Filter</span>
+          </button>
+          <button disabled class="web-cmd web-cmd--quiet" type="button" data-action="sort">
+            <span class="ms-Icon ms-Icon--Sort" aria-hidden="true"></span>
+            <span>Sort</span>
+          </button>
+        </div>
+      </div>
+
+      <main class="web-main">
+        <aside class="web-nav" aria-label="Folders">
+          <div class="web-nav__scroll" id="web-nav"></div>
+          <div class="web-nav__footer">
+            <button disabled class="web-nav__new" type="button" data-action="new-folder">
+              <span class="ms-Icon ms-Icon--NewFolder" aria-hidden="true"></span>
+              <span>New folder</span>
+            </button>
+          </div>
+        </aside>
+
+        <section class="web-listpane" id="web-list" aria-label="Message list">
+          <header class="web-listheader">
+            <div class="web-listheader__title">
+              <h1 id="web-folder-title">Mail</h1>
+              <span class="web-listheader__count" id="web-folder-count"></span>
+            </div>
+            <div class="web-listheader__actions">
+              <button disabled class="web-unread-toggle" type="button" id="web-unread-toggle" aria-pressed="false">
+                Unread
+              </button>
+              <button class="mt-icon-btn" type="button" aria-label="Sort messages" title="Sort messages" data-action="sort">
+                <span class="ms-Icon ms-Icon--Sort" aria-hidden="true"></span>
+              </button>
+              <button class="mt-icon-btn" type="button" aria-label="More list options" title="More list options" data-action="list-options">
+                <span class="ms-Icon ms-Icon--More" aria-hidden="true"></span>
+              </button>
+            </div>
+          </header>
+          <div class="web-list" id="web-messages" role="listbox" aria-label="Messages" tabindex="0"></div>
+          <div class="web-list__empty mt-empty" id="web-list-empty">
+            <span class="ms-Icon ms-Icon--Lock" aria-hidden="true"></span>
+            <div class="mt-empty__title">Webmail is not available yet</div>
+            <div>Rmail has no webmail backend yet. Use an IMAP or POP3 mail client to read your mail.</div>
+          </div>
+        </section>
+
+        <section class="web-readingpane" id="web-reading" aria-label="Reading pane">
+          <div class="web-reading__empty mt-empty" id="web-reading-empty">
+            <span class="ms-Icon ms-Icon--Mail" aria-hidden="true"></span>
+            <div class="mt-empty__title">Sign-in is not available yet</div>
+            <div>Administrators can manage the server in the <a href="/adm/">admin center</a>.</div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Large side panel used by the app launcher and account menu -->
+    <div class="web-launcher" id="web-launcher" hidden>
+      <div class="web-launcher__grid">
+        <a class="web-launcher__app" href="/web/"><span class="web-launcher__tile web-launcher__tile--mail"><span class="ms-Icon ms-Icon--Mail" aria-hidden="true"></span></span><span>Mail</span></a>
+        <a class="web-launcher__app" href="#" data-action="unavailable" data-feature="Calendar"><span class="web-launcher__tile web-launcher__tile--calendar"><span class="ms-Icon ms-Icon--Calendar" aria-hidden="true"></span></span><span>Calendar</span></a>
+        <a class="web-launcher__app" href="#" data-action="unavailable" data-feature="People"><span class="web-launcher__tile web-launcher__tile--people"><span class="ms-Icon ms-Icon--People" aria-hidden="true"></span></span><span>People</span></a>
+        <a class="web-launcher__app" href="#" data-action="unavailable" data-feature="Tasks"><span class="web-launcher__tile web-launcher__tile--tasks"><span class="ms-Icon ms-Icon--TaskManager" aria-hidden="true"></span></span><span>Tasks</span></a>
+        <a class="web-launcher__app" href="/adm/"><span class="web-launcher__tile web-launcher__tile--admin"><span class="ms-Icon ms-Icon--Settings" aria-hidden="true"></span></span><span>Admin</span></a>
+      </div>
+    </div>
+
+    <div id="web-dialog-host"></div>
+    <div class="mt-toast-host" id="web-toast-host" aria-live="polite"></div>
+
+    <script src="/assets/web.js" defer></script>
+  </body>
+</html>

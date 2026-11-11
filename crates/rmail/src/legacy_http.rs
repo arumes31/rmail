@@ -1,0 +1,1048 @@
+//! the legacy server-compatible read-only HTTP surface.
+//!
+//! The endpoints here intentionally mirror the paths shipped in the the legacy server
+//! image. They expose only aggregate state: no mailbox, domain, message or
+//! credential data is ever rendered.
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    response::Response,
+    routing::get,
+};
+use rmail_config::MonitoringConfig;
+use serde_json::{Map, Value, json};
+use sqlx::PgPool;
+use std::{
+    fs,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{net::TcpStream, time::timeout};
+
+const MAX_DISCOVERY_BODY_BYTES: usize = 64 * 1024;
+const MAX_INSTANCE_ID_BYTES: usize = 64;
+const MONITORING_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    settings: Arc<HttpSettings>,
+}
+
+/// Runtime settings for the HTTP surface. `Default` is safe for local tests:
+/// monitoring is disabled and every optional protocol is absent.
+#[derive(Clone)]
+pub struct HttpSettings {
+    pub version: String,
+    pub hostname: String,
+    pub monitoring: MonitoringConfig,
+    pub storage_path: PathBuf,
+    pub certificate_file: Option<PathBuf>,
+    pub submission_enabled: bool,
+    pub smtps_enabled: bool,
+    pub submission_bind: Option<SocketAddr>,
+    pub smtps_bind: Option<SocketAddr>,
+    pub smtp_bind: Option<SocketAddr>,
+    pub imap_bind: Option<SocketAddr>,
+    pub imaps_bind: Option<SocketAddr>,
+    pub pop3_bind: Option<SocketAddr>,
+    pub pop3s_bind: Option<SocketAddr>,
+    pub sieve_bind: Option<SocketAddr>,
+    pub smtp_enabled: bool,
+    pub disable_clamav: bool,
+    pub disable_rspamd: bool,
+    pub imap_enabled: bool,
+    pub pop3_enabled: bool,
+    pub sieve_enabled: bool,
+    pub dav_enabled: bool,
+    pub activesync_enabled: bool,
+    pub started_at: Instant,
+}
+
+impl Default for HttpSettings {
+    fn default() -> Self {
+        Self {
+            version: format!("rmail {}", env!("CARGO_PKG_VERSION")),
+            hostname: "localhost".into(),
+            monitoring: MonitoringConfig::disabled(),
+            storage_path: PathBuf::from("/data"),
+            certificate_file: None,
+            submission_enabled: false,
+            smtps_enabled: false,
+            submission_bind: None,
+            smtps_bind: None,
+            smtp_bind: None,
+            imap_bind: None,
+            imaps_bind: None,
+            pop3_bind: None,
+            pop3s_bind: None,
+            sieve_bind: None,
+            smtp_enabled: false,
+            disable_clamav: false,
+            disable_rspamd: false,
+            imap_enabled: false,
+            pop3_enabled: false,
+            sieve_enabled: false,
+            dav_enabled: false,
+            activesync_enabled: false,
+            started_at: Instant::now(),
+        }
+    }
+}
+
+/// Build the complete development HTTP router. `status_router` delegates here
+/// with monitoring disabled so its historical contract stays unchanged.
+pub fn http_router(pool: PgPool, settings: HttpSettings) -> Router {
+    let web = crate::web_ui::router();
+    let state = AppState {
+        pool,
+        settings: Arc::new(settings),
+    };
+    Router::new()
+        .route("/livez", get(liveness))
+        .route("/readyz", get(readiness))
+        .route("/version", get(version))
+        .route("/VERSION", get(version))
+        .route("/api/v1/monitoring/health", get(monitoring_health))
+        .route("/api/v1/monitoring/metrics", get(monitoring_metrics))
+        .route(
+            "/autodiscover/autodiscover.xml",
+            get(autodiscover).post(autodiscover),
+        )
+        .route(
+            "/Autodiscover/Autodiscover.xml",
+            get(autodiscover).post(autodiscover),
+        )
+        .route("/mail/config-v1.1.xml", get(autoconfig))
+        .route(
+            "/.well-known/autoconfig/mail/config-v1.1.xml",
+            get(autoconfig),
+        )
+        .route("/.well-known/caldav", get(caldav))
+        .route("/.well-known/carddav", get(carddav))
+        .merge(web)
+        .with_state(state)
+}
+
+async fn liveness() -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({"status": "alive", "production_ready": false}),
+    )
+}
+
+async fn readiness(State(state): State<AppState>) -> Response {
+    match runtime_schema_version(&state.pool).await {
+        Ok(version) if version == crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION => {
+            json_response(
+                StatusCode::OK,
+                json!({"database": "ready", "production_ready": false}),
+            )
+        }
+        // SQL/driver errors may include connection details. Never return them.
+        _ => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"database": "unavailable", "production_ready": false}),
+        ),
+    }
+}
+
+async fn version(State(state): State<AppState>) -> Response {
+    text_response(StatusCode::OK, &format!("{}\n", state.settings.version))
+}
+
+async fn monitoring_health(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(denied) = monitoring_denied(&state.settings.monitoring, &headers) {
+        return denied;
+    }
+    json_response(StatusCode::OK, collect_report(&state).await)
+}
+
+async fn monitoring_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(denied) = monitoring_denied(&state.settings.monitoring, &headers) {
+        return denied;
+    }
+    let report = collect_report(&state).await;
+    let mut response = Response::new(Body::from(prometheus(&report)));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    harden(response)
+}
+
+async fn autodiscover(State(state): State<AppState>, request: Request) -> Response {
+    let body = if request.method() == Method::POST {
+        match to_bytes(request.into_body(), MAX_DISCOVERY_BODY_BYTES).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(_) => return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
+        }
+    } else {
+        String::new()
+    };
+    let schema = xml_tag(&body, "AcceptableResponseSchema")
+        .unwrap_or("http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006");
+    let email = xml_tag(&body, "EMailAddress").unwrap_or("%EMAILADDRESS%");
+
+    if schema.to_ascii_lowercase().contains("/mobilesync/") {
+        if !state.settings.activesync_enabled {
+            return text_response(
+                StatusCode::NOT_FOUND,
+                "ActiveSync is not available on this rmail instance",
+            );
+        }
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="{schema}">
+    <Culture>en:us</Culture>
+    <User>
+      <DisplayName>{email}</DisplayName>
+      <EMailAddress>{email}</EMailAddress>
+    </User>
+    <Action>
+      <Settings>
+        <Server>
+          <Type>MobileSync</Type>
+          <Url>https://{host}/Microsoft-Server-ActiveSync</Url>
+          <Name>https://{host}/Microsoft-Server-ActiveSync</Name>
+        </Server>
+      </Settings>
+    </Action>
+  </Response>
+</Autodiscover>
+"#,
+            schema = xml_escape(schema),
+            email = xml_escape(email),
+            host = xml_escape(&state.settings.hostname)
+        );
+        return xml_response(xml);
+    }
+
+    let mut protocols = String::new();
+    let mut imap = discovery_endpoints(state.settings.imaps_bind, state.settings.imap_bind);
+    if imap.is_empty() && state.settings.imap_enabled {
+        imap.push((993, true));
+    }
+    for (port, secure) in imap {
+        protocols.push_str(&protocol_xml(
+            "IMAP",
+            &state.settings.hostname,
+            port,
+            if secure { "ssl" } else { "tls" },
+            email,
+        ));
+    }
+    let mut pop3 = discovery_endpoints(state.settings.pop3s_bind, state.settings.pop3_bind);
+    if pop3.is_empty() && state.settings.pop3_enabled {
+        pop3.push((995, true));
+    }
+    for (port, secure) in pop3 {
+        protocols.push_str(&protocol_xml(
+            "POP3",
+            &state.settings.hostname,
+            port,
+            if secure { "ssl" } else { "tls" },
+            email,
+        ));
+    }
+    let mut smtp = discovery_endpoints(state.settings.smtps_bind, state.settings.submission_bind);
+    if smtp.is_empty() && (state.settings.smtps_enabled || state.settings.submission_enabled) {
+        if state.settings.smtps_enabled {
+            smtp.push((465, true));
+        }
+        if state.settings.submission_enabled {
+            smtp.push((587, false));
+        }
+    }
+    for (port, secure) in smtp {
+        protocols.push_str(&protocol_xml(
+            "SMTP",
+            &state.settings.hostname,
+            port,
+            if secure { "ssl" } else { "tls" },
+            email,
+        ));
+    }
+    if protocols.is_empty() {
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "No SMTP submission listener is configured",
+        );
+    }
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="{schema}">
+    <Account>
+      <AccountType>email</AccountType>
+      <Action>settings</Action>
+{protocols}    </Account>
+  </Response>
+</Autodiscover>
+"#,
+        schema = xml_escape(schema),
+    );
+    xml_response(xml)
+}
+
+async fn autoconfig(State(state): State<AppState>, request: Request) -> Response {
+    let email = request
+        .uri()
+        .query()
+        .and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == "email")
+                .map(|(_, value)| value.into_owned())
+        })
+        .filter(|email| !email.is_empty())
+        .unwrap_or_else(|| "%EMAILADDRESS%".into());
+    let domain = email
+        .rsplit_once('@')
+        .map(|(_, domain)| domain)
+        .filter(|domain| !domain.is_empty())
+        .unwrap_or(&state.settings.hostname);
+
+    let mut incoming = String::new();
+    let mut imap = discovery_endpoints(state.settings.imaps_bind, state.settings.imap_bind);
+    if imap.is_empty() && state.settings.imap_enabled {
+        imap.push((993, true));
+    }
+    for (port, secure) in imap {
+        incoming.push_str(&incoming_server_xml(
+            "imap",
+            &state.settings.hostname,
+            port,
+            if secure { "SSL" } else { "STARTTLS" },
+            &email,
+        ));
+    }
+    let mut pop3 = discovery_endpoints(state.settings.pop3s_bind, state.settings.pop3_bind);
+    if pop3.is_empty() && state.settings.pop3_enabled {
+        pop3.push((995, true));
+    }
+    for (port, secure) in pop3 {
+        incoming.push_str(&incoming_server_xml(
+            "pop3",
+            &state.settings.hostname,
+            port,
+            if secure { "SSL" } else { "STARTTLS" },
+            &email,
+        ));
+    }
+    let mut outgoing = String::new();
+    let mut smtp = discovery_endpoints(state.settings.smtps_bind, state.settings.submission_bind);
+    if smtp.is_empty() && (state.settings.smtps_enabled || state.settings.submission_enabled) {
+        if state.settings.smtps_enabled {
+            smtp.push((465, true));
+        }
+        if state.settings.submission_enabled {
+            smtp.push((587, false));
+        }
+    }
+    for (port, secure) in smtp {
+        outgoing.push_str(&outgoing_server_xml(
+            &state.settings.hostname,
+            port,
+            if secure { "SSL" } else { "STARTTLS" },
+            &email,
+        ));
+    }
+    if outgoing.is_empty() {
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "No SMTP submission listener is configured",
+        );
+    }
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<clientConfig version="1.1">
+  <emailProvider id="{host}">
+    <domain>{domain}</domain>
+    <displayName>{host} Mail</displayName>
+    <displayShortName>{host}</displayShortName>
+{incoming}{outgoing}  </emailProvider>
+</clientConfig>
+"#,
+        host = xml_escape(&state.settings.hostname),
+        domain = xml_escape(domain),
+    );
+    let mut response = Response::new(Body::from(xml));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    harden(response)
+}
+
+async fn caldav() -> Response {
+    permanent_redirect("/dav/")
+}
+
+async fn carddav() -> Response {
+    permanent_redirect("/dav/")
+}
+
+fn permanent_redirect(location: &'static str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static(location));
+    harden(response)
+}
+
+fn monitoring_denied(settings: &MonitoringConfig, headers: &HeaderMap) -> Option<Response> {
+    if !settings.enabled || settings.token.is_empty() {
+        return Some(text_response(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let (scheme, token) = value.split_once(' ').unwrap_or(("", ""));
+    if !scheme.eq_ignore_ascii_case("Bearer")
+        || !constant_time_eq(token.as_bytes(), settings.token.as_bytes())
+    {
+        let mut response = text_response(StatusCode::UNAUTHORIZED, "Unauthorized");
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"the legacy server monitoring\""),
+        );
+        return Some(response);
+    }
+    None
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+async fn runtime_schema_version(pool: &PgPool) -> Result<i64, ()> {
+    timeout(
+        MONITORING_QUERY_TIMEOUT,
+        sqlx::query_scalar::<_, i64>("SELECT version FROM rmail.runtime_schema").fetch_one(pool),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())
+}
+
+async fn collect_report(state: &AppState) -> Value {
+    let schema = runtime_schema_version(&state.pool).await;
+    let (database_status, database_message) = match schema {
+        Ok(version) if version == crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION => ("ok", None),
+        Ok(_) => ("critical", Some("schema version mismatch")),
+        Err(()) => ("critical", Some("database unavailable")),
+    };
+
+    let mut services = Map::new();
+    services.insert("http".into(), service_json("ok", None));
+    services.insert(
+        "database".into(),
+        service_json(database_status, database_message),
+    );
+    services.insert(
+        "smtp".into(),
+        probe_service(state.settings.smtp_bind, state.settings.smtp_enabled).await,
+    );
+    services.insert(
+        "submission".into(),
+        probe_service(
+            state.settings.submission_bind,
+            state.settings.submission_enabled,
+        )
+        .await,
+    );
+    services.insert(
+        "smtps".into(),
+        probe_service(state.settings.smtps_bind, state.settings.smtps_enabled).await,
+    );
+    let imap_target = state.settings.imaps_bind.or(state.settings.imap_bind);
+    services.insert(
+        "imap".into(),
+        probe_service(imap_target, state.settings.imap_enabled).await,
+    );
+    let pop3_target = state.settings.pop3s_bind.or(state.settings.pop3_bind);
+    services.insert(
+        "pop3".into(),
+        probe_service(pop3_target, state.settings.pop3_enabled).await,
+    );
+    services.insert(
+        "sieve".into(),
+        probe_service(state.settings.sieve_bind, state.settings.sieve_enabled).await,
+    );
+    services.insert(
+        "dav".into(),
+        service_json("critical", Some("not implemented")),
+    );
+    services.insert(
+        "webmail".into(),
+        service_json("critical", Some("not implemented")),
+    );
+    if !state.settings.disable_clamav {
+        services.insert(
+            "clamav".into(),
+            service_json("critical", Some("not implemented")),
+        );
+    }
+    if !state.settings.disable_rspamd {
+        services.insert(
+            "rspamd".into(),
+            service_json("critical", Some("not implemented")),
+        );
+    }
+    services.insert(
+        "cron".into(),
+        service_json("critical", Some("not implemented")),
+    );
+    services.insert(
+        "p0f".into(),
+        service_json("critical", Some("not implemented")),
+    );
+
+    let overall_status = overall_service_status(&services);
+    let summary = service_summary(&services);
+    let queue = json!({
+        "messages": Value::Null,
+        "oldest_age_seconds": Value::Null,
+        "status": "warning",
+        "message": "durable queue is not implemented",
+    });
+    let storage = storage_report(&state.settings.storage_path);
+    let certificate = certificate_report(state.settings.certificate_file.as_deref());
+    let inventory = inventory_report(&state.pool).await;
+    let instance_id = instance_id(&state.settings.storage_path);
+    let version = state.settings.version.clone();
+
+    json!({
+        "schema": 1,
+        "timestamp": rfc3339_now(),
+        "status": overall_status,
+        "instance": {
+            "id": instance_id,
+            "version": version,
+            "uptime_seconds": state.settings.started_at.elapsed().as_secs(),
+        },
+        "services": Value::Object(services),
+        "queue": queue,
+        "storage": storage,
+        "certificate": certificate,
+        "inventory": inventory,
+        "counters": Value::Null,
+        "summary": summary,
+    })
+}
+
+async fn probe_service(bind: Option<SocketAddr>, advertised: bool) -> Value {
+    let Some(bind) = bind else {
+        return if advertised {
+            service_json(
+                "warning",
+                Some("listener configured without a probe address"),
+            )
+        } else {
+            service_json("warning", Some("listener disabled"))
+        };
+    };
+    if bind.port() == 0 {
+        return service_json("warning", Some("ephemeral port is not probeable"));
+    }
+    let target = if bind.ip().is_unspecified() {
+        if bind.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, bind.port()))
+        } else {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, bind.port()))
+        }
+    } else {
+        bind
+    };
+    match timeout(Duration::from_secs(1), TcpStream::connect(target)).await {
+        Ok(Ok(_)) => service_json("ok", None),
+        Ok(Err(_)) => service_json("critical", Some("connection failed")),
+        Err(_) => service_json("critical", Some("connection timed out")),
+    }
+}
+
+fn service_json(status: &str, message: Option<&str>) -> Value {
+    match message {
+        Some(message) => json!({"status": status, "message": message}),
+        None => json!({"status": status}),
+    }
+}
+
+fn overall_service_status(services: &Map<String, Value>) -> &'static str {
+    let mut worst = 0u8;
+    for service in services.values() {
+        let rank = match service.get("status").and_then(Value::as_str) {
+            Some("critical") => 2,
+            Some("warning") => 1,
+            _ => 0,
+        };
+        worst = worst.max(rank);
+    }
+    match worst {
+        2 => "critical",
+        1 => "warning",
+        _ => "ok",
+    }
+}
+
+fn service_summary(services: &Map<String, Value>) -> Value {
+    let mut ok = 0u64;
+    let mut warning = 0u64;
+    let mut critical = 0u64;
+    for service in services.values() {
+        match service.get("status").and_then(Value::as_str) {
+            Some("ok") => ok += 1,
+            Some("warning") => warning += 1,
+            _ => critical += 1,
+        }
+    }
+    json!({"ok": ok, "warning": warning, "critical": critical})
+}
+
+async fn inventory_report(pool: &PgPool) -> Value {
+    let query = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT (SELECT count(*) FROM rmail.identity_domains), \
+                (SELECT count(*) FROM rmail.identity_users)",
+    )
+    .fetch_one(pool);
+    match timeout(MONITORING_QUERY_TIMEOUT, query).await {
+        Ok(Ok((domains, mailboxes))) => json!({
+            "domains": domains,
+            "mailboxes": mailboxes,
+        }),
+        _ => Value::Null,
+    }
+}
+
+fn instance_id(storage_path: &Path) -> Option<String> {
+    let path = storage_path.join("instance-id");
+    if let Ok(value) = fs::read_to_string(&path) {
+        let value = value.trim();
+        if valid_instance_id(value) {
+            return Some(value.to_owned());
+        }
+    }
+    // Docker images run on Linux. The kernel UUID is read-only input and
+    // avoids adding a random-number dependency; failure is nonfatal.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(value) = fs::read_to_string("/proc/sys/kernel/random/uuid") {
+            let value = value.trim();
+            if valid_instance_id(value) && fs::write(&path, format!("{value}\n")).is_ok() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn valid_instance_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_INSTANCE_ID_BYTES
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+// No `unsafe` statvfs: the shared safe probe reads the data filesystem. If the
+// path is unavailable, keep the Legacy schema and leave storage unknown rather
+// than fabricating numbers.
+fn storage_report(path: &Path) -> Value {
+    match crate::ops_checks::free_space(path) {
+        Ok(free) => {
+            let total = free.total_bytes;
+            let used = total.saturating_sub(free.available_bytes);
+            let used_percent = if total == 0 {
+                0.0
+            } else {
+                (used as f64) * 100.0 / (total as f64)
+            };
+            json!({
+                "total_bytes": total,
+                "used_bytes": used,
+                "free_bytes": free.available_bytes,
+                "used_percent": used_percent,
+            })
+        }
+        Err(_) => Value::Null,
+    }
+}
+
+fn certificate_report(path: Option<&Path>) -> Value {
+    let Some(path) = path else {
+        return Value::Null;
+    };
+    let Ok(not_after) = rmail_tls::certificate_not_after(path) else {
+        return Value::Null;
+    };
+    let now = SystemTime::now();
+    let expires_in_seconds = match not_after.duration_since(now) {
+        Ok(remaining) => remaining.as_secs() as i64,
+        Err(expired) => -(expired.duration().as_secs() as i64),
+    };
+    json!({
+        "not_after": rfc3339(not_after),
+        "expires_in_seconds": expires_in_seconds,
+        "status": if expires_in_seconds <= 3 * 24 * 3600 {
+            "critical"
+        } else if expires_in_seconds <= 14 * 24 * 3600 {
+            "warning"
+        } else {
+            "ok"
+        },
+    })
+}
+
+fn prometheus(report: &Value) -> String {
+    let status = report
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("critical");
+    let health_status = match status {
+        "ok" => 0,
+        "warning" => 1,
+        _ => 2,
+    };
+    let mut out = String::new();
+    gauge(
+        &mut out,
+        "legacy_up",
+        "Whether the legacy server is healthy (0 when overall status is critical).",
+        Some(if status == "critical" { 0.0 } else { 1.0 }),
+    );
+    gauge(
+        &mut out,
+        "legacy_health_status",
+        "Overall status as a number: 0 = ok, 1 = warning, 2 = critical.",
+        Some(health_status as f64),
+    );
+    gauge(
+        &mut out,
+        "legacy_uptime_seconds",
+        "Rmail process uptime.",
+        report
+            .get("instance")
+            .and_then(|instance| instance.get("uptime_seconds"))
+            .and_then(Value::as_u64)
+            .map(|value| value as f64),
+    );
+    if let Some(services) = report.get("services").and_then(Value::as_object) {
+        out.push_str("# HELP legacy_service_up Whether a service is healthy.\n");
+        out.push_str("# TYPE legacy_service_up gauge\n");
+        for (name, service) in services {
+            let up = if service.get("status").and_then(Value::as_str) == Some("ok") {
+                1
+            } else {
+                0
+            };
+            out.push_str(&format!(
+                "legacy_service_up{{service=\"{}\"}} {}\n",
+                label(name),
+                up
+            ));
+        }
+        out.push('\n');
+    }
+    if let Some(storage) = report.get("storage").filter(|value| !value.is_null()) {
+        for (name, help) in [
+            ("legacy_storage_total_bytes", "Mail storage filesystem size."),
+            ("legacy_storage_used_bytes", "Mail storage used bytes."),
+            ("legacy_storage_free_bytes", "Mail storage free bytes."),
+        ] {
+            gauge(
+                &mut out,
+                name,
+                help,
+                storage
+                    .get(name.trim_start_matches("legacy_storage_"))
+                    .and_then(Value::as_u64)
+                    .map(|value| value as f64),
+            );
+        }
+        gauge(
+            &mut out,
+            "legacy_storage_used_percent",
+            "Mail storage usage in percent.",
+            storage.get("used_percent").and_then(Value::as_f64),
+        );
+    }
+    if let Some(certificate) = report.get("certificate").filter(|value| !value.is_null())
+        && let Some(not_after) = certificate.get("not_after").and_then(Value::as_str)
+        && let Ok(seconds) = parse_rfc3339(not_after)
+    {
+        gauge(
+            &mut out,
+            "legacy_certificate_expiry_timestamp_seconds",
+            "TLS certificate expiration Unix timestamp.",
+            Some(seconds as f64),
+        );
+    }
+    if let Some(inventory) = report.get("inventory").filter(|value| !value.is_null()) {
+        gauge(
+            &mut out,
+            "legacy_domains_total",
+            "Number of configured domains.",
+            inventory
+                .get("domains")
+                .and_then(Value::as_u64)
+                .map(|v| v as f64),
+        );
+        gauge(
+            &mut out,
+            "legacy_mailboxes_total",
+            "Number of mailboxes.",
+            inventory
+                .get("mailboxes")
+                .and_then(Value::as_u64)
+                .map(|v| v as f64),
+        );
+    }
+    let version = report
+        .get("instance")
+        .and_then(|instance| instance.get("version"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    out.push_str("# HELP legacy_build_info Rmail build information.\n");
+    out.push_str("# TYPE legacy_build_info gauge\n");
+    out.push_str(&format!(
+        "legacy_build_info{{version=\"{}\"}} 1\n",
+        label(version)
+    ));
+    out
+}
+
+fn gauge(out: &mut String, name: &str, help: &str, value: Option<f64>) {
+    let Some(value) = value else {
+        return;
+    };
+    out.push_str(&format!("# HELP {name} {help}\n"));
+    out.push_str(&format!("# TYPE {name} gauge\n"));
+    if value.fract() == 0.0 {
+        out.push_str(&format!("{name} {}\n\n", value as i64));
+    } else {
+        out.push_str(&format!("{name} {}\n\n", value));
+    }
+}
+
+fn label(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | ':' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Advertised endpoints from the actual listeners. A secure bind wins its own
+/// entry; a plaintext bind is advertised with STARTTLS. When neither is set,
+/// the caller falls back to the historical defaults for enabled protocols.
+fn discovery_endpoints(tls: Option<SocketAddr>, plain: Option<SocketAddr>) -> Vec<(u16, bool)> {
+    let mut endpoints = Vec::new();
+    if let Some(bind) = tls {
+        endpoints.push((bind.port(), true));
+    }
+    if let Some(bind) = plain {
+        endpoints.push((bind.port(), false));
+    }
+    endpoints
+}
+
+fn protocol_xml(protocol: &str, host: &str, port: u16, encryption: &str, email: &str) -> String {
+    let host = xml_escape(host);
+    let email = xml_escape(email);
+    let encryption_xml = match encryption {
+        "ssl" => "            <SSL>on</SSL>\n".to_owned(),
+        "tls" => "            <Encryption>tls</Encryption>\n".to_owned(),
+        _ => String::new(),
+    };
+    format!(
+        r#"      <Protocol>
+        <Type>{protocol}</Type>
+        <Server>{host}</Server>
+        <Port>{port}</Port>
+        <DomainRequired>on</DomainRequired>
+        <LoginName>{email}</LoginName>
+        <SPA>off</SPA>
+{encryption_xml}        <AuthRequired>on</AuthRequired>
+      </Protocol>
+"#
+    )
+}
+
+fn incoming_server_xml(kind: &str, host: &str, port: u16, socket: &str, username: &str) -> String {
+    format!(
+        r#"    <incomingServer type="{kind}">
+      <hostname>{host}</hostname>
+      <port>{port}</port>
+      <socketType>{socket}</socketType>
+      <authentication>password-cleartext</authentication>
+      <username>{username}</username>
+    </incomingServer>
+"#,
+        host = xml_escape(host),
+        username = xml_escape(username)
+    )
+}
+
+fn outgoing_server_xml(host: &str, port: u16, socket: &str, username: &str) -> String {
+    format!(
+        r#"    <outgoingServer type="smtp">
+      <hostname>{host}</hostname>
+      <port>{port}</port>
+      <socketType>{socket}</socketType>
+      <authentication>password-cleartext</authentication>
+      <username>{username}</username>
+    </outgoingServer>
+"#,
+        host = xml_escape(host),
+        username = xml_escape(username)
+    )
+}
+
+fn xml_tag<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
+    let start = body.find(&format!("<{tag}>"))? + tag.len() + 2;
+    let end = body[start..].find(&format!("</{tag}>"))? + start;
+    Some(body[start..end].trim())
+}
+
+fn xml_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn json_response(status: StatusCode, value: Value) -> Response {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    harden(response)
+}
+
+fn xml_response(body: String) -> Response {
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/xml; charset=utf-8"),
+    );
+    harden(response)
+}
+
+fn text_response(status: StatusCode, body: &str) -> Response {
+    let mut response = Response::new(Body::from(body.to_owned()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    harden(response)
+}
+
+fn harden(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn rfc3339_now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    rfc3339_seconds(seconds)
+}
+
+fn rfc3339(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    rfc3339_seconds(seconds)
+}
+
+fn rfc3339_seconds(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let remainder = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days as i64);
+    let hour = remainder / 3_600;
+    let minute = (remainder % 3_600) / 60;
+    let second = remainder % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month as u32, day as u32)
+}
+
+fn parse_rfc3339(value: &str) -> Result<u64, ()> {
+    let value = value.strip_suffix('Z').ok_or(())?;
+    let (date, time) = value.split_once('T').ok_or(())?;
+    let mut date = date.split('-');
+    let year: i64 = date.next().ok_or(())?.parse().map_err(|_| ())?;
+    let month: u32 = date.next().ok_or(())?.parse().map_err(|_| ())?;
+    let day: u32 = date.next().ok_or(())?.parse().map_err(|_| ())?;
+    let mut time = time.split(':');
+    let hour: u64 = time.next().ok_or(())?.parse().map_err(|_| ())?;
+    let minute: u64 = time.next().ok_or(())?.parse().map_err(|_| ())?;
+    let second: u64 = time.next().ok_or(())?.parse().map_err(|_| ())?;
+    let days = days_from_civil(year, month, day);
+    Ok(days as u64 * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month = month as i64;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}

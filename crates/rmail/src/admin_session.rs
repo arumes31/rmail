@@ -1,0 +1,1132 @@
+//! Bounded admin sessions for dedicated admin accounts.
+//!
+//! Admin accounts live in `rmail.admin_users` (managed with `rmail admin ...`,
+//! see [`crate::admin_users`]) and are separate from mailboxes: mailbox
+//! (passdb) credentials never open the admin API, and admin usernames can never
+//! contain '@'. Login goes through the injected [`AdminUserLookup`] (in
+//! production the `rmail_app`-only `admin_user_lookup` SQL function) and the
+//! SHA512-CRYPT verifier. Sessions are opaque 32-byte bearer tokens; only their
+//! SHA-256 is stored. A bounded in-memory store enforces TTL, capacity and a
+//! keyed fixed-slot failure window. There are no cookies, so no CSRF surface:
+//! clients send `Authorization: Bearer <token>`.
+//!
+//! Each session is bound to the account id and a fingerprint of its password
+//! hash. `whoami` re-checks the account immediately and a background sweep
+//! ([`revalidate_periodically`]) re-checks every session at most every
+//! [`REVALIDATE_INTERVAL`], so deleting, disabling or changing the password of
+//! an account from the CLI revokes its live sessions within that interval.
+//!
+//! ```text
+//! POST   /api/v1/admin/session   {"username":"ops","password":"..."}
+//! GET    /api/v1/admin/session
+//! DELETE /api/v1/admin/session
+//! ```
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::admin_auth::AdminAuthorizer;
+use crate::admin_users::{HASH_ROUNDS, MAX_PASSWORD_BYTES, normalize_username};
+
+pub const TOKEN_BYTES: usize = 32;
+pub const MAX_SESSIONS: usize = 1024;
+pub const MIN_TTL: Duration = Duration::from_secs(300);
+pub const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// One admin account as returned by `rmail.admin_user_lookup`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdminRecord {
+    pub id: i64,
+    pub password_hash: String,
+    pub disabled: bool,
+}
+
+impl std::fmt::Debug for AdminRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AdminRecord")
+            .field("id", &self.id)
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
+pub type LookupFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<AdminRecord>, ()>> + Send + 'a>>;
+pub type RecordFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Admin account seam. `username` is already validated and lower-cased.
+pub trait AdminUserLookup: Send + Sync {
+    fn lookup(&self, username: &str) -> LookupFuture<'_>;
+    fn record_login(&self, id: i64) -> RecordFuture<'_>;
+}
+
+/// The verified account a session is bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminIdentity {
+    pub id: i64,
+    pub username: String,
+    fingerprint: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Viewer,
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLimits {
+    pub max_sessions: usize,
+    pub ttl: Duration,
+    pub max_failures: u32,
+    pub failure_window: Duration,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self {
+            max_sessions: 128,
+            ttl: Duration::from_secs(8 * 60 * 60),
+            max_failures: 5,
+            failure_window: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+impl SessionLimits {
+    pub fn validate(self) -> Result<(), SessionError> {
+        if !(1..=MAX_SESSIONS).contains(&self.max_sessions)
+            || !(MIN_TTL..=MAX_TTL).contains(&self.ttl)
+            || !(1..=50).contains(&self.max_failures)
+            || self.failure_window.is_zero()
+            || self.failure_window > Duration::from_secs(24 * 60 * 60)
+        {
+            return Err(SessionError::InvalidLimits);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionError {
+    InvalidLimits,
+    InvalidUsername,
+    InvalidPassword,
+    InvalidCredentials,
+    Throttled,
+    StoreFull,
+    Unauthorized,
+    Verifier,
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidLimits => "invalid admin session limits",
+            Self::InvalidUsername => "invalid admin username",
+            Self::InvalidPassword => "invalid admin password",
+            Self::InvalidCredentials => "invalid admin credentials",
+            Self::Throttled => "too many failed admin logins",
+            Self::StoreFull => "admin session store is full",
+            Self::Unauthorized => "admin session is missing or expired",
+            Self::Verifier => "admin login verifier is unavailable",
+        })
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+struct Session {
+    role: Role,
+    expires_at: u64,
+    user: Option<AdminIdentity>,
+    checked_at: u64,
+}
+
+/// Failure counters live in fixed slots keyed by a per-process secret hash of
+/// the username. Existing and unknown accounts share them, so a 429 never
+/// reveals whether an account exists, memory stays bounded without ever
+/// clearing real admins' counters, and an attacker cannot aim collisions at a
+/// chosen admin without the secret.
+const FAILURE_SLOTS: usize = 65_536;
+
+struct StoreState {
+    sessions: BTreeMap<[u8; 32], Session>,
+    failures: Vec<(u32, u64)>,
+}
+
+pub struct SessionStore {
+    limits: SessionLimits,
+    failure_key: [u8; 32],
+    state: Mutex<StoreState>,
+}
+
+impl SessionStore {
+    pub fn new(limits: SessionLimits) -> Result<Self, SessionError> {
+        limits.validate()?;
+        let mut failure_key = [0u8; 32];
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut failure_key)
+            .map_err(|_| SessionError::Verifier)?;
+        Ok(Self {
+            limits,
+            failure_key,
+            state: Mutex::new(StoreState {
+                sessions: BTreeMap::new(),
+                failures: vec![(0, 0); FAILURE_SLOTS],
+            }),
+        })
+    }
+
+    /// Verify credentials and create a session token (returned exactly once).
+    pub async fn login(
+        &self,
+        lookup: &dyn AdminUserLookup,
+        username: &str,
+        password: &[u8],
+        now_ms: u64,
+    ) -> Result<(String, Role, u64), SessionError> {
+        let username = normalize_username(username).ok_or(SessionError::InvalidUsername)?;
+        if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+            return Err(SessionError::InvalidPassword);
+        }
+        // Check and count the attempt under one lock before the await, so
+        // concurrent guesses cannot all pass the throttle check.
+        self.reserve_attempt(&username, now_ms)?;
+        match verify_admin(lookup, &username, password).await {
+            Ok(Some(identity)) => {
+                self.clear_failures(&username);
+                lookup.record_login(identity.id).await;
+                self.grant(Role::Admin, Some(identity), now_ms)
+            }
+            Ok(None) => Err(SessionError::InvalidCredentials),
+            Err(error) => {
+                self.release_attempt(&username);
+                Err(error)
+            }
+        }
+    }
+
+    /// Create a session for an already verified identity.
+    pub fn grant(
+        &self,
+        role: Role,
+        user: Option<AdminIdentity>,
+        now_ms: u64,
+    ) -> Result<(String, Role, u64), SessionError> {
+        let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
+        state
+            .sessions
+            .retain(|_, session| session.expires_at > now_ms);
+        if state.sessions.len() >= self.limits.max_sessions {
+            return Err(SessionError::StoreFull);
+        }
+        let mut token = [0u8; TOKEN_BYTES];
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut token)
+            .map_err(|_| SessionError::Verifier)?;
+        let mut encoded = String::with_capacity(TOKEN_BYTES * 2);
+        for byte in token {
+            encoded.push_str(&format!("{byte:02x}"));
+        }
+        let expires_at = now_ms.saturating_add(self.limits.ttl.as_millis() as u64);
+        state.sessions.insert(
+            hash(&encoded),
+            Session {
+                role,
+                expires_at,
+                user,
+                checked_at: now_ms,
+            },
+        );
+        Ok((encoded, role, expires_at))
+    }
+
+    pub fn authorize(
+        &self,
+        headers: &HeaderMap,
+        minimum: Role,
+        now_ms: u64,
+    ) -> Result<Role, SessionError> {
+        let token = bearer(headers).ok_or(SessionError::Unauthorized)?;
+        let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
+        let Some(session) = state.sessions.get(&hash(token)) else {
+            return Err(SessionError::Unauthorized);
+        };
+        if session.expires_at <= now_ms {
+            state.sessions.remove(&hash(token));
+            return Err(SessionError::Unauthorized);
+        }
+        if session.role < minimum {
+            return Err(SessionError::Unauthorized);
+        }
+        Ok(session.role)
+    }
+
+    /// Authorize and look the session's account up again right now. Returns
+    /// the role and username; a deleted, disabled or re-keyed account drops
+    /// the session. A lookup error keeps it (it still expires at its TTL).
+    pub async fn recheck(
+        &self,
+        lookup: &dyn AdminUserLookup,
+        headers: &HeaderMap,
+        now_ms: u64,
+    ) -> Result<(Role, Option<String>), SessionError> {
+        let role = self.authorize(headers, Role::Viewer, now_ms)?;
+        let key = hash(bearer(headers).ok_or(SessionError::Unauthorized)?);
+        let user = {
+            let state = self.state.lock().map_err(|_| SessionError::Verifier)?;
+            state
+                .sessions
+                .get(&key)
+                .and_then(|session| session.user.clone())
+        };
+        let Some(user) = user else {
+            return Ok((role, None));
+        };
+        if let Some(valid) = still_valid(lookup, &user).await {
+            self.settle(&user, valid, now_ms);
+            if !valid {
+                return Err(SessionError::Unauthorized);
+            }
+        }
+        Ok((role, Some(user.username)))
+    }
+
+    /// Re-check every account whose sessions were last checked at least
+    /// [`REVALIDATE_INTERVAL`] ago, one lookup per account.
+    pub async fn revalidate(&self, lookup: &dyn AdminUserLookup, now_ms: u64) {
+        let interval = REVALIDATE_INTERVAL.as_millis() as u64;
+        let mut due: Vec<AdminIdentity> = match self.state.lock() {
+            Ok(mut state) => {
+                state
+                    .sessions
+                    .retain(|_, session| session.expires_at > now_ms);
+                state
+                    .sessions
+                    .values()
+                    .filter(|session| now_ms.saturating_sub(session.checked_at) >= interval)
+                    .filter_map(|session| session.user.clone())
+                    .collect()
+            }
+            Err(_) => return,
+        };
+        due.sort_by(|a, b| (a.id, &a.username).cmp(&(b.id, &b.username)));
+        due.dedup();
+        for user in due {
+            if let Some(valid) = still_valid(lookup, &user).await {
+                self.settle(&user, valid, now_ms);
+            }
+        }
+    }
+
+    fn settle(&self, user: &AdminIdentity, valid: bool, now_ms: u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if valid {
+            for session in state.sessions.values_mut() {
+                if session.user.as_ref() == Some(user) {
+                    session.checked_at = now_ms;
+                }
+            }
+        } else {
+            state
+                .sessions
+                .retain(|_, session| session.user.as_ref() != Some(user));
+        }
+    }
+
+    pub fn revoke(&self, headers: &HeaderMap, now_ms: u64) -> Result<(), SessionError> {
+        let token = bearer(headers).ok_or(SessionError::Unauthorized)?;
+        let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
+        let key = hash(token);
+        let Some(session) = state.sessions.get(&key) else {
+            return Err(SessionError::Unauthorized);
+        };
+        if session.expires_at <= now_ms {
+            state.sessions.remove(&key);
+            return Err(SessionError::Unauthorized);
+        }
+        state.sessions.remove(&key);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.sessions.len())
+            .unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn failure_slot(&self, username: &str) -> usize {
+        let digest = Sha256::new()
+            .chain_update(self.failure_key)
+            .chain_update(username.as_bytes())
+            .finalize();
+        u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize % FAILURE_SLOTS
+    }
+
+    /// Refuse when throttled, otherwise count this attempt as a failure until
+    /// it is proven successful.
+    fn reserve_attempt(&self, username: &str, now_ms: u64) -> Result<(), SessionError> {
+        let slot = self.failure_slot(username);
+        let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
+        let window = self.limits.failure_window.as_millis() as u64;
+        let entry = &mut state.failures[slot];
+        if entry.0 == 0 || now_ms.saturating_sub(entry.1) >= window {
+            *entry = (0, now_ms);
+        }
+        if entry.0 >= self.limits.max_failures {
+            return Err(SessionError::Throttled);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= self.limits.max_failures {
+            entry.1 = now_ms;
+        }
+        Ok(())
+    }
+
+    fn release_attempt(&self, username: &str) {
+        let slot = self.failure_slot(username);
+        if let Ok(mut state) = self.state.lock() {
+            state.failures[slot].0 = state.failures[slot].0.saturating_sub(1);
+        }
+    }
+
+    fn clear_failures(&self, username: &str) {
+        let slot = self.failure_slot(username);
+        if let Ok(mut state) = self.state.lock() {
+            state.failures[slot] = (0, 0);
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionStore")
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Verify `password` for an already normalized `username`. Missing and
+/// disabled accounts verify against [`DUMMY_HASH`] (same scheme and rounds as
+/// newly created hashes), so they cost the same work and give the same
+/// `Ok(None)` as a wrong password. Hashing runs off the async workers.
+pub async fn verify_admin(
+    lookup: &dyn AdminUserLookup,
+    username: &str,
+    password: &[u8],
+) -> Result<Option<AdminIdentity>, SessionError> {
+    let record = lookup
+        .lookup(username)
+        .await
+        .map_err(|()| SessionError::Verifier)?;
+    let active = record.as_ref().filter(|record| !record.disabled);
+    let hash = active
+        .map_or(DUMMY_HASH, |record| record.password_hash.as_str())
+        .to_owned();
+    let password = zeroize::Zeroizing::new(password.to_vec());
+    let verified = tokio::task::spawn_blocking(move || {
+        crate::password_verify::prepare_sha512(&hash, HASH_ROUNDS)
+            .and_then(|prepared| prepared.verify(&password))
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|_| SessionError::Verifier)?;
+    Ok(active.filter(|_| verified).map(|record| AdminIdentity {
+        id: record.id,
+        username: username.to_owned(),
+        fingerprint: fingerprint(&record.password_hash),
+    }))
+}
+
+/// `None` when the lookup failed; otherwise whether `user` is unchanged.
+async fn still_valid(lookup: &dyn AdminUserLookup, user: &AdminIdentity) -> Option<bool> {
+    match lookup.lookup(&user.username).await {
+        Ok(Some(record)) => Some(
+            !record.disabled
+                && record.id == user.id
+                && fingerprint(&record.password_hash) == user.fingerprint,
+        ),
+        Ok(None) => Some(false),
+        Err(()) => None,
+    }
+}
+
+/// Background sweep: re-check sessions every [`REVALIDATE_INTERVAL`] until stopped.
+pub async fn revalidate_periodically(
+    store: Arc<SessionStore>,
+    lookup: Arc<dyn AdminUserLookup>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    let mut interval = tokio::time::interval(REVALIDATE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            // The watch guard is not Send; drop it inside the branch future.
+            () = async { let _ = stop.wait_for(|stop| *stop).await; } => return Ok(()),
+            _ = interval.tick() => store.revalidate(lookup.as_ref(), unix_ms()).await,
+        }
+    }
+}
+
+/// `AdminAuthorizer` over a session store, requiring at least `minimum`.
+pub struct SessionAuthorizer {
+    store: Arc<SessionStore>,
+    minimum: Role,
+}
+
+impl SessionAuthorizer {
+    pub fn new(store: Arc<SessionStore>, minimum: Role) -> Self {
+        Self { store, minimum }
+    }
+
+    pub fn role(&self, headers: &HeaderMap, now_ms: u64) -> Option<Role> {
+        self.store.authorize(headers, self.minimum, now_ms).ok()
+    }
+}
+
+impl AdminAuthorizer for SessionAuthorizer {
+    fn authorize(&self, headers: &HeaderMap) -> bool {
+        self.authorize_at(headers, unix_ms())
+    }
+}
+
+impl SessionAuthorizer {
+    fn authorize_at(&self, headers: &HeaderMap, now_ms: u64) -> bool {
+        self.store.authorize(headers, self.minimum, now_ms).is_ok()
+    }
+}
+
+pub struct SessionWebState {
+    store: Arc<SessionStore>,
+    lookup: Arc<dyn AdminUserLookup>,
+}
+
+impl SessionWebState {
+    pub fn new(store: Arc<SessionStore>, lookup: Arc<dyn AdminUserLookup>) -> Self {
+        Self { store, lookup }
+    }
+
+    pub fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/api/v1/admin/session", post(login))
+            .route("/api/v1/admin/session", get(whoami))
+            .route("/api/v1/admin/session", delete(logout))
+            .layer(DefaultBodyLimit::max(16 * 1024))
+            .with_state(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn login(
+    State(state): State<Arc<SessionWebState>>,
+    Json(request): Json<LoginRequest>,
+) -> Response {
+    let now = unix_ms();
+    let password = zeroize::Zeroizing::new(request.password);
+    match state
+        .store
+        .login(
+            state.lookup.as_ref(),
+            &request.username,
+            password.as_bytes(),
+            now,
+        )
+        .await
+    {
+        Ok((token, role, expires_at)) => Json(json!({
+            "token": token,
+            "role": role.as_str(),
+            "username": normalize_username(&request.username),
+            "expires_at": expires_at / 1000,
+        }))
+        .into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn whoami(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -> Response {
+    match state
+        .store
+        .recheck(state.lookup.as_ref(), &headers, unix_ms())
+        .await
+    {
+        Ok((role, username)) => {
+            Json(json!({"role": role.as_str(), "username": username})).into_response()
+        }
+        Err(error) => error_response(error),
+    }
+}
+
+async fn logout(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -> Response {
+    match state.store.revoke(&headers, unix_ms()) {
+        Ok(()) => Json(json!({"revoked": true})).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+fn error_response(error: SessionError) -> Response {
+    let status = match error {
+        SessionError::InvalidLimits
+        | SessionError::InvalidUsername
+        | SessionError::InvalidPassword => StatusCode::BAD_REQUEST,
+        SessionError::InvalidCredentials => StatusCode::UNAUTHORIZED,
+        SessionError::Throttled => StatusCode::TOO_MANY_REQUESTS,
+        SessionError::StoreFull => StatusCode::SERVICE_UNAVAILABLE,
+        SessionError::Unauthorized => StatusCode::UNAUTHORIZED,
+        SessionError::Verifier => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let message = error.to_string();
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .filter(|token| {
+            token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+/// SHA512-CRYPT at [`HASH_ROUNDS`], the same cost as newly created admin
+/// hashes. Its password is `rmail-admin-dummy`; it never matches a login
+/// because missing/disabled accounts are refused regardless of the result.
+const DUMMY_HASH: &str = "$6$rounds=100000$RmailAdminDummy$d/yD5V2FtT.qbXjSBViCJQrDUmNB3oxGQRCbzbnviVkGNqtUkpRCmM9.TRQUliOmAfqsRDPpgrDZlCEbOrwk21";
+
+fn fingerprint(password_hash: &str) -> [u8; 32] {
+    Sha256::digest(password_hash.as_bytes()).into()
+}
+
+fn hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    const ADMIN: &str = "ops";
+    const PASSWORD: &[u8] = b"correct horse battery";
+
+    /// In-memory stand-in for `admin_user_lookup`; cheap 1000-round hashes.
+    struct Fake {
+        users: Mutex<BTreeMap<String, AdminRecord>>,
+        lookups: AtomicUsize,
+        logins: Mutex<Vec<i64>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl Fake {
+        fn new() -> Arc<Self> {
+            let fake = Arc::new(Self {
+                users: Mutex::new(BTreeMap::new()),
+                lookups: AtomicUsize::new(0),
+                logins: Mutex::new(Vec::new()),
+                fail: std::sync::atomic::AtomicBool::new(false),
+            });
+            fake.put(ADMIN, 1, PASSWORD, false);
+            fake
+        }
+
+        fn put(&self, username: &str, id: i64, password: &[u8], disabled: bool) {
+            let password_hash = crate::admin_users::hash_with_rounds(password, 1_000).unwrap();
+            self.users.lock().unwrap().insert(
+                username.to_owned(),
+                AdminRecord {
+                    id,
+                    password_hash,
+                    disabled,
+                },
+            );
+        }
+    }
+
+    impl AdminUserLookup for Fake {
+        fn lookup(&self, username: &str) -> LookupFuture<'_> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            let result = if self.fail.load(Ordering::Relaxed) {
+                Err(())
+            } else {
+                Ok(self.users.lock().unwrap().get(username).cloned())
+            };
+            Box::pin(async move { result })
+        }
+
+        fn record_login(&self, id: i64) -> RecordFuture<'_> {
+            self.logins.lock().unwrap().push(id);
+            Box::pin(async {})
+        }
+    }
+
+    fn store(limits: SessionLimits) -> (Arc<SessionStore>, Arc<Fake>) {
+        (Arc::new(SessionStore::new(limits).unwrap()), Fake::new())
+    }
+
+    #[tokio::test]
+    async fn login_grants_a_hashed_bounded_session() {
+        let (store, lookup) = store(SessionLimits::default());
+        let (token, role, expires_at) = store
+            .login(lookup.as_ref(), "OPS", PASSWORD, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(role, Role::Admin);
+        assert_eq!(token.len(), TOKEN_BYTES * 2);
+        assert_eq!(expires_at, 1_000 + 8 * 60 * 60 * 1000);
+        assert_eq!(store.len(), 1);
+        assert_eq!(*lookup.logins.lock().unwrap(), vec![1]);
+        let headers = bearer_headers(&token);
+        assert_eq!(
+            store.authorize(&headers, Role::Admin, 1_001).unwrap(),
+            Role::Admin
+        );
+        assert_eq!(
+            store.authorize(&headers, Role::Viewer, 1_001).unwrap(),
+            Role::Admin
+        );
+        assert_eq!(
+            store
+                .authorize(&headers, Role::Admin, expires_at)
+                .unwrap_err(),
+            SessionError::Unauthorized
+        );
+        assert_eq!(store.len(), 0);
+
+        let text = format!("{store:?}");
+        assert!(!text.contains(&token));
+        assert!(!text.contains("correct horse"));
+        let record = format!("{:?}", lookup.users.lock().unwrap()[ADMIN]);
+        assert!(!record.contains("$6$"), "{record}");
+    }
+
+    #[tokio::test]
+    async fn verifier_accepts_only_active_accounts_with_the_right_password() {
+        let lookup = Fake::new();
+        lookup.put("off", 2, PASSWORD, true);
+        let ok = verify_admin(lookup.as_ref(), ADMIN, PASSWORD)
+            .await
+            .unwrap();
+        assert_eq!(ok.as_ref().map(|identity| identity.id), Some(1));
+        assert_eq!(ok.unwrap().username, ADMIN);
+        for (username, password) in [
+            (ADMIN, b"wrong password!".as_slice()),
+            ("off", PASSWORD),
+            ("missing", PASSWORD),
+        ] {
+            assert_eq!(
+                verify_admin(lookup.as_ref(), username, password).await,
+                Ok(None),
+                "{username}"
+            );
+        }
+        lookup.fail.store(true, Ordering::Relaxed);
+        assert_eq!(
+            verify_admin(lookup.as_ref(), ADMIN, PASSWORD).await,
+            Err(SessionError::Verifier)
+        );
+    }
+
+    #[tokio::test]
+    async fn mailbox_style_names_are_rejected_before_any_lookup() {
+        let (store, lookup) = store(SessionLimits::default());
+        // Even an account whose stored name would equal the address.
+        lookup.put("ops@example.test", 9, PASSWORD, false);
+        for username in ["ops@example.test", "", "a b", &"a".repeat(65)] {
+            assert_eq!(
+                store
+                    .login(lookup.as_ref(), username, PASSWORD, 0)
+                    .await
+                    .unwrap_err(),
+                SessionError::InvalidUsername,
+                "{username:?}"
+            );
+        }
+        assert_eq!(lookup.lookups.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            store
+                .login(lookup.as_ref(), ADMIN, b"", 0)
+                .await
+                .unwrap_err(),
+            SessionError::InvalidPassword
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_missing_and_wrong_password_look_identical() {
+        let (store, lookup) = store(SessionLimits::default());
+        lookup.put("off", 2, PASSWORD, true);
+        for (username, password) in [
+            (ADMIN, b"wrong".as_slice()),
+            ("off", PASSWORD),
+            ("nobody", PASSWORD),
+        ] {
+            assert_eq!(
+                store
+                    .login(lookup.as_ref(), username, password, 0)
+                    .await
+                    .unwrap_err(),
+                SessionError::InvalidCredentials,
+                "{username}"
+            );
+        }
+        assert!(lookup.logins.lock().unwrap().is_empty());
+        lookup.fail.store(true, Ordering::Relaxed);
+        assert_eq!(
+            store
+                .login(lookup.as_ref(), ADMIN, PASSWORD, 0)
+                .await
+                .unwrap_err(),
+            SessionError::Verifier
+        );
+    }
+
+    #[tokio::test]
+    async fn failures_are_throttled_within_the_window() {
+        let (store, lookup) = store(SessionLimits::default());
+        for attempt in 0..5 {
+            assert_eq!(
+                store
+                    .login(lookup.as_ref(), ADMIN, b"wrong", 100 + attempt)
+                    .await
+                    .unwrap_err(),
+                SessionError::InvalidCredentials
+            );
+        }
+        assert_eq!(
+            store
+                .login(lookup.as_ref(), ADMIN, PASSWORD, 200)
+                .await
+                .unwrap_err(),
+            SessionError::Throttled
+        );
+        // A later window allows a fresh attempt.
+        let (token, _, _) = store
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 100 + 15 * 60 * 1000 + 10)
+            .await
+            .unwrap();
+        assert!(!token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dummy_hash_spends_a_real_verification_at_creation_cost() {
+        // A malformed or cheaper dummy would fail fast and reintroduce the
+        // timing difference between missing and existing accounts.
+        let prepared = crate::password_verify::prepare_sha512(DUMMY_HASH, HASH_ROUNDS).unwrap();
+        assert_eq!(prepared.rounds(), HASH_ROUNDS);
+        assert_eq!(prepared.verify(b"rmail-admin-dummy"), Ok(true));
+        let created = crate::admin_users::hash_password(b"x").unwrap();
+        let created = crate::password_verify::prepare_sha512(&created, HASH_ROUNDS).unwrap();
+        assert_eq!(created.rounds(), prepared.rounds());
+    }
+
+    #[test]
+    fn unknown_usernames_share_the_throttle() {
+        let (store, _) = store(SessionLimits::default());
+        for username in [ADMIN, "nobody"] {
+            for attempt in 0..5 {
+                store.reserve_attempt(username, 100 + attempt).unwrap();
+            }
+            assert_eq!(
+                store.reserve_attempt(username, 200).unwrap_err(),
+                SessionError::Throttled,
+                "429 must not distinguish {username}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_flight_attempts_count_against_the_throttle() {
+        let (store, _) = store(SessionLimits::default());
+        // Five attempts still awaiting verification consume the whole budget.
+        for _ in 0..5 {
+            store.reserve_attempt(ADMIN, 10).unwrap();
+        }
+        assert_eq!(
+            store.reserve_attempt(ADMIN, 11).unwrap_err(),
+            SessionError::Throttled
+        );
+        store.clear_failures(ADMIN);
+        store.reserve_attempt(ADMIN, 12).unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabling_deleting_or_rekeying_an_account_revokes_its_sessions() {
+        let (store, lookup) = store(SessionLimits::default());
+        let (first, _, _) = store
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 0)
+            .await
+            .unwrap();
+        let first = bearer_headers(&first);
+        assert_eq!(
+            store.recheck(lookup.as_ref(), &first, 1).await.unwrap(),
+            (Role::Admin, Some(ADMIN.to_owned()))
+        );
+
+        // Disable: whoami re-checks at once.
+        lookup
+            .users
+            .lock()
+            .unwrap()
+            .get_mut(ADMIN)
+            .unwrap()
+            .disabled = true;
+        assert_eq!(
+            store.recheck(lookup.as_ref(), &first, 2).await.unwrap_err(),
+            SessionError::Unauthorized
+        );
+        assert_eq!(
+            store.authorize(&first, Role::Admin, 3).unwrap_err(),
+            SessionError::Unauthorized
+        );
+
+        // Password change: the sweep drops it once the interval has passed.
+        lookup.put(ADMIN, 1, PASSWORD, false);
+        let (second, _, _) = store
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 10)
+            .await
+            .unwrap();
+        let second = bearer_headers(&second);
+        lookup.put(ADMIN, 1, b"another password", false);
+        store.revalidate(lookup.as_ref(), 20).await;
+        assert!(
+            store.authorize(&second, Role::Admin, 21).is_ok(),
+            "not yet due"
+        );
+        store.revalidate(lookup.as_ref(), 10 + 60_000).await;
+        assert!(store.authorize(&second, Role::Admin, 60_011).is_err());
+
+        // Delete and a lookup outage.
+        let (third, _, _) = store
+            .login(lookup.as_ref(), ADMIN, b"another password", 70_000)
+            .await
+            .unwrap();
+        let third = bearer_headers(&third);
+        lookup.fail.store(true, Ordering::Relaxed);
+        store.revalidate(lookup.as_ref(), 200_000).await;
+        assert!(
+            store.authorize(&third, Role::Admin, 200_001).is_ok(),
+            "outage keeps it"
+        );
+        lookup.fail.store(false, Ordering::Relaxed);
+        lookup.users.lock().unwrap().remove(ADMIN);
+        store.revalidate(lookup.as_ref(), 200_002).await;
+        assert!(store.authorize(&third, Role::Admin, 200_003).is_err());
+    }
+
+    #[test]
+    fn roles_capacity_and_revocation_are_enforced() {
+        let store = SessionStore::new(SessionLimits {
+            max_sessions: 1,
+            ..SessionLimits::default()
+        })
+        .unwrap();
+        let (token, _, _) = store.grant(Role::Admin, None, 0).unwrap();
+        assert_eq!(
+            store.grant(Role::Viewer, None, 0).unwrap_err(),
+            SessionError::StoreFull
+        );
+        let headers = bearer_headers(&token);
+        assert_eq!(
+            store.authorize(&headers, Role::Admin, 1).unwrap(),
+            Role::Admin
+        );
+        store.revoke(&headers, 1).unwrap();
+        assert_eq!(
+            store.authorize(&headers, Role::Viewer, 1).unwrap_err(),
+            SessionError::Unauthorized
+        );
+
+        let viewer = SessionStore::new(SessionLimits::default()).unwrap();
+        let (token, _, _) = viewer.grant(Role::Viewer, None, 0).unwrap();
+        let headers = bearer_headers(&token);
+        assert_eq!(
+            viewer.authorize(&headers, Role::Viewer, 0).unwrap(),
+            Role::Viewer
+        );
+        assert_eq!(
+            viewer.authorize(&headers, Role::Admin, 0).unwrap_err(),
+            SessionError::Unauthorized
+        );
+    }
+
+    #[test]
+    fn limits_and_tokens_are_validated() {
+        for limits in [
+            SessionLimits {
+                max_sessions: 0,
+                ..SessionLimits::default()
+            },
+            SessionLimits {
+                ttl: Duration::from_secs(1),
+                ..SessionLimits::default()
+            },
+            SessionLimits {
+                max_failures: 0,
+                ..SessionLimits::default()
+            },
+            SessionLimits {
+                failure_window: Duration::ZERO,
+                ..SessionLimits::default()
+            },
+        ] {
+            assert_eq!(limits.validate(), Err(SessionError::InvalidLimits));
+            assert!(SessionStore::new(limits).is_err());
+        }
+        assert!(bearer(&HeaderMap::new()).is_none());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer 1234".parse().unwrap());
+        assert!(bearer(&headers).is_none());
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn session_routes_issue_use_and_revoke_tokens() {
+        let (store, lookup) = store(SessionLimits::default());
+        let state = Arc::new(SessionWebState::new(store.clone(), lookup));
+        let app = state.clone().router();
+        let request = |method: &str, token: Option<&str>, body: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri("/api/v1/admin/session");
+            if let Some(token) = token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let body = match body {
+                Some(body) => {
+                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(body.to_owned())
+                }
+                None => Body::empty(),
+            };
+            builder.body(body).unwrap()
+        };
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                None,
+                Some(r#"{"username":"ops","password":"correct horse battery"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let token = value["token"].as_str().unwrap().to_owned();
+        assert_eq!(value["role"], "admin");
+        assert_eq!(value["username"], "ops");
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["username"], "ops");
+        let response = app
+            .clone()
+            .oneshot(request("DELETE", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(request("GET", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        for (body, status) in [
+            (
+                r#"{"username":"ops","password":"wrong"}"#,
+                StatusCode::UNAUTHORIZED,
+            ),
+            // The old mailbox-address login shape is gone.
+            (
+                r#"{"address":"ops@example.test","password":"correct horse battery"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                r#"{"username":"ops@example.test","password":"correct horse battery"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request("POST", None, Some(body)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{body}");
+        }
+    }
+}

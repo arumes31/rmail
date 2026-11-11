@@ -1,6 +1,6 @@
 #requires -Version 7.0
 param(
-    [string]$TestImage = 'mailtron:tls-test',
+    [string]$TestImage = 'rmail:tls-test',
     [ValidateSet('capture', 'projection', 'projection-cli', 'webauthn', 'complete-activation', 'smtp-auth', 'smtp-grant-race', 'smtp-recipient-race')][string]$Contract = 'capture'
 )
 
@@ -9,20 +9,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $dockerContext = 'desktop-linux'
 $projectRoot = Split-Path $PSScriptRoot -Parent
-$runName = 'mailtron-import-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+$runName = 'rmail-import-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $networkName = "$runName-net"
 $databaseName = "$runName-pg"
 $testName = "$runName-tests"
 $artifactName = "$runName-artifact"
-$ownerLabel = 'io.mailtron.import-test'
+$ownerLabel = 'io.rmail.import-test'
 $postgresImage = 'postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc'
 $dockerExecutable = @(Get-Command docker -CommandType Application)[0].Source
-$credentialNames = @('POSTGRES_PASSWORD', 'MAILTRON_LAB_MIGRATOR_PASSWORD', 'MAILTRON_LAB_APP_PASSWORD', 'MAILTRON_LAB_DOVECOT_PASSWORD')
-$urlNames = @('MAILTRON_TEST_BOOTSTRAP_URL', 'MAILTRON_TEST_MIGRATOR_URL', 'MAILTRON_TEST_APP_URL', 'MAILTRON_TEST_DOVECOT_URL')
+$credentialNames = @('POSTGRES_PASSWORD', 'RMAIL_LAB_MIGRATOR_PASSWORD', 'RMAIL_LAB_APP_PASSWORD', 'RMAIL_LAB_DOVECOT_PASSWORD')
+$urlNames = @('RMAIL_TEST_BOOTSTRAP_URL', 'RMAIL_TEST_MIGRATOR_URL', 'RMAIL_TEST_APP_URL', 'RMAIL_TEST_DOVECOT_URL')
 $oldEnvironment = @{}
 $cleanupFailed = $false
 $localContextVerified = $false
-$testTarget = switch ($Contract) { 'projection' { 'identity_projection' }; 'projection-cli' { 'projection_cli' }; 'webauthn' { 'webauthn_projection' }; 'complete-activation' { 'complete_identity_activation' }; 'smtp-auth' { 'smtp_auth' }; 'smtp-grant-race' { 'mailtron' }; 'smtp-recipient-race' { 'mailtron' }; default { 'identity_import' } }
+$testTarget = switch ($Contract) { 'projection' { 'identity_projection' }; 'projection-cli' { 'projection_cli' }; 'webauthn' { 'webauthn_projection' }; 'complete-activation' { 'complete_identity_activation' }; 'smtp-auth' { 'smtp_auth' }; 'smtp-grant-race' { 'rmail' }; 'smtp-recipient-race' { 'rmail' }; default { 'identity_import' } }
 $requiredTest = switch ($Contract) { 'projection' { 'identity_projection_postgres_contract' }; 'projection-cli' { 'identity_projection_cli_postgres_contract' }; 'webauthn' { 'webauthn_projection_postgres_contract' }; 'complete-activation' { 'complete_identity_activation_postgres_contract' }; 'smtp-auth' { 'smtp_auth_postgres_contract' }; 'smtp-grant-race' { 'smtp_auth::tests::grant_post_hash_postgres_contract' }; 'smtp-recipient-race' { 'smtp_auth::recipient_race_tests::recipient_snapshot_postgres_contract' }; default { 'identity_capture_postgres_contract' } }
 
 $testTargetKind = if ($Contract -in @('smtp-grant-race', 'smtp-recipient-race')) { 'lib' } else { 'test' }
@@ -73,7 +73,7 @@ function Invoke-BoundedDocker([string[]]$DockerArguments, [int]$TimeoutSeconds =
 }
 
 function Remove-OwnedContainer([string]$Name) {
-    if ($Name -notmatch '^mailtron-import-test-[a-f0-9]{12}-(pg|tests|artifact)$') { throw 'Invalid cleanup container identity.' }
+    if ($Name -notmatch '^rmail-import-test-[a-f0-9]{12}-(pg|tests|artifact)$') { throw 'Invalid cleanup container identity.' }
     $inspection = Invoke-BoundedDocker @('container', 'inspect', $Name) -AllowFailure
     if ($inspection.ExitCode -ne 0) { return }
     $item = @($inspection.Output | ConvertFrom-Json)[0]
@@ -106,9 +106,9 @@ try {
     }
     $image = @((Invoke-BoundedDocker @('image', 'inspect', $TestImage)).Output | ConvertFrom-Json)[0]
     if ($image.Id -notmatch '^sha256:[a-f0-9]{64}$' -or $image.Os -ne 'linux' -or
-        $image.Config.User -ne '10001:10001' -or $image.Config.Labels.'io.mailtron.local-test' -ne 'workspace' -or
+        $image.Config.User -ne '10001:10001' -or $image.Config.Labels.'io.rmail.local-test' -ne 'workspace' -or
         ($image.Config.Volumes -and @($image.Config.Volumes.PSObject.Properties).Count -ne 0)) {
-        throw 'Expected the immutable, non-root Mailtron workspace test image without volumes.'
+        throw 'Expected the immutable, non-root Rmail workspace test image without volumes.'
     }
     $restrictedRun = @('run', '--rm', '--pull', 'never', '--read-only', '--user', '10001:10001',
         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true', '--no-healthcheck',
@@ -122,11 +122,11 @@ try {
     $tests = @($artifacts | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.profile.test -eq $true -and
         $_.target.name -eq $testTarget -and $testTargetKind -in $_.target.kind -and
-        $_.manifest_path -eq '/build/crates/mailtron/Cargo.toml' -and $_.executable
+        $_.manifest_path -eq '/build/crates/rmail/Cargo.toml' -and $_.executable
     })
     $executablePattern = '^/build/target/debug/deps/' + [regex]::Escape($testTarget) + '-[A-Za-z0-9_-]+$'
     if ($tests.Count -ne 1 -or $tests[0].executable -notmatch $executablePattern) {
-        throw 'Exactly one compiled mailtron executable of the selected target kind and contract is required.'
+        throw 'Exactly one compiled rmail executable of the selected target kind and contract is required.'
     }
 
     foreach ($name in ($credentialNames + $urlNames)) { $oldEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -146,8 +146,8 @@ try {
         '--tmpfs', '/var/lib/postgresql:rw,nosuid,nodev,size=512m',
         '--tmpfs', '/var/run/postgresql:rw,nosuid,nodev,size=16m,mode=1777',
         '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777',
-        '--mount', "type=bind,source=$initPath,target=/docker-entrypoint-initdb.d/10-mailtron-roles.sh,readonly",
-        '--env', 'POSTGRES_USER=mailtron_bootstrap', '--env', 'POSTGRES_DB=mailtron',
+        '--mount', "type=bind,source=$initPath,target=/docker-entrypoint-initdb.d/10-rmail-roles.sh,readonly",
+        '--env', 'POSTGRES_USER=rmail_bootstrap', '--env', 'POSTGRES_DB=rmail',
         '--env', 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256')
     foreach ($name in $credentialNames) { $pgArguments += @('--env', $name) }
     # A deployment may inherit a non-default isolation level. The importer must
@@ -158,17 +158,17 @@ try {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($watch.Elapsed.TotalSeconds -lt 59) {
         $remaining = [Math]::Max(1, [Math]::Min(3, [Math]::Floor(60 - $watch.Elapsed.TotalSeconds)))
-        $probe = Invoke-BoundedDocker @('exec', $databaseName, 'pg_isready', '-h', '127.0.0.1', '-U', 'mailtron_bootstrap', '-d', 'mailtron', '-t', '1') -TimeoutSeconds $remaining -AllowFailure
+        $probe = Invoke-BoundedDocker @('exec', $databaseName, 'pg_isready', '-h', '127.0.0.1', '-U', 'rmail_bootstrap', '-d', 'rmail', '-t', '1') -TimeoutSeconds $remaining -AllowFailure
         if ($probe.ExitCode -eq 0) { $ready = $true; break }
         Start-Sleep -Milliseconds 250
     }
     if (-not $ready) { throw 'Disposable PostgreSQL did not become ready within 60 seconds; logs withheld.' }
-    $roles = @('mailtron_bootstrap', 'mailtron_migrator', 'mailtron_app', 'mailtron_dovecot')
+    $roles = @('rmail_bootstrap', 'rmail_migrator', 'rmail_app', 'rmail_dovecot')
     for ($index = 0; $index -lt $roles.Count; $index++) {
         $password = [Environment]::GetEnvironmentVariable($credentialNames[$index], 'Process')
-        [Environment]::SetEnvironmentVariable($urlNames[$index], "postgresql://$($roles[$index]):$password@${databaseName}:5432/mailtron", 'Process')
+        [Environment]::SetEnvironmentVariable($urlNames[$index], "postgresql://$($roles[$index]):$password@${databaseName}:5432/rmail", 'Process')
     }
-    $testArguments = $restrictedRun + @('--name', $testName, '--network', $networkName, '--workdir', '/build/crates/mailtron')
+    $testArguments = $restrictedRun + @('--name', $testName, '--network', $networkName, '--workdir', '/build/crates/rmail')
     foreach ($name in $urlNames) { $testArguments += @('--env', $name) }
     Write-Host "Running isolated Linux PostgreSQL identity $Contract contract on an internal network, without host ports."
     $result = Invoke-BoundedDocker ($testArguments + @('--entrypoint', '/usr/bin/timeout', $image.Id,
@@ -199,7 +199,7 @@ try {
             try { Remove-OwnedContainer $name } catch { $cleanupFailed = $true }
         }
         try {
-            if ($networkName -notmatch '^mailtron-import-test-[a-f0-9]{12}-net$') { throw 'Invalid cleanup network identity.' }
+            if ($networkName -notmatch '^rmail-import-test-[a-f0-9]{12}-net$') { throw 'Invalid cleanup network identity.' }
             $inspection = Invoke-BoundedDocker @('network', 'inspect', $networkName) -AllowFailure
             if ($inspection.ExitCode -eq 0) {
                 $network = @($inspection.Output | ConvertFrom-Json)[0]

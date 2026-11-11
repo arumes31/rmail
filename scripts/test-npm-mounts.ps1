@@ -1,7 +1,7 @@
 #requires -Version 7.0
 param(
-    [string]$RuntimeImage = 'mailtron:lab',
-    [string]$TestImage = 'mailtron:tls-test'
+    [string]$RuntimeImage = 'rmail:lab',
+    [string]$TestImage = 'rmail:tls-test'
 )
 
 # Uses existing images only. Build the approved current workspace images first.
@@ -9,8 +9,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $dockerContext = 'desktop-linux'
-$runId = 'mailtron-npm-' + [guid]::NewGuid().ToString('N')
-$resourceLabel = 'io.mailtron.npm-mount-test'
+$runId = 'rmail-npm-' + [guid]::NewGuid().ToString('N')
+$resourceLabel = 'io.rmail.npm-mount-test'
 $sourceVolume = $runId + '-source'
 $targetVolume = $runId + '-target'
 $appName = $runId + '-app'
@@ -163,9 +163,9 @@ try {
             throw 'Expected a pinned non-root Linux image without declared volumes.'
         }
     }
-    if ($runtime.Config.Labels.'org.opencontainers.image.title' -ne 'Mailtron' -or
-        $test.Config.Labels.'io.mailtron.local-test' -ne 'workspace') {
-        throw 'Image labels do not match the local Mailtron runtime/test images.'
+    if ($runtime.Config.Labels.'org.opencontainers.image.title' -ne 'Rmail' -or
+        $test.Config.Labels.'io.rmail.local-test' -ne 'workspace') {
+        throw 'Image labels do not match the local Rmail runtime/test images.'
     }
     # No builds/pulls occur; subsequent operations use these immutable IDs exclusively.
     Write-Host "NPM mount test runtime=$($runtime.Id) helper=$($test.Id)."
@@ -199,7 +199,7 @@ try {
         '--env', 'HTTP_BIND=127.0.0.1:8443', '--env', 'HEALTH_BIND=127.0.0.1:8081',
         '--env', 'TLS_CERT_FILE=/tls/cert.pem', '--env', 'TLS_KEY_FILE=/tls/key.pem', '--env', 'TLS_CHAIN_FILE=/tls/chain.pem',
         '--env', 'NPM_CERT_SYNC_ENABLED=true', '--env', 'NPM_CERT_SOURCE_DIR=/npm-source', '--env', 'NPM_CERT_SYNC_INTERVAL=1',
-        '--entrypoint', '/usr/local/bin/mailtron', $runtime.Id, 'serve'
+        '--entrypoint', '/usr/local/bin/rmail', $runtime.Id, 'serve'
     ) | Out-Null
     $initialApp = Assert-AppIsolation
     $initialPid = $initialApp.State.Pid
@@ -230,7 +230,7 @@ try {
         throw 'Certificate rotation restarted the application.'
     }
     Invoke-TestDocker @('exec', $appName, '/bin/sh', '-ec',
-        'test -L /tls/cert.pem && test -L /tls/key.pem && test -L /tls/chain.pem && test "$(stat -Lc %a /tls/key.pem)" = 600 && test "$(stat -c %a /tls/.mailtron-npm)" = 700') | Out-Null
+        'test -L /tls/cert.pem && test -L /tls/key.pem && test -L /tls/chain.pem && test "$(stat -Lc %a /tls/key.pem)" = 600 && test "$(stat -c %a /tls/.rmail-npm)" = 700') | Out-Null
 
     Invoke-Helper -Script $provision -Mounts $sourceMount -Mode 'invalid' | Out-Null
     # Allow several copier intervals, then prove the last valid TLS generation remains usable.

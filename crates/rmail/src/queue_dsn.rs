@@ -1,0 +1,514 @@
+//! Bounce/DSN generation for terminal queue jobs.
+//!
+//! A failed job yields one RFC 3464 report per undelivered recipient. Reports
+//! are addressed to the original envelope sender, use the failed recipient in
+//! `Final-Recipient`, carry only the original headers, and are published as new
+//! `queue_spool` jobs with the configured postmaster as envelope sender.
+//!
+//! No SMTP transaction is opened here; `queue_worker` later delivers the DSN
+//! jobs through its injected callback.
+
+use std::time::Duration;
+
+use crate::bounce::{
+    BounceAction, BounceContext, BounceError, BounceLimits, BounceTemplate, render,
+};
+use crate::header_capture::{CapturePolicy, parse_headers};
+use crate::queue_spool::{
+    QueueError, QueueJob, QueuePolicy, QueueSpool, QueueState, RecipientOutcome, RecipientState,
+};
+
+pub const MAX_ORIGINAL_HEADERS: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DsnPolicy {
+    /// Hostname used as `Reporting-MTA` and in the MAILER-DAEMON address.
+    pub reporting_mta: String,
+    /// Postmaster mailbox (validated configuration). DSN jobs themselves use
+    /// the null reverse-path `<>` (RFC 5321 4.5.5) so they can never bounce.
+    pub postmaster: String,
+    /// Header lines copied from the original message (0 disables copying).
+    pub max_original_headers: usize,
+    pub bounce_limits: BounceLimits,
+}
+
+impl DsnPolicy {
+    pub fn new(reporting_mta: impl Into<String>, postmaster: impl Into<String>) -> Self {
+        Self {
+            reporting_mta: reporting_mta.into(),
+            postmaster: postmaster.into(),
+            max_original_headers: 32,
+            bounce_limits: BounceLimits::default(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), DsnError> {
+        if self.reporting_mta.is_empty()
+            || self.reporting_mta.len() > 253
+            || self.max_original_headers > MAX_ORIGINAL_HEADERS
+            || !valid_mailbox(&self.postmaster)
+        {
+            return Err(DsnError::InvalidPolicy);
+        }
+        self.bounce_limits
+            .validate()
+            .map_err(|_| DsnError::InvalidPolicy)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DsnSummary {
+    pub generated: usize,
+    pub enqueued: usize,
+    /// Existing DSN job ids that were left untouched.
+    pub duplicates: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DsnError {
+    InvalidPolicy,
+    Render,
+    Queue(QueueError),
+}
+
+impl std::fmt::Display for DsnError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidPolicy => "invalid DSN policy",
+            Self::Render => "DSN rendering failed",
+            Self::Queue(error) => match error {
+                QueueError::InvalidPolicy => "invalid queue policy",
+                QueueError::InvalidId => "invalid DSN job id",
+                QueueError::InvalidAddress => "invalid DSN address",
+                QueueError::InvalidStatus => "invalid DSN status",
+                QueueError::InvalidJob => "invalid DSN job",
+                QueueError::TooManyRecipients => "too many DSN recipients",
+                QueueError::TooLarge => "DSN exceeds the size limit",
+                QueueError::Corrupt => "corrupt queue job",
+                QueueError::Conflict => "DSN job already exists",
+                QueueError::InvalidRoot => "invalid queue root",
+                QueueError::Io => "queue I/O failed",
+            },
+        })
+    }
+}
+
+impl std::error::Error for DsnError {}
+
+impl From<QueueError> for DsnError {
+    fn from(error: QueueError) -> Self {
+        Self::Queue(error)
+    }
+}
+
+/// Render one DSN per undelivered recipient of a terminal job. Returns an empty
+/// vector for jobs that are not `Failed` or have no undelivered recipients.
+pub fn build_dsns(
+    job: &QueueJob,
+    now: u64,
+    queue_policy: QueuePolicy,
+    dsn: &DsnPolicy,
+) -> Result<Vec<Vec<u8>>, DsnError> {
+    dsn.validate()?;
+    if job.sender == "<>" {
+        // A null reverse-path must not receive a bounce (RFC 5321).
+        return Ok(Vec::new());
+    }
+    if job.state(now, queue_policy) != QueueState::Failed {
+        return Ok(Vec::new());
+    }
+    let headers = original_headers(job, dsn.max_original_headers);
+    let date = rfc5322_date(now);
+    let mut reports = Vec::new();
+    for recipient in &job.recipients {
+        if recipient.outcome == RecipientOutcome::Delivered {
+            continue;
+        }
+        let expired = recipient.outcome != RecipientOutcome::Failed;
+        let status = if expired {
+            "4.4.7".to_owned()
+        } else {
+            enhanced_status(recipient.status.as_deref())
+        };
+        let diagnostic = if expired {
+            "delivery time expired".to_owned()
+        } else {
+            recipient
+                .status
+                .clone()
+                .unwrap_or_else(|| "delivery failed".to_owned())
+        };
+        let context = BounceContext {
+            recipient: &recipient.address,
+            return_to: &job.sender,
+            sender: Some(&job.sender),
+            reporting_mta: &dsn.reporting_mta,
+            remote_mta: None,
+            date: &date,
+            status: &status,
+            diagnostic: &diagnostic,
+            action: BounceAction::Failed,
+            original_headers: &headers,
+        };
+        // Unfolded original headers can exceed the renderer's per-field/total
+        // limits or contain tabs; a render error would abort every worker cycle,
+        // so fall back to a report without the original headers.
+        let report = render(&context, &BounceTemplate::default(), dsn.bounce_limits)
+            .or_else(|error| match error {
+                BounceError::InvalidLimits => Err(error),
+                _ => render(
+                    &BounceContext {
+                        original_headers: &[],
+                        ..context.clone()
+                    },
+                    &BounceTemplate::default(),
+                    dsn.bounce_limits,
+                ),
+            })
+            .map_err(|error| match error {
+                BounceError::InvalidLimits => DsnError::InvalidPolicy,
+                _ => DsnError::Render,
+            })?;
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+/// Generate and publish DSN jobs. Existing ids are reported as duplicates and
+/// never overwritten, making a repeated call idempotent.
+pub fn enqueue_dsns(
+    spool: &QueueSpool,
+    job: &QueueJob,
+    now: u64,
+    queue_policy: QueuePolicy,
+    dsn: &DsnPolicy,
+) -> Result<DsnSummary, DsnError> {
+    let reports = build_dsns(job, now, queue_policy, dsn)?;
+    let mut summary = DsnSummary {
+        generated: reports.len(),
+        enqueued: 0,
+        duplicates: 0,
+    };
+    for (index, report) in reports.into_iter().enumerate() {
+        let id = dsn_job_id(&job.id, index);
+        let recipient = RecipientState::new(&job.sender)?;
+        // Null reverse-path: a failed DSN must not generate another DSN.
+        let dsn_job = QueueJob::new(id, "<>", vec![recipient], report, now, queue_policy)?;
+        match spool.publish(&dsn_job) {
+            Ok(_) => summary.enqueued += 1,
+            Err(QueueError::Conflict) => summary.duplicates += 1,
+            Err(error) => return Err(DsnError::Queue(error)),
+        }
+    }
+    Ok(summary)
+}
+
+fn dsn_job_id(job_id: &str, index: usize) -> String {
+    let prefix: String = job_id.chars().take(90).collect();
+    format!("dsn-{prefix}-{index}")
+}
+
+fn original_headers(job: &QueueJob, max_headers: usize) -> Vec<(String, String)> {
+    if max_headers == 0 {
+        return Vec::new();
+    }
+    let message_bytes = job.payload.len().max(1);
+    let header_bytes = (64 * 1024).min(message_bytes);
+    let policy = CapturePolicy {
+        enabled: false,
+        retention: Duration::from_secs(3_600),
+        operation_timeout: Duration::from_secs(5),
+        max_headers,
+        max_header_bytes: header_bytes,
+        max_message_bytes: message_bytes,
+    };
+    parse_headers(&job.payload, policy)
+        .map(|headers| {
+            headers
+                .into_iter()
+                .take(max_headers)
+                .map(|header| (header.name, header.value))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn enhanced_status(status: Option<&str>) -> String {
+    if let Some(status) = status {
+        for token in status.split_whitespace() {
+            let parts: Vec<&str> = token.split('.').collect();
+            if parts.len() == 3
+                && parts.iter().all(|part| {
+                    !part.is_empty()
+                        && part.len() <= 3
+                        && part.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                return token.to_owned();
+            }
+        }
+    }
+    "5.0.0".to_owned()
+}
+
+fn valid_mailbox(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 320
+        && value.contains('@')
+        && !value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        && !value.contains(['<', '>'])
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// RFC 5322 date without an optional weekday, in UTC.
+pub(crate) fn rfc5322_date(now: u64) -> String {
+    let days = (now / 86_400) as i64;
+    let rem = now % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{day:02} {} {year:04} {:02}:{:02}:{:02} +0000",
+        MONTHS[(month - 1) as usize],
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue_spool::RecipientState;
+
+    fn policy() -> QueuePolicy {
+        QueuePolicy {
+            base_retry_secs: 10,
+            max_retry_secs: 40,
+            max_attempts: 3,
+            expiry_secs: 100,
+        }
+    }
+
+    fn failed_job() -> QueueJob {
+        let mut job = QueueJob::new(
+            "job-1",
+            "sender@example.org",
+            vec![
+                RecipientState::new("alice@example.test").unwrap(),
+                RecipientState::new("bob@example.test").unwrap(),
+            ],
+            b"Subject: original\r\nMessage-ID: <id@example.org>\r\n\r\nbody\r\n".to_vec(),
+            0,
+            policy(),
+        )
+        .unwrap();
+        job.record_outcome(0, RecipientOutcome::Delivered, Some("2.0.0 ok"))
+            .unwrap();
+        job.record_outcome(1, RecipientOutcome::Failed, Some("550 5.1.1 unknown user"))
+            .unwrap();
+        job.attempts = 3;
+        job
+    }
+
+    fn dsn() -> DsnPolicy {
+        DsnPolicy::new("mail.example.test", "postmaster@example.org")
+    }
+
+    #[test]
+    fn renders_one_report_per_undelivered_recipient() {
+        let reports = build_dsns(&failed_job(), 1_700_000_000, policy(), &dsn()).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = String::from_utf8(reports.into_iter().next().unwrap()).unwrap();
+        assert!(report.contains("To: <sender@example.org>\r\n"), "{report}");
+        assert!(
+            report.contains("Final-Recipient: rfc822; bob@example.test\r\n"),
+            "{report}"
+        );
+        assert!(report.contains("Status: 5.1.1\r\n"), "{report}");
+        assert!(
+            report.contains("Diagnostic-Code: smtp; 550 5.1.1 unknown user\r\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Content-Type: text/rfc822-headers\r\n\r\nSubject: original\r\n"),
+            "{report}"
+        );
+        assert!(!report.contains("alice@example.test"), "{report}");
+        assert!(report.contains("Date: 14 Nov 2023 22:13:20 +0000\r\n"));
+    }
+
+    #[test]
+    fn expired_jobs_report_pending_recipients_as_delivery_expired() {
+        let mut job = failed_job();
+        job.recipients[1].outcome = RecipientOutcome::Pending;
+        job.recipients[1].status = None;
+        job.expires_at = 0;
+        let reports = build_dsns(&job, 10, policy(), &dsn()).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = String::from_utf8(reports.into_iter().next().unwrap()).unwrap();
+        assert!(report.contains("Status: 4.4.7\r\n"), "{report}");
+        assert!(
+            report.contains("Diagnostic-Code: smtp; delivery time expired\r\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn delivered_or_non_terminal_jobs_produce_no_report() {
+        let mut delivered = failed_job();
+        delivered
+            .record_outcome(1, RecipientOutcome::Delivered, Some("2.0.0 ok"))
+            .unwrap();
+        assert!(
+            build_dsns(&delivered, 0, policy(), &dsn())
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut pending = failed_job();
+        pending.attempts = 0;
+        pending.recipients[1].outcome = RecipientOutcome::Pending;
+        pending.recipients[1].status = None;
+        assert!(
+            build_dsns(&pending, 0, policy(), &dsn())
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut missing_status = failed_job();
+        missing_status.recipients[1].status = None;
+        let report = String::from_utf8(
+            build_dsns(&missing_status, 0, policy(), &dsn())
+                .unwrap()
+                .remove(0),
+        )
+        .unwrap();
+        assert!(report.contains("Status: 5.0.0\r\n"), "{report}");
+        assert!(
+            report.contains("Diagnostic-Code: smtp; delivery failed\r\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn null_sender_produces_no_report() {
+        let mut job = failed_job();
+        job.sender = "<>".into();
+        assert!(build_dsns(&job, 0, policy(), &dsn()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unrenderable_original_headers_fall_back_to_a_report_without_them() {
+        let mut job = failed_job();
+        job.payload = b"Subject: tab\there\r\n\r\nbody\r\n".to_vec();
+        let reports = build_dsns(&job, 0, policy(), &dsn()).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = String::from_utf8(reports.into_iter().next().unwrap()).unwrap();
+        assert!(!report.contains("text/rfc822-headers"), "{report}");
+        assert!(report.contains("Final-Recipient: rfc822; bob@example.test\r\n"));
+    }
+
+    #[test]
+    fn malformed_original_headers_are_omitted_not_fatal() {
+        let mut job = failed_job();
+        job.payload = b"not a header block".to_vec();
+        let reports = build_dsns(&job, 0, policy(), &dsn()).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = String::from_utf8(reports.into_iter().next().unwrap()).unwrap();
+        assert!(!report.contains("text/rfc822-headers"), "{report}");
+        assert!(report.contains("Final-Recipient: rfc822; bob@example.test\r\n"));
+    }
+
+    #[test]
+    fn enqueue_publishes_pending_dsn_jobs_and_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        let job = failed_job();
+        let first = enqueue_dsns(&spool, &job, 1_700_000_000, policy(), &dsn()).unwrap();
+        assert_eq!(
+            first,
+            DsnSummary {
+                generated: 1,
+                enqueued: 1,
+                duplicates: 0
+            }
+        );
+        let listing = spool.list(10).unwrap();
+        assert_eq!(listing.jobs.len(), 1);
+        let (_, dsn_job) = &listing.jobs[0];
+        assert_eq!(dsn_job.sender, "<>");
+        assert!(
+            build_dsns(dsn_job, u64::MAX, policy(), &dsn())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(dsn_job.recipients[0].address, "sender@example.org");
+        assert_eq!(dsn_job.state(1_700_000_000, policy()), QueueState::Pending);
+        assert!(dsn_job.id.starts_with("dsn-job-1-"));
+
+        let second = enqueue_dsns(&spool, &job, 1_700_000_001, policy(), &dsn()).unwrap();
+        assert_eq!(
+            second,
+            DsnSummary {
+                generated: 1,
+                enqueued: 0,
+                duplicates: 1
+            }
+        );
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+    }
+
+    #[test]
+    fn policy_and_queue_errors_are_reported() {
+        for bad in [
+            DsnPolicy {
+                reporting_mta: String::new(),
+                ..dsn()
+            },
+            DsnPolicy {
+                postmaster: "no-at".into(),
+                ..dsn()
+            },
+            DsnPolicy {
+                max_original_headers: MAX_ORIGINAL_HEADERS + 1,
+                ..dsn()
+            },
+            DsnPolicy {
+                bounce_limits: BounceLimits {
+                    max_message_bytes: 1,
+                    ..BounceLimits::default()
+                },
+                ..dsn()
+            },
+        ] {
+            assert_eq!(bad.validate(), Err(DsnError::InvalidPolicy));
+            assert_eq!(
+                build_dsns(&failed_job(), 0, policy(), &bad),
+                Err(DsnError::InvalidPolicy)
+            );
+        }
+        // The renderer rejects an invalid reporting hostname.
+        let bad_host = DsnPolicy::new("bad host", "postmaster@example.org");
+        assert_eq!(
+            build_dsns(&failed_job(), 0, policy(), &bad_host),
+            Err(DsnError::Render)
+        );
+    }
+}

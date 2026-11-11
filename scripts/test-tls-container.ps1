@@ -4,7 +4,7 @@ param([switch]$SkipBuild, [string]$CodecRuntimeContext)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $dockerContext = 'desktop-linux'
-$testImage = 'mailtron:tls-test'
+$testImage = 'rmail:tls-test'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 
 function Invoke-TestDocker([string[]]$DockerArguments) {
@@ -36,8 +36,8 @@ if (-not $SkipBuild) {
 
 # Resolve the tag once; inspection and both runs use this same immutable image.
 $image = ((Invoke-TestDocker @('image', 'inspect', $testImage)) -join "`n" | ConvertFrom-Json)[0]
-if ($image.Config.Labels.'io.mailtron.local-test' -ne 'workspace' -or $image.Config.User -ne '10001:10001') {
-    throw 'Expected the local, non-root Mailtron workspace test image.'
+if ($image.Config.Labels.'io.rmail.local-test' -ne 'workspace' -or $image.Config.User -ne '10001:10001') {
+    throw 'Expected the local, non-root Rmail workspace test image.'
 }
 if ($image.Config.Volumes -and @($image.Config.Volumes.PSObject.Properties).Count -ne 0) {
     throw 'Test image must not declare volumes.'
@@ -80,7 +80,7 @@ foreach ($artifact in $testArtifacts) {
     $packageDirectory = $artifact.manifest_path.Substring(0, $artifact.manifest_path.LastIndexOf('/'))
     $commands.Add("cd '$packageDirectory'")
     $commands.Add("printf '%s\n' 'Running $($artifact.executable)'")
-    if ($artifact.target.name -eq 'mailtron' -and $artifact.target.kind -contains 'lib') {
+    if ($artifact.target.name -eq 'rmail' -and $artifact.target.kind -contains 'lib') {
         # Every library test still runs once. Isolate the native Body groups
         # so their independent operation deadlines do not share one180s cap.
         $libraryGroups = [Collections.Generic.List[object]]::new()
