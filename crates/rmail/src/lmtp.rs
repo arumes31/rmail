@@ -70,6 +70,8 @@ pub struct Config {
     pub smtp: bool,
     /// SMTP only: offer STARTTLS until TLS is active.
     pub starttls: bool,
+    /// SMTP only: AUTH is offered and accepted only over TLS.
+    pub auth_requires_tls: bool,
 }
 
 impl Config {
@@ -79,6 +81,7 @@ impl Config {
             limits: Limits::default(),
             smtp: false,
             starttls: false,
+            auth_requires_tls: true,
         }
     }
 
@@ -139,6 +142,14 @@ pub enum RcptResult {
     Rejected(Failure),
 }
 
+/// Result of an SMTP AUTH attempt checked by the sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthResult {
+    Accepted,
+    Rejected,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryResult {
     Delivered,
@@ -154,6 +165,19 @@ pub trait RecipientSink {
     /// needs it (for example to forward copies). Default no-op for sinks that
     /// only deliver locally.
     fn set_sender(&mut self, _sender: Option<&str>) {}
+    /// SMTP: whether this sink offers AUTH (submission).
+    fn auth_offered(&self) -> bool {
+        false
+    }
+    /// SMTP: verify one AUTH attempt.
+    fn authenticate(&mut self, _login: &str, _password: &[u8]) -> AuthResult {
+        AuthResult::Unavailable
+    }
+    /// SMTP: accept or refuse `MAIL FROM` (`None` is the null sender) before
+    /// [`Self::set_sender`]; e.g. authentication and sender ownership.
+    fn check_mail(&mut self, _sender: Option<&str>) -> Option<Failure> {
+        None
+    }
     /// SMTP mode: accept the whole transaction with one reply. The default
     /// delivers per recipient and reports the first failure.
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
@@ -299,7 +323,20 @@ pub struct Session<S> {
     helo: String,
     tls: bool,
     starttls_pending: bool,
+    authenticated: bool,
+    auth_step: Option<AuthStep>,
+    auth_failures: u8,
 }
+
+#[derive(Debug)]
+enum AuthStep {
+    Plain,
+    LoginUser,
+    LoginPassword(String),
+}
+
+/// Failed AUTH attempts before the connection is closed.
+const MAX_AUTH_FAILURES: u8 = 3;
 
 impl<S> Session<S>
 where
@@ -322,6 +359,9 @@ where
             helo: String::new(),
             tls: false,
             starttls_pending: false,
+            authenticated: false,
+            auth_step: None,
+            auth_failures: 0,
         })
     }
 
@@ -342,6 +382,8 @@ where
         self.starttls_pending = false;
         self.tls = true;
         self.saw_lhlo = false;
+        self.authenticated = false;
+        self.auth_step = None;
         self.transaction = Transaction::default();
         self.line.clear();
         self.line_cr = false;
@@ -418,6 +460,9 @@ where
             reply(out, 501, "5.5.4", "Command line is not valid UTF-8");
             return;
         };
+        if self.auth_step.is_some() {
+            return self.handle_auth_line(text, out);
+        }
         if text.is_empty() {
             reply(out, 500, "5.5.1", "Command unrecognized");
             return;
@@ -452,6 +497,7 @@ where
                 self.handle_ehlo(rest, verb.eq_ignore_ascii_case("EHLO"), out)
             }
             "STARTTLS" if self.config.smtp => self.handle_starttls(rest, out),
+            "AUTH" if self.config.smtp => self.handle_auth(rest, out),
             "HELO" | "EHLO" => {
                 reply(out, 500, "5.5.1", "This service requires LHLO");
             }
@@ -501,6 +547,9 @@ where
         if self.config.starttls && !self.tls {
             out.extend_from_slice(b"250-STARTTLS\r\n");
         }
+        if self.auth_available() && !self.authenticated {
+            out.extend_from_slice(b"250-AUTH PLAIN LOGIN\r\n");
+        }
         out.extend_from_slice(
             format!("250 SIZE {}\r\n", self.config.limits.max_message_bytes).as_bytes(),
         );
@@ -514,6 +563,123 @@ where
         } else {
             reply(out, 220, "2.0.0", "Ready to start TLS");
             self.starttls_pending = true;
+        }
+    }
+
+    fn auth_available(&self) -> bool {
+        self.sink.auth_offered() && (self.tls || !self.config.auth_requires_tls)
+    }
+
+    fn handle_auth(&mut self, rest: &str, out: &mut Vec<u8>) {
+        if !self.saw_lhlo {
+            return reply(out, 503, "5.5.1", self.greet_first());
+        }
+        if self.authenticated {
+            return reply(out, 503, "5.5.1", "Already authenticated");
+        }
+        if self.transaction.mail_from.is_some() {
+            return reply(out, 503, "5.5.1", "AUTH not permitted during a transaction");
+        }
+        if !self.sink.auth_offered() {
+            return reply(out, 502, "5.5.1", "AUTH not available");
+        }
+        if !self.auth_available() {
+            return reply(
+                out,
+                538,
+                "5.7.11",
+                "Encryption required for requested authentication mechanism",
+            );
+        }
+        let (mechanism, initial) = match rest.split_once(' ') {
+            Some((mechanism, initial)) => (mechanism, Some(initial)),
+            None => (rest, None),
+        };
+        match (mechanism.to_ascii_uppercase().as_str(), initial) {
+            ("PLAIN", Some(initial)) => self.finish_plain(initial, out),
+            ("PLAIN", None) => {
+                self.auth_step = Some(AuthStep::Plain);
+                out.extend_from_slice(b"334 \r\n");
+            }
+            ("LOGIN", None) => {
+                self.auth_step = Some(AuthStep::LoginUser);
+                out.extend_from_slice(b"334 VXNlcm5hbWU6\r\n");
+            }
+            ("LOGIN", Some(user)) => match decode_base64(user) {
+                Some(user) => {
+                    self.auth_step = Some(AuthStep::LoginPassword(user));
+                    out.extend_from_slice(b"334 UGFzc3dvcmQ6\r\n");
+                }
+                None => reply(out, 501, "5.5.2", "Invalid base64 data"),
+            },
+            _ => reply(out, 504, "5.5.4", "Unrecognized authentication mechanism"),
+        }
+    }
+
+    fn handle_auth_line(&mut self, line: &str, out: &mut Vec<u8>) {
+        let step = self.auth_step.take();
+        if line == "*" {
+            return reply(out, 501, "5.0.0", "Authentication cancelled");
+        }
+        match step {
+            Some(AuthStep::Plain) => self.finish_plain(line, out),
+            Some(AuthStep::LoginUser) => match decode_base64(line) {
+                Some(user) => {
+                    self.auth_step = Some(AuthStep::LoginPassword(user));
+                    out.extend_from_slice(b"334 UGFzc3dvcmQ6\r\n");
+                }
+                None => reply(out, 501, "5.5.2", "Invalid base64 data"),
+            },
+            Some(AuthStep::LoginPassword(user)) => {
+                use base64::Engine as _;
+                match base64::engine::general_purpose::STANDARD.decode(line) {
+                    Ok(password) => self.finish_auth(&user, &password, out),
+                    Err(_) => reply(out, 501, "5.5.2", "Invalid base64 data"),
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn finish_plain(&mut self, encoded: &str, out: &mut Vec<u8>) {
+        use base64::Engine as _;
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+            return reply(out, 501, "5.5.2", "Invalid base64 data");
+        };
+        // RFC 4616: authzid NUL authcid NUL password; a differing authzid is refused.
+        let mut parts = decoded.splitn(3, |byte| *byte == 0);
+        let (Some(authzid), Some(login), Some(password)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return reply(out, 501, "5.5.2", "Invalid PLAIN credentials");
+        };
+        let Ok(login) = std::str::from_utf8(login) else {
+            return reply(out, 501, "5.5.2", "Invalid PLAIN credentials");
+        };
+        if !authzid.is_empty() && authzid != login.as_bytes() {
+            return self.auth_failed(out);
+        }
+        let login = login.to_owned();
+        self.finish_auth(&login, password, out);
+    }
+
+    fn finish_auth(&mut self, login: &str, password: &[u8], out: &mut Vec<u8>) {
+        match self.sink.authenticate(login, password) {
+            AuthResult::Accepted => {
+                self.authenticated = true;
+                reply(out, 235, "2.7.0", "Authentication successful");
+            }
+            AuthResult::Rejected => self.auth_failed(out),
+            AuthResult::Unavailable => reply(out, 454, "4.7.0", "Temporary authentication failure"),
+        }
+    }
+
+    fn auth_failed(&mut self, out: &mut Vec<u8>) {
+        self.auth_failures += 1;
+        reply(out, 535, "5.7.8", "Authentication credentials invalid");
+        if self.auth_failures >= MAX_AUTH_FAILURES {
+            reply(out, 421, "4.7.0", "Too many authentication failures");
+            self.closed = true;
         }
     }
 
@@ -544,6 +710,12 @@ where
                 "Message size exceeds fixed maximum message size",
             );
             return;
+        }
+        if let Some(failure) = self
+            .sink
+            .check_mail(Some(parsed.address.as_str()).filter(|a| !a.is_empty()))
+        {
+            return reply(out, failure.code, &failure.status, &failure.text);
         }
         self.transaction.mail_from = Some(parsed.address);
         self.sink.set_sender(self.transaction.mail_from.as_deref());
@@ -753,7 +925,12 @@ where
         let peer = self
             .peer
             .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
-        let with = if self.tls { "ESMTPS" } else { "ESMTP" };
+        let with = match (self.tls, self.authenticated) {
+            (true, true) => "ESMTPSA",
+            (false, true) => "ESMTPA",
+            (true, false) => "ESMTPS",
+            (false, false) => "ESMTP",
+        };
         format!(
             "Received: from {} ([{peer}])\r\n\tby {} (rmail) with {with};\r\n\t{}\r\n",
             sanitize_reply_text(&self.helo),
@@ -861,6 +1038,14 @@ fn parse_path(rest: &str, kind: PathKind) -> Result<ParsedPath, PathError> {
         address: address.to_owned(),
         declared_size,
     })
+}
+
+fn decode_base64(value: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 fn validate_hostname(hostname: &str) -> Result<(), ConfigError> {

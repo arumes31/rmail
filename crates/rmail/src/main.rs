@@ -626,18 +626,6 @@ async fn serve() -> Result<(), String> {
             .await
             .map_err(|_| "loopback health server failed")
         });
-        if let Some(auth) = auth {
-            for (listener, mode) in mail_listeners {
-                services.spawn(rmail::submission::serve_with_input_profile(
-                    listener,
-                    mode,
-                    certificates.clone(),
-                    auth.clone(),
-                    stop.subscribe(),
-                    config.smtp_input,
-                ));
-            }
-        }
         if let Some(listener) = imap_listener {
             services.spawn(rmail::imap::serve(
                 listener,
@@ -783,7 +771,7 @@ async fn serve() -> Result<(), String> {
         let sieve_store = std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from);
         // The MX path delivers through the queue worker's local route, using
         // the same Maildir layers (quota, aliases, Sieve, homes) as LMTP.
-        let local_route = if mx_listener.is_some() {
+        let local_route = if mx_listener.is_some() || !mail_listeners.is_empty() {
             Some(rmail::queue_service::LocalRoute {
                 directory: std::sync::Arc::new(rmail::mx::PgDirectory::new(pool.clone())),
                 delivery: std::sync::Arc::new(rmail::lmtp_server::LocalDelivery::open(
@@ -831,24 +819,59 @@ async fn serve() -> Result<(), String> {
             ),
             (None, None) => None,
         };
-        if let (Some(listener), Some(route), Some(queue)) = (mx_listener, local_route, &queue) {
+        if let (Some(route), Some(queue)) = (local_route, &queue) {
             let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
-                .map_err(|_| "cannot open the MX queue spool".to_string())?;
-            let forwarder =
-                rmail::alias_forward::QueueForwarder::new(spool, queue.config().queue_policy)
-                    .map_err(|_| "invalid MX queue policy".to_string())?;
-            services.spawn(rmail::mx::serve(
-                listener,
-                rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true),
-                rmail::mx::MxServices {
-                    directory: route.directory,
-                    queue: std::sync::Arc::new(forwarder),
-                    wake: queue.wake(),
-                },
-                certificates.clone(),
-                Some(connections.clone()),
-                stop.subscribe(),
-            ));
+                .map_err(|_| "cannot open the SMTP queue spool".to_string())?;
+            let forwarder: std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync> =
+                std::sync::Arc::new(
+                    rmail::alias_forward::QueueForwarder::new(spool, queue.config().queue_policy)
+                        .map_err(|_| "invalid SMTP queue policy".to_string())?,
+                );
+            if let Some(listener) = mx_listener {
+                services.spawn(rmail::mx::serve(
+                    listener,
+                    rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true),
+                    rmail::mx::TlsMode::StartTls,
+                    rmail::mx::MxServices {
+                        directory: route.directory.clone(),
+                        queue: forwarder.clone(),
+                        wake: queue.wake(),
+                    }
+                    .sink_factory(config.mail_hostname.clone()),
+                    rmail::connection_diagnostics::Service::Smtp,
+                    certificates.clone(),
+                    Some(connections.clone()),
+                    stop.subscribe(),
+                ));
+            }
+            if let Some(auth) = auth {
+                for (listener, mode) in mail_listeners {
+                    let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
+                    session.auth_requires_tls = config.auth_require_tls;
+                    let tls_mode = match mode {
+                        rmail::submission::SubmissionMode::ImplicitTls => {
+                            rmail::mx::TlsMode::Implicit
+                        }
+                        rmail::submission::SubmissionMode::StartTls => rmail::mx::TlsMode::StartTls,
+                    };
+                    services.spawn(rmail::mx::serve(
+                        listener,
+                        session,
+                        tls_mode,
+                        rmail::submit::SubmitServices {
+                            auth: auth.clone(),
+                            directory: route.directory.clone(),
+                            queue: forwarder.clone(),
+                            wake: queue.wake(),
+                        }
+                        .sink_factory(),
+                        rmail::connection_diagnostics::Service::Submission,
+                        certificates.clone(),
+                        Some(connections.clone()),
+                        stop.subscribe(),
+                    ));
+                }
+            }
         }
         if let Some(service) = queue {
             services.spawn(service.serve(stop.subscribe()));

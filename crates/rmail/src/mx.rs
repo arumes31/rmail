@@ -49,6 +49,11 @@ impl std::error::Error for LookupError {}
 pub trait RecipientDirectory: Send + Sync {
     fn route(&self, address: &str) -> Result<Route, LookupError>;
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError>;
+    /// Whether `user` may use `sender` as envelope sender because `sender`
+    /// is an alias that redirects to `user`.
+    fn may_send_as(&self, _sender: &str, _user: &str) -> Result<bool, LookupError> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -194,6 +199,20 @@ impl RecipientDirectory for PgDirectory {
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {
         Ok(self.domain(domain)?.is_some_and(|row| !row.disabled))
     }
+
+    fn may_send_as(&self, sender: &str, user: &str) -> Result<bool, LookupError> {
+        let redirect: Option<Option<String>> = self.block(
+            sqlx::query_scalar(
+                "SELECT redirect_to_legacy FROM rmail.identity_sender_aliases \
+                 WHERE lower(address) = lower($1) LIMIT 1",
+            )
+            .bind(sender)
+            .fetch_optional(&self.pool),
+        )?;
+        Ok(redirect
+            .flatten()
+            .is_some_and(|list| list.split(',').any(|t| t.trim().eq_ignore_ascii_case(user))))
+    }
 }
 
 /// Session sink: validates recipients, then publishes one queue job.
@@ -296,28 +315,55 @@ pub struct MxServices {
     pub wake: Arc<Notify>,
 }
 
+impl MxServices {
+    /// One fresh MX sink per connection.
+    pub fn sink_factory(self, hostname: String) -> impl Fn() -> MxSink + Send + Sync + 'static {
+        move || {
+            MxSink::new(
+                self.directory.clone(),
+                self.queue.clone(),
+                self.wake.clone(),
+                hostname.clone(),
+            )
+        }
+    }
+}
+
+/// How a listener starts TLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsMode {
+    /// Cleartext greeting, STARTTLS offered (ports 25 and 587).
+    StartTls,
+    /// TLS handshake before the greeting (port 465).
+    Implicit,
+}
+
 pub const MAX_CONNECTIONS: usize = 128;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Accept MX connections until `stop` fires.
-pub async fn serve(
+/// Accept SMTP connections until `stop` fires; `make_sink` supplies one sink
+/// per connection (MX or authenticated submission).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve<S, F>(
     listener: TcpListener,
     config: Config,
-    services: MxServices,
+    mode: TlsMode,
+    make_sink: F,
+    service: crate::connection_diagnostics::Service,
     tls: watch::Receiver<Arc<rustls::ServerConfig>>,
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
     mut stop: watch::Receiver<bool>,
-) -> Result<(), &'static str> {
+) -> Result<(), &'static str>
+where
+    S: RecipientSink + Send + 'static,
+    F: Fn() -> S + Send + Sync + 'static,
+{
     if !config.smtp {
-        return Err("MX listener requires the SMTP session profile");
+        return Err("SMTP listener requires the SMTP session profile");
     }
-    let probe = MxSink::new(
-        services.directory.clone(),
-        services.queue.clone(),
-        services.wake.clone(),
-        config.hostname.clone(),
-    );
-    Session::new(config.clone(), probe).map_err(|_| "invalid MX session policy")?;
+    Session::new(config.clone(), make_sink()).map_err(|_| "invalid SMTP session policy")?;
+    let make_sink = Arc::new(make_sink);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut sessions = tokio::task::JoinSet::new();
     loop {
@@ -331,7 +377,7 @@ pub async fn serve(
             }
             joined = sessions.join_next(), if !sessions.is_empty() => {
                 if matches!(joined, Some(Err(_))) {
-                    eprintln!("MX session panicked");
+                    eprintln!("SMTP session panicked");
                 }
             }
             accepted = listener.accept() => {
@@ -341,27 +387,24 @@ pub async fn serve(
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     // Bounded: refuse excess clients instead of queueing.
-                    let mut stream = stream;
-                    let _ = stream.write_all(b"421 4.3.2 Too many connections\r\n").await;
+                    if mode == TlsMode::StartTls {
+                        let mut stream = stream;
+                        let _ = stream.write_all(b"421 4.3.2 Too many connections\r\n").await;
+                    }
                     continue;
                 };
                 let config = config.clone();
-                let services = services.clone();
+                let make_sink = make_sink.clone();
                 let tls = tls.borrow().clone();
                 let registry = registry.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
-                    let _tracked = registry.as_ref().and_then(|registry| {
-                        registry.open(crate::connection_diagnostics::Service::Smtp, peer.ip(), false)
-                    });
-                    let sink = MxSink::new(
-                        services.directory,
-                        services.queue,
-                        services.wake,
-                        config.hostname.clone(),
-                    );
-                    let Ok(session) = Session::new(config, sink) else { return };
-                    let _ = handle_connection(stream, session.with_peer(peer.ip()), tls).await;
+                    let tracked = registry
+                        .as_ref()
+                        .and_then(|registry| registry.open(service, peer.ip(), false));
+                    let Ok(session) = Session::new(config, make_sink()) else { return };
+                    let session = session.with_peer(peer.ip());
+                    let _ = handle_connection(stream, session, mode, tls, tracked.as_ref()).await;
                 });
             }
         }
@@ -374,41 +417,64 @@ pub async fn serve(
     Ok(())
 }
 
-async fn handle_connection(
+async fn handle_connection<S: RecipientSink + Send + 'static>(
     mut stream: tokio::net::TcpStream,
-    mut session: Session<MxSink>,
+    mut session: Session<S>,
+    mode: TlsMode,
     tls: Arc<rustls::ServerConfig>,
+    tracked: Option<&crate::connection_registry::TrackedConnection>,
 ) -> Result<(), &'static str> {
     let _ = stream.set_nodelay(true);
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    if mode == TlsMode::Implicit {
+        let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+            .await
+            .map_err(|_| "SMTP TLS handshake timed out")?
+            .map_err(|_| "SMTP TLS handshake failed")?;
+        if let Some(tracked) = tracked {
+            tracked.set_tls(true);
+        }
+        session.tls_started();
+        stream
+            .write_all(&session.greeting())
+            .await
+            .map_err(|_| "SMTP greeting failed")?;
+        run(&mut stream, session).await?;
+        return Ok(());
+    }
     stream
         .write_all(&session.greeting())
         .await
-        .map_err(|_| "MX greeting failed")?;
+        .map_err(|_| "SMTP greeting failed")?;
     session = run(&mut stream, session).await?;
     if !session.starttls_requested() {
         return Ok(());
     }
-    let mut stream = tokio_rustls::TlsAcceptor::from(tls)
-        .accept(stream)
+    let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
         .await
-        .map_err(|_| "MX STARTTLS handshake failed")?;
+        .map_err(|_| "SMTP STARTTLS handshake timed out")?
+        .map_err(|_| "SMTP STARTTLS handshake failed")?;
+    if let Some(tracked) = tracked {
+        tracked.set_tls(true);
+    }
     session.tls_started();
     run(&mut stream, session).await?;
     Ok(())
 }
 
 /// Drive the session until close, EOF, idle timeout or a STARTTLS request.
-async fn run<T: AsyncRead + AsyncWrite + Unpin>(
+async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'static>(
     stream: &mut T,
-    mut session: Session<MxSink>,
-) -> Result<Session<MxSink>, &'static str> {
+    mut session: Session<S>,
+) -> Result<Session<S>, &'static str> {
     let mut buf = [0u8; 8192];
     while !session.is_closed() && !session.starttls_requested() {
         let read = match tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut buf)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(read)) => read,
         };
-        // Directory lookups and queue writes block; move the session there.
+        // Directory lookups, AUTH hashing and queue writes block; move the
+        // session to the blocking pool and back per read.
         let chunk = buf[..read].to_vec();
         let Ok((returned, replies)) = tokio::task::spawn_blocking(move || {
             let replies = session.feed(&chunk);
@@ -419,7 +485,7 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin>(
             let _ = stream
                 .write_all(b"421 4.3.0 Internal error, closing connection\r\n")
                 .await;
-            return Err("MX session worker failed");
+            return Err("SMTP session worker failed");
         };
         session = returned;
         if (!replies.is_empty() && stream.write_all(&replies).await.is_err())
@@ -586,11 +652,14 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             Config::smtp("mx.test", true),
+            TlsMode::StartTls,
             MxServices {
                 directory: Arc::new(Directory),
                 queue: queue.clone(),
                 wake: wake.clone(),
-            },
+            }
+            .sink_factory("mx.test".into()),
+            crate::connection_diagnostics::Service::Smtp,
             tls_rx,
             None,
             stop_rx,

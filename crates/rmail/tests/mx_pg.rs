@@ -6,7 +6,32 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use rmail::alias_forward::{AliasForwarder, ForwardError};
+use rmail::lmtp::{Config, Session};
 use rmail::mx::{PgDirectory, RecipientDirectory, Route};
+use rmail::smtp_auth::{SmtpAuthPolicy, SmtpAuthenticator};
+use rmail::submit::SubmitServices;
+use std::sync::Mutex;
+
+// Public synthetic fixture (password "Rmail-synthetic-login-42").
+const HASH: &str = "$6$RmailTest$A0HFsx5HTY7xieXJ0p3aMY31hsWNK5ERSne/qOtV49iqc6XNG/omJ1r85z8gh/S5wltC15YoffoBdMMv3Ne5N.";
+
+#[derive(Default)]
+struct Queue(Mutex<Vec<(Option<String>, Vec<String>)>>);
+impl AliasForwarder for Queue {
+    fn publish(
+        &self,
+        sender: Option<&str>,
+        recipients: &[String],
+        _message: &[u8],
+    ) -> Result<(), ForwardError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((sender.map(str::to_owned), recipients.to_vec()));
+        Ok(())
+    }
+}
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection};
 
@@ -42,7 +67,7 @@ async fn mx_directory_postgres_contract() {
         &mut owner,
         "INSERT INTO rmail.identity_generations
             (import_id,mapping,projection_version,domain_count,user_count,status)
-         SELECT id,decode('00','hex'),1,4,4,'active'
+         SELECT id,decode('00','hex'),1,4,5,'active'
             FROM rmail.identity_imports WHERE source_key='mx-contract'",
     )
     .await;
@@ -76,7 +101,8 @@ async fn mx_directory_postgres_contract() {
                 (0,'alice@example.test',false,false,'copy@remote.example',false),
                 (1,'redir@example.test',NULL::boolean,true,'a@remote.example,b@remote.example',NULL::boolean),
                 (2,'gone@example.test',true,false,NULL,false),
-                (3,'void@example.test',false,false,NULL,true)
+                (3,'void@example.test',false,false,NULL,true),
+                (4,'sales@example.test',false,true,'bob@example.test, alice@example.test',false)
             ) u(n,address,disabled,redirect_only,redirect,discard)",
     )
     .await;
@@ -87,6 +113,12 @@ async fn mx_directory_postgres_contract() {
             ON i.id=g.import_id WHERE i.source_key='mx-contract')",
     )
     .await;
+
+    sqlx::query("UPDATE rmail.identity_users SET password=$1 WHERE address='alice@example.test'")
+        .bind(HASH)
+        .execute(&mut owner)
+        .await
+        .expect("alice password");
 
     let app_url = std::env::var("RMAIL_TEST_APP_URL").expect("app URL");
     let app = PgPoolOptions::new()
@@ -147,4 +179,54 @@ async fn mx_directory_postgres_contract() {
     assert!(local("EXAMPLE.test").await);
     assert!(!local("off.test").await);
     assert!(!local("remote.example").await);
+
+    // Authenticated submission end to end through the real authenticator.
+    let queue = Arc::new(Queue::default());
+    let make_sink = SubmitServices {
+        auth: SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default()).expect("authenticator"),
+        directory: directory.clone(),
+        queue: queue.clone(),
+        wake: Arc::new(tokio::sync::Notify::new()),
+    }
+    .sink_factory();
+    let transcript = tokio::task::spawn_blocking(move || {
+        use base64::Engine as _;
+        let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
+        let mut session = Session::new(Config::smtp("mx.test", true), make_sink()).unwrap();
+        session.tls_started();
+        let mut feed = |line: String| String::from_utf8(session.feed(line.as_bytes())).unwrap();
+        let mut replies = vec![feed("EHLO client.example\r\n".into())];
+        replies.push(feed(format!(
+            "AUTH PLAIN {}\r\n",
+            b64(b"\0alice@example.test\0wrong")
+        )));
+        replies.push(feed("MAIL FROM:<alice@example.test>\r\n".into()));
+        replies.push(feed(format!(
+            "AUTH PLAIN {}\r\n",
+            b64(b"\0alice@example.test\0Rmail-synthetic-login-42")
+        )));
+        replies.push(feed("MAIL FROM:<bob@example.test>\r\n".into()));
+        replies.push(feed("MAIL FROM:<sales@example.test>\r\n".into()));
+        replies.push(feed("RCPT TO:<Someone@Remote.example>\r\n".into()));
+        replies.push(feed("DATA\r\n".into()));
+        replies.push(feed("Subject: x\r\n\r\nbody\r\n.\r\n".into()));
+        replies
+    })
+    .await
+    .unwrap();
+    let codes: Vec<&str> = transcript[1..].iter().map(|reply| &reply[..3]).collect();
+    assert_eq!(
+        codes,
+        ["535", "530", "235", "553", "250", "250", "354", "250"],
+        "{transcript:?}"
+    );
+    assert!(transcript[0].contains("250-AUTH PLAIN LOGIN"));
+    let jobs = queue.0.lock().unwrap();
+    assert_eq!(
+        *jobs,
+        [(
+            Some("sales@example.test".to_owned()),
+            vec!["someone@remote.example".to_owned()]
+        )]
+    );
 }

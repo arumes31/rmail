@@ -118,6 +118,7 @@ pub mod stats_redis;
 pub mod status_web;
 pub mod submission;
 pub mod submission_relay_limits;
+pub mod submit;
 pub mod syslog;
 pub mod tls_admin;
 pub mod tls_server;
