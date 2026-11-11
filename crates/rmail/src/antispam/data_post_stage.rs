@@ -23,12 +23,9 @@
 
 use std::fmt;
 
-use sqlx::PgPool;
-
 use super::data_post::DataPostDecision;
-use super::quarantine::{QuarantineError, QuarantineJob, QuarantineLimits};
+use super::quarantine::{QuarantineError, QuarantineJob};
 use super::{Disposition, Verdict};
-use crate::queue_payload::PreparedPayload;
 
 /// Fixed header carrying the coarse spam state.
 pub const HEADER_SPAM_STATUS: &str = "X-Rmail-Spam";
@@ -250,36 +247,6 @@ impl QuarantinePublisher for NoQuarantine {
         _decision: &DataPostDecision,
     ) -> Result<QuarantineJob, QuarantineError> {
         Err(QuarantineError::StateConflict)
-    }
-}
-
-/// Publisher bound to one sealed payload and its capability.
-pub struct PgQuarantinePublisher<'pool, 'payload, 'owner> {
-    pool: &'pool PgPool,
-    payload: &'payload PreparedPayload<'owner>,
-    limits: QuarantineLimits,
-}
-
-impl<'pool, 'payload, 'owner> PgQuarantinePublisher<'pool, 'payload, 'owner> {
-    pub fn new(
-        pool: &'pool PgPool,
-        payload: &'payload PreparedPayload<'owner>,
-        limits: QuarantineLimits,
-    ) -> Self {
-        Self {
-            pool,
-            payload,
-            limits,
-        }
-    }
-}
-
-impl QuarantinePublisher for PgQuarantinePublisher<'_, '_, '_> {
-    async fn publish(
-        &mut self,
-        decision: &DataPostDecision,
-    ) -> Result<QuarantineJob, QuarantineError> {
-        super::quarantine::enqueue(self.pool, self.payload, decision, self.limits).await
     }
 }
 

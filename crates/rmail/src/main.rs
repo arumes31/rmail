@@ -306,14 +306,8 @@ async fn serve() -> Result<(), String> {
         // fail startup rather than leave a partially running mail/status service.
         let mut mail_listeners = Vec::new();
         for (address, mode) in [
-            (
-                config.submission_bind,
-                rmail::submission::SubmissionMode::StartTls,
-            ),
-            (
-                config.smtps_bind,
-                rmail::submission::SubmissionMode::ImplicitTls,
-            ),
+            (config.submission_bind, rmail::mx::TlsMode::StartTls),
+            (config.smtps_bind, rmail::mx::TlsMode::Implicit),
         ] {
             if let Some(address) = address {
                 let listener = tokio::net::TcpListener::bind(address)
@@ -888,16 +882,10 @@ async fn serve() -> Result<(), String> {
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;
-                    let tls_mode = match mode {
-                        rmail::submission::SubmissionMode::ImplicitTls => {
-                            rmail::mx::TlsMode::Implicit
-                        }
-                        rmail::submission::SubmissionMode::StartTls => rmail::mx::TlsMode::StartTls,
-                    };
                     services.spawn(rmail::mx::serve(
                         listener,
                         session,
-                        tls_mode,
+                        mode,
                         rmail::submit::SubmitServices {
                             auth: auth.clone(),
                             directory: route.directory.clone(),

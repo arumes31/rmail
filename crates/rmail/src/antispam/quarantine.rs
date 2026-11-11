@@ -1,9 +1,8 @@
 //! Durable quarantine jobs over sealed, unpublished payload preparations.
 //!
-//! The module publishes no message and applies no header. [`enqueue`] binds a
-//! [`crate::antispam::data_post::DataPostDecision`] to an already sealed
-//! [`PreparedPayload`] under its capability; [`status`], [`release`] and
-//! [`delete`] later operate on that job with the same capability. The app role
+//! The module publishes no message and applies no header. Jobs are created by
+//! `rmail.antispam_quarantine_enqueue` for a sealed payload; [`status`],
+//! [`release`] and [`delete`] operate on a job under its capability. The app role
 //! has no direct table access: every operation goes through a SQL service
 //! function that checks the capability, the sealed state and the job state.
 //!
@@ -21,7 +20,6 @@ use tokio::time::{Instant, timeout_at};
 
 use super::data_post::DataPostDecision;
 use super::{Disposition, Verdict};
-use crate::queue_payload::PreparedPayload;
 
 /// Shortest accepted retention window.
 pub const MIN_RETENTION: Duration = Duration::from_secs(60);
@@ -209,41 +207,6 @@ impl std::fmt::Display for QuarantineError {
 }
 
 impl std::error::Error for QuarantineError {}
-
-/// Enqueue or idempotently re-read one durable quarantine job.
-///
-/// The payload must already be sealed. The same preparation with identical
-/// digest, reason and flag returns the existing job even if it is already
-/// released or deleted; any differing field is rejected by the database.
-pub async fn enqueue(
-    pool: &PgPool,
-    payload: &PreparedPayload<'_>,
-    decision: &DataPostDecision,
-    limits: QuarantineLimits,
-) -> Result<QuarantineJob, QuarantineError> {
-    limits.validate()?;
-    let publication = QuarantinePublication::from_decision(
-        payload.preparation_id(),
-        payload.summary().sha256,
-        decision,
-    )?;
-    let retention =
-        i32::try_from(limits.retention.as_secs()).map_err(|_| QuarantineError::InvalidLimits)?;
-    let row = run(
-        limits,
-        sqlx::query("SELECT * FROM rmail.antispam_quarantine_enqueue($1,$2,$3,$4,$5,$6,$7)")
-            .bind(publication.preparation_id)
-            .bind(&payload.capability()[..])
-            .bind(&publication.payload_sha256[..])
-            .bind(&publication.snapshot_digest[..])
-            .bind(publication.reason.as_str())
-            .bind(publication.flagged)
-            .bind(retention)
-            .fetch_one(pool),
-    )
-    .await?;
-    decode_job(&row)
-}
 
 /// Read one job under its capability. Read-only and valid after release or
 /// deletion; an expired pending job still reports `pending` until maintenance

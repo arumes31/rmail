@@ -5,13 +5,9 @@ use super::{CredentialOrigin, CredentialSource, GrantIdentity, SmtpAuthGrant, Sm
 use crate::{
     envelope_address::{EnvelopeAddress, EnvelopeProfile, parse_envelope},
     sender_normalization::{javascript_lowercase, punycode_to_ascii},
-    submission::{AuthenticatedSubmissionOrigin, SubmissionStamp},
 };
 use sqlx::{Connection, PgConnection, Row, ValueRef, postgres::PgRow};
-use std::{
-    future::Future,
-    sync::{Arc, Weak},
-};
+use std::{future::Future, sync::Arc};
 use tokio::time::{Instant, timeout_at};
 
 #[derive(Clone, Copy, Debug)]
@@ -121,15 +117,13 @@ pub struct RecipientPlan {
 
 enum PlanContext {
     Observed,
-    Submission(Weak<SubmissionStamp>),
     Mx,
 }
 
-/// Relay derives from a real observation or the actual acknowledged AUTH
-/// origin, or the MX receive context. Callers cannot supply an independent permission boolean.
+/// Relay derives from a real observation or the MX receive context. Callers
+/// cannot supply an independent permission boolean.
 enum RecipientContext<'a> {
     Observed(&'a SmtpAuthGrant),
-    Submission(&'a AuthenticatedSubmissionOrigin),
     // shortcut: MX context is unfinished WIP (no constructor, grant-less plan
     // and generation-0 lookups unimplemented); finish before wiring a caller.
     #[allow(dead_code)]
@@ -141,7 +135,6 @@ impl RecipientContext<'_> {
     fn grant(&self) -> Option<&SmtpAuthGrant> {
         match self {
             Self::Observed(grant) => Some(grant),
-            Self::Submission(origin) => Some(origin.grant()),
             Self::Mx { .. } => None,
         }
     }
@@ -149,7 +142,6 @@ impl RecipientContext<'_> {
     fn is_live(&self) -> bool {
         match self {
             Self::Observed(_) => true,
-            Self::Submission(origin) => origin.is_live(),
             Self::Mx { .. } => true,
         }
     }
@@ -165,7 +157,6 @@ impl RecipientContext<'_> {
     fn relay(&self, state: &Snapshot) -> bool {
         match self {
             Self::Observed(_) => state.relay,
-            Self::Submission(_) => true,
             Self::Mx { relay_allowed } => *relay_allowed,
         }
     }
@@ -173,22 +164,15 @@ impl RecipientContext<'_> {
     fn plan_context(&self) -> PlanContext {
         match self {
             Self::Observed(_) => PlanContext::Observed,
-            Self::Submission(origin) => PlanContext::Submission(origin.stamp()),
             Self::Mx { .. } => PlanContext::Mx,
         }
     }
 
     fn matches_plan(&self, plan: &PlanContext) -> bool {
-        match (self, plan) {
-            (Self::Observed(_), PlanContext::Observed) => true,
-            (Self::Submission(origin), PlanContext::Submission(stamp)) => {
-                origin.is_live()
-                    && Weak::ptr_eq(stamp, &origin.stamp())
-                    && stamp.upgrade().is_some_and(|stamp| stamp.is_live())
-            }
-            (Self::Mx { .. }, PlanContext::Mx) => true,
-            _ => false,
-        }
+        matches!(
+            (self, plan),
+            (Self::Observed(_), PlanContext::Observed) | (Self::Mx { .. }, PlanContext::Mx)
+        )
     }
 }
 impl RecipientPlan {
@@ -936,25 +920,6 @@ impl SmtpAuthenticator {
         .await
     }
 
-    /// Actual Submission AUTH origin, not a caller-selected relay setting.
-    /// The selected grant, issuer and all policy/routing checks remain real.
-    pub(crate) async fn inspect_submission_recipient(
-        &self,
-        origin: &AuthenticatedSubmissionOrigin,
-        input: &EnvelopeAddress,
-        input_profile: EnvelopeProfile,
-        limits: RecipientLimits,
-    ) -> Result<RecipientResolution, RecipientError> {
-        self.inspect_recipient_in_context_after_snapshot(
-            RecipientContext::Submission(origin),
-            input,
-            input_profile,
-            limits,
-            std::future::ready(()),
-        )
-        .await
-    }
-
     /// Private deterministic interleaving seam. Production supplies Ready(());
     /// tests can commit a real writer between the snapshot and graph reads.
     pub(super) async fn inspect_recipient_after_snapshot<F: Future<Output = ()> + Send>(
@@ -1068,24 +1033,12 @@ impl SmtpAuthenticator {
     /// routing epoch together. It does not hold writer locks and cannot make a
     /// later queue commit atomic. Connection/transport owner checks remain
     /// mandatory before an observation can be consumed by an acceptance path.
-    /// Submission-origin plans require the separate origin-bound observation.
     pub async fn recipient_plan_is_current(
         &self,
         grant: &SmtpAuthGrant,
         plan: &RecipientPlan,
     ) -> Result<bool, RecipientError> {
         self.recipient_plan_is_current_in_context(RecipientContext::Observed(grant), plan)
-            .await
-    }
-
-    /// Fresh observation for the exact acknowledged Submission incarnation.
-    /// This still provides no writer fence or atomic publication authority.
-    pub(crate) async fn submission_recipient_plan_is_current(
-        &self,
-        origin: &AuthenticatedSubmissionOrigin,
-        plan: &RecipientPlan,
-    ) -> Result<bool, RecipientError> {
-        self.recipient_plan_is_current_in_context(RecipientContext::Submission(origin), plan)
             .await
     }
 

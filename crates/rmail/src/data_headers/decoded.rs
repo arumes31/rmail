@@ -256,24 +256,6 @@ impl DecodedDataHeaderCollector {
             .observe(line, mime_count, self.session.raw_headers())?;
         self.apply_step(step).await
     }
-    pub(crate) async fn observe_declared_transaction_line(
-        &mut self,
-        line: &[u8],
-    ) -> Result<LineDisposition, DecodedDataError> {
-        let step = self.core.observe_reference(line)?;
-        self.apply_step(step).await
-    }
-    pub(crate) async fn finish_declared_transaction_headers(
-        &mut self,
-    ) -> Result<(), DecodedDataError> {
-        match self.core.finish_reference()? {
-            Some(kind) => self.parse(kind).await,
-            None => {
-                self.core.finish_no_parse();
-                Ok(())
-            }
-        }
-    }
     pub async fn finish_reference_headers(&mut self) -> Result<(), DecodedDataError> {
         match self.core.finish()? {
             Some(kind) => self.parse(kind).await,

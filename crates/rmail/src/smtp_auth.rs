@@ -2,8 +2,6 @@
 mod recipient;
 #[cfg(test)]
 mod recipient_race_tests;
-mod sender;
-mod submission_domain;
 mod submission_limits;
 mod submission_limits_service;
 use crate::password_verify::{PasswordError, prepare_sha512};
@@ -12,7 +10,6 @@ pub use recipient::{
     RecipientError, RecipientLimits, RecipientPlan, RecipientRejection, RecipientResolution,
     RecipientTarget, RecipientTargetKind,
 };
-pub use sender::{SenderPreflight, SenderPreflightError, SenderPreflightOutcome};
 use sqlx::{ConnectOptions, Connection, PgConnection, Row, postgres::PgConnectOptions};
 use std::{
     future::Future,
@@ -24,8 +21,6 @@ use std::{
 };
 pub(crate) use submission_limits::SubmissionLimitError;
 pub(crate) use submission_limits_service::SubmissionLimitDecision;
-#[cfg(test)]
-pub(crate) use submission_limits_service::SubmissionLimitVerdict;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
@@ -1119,7 +1114,6 @@ mod tests {
             .await
             .unwrap()
             .expect("synthetic baseline grant");
-        super::sender::tests::policy_change_contract(&auth, &mut owner, &existing).await;
         let (request, release) = paused_grant(&auth).await;
         assert!(matches!(
             auth.authenticate_grant("race@example.invalid", RACE_PASSWORD)

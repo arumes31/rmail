@@ -1,11 +1,8 @@
 //! Full cumulative Header.parse decoding with a concrete codec backend.
 //! Header structure and completion are Rust-owned. Completion does not grant
 //! sender, relay, MIME, message-stream or durable queue acceptance.
-mod body_codec;
 mod budget;
-pub(crate) use body_codec::{BodyCodecLimits, BodyCodecs, CharsetBranch, EncodedCharset};
 mod codec;
-pub(crate) use codec::VerifiedNodeRuntime;
 mod encode;
 mod mutations;
 pub use mutations::{HeaderMutationOutcome, HeaderPlacement};
@@ -101,12 +98,6 @@ pub struct HeaderDecodeFactory {
     codec: codec::CodecFactory,
 }
 impl HeaderDecodeFactory {
-    pub(crate) fn body_codecs(
-        &self,
-        limits: BodyCodecLimits,
-    ) -> Result<BodyCodecs, HeaderDecodeError> {
-        BodyCodecs::new(self.codec.clone(), limits)
-    }
     pub async fn new() -> Result<Self, HeaderDecodeError> {
         Ok(Self {
             codec: codec::CodecFactory::new().await?,
@@ -204,12 +195,6 @@ impl HeaderCompletion<'_> {
 }
 
 impl HeaderDecodeSession {
-    pub(crate) fn body_resource_usage(&self) -> (u64, u32) {
-        (
-            self.limits.work_units - self.budget.remaining(),
-            self.budget.codec_calls(),
-        )
-    }
     pub async fn new(limits: HeaderDecodeLimits) -> Result<Self, HeaderDecodeError> {
         limits.validate()?;
         HeaderDecodeFactory::new().await?.session(limits).await

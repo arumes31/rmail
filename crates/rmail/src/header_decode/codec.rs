@@ -1,6 +1,5 @@
 //! Concrete, pinned codec process. This module makes no header decisions.
 use super::HeaderDecodeError;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -24,58 +23,6 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER: &[u8] = include_bytes!("../../../../codec/worker.cjs");
 const COMPONENTS: &[u8] = include_bytes!("../../../../codec/components.json");
 static PROCESS_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-
-/// Verified runtime identity for separate primitive workers. This grants no
-/// Header/Body or SMTP completion and does not change the codec protocol.
-pub(crate) struct VerifiedNodeRuntime {
-    root: std::path::PathBuf,
-    epoch: String,
-}
-
-impl VerifiedNodeRuntime {
-    pub(crate) fn verify() -> Result<Self, HeaderDecodeError> {
-        Self::verify_at(Path::new(ROOT))
-    }
-
-    fn verify_at(root: &Path) -> Result<Self, HeaderDecodeError> {
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err(HeaderDecodeError::UnsupportedProfile);
-        }
-        verify_component_files(root)?;
-        Ok(Self {
-            root: root.to_path_buf(),
-            epoch: digest(COMPONENTS),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn verify_test_root(root: &Path) -> Result<Self, HeaderDecodeError> {
-        Self::verify_at(root)
-    }
-
-    pub(crate) fn epoch(&self) -> &str {
-        &self.epoch
-    }
-
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub(crate) fn command(&self) -> Command {
-        let runtime = self.root.join("runtime");
-        let mut command = Command::new(runtime.join("ld-linux-x86-64.so.2"));
-        command
-            .arg("--library-path")
-            .arg(&runtime)
-            .arg(runtime.join("node"))
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        command
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct CodecFactory {
@@ -295,109 +242,6 @@ async fn close_worker(state: &mut WorkerState) -> Result<(), HeaderDecodeError> 
 }
 
 impl CodecLease<'_> {
-    pub(super) fn begin_body(&mut self) -> Result<(), HeaderDecodeError> {
-        if self.state.busy || self.state.body_batch || !self.state.healthy || self.state.closed {
-            return Err(HeaderDecodeError::CodecUnavailable);
-        }
-        self.state.body_batch = true;
-        Ok(())
-    }
-
-    pub(super) fn finish_body(&mut self) {
-        self.state.body_batch = false;
-    }
-
-    pub(super) async fn body_exchange<O: Serialize, R: DeserializeOwned>(
-        &mut self,
-        operation: &O,
-        timeout: Duration,
-    ) -> Result<(u32, R), HeaderDecodeError> {
-        const BODY_FRAME: usize = 65_536;
-        if self.state.busy || !self.state.body_batch || !self.state.healthy || self.state.closed {
-            return Err(HeaderDecodeError::CodecUnavailable);
-        }
-        if timeout.is_zero() {
-            return Err(HeaderDecodeError::CodecTimeout);
-        }
-        let mut closing = self.closing.clone();
-        if *closing.borrow() {
-            return Err(HeaderDecodeError::CodecUnavailable);
-        }
-        let id = self
-            .state
-            .sequence
-            .checked_add(1)
-            .ok_or(HeaderDecodeError::LimitExceeded)?;
-        #[derive(Serialize)]
-        struct BodyRequest<'a, O> {
-            v: u8,
-            id: u32,
-            epoch: &'a str,
-            #[serde(flatten)]
-            operation: &'a O,
-        }
-        let request = BodyRequest {
-            v: 1,
-            id,
-            epoch: self.epoch,
-            operation,
-        };
-        let mut writer = CappedWriter(Vec::with_capacity(BODY_FRAME));
-        serde_json::to_writer(&mut writer, &request)
-            .map_err(|_| HeaderDecodeError::LimitExceeded)?;
-        if writer.0.len() > BODY_FRAME {
-            return Err(HeaderDecodeError::LimitExceeded);
-        }
-        self.state.busy = true;
-        let result = tokio::time::timeout(timeout, async {
-            tokio::select! {
-                biased;
-                _ = closing.changed() => Err(HeaderDecodeError::CodecUnavailable),
-                result = async {
-                    write_frame(&mut self.state.stdin, &writer.0).await?;
-                    let bytes = read_frame(&mut self.state.stdout, BODY_FRAME).await?;
-                    serde_json::from_slice::<R>(&bytes).map_err(decode_error)
-                } => result,
-            }
-        })
-        .await
-        .map_err(|_| HeaderDecodeError::CodecTimeout)
-        .and_then(|result| result);
-        match result {
-            Ok(reply) => {
-                self.state.sequence = id;
-                self.state.busy = false;
-                Ok((id, reply))
-            }
-            Err(error) => {
-                self.state.healthy = false;
-                Err(error)
-            }
-        }
-    }
-
-    pub(super) async fn charset_with_branch(
-        &mut self,
-        bytes: &[u8],
-        charset: &[u16],
-        timeout: Duration,
-    ) -> Result<(Vec<u16>, super::body_codec::CharsetBranch), HeaderDecodeError> {
-        use super::body_codec::CharsetBranch;
-        match self
-            .exchange(Operation::CharsetDecode { bytes, charset }, timeout)
-            .await?
-        {
-            Reply::Charset(reply) => Ok((
-                reply.units,
-                match reply.branch {
-                    Branch::Lite => CharsetBranch::Lite,
-                    Branch::Native => CharsetBranch::Native,
-                    Branch::Utf8Fallback => CharsetBranch::Utf8Fallback,
-                },
-            )),
-            _ => Err(HeaderDecodeError::CodecProtocol),
-        }
-    }
     pub(super) async fn charset(
         &mut self,
         bytes: &[u8],
