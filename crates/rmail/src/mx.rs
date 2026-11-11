@@ -1,0 +1,688 @@
+//! Inbound SMTP (MX, port 25): unauthenticated, local recipients only.
+//!
+//! Recipients resolve against the active PostgreSQL identity generation
+//! (mailboxes, redirects, discard, catch-all, forward domains). An accepted
+//! message is published to the durable queue before the final `250`, so a
+//! failing Maildir never loses mail; the queue worker delivers local targets
+//! through [`crate::lmtp_server::LocalDelivery`] and remote redirect targets
+//! over outbound SMTP.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sqlx::{PgPool, Row};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, Semaphore, watch};
+
+use crate::alias_forward::AliasForwarder;
+use crate::lmtp::{Config, DeliveryResult, Failure, RcptResult, RecipientSink, Session};
+
+/// Most redirect targets one recipient may expand to.
+const MAX_TARGETS: usize = 100;
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Where one envelope recipient goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// Final addresses (local mailboxes and/or remote redirect targets).
+    Deliver(Vec<String>),
+    /// Accepted and dropped (`discard` mailboxes).
+    Discard,
+    Rejected(Failure),
+}
+
+/// The directory could not answer (database down or timed out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookupError;
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("recipient directory unavailable")
+    }
+}
+
+impl std::error::Error for LookupError {}
+
+/// Blocking recipient directory; callers run it on the blocking pool.
+pub trait RecipientDirectory: Send + Sync {
+    fn route(&self, address: &str) -> Result<Route, LookupError>;
+    fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError>;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomainRow {
+    pub disabled: bool,
+    pub forward_domain: Option<String>,
+    pub catch_all: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserRow {
+    pub address: String,
+    pub disabled: bool,
+    pub redirect_only: bool,
+    pub redirect_to: Option<String>,
+    pub discard: bool,
+}
+
+/// Pure routing decision over the looked-up rows.
+pub fn route_from(address: &str, domain: Option<&DomainRow>, user: Option<&UserRow>) -> Route {
+    let Some(domain) = domain else {
+        return Route::Rejected(Failure::permanent("5.7.1", "Relay access denied"));
+    };
+    if domain.disabled {
+        return Route::Rejected(Failure::permanent("5.1.2", "Domain is disabled"));
+    }
+    if let Some(user) = user {
+        if user.disabled {
+            return Route::Rejected(Failure::permanent("5.2.1", "Mailbox is disabled"));
+        }
+        if user.discard {
+            return Route::Discard;
+        }
+        // Doctrine simple_array: comma-separated, unquoted.
+        let mut targets: Vec<String> = user
+            .redirect_to
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|target| target.contains('@'))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if !user.redirect_only {
+            targets.insert(0, user.address.to_ascii_lowercase());
+        }
+        targets.dedup();
+        if targets.is_empty() || targets.len() > MAX_TARGETS {
+            return Route::Rejected(Failure::permanent("5.1.1", "No such user here"));
+        }
+        return Route::Deliver(targets);
+    }
+    let local = address.rsplit_once('@').map_or(address, |(local, _)| local);
+    if let Some(forward) = domain.forward_domain.as_deref().filter(|d| !d.is_empty()) {
+        return Route::Deliver(vec![format!("{local}@{forward}").to_ascii_lowercase()]);
+    }
+    if let Some(catch_all) = domain.catch_all.as_deref().filter(|a| a.contains('@')) {
+        return Route::Deliver(vec![catch_all.to_ascii_lowercase()]);
+    }
+    Route::Rejected(Failure::permanent("5.1.1", "No such user here"))
+}
+
+/// Directory over the `rmail_app`-readable identity views.
+pub struct PgDirectory {
+    pool: PgPool,
+    runtime: tokio::runtime::Handle,
+}
+
+impl PgDirectory {
+    /// Must be called inside the Tokio runtime that later serves lookups.
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    fn block<T>(
+        &self,
+        query: impl Future<Output = Result<T, sqlx::Error>>,
+    ) -> Result<T, LookupError> {
+        self.runtime
+            .block_on(tokio::time::timeout(LOOKUP_TIMEOUT, query))
+            .map_err(|_| LookupError)?
+            .map_err(|_| LookupError)
+    }
+
+    fn domain(&self, domain: &str) -> Result<Option<DomainRow>, LookupError> {
+        let row = self.block(
+            sqlx::query(
+                "SELECT disabled, forward, forward_domain, domain_bin, domain_bin_address \
+                 FROM rmail.identity_recipient_domains WHERE lower(name) = lower($1) LIMIT 1",
+            )
+            .bind(domain.trim_end_matches('.'))
+            .fetch_optional(&self.pool),
+        )?;
+        Ok(row.map(|row| DomainRow {
+            disabled: row.get::<Option<bool>, _>("disabled").unwrap_or(false),
+            forward_domain: row
+                .get::<Option<bool>, _>("forward")
+                .unwrap_or(false)
+                .then(|| row.get::<Option<String>, _>("forward_domain"))
+                .flatten(),
+            catch_all: row
+                .get::<Option<bool>, _>("domain_bin")
+                .unwrap_or(false)
+                .then(|| row.get::<Option<String>, _>("domain_bin_address"))
+                .flatten(),
+        }))
+    }
+}
+
+impl RecipientDirectory for PgDirectory {
+    fn route(&self, address: &str) -> Result<Route, LookupError> {
+        let Some((_, domain)) = address.rsplit_once('@') else {
+            return Ok(Route::Rejected(Failure::permanent(
+                "5.1.3",
+                "Bad recipient address",
+            )));
+        };
+        let domain = self.domain(domain)?;
+        if domain.is_none() {
+            return Ok(route_from(address, None, None));
+        }
+        let user = self.block(
+            sqlx::query(
+                "SELECT address, disabled, redirect_only, redirect_to_legacy, discard \
+                 FROM rmail.identity_recipient_users WHERE lower(address) = lower($1) LIMIT 1",
+            )
+            .bind(address)
+            .fetch_optional(&self.pool),
+        )?;
+        let user = user.map(|row| UserRow {
+            address: row.get("address"),
+            disabled: row.get::<Option<bool>, _>("disabled").unwrap_or(false),
+            redirect_only: row.get::<Option<bool>, _>("redirect_only").unwrap_or(false),
+            redirect_to: row.get("redirect_to_legacy"),
+            discard: row.get::<Option<bool>, _>("discard").unwrap_or(false),
+        });
+        Ok(route_from(address, domain.as_ref(), user.as_ref()))
+    }
+
+    fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {
+        Ok(self.domain(domain)?.is_some_and(|row| !row.disabled))
+    }
+}
+
+/// Session sink: validates recipients, then publishes one queue job.
+pub struct MxSink {
+    directory: Arc<dyn RecipientDirectory>,
+    queue: Arc<dyn AliasForwarder + Send + Sync>,
+    wake: Arc<Notify>,
+    hostname: String,
+    sender: Option<String>,
+    routes: HashMap<String, Vec<String>>,
+}
+
+impl MxSink {
+    pub fn new(
+        directory: Arc<dyn RecipientDirectory>,
+        queue: Arc<dyn AliasForwarder + Send + Sync>,
+        wake: Arc<Notify>,
+        hostname: impl Into<String>,
+    ) -> Self {
+        Self {
+            directory,
+            queue,
+            wake,
+            hostname: hostname.into(),
+            sender: None,
+            routes: HashMap::new(),
+        }
+    }
+}
+
+impl RecipientSink for MxSink {
+    fn rcpt(&mut self, address: &str) -> RcptResult {
+        // RFC 5321 4.5.1: the bare postmaster mailbox must be accepted.
+        let lookup = if address.eq_ignore_ascii_case("postmaster") {
+            format!("postmaster@{}", self.hostname)
+        } else {
+            address.to_owned()
+        };
+        let targets = match self.directory.route(&lookup) {
+            Ok(Route::Deliver(targets)) => targets,
+            Ok(Route::Discard) => Vec::new(),
+            Ok(Route::Rejected(failure)) => return RcptResult::Rejected(failure),
+            Err(LookupError) => {
+                return RcptResult::Rejected(Failure::temporary(
+                    "4.3.0",
+                    "Recipient lookup unavailable",
+                ));
+            }
+        };
+        self.routes.insert(address.to_ascii_lowercase(), targets);
+        RcptResult::Accepted
+    }
+
+    fn deliver(&mut self, _address: &str, _message: &[u8]) -> DeliveryResult {
+        // SMTP mode only uses `accept`.
+        DeliveryResult::Failed(Failure::temporary(
+            "4.3.0",
+            "Per-recipient delivery unsupported",
+        ))
+    }
+
+    fn set_sender(&mut self, sender: Option<&str>) {
+        self.sender = sender.filter(|s| !s.is_empty()).map(str::to_owned);
+        self.routes.clear();
+    }
+
+    fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        let mut targets: Vec<String> = Vec::new();
+        for recipient in recipients {
+            for target in self
+                .routes
+                .get(&recipient.to_ascii_lowercase())
+                .into_iter()
+                .flatten()
+            {
+                if !targets.contains(target) {
+                    targets.push(target.clone());
+                }
+            }
+        }
+        if targets.is_empty() {
+            return DeliveryResult::Delivered;
+        }
+        if self
+            .queue
+            .publish(self.sender.as_deref(), &targets, message)
+            .is_err()
+        {
+            return DeliveryResult::Failed(Failure::temporary("4.3.0", "Queue unavailable"));
+        }
+        self.wake.notify_one();
+        DeliveryResult::Delivered
+    }
+}
+
+#[derive(Clone)]
+pub struct MxServices {
+    pub directory: Arc<dyn RecipientDirectory>,
+    pub queue: Arc<dyn AliasForwarder + Send + Sync>,
+    pub wake: Arc<Notify>,
+}
+
+pub const MAX_CONNECTIONS: usize = 128;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Accept MX connections until `stop` fires.
+pub async fn serve(
+    listener: TcpListener,
+    config: Config,
+    services: MxServices,
+    tls: watch::Receiver<Arc<rustls::ServerConfig>>,
+    registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    if !config.smtp {
+        return Err("MX listener requires the SMTP session profile");
+    }
+    let probe = MxSink::new(
+        services.directory.clone(),
+        services.queue.clone(),
+        services.wake.clone(),
+        config.hostname.clone(),
+    );
+    Session::new(config.clone(), probe).map_err(|_| "invalid MX session policy")?;
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut sessions = tokio::task::JoinSet::new();
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() { break; }
+            }
+            joined = sessions.join_next(), if !sessions.is_empty() => {
+                if matches!(joined, Some(Err(_))) {
+                    eprintln!("MX session panicked");
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    // Bounded: refuse excess clients instead of queueing.
+                    let mut stream = stream;
+                    let _ = stream.write_all(b"421 4.3.2 Too many connections\r\n").await;
+                    continue;
+                };
+                let config = config.clone();
+                let services = services.clone();
+                let tls = tls.borrow().clone();
+                let registry = registry.clone();
+                sessions.spawn(async move {
+                    let _permit = permit;
+                    let _tracked = registry.as_ref().and_then(|registry| {
+                        registry.open(crate::connection_diagnostics::Service::Smtp, peer.ip(), false)
+                    });
+                    let sink = MxSink::new(
+                        services.directory,
+                        services.queue,
+                        services.wake,
+                        config.hostname.clone(),
+                    );
+                    let Ok(session) = Session::new(config, sink) else { return };
+                    let _ = handle_connection(stream, session.with_peer(peer.ip()), tls).await;
+                });
+            }
+        }
+    }
+    sessions.abort_all();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while sessions.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
+
+async fn handle_connection(
+    mut stream: tokio::net::TcpStream,
+    mut session: Session<MxSink>,
+    tls: Arc<rustls::ServerConfig>,
+) -> Result<(), &'static str> {
+    let _ = stream.set_nodelay(true);
+    stream
+        .write_all(&session.greeting())
+        .await
+        .map_err(|_| "MX greeting failed")?;
+    session = run(&mut stream, session).await?;
+    if !session.starttls_requested() {
+        return Ok(());
+    }
+    let mut stream = tokio_rustls::TlsAcceptor::from(tls)
+        .accept(stream)
+        .await
+        .map_err(|_| "MX STARTTLS handshake failed")?;
+    session.tls_started();
+    run(&mut stream, session).await?;
+    Ok(())
+}
+
+/// Drive the session until close, EOF, idle timeout or a STARTTLS request.
+async fn run<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut T,
+    mut session: Session<MxSink>,
+) -> Result<Session<MxSink>, &'static str> {
+    let mut buf = [0u8; 8192];
+    while !session.is_closed() && !session.starttls_requested() {
+        let read = match tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(read)) => read,
+        };
+        // Directory lookups and queue writes block; move the session there.
+        let chunk = buf[..read].to_vec();
+        let Ok((returned, replies)) = tokio::task::spawn_blocking(move || {
+            let replies = session.feed(&chunk);
+            (session, replies)
+        })
+        .await
+        else {
+            let _ = stream
+                .write_all(b"421 4.3.0 Internal error, closing connection\r\n")
+                .await;
+            return Err("MX session worker failed");
+        };
+        session = returned;
+        if (!replies.is_empty() && stream.write_all(&replies).await.is_err())
+            || stream.flush().await.is_err()
+        {
+            break;
+        }
+    }
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct Directory;
+    impl RecipientDirectory for Directory {
+        fn route(&self, address: &str) -> Result<Route, LookupError> {
+            // Like the PostgreSQL directory: case-insensitive.
+            let address = address.to_ascii_lowercase();
+            Ok(match address.as_str() {
+                "alice@example.test" | "postmaster@mx.test" => {
+                    Route::Deliver(vec![address.clone()])
+                }
+                "list@example.test" => Route::Deliver(vec![
+                    "alice@example.test".into(),
+                    "bob@remote.example".into(),
+                ]),
+                "void@example.test" => Route::Discard,
+                "down@example.test" => return Err(LookupError),
+                _ => Route::Rejected(Failure::permanent("5.1.1", "No such user here")),
+            })
+        }
+        fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {
+            Ok(domain == "example.test")
+        }
+    }
+
+    type Published = (Option<String>, Vec<String>, Vec<u8>);
+
+    #[derive(Default)]
+    struct Queue(Mutex<Vec<Published>>);
+    impl AliasForwarder for Queue {
+        fn publish(
+            &self,
+            sender: Option<&str>,
+            recipients: &[String],
+            message: &[u8],
+        ) -> Result<(), crate::alias_forward::ForwardError> {
+            self.0.lock().unwrap().push((
+                sender.map(str::to_owned),
+                recipients.to_vec(),
+                message.to_vec(),
+            ));
+            Ok(())
+        }
+    }
+
+    fn session(queue: Arc<Queue>, starttls: bool) -> Session<MxSink> {
+        let sink = MxSink::new(
+            Arc::new(Directory),
+            queue,
+            Arc::new(Notify::new()),
+            "mx.test",
+        );
+        Session::new(Config::smtp("mx.test", starttls), sink)
+            .unwrap()
+            .with_peer("192.0.2.7".parse().unwrap())
+    }
+
+    fn text(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn accepts_local_mail_into_one_queue_job_with_a_received_header() {
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue.clone(), true);
+        assert_eq!(text(s.greeting()), "220 mx.test ESMTP ready\r\n");
+        let ehlo = text(s.feed(b"EHLO client.example\r\n"));
+        assert!(ehlo.contains("250-STARTTLS\r\n") && ehlo.ends_with("250 SIZE 10485760\r\n"));
+        assert!(text(s.feed(b"MAIL FROM:<x@sender.example>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<list@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<Alice@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<void@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<nobody@example.test>\r\n")).starts_with("550 5.1.1"));
+        assert!(text(s.feed(b"RCPT TO:<down@example.test>\r\n")).starts_with("451 4.3.0"));
+        assert!(text(s.feed(b"DATA\r\n")).starts_with("354"));
+        let done = text(s.feed(b"Subject: hi\r\n\r\n..dot\r\n.\r\n"));
+        assert_eq!(done, "250 2.0.0 Ok: queued\r\n");
+        let jobs = queue.0.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        let (sender, targets, message) = &jobs[0];
+        assert_eq!(sender.as_deref(), Some("x@sender.example"));
+        // Deduplicated across recipients; the discard mailbox adds nothing.
+        assert_eq!(targets, &["alice@example.test", "bob@remote.example"]);
+        let message = String::from_utf8(message.clone()).unwrap();
+        assert!(message.starts_with(
+            "Received: from client.example ([192.0.2.7])\r\n\tby mx.test (rmail) with ESMTP;"
+        ));
+        assert!(message.ends_with("Subject: hi\r\n\r\n.dot\r\n"));
+    }
+
+    #[test]
+    fn starttls_discards_pipelined_input_and_resets_the_session() {
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue, true);
+        s.feed(b"EHLO client.example\r\n");
+        let reply = text(s.feed(b"STARTTLS\r\nMAIL FROM:<x@y.example>\r\n"));
+        assert_eq!(reply, "220 2.0.0 Ready to start TLS\r\n");
+        assert!(s.starttls_requested());
+        s.tls_started();
+        assert!(text(s.feed(b"MAIL FROM:<x@y.example>\r\n")).starts_with("503 "));
+        let ehlo = text(s.feed(b"EHLO client.example\r\n"));
+        assert!(!ehlo.contains("STARTTLS"));
+        assert!(text(s.feed(b"STARTTLS\r\n")).starts_with("454 "));
+    }
+
+    #[test]
+    fn null_sender_bare_postmaster_and_lmtp_verbs() {
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue.clone(), false);
+        assert!(text(s.feed(b"LHLO x\r\n")).starts_with("500 "));
+        assert!(!text(s.feed(b"EHLO client.example\r\n")).contains("STARTTLS"));
+        assert!(text(s.feed(b"MAIL FROM:<>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<postmaster>\r\n")).starts_with("250 "));
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"x\r\n.\r\n")).starts_with("250 "));
+        let jobs = queue.0.lock().unwrap();
+        assert_eq!(jobs[0].0, None);
+        assert_eq!(jobs[0].1, ["postmaster@mx.test"]);
+    }
+
+    fn test_tls() -> Arc<rustls::ServerConfig> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["mx.test".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn listener_accepts_mail_over_tcp_and_wakes_the_queue() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queue = Arc::new(Queue::default());
+        let wake = Arc::new(Notify::new());
+        let (_tls_tx, tls_rx) = watch::channel(test_tls());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let server = tokio::spawn(serve(
+            listener,
+            Config::smtp("mx.test", true),
+            MxServices {
+                directory: Arc::new(Directory),
+                queue: queue.clone(),
+                wake: wake.clone(),
+            },
+            tls_rx,
+            None,
+            stop_rx,
+        ));
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut transcript = String::new();
+        let mut buf = [0u8; 1024];
+        for command in [
+            &b""[..],
+            b"EHLO c.example\r\n",
+            b"MAIL FROM:<a@b.example>\r\nRCPT TO:<alice@example.test>\r\nDATA\r\n",
+            b"hello\r\n.\r\nQUIT\r\n",
+        ] {
+            client.write_all(command).await.unwrap();
+            let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            transcript.push_str(std::str::from_utf8(&buf[..read]).unwrap());
+        }
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .unwrap();
+        assert!(
+            transcript.starts_with("220 mx.test ESMTP ready\r\n"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("250 2.0.0 Ok: queued\r\n"),
+            "{transcript}"
+        );
+        assert_eq!(queue.0.lock().unwrap().len(), 1);
+        stop_tx.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn routing_covers_mailboxes_redirects_and_domain_fallbacks() {
+        let domain = DomainRow::default();
+        let user = |redirect_only, redirect: Option<&str>| UserRow {
+            address: "Box@example.test".into(),
+            redirect_only,
+            redirect_to: redirect.map(str::to_owned),
+            ..UserRow::default()
+        };
+        assert_eq!(
+            route_from("box@example.test", Some(&domain), Some(&user(false, None))),
+            Route::Deliver(vec!["box@example.test".into()])
+        );
+        assert_eq!(
+            route_from(
+                "box@example.test",
+                Some(&domain),
+                Some(&user(true, Some("a@x.example, b@y.example,junk")))
+            ),
+            Route::Deliver(vec!["a@x.example".into(), "b@y.example".into()])
+        );
+        assert!(matches!(
+            route_from("box@example.test", Some(&domain), Some(&user(true, None))),
+            Route::Rejected(_)
+        ));
+        let disabled = UserRow {
+            disabled: true,
+            ..user(false, None)
+        };
+        assert!(matches!(
+            route_from("box@example.test", Some(&domain), Some(&disabled)),
+            Route::Rejected(f) if f.status == "5.2.1"
+        ));
+        assert!(matches!(
+            route_from("x@other.example", None, None),
+            Route::Rejected(f) if f.status == "5.7.1"
+        ));
+        let forward = DomainRow {
+            forward_domain: Some("new.example".into()),
+            ..DomainRow::default()
+        };
+        assert_eq!(
+            route_from("Who@example.test", Some(&forward), None),
+            Route::Deliver(vec!["who@new.example".into()])
+        );
+        let bin = DomainRow {
+            catch_all: Some("bin@example.test".into()),
+            ..DomainRow::default()
+        };
+        assert_eq!(
+            route_from("who@example.test", Some(&bin), None),
+            Route::Deliver(vec!["bin@example.test".into()])
+        );
+        assert!(matches!(
+            route_from("who@example.test", Some(&domain), None),
+            Route::Rejected(f) if f.status == "5.1.1"
+        ));
+    }
+}

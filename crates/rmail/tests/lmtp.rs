@@ -13,6 +13,7 @@ fn session_with(users: &[&str], limits: Limits) -> Session<InMemorySink> {
         Config {
             hostname: "mx.test".to_owned(),
             limits,
+            ..Config::new("mx.test")
         },
         sink(users),
     )
@@ -38,6 +39,7 @@ fn invalid_configuration_is_rejected() {
             Config {
                 hostname: String::new(),
                 limits: Limits::default(),
+                ..Config::new("mx.test")
             },
             sink(&[]),
         ),
@@ -51,6 +53,7 @@ fn invalid_configuration_is_rejected() {
                     max_recipients: 0,
                     ..Limits::default()
                 },
+                ..Config::new("mx.test")
             },
             sink(&[]),
         ),

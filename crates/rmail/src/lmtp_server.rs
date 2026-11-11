@@ -258,7 +258,9 @@ async fn handle_connection(
     let _tracked = registry.as_ref().and_then(|registry| {
         registry.open(crate::connection_diagnostics::Service::Lmtp, peer, false)
     });
-    let sink = delivery.sink().map_err(|_| "LMTP Maildir sink unavailable")?;
+    let sink = delivery
+        .sink()
+        .map_err(|_| "LMTP Maildir sink unavailable")?;
     let session = Session::new(config, sink).map_err(|_| "LMTP session creation failed")?;
     let mut session = match stats.as_ref() {
         Some(stats) => session.with_stats(stats.clone()),

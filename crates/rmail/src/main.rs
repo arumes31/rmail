@@ -292,10 +292,6 @@ async fn serve() -> Result<(), String> {
         let mut mail_listeners = Vec::new();
         for (address, mode) in [
             (
-                config.smtp_bind,
-                rmail::submission::SubmissionMode::StartTls,
-            ),
-            (
                 config.submission_bind,
                 rmail::submission::SubmissionMode::StartTls,
             ),
@@ -311,6 +307,15 @@ async fn serve() -> Result<(), String> {
                 mail_listeners.push((listener, mode));
             }
         }
+        // Port 25 is the inbound MX path (local recipients, accept-then-queue).
+        let mx_listener = match config.smtp_bind {
+            Some(address) => Some(
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "cannot bind SMTP (MX) listener")?,
+            ),
+            None => None,
+        };
         let imap_listener = if let Some(address) = config.imap_bind {
             Some(
                 tokio::net::TcpListener::bind(address)
@@ -776,6 +781,23 @@ async fn serve() -> Result<(), String> {
         };
         let home = home_delivery.clone();
         let sieve_store = std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from);
+        // The MX path delivers through the queue worker's local route, using
+        // the same Maildir layers (quota, aliases, Sieve, homes) as LMTP.
+        let local_route = if mx_listener.is_some() {
+            Some(rmail::queue_service::LocalRoute {
+                directory: std::sync::Arc::new(rmail::mx::PgDirectory::new(pool.clone())),
+                delivery: std::sync::Arc::new(rmail::lmtp_server::LocalDelivery::open(
+                    layout.mail.clone(),
+                    quota_store.clone(),
+                    alias_store.clone(),
+                    alias_forwarder.clone(),
+                    sieve_store.clone(),
+                    home.clone(),
+                )?),
+            })
+        } else {
+            None
+        };
         if let Some(listener) = lmtp_listener {
             services.spawn(rmail::lmtp_server::serve(
                 listener,
@@ -792,10 +814,43 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             ));
         }
-        if let Some(service) =
+        let outbound =
             rmail::queue_service::QueueService::from_env(&layout.queue, &config.mail_hostname)
-                .map_err(|_| "invalid outbound queue configuration".to_string())?
-        {
+                .map_err(|_| "invalid outbound queue configuration".to_string())?;
+        let queue = match (outbound, local_route.clone()) {
+            (Some(service), Some(route)) => Some(service.with_local(route)),
+            (Some(service), None) => Some(service),
+            (None, Some(route)) => Some(
+                rmail::queue_service::QueueService::local_only(
+                    rmail::queue_spool::QueueSpool::create(&layout.queue)
+                        .map_err(|_| "cannot open the queue spool".to_string())?,
+                    rmail::queue_service::QueueServiceConfig::local(&config.mail_hostname),
+                    route,
+                )
+                .map_err(|_| "invalid local queue configuration".to_string())?,
+            ),
+            (None, None) => None,
+        };
+        if let (Some(listener), Some(route), Some(queue)) = (mx_listener, local_route, &queue) {
+            let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
+                .map_err(|_| "cannot open the MX queue spool".to_string())?;
+            let forwarder =
+                rmail::alias_forward::QueueForwarder::new(spool, queue.config().queue_policy)
+                    .map_err(|_| "invalid MX queue policy".to_string())?;
+            services.spawn(rmail::mx::serve(
+                listener,
+                rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true),
+                rmail::mx::MxServices {
+                    directory: route.directory,
+                    queue: std::sync::Arc::new(forwarder),
+                    wake: queue.wake(),
+                },
+                certificates.clone(),
+                Some(connections.clone()),
+                stop.subscribe(),
+            ));
+        }
+        if let Some(service) = queue {
             services.spawn(service.serve(stop.subscribe()));
         }
         eprintln!(

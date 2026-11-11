@@ -69,6 +69,7 @@ pub mod migration;
 pub mod mime_body;
 pub mod monitoring_snapshot;
 pub mod monitoring_thresholds;
+pub mod mx;
 pub mod ops_checks;
 pub mod outbound;
 pub mod outbound_smtp;

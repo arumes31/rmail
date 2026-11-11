@@ -724,9 +724,15 @@ where
             return reply(out, 550, "5.5.2", "Message content contains bare CR or LF");
         }
         let mut message = self.received_header().into_bytes();
-        if data.too_large || message.len() + data.message.len() > self.config.limits.max_message_bytes
+        if data.too_large
+            || message.len() + data.message.len() > self.config.limits.max_message_bytes
         {
-            return reply(out, 552, "5.3.4", "Message size exceeds fixed maximum message size");
+            return reply(
+                out,
+                552,
+                "5.3.4",
+                "Message size exceeds fixed maximum message size",
+            );
         }
         if data.line_too_long {
             return reply(out, 550, "5.5.2", "Message line too long");

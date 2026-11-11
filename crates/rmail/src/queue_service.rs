@@ -27,14 +27,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::dns::{DnsResolver, ResolverConfig, UdpTcpResolver};
+use crate::lmtp::{DeliveryResult, RecipientSink};
+use crate::lmtp_server::LocalDelivery;
+use crate::mx::RecipientDirectory;
 use crate::outbound::{OutboundLimits, TlsPolicy};
 use crate::outbound_smtp::{PoolPolicy, SmtpClient, SmtpClientLimits};
 use crate::queue_dsn::DsnPolicy;
-use crate::queue_spool::{QueuePolicy, QueueSpool};
-use crate::queue_worker::{CycleSummary, WorkerError, WorkerLimits, deliver_via_smtp, run_cycle};
+use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientOutcome};
+use crate::queue_worker::{
+    CycleSummary, RecipientResult, WorkerError, WorkerLimits, deliver_via_smtp, run_cycle,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueServiceConfig {
@@ -47,6 +52,20 @@ pub struct QueueServiceConfig {
 }
 
 impl QueueServiceConfig {
+    /// Defaults for a local-delivery-only queue (no outbound SMTP settings).
+    pub fn local(hostname: &str) -> Self {
+        Self {
+            poll_interval: Duration::from_secs(30),
+            queue_policy: QueuePolicy::default(),
+            worker_limits: WorkerLimits {
+                max_jobs_per_cycle: 32,
+            },
+            outbound_limits: OutboundLimits::default(),
+            tls: TlsPolicy::Opportunistic,
+            dsn: Some(DsnPolicy::new(hostname, format!("postmaster@{hostname}"))),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ServiceConfigError> {
         if self.poll_interval < Duration::from_secs(1)
             || self.poll_interval > Duration::from_secs(3_600)
@@ -70,10 +89,70 @@ impl QueueServiceConfig {
     }
 }
 
-pub struct QueueService {
-    spool: QueueSpool,
+/// Recipients in a local domain go to the Maildir instead of outbound SMTP.
+#[derive(Clone)]
+pub struct LocalRoute {
+    pub directory: Arc<dyn RecipientDirectory>,
+    pub delivery: Arc<LocalDelivery>,
+}
+
+impl LocalRoute {
+    /// Blocking: deliver the local recipients among `pending`; returns their
+    /// results and the indexes that must go out over SMTP.
+    fn deliver(&self, job: &QueueJob, pending: &[usize]) -> (Vec<RecipientResult>, Vec<usize>) {
+        let mut results = Vec::new();
+        let mut remote = Vec::new();
+        let mut sink = self.delivery.sink().ok();
+        if let Some(sink) = sink.as_mut() {
+            sink.set_sender(Some(job.sender.as_str()).filter(|sender| *sender != "<>"));
+        }
+        for &index in pending {
+            let address = &job.recipients[index].address;
+            let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
+            let deferred = |status: &str| RecipientResult {
+                index,
+                outcome: RecipientOutcome::Deferred,
+                status: Some(status.to_owned()),
+            };
+            match self.directory.is_local_domain(domain) {
+                Ok(false) => remote.push(index),
+                Err(_) => results.push(deferred("4.3.0 recipient directory unavailable")),
+                Ok(true) => match sink.as_mut() {
+                    None => results.push(deferred("4.3.0 local delivery unavailable")),
+                    Some(sink) => results.push(match sink.deliver(address, &job.payload) {
+                        DeliveryResult::Delivered => RecipientResult {
+                            index,
+                            outcome: RecipientOutcome::Delivered,
+                            status: Some("2.0.0 delivered".to_owned()),
+                        },
+                        DeliveryResult::Failed(failure) => RecipientResult {
+                            index,
+                            outcome: if failure.code / 100 == 4 {
+                                RecipientOutcome::Deferred
+                            } else {
+                                RecipientOutcome::Failed
+                            },
+                            status: Some(format!("{} {}", failure.status, failure.text)),
+                        },
+                    }),
+                },
+            }
+        }
+        (results, remote)
+    }
+}
+
+#[derive(Clone)]
+struct Outbound {
     resolver: Arc<dyn DnsResolver>,
     client: SmtpClient,
+}
+
+pub struct QueueService {
+    spool: QueueSpool,
+    outbound: Option<Outbound>,
+    local: Option<LocalRoute>,
+    wake: Arc<Notify>,
     config: QueueServiceConfig,
 }
 
@@ -87,10 +166,38 @@ impl QueueService {
         config.validate()?;
         Ok(Self {
             spool,
-            resolver,
-            client,
+            outbound: Some(Outbound { resolver, client }),
+            local: None,
+            wake: Arc::new(Notify::new()),
             config,
         })
+    }
+
+    /// Local delivery only: remote recipients stay deferred until outbound
+    /// SMTP is configured (and expire through the normal queue policy).
+    pub fn local_only(
+        spool: QueueSpool,
+        config: QueueServiceConfig,
+        local: LocalRoute,
+    ) -> Result<Self, ServiceConfigError> {
+        config.validate()?;
+        Ok(Self {
+            spool,
+            outbound: None,
+            local: Some(local),
+            wake: Arc::new(Notify::new()),
+            config,
+        })
+    }
+
+    pub fn with_local(mut self, local: LocalRoute) -> Self {
+        self.local = Some(local);
+        self
+    }
+
+    /// Notify to run a cycle now instead of waiting for the poll interval.
+    pub fn wake(&self) -> Arc<Notify> {
+        self.wake.clone()
     }
 
     /// Build from the environment; returns `None` unless
@@ -197,8 +304,12 @@ impl QueueService {
         .map_err(|_| ServiceConfigError::Dns)?;
         Ok(Some(Self {
             spool,
-            resolver: Arc::new(resolver),
-            client,
+            outbound: Some(Outbound {
+                resolver: Arc::new(resolver),
+                client,
+            }),
+            local: None,
+            wake: Arc::new(Notify::new()),
             config,
         }))
     }
@@ -212,13 +323,16 @@ impl QueueService {
     }
 
     pub async fn idle_connections(&self) -> usize {
-        self.client.idle_connections().await
+        match &self.outbound {
+            Some(outbound) => outbound.client.idle_connections().await,
+            None => 0,
+        }
     }
 
     /// One worker cycle with an explicit timestamp (deterministic for tests).
     pub async fn run_once(&self, now: u64) -> Result<CycleSummary, WorkerError> {
-        let client = self.client.clone();
-        let resolver = self.resolver.clone();
+        let outbound = self.outbound.clone();
+        let local = self.local.clone();
         let outbound_limits = self.config.outbound_limits;
         let tls = self.config.tls;
         run_cycle(
@@ -229,14 +343,9 @@ impl QueueService {
             self.config.dsn.as_ref(),
             move |job| {
                 let job = job.clone();
-                let client = client.clone();
-                let resolver = resolver.clone();
-                async move {
-                    Ok(
-                        deliver_via_smtp(&client, resolver.as_ref(), &job, outbound_limits, tls)
-                            .await,
-                    )
-                }
+                let outbound = outbound.clone();
+                let local = local.clone();
+                async move { Ok(deliver_split(job, local, outbound, outbound_limits, tls).await) }
             },
         )
         .await
@@ -275,10 +384,83 @@ impl QueueService {
                     }
                 }
                 _ = tokio::time::sleep(self.config.poll_interval) => {}
+                _ = self.wake.notified() => {}
             }
         }
         Ok(())
     }
+}
+
+/// Deliver only the still-pending recipients (a retry never re-sends to one
+/// already delivered): local domains to the Maildir, the rest over SMTP.
+async fn deliver_split(
+    job: QueueJob,
+    local: Option<LocalRoute>,
+    outbound: Option<Outbound>,
+    limits: OutboundLimits,
+    tls: TlsPolicy,
+) -> Vec<RecipientResult> {
+    let pending: Vec<usize> = job
+        .recipients
+        .iter()
+        .enumerate()
+        .filter(|(_, recipient)| recipient.outcome != RecipientOutcome::Delivered)
+        .map(|(index, _)| index)
+        .collect();
+    let deferred = |index: usize, status: &str| RecipientResult {
+        index,
+        outcome: RecipientOutcome::Deferred,
+        status: Some(status.to_owned()),
+    };
+    let job = Arc::new(job);
+    let (mut results, remote) = match local {
+        Some(route) => {
+            let (blocking_job, indexes) = (job.clone(), pending.clone());
+            match tokio::task::spawn_blocking(move || route.deliver(&blocking_job, &indexes)).await
+            {
+                Ok(split) => split,
+                Err(_) => (
+                    pending
+                        .iter()
+                        .map(|&index| deferred(index, "4.3.0 local delivery failed"))
+                        .collect(),
+                    Vec::new(),
+                ),
+            }
+        }
+        None => (Vec::new(), pending),
+    };
+    if remote.is_empty() {
+        return results;
+    }
+    let Some(outbound) = outbound else {
+        results.extend(
+            remote
+                .iter()
+                .map(|&index| deferred(index, "4.4.1 outbound delivery is disabled")),
+        );
+        return results;
+    };
+    let mut subset = (*job).clone();
+    subset.recipients = remote
+        .iter()
+        .map(|&index| job.recipients[index].clone())
+        .collect();
+    for result in deliver_via_smtp(
+        &outbound.client,
+        outbound.resolver.as_ref(),
+        &subset,
+        limits,
+        tls,
+    )
+    .await
+    {
+        results.push(RecipientResult {
+            index: remote[result.index],
+            ..result
+        });
+    }
+    results
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,6 +671,91 @@ mod tests {
         let summary = service.run_once(1).await.unwrap();
         assert_eq!(summary.attempted, 0);
         assert_eq!(summary.delivered, 0);
+    }
+
+    struct LocalDomain;
+    impl RecipientDirectory for LocalDomain {
+        fn route(&self, _address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
+            Err(crate::mx::LookupError)
+        }
+        fn is_local_domain(&self, domain: &str) -> Result<bool, crate::mx::LookupError> {
+            Ok(domain == "local.test")
+        }
+    }
+
+    fn delivered_files(root: &Path) -> usize {
+        let mut count = 0;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.parent().is_some_and(|p| p.ends_with("new")) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn local_route_delivers_to_maildir_and_never_resends_delivered_recipients() {
+        let root = tempfile::tempdir().unwrap();
+        let mail = root.path().join("mail");
+        std::fs::create_dir(&mail).unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        let mut job = QueueJob::new(
+            "job-local",
+            "sender@example.org",
+            vec![
+                RecipientState::new("bob@local.test").unwrap(),
+                RecipientState::new("alice@example.test").unwrap(),
+                RecipientState::new("done@example.test").unwrap(),
+            ],
+            b"Subject: x
+
+body
+"
+            .to_vec(),
+            0,
+            QueuePolicy::default(),
+        )
+        .unwrap();
+        // Delivered in an earlier attempt; the fake server would now reject it.
+        job.record_outcome(2, RecipientOutcome::Delivered, None)
+            .unwrap();
+        spool.publish(&job).unwrap();
+        let server = spawn_smtp(&["alice@example.test"]);
+        let local = LocalRoute {
+            directory: Arc::new(LocalDomain),
+            delivery: Arc::new(
+                LocalDelivery::open(mail.clone(), None, None, None, None, None).unwrap(),
+            ),
+        };
+        let service =
+            QueueService::new(spool, Arc::new(resolver()), client(server.port()), config())
+                .unwrap()
+                .with_local(local.clone());
+        let summary = service.run_once(0).await.unwrap();
+        assert_eq!((summary.attempted, summary.delivered), (1, 1));
+        assert!(service.spool().load("job-local").is_err());
+        assert_eq!(delivered_files(&mail), 1);
+
+        // Without outbound SMTP, remote recipients wait instead of failing.
+        let spool = QueueSpool::create(root.path().join("queue2")).unwrap();
+        let mut remote = job.clone();
+        remote.id = "job-remote".into();
+        remote.recipients.truncate(2);
+        remote.recipients[0].outcome = RecipientOutcome::Pending;
+        spool.publish(&remote).unwrap();
+        let service = QueueService::local_only(spool, config(), local).unwrap();
+        let summary = service.run_once(0).await.unwrap();
+        assert_eq!((summary.delivered, summary.deferred), (0, 1));
+        let saved = service.spool().load("job-remote").unwrap();
+        assert_eq!(saved.recipients[0].outcome, RecipientOutcome::Delivered);
+        assert_eq!(saved.recipients[1].outcome, RecipientOutcome::Deferred);
+        assert_eq!(delivered_files(&mail), 2);
     }
 
     #[tokio::test]
