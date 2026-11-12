@@ -456,7 +456,39 @@ async fn serve() -> Result<(), String> {
             quarantine_store.clone(),
             stop.subscribe(),
         ));
+        // Quarantine digests to local mailboxes (QUARANTINE_DIGEST_HOURS).
+        if let Some(interval) =
+            rmail::user_quarantine::digest_interval(|key| std::env::var(key).ok())?
+        {
+            services.spawn(rmail::user_quarantine::digest_loop(
+                quarantine_store.clone(),
+                std::sync::Arc::new(rmail::mx::PgDirectory::new(pool.clone())),
+                std::sync::Arc::new(
+                    rmail::alias_forward::QueueForwarder::new(
+                        rmail::queue_spool::QueueSpool::create(&layout.queue)
+                            .map_err(|_| "cannot open the queue spool for digests")?,
+                        rmail::queue_spool::QueuePolicy::default(),
+                    )
+                    .map_err(|_| "invalid digest queue policy")?,
+                ),
+                config.mail_hostname.clone(),
+                interval,
+                stop.subscribe(),
+            ));
+        }
         let mut router = rmail::http_router(pool.clone(), http_settings.clone());
+        // End-user quarantine page API (mailbox sign-in).
+        router = router.merge(
+            std::sync::Arc::new(rmail::user_quarantine::UserQuarantineState::new(
+                quarantine_store.clone(),
+                rmail::smtp_auth::SmtpAuthenticator::new(
+                    &config.database_url,
+                    rmail::smtp_auth::SmtpAuthPolicy::default(),
+                )
+                .map_err(|_| "invalid quarantine sign-in configuration")?,
+            ))
+            .router(),
+        );
         let acme = match config.acme.clone() {
             Some(acme) => {
                 let http_bind = acme.http_bind;

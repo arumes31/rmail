@@ -120,6 +120,7 @@ pub mod tls_admin;
 pub mod tls_server;
 pub mod uribl;
 pub mod user_mailbox;
+pub mod user_quarantine;
 pub mod web_ui;
 pub mod webauthn_bridge;
 pub mod webauthn_projection;

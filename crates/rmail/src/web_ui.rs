@@ -18,6 +18,8 @@ use axum::{
 
 const WEB_HTML: &str = include_str!("../../../web/mail/index.html");
 const ADM_HTML: &str = include_str!("../../../web/adm/index.html");
+const QUARANTINE_HTML: &str = include_str!("../../../web/quarantine/index.html");
+const QUARANTINE_JS: &str = include_str!("../../../web/quarantine/quarantine.js");
 const BASE_CSS: &str = include_str!("../../../web/shared/base.css");
 const ICONS_CSS: &str = include_str!("../../../web/shared/icons.css");
 const WEB_CSS: &str = include_str!("../../../web/mail/web.css");
@@ -45,6 +47,8 @@ where
         .route("/web/", get(web_page))
         .route("/adm", get(adm_page))
         .route("/adm/", get(adm_page))
+        .route("/quarantine", get(quarantine_page))
+        .route("/quarantine/", get(quarantine_page))
         .route("/webmail", get(webmail_redirect))
         .route("/webmail/", get(webmail_redirect))
         .route("/admin", get(admin_redirect))
@@ -58,6 +62,10 @@ async fn web_page() -> Response {
 
 async fn adm_page() -> Response {
     html_response(ADM_HTML, "no-cache")
+}
+
+async fn quarantine_page() -> Response {
+    html_response(QUARANTINE_HTML, "no-cache")
 }
 
 async fn webmail_redirect() -> Response {
@@ -97,6 +105,11 @@ async fn asset(Path(path): Path<String>) -> Response {
         ),
         "adm.js" => static_body(
             ADM_JS.as_bytes(),
+            "text/javascript; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "quarantine.js" => static_body(
+            QUARANTINE_JS.as_bytes(),
             "text/javascript; charset=utf-8",
             "public, max-age=3600",
         ),

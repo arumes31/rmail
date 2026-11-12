@@ -1040,3 +1040,27 @@
   display: flex;
   gap: 8px;
 }
+
+/* End-user quarantine page (/quarantine/) */
+.quarantine-page {
+  max-width: 960px;
+  margin: 32px auto;
+  padding: 0 16px;
+}
+
+.quarantine-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.quarantine-table th,
+.quarantine-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--mt-border, #e1dfdd);
+  text-align: left;
+}
+
+.quarantine-table td .mt-btn + .mt-btn {
+  margin-left: 6px;
+}

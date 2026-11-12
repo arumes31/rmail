@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Quarantine - Rmail</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230072c6'/%3E%3Cpath d='M3 5h10v6H3z' fill='white'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/assets/base.css" />
+    <link rel="stylesheet" href="/assets/icons.css" />
+    <link rel="stylesheet" href="/assets/adm.css" />
+  </head>
+  <body class="adm">
+    <main class="quarantine-page">
+      <h1>Quarantine</h1>
+      <p id="q-intro">Messages addressed to you that were held as suspected spam. Sign in with your mailbox address and password.</p>
+
+      <form class="adm-form" id="q-login">
+        <div class="adm-field">
+          <label class="adm-field__label" for="q-address">Mailbox address</label>
+          <div class="adm-field__control"><input class="mt-input" id="q-address" type="email" autocomplete="username" required /></div>
+        </div>
+        <div class="adm-field">
+          <label class="adm-field__label" for="q-password">Password</label>
+          <div class="adm-field__control"><input class="mt-input" id="q-password" type="password" autocomplete="current-password" required /></div>
+        </div>
+        <div class="adm-form__actions"><button class="mt-btn mt-btn--primary" type="submit">Sign in</button></div>
+      </form>
+
+      <section id="q-list" hidden>
+        <div class="adm-form__actions">
+          <span id="q-who"></span>
+          <button class="mt-btn" type="button" id="q-refresh">Refresh</button>
+          <button class="mt-btn" type="button" id="q-logout">Sign out</button>
+        </div>
+        <table class="quarantine-table">
+          <thead>
+            <tr><th>Held</th><th>From</th><th>Subject</th><th>Score</th><th><span class="mt-visually-hidden">Actions</span></th></tr>
+          </thead>
+          <tbody id="q-rows"></tbody>
+        </table>
+        <p id="q-empty" hidden>Nothing is held for you.</p>
+      </section>
+    </main>
+    <div class="mt-toast-host" id="q-toast" aria-live="polite"></div>
+    <script src="/assets/quarantine.js" defer></script>
+  </body>
+</html>
