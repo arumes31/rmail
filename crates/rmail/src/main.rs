@@ -605,6 +605,10 @@ async fn serve() -> Result<(), String> {
                     pool.clone(),
                     dkim_authorizer.clone(),
                     layout.mail.clone(),
+                    home_delivery
+                        .as_ref()
+                        .map(|home| home.roots.clone())
+                        .unwrap_or_default(),
                 ))
                 .router(),
             );

@@ -76,20 +76,24 @@ pub struct MailboxAdminState {
     pool: PgPool,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     mail_root: std::path::PathBuf,
+    home_roots: Vec<std::path::PathBuf>,
 }
 
 impl MailboxAdminState {
     /// `mail_root` is the Maildir root (`/data/mail`); deleted mailboxes are
-    /// archived beside it under `deleted-mail/`.
+    /// archived beside it under `deleted-mail/`. `home_roots` are the allowed
+    /// `HOME_OVERRIDE_ROOTS` (empty when home overrides are off).
     pub fn new(
         pool: PgPool,
         authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
         mail_root: std::path::PathBuf,
+        home_roots: Vec<std::path::PathBuf>,
     ) -> Self {
         Self {
             pool,
             authorizer,
             mail_root,
+            home_roots,
         }
     }
 
@@ -302,19 +306,26 @@ async fn delete_mailbox(
 ) -> Response {
     authorize!(state, headers);
     let address = address.to_ascii_lowercase();
-    match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_mailbox_delete($1)")
-        .bind(&address)
-        .fetch_one(&state.pool)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
-        Err(error) => return db_error(error),
-    }
+    let home =
+        match sqlx::query_scalar::<_, Option<String>>("SELECT rmail.admin_mailbox_delete($1)")
+            .bind(&address)
+            .fetch_one(&state.pool)
+            .await
+        {
+            Ok(Some(home)) => home,
+            Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+            Err(error) => return db_error(error),
+        };
     // The row is gone, so nothing delivers here any more; move the stored
     // mail away so a later mailbox with the same address starts empty.
     let root = state.mail_root.clone();
-    match tokio::task::spawn_blocking(move || archive_maildir(&root, &address)).await {
+    let home_roots = state.home_roots.clone();
+    let archived = tokio::task::spawn_blocking(move || {
+        archive_maildir(&root, &address)?;
+        archive_home_override(&root, &home_roots, &address, &home)
+    })
+    .await;
+    match archived {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         _ => reply(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -324,7 +335,6 @@ async fn delete_mailbox(
 }
 
 /// Move `<root>/<domain>/<user>` to `<root>/../deleted-mail/<domain>/<user>-<unix>`.
-// shortcut: only the default Maildir location; mailboxes with a home override keep their data in place.
 fn archive_maildir(root: &std::path::Path, address: &str) -> std::io::Result<()> {
     let (user, domain) = address
         .rsplit_once('@')
@@ -345,10 +355,55 @@ fn archive_maildir(root: &std::path::Path, address: &str) -> std::io::Result<()>
         .join("deleted-mail")
         .join(domain);
     std::fs::create_dir_all(&archive)?;
-    let stamp = std::time::SystemTime::now()
+    std::fs::rename(&source, archive.join(format!("{user}-{}", unix_now())))
+}
+
+/// With home overrides on, delivery uses `<home>/Maildir` (inside an allowed
+/// root); move that home into the archive too. Same resolver as delivery, so a
+/// home outside the allowed roots is never touched.
+fn archive_home_override(
+    root: &std::path::Path,
+    home_roots: &[std::path::PathBuf],
+    address: &str,
+    home: &str,
+) -> std::io::Result<()> {
+    if home_roots.is_empty() {
+        return Ok(());
+    }
+    let (user, domain) = address
+        .rsplit_once('@')
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let identity = crate::imap::AuthenticatedUser {
+        username: user.to_owned(),
+        domain: Some(domain.to_owned()),
+    };
+    let Ok(maildir) = crate::mail_home::resolve_user_maildir(
+        root,
+        &identity,
+        Some(std::path::Path::new(home)),
+        home_roots,
+    ) else {
+        return Ok(());
+    };
+    let Some(home_dir) = maildir.parent().filter(|dir| dir.exists()) else {
+        return Ok(());
+    };
+    let archive = root
+        .parent()
+        .ok_or(std::io::ErrorKind::InvalidInput)?
+        .join("deleted-mail")
+        .join(domain);
+    std::fs::create_dir_all(&archive)?;
+    std::fs::rename(
+        home_dir,
+        archive.join(format!("{user}-{}-home", unix_now())),
+    )
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    std::fs::rename(&source, archive.join(format!("{user}-{stamp}")))
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -368,5 +423,39 @@ mod tests {
         // Missing folders are fine; path tricks are refused.
         super::archive_maildir(&root, "nobody@example.test").unwrap();
         assert!(super::archive_maildir(&root, "../x@example.test").is_err());
+    }
+
+    #[test]
+    fn home_override_maildir_is_archived_only_inside_allowed_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("mail");
+        let homes = dir.path().join("homes");
+        std::fs::create_dir_all(homes.join("bob/Maildir/cur")).unwrap();
+        let home = homes.join("bob");
+        let home_text = home.to_str().unwrap();
+        // Overrides off: nothing moves.
+        super::archive_home_override(&root, &[], "bob@example.test", home_text).unwrap();
+        assert!(home.exists());
+        // Outside the allowed roots: nothing moves.
+        super::archive_home_override(
+            &root,
+            &[dir.path().join("other")],
+            "bob@example.test",
+            home_text,
+        )
+        .unwrap();
+        assert!(home.exists());
+        super::archive_home_override(
+            &root,
+            std::slice::from_ref(&homes),
+            "bob@example.test",
+            home_text,
+        )
+        .unwrap();
+        assert!(!home.exists());
+        let archived: Vec<_> = std::fs::read_dir(dir.path().join("deleted-mail/example.test"))
+            .unwrap()
+            .collect();
+        assert_eq!(archived.len(), 1);
     }
 }

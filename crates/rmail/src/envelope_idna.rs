@@ -16,7 +16,6 @@ use idna_adapter::Adapter;
 const MAX_DOMAIN_BYTES: usize = 255;
 const MAX_MAPPED_BYTES: usize = 16_384;
 const ADA_MAX_DOMAIN_INPUT_BYTES: usize = 16_384;
-const HEADER_MAX_MAPPED_BYTES: usize = 1_048_576;
 const MAX_LABEL_SCALARS: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,18 +34,6 @@ pub(super) fn to_ascii(domain: &str) -> Option<String> {
     // header caller instead supplies the shared field's finite work budget.
     let mut work = usize::MAX;
     convert(domain, MAX_MAPPED_BYTES, &mut work).ok()
-}
-
-/// Header domain conversion after its own grammar/63-byte raw-label checks.
-///
-/// There is no Envelope Domain255 gate here. Ada's 16384-byte non-ASCII input
-/// cap remains a reference error; mapping/output/work ceilings are resource
-/// errors. ASCII domains and literals must use the header caller's bypass.
-pub(super) fn to_ascii_header(
-    domain: &str,
-    remaining_work: &mut usize,
-) -> Result<String, DomainConversionError> {
-    convert(domain, HEADER_MAX_MAPPED_BYTES, remaining_work)
 }
 
 fn convert(

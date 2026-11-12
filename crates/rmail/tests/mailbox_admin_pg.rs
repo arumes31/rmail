@@ -64,6 +64,7 @@ async fn mailbox_admin_postgres_contract() {
         app.clone(),
         Arc::new(StaticToken::new(TOKEN).unwrap()),
         mail_root.clone(),
+        Vec::new(),
     ))
     .router();
 

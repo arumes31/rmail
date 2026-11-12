@@ -2,15 +2,12 @@ FROM rust:1.99.1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY codec ./codec
 COPY web ./web
 RUN cargo build --locked --release -p rmail
 
 # Local verification only. Cargo's artifact messages let the host test runner
 # execute the compiled unit/integration tests without writable Cargo caches.
 FROM build AS test
-COPY --from=codec-runtime / /usr/local/lib/rmail/codec/
-RUN chmod 755 /usr/local/lib/rmail/codec/runtime/*
 RUN rustup component add clippy
 RUN cargo clippy --workspace --all-targets --locked -- -D warnings
 RUN cargo test --workspace --locked --no-run --message-format=json-render-diagnostics > /build/test-artifacts.json
@@ -40,15 +37,4 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 CMD ["/us
 ENTRYPOINT ["/usr/local/bin/rmail"]
 CMD ["serve"]
 
-# Explicit local input only: pass --build-context codec-runtime=<reviewed bundle>.
-# No binary dependency is downloaded or discovered from the workspace implicitly.
-# This target is for private isolated verification while the component inventory
-# still records unresolved source/build correspondence for distribution.
-FROM runtime-base AS runtime-codecs
-USER 0:0
-COPY --from=codec-runtime / /usr/local/lib/rmail/codec/
-RUN chmod 755 /usr/local/lib/rmail/codec/runtime/*
-USER 10001:10001
-
-# Preserve the standalone default image without a required codec input context.
 FROM runtime-base AS runtime
