@@ -1,17 +1,14 @@
 //! IMAP `Mailbox` adapter over [`Maildir`](crate::maildir) storage.
 //!
 //! `INBOX` maps to the user's Maildir root and other names to Maildir++
-//! `.Name` folders (with `/` as the hierarchy delimiter). UIDs are a stable
-//! 32-bit hash of the Maildir unique name; a collision inside one snapshot fails
-//! closed instead of addressing the wrong message. Message bodies are bounded
-//! by the adapter limits, and every read/flag/delete goes through the
+//! `.Name` folders (with `/` as the hierarchy delimiter). UIDs and
+//! UIDVALIDITY come from Dovecot's `dovecot-uidlist` in each folder
+//! ([`crate::uidlist`]), so they only grow and survive a the legacy server migration.
+//! Snapshots list files without reading them; bodies are read on demand and
+//! bounded by the adapter limits. Every read/flag/delete goes through the
 //! symlink-safe Maildir helpers.
-//!
-//! This is a storage adapter only. The served IMAP listener still uses the
-//! in-memory backend because selecting a per-user Maildir requires a
-//! user-aware backend factory, which is a separate change.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,7 +34,7 @@ impl Default for MaildirMailboxLimits {
     fn default() -> Self {
         Self {
             max_mailboxes: 64,
-            max_messages: 5_000,
+            max_messages: 100_000,
             max_message_bytes: 50 * 1024 * 1024,
             max_total_bytes: 200 * 1024 * 1024,
         }
@@ -105,26 +102,46 @@ impl MaildirMailbox {
         }
     }
 
-    fn uid_validity(&self, mailbox: &str) -> u32 {
-        let mut hash = fnv1a(mailbox.to_ascii_lowercase().as_bytes());
-        hash = hash.wrapping_mul(0x0100_0193) ^ fnv1a(self.root.to_string_lossy().as_bytes());
-        if hash == 0 { 1 } else { hash }
-    }
-
-    fn read_message(&self, entry: &MaildirEntry) -> Result<Message, MailboxError> {
-        if entry.bytes > self.limits.max_message_bytes {
+    /// List a folder with each file's UID from `dovecot-uidlist`.
+    fn listing(&self, mailbox: &str) -> Result<Option<Folder>, MailboxError> {
+        let Some(directory) = self.mailbox_directory(mailbox)? else {
+            return Ok(None);
+        };
+        let maildir = Maildir::open(&directory).map_err(|_| MailboxError::Unavailable)?;
+        let listing = maildir
+            .list(self.maildir_limits())
+            .map_err(|_| MailboxError::Unavailable)?;
+        if listing.truncated {
             return Err(MailboxError::Limit);
         }
-        let raw = fs::read(&entry.path).map_err(|_| MailboxError::Unavailable)?;
-        let modified = fs::metadata(&entry.path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(UNIX_EPOCH);
-        Ok(Message {
-            uid: uid_for(entry)?,
-            flags: letters_to_flags(&entry.flags),
-            internal_date: internal_date(modified),
-            raw,
-        })
+        let names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.path.file_name().and_then(|name| name.to_str()))
+            .collect::<Option<_>>()
+            .ok_or(MailboxError::Unavailable)?;
+        let map = crate::uidlist::sync(&directory, &names).map_err(|error| match error {
+            crate::uidlist::UidListError::Exhausted => MailboxError::Limit,
+            crate::uidlist::UidListError::Unavailable => MailboxError::Unavailable,
+        })?;
+        let mut seen = HashSet::new();
+        let mut entries = Vec::with_capacity(listing.entries.len());
+        for entry in listing.entries {
+            let uid = *map
+                .uids
+                .get(&entry.unique)
+                .ok_or(MailboxError::Unavailable)?;
+            // The same message briefly in new/ and cur/: keep one.
+            if seen.insert(uid) {
+                entries.push((uid, entry));
+            }
+        }
+        Ok(Some(Folder {
+            maildir,
+            entries,
+            validity: map.validity,
+            next: map.next,
+        }))
     }
 
     fn find_entry(
@@ -132,19 +149,36 @@ impl MaildirMailbox {
         mailbox: &str,
         uid: u32,
     ) -> Result<Option<(Maildir, MaildirEntry)>, MailboxError> {
-        let Some(directory) = self.mailbox_directory(mailbox)? else {
+        let Some(folder) = self.listing(mailbox)? else {
             return Ok(None);
         };
-        let maildir = Maildir::open(directory).map_err(|_| MailboxError::Unavailable)?;
-        let listing = maildir
-            .list(self.maildir_limits())
-            .map_err(|_| MailboxError::Unavailable)?;
-        for entry in listing.entries {
-            if uid_for(&entry)? == uid {
-                return Ok(Some((maildir, entry)));
-            }
-        }
-        Ok(None)
+        Ok(folder
+            .entries
+            .into_iter()
+            .find(|(found, _)| *found == uid)
+            .map(|(_, entry)| (folder.maildir, entry)))
+    }
+}
+
+/// One listed folder: files with their UIDs.
+struct Folder {
+    maildir: Maildir,
+    entries: Vec<(u32, MaildirEntry)>,
+    validity: u32,
+    next: u32,
+}
+
+fn summary(uid: u32, entry: &MaildirEntry) -> Message {
+    let modified = fs::metadata(&entry.path)
+        .and_then(|metadata| metadata.modified())
+        .unwrap_or(UNIX_EPOCH);
+    Message {
+        uid,
+        flags: letters_to_flags(&entry.flags),
+        internal_date: internal_date(modified),
+        raw: Vec::new(),
+        size: entry.bytes,
+        source: Some(entry.path.clone()),
     }
 }
 
@@ -193,41 +227,46 @@ impl Mailbox for MaildirMailbox {
     }
 
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError> {
-        let Some(directory) = self.mailbox_directory(mailbox)? else {
+        let Some(folder) = self.listing(mailbox)? else {
             return Ok(None);
         };
-        let maildir = Maildir::open(directory).map_err(|_| MailboxError::Unavailable)?;
-        let listing = maildir
-            .list(self.maildir_limits())
-            .map_err(|_| MailboxError::Unavailable)?;
-        if listing.truncated {
-            return Err(MailboxError::Limit);
-        }
-        let mut messages = Vec::with_capacity(listing.entries.len());
-        let mut seen = BTreeSet::new();
-        let mut total = 0u64;
-        for entry in &listing.entries {
-            let message = self.read_message(entry)?;
-            if !seen.insert(message.uid) {
-                return Err(MailboxError::Unavailable);
-            }
-            total = total.saturating_add(message.raw.len() as u64);
-            if total > self.limits.max_total_bytes {
-                return Err(MailboxError::Limit);
-            }
-            messages.push(message);
-        }
+        let mut messages: Vec<Message> = folder
+            .entries
+            .iter()
+            .map(|(uid, entry)| summary(*uid, entry))
+            .collect();
         messages.sort_by_key(|message| message.uid);
-        let uid_next = messages
-            .last()
-            .map(|message| message.uid.saturating_add(1))
-            .filter(|next| *next != 0)
-            .unwrap_or(1);
         Ok(Some(MailboxSnapshot {
-            uid_validity: self.uid_validity(mailbox),
-            uid_next,
+            uid_validity: folder.validity,
+            uid_next: folder.next,
             messages,
         }))
+    }
+
+    fn load_body(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
+        if !message.raw.is_empty() || message.size == 0 {
+            return Ok(());
+        }
+        if message.size > self.limits.max_message_bytes {
+            return Err(MailboxError::Limit);
+        }
+        let read = |path: &Path| fs::read(path).ok();
+        // A flag change renames the file; then look it up by UID again.
+        let raw = match message.source.as_deref().and_then(read) {
+            Some(raw) => raw,
+            None => {
+                let (_, entry) = self
+                    .find_entry(mailbox, message.uid)?
+                    .ok_or(MailboxError::Unavailable)?;
+                read(&entry.path).ok_or(MailboxError::Unavailable)?
+            }
+        };
+        if raw.len() as u64 > self.limits.max_message_bytes {
+            return Err(MailboxError::Limit);
+        }
+        message.size = raw.len() as u64;
+        message.raw = raw;
+        Ok(())
     }
 
     fn store_flags(
@@ -266,23 +305,16 @@ impl Mailbox for MaildirMailbox {
     }
 
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
-        let Some(directory) = self.mailbox_directory(mailbox)? else {
+        let Some(folder) = self.listing(mailbox)? else {
             return Ok(Vec::new());
         };
-        let maildir = Maildir::open(directory).map_err(|_| MailboxError::Unavailable)?;
-        let listing = maildir
-            .list(self.maildir_limits())
-            .map_err(|_| MailboxError::Unavailable)?;
         let mut removed = Vec::new();
-        for entry in listing.entries {
-            if !entry.flags.contains(&'T') {
+        for (uid, entry) in folder.entries {
+            if !entry.flags.contains(&'T') || (!uids.is_empty() && !uids.contains(&uid)) {
                 continue;
             }
-            let uid = uid_for(&entry)?;
-            if !uids.is_empty() && !uids.contains(&uid) {
-                continue;
-            }
-            maildir
+            folder
+                .maildir
                 .remove(&entry)
                 .map_err(|_| MailboxError::Unavailable)?;
             removed.push(uid);
@@ -300,16 +332,9 @@ impl Mailbox for MaildirMailbox {
     ) -> Result<Vec<u32>, MailboxError> {
         let target = self.mailbox_directory(to)?.ok_or(MailboxError::NotFound)?;
         let target = Maildir::open(target).map_err(|_| MailboxError::NotFound)?;
-        let Some(source) = self.mailbox_directory(from)? else {
-            return Err(MailboxError::NotFound);
-        };
-        let source = Maildir::open(source).map_err(|_| MailboxError::Unavailable)?;
-        let listing = source
-            .list(self.maildir_limits())
-            .map_err(|_| MailboxError::Unavailable)?;
+        let source = self.listing(from)?.ok_or(MailboxError::NotFound)?;
         let mut handled = Vec::new();
-        for entry in listing.entries {
-            let uid = uid_for(&entry)?;
+        for (uid, entry) in source.entries {
             if !uids.contains(&uid) {
                 continue;
             }
@@ -337,23 +362,6 @@ impl Mailbox for MaildirMailbox {
         }
         Ok(handled)
     }
-}
-
-fn uid_for(entry: &MaildirEntry) -> Result<u32, MailboxError> {
-    let uid = fnv1a(entry.unique.as_bytes()) | 1;
-    if uid == 0 {
-        return Err(MailboxError::Unavailable);
-    }
-    Ok(uid)
-}
-
-fn fnv1a(bytes: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in bytes {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
 }
 
 fn valid_mailbox_name(name: &str) -> bool {
@@ -502,7 +510,12 @@ mod tests {
         uids.dedup();
         assert_eq!(uids.len(), 2);
         assert_eq!(snapshot.uid_next, uids[1] + 1);
-        assert!(snapshot.messages[0].raw.windows(7).any(|w| w == b"Subject"));
+        // Snapshots do not read files; bodies load on demand.
+        assert!(snapshot.messages[0].raw.is_empty());
+        let mut first = snapshot.messages[0].clone();
+        mailbox.load_body("INBOX", &mut first).unwrap();
+        assert!(first.raw.windows(7).any(|w| w == b"Subject"));
+        assert_eq!(first.size, first.raw.len() as u64);
         assert!(
             snapshot
                 .messages
@@ -544,13 +557,13 @@ mod tests {
         let keep_uid = snapshot
             .messages
             .iter()
-            .find(|message| message.raw.as_slice() == b"keep")
+            .find(|message| message.size == 4)
             .map(|message| message.uid)
             .unwrap();
         let doomed_uid = snapshot
             .messages
             .iter()
-            .find(|message| message.raw.as_slice() == b"delete me")
+            .find(|message| message.size == 9)
             .map(|message| message.uid)
             .unwrap();
 
@@ -660,7 +673,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(mailbox.snapshot("INBOX"), Err(MailboxError::Limit));
+        // A too-large message does not block the folder, only its body.
+        let mut message = mailbox.snapshot("INBOX").unwrap().unwrap().messages[0].clone();
+        assert_eq!(
+            mailbox.load_body("INBOX", &mut message),
+            Err(MailboxError::Limit)
+        );
 
         assert_eq!(
             MaildirMailboxLimits {

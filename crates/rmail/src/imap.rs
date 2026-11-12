@@ -169,9 +169,9 @@ pub struct FlagUpdate {
 
 /// One message as exposed by a backend.
 ///
-/// `raw` must contain the message header (and normally a body). The session
-/// treats it as opaque RFC 5322 bytes and never parses or stores it beyond the
-/// lifetime of one command response.
+/// `raw` holds the RFC 5322 bytes once loaded. A snapshot may leave it empty
+/// (with `size` and `source` set) so a folder is listed without reading every
+/// file; [`Mailbox::load_body`] fills it when a command needs the content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub uid: u32,
@@ -179,6 +179,10 @@ pub struct Message {
     /// IMAP `INTERNALDATE` value, e.g. `"07-Feb-2024 12:00:00 +0000"`.
     pub internal_date: String,
     pub raw: Vec<u8>,
+    /// Size in bytes (`RFC822.SIZE`), known without loading `raw`.
+    pub size: u64,
+    /// Where the backend reads `raw` from, if not loaded yet.
+    pub source: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +248,10 @@ pub trait Mailbox {
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError>;
     fn subscriptions(&self) -> Result<Vec<String>, MailboxError>;
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError>;
+    /// Fill `message.raw` when the snapshot left it unloaded.
+    fn load_body(&self, _mailbox: &str, _message: &mut Message) -> Result<(), MailboxError> {
+        Ok(())
+    }
     /// Return the resulting flags, or `None` if the message no longer exists.
     fn store_flags(
         &mut self,
@@ -359,11 +367,14 @@ impl InMemoryMailbox {
         let stored = self.mailboxes.get_mut(&mailbox)?;
         let uid = stored.uid_next;
         stored.uid_next = stored.uid_next.checked_add(1)?;
+        let raw = raw.into();
         stored.messages.push(Message {
             uid,
             flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
             internal_date: internal_date.into(),
-            raw: raw.into(),
+            size: raw.len() as u64,
+            raw,
+            source: None,
         });
         Some(uid)
     }
@@ -2640,6 +2651,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         )]
     }
 
+    /// A copy of `message` with its content loaded.
+    fn with_body(&self, mailbox: &str, message: &Message) -> Result<Message, MailboxError> {
+        let mut full = message.clone();
+        self.mailbox.load_body(mailbox, &mut full)?;
+        Ok(full)
+    }
+
     fn snapshot_for(
         &self,
         selected: &SelectedMailbox,
@@ -2866,10 +2884,28 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             if !set.includes(key, star) {
                 continue;
             }
-            if message.raw.len() > self.limits.max_message_bytes {
+            if message.size > self.limits.max_message_bytes as u64 {
                 out.push(tagged_no(&tag, "[LIMIT] Message exceeds limit"));
                 return out;
             }
+            let loaded;
+            let message = if effective
+                .iter()
+                .any(|item| matches!(item, FetchItem::Body { .. }))
+            {
+                match self.with_body(&selected.name, message) {
+                    Ok(full) => {
+                        loaded = full;
+                        &loaded
+                    }
+                    Err(error) => {
+                        out.push(tagged_no(&tag, mailbox_error_text(error)));
+                        return out;
+                    }
+                }
+            } else {
+                message
+            };
             let mut flags = message.flags.clone();
             let wants_unpeeked_body = effective
                 .iter()
@@ -3125,8 +3161,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             && let Some(spam) = crate::spam_learn::learn_class(&selected.name, &destination)
         {
             for message in &snapshot.messages {
-                if handled.contains(&message.uid) {
-                    learner.offer(spam, &message.raw);
+                if handled.contains(&message.uid)
+                    && let Ok(full) = self.with_body(&selected.name, message)
+                {
+                    learner.offer(spam, &full.raw);
                 }
             }
         }
@@ -3196,8 +3234,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .max()
             .unwrap_or(0);
         let mut numbers = Vec::new();
+        let needs_body = search_needs_body(criteria);
         for (index, message) in snapshot.messages.iter().enumerate() {
             let sequence = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let loaded;
+            let message = if needs_body {
+                match self.with_body(&selected.name, message) {
+                    Ok(full) => {
+                        loaded = full;
+                        &loaded
+                    }
+                    Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+                }
+            } else {
+                message
+            };
             if search_matches(criteria, message, sequence, count, max_uid) {
                 numbers.push(if uid { message.uid } else { sequence });
             }
@@ -3211,6 +3262,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
         }
         vec![line.into_bytes(), tagged_ok(&tag, "SEARCH completed")]
+    }
+}
+
+fn search_needs_body(key: &SearchKey) -> bool {
+    match key {
+        SearchKey::Header { .. } => true,
+        SearchKey::Not(inner) => search_needs_body(inner),
+        SearchKey::Or(left, right) => search_needs_body(left) || search_needs_body(right),
+        SearchKey::And(keys) => keys.iter().any(search_needs_body),
+        SearchKey::All | SearchKey::Flag { .. } | SearchKey::Sequence(_) | SearchKey::Uid(_) => {
+            false
+        }
     }
 }
 
@@ -3324,7 +3387,7 @@ fn render_fetch_item(item: &FetchItem, message: &Message, flags: &[String]) -> V
     match item {
         FetchItem::Flags => format!("FLAGS ({})", render_flags(flags)).into_bytes(),
         FetchItem::Uid => format!("UID {}", message.uid).into_bytes(),
-        FetchItem::Rfc822Size => format!("RFC822.SIZE {}", message.raw.len()).into_bytes(),
+        FetchItem::Rfc822Size => format!("RFC822.SIZE {}", message.size).into_bytes(),
         FetchItem::InternalDate => {
             format!("INTERNALDATE {}", quote_string(&message.internal_date)).into_bytes()
         }

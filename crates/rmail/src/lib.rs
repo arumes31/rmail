@@ -112,6 +112,7 @@ pub mod submit;
 pub mod syslog;
 pub mod tls_admin;
 pub mod tls_server;
+pub mod uidlist;
 pub mod uribl;
 pub mod user_mailbox;
 pub mod user_quarantine;

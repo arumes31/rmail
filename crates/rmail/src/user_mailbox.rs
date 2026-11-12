@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::imap::{
-    AuthenticatedUser, FlagUpdate, Mailbox, MailboxEntry, MailboxError, MailboxSnapshot,
+    AuthenticatedUser, FlagUpdate, Mailbox, MailboxEntry, MailboxError, MailboxSnapshot, Message,
 };
 use crate::mail_home::HomeOverrides;
 use crate::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
@@ -163,6 +163,13 @@ impl Mailbox for UserMailbox {
         }
     }
 
+    fn load_body(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.load_body(mailbox, message),
+            None => Err(MailboxError::Unavailable),
+        }
+    }
+
     fn store_flags(
         &mut self,
         mailbox: &str,
@@ -268,7 +275,9 @@ mod tests {
         assert_eq!(entries[0].name, "INBOX");
         let snapshot = mailbox.snapshot("INBOX").unwrap().expect("INBOX");
         assert_eq!(snapshot.messages.len(), 1);
-        assert!(snapshot.messages[0].raw.starts_with(b"Subject: hi"));
+        let mut message = snapshot.messages[0].clone();
+        mailbox.load_body("INBOX", &mut message).unwrap();
+        assert!(message.raw.starts_with(b"Subject: hi"));
     }
 
     #[test]
