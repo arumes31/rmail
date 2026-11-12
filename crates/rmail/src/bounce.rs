@@ -140,15 +140,16 @@ pub fn render(
         return Err(BounceError::InvalidTemplate);
     }
     let subject = expand(&template.subject, context)?;
-    let body = expand(&template.body, context)?;
+    let mut body = expand(&template.body, context)?;
+    // Remote reply text lands in the body; it must not end the MIME part early
+    // (or fail the bounce, which used to stop the whole queue cycle).
+    while body.contains(BOUNDARY) {
+        body = body.replace(BOUNDARY, "");
+    }
     let subject = single_line(&subject)?;
     if subject.is_empty() {
         return Err(BounceError::InvalidTemplate);
     }
-    if body.contains(BOUNDARY) {
-        return Err(BounceError::InvalidContext);
-    }
-
     let mut out = Vec::with_capacity(body.len() + 2048);
     push(
         &mut out,
@@ -397,6 +398,21 @@ mod tests {
         );
         assert!(rendered.contains("--=_rmail_dsn_boundary--\r\n"));
         assert!(rendered.ends_with("--\r\n"));
+    }
+
+    #[test]
+    fn a_boundary_in_the_diagnostic_is_cleaned_not_fatal() {
+        let mut hostile = context(&[]);
+        hostile.diagnostic = "550 --=_rmail_dsn_boundary-- gotcha";
+        let rendered = render(
+            &hostile,
+            &BounceTemplate::default(),
+            BounceLimits::default(),
+        )
+        .expect("renders");
+        let text = String::from_utf8(rendered).unwrap();
+        // Only the real delimiters remain at line starts.
+        assert_eq!(text.matches("\r\n--=_rmail_dsn_boundary").count(), 3);
     }
 
     #[test]

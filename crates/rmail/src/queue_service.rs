@@ -420,7 +420,7 @@ async fn deliver_split(
         .recipients
         .iter()
         .enumerate()
-        .filter(|(_, recipient)| recipient.outcome != RecipientOutcome::Delivered)
+        .filter(|(_, recipient)| recipient.outcome.is_open())
         .map(|(index, _)| index)
         .collect();
     let deferred = |index: usize, status: &str| RecipientResult {

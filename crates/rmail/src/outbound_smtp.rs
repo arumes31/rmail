@@ -616,7 +616,28 @@ impl SmtpClient {
 
         let body = dot_stuffed(message, self.limits.max_message_bytes)?;
         self.send(stream, &body).await?;
-        let (code, text) = self.read_reply(stream).await?;
+        // RFC 5321 4.5.3.2.6: wait 10 minutes for the reply to the final dot. The
+        // remote may already have accepted, so a lost reply defers this attempt
+        // instead of resending to the next MX right away.
+        let (code, text) = match protocol_timeout(
+            FINAL_REPLY_TIMEOUT,
+            read_reply(stream, self.limits.max_reply_bytes),
+            "4.4.2 no reply after message data",
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(SessionFailure::Retryable(reason) | SessionFailure::Permanent(reason)) => {
+                return Ok(statuses
+                    .into_iter()
+                    .chain(statuses_for_accepted(
+                        &accepted,
+                        RecipientOutcome::Deferred,
+                        &reason,
+                    ))
+                    .collect());
+            }
+        };
         let (outcome, status) = match code {
             200..=299 => (RecipientOutcome::Delivered, "2.0.0 ok".to_owned()),
             400..=499 => (
@@ -674,6 +695,9 @@ impl SmtpClient {
         .await
     }
 }
+
+/// RFC 5321 4.5.3.2.6 "DATA Termination" timeout.
+const FINAL_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainDelivery {

@@ -116,10 +116,14 @@ where
     // Without DSNs, failed jobs stay in the spool for the admin view until
     // FAILED_RETENTION_SECS after expiry; keep them out of the bounded window
     // (except when due for removal) so they cannot starve pending jobs.
+    // Deferred jobs that are not due yet stay out of the window too, or a few
+    // dozen deferrals to one dead domain would starve every newer job.
     let listing = spool.list_filtered(limits.max_jobs_per_cycle, |job| {
-        dsn.is_some()
-            || job.state(now, policy) != QueueState::Failed
-            || failed_retention_over(job, now)
+        match job.state(now, policy) {
+            QueueState::Pending | QueueState::Deferred => job.next_attempt_at <= now,
+            QueueState::Delivered => true,
+            QueueState::Failed => dsn.is_some() || failed_retention_over(job, now),
+        }
     })?;
     let mut summary = CycleSummary {
         listed: listing.jobs.len(),
@@ -218,16 +222,19 @@ pub fn received_hops(message: &[u8]) -> usize {
         .filter(|line| {
             line.get(..9)
                 .is_some_and(|name| name.eq_ignore_ascii_case(b"received:"))
+                || line
+                    .get(..13)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"delivered-to:"))
         })
         .count()
 }
 
-/// Permanently fail every undelivered recipient of a looping message.
+/// Permanently fail every still-open recipient of a looping message.
 fn loop_results(job: &QueueJob) -> Vec<RecipientResult> {
     job.recipients
         .iter()
         .enumerate()
-        .filter(|(_, recipient)| recipient.outcome != RecipientOutcome::Delivered)
+        .filter(|(_, recipient)| recipient.outcome.is_open())
         .map(|(index, _)| RecipientResult {
             index,
             outcome: RecipientOutcome::Failed,
@@ -330,6 +337,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delivered_to_lines_count_as_hops() {
+        let message = b"Delivered-To: a@x.test\r\nReceived: from x\r\nDELIVERED-TO: b@x.test\r\n\r\nDelivered-To: body\r\n";
+        assert_eq!(received_hops(message), 3);
+    }
+
+    #[tokio::test]
+    async fn deferred_jobs_not_due_never_fill_the_window() {
+        let (_root, spool) = make_spool();
+        for n in 0..10 {
+            let mut deferred = job(&format!("a-deferred-{n:02}"));
+            deferred.next_attempt_at = 1_000;
+            spool.publish(&deferred).unwrap();
+        }
+        spool.publish(&job("z-new")).unwrap();
+        let attempted = Rc::new(RefCell::new(Vec::new()));
+        let seen = attempted.clone();
+        run_cycle(&spool, policy(), limits(), 0, None, move |job| {
+            seen.borrow_mut().push(job.id.clone());
+            async { Err(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*attempted.borrow(), vec!["z-new".to_owned()]);
+    }
+
     #[tokio::test]
     async fn delivers_due_jobs_and_reschedules_or_fails_others() {
         let (_root, spool) = make_spool();
@@ -375,12 +408,13 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(summary.listed, 4);
+        // The not-due job stays out of the window entirely.
+        assert_eq!(summary.listed, 3);
         assert_eq!(summary.attempted, 3);
         assert_eq!(summary.delivered, 1);
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.deferred, 1);
-        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.skipped, 0);
         assert_eq!(&*calls.borrow(), &["a-delivered", "b-retryable", "c-hard"]);
 
         // Delivered jobs leave the spool so they cannot starve the bounded listing.

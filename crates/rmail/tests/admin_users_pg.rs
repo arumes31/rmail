@@ -160,7 +160,7 @@ async fn admin_users_postgres_contract() {
     );
     let store = SessionStore::new(SessionLimits::default()).unwrap();
     store
-        .login(&lookup, ADMIN, ADMIN_PASSWORD, 1_000)
+        .login(&lookup, ADMIN, ADMIN_PASSWORD, 1_000, None)
         .await
         .expect("session login");
     let recorded: bool =
@@ -177,7 +177,7 @@ async fn admin_users_postgres_contract() {
         .unwrap();
     assert_eq!(
         store
-            .login(&lookup, ADMIN, ADMIN_PASSWORD, 2_000)
+            .login(&lookup, ADMIN, ADMIN_PASSWORD, 2_000, None)
             .await
             .unwrap_err(),
         SessionError::InvalidCredentials
@@ -211,14 +211,14 @@ async fn admin_users_postgres_contract() {
     let store = SessionStore::new(SessionLimits::default()).unwrap();
     assert_eq!(
         store
-            .login(&lookup, "mbox@example.test", MAILBOX_PASSWORD, 0)
+            .login(&lookup, "mbox@example.test", MAILBOX_PASSWORD, 0, None)
             .await
             .unwrap_err(),
         SessionError::InvalidUsername
     );
     assert_eq!(
         store
-            .login(&lookup, "mbox", MAILBOX_PASSWORD, 0)
+            .login(&lookup, "mbox", MAILBOX_PASSWORD, 0, None)
             .await
             .unwrap_err(),
         SessionError::InvalidCredentials
@@ -231,13 +231,13 @@ async fn admin_users_postgres_contract() {
         .unwrap();
     assert_eq!(
         store
-            .login(&lookup, "mbox", MAILBOX_PASSWORD, 0)
+            .login(&lookup, "mbox", MAILBOX_PASSWORD, 0, None)
             .await
             .unwrap_err(),
         SessionError::InvalidCredentials
     );
     store
-        .login(&lookup, "mbox", b"separate admin secret", 0)
+        .login(&lookup, "mbox", b"separate admin secret", 0, None)
         .await
         .expect("admin password works");
     // Leave the identity tables as found for the other passdb contracts.

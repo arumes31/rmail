@@ -385,7 +385,10 @@ fn archive_home_override(
     ) else {
         return Ok(());
     };
-    let Some(home_dir) = maildir.parent().filter(|dir| dir.exists()) else {
+    // Never move an allowed root (or the mail root) itself: other users live there.
+    let Some(home_dir) = maildir.parent().filter(|dir| {
+        dir.exists() && *dir != root && !home_roots.iter().any(|allowed| allowed.as_path() == *dir)
+    }) else {
         return Ok(());
     };
     let archive = root

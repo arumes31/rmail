@@ -2,9 +2,11 @@
 //!
 //! POP3 authentication is performed by the SQL passdb (or the in-memory test
 //! store); this adapter's `authenticate` therefore returns `false` and the
-//! listener activates it after a successful deferred login. Messages are
-//! canonicalised to CRLF on listing, cached within the configured bounds and
-//! deleted from Maildir only on a successful `QUIT`.
+//! listener activates it after a successful deferred login. UIDLs follow
+//! Dovecot's default `%08Xu%08Xv` (uidlist UID + UIDVALIDITY), so clients that
+//! leave mail on the server keep their state across a the legacy server migration.
+//! Listing keeps only paths and sizes; bodies are read and canonicalised to
+//! CRLF on RETR/TOP. Messages are deleted only on a successful `QUIT`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,15 +21,13 @@ use crate::user_mailbox::user_maildir_path;
 pub struct MaildirStoreLimits {
     pub max_messages: usize,
     pub max_message_bytes: u64,
-    pub max_total_bytes: u64,
 }
 
 impl Default for MaildirStoreLimits {
     fn default() -> Self {
         Self {
-            max_messages: 5_000,
+            max_messages: 100_000,
             max_message_bytes: 50 * 1024 * 1024,
-            max_total_bytes: 200 * 1024 * 1024,
         }
     }
 }
@@ -36,8 +36,6 @@ impl MaildirStoreLimits {
     pub fn validate(self) -> Result<(), MaildirStoreError> {
         if !(1..=100_000).contains(&self.max_messages)
             || !(1..=1024 * 1024 * 1024).contains(&self.max_message_bytes)
-            || !(1..=4 * 1024 * 1024 * 1024).contains(&self.max_total_bytes)
-            || self.max_message_bytes > self.max_total_bytes
         {
             return Err(MaildirStoreError::InvalidLimits);
         }
@@ -68,7 +66,7 @@ impl std::error::Error for MaildirStoreError {}
 
 struct CachedMessage {
     path: PathBuf,
-    bytes: Vec<u8>,
+    octets: u64,
 }
 
 pub struct MaildirMessageStore {
@@ -120,6 +118,18 @@ impl MaildirMessageStore {
 
     fn active(&self) -> Result<&(Maildir, BTreeMap<String, CachedMessage>), MaildirStoreError> {
         self.active.as_ref().ok_or(MaildirStoreError::Unavailable)
+    }
+
+    /// Canonical CRLF bytes of one listed message; `None` if it vanished.
+    fn load(&self, path: &Path) -> Result<Option<Vec<u8>>, MaildirStoreError> {
+        match std::fs::read(path) {
+            Ok(raw) if raw.len() as u64 > self.limits.max_message_bytes => {
+                Err(MaildirStoreError::Limit)
+            }
+            Ok(raw) => canonicalize(&raw).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(MaildirStoreError::Unavailable),
+        }
     }
 }
 
@@ -198,25 +208,42 @@ impl MessageStore for MaildirMessageStore {
             if listing.truncated {
                 return Err(MaildirStoreError::Limit);
             }
+            let names: Vec<&str> = listing
+                .entries
+                .iter()
+                .map(|entry| entry.path.file_name().and_then(|name| name.to_str()))
+                .collect::<Option<_>>()
+                .ok_or(MaildirStoreError::Unavailable)?;
+            let map = crate::uidlist::sync(maildir.root(), &names)
+                .map_err(|_| MaildirStoreError::Unavailable)?;
             let mut cache = BTreeMap::new();
             let mut messages = Vec::with_capacity(listing.entries.len());
-            let mut total = 0u64;
             for entry in listing.entries {
-                if entry.bytes > self.limits.max_message_bytes {
-                    return Err(MaildirStoreError::Limit);
+                let uid = *map
+                    .uids
+                    .get(&entry.unique)
+                    .ok_or(MaildirStoreError::Unavailable)?;
+                let uidl = format!("{uid:08X}{:08X}", map.validity);
+                if cache.contains_key(&uidl) {
+                    continue; // Same message briefly in new/ and cur/.
                 }
-                let raw = std::fs::read(&entry.path).map_err(|_| MaildirStoreError::Unavailable)?;
-                let bytes = canonicalize(&raw)?;
-                total = total.saturating_add(bytes.len() as u64);
-                if total > self.limits.max_total_bytes {
-                    return Err(MaildirStoreError::Limit);
-                }
-                messages.push(StoredMessage::new(entry.unique.clone(), bytes.len() as u64));
+                let octets = match virtual_size(&entry.unique) {
+                    Some(size) => size,
+                    None => {
+                        if entry.bytes > self.limits.max_message_bytes {
+                            return Err(MaildirStoreError::Limit);
+                        }
+                        let raw = std::fs::read(&entry.path)
+                            .map_err(|_| MaildirStoreError::Unavailable)?;
+                        canonical_len(&raw)
+                    }
+                };
+                messages.push(StoredMessage::new(uidl.clone(), octets));
                 cache.insert(
-                    entry.unique,
+                    uidl,
                     CachedMessage {
                         path: entry.path,
-                        bytes,
+                        octets,
                     },
                 );
             }
@@ -244,10 +271,14 @@ impl MessageStore for MaildirMessageStore {
         let Some(message) = cache.get(uid) else {
             return Ok(None);
         };
-        if message.bytes.len() > max_bytes {
+        if message.octets > max_bytes as u64 {
             return Ok(None);
         }
-        Ok(Some(message.bytes.clone()))
+        let bytes = self.load(&message.path)?;
+        if bytes.as_ref().is_some_and(|bytes| bytes.len() > max_bytes) {
+            return Ok(None);
+        }
+        Ok(bytes)
     }
 
     fn read_top(
@@ -261,8 +292,9 @@ impl MessageStore for MaildirMessageStore {
         let Some(message) = cache.get(uid) else {
             return Ok(None);
         };
-        let top = top_view(&message.bytes, body_lines, max_bytes);
-        Ok(top)
+        Ok(self
+            .load(&message.path)?
+            .and_then(|bytes| top_view(&bytes, body_lines, max_bytes)))
     }
 
     fn commit_deletions(&mut self, _username: &str, uids: &[String]) -> Result<(), Self::Error> {
@@ -316,6 +348,46 @@ pub(crate) fn canonicalize(raw: &[u8]) -> Result<Vec<u8>, MaildirStoreError> {
         out.extend_from_slice(b"\r\n");
     }
     Ok(out)
+}
+
+/// Length of [`canonicalize`]'s output without building it.
+fn canonical_len(raw: &[u8]) -> u64 {
+    let mut len = 0u64;
+    let mut index = 0usize;
+    while index < raw.len() {
+        match raw[index] {
+            b'\r' => {
+                len += 2;
+                index += if raw.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                len += 2;
+                index += 1;
+            }
+            _ => {
+                len += 1;
+                index += 1;
+            }
+        }
+    }
+    let ends_crlf = matches!(raw.last(), Some(b'\r' | b'\n'));
+    if !raw.is_empty() && !ends_crlf {
+        len += 2;
+    }
+    len
+}
+
+/// Dovecot's `,W=<size>` field: the CRLF size, so listing needs no read.
+/// shortcut: trusts W= as the exact RETR length; Dovecot writes it that way.
+fn virtual_size(unique: &str) -> Option<u64> {
+    unique
+        .split(',')
+        .find_map(|field| field.strip_prefix("W="))
+        .and_then(|value| value.parse().ok())
 }
 
 fn top_view(bytes: &[u8], body_lines: usize, max_bytes: usize) -> Option<Vec<u8>> {
@@ -604,6 +676,55 @@ mod tests {
             .validate(),
             Err(MaildirStoreError::InvalidLimits)
         );
+    }
+
+    #[test]
+    fn uidls_follow_dovecot_and_survive_relisting() {
+        let (_root, _mail_root, mut store, maildir) = setup();
+        let root = maildir.root().to_path_buf();
+        std::fs::write(
+            root.join("dovecot-uidlist"),
+            "3 V1700000000 N8\n7 :1600000000.M1P1.old,S=4,W=6:2,S\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("cur").join("1600000000.M1P1.old,S=4,W=6:2,S"),
+            b"a\nb\n",
+        )
+        .unwrap();
+        maildir
+            .deliver(b"new\r\n", MaildirLimits::default())
+            .unwrap();
+        store.activate(&user()).unwrap();
+        let messages = store.list_messages("alice", 10).unwrap();
+        let uids: Vec<&str> = messages.iter().map(|m| m.uid.as_str()).collect();
+        assert!(uids.contains(&"000000076553F100"), "{uids:?}");
+        assert!(uids.contains(&"000000086553F100"), "{uids:?}");
+        let old = messages
+            .iter()
+            .find(|m| m.uid == "000000076553F100")
+            .unwrap();
+        assert_eq!(old.octets, 6);
+        assert_eq!(
+            store.read_message("alice", &old.uid, 100).unwrap().unwrap(),
+            b"a\r\nb\r\n"
+        );
+        store.activate(&user()).unwrap();
+        let again: Vec<String> = store
+            .list_messages("alice", 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.uid)
+            .collect();
+        assert_eq!(again.len(), 2);
+        assert!(again.iter().all(|uid| uids.contains(&uid.as_str())));
+    }
+
+    #[test]
+    fn canonical_len_matches_canonicalize() {
+        for raw in [&b"a\nb\r\nc"[..], b"", b"a\rb\r", b"x\r\n", b"\n\n"] {
+            assert_eq!(canonical_len(raw), canonicalize(raw).unwrap().len() as u64);
+        }
     }
 
     #[test]

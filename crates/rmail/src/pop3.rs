@@ -63,11 +63,12 @@ impl Default for Pop3Limits {
             max_command_line_bytes: 510,
             max_username_bytes: 255,
             max_password_bytes: 1024,
-            max_messages: 10_000,
-            max_message_bytes: 10 * 1024 * 1024,
-            max_message_lines: 100_000,
+            // Match delivery/IMAP: a listed message must also be retrievable.
+            max_messages: 100_000,
+            max_message_bytes: 50 * 1024 * 1024,
+            max_message_lines: 1_000_000,
             max_top_lines: 10_000,
-            max_response_bytes: 11 * 1024 * 1024,
+            max_response_bytes: 51 * 1024 * 1024,
         }
     }
 }

@@ -112,6 +112,11 @@ pub enum RecipientOutcome {
 }
 
 impl RecipientOutcome {
+    /// Still to be attempted: not delivered and not permanently failed.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Pending | Self::Deferred)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",

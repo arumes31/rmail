@@ -141,12 +141,17 @@ pub fn normalized_login(
         if !valid_username(value) {
             return Err(PassdbError::InvalidInput);
         }
-        return Ok((value.to_owned(), None));
+        return Ok((value.to_ascii_lowercase(), None));
     };
     if !valid_username(username) || !valid_domain(domain) {
         return Err(PassdbError::InvalidInput);
     }
-    Ok((username.to_owned(), Some(domain.to_ascii_lowercase())))
+    // Like Dovecot's default auth_username_format=%Lu: the whole login is
+    // case-insensitive, and stored usernames are lowercase.
+    Ok((
+        username.to_ascii_lowercase(),
+        Some(domain.to_ascii_lowercase()),
+    ))
 }
 
 fn valid_username(value: &str) -> bool {
@@ -330,7 +335,7 @@ mod tests {
         );
         assert_eq!(
             normalized_login("  Alice ", Some("Example.TEST.")).unwrap(),
-            ("Alice".into(), Some("example.test".into()))
+            ("alice".into(), Some("example.test".into()))
         );
         assert_eq!(
             normalized_login("alice@Example.ORG", Some("example.test")).unwrap(),

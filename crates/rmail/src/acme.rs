@@ -313,9 +313,20 @@ impl AcmeManager {
     }
 
     /// Ask the background task to renew now. `false` while an attempt runs.
+    /// Queue a forced renewal. Refused while one runs, and during the backoff
+    /// after a failure: repeated clicks against a broken setup would burn Let's
+    /// Encrypt's failed-validation and duplicate-certificate rate limits.
     pub fn trigger(&self) -> bool {
         if self.running.load(Ordering::SeqCst) {
             return false;
+        }
+        {
+            let status = self.lock_status();
+            if status.consecutive_failures > 0
+                && status.next_check.is_some_and(|next| unix_now() < next)
+            {
+                return false;
+            }
         }
         self.trigger.notify_one();
         true
@@ -651,7 +662,7 @@ async fn admin_renew(State(state): State<Arc<AdminState>>, headers: HeaderMap) -
     } else {
         (
             StatusCode::CONFLICT,
-            Json(json!({"error": "an ACME renewal is already running"})),
+            Json(json!({"error": "an ACME renewal is running or backing off after a failure"})),
         )
             .into_response()
     }
@@ -835,5 +846,10 @@ mod tests {
         assert_eq!(status["consecutive_failures"], 1);
         assert_eq!(status["running"], false);
         assert!(!directory.path().join("acme").join("account.json").exists());
+        // A manual renew waits out the failure backoff.
+        manager.lock_status().next_check = Some(unix_now() + 3600);
+        assert!(!manager.trigger());
+        manager.lock_status().next_check = Some(0);
+        assert!(manager.trigger());
     }
 }

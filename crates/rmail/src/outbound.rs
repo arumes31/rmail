@@ -182,7 +182,8 @@ async fn plan_domain(
             }
         }
         Ok(_) | Err(DnsError::NoData) => implicit_target(domain, resolver, limits).await,
-        Err(DnsError::NxDomain) => DomainPlan {
+        // A name that can never resolve bounces now instead of after 5 days.
+        Err(DnsError::NxDomain | DnsError::InvalidName) => DomainPlan {
             domain: domain.to_owned(),
             targets: Vec::new(),
             failure: Some(DomainFailure::NxDomain),

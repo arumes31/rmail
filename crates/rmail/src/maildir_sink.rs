@@ -511,6 +511,9 @@ impl MaildirSink {
             let mailbox = match action {
                 SieveAction::Keep => Some("INBOX"),
                 SieveAction::FileInto { mailbox, .. } => Some(mailbox.trim()),
+                // Spam is never forwarded: it would cost our sending IP its
+                // reputation. File the copy in Junk instead.
+                SieveAction::Redirect { .. } if junk => Some("Junk"),
                 // A redirect to the recipient itself (or beyond the cap) would
                 // loop or amplify; keep the message locally instead.
                 SieveAction::Redirect {
@@ -568,11 +571,12 @@ impl MaildirSink {
                         ));
                     };
                     let copy = format!("{address}\0redirect\0{target}");
+                    let hop = with_delivered_to(&address, message);
                     let result = self.once(&copy, |sink| {
                         match forwarder.publish(
                             sink.sender.as_deref(),
                             std::slice::from_ref(target),
-                            message,
+                            &hop,
                         ) {
                             Ok(()) => DeliveryResult::Delivered,
                             Err(_) => DeliveryResult::Failed(Failure::temporary(
@@ -820,7 +824,8 @@ impl MaildirSink {
                         "Alias forwarding is not configured",
                     ));
                 };
-                return match forwarder.publish(self.sender.as_deref(), &forward, message) {
+                let hop = with_delivered_to(address, message);
+                return match forwarder.publish(self.sender.as_deref(), &forward, &hop) {
                     Ok(()) => DeliveryResult::Delivered,
                     Err(_) => DeliveryResult::Failed(Failure::temporary(
                         "4.3.0",
@@ -841,6 +846,15 @@ impl MaildirSink {
         }
         self.deliver_recipient(address, message)
     }
+}
+
+/// Mark a locally redirected copy: each redirect adds one `Delivered-To:` line,
+/// which the queue counts as a hop, so a redirect loop between two mailboxes
+/// ends with 5.4.6 instead of running forever.
+fn with_delivered_to(address: &str, message: &[u8]) -> Vec<u8> {
+    let mut out = format!("Delivered-To: {address}\r\n").into_bytes();
+    out.extend_from_slice(message);
+    out
 }
 
 #[cfg(test)]
@@ -1446,6 +1460,32 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].1.recipients[0].address, "outside@example.org");
         assert_eq!(jobs[0].1.sender, "sender@example.test");
+        // Each local redirect adds a hop marker the queue counts.
+        assert!(
+            jobs[0]
+                .1
+                .payload
+                .starts_with(b"Delivered-To: alice@example.test\r\n")
+        );
+        // Spam is filed in Junk, never forwarded.
+        assert_eq!(
+            redirecting.deliver(
+                "alice@example.test",
+                b"X-Rmail-Spam: junk\r\nSubject: s\r\n\r\nbuy\r\n"
+            ),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+        assert_eq!(
+            files(
+                &mail_root
+                    .join("example.test")
+                    .join("alice")
+                    .join("Maildir")
+                    .join(".Junk")
+            ),
+            1
+        );
 
         let mut missing_forwarder = MaildirSink::new(&mail_root, MaildirLimits::default())
             .unwrap()

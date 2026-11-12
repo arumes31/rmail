@@ -200,23 +200,46 @@ impl SessionStore {
         username: &str,
         password: &[u8],
         now_ms: u64,
+        client: Option<std::net::IpAddr>,
     ) -> Result<(String, Role, u64), SessionError> {
         let username = normalize_username(username).ok_or(SessionError::InvalidUsername)?;
         if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
             return Err(SessionError::InvalidPassword);
         }
-        // Check and count the attempt under one lock before the await, so
-        // concurrent guesses cannot all pass the throttle check.
-        self.reserve_attempt(&username, now_ms)?;
+        // Failures count per client and username (a stranger cannot lock the
+        // real admin out) and per client (guessing across usernames burns
+        // hashing CPU). Check and count under one lock before the await, so
+        // concurrent guesses cannot all pass.
+        let user_key = match client {
+            Some(ip) => format!("{ip}|{username}"),
+            None => username.clone(),
+        };
+        let ip_key = client.map(|ip| format!("ip:{ip}"));
+        self.reserve_attempt(&user_key, now_ms)?;
+        if let Some(ip_key) = &ip_key
+            && let Err(error) = self.reserve_attempt(ip_key, now_ms)
+        {
+            self.release_attempt(&user_key);
+            return Err(error);
+        }
+        let release = || {
+            self.release_attempt(&user_key);
+            if let Some(ip_key) = &ip_key {
+                self.release_attempt(ip_key);
+            }
+        };
         match verify_admin(lookup, &username, password).await {
             Ok(Some(identity)) => {
-                self.clear_failures(&username);
+                self.clear_failures(&user_key);
+                if let Some(ip_key) = &ip_key {
+                    self.release_attempt(ip_key);
+                }
                 lookup.record_login(identity.id).await;
                 self.grant(Role::Admin, Some(identity), now_ms)
             }
             Ok(None) => Err(SessionError::InvalidCredentials),
             Err(error) => {
-                self.release_attempt(&username);
+                release();
                 Err(error)
             }
         }
@@ -528,6 +551,7 @@ struct LoginRequest {
 
 async fn login(
     State(state): State<Arc<SessionWebState>>,
+    client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
     Json(request): Json<LoginRequest>,
 ) -> Response {
     let now = unix_ms();
@@ -539,6 +563,7 @@ async fn login(
             &request.username,
             password.as_bytes(),
             now,
+            client.map(|axum::extract::Extension(addr)| addr.0),
         )
         .await
     {
@@ -625,6 +650,31 @@ fn unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn failures_from_one_client_do_not_lock_out_another() {
+        let (store, lookup) = store(SessionLimits::default());
+        let stranger: std::net::IpAddr = "198.51.100.66".parse().unwrap();
+        let admin: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        for attempt in 0..10 {
+            let _ = store
+                .login(lookup.as_ref(), ADMIN, b"wrong", attempt, Some(stranger))
+                .await;
+        }
+        assert_eq!(
+            store
+                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(stranger))
+                .await
+                .err(),
+            Some(SessionError::Throttled)
+        );
+        assert!(
+            store
+                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(admin))
+                .await
+                .is_ok()
+        );
+    }
+
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -692,7 +742,7 @@ mod tests {
     async fn login_grants_a_hashed_bounded_session() {
         let (store, lookup) = store(SessionLimits::default());
         let (token, role, expires_at) = store
-            .login(lookup.as_ref(), "OPS", PASSWORD, 1_000)
+            .login(lookup.as_ref(), "OPS", PASSWORD, 1_000, None)
             .await
             .unwrap();
         assert_eq!(role, Role::Admin);
@@ -759,7 +809,7 @@ mod tests {
         for username in ["ops@example.test", "", "a b", &"a".repeat(65)] {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), username, PASSWORD, 0)
+                    .login(lookup.as_ref(), username, PASSWORD, 0, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidUsername,
@@ -769,7 +819,7 @@ mod tests {
         assert_eq!(lookup.lookups.load(Ordering::Relaxed), 0);
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, b"", 0)
+                .login(lookup.as_ref(), ADMIN, b"", 0, None)
                 .await
                 .unwrap_err(),
             SessionError::InvalidPassword
@@ -787,7 +837,7 @@ mod tests {
         ] {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), username, password, 0)
+                    .login(lookup.as_ref(), username, password, 0, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidCredentials,
@@ -798,7 +848,7 @@ mod tests {
         lookup.fail.store(true, Ordering::Relaxed);
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 0)
+                .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
                 .await
                 .unwrap_err(),
             SessionError::Verifier
@@ -811,7 +861,7 @@ mod tests {
         for attempt in 0..5 {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), ADMIN, b"wrong", 100 + attempt)
+                    .login(lookup.as_ref(), ADMIN, b"wrong", 100 + attempt, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidCredentials
@@ -819,14 +869,20 @@ mod tests {
         }
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 200)
+                .login(lookup.as_ref(), ADMIN, PASSWORD, 200, None)
                 .await
                 .unwrap_err(),
             SessionError::Throttled
         );
         // A later window allows a fresh attempt.
         let (token, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 100 + 15 * 60 * 1000 + 10)
+            .login(
+                lookup.as_ref(),
+                ADMIN,
+                PASSWORD,
+                100 + 15 * 60 * 1000 + 10,
+                None,
+            )
             .await
             .unwrap();
         assert!(!token.is_empty());
@@ -878,7 +934,7 @@ mod tests {
     async fn disabling_deleting_or_rekeying_an_account_revokes_its_sessions() {
         let (store, lookup) = store(SessionLimits::default());
         let (first, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 0)
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
             .await
             .unwrap();
         let first = bearer_headers(&first);
@@ -907,7 +963,7 @@ mod tests {
         // Password change: the sweep drops it once the interval has passed.
         lookup.put(ADMIN, 1, PASSWORD, false);
         let (second, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 10)
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 10, None)
             .await
             .unwrap();
         let second = bearer_headers(&second);
@@ -922,7 +978,7 @@ mod tests {
 
         // Delete and a lookup outage.
         let (third, _, _) = store
-            .login(lookup.as_ref(), ADMIN, b"another password", 70_000)
+            .login(lookup.as_ref(), ADMIN, b"another password", 70_000, None)
             .await
             .unwrap();
         let third = bearer_headers(&third);
