@@ -249,6 +249,9 @@ async fn serve() -> Result<(), String> {
     let spam_settings = rmail::spam_policy::SpamSettings::new(pool.clone());
     // Allow/block lists: MX (admin-wide), local delivery (per mailbox), admin.
     let sender_lists = rmail::sender_lists::SenderLists::new(pool.clone());
+    // Early talker, HELO, DNSBL, FCrDNS and karma in front of rspamd (MX only).
+    let connection_checks =
+        rmail::connection_checks::ConnectionChecks::from_lookup(|key| std::env::var(key).ok())?;
     let connections = std::sync::Arc::new(
         rmail::connection_registry::ConnectionRegistry::new(
             rmail::connection_registry::RegistryLimits::default(),
@@ -903,6 +906,7 @@ async fn serve() -> Result<(), String> {
                         .with_settings(spam_settings.clone()),
                         quarantine: Some(quarantine_store.clone()),
                         lists: Some(sender_lists.clone()),
+                        checks: Some(connection_checks.clone()),
                         srs: rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,
@@ -913,6 +917,7 @@ async fn serve() -> Result<(), String> {
                     certificates.clone(),
                     Some(connections.clone()),
                     Some(stats_recorder.clone()),
+                    Some(connection_checks.clone()),
                     stop.subscribe(),
                 ));
             }
@@ -939,6 +944,7 @@ async fn serve() -> Result<(), String> {
                         certificates.clone(),
                         Some(connections.clone()),
                         Some(stats_recorder.clone()),
+                        None,
                         stop.subscribe(),
                     ));
                 }

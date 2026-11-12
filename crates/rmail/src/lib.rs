@@ -18,6 +18,7 @@ pub mod bounce;
 pub mod clamav;
 pub mod cleaning;
 pub mod client_ip;
+pub mod connection_checks;
 pub mod connection_diagnostics;
 pub mod connection_registry;
 pub mod data_layout;

@@ -1,0 +1,311 @@
+//! Cheap connection checks before DATA on the MX path, layered in front of
+//! rspamd's content scoring: early talker, HELO validation, DNSBL, FCrDNS and
+//! a per-IP karma score.
+//!
+//! ```text
+//! MX_EARLY_TALKER_MS=1000   pause before the greeting; talking first -> 554 (0 = off)
+//! MX_DNSBL_ZONES=zone,...   DNSBLs checked at MAIL (none by default)
+//! OUTBOUND_DNS_SERVER=ip    resolver for FCrDNS (PTR); without it FCrDNS is skipped
+//! MX_KARMA_DEFER=-10        karma at or below which an IP gets 421 at connect
+//! ```
+//!
+//! Outcomes come from [`crate::smtp_hook_planner`]: a DNSBL listing or an
+//! early talker rejects; a missing/mismatched HELO or reverse DNS only lowers
+//! karma. Admin-wide allow entries skip all of it (checked by the caller).
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::lmtp::Failure;
+use crate::reputation_store::{KarmaStore, ReputationLimits};
+use crate::smtp_checks::{
+    DnsResolver as SyncResolver, FcrdnsLimits, HeloVerdict, ResolveFailure, assess_helo,
+    check_fcrdns,
+};
+use crate::smtp_hook_planner::{Action, Condition, Observations, Policy, decide};
+
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Karma deltas.
+pub const KARMA_FLAG: i64 = -1;
+pub const KARMA_BAD_RECIPIENT: i64 = -1;
+pub const KARMA_REJECTED: i64 = -3;
+pub const KARMA_ACCEPTED: i64 = 1;
+
+pub struct ConnectionChecks {
+    early_talker: Duration,
+    dnsbl_zones: Vec<String>,
+    resolver: Option<Arc<dyn crate::dns::DnsResolver>>,
+    karma: Mutex<KarmaStore>,
+    defer_at: i64,
+    policy: Policy,
+}
+
+impl ConnectionChecks {
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Arc<Self>, &'static str> {
+        let early_ms: u64 = lookup("MX_EARLY_TALKER_MS")
+            .map_or(Ok(1000), |v| v.trim().parse())
+            .map_err(|_| "invalid MX_EARLY_TALKER_MS")?;
+        if early_ms > 10_000 {
+            return Err("MX_EARLY_TALKER_MS must be at most 10000");
+        }
+        let dnsbl_zones: Vec<String> = lookup("MX_DNSBL_ZONES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|z| z.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|z| !z.is_empty())
+            .collect();
+        if dnsbl_zones.len() > 16
+            || dnsbl_zones
+                .iter()
+                .any(|z| !crate::smtp_checks::valid_hostname(z))
+        {
+            return Err("MX_DNSBL_ZONES must be up to 16 comma-separated zone names");
+        }
+        let resolver: Option<Arc<dyn crate::dns::DnsResolver>> = match lookup("OUTBOUND_DNS_SERVER")
+        {
+            Some(value) => {
+                let server = value
+                    .parse::<std::net::SocketAddr>()
+                    .or_else(|_| {
+                        value
+                            .parse::<IpAddr>()
+                            .map(|ip| std::net::SocketAddr::new(ip, 53))
+                    })
+                    .map_err(|_| "invalid OUTBOUND_DNS_SERVER")?;
+                Some(Arc::new(
+                    crate::dns::UdpTcpResolver::new(crate::dns::ResolverConfig {
+                        server,
+                        ..Default::default()
+                    })
+                    .map_err(|_| "invalid OUTBOUND_DNS_SERVER")?,
+                ))
+            }
+            None => None,
+        };
+        let defer_at: i64 = lookup("MX_KARMA_DEFER")
+            .map_or(Ok(-10), |v| v.trim().parse())
+            .map_err(|_| "invalid MX_KARMA_DEFER")?;
+        Self::new(
+            Duration::from_millis(early_ms),
+            dnsbl_zones,
+            resolver,
+            defer_at,
+        )
+    }
+
+    pub fn new(
+        early_talker: Duration,
+        dnsbl_zones: Vec<String>,
+        resolver: Option<Arc<dyn crate::dns::DnsResolver>>,
+        defer_at: i64,
+    ) -> Result<Arc<Self>, &'static str> {
+        let karma =
+            KarmaStore::new(ReputationLimits::default()).map_err(|_| "invalid karma limits")?;
+        let policy = Policy::audit()
+            .with(Condition::DnsblListed, Action::Reject)
+            .with(Condition::EarlyTalker, Action::Reject)
+            .with(Condition::HeloMissing, Action::Flag)
+            .with(Condition::HeloInvalid, Action::Flag)
+            .with(Condition::HeloMismatch, Action::Flag)
+            .with(Condition::FcrdnsNoPtr, Action::Flag)
+            .with(Condition::FcrdnsMismatch, Action::Flag);
+        Ok(Arc::new(Self {
+            early_talker,
+            dnsbl_zones,
+            resolver,
+            karma: Mutex::new(karma),
+            defer_at,
+            policy,
+        }))
+    }
+
+    pub fn early_talker(&self) -> Duration {
+        self.early_talker
+    }
+
+    /// 421 for an IP whose karma has fallen to the defer threshold.
+    pub fn connect(&self, ip: IpAddr) -> Option<Failure> {
+        let score = self.karma.lock().ok()?.score(&ip.to_string(), now())?;
+        (score <= self.defer_at)
+            .then(|| Failure::new(421, "4.7.0", "Too many errors from your address, try later"))
+    }
+
+    pub fn record(&self, ip: IpAddr, delta: i64) {
+        if let Ok(mut karma) = self.karma.lock() {
+            let _ = karma.record(&ip.to_string(), delta, now());
+        }
+    }
+
+    /// Evaluate HELO, DNSBL and FCrDNS for one connection (async DNS).
+    pub async fn evaluate(&self, ip: IpAddr, helo: &str) -> Result<(), Failure> {
+        let dnsbl = if self.dnsbl_zones.is_empty() {
+            Vec::new()
+        } else {
+            crate::ops_checks::check_dnsbl(ip, &self.dnsbl_zones, DNS_TIMEOUT).await
+        };
+        let fcrdns = match &self.resolver {
+            Some(resolver) => {
+                let resolver = resolver.clone();
+                let handle = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || {
+                    let mut adapter = Adapter { resolver, handle };
+                    check_fcrdns(ip, &mut adapter, FcrdnsLimits::default()).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            None => None,
+        };
+        let helo: HeloVerdict = assess_helo(helo, ip);
+        let observations = Observations {
+            dnsbl: &dnsbl,
+            helo: Some(helo),
+            fcrdns,
+            ..Observations::default()
+        };
+        let outcome = decide(&observations, &self.policy);
+        let flags = outcome
+            .findings
+            .iter()
+            .filter(|f| f.action == Action::Flag)
+            .count() as i64;
+        if flags > 0 {
+            self.record(ip, KARMA_FLAG * flags);
+        }
+        match outcome.action {
+            Action::Reject => {
+                self.record(ip, KARMA_REJECTED);
+                let listed: Vec<&str> = dnsbl
+                    .iter()
+                    .filter(|(_, r)| *r == crate::ops_checks::DnsblResult::Listed)
+                    .map(|(zone, _)| zone.as_str())
+                    .collect();
+                Err(Failure::new(
+                    554,
+                    "5.7.1",
+                    format!("Rejected: client address listed at {}", listed.join(", ")),
+                ))
+            }
+            Action::Defer => Err(Failure::temporary("4.7.1", "Try again later")),
+            Action::Flag | Action::Ignore => Ok(()),
+        }
+    }
+}
+
+/// Blocking PTR/forward lookups for FCrDNS over the async resolver.
+struct Adapter {
+    resolver: Arc<dyn crate::dns::DnsResolver>,
+    handle: tokio::runtime::Handle,
+}
+
+impl SyncResolver for Adapter {
+    fn reverse(&mut self, address: IpAddr) -> Result<Vec<String>, ResolveFailure> {
+        let suffix = if address.is_ipv4() {
+            "in-addr.arpa"
+        } else {
+            "ip6.arpa"
+        };
+        let name = format!("{}.{suffix}", crate::ops_checks::reverse_name(address));
+        let records = self.lookup(&name, crate::dns::RecordType::Ptr)?;
+        Ok(records
+            .into_iter()
+            .filter_map(|r| match r {
+                crate::dns::Record::Ptr(name) => Some(name),
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn forward(&mut self, name: &str) -> Result<Vec<IpAddr>, ResolveFailure> {
+        let mut addresses = Vec::new();
+        for record_type in [crate::dns::RecordType::A, crate::dns::RecordType::Aaaa] {
+            match self.lookup(name, record_type) {
+                Ok(records) => addresses.extend(records.into_iter().filter_map(|r| match r {
+                    crate::dns::Record::A(ip) => Some(IpAddr::V4(ip)),
+                    crate::dns::Record::Aaaa(ip) => Some(IpAddr::V6(ip)),
+                    _ => None,
+                })),
+                Err(ResolveFailure::NotFound) => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        if addresses.is_empty() {
+            return Err(ResolveFailure::NotFound);
+        }
+        Ok(addresses)
+    }
+}
+
+impl Adapter {
+    fn lookup(
+        &self,
+        name: &str,
+        record_type: crate::dns::RecordType,
+    ) -> Result<Vec<crate::dns::Record>, ResolveFailure> {
+        let resolver = self.resolver.clone();
+        let result = self.handle.block_on(async move {
+            tokio::time::timeout(DNS_TIMEOUT, resolver.lookup(name, record_type)).await
+        });
+        match result {
+            Ok(Ok(records)) => Ok(records),
+            Ok(Err(crate::dns::DnsError::NxDomain | crate::dns::DnsError::NoData)) => {
+                Err(ResolveFailure::NotFound)
+            }
+            _ => Err(ResolveFailure::Failed),
+        }
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bad_helo_lowers_karma_until_the_ip_is_deferred() {
+        let checks = ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3).unwrap();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        assert!(checks.connect(ip).is_none());
+        // A literal that is not the peer is only a flag (karma -1 each).
+        for _ in 0..3 {
+            assert!(checks.evaluate(ip, "[198.51.100.1]").await.is_ok());
+        }
+        let deferred = checks.connect(ip).unwrap();
+        assert_eq!(deferred.code, 421);
+        // A good HELO from another IP is untouched.
+        let other: IpAddr = "192.0.2.11".parse().unwrap();
+        assert!(checks.evaluate(other, "mail.example.org").await.is_ok());
+        assert!(checks.connect(other).is_none());
+        checks.record(other, KARMA_ACCEPTED);
+    }
+
+    #[test]
+    fn configuration_is_validated() {
+        let none = |_: &str| None;
+        assert_eq!(
+            ConnectionChecks::from_lookup(none).unwrap().early_talker(),
+            Duration::from_secs(1)
+        );
+        assert!(
+            ConnectionChecks::from_lookup(|k| (k == "MX_EARLY_TALKER_MS").then(|| "99999".into()))
+                .is_err()
+        );
+        assert!(
+            ConnectionChecks::from_lookup(|k| (k == "MX_DNSBL_ZONES").then(|| "bad zone".into()))
+                .is_err()
+        );
+        let zones = ConnectionChecks::from_lookup(|k| {
+            (k == "MX_DNSBL_ZONES").then(|| "zen.example.org, bl.example.net".into())
+        })
+        .unwrap();
+        assert_eq!(zones.dnsbl_zones, ["zen.example.org", "bl.example.net"]);
+    }
+}

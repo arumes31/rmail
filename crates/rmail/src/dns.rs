@@ -17,7 +17,7 @@
 //!   supplies one server address per resolver.
 //! - **No IDNA.** Names must already be ASCII A-labels; non-ASCII input is
 //!   rejected rather than silently converted.
-//! - **Only A, AAAA, MX, TXT and CNAME.** Other record types in an answer are
+//! - **Only A, AAAA, MX, TXT, PTR and CNAME.** Other record types in an answer are
 //!   skipped; other record types cannot be queried through the trait.
 //! - **No DNAME processing.** CNAME chains are followed by issuing follow-up
 //!   queries, bounded by [`ResolverConfig::max_cname_depth`].
@@ -103,6 +103,7 @@ pub enum RecordType {
     Cname,
     Mx,
     Txt,
+    Ptr,
 }
 
 impl RecordType {
@@ -112,6 +113,7 @@ impl RecordType {
             Self::A => 1,
             Self::Cname => 5,
             Self::Mx => 15,
+            Self::Ptr => 12,
             Self::Txt => 16,
             Self::Aaaa => 28,
         }
@@ -126,6 +128,7 @@ pub enum Record {
     Cname(String),
     Mx { preference: u16, exchange: String },
     Txt(String),
+    Ptr(String),
 }
 
 impl Record {
@@ -137,6 +140,7 @@ impl Record {
             Self::Cname(_) => RecordType::Cname,
             Self::Mx { .. } => RecordType::Mx,
             Self::Txt(_) => RecordType::Txt,
+            Self::Ptr(_) => RecordType::Ptr,
         }
     }
 }
@@ -1023,13 +1027,17 @@ fn parse_response(
                     }
                     records.push(Record::A(Ipv4Addr::new(data[0], data[1], data[2], data[3])));
                 }
-                5 => {
+                5 | 12 => {
                     let mut name_cursor = cursor;
                     let target = read_name(bytes, &mut name_cursor)?;
                     if name_cursor != data_end {
                         return Err(DnsError::Malformed);
                     }
-                    records.push(Record::Cname(target));
+                    records.push(if record_type == 5 {
+                        Record::Cname(target)
+                    } else {
+                        Record::Ptr(target)
+                    });
                 }
                 15 => {
                     if data_length < 3 {

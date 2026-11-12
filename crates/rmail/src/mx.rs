@@ -435,9 +435,26 @@ pub struct MxSink {
     lists: Option<Arc<crate::sender_lists::SenderLists>>,
     /// The current transaction matched an admin-wide allow entry.
     allowed: bool,
+    checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
+    /// Connection-check outcome, evaluated once per connection.
+    checked: Option<Option<Failure>>,
 }
 
 impl MxSink {
+    pub fn with_checks(
+        mut self,
+        checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
+    ) -> Self {
+        self.checks = checks;
+        self
+    }
+
+    fn karma(&self, delta: i64) {
+        if let (Some(checks), Some(ip)) = (&self.checks, self.client.0) {
+            checks.record(ip, delta);
+        }
+    }
+
     pub fn with_lists(mut self, lists: Option<Arc<crate::sender_lists::SenderLists>>) -> Self {
         self.lists = lists;
         self
@@ -483,6 +500,8 @@ impl MxSink {
             quarantine: None,
             lists: None,
             allowed: false,
+            checks: None,
+            checked: None,
         }
     }
 }
@@ -600,7 +619,10 @@ impl RecipientSink for MxSink {
             match self.directory.route(&lookup) {
                 Ok(Route::Deliver(targets)) => targets,
                 Ok(Route::Discard) => Vec::new(),
-                Ok(Route::Rejected(failure)) => return RcptResult::Rejected(failure),
+                Ok(Route::Rejected(failure)) => {
+                    self.karma(crate::connection_checks::KARMA_BAD_RECIPIENT);
+                    return RcptResult::Rejected(failure);
+                }
                 Err(LookupError) => {
                     return RcptResult::Rejected(Failure::temporary(
                         "4.3.0",
@@ -638,18 +660,28 @@ impl RecipientSink for MxSink {
 
     fn check_mail(&mut self, sender: Option<&str>) -> Option<Failure> {
         self.allowed = false;
-        let lists = self.lists.as_ref()?;
-        let senders: Vec<String> = sender.map(str::to_ascii_lowercase).into_iter().collect();
-        match lists.global(self.client.0, &senders) {
-            Some(crate::sender_lists::ListKind::Block) => {
-                Some(Failure::permanent("5.7.1", "Rejected by local policy"))
+        if let Some(lists) = self.lists.as_ref() {
+            let senders: Vec<String> = sender.map(str::to_ascii_lowercase).into_iter().collect();
+            match lists.global(self.client.0, &senders) {
+                Some(crate::sender_lists::ListKind::Block) => {
+                    return Some(Failure::permanent("5.7.1", "Rejected by local policy"));
+                }
+                Some(crate::sender_lists::ListKind::Allow) => {
+                    // Allow-listed senders/IPs skip the connection checks too.
+                    self.allowed = true;
+                    return None;
+                }
+                None => {}
             }
-            Some(crate::sender_lists::ListKind::Allow) => {
-                self.allowed = true;
-                None
-            }
-            None => None,
         }
+        if self.checked.is_none()
+            && let (Some(checks), Some(ip), Some(runtime)) =
+                (self.checks.clone(), self.client.0, self.runtime.as_ref())
+        {
+            let helo = self.client.1.clone();
+            self.checked = Some(runtime.block_on(checks.evaluate(ip, &helo)).err());
+        }
+        self.checked.clone().flatten()
     }
 
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
@@ -676,9 +708,15 @@ impl RecipientSink for MxSink {
                         return self.hold(recipients, message);
                     }
                 }
-                Err(failure) => return DeliveryResult::Failed(failure),
+                Err(failure) => {
+                    if failure.code >= 500 {
+                        self.karma(crate::connection_checks::KARMA_REJECTED);
+                    }
+                    return DeliveryResult::Failed(failure);
+                }
             }
         }
+        self.karma(crate::connection_checks::KARMA_ACCEPTED);
         self.publish_targets(recipients, message)
     }
 }
@@ -691,6 +729,7 @@ pub struct MxServices {
     pub filter: ContentFilter,
     pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
     pub lists: Option<Arc<crate::sender_lists::SenderLists>>,
+    pub checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
     pub srs: Option<SrsRewriter>,
 }
 
@@ -710,6 +749,7 @@ impl MxServices {
             .with_srs(self.srs.clone())
             .with_quarantine(self.quarantine.clone())
             .with_lists(self.lists.clone())
+            .with_checks(self.checks.clone())
         }
     }
 }
@@ -739,6 +779,7 @@ pub async fn serve<S, F>(
     tls: watch::Receiver<Arc<rustls::ServerConfig>>,
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
     stats: Option<crate::stats::StatsRecorder>,
+    checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), &'static str>
 where
@@ -784,6 +825,7 @@ where
                 let tls = tls.borrow().clone();
                 let registry = registry.clone();
                 let stats = stats.clone();
+                let checks = checks.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
                     let tracked = registry
@@ -795,7 +837,7 @@ where
                         session = session.with_recorder(stats);
                     }
                     let session = session.with_peer(peer.ip());
-                    let _ = handle_connection(stream, session, mode, tls, tracked.as_ref()).await;
+                    let _ = handle_connection(stream, session, mode, tls, tracked.as_ref(), checks.as_deref(), peer.ip()).await;
                 });
             }
         }
@@ -814,8 +856,32 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
     mode: TlsMode,
     tls: Arc<rustls::ServerConfig>,
     tracked: Option<&crate::connection_registry::TrackedConnection>,
+    checks: Option<&crate::connection_checks::ConnectionChecks>,
+    peer: std::net::IpAddr,
 ) -> Result<(), &'static str> {
     let _ = stream.set_nodelay(true);
+    if let Some(checks) = checks {
+        if let Some(failure) = checks.connect(peer) {
+            let line = format!("{} {} {}\r\n", failure.code, failure.status, failure.text);
+            let _ = stream.write_all(line.as_bytes()).await;
+            return Ok(());
+        }
+        // Early talker: a client that sends before our greeting is not a
+        // patient RFC 5321 client (Haraka/Legacy early_talker).
+        if !checks.early_talker().is_zero() {
+            let mut probe = [0u8; 1];
+            if let Ok(Ok(read)) =
+                tokio::time::timeout(checks.early_talker(), stream.peek(&mut probe)).await
+                && read > 0
+            {
+                checks.record(peer, crate::connection_checks::KARMA_REJECTED);
+                let _ = stream
+                    .write_all(b"554 5.7.1 Protocol violation: talking before the greeting\r\n")
+                    .await;
+                return Ok(());
+            }
+        }
+    }
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     if mode == TlsMode::Implicit {
         let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
@@ -1056,6 +1122,7 @@ mod tests {
                 filter: ContentFilter::default(),
                 quarantine: None,
                 lists: None,
+                checks: None,
                 srs: None,
             }
             .sink_factory("mx.test".into()),
@@ -1063,6 +1130,7 @@ mod tests {
             tls_rx,
             None,
             Some(stats.clone()),
+            None,
             stop_rx,
         ));
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
