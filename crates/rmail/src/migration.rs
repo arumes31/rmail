@@ -174,6 +174,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0023_admin_identity_edits.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            24,
+            "antispam score tiers".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0024_antispam_settings.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
@@ -273,6 +280,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=23).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=24).collect::<Vec<_>>());
     }
 }

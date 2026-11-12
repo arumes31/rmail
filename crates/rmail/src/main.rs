@@ -238,6 +238,8 @@ async fn serve() -> Result<(), String> {
     );
     let stats_recorder =
         rmail::stats::StatsRecorder::new(stats_registry.clone(), daily_stats.clone());
+    // One shared spam-tier cache for the MX filter and the admin API.
+    let spam_settings = rmail::spam_policy::SpamSettings::new(pool.clone());
     let connections = std::sync::Arc::new(
         rmail::connection_registry::ConnectionRegistry::new(
             rmail::connection_registry::RegistryLimits::default(),
@@ -601,6 +603,13 @@ async fn serve() -> Result<(), String> {
                 None => admin_router,
             };
             let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::spam_admin::SpamAdminState::new(
+                    spam_settings.clone(),
+                    dkim_authorizer.clone(),
+                ))
+                .router(),
+            );
+            let admin_router = admin_router.merge(
                 std::sync::Arc::new(rmail::mailbox_admin::MailboxAdminState::new(
                     pool.clone(),
                     dkim_authorizer.clone(),
@@ -867,7 +876,8 @@ async fn serve() -> Result<(), String> {
                         wake: queue.wake(),
                         filter: rmail::mx::ContentFilter::from_lookup(|key| {
                             std::env::var(key).ok()
-                        })?,
+                        })?
+                        .with_settings(spam_settings.clone()),
                         srs: rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,

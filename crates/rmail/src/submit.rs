@@ -243,6 +243,9 @@ impl RecipientSink for SubmitSink {
     }
 
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        // A user must not be able to route a colleague's copy into Junk.
+        let stripped = crate::spam_policy::strip_spam_headers(message);
+        let message = stripped.as_slice();
         if let Some(account) = self.account.as_ref().filter(|account| account.check_header) {
             // Only one From may exist: clients may show the first while the
             // check below and DKIM look at the last.

@@ -467,18 +467,16 @@ impl MaildirSink {
 
     /// Run the recipient's Sieve script (when present) and apply its actions.
     fn deliver_recipient(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
+        let junk = crate::spam_policy::is_junk(message);
         let Some(scripts) = self.sieve.clone() else {
-            return self.once(&format!("{address}\0INBOX"), |sink| {
-                sink.deliver_direct(address, message)
-            });
+            return self.keep(address, junk, message);
         };
-        let Ok((address, maildir_path)) = self.resolve(address) else {
+        let Ok((resolved, maildir_path)) = self.resolve(address) else {
             return DeliveryResult::Failed(Failure::permanent("5.1.1", "No such user here"));
         };
+        let address = resolved;
         let Some(script) = scripts.get(&address) else {
-            return self.once(&format!("{address}\0INBOX"), |sink| {
-                sink.deliver_checked(&address, &maildir_path, None, message)
-            });
+            return self.keep(&address, junk, message);
         };
         let view = match MessageView::new(message, self.sender.as_deref(), &address) {
             Ok(view) => view,
@@ -588,11 +586,25 @@ impl MaildirSink {
             }
         }
         if outcome.implicit_keep && !filed.iter().any(|known| known == "INBOX") {
-            return self.once(&format!("{address}\0INBOX"), |sink| {
-                sink.deliver_checked(&address, &maildir_path, None, message)
-            });
+            return self.keep(&address, junk, message);
         }
         DeliveryResult::Delivered
+    }
+
+    /// The default delivery (no Sieve decision): INBOX, or Junk when MX
+    /// marked the message as spam. Explicit Sieve keep/fileinto still win.
+    fn keep(&mut self, address: &str, junk: bool, message: &[u8]) -> DeliveryResult {
+        if !junk {
+            return self.once(&format!("{address}\0INBOX"), |sink| {
+                sink.deliver_direct(address, message)
+            });
+        }
+        let Ok((address, maildir_path)) = self.resolve(address) else {
+            return DeliveryResult::Failed(Failure::permanent("5.1.1", "No such user here"));
+        };
+        self.once(&format!("{address}\0Junk"), |sink| {
+            sink.deliver_fileinto(&address, &maildir_path, "Junk", message)
+        })
     }
 
     /// Deliver into one Maildir++ folder below the user's Maildir root.
@@ -830,6 +842,27 @@ mod tests {
                     .len()
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn spam_marked_mail_goes_to_the_junk_folder() {
+        let (_root, mail_root) = root();
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default()).unwrap();
+        let maildir = mail_root.join("example.test").join("bob").join("Maildir");
+        assert_eq!(
+            sink.deliver(
+                "bob@example.test",
+                b"X-Rmail-Spam: junk\r\nSubject: buy\r\n\r\nx\r\n"
+            ),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(files(&maildir.join(".Junk")), 1);
+        assert_eq!(files(&maildir), 0);
+        assert_eq!(
+            sink.deliver("bob@example.test", b"Subject: hi\r\n\r\nx\r\n"),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(files(&maildir), 1);
     }
 
     #[test]

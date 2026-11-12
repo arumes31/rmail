@@ -224,6 +224,8 @@ impl RecipientDirectory for PgDirectory {
 pub struct ContentFilter {
     rspamd: Option<Arc<crate::rspamd::RspamdClient>>,
     clamav: Option<Arc<crate::clamav::ClamAvClient>>,
+    /// Admin score tiers; defaults when unset.
+    settings: Option<Arc<crate::spam_policy::SpamSettings>>,
 }
 
 impl ContentFilter {
@@ -234,7 +236,13 @@ impl ContentFilter {
         Self {
             rspamd: rspamd.map(Arc::new),
             clamav: clamav.map(Arc::new),
+            settings: None,
         }
+    }
+
+    pub fn with_settings(mut self, settings: Arc<crate::spam_policy::SpamSettings>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     /// `RSPAMD_HOST`/`RSPAMD_PORT` and `CLAMAV_HOST`/`CLAMAV_PORT` enable a
@@ -312,13 +320,16 @@ impl ContentFilter {
             return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
         };
         use crate::rspamd::RspamdPolicy;
-        let score = format!(
-            "X-Spam-Score: {:.2} / {:.2}\r\n",
-            result.score, result.required_score
-        );
+        let thresholds = match &self.settings {
+            Some(settings) => settings.current().await,
+            None => crate::spam_policy::SpamThresholds::default(),
+        };
         match result.effective_policy() {
-            RspamdPolicy::Accept => Ok(score),
-            RspamdPolicy::AddHeader => Ok(format!("X-Spam: Yes\r\nX-Spam-Flag: YES\r\n{score}")),
+            // rspamd's own reject/greylist stand; otherwise the admin tiers
+            // decide tag / Junk / reject from the score.
+            RspamdPolicy::Accept | RspamdPolicy::AddHeader => {
+                thresholds.apply(result.score, result.required_score)
+            }
             RspamdPolicy::Greylist => Err(Failure::new(
                 451,
                 "4.7.1",
@@ -507,8 +518,10 @@ impl RecipientSink for MxSink {
     }
 
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        // Planted spam markers are never trusted.
+        let stripped = crate::spam_policy::strip_spam_headers(message);
         let mut filtered;
-        let mut message = message;
+        let mut message = stripped.as_slice();
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
             let verdict = runtime.block_on(self.filter.check(
@@ -1102,7 +1115,7 @@ mod tests {
         let message = String::from_utf8(jobs[0].2.clone()).unwrap();
         assert!(
             message.starts_with(
-                "X-Spam: Yes\r\nX-Spam-Flag: YES\r\nX-Spam-Score: 7.50 / 15.00\r\nReceived: "
+                "X-Rmail-Spam: junk\r\nX-Spam: Yes\r\nX-Spam-Flag: YES\r\nX-Spam-Score: 7.50 / 15.00\r\nReceived: "
             ),
             "{message}"
         );

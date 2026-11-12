@@ -200,6 +200,7 @@
     "mailflow/queue": { title: "queue", description: "Messages waiting for outbound delivery.", load: loadQueue },
     "protection/quarantine": { title: "quarantine", description: "Messages held by the antispam policy.", load: loadQuarantine },
     "protection/dkim": { title: "DKIM", description: "Signing keys per domain and the DNS records to publish.", load: loadDkim },
+    "protection/spam": { title: "spam filter", description: "Actions taken on the spam score of inbound mail.", load: loadSpamFilter },
     "recipients/mailboxes": { title: "mailboxes", description: "User mailboxes, forwarding and access.", load: loadMailboxes },
     "mailflow/accepteddomains": { title: "accepted domains", description: "Domains this server receives mail for.", load: loadDomains },
     "reporting/mailboxusage": { title: "mailbox usage", description: "Storage quotas per mailbox and domain.", load: loadQuota },
@@ -741,6 +742,41 @@
       ["Payload SHA-256", job.payload_sha256],
       ["Snapshot digest", job.snapshot_digest],
     ]);
+  }
+
+  async function loadSpamFilter(main) {
+    const current = await api("/antispam");
+    const form = node("form", "adm-form");
+    form.addEventListener("submit", (event) => event.preventDefault());
+    form.appendChild(node("div", "adm-form__notice", "Inbound mail is scored by rspamd. A message at or above a level gets that action; the highest level reached wins. rspamd's own reject and greylist decisions always apply."));
+    const part = node("div", "adm-form__section");
+    part.appendChild(node("h3", "", "actions by score"));
+    const number = (value) => {
+      const control = input("number", value);
+      control.step = "0.5";
+      return control;
+    };
+    const tag = field(part, "Tag from score", number(current.tag_score), "Adds X-Spam: Yes; the message stays in the inbox.");
+    const junk = field(part, "Junk folder from score", number(current.junk_score), "Delivered to the recipient's Junk folder unless their own filter rule decides otherwise.");
+    const reject = field(part, "Reject from score", number(current.reject_score), "Refused at SMTP with 554; the sender gets a bounce.");
+    form.appendChild(part);
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save", "mt-btn mt-btn--primary", async () => {
+        const body = { tag_score: Number(tag.value), junk_score: Number(junk.value), reject_score: Number(reject.value) };
+        if (!(body.tag_score <= body.junk_score && body.junk_score <= body.reject_score)) {
+          return toast("Levels must rise: tag, then Junk, then reject.", "warning");
+        }
+        try {
+          await api("/antispam", "PUT", body);
+          toast("Spam filter saved.");
+        } catch (error) {
+          handleError(error);
+        }
+      })
+    );
+    form.appendChild(actions);
+    main.appendChild(form);
   }
 
   async function loadDkim(main) {

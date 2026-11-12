@@ -221,4 +221,39 @@ async fn mailbox_admin_postgres_contract() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(&router, "DELETE", "/api/v1/admin/domains/native.test", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Spam score tiers: defaults, ordered updates only, app cannot insert rows.
+    let spam = Arc::new(rmail::spam_admin::SpamAdminState::new(
+        rmail::spam_policy::SpamSettings::new(app.clone()),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+    ))
+    .router();
+    let (status, tiers) = call(&spam, "GET", "/api/v1/admin/antispam", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tiers["junk_score"], 6.0);
+    let (status, _) = call(
+        &spam,
+        "PUT",
+        "/api/v1/admin/antispam",
+        Some(r#"{"tag_score":9,"junk_score":6,"reject_score":15}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &spam,
+        "PUT",
+        "/api/v1/admin/antispam",
+        Some(r#"{"tag_score":3,"junk_score":5.5,"reject_score":12}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, tiers) = call(&spam, "GET", "/api/v1/admin/antispam", None).await;
+    assert_eq!(tiers["reject_score"], 12.0);
+    assert!(
+        sqlx::query("UPDATE rmail.antispam_settings SET singleton=true")
+            .execute(&app)
+            .await
+            .is_err(),
+        "the app role may only update the score columns"
+    );
 }

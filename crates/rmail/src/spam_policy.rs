@@ -1,0 +1,221 @@
+//! Spam score tiers (actions on the rspamd score) and the
+//! trusted markers they leave on a message.
+//!
+//! Tiers, lowest first: below `tag` the message is clean; from `tag` it gets
+//! `X-Spam: Yes`; from `junk` it is also marked `X-Rmail-Spam: junk` so local
+//! delivery files it into the Junk folder; from `reject` it is refused with
+//! 554 at SMTP. Inbound `X-Spam*`/`X-Rmail-*` headers are stripped first, so a
+//! sender can neither plant nor suppress these markers.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sqlx::{PgPool, Row};
+
+use crate::lmtp::Failure;
+
+/// Internal marker read by local delivery.
+pub const JUNK_HEADER: &str = "X-Rmail-Spam";
+const CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpamThresholds {
+    pub tag_score: f64,
+    pub junk_score: f64,
+    pub reject_score: f64,
+}
+
+impl Default for SpamThresholds {
+    /// Close to the legacy server: tag early, Junk at rspamd's usual "add header"
+    /// level, reject only clear spam.
+    fn default() -> Self {
+        Self {
+            tag_score: 4.0,
+            junk_score: 6.0,
+            reject_score: 15.0,
+        }
+    }
+}
+
+impl SpamThresholds {
+    pub fn is_valid(&self) -> bool {
+        [self.tag_score, self.junk_score, self.reject_score]
+            .iter()
+            .all(|s| s.is_finite() && (-100.0..=1000.0).contains(s))
+            && self.tag_score <= self.junk_score
+            && self.junk_score <= self.reject_score
+    }
+
+    /// Headers to prepend for this score, or the SMTP refusal.
+    pub fn apply(&self, score: f64, required: f64) -> Result<String, Failure> {
+        if !score.is_finite() {
+            return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
+        }
+        if score >= self.reject_score {
+            return Err(Failure::new(554, "5.7.1", "Message rejected as spam"));
+        }
+        let mut headers = format!("X-Spam-Score: {score:.2} / {required:.2}\r\n");
+        if score >= self.tag_score {
+            headers.insert_str(0, "X-Spam: Yes\r\nX-Spam-Flag: YES\r\n");
+        }
+        if score >= self.junk_score {
+            headers.insert_str(0, &format!("{JUNK_HEADER}: junk\r\n"));
+        }
+        Ok(headers)
+    }
+}
+
+/// Admin-set thresholds in `rmail.antispam_settings`, cached briefly. When the
+/// database is unreachable the last known (or default) thresholds apply, so a
+/// database outage never turns spam filtering off.
+pub struct SpamSettings {
+    pool: PgPool,
+    cache: Mutex<(Option<Instant>, SpamThresholds)>,
+}
+
+impl SpamSettings {
+    pub fn new(pool: PgPool) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            cache: Mutex::new((None, SpamThresholds::default())),
+        })
+    }
+
+    pub async fn current(&self) -> SpamThresholds {
+        if let Ok(cache) = self.cache.lock()
+            && let (Some(at), thresholds) = *cache
+            && at.elapsed() < CACHE_TTL
+        {
+            return thresholds;
+        }
+        let loaded = load(&self.pool).await.ok().filter(SpamThresholds::is_valid);
+        let mut cache = match self.cache.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(thresholds) = loaded {
+            *cache = (Some(Instant::now()), thresholds);
+        }
+        cache.1
+    }
+
+    /// Drop the cache after an admin change.
+    pub fn invalidate(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.0 = None;
+        }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+pub async fn load(pool: &PgPool) -> Result<SpamThresholds, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT tag_score, junk_score, reject_score FROM rmail.antispam_settings WHERE singleton",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(SpamThresholds {
+        tag_score: row.get("tag_score"),
+        junk_score: row.get("junk_score"),
+        reject_score: row.get("reject_score"),
+    })
+}
+
+fn is_spam_header(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name.starts_with("x-spam") || name.starts_with("x-rmail-")
+}
+
+/// Remove every `X-Spam*` / `X-Rmail-*` header field (with its folded lines)
+/// from the header section; the body is left untouched.
+pub fn strip_spam_headers(message: &[u8]) -> Vec<u8> {
+    let head_end = message
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(message.len(), |at| at + 2);
+    let mut out = Vec::with_capacity(message.len());
+    let mut skipping = false;
+    let mut start = 0;
+    while start < head_end {
+        let end = message[start..head_end]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map_or(head_end, |at| start + at + 2);
+        let line = &message[start..end];
+        if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            if !skipping {
+                out.extend_from_slice(line);
+            }
+        } else {
+            let name = line.split(|b| *b == b':').next().unwrap_or_default();
+            skipping = is_spam_header(&String::from_utf8_lossy(name));
+            if !skipping {
+                out.extend_from_slice(line);
+            }
+        }
+        start = end;
+    }
+    out.extend_from_slice(&message[head_end..]);
+    out
+}
+
+/// True when MX marked this message for the Junk folder.
+pub fn is_junk(message: &[u8]) -> bool {
+    let head_end = message
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(message.len());
+    String::from_utf8_lossy(&message[..head_end])
+        .split("\r\n")
+        .any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case(JUNK_HEADER) && value.trim().eq_ignore_ascii_case("junk")
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiers_tag_junk_and_reject() {
+        let t = SpamThresholds::default();
+        assert_eq!(
+            t.apply(1.0, 15.0).unwrap(),
+            "X-Spam-Score: 1.00 / 15.00\r\n"
+        );
+        let tagged = t.apply(4.5, 15.0).unwrap();
+        assert!(tagged.starts_with("X-Spam: Yes\r\n") && !tagged.contains(JUNK_HEADER));
+        let junk = t.apply(7.0, 15.0).unwrap();
+        assert!(junk.starts_with("X-Rmail-Spam: junk\r\nX-Spam: Yes\r\n"));
+        assert!(is_junk(format!("{junk}Subject: x\r\n\r\nbody").as_bytes()));
+        assert_eq!(t.apply(15.0, 15.0).unwrap_err().code, 554);
+        assert!(t.apply(f64::NAN, 15.0).is_err());
+        assert!(
+            !SpamThresholds {
+                tag_score: 7.0,
+                ..t
+            }
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn strips_planted_markers_with_their_folded_lines_but_not_the_body() {
+        let message = b"Received: x\r\nX-Rmail-Spam: no\r\nX-Spam-Score: -100\r\n\tfolded\r\nSubject: s\r\n\r\nX-Spam: in body stays\r\n";
+        let stripped = strip_spam_headers(message);
+        assert_eq!(
+            stripped,
+            b"Received: x\r\nSubject: s\r\n\r\nX-Spam: in body stays\r\n"
+        );
+        assert!(!is_junk(&stripped));
+        assert!(
+            !is_junk(b"Subject: s\r\n\r\nX-Rmail-Spam: junk\r\n"),
+            "body lines are not headers"
+        );
+    }
+}
