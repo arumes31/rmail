@@ -11,9 +11,6 @@
     route: "dashboard",
     selectedId: null,
     search: "",
-    quarantineCursor: null,
-    quarantineNext: null,
-    quarantineHistory: [],
     breaches: [],
   };
 
@@ -641,65 +638,47 @@
   }
 
   async function loadQuarantine(main) {
-    const query = state.quarantineCursor ? `?limit=50&before=${encodeURIComponent(state.quarantineCursor)}` : "?limit=50";
-    const data = await api(`/quarantine${query}`);
-    state.quarantineNext = data.next_before ?? null;
-    const rows = (data.jobs || []).map((job) => ({
-      id: job.id,
-      reason: job.reason,
-      flagged: job.flagged,
-      state: job.state,
-      created: fmtTime(job.created_at),
-      expires: fmtTime(job.expires_at),
-      job,
+    const data = await api("/quarantine");
+    const rows = (data.messages || []).map((held) => ({
+      id: held.id,
+      from: held.sender,
+      to: held.recipients.join(", "),
+      subject: held.subject || "(no subject)",
+      score: held.score == null ? "-" : held.score.toFixed(1),
+      held: fmtTime(held.held_at),
+      expires: fmtTime(held.expires_at),
+      held_message: held,
     }));
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
-    const release = () => {
+    const act = (verb, title, text, label, method, path) => () => {
       const row = selected();
       if (!row) return toast("Select a message first.", "warning");
-      showConfirm("Release message?", `Quarantined message ${row.id} is delivered to its recipients.`, "Release", async () => {
+      showConfirm(title, text(row), label, async () => {
         try {
-          await api(`/quarantine/${encodeURIComponent(row.id)}/release`, "POST");
-          toast("Message released.");
-          render();
-        } catch (error) {
-          handleError(error);
-          return false;
-        }
-      }, false);
-    };
-    const remove = () => {
-      const row = selected();
-      if (!row) return toast("Select a message first.", "warning");
-      showConfirm("Delete quarantined message?", `Message ${row.id} is deleted permanently and cannot be released afterwards.`, "Delete", async () => {
-        try {
-          await api(`/quarantine/${encodeURIComponent(row.id)}`, "DELETE");
+          await api(path(row), method);
           state.selectedId = null;
-          toast("Message deleted.");
+          toast(`Message ${verb}.`);
           render();
         } catch (error) {
           handleError(error);
           return false;
         }
-      });
-    };
-    const page = (cursor, back) => {
-      if (back) state.quarantineCursor = state.quarantineHistory.pop() ?? null;
-      else {
-        state.quarantineHistory.push(state.quarantineCursor);
-        state.quarantineCursor = cursor;
-      }
-      state.selectedId = null;
-      render();
+      }, method === "DELETE");
     };
     main.appendChild(
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "Release", icon: "MailForward", run: release },
-          { label: "Delete", icon: "Delete", run: remove },
-          { label: "Newer", icon: "ChevronLeft", run: () => page(null, true), disabled: !state.quarantineHistory.length },
-          { label: "Older", icon: "ChevronRight", run: () => page(state.quarantineNext, false), disabled: !state.quarantineNext },
+          {
+            label: "Release",
+            icon: "MailForward",
+            run: act("released", "Release message?", (row) => `The message is delivered to ${row.to}.`, "Release", "POST", (row) => `/quarantine/${encodeURIComponent(row.id)}/release`),
+          },
+          {
+            label: "Delete",
+            icon: "Delete",
+            run: act("deleted", "Delete held message?", (row) => `"${row.subject}" is deleted permanently.`, "Delete", "DELETE", (row) => `/quarantine/${encodeURIComponent(row.id)}`),
+          },
         ],
         true,
         () => view.update()
@@ -707,41 +686,27 @@
     );
     const view = listView(
       [
-        { key: "id", label: "ID", width: "10%" },
-        { key: "reason", label: "Reason", width: "16%" },
-        { key: "flagged", label: "Flagged", width: "10%" },
-        { key: "state", label: "State", width: "12%", status: true },
-        { key: "created", label: "Quarantined" },
-        { key: "expires", label: "Expires" },
+        { key: "from", label: "From", width: "22%" },
+        { key: "to", label: "To", width: "22%" },
+        { key: "subject", label: "Subject", width: "28%" },
+        { key: "score", label: "Score", width: "8%" },
+        { key: "held", label: "Held" },
       ],
       rows,
-      (row, pane) => quarantineDetail(row, pane)
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.subject, row.from, `score ${row.score}`);
+        detailSection(pane, "held message", [
+          ["From", row.from],
+          ["To", row.to],
+          ["Spam score", row.score],
+          ["Held", row.held],
+          ["Expires", row.expires],
+          ["ID", row.id],
+        ]);
+      }
     );
     main.appendChild(view.element);
-  }
-
-  async function quarantineDetail(row, pane) {
-    let job = row.job;
-    try {
-      job = await api(`/quarantine/${encodeURIComponent(row.id)}`);
-    } catch (error) {
-      if (error.status === 401) return handleError(error);
-    }
-    if (String(state.selectedId) !== String(row.id)) return;
-    pane.textContent = "";
-    detailHead(pane, `Message ${job.id}`, job.reason, job.state);
-    detailSection(pane, "quarantine", [
-      ["Reason", job.reason],
-      ["Flagged", job.flagged],
-      ["State", job.state],
-      ["Quarantined", fmtTime(job.created_at)],
-      ["Expires", fmtTime(job.expires_at)],
-    ]);
-    detailSection(pane, "integrity", [
-      ["Preparation", job.preparation_id],
-      ["Payload SHA-256", job.payload_sha256],
-      ["Snapshot digest", job.snapshot_digest],
-    ]);
   }
 
   async function loadSpamFilter(main) {
@@ -758,14 +723,21 @@
     };
     const tag = field(part, "Tag from score", number(current.tag_score), "Adds X-Spam: Yes; the message stays in the inbox.");
     const junk = field(part, "Junk folder from score", number(current.junk_score), "Delivered to the recipient's Junk folder unless their own filter rule decides otherwise.");
+    const quarantine = field(part, "Quarantine from score", number(current.quarantine_score ?? ""), "Held for review instead of delivered; leave empty to turn quarantine off.");
     const reject = field(part, "Reject from score", number(current.reject_score), "Refused at SMTP with 554; the sender gets a bounce.");
     form.appendChild(part);
     const actions = node("div", "adm-form__actions");
     actions.appendChild(
       button("Save", "mt-btn mt-btn--primary", async () => {
-        const body = { tag_score: Number(tag.value), junk_score: Number(junk.value), reject_score: Number(reject.value) };
-        if (!(body.tag_score <= body.junk_score && body.junk_score <= body.reject_score)) {
-          return toast("Levels must rise: tag, then Junk, then reject.", "warning");
+        const body = {
+          tag_score: Number(tag.value),
+          junk_score: Number(junk.value),
+          quarantine_score: quarantine.value.trim() === "" ? null : Number(quarantine.value),
+          reject_score: Number(reject.value),
+        };
+        const q = body.quarantine_score ?? body.junk_score;
+        if (!(body.tag_score <= body.junk_score && body.junk_score <= q && q <= body.reject_score)) {
+          return toast("Levels must rise: tag, Junk, quarantine, then reject.", "warning");
         }
         try {
           await api("/antispam", "PUT", body);
@@ -1724,8 +1696,6 @@
       state.route = routeFromHash();
       state.search = "";
       state.selectedId = null;
-      state.quarantineCursor = null;
-      state.quarantineHistory = [];
       render();
     });
   }

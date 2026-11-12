@@ -12,10 +12,8 @@ use axum::Router;
 use axum::http::{HeaderValue, header};
 use axum::middleware;
 use axum::response::Response;
-use sqlx::PgPool;
 
 use crate::admin_auth::AdminAuthorizer;
-use crate::antispam::quarantine::QuarantineLimits;
 use crate::connection_registry::ConnectionRegistry;
 use crate::diagnostics_web::{DiagnosticsLimits, DiagnosticsWebState};
 use crate::dovecot_stats::DovecotStats;
@@ -23,7 +21,6 @@ use crate::haraka_status_web::HarakaStatusWebState;
 use crate::http_guard::GuardState;
 use crate::monitoring_snapshot::SnapshotLimits;
 use crate::monitoring_thresholds::{Thresholds, ThresholdsWebState};
-use crate::quarantine_admin::{PgQuarantineAdmin, QuarantineWebState};
 use crate::queue_spool::{QueuePolicy, QueueSpool};
 use crate::queue_web::{QueueViewLimits, QueueWebState};
 use crate::quota_store::QuotaStore;
@@ -54,8 +51,8 @@ impl std::error::Error for AdminApiError {}
 
 pub struct AdminApiParts {
     pub authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
-    /// Application pool for the quarantine admin functions.
-    pub pool: Option<PgPool>,
+    /// Held spam (`/data/quarantine`). `None` keeps the routes absent.
+    pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
     /// Present only when `QUOTA_STORE_DIR` is configured.
     pub quota_store: Option<QuotaStore>,
     pub mail_root: PathBuf,
@@ -107,10 +104,11 @@ pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
         ));
         router = router.merge(quota.router());
     }
-    if let Some(pool) = parts.pool {
-        let admin = PgQuarantineAdmin::new(pool, QuarantineLimits::default())
-            .map_err(|_| AdminApiError::InvalidQuarantine)?;
-        let quarantine = Arc::new(QuarantineWebState::new(Arc::new(admin), authorizer.clone()));
+    if let Some(store) = parts.quarantine {
+        let quarantine = Arc::new(crate::quarantine_store::QuarantineAdminState::new(
+            store,
+            authorizer.clone(),
+        ));
         router = router.merge(quarantine.router());
     }
     if let Some(thresholds) = parts.thresholds {
@@ -193,7 +191,7 @@ mod tests {
         let store = QuotaStore::create(root.join("quota")).unwrap();
         AdminApiParts {
             authorizer: Arc::new(StaticToken::new(TOKEN).unwrap()),
-            pool: None,
+            quarantine: None,
             quota_store: Some(store),
             mail_root: root.join("mail"),
             spool,
@@ -356,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quarantine_is_absent_without_a_pool_and_limits_are_validated() {
+    async fn quarantine_is_absent_without_a_store_and_limits_are_validated() {
         let root = tempfile::tempdir().unwrap();
         let app = app(parts(root.path()));
         assert_eq!(

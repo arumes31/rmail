@@ -100,6 +100,13 @@ async fn serve() -> Result<(), String> {
     let config = Config::from_env().map_err(|e| e.to_string())?;
     // These configured the removed Haraka-parity submission parser; refuse
     // them instead of silently ignoring a setting the operator relies on.
+    if std::env::var_os("QUARANTINE_MAINTENANCE_URL").is_some() {
+        return Err(
+            "QUARANTINE_MAINTENANCE_URL is no longer used: held spam lives in \
+             /data/quarantine and expires on its own; remove the setting"
+                .into(),
+        );
+    }
     if config.smtp_input.is_some() {
         return Err(
             "SMTP_INPUT_PROFILE (and SMTP_RFC1869_STRICT, SMTP_ADDRESS_PROFILE, \
@@ -423,21 +430,25 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             ));
         }
-        if let Some(maintenance) = config.quarantine_maintenance.clone() {
-            services.spawn(rmail::antispam::quarantine_retention::run(
-                maintenance.migrator_url,
-                Duration::from_secs(maintenance.interval_secs),
-                rmail::antispam::quarantine_retention::RetentionLimits {
-                    max_expire: maintenance.max_expire,
-                    max_purge: maintenance.max_purge,
-                    tombstone_age: Duration::from_secs(
-                        maintenance.tombstone_age_days.saturating_mul(86_400),
-                    ),
-                    transaction_timeout: Duration::from_secs(30),
-                },
-                stop.subscribe(),
-            ));
-        }
+        // Held spam lives in /data/quarantine; releases go back to the queue.
+        let quarantine_store = std::sync::Arc::new(
+            rmail::quarantine_store::QuarantineStore::open(
+                &layout.quarantine,
+                std::sync::Arc::new(
+                    rmail::alias_forward::QueueForwarder::new(
+                        rmail::queue_spool::QueueSpool::create(&layout.queue)
+                            .map_err(|_| "cannot open the queue spool for quarantine releases")?,
+                        rmail::queue_spool::QueuePolicy::default(),
+                    )
+                    .map_err(|_| "invalid quarantine release policy")?,
+                ),
+            )
+            .map_err(|_| "cannot open the quarantine store")?,
+        );
+        services.spawn(rmail::quarantine_store::expire_loop(
+            quarantine_store.clone(),
+            stop.subscribe(),
+        ));
         let mut router = rmail::http_router(pool.clone(), http_settings.clone());
         let acme = match config.acme.clone() {
             Some(acme) => {
@@ -582,7 +593,7 @@ async fn serve() -> Result<(), String> {
             let dkim_authorizer = authorizer.clone();
             let parts = rmail::admin_api::AdminApiParts {
                 authorizer,
-                pool: Some(pool.clone()),
+                quarantine: Some(quarantine_store.clone()),
                 quota_store,
                 mail_root: layout.mail.clone(),
                 spool,
@@ -878,6 +889,7 @@ async fn serve() -> Result<(), String> {
                             std::env::var(key).ok()
                         })?
                         .with_settings(spam_settings.clone()),
+                        quarantine: Some(quarantine_store.clone()),
                         srs: rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,

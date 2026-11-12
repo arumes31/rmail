@@ -296,7 +296,7 @@ impl ContentFilter {
         recipients: &[&str],
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
-    ) -> Result<String, Failure> {
+    ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
             match clamav.scan(message).await {
                 crate::clamav::ScanResult::Clean => {}
@@ -307,7 +307,10 @@ impl ContentFilter {
             }
         }
         let Some(rspamd) = &self.rspamd else {
-            return Ok(String::new());
+            return Ok(crate::spam_policy::Verdict {
+                headers: String::new(),
+                quarantine: false,
+            });
         };
         let request = crate::rspamd::CheckRequest {
             message,
@@ -426,9 +429,18 @@ pub struct MxSink {
     runtime: Option<tokio::runtime::Handle>,
     client: (Option<std::net::IpAddr>, String),
     srs: Option<SrsRewriter>,
+    quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
 }
 
 impl MxSink {
+    pub fn with_quarantine(
+        mut self,
+        quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    ) -> Self {
+        self.quarantine = quarantine;
+        self
+    }
+
     pub fn with_srs(mut self, srs: Option<SrsRewriter>) -> Self {
         self.srs = srs;
         self
@@ -458,6 +470,101 @@ impl MxSink {
             runtime: None,
             client: (None, String::new()),
             srs: None,
+            quarantine: None,
+        }
+    }
+}
+
+impl MxSink {
+    /// Queue the message for every route target of `recipients`; external
+    /// targets get the SRS sender.
+    fn publish_targets(&self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        let mut targets: Vec<String> = Vec::new();
+        for recipient in recipients {
+            for target in self
+                .routes
+                .get(&recipient.to_ascii_lowercase())
+                .into_iter()
+                .flatten()
+            {
+                if !targets.contains(target) {
+                    targets.push(target.clone());
+                }
+            }
+        }
+        if targets.is_empty() {
+            return DeliveryResult::Delivered;
+        }
+        // External targets get the SRS-rewritten sender so SPF passes at the
+        // receiver; local targets keep the original sender.
+        let mut jobs: Vec<(Option<String>, Vec<String>)> = vec![(self.sender.clone(), targets)];
+        if let (Some(srs), Some(sender)) = (&self.srs, self.sender.as_deref()) {
+            let mut local = Vec::new();
+            let mut remote = Vec::new();
+            for target in std::mem::take(&mut jobs[0].1) {
+                let domain = target.rsplit_once('@').map_or("", |(_, d)| d);
+                match self.directory.is_local_domain(domain) {
+                    Ok(true) => local.push(target),
+                    Ok(false) => remote.push(target),
+                    Err(_) => {
+                        return DeliveryResult::Failed(Failure::temporary(
+                            "4.3.0",
+                            "Recipient lookup unavailable",
+                        ));
+                    }
+                }
+            }
+            jobs[0].1 = local;
+            if !remote.is_empty() {
+                let Ok(rewritten) = srs.forward(sender) else {
+                    return DeliveryResult::Failed(Failure::temporary(
+                        "4.3.0",
+                        "SRS rewrite failed",
+                    ));
+                };
+                jobs.push((Some(rewritten), remote));
+            }
+        }
+        // shortcut: two jobs are not atomic; a failure on the second makes the
+        // client retry and the first set may receive a duplicate (rare, local disk).
+        for (sender, targets) in jobs.iter().filter(|(_, targets)| !targets.is_empty()) {
+            if self
+                .queue
+                .publish(sender.as_deref(), targets, message)
+                .is_err()
+            {
+                return DeliveryResult::Failed(Failure::temporary("4.3.0", "Queue unavailable"));
+            }
+        }
+        self.wake.notify_one();
+        DeliveryResult::Delivered
+    }
+
+    /// Hold for review under the resolved delivery targets (what a release
+    /// delivers to). Without a store the message goes to Junk instead, so a
+    /// misconfiguration never silently delivers spam to the inbox.
+    fn hold(&self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        let Some(store) = &self.quarantine else {
+            let mut junk = format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER).into_bytes();
+            junk.extend_from_slice(message);
+            return self.publish_targets(recipients, &junk);
+        };
+        let local: Vec<String> = recipients
+            .iter()
+            .flat_map(|r| {
+                self.routes
+                    .get(&r.to_ascii_lowercase())
+                    .into_iter()
+                    .flatten()
+            })
+            .cloned()
+            .collect();
+        match store.hold(self.sender.as_deref(), &local, message) {
+            Ok(_) => DeliveryResult::Delivered,
+            Err(crate::quarantine_store::QuarantineError::Invalid) if local.is_empty() => {
+                DeliveryResult::Delivered
+            }
+            Err(_) => DeliveryResult::Failed(Failure::temporary("4.3.0", "Quarantine unavailable")),
         }
     }
 }
@@ -532,74 +639,18 @@ impl RecipientSink for MxSink {
                 self.client.0,
             ));
             match verdict {
-                Ok(headers) if headers.is_empty() => {}
-                Ok(headers) => {
-                    filtered = headers.into_bytes();
+                Ok(verdict) => {
+                    filtered = verdict.headers.into_bytes();
                     filtered.extend_from_slice(message);
                     message = &filtered;
+                    if verdict.quarantine {
+                        return self.hold(recipients, message);
+                    }
                 }
                 Err(failure) => return DeliveryResult::Failed(failure),
             }
         }
-        let mut targets: Vec<String> = Vec::new();
-        for recipient in recipients {
-            for target in self
-                .routes
-                .get(&recipient.to_ascii_lowercase())
-                .into_iter()
-                .flatten()
-            {
-                if !targets.contains(target) {
-                    targets.push(target.clone());
-                }
-            }
-        }
-        if targets.is_empty() {
-            return DeliveryResult::Delivered;
-        }
-        // External targets get the SRS-rewritten sender so SPF passes at the
-        // receiver; local targets keep the original sender.
-        let mut jobs: Vec<(Option<String>, Vec<String>)> = vec![(self.sender.clone(), targets)];
-        if let (Some(srs), Some(sender)) = (&self.srs, self.sender.as_deref()) {
-            let mut local = Vec::new();
-            let mut remote = Vec::new();
-            for target in std::mem::take(&mut jobs[0].1) {
-                let domain = target.rsplit_once('@').map_or("", |(_, d)| d);
-                match self.directory.is_local_domain(domain) {
-                    Ok(true) => local.push(target),
-                    Ok(false) => remote.push(target),
-                    Err(_) => {
-                        return DeliveryResult::Failed(Failure::temporary(
-                            "4.3.0",
-                            "Recipient lookup unavailable",
-                        ));
-                    }
-                }
-            }
-            jobs[0].1 = local;
-            if !remote.is_empty() {
-                let Ok(rewritten) = srs.forward(sender) else {
-                    return DeliveryResult::Failed(Failure::temporary(
-                        "4.3.0",
-                        "SRS rewrite failed",
-                    ));
-                };
-                jobs.push((Some(rewritten), remote));
-            }
-        }
-        // shortcut: two jobs are not atomic; a failure on the second makes the
-        // client retry and the first set may receive a duplicate (rare, local disk).
-        for (sender, targets) in jobs.iter().filter(|(_, targets)| !targets.is_empty()) {
-            if self
-                .queue
-                .publish(sender.as_deref(), targets, message)
-                .is_err()
-            {
-                return DeliveryResult::Failed(Failure::temporary("4.3.0", "Queue unavailable"));
-            }
-        }
-        self.wake.notify_one();
-        DeliveryResult::Delivered
+        self.publish_targets(recipients, message)
     }
 }
 
@@ -609,6 +660,7 @@ pub struct MxServices {
     pub queue: Arc<dyn AliasForwarder + Send + Sync>,
     pub wake: Arc<Notify>,
     pub filter: ContentFilter,
+    pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
     pub srs: Option<SrsRewriter>,
 }
 
@@ -626,6 +678,7 @@ impl MxServices {
             )
             .with_filter(self.filter.clone(), runtime.clone())
             .with_srs(self.srs.clone())
+            .with_quarantine(self.quarantine.clone())
         }
     }
 }
@@ -970,6 +1023,7 @@ mod tests {
                 queue: queue.clone(),
                 wake: wake.clone(),
                 filter: ContentFilter::default(),
+                quarantine: None,
                 srs: None,
             }
             .sink_factory("mx.test".into()),

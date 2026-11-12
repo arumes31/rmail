@@ -1,7 +1,7 @@
 //! Admin API for the spam score tiers (`rmail.antispam_settings`).
 //!
 //! ```text
-//! GET /api/v1/admin/antispam   {"tag_score":4.0,"junk_score":6.0,"reject_score":15.0}
+//! GET /api/v1/admin/antispam   {"tag_score":4.0,"junk_score":6.0,"quarantine_score":null,"reject_score":15.0}
 //! PUT /api/v1/admin/antispam   same body; tiers must be ordered and finite
 //! ```
 
@@ -66,16 +66,17 @@ async fn update(
     if !thresholds.is_valid() {
         return reply(
             StatusCode::BAD_REQUEST,
-            "scores must be finite, between -100 and 1000, and tag <= junk <= reject",
+            "scores must be finite, between -100 and 1000, and tag <= junk <= quarantine <= reject",
         );
     }
     let result = sqlx::query(
         "UPDATE rmail.antispam_settings SET tag_score=$1, junk_score=$2, reject_score=$3, \
-         updated_at=clock_timestamp() WHERE singleton",
+         quarantine_score=$4, updated_at=clock_timestamp() WHERE singleton",
     )
     .bind(thresholds.tag_score)
     .bind(thresholds.junk_score)
     .bind(thresholds.reject_score)
+    .bind(thresholds.quarantine_score)
     .execute(state.settings.pool())
     .await;
     match result {

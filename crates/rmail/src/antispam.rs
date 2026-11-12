@@ -16,9 +16,6 @@ pub mod heuristics;
 pub mod llm;
 pub mod policy;
 pub mod protocol;
-pub mod quarantine;
-pub mod quarantine_retention;
-pub mod quarantine_worker;
 pub mod snapshot;
 pub mod tls;
 

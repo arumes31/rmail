@@ -49,7 +49,6 @@ pub struct Config {
     /// `CLEANING_ENABLED=true`.
     pub cleaning: Option<CleaningConfig>,
     /// Optional quarantine maintenance scheduler using a dedicated migrator URL.
-    pub quarantine_maintenance: Option<QuarantineMaintenanceConfig>,
     pub relay_acl: RelayAcl,
     /// Reverse proxies whose `X-Forwarded-For` the admin HTTP guard trusts
     /// (`HTTP_TRUSTED_PROXIES`); separate from SMTP relay permission.
@@ -227,30 +226,6 @@ pub struct CleaningConfig {
     pub log_generations: u32,
 }
 
-/// Dedicated migrator scheduler for quarantine expiry/purge. The URL is a
-/// secret-bearing credential, so `Debug` redacts it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct QuarantineMaintenanceConfig {
-    pub migrator_url: String,
-    pub interval_secs: u64,
-    pub max_expire: u32,
-    pub max_purge: u32,
-    pub tombstone_age_days: u64,
-}
-
-impl fmt::Debug for QuarantineMaintenanceConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("QuarantineMaintenanceConfig")
-            .field("migrator_url", &"[REDACTED]")
-            .field("interval_secs", &self.interval_secs)
-            .field("max_expire", &self.max_expire)
-            .field("max_purge", &self.max_purge)
-            .field("tombstone_age_days", &self.tombstone_age_days)
-            .finish()
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct ConfigError {
     pub field: &'static str,
@@ -294,7 +269,6 @@ impl fmt::Debug for Config {
             .field("monitoring_token", &"[REDACTED]")
             .field("heartbeat", &self.heartbeat)
             .field("cleaning", &self.cleaning)
-            .field("quarantine_maintenance", &self.quarantine_maintenance)
             .field("legacy_https", &self.legacy.https)
             .field("legacy_http_port", &self.legacy.http_port)
             .field("legacy_https_port", &self.legacy.https_port)
@@ -366,7 +340,6 @@ impl Config {
         let monitoring = monitoring_config(&lookup)?;
         let heartbeat = heartbeat_config(&lookup)?;
         let cleaning = cleaning_config(&lookup)?;
-        let quarantine_maintenance = quarantine_maintenance_config(&lookup)?;
         let legacy = legacy_environment(&lookup)?;
         let relay_acl = match lookup("RELAY_NETWORKS").or_else(|| lookup("RELAY_ACL")) {
             Some(networks) => RelayAcl::parse(&networks).map_err(|_| {
@@ -599,7 +572,6 @@ impl Config {
             monitoring,
             heartbeat,
             cleaning,
-            quarantine_maintenance,
             relay_acl,
             http_trusted_proxies,
             legacy,
@@ -744,60 +716,6 @@ fn retention_days(
         Some(value) => match value.parse::<u64>() {
             Ok(days) if (1..=3650).contains(&days) => Ok(days),
             _ => Err(error(field, "must be between 1 and 3650 days")),
-        },
-    }
-}
-
-fn quarantine_maintenance_config(
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<QuarantineMaintenanceConfig>, ConfigError> {
-    let Some(migrator_url) = lookup("QUARANTINE_MAINTENANCE_URL") else {
-        // No scheduler without an explicit dedicated migrator URL.
-        return Ok(None);
-    };
-    let target = migrator_url
-        .strip_prefix("postgresql://")
-        .or_else(|| migrator_url.strip_prefix("postgres://"));
-    if migrator_url.len() > 2048
-        || target.is_none_or(str::is_empty)
-        || migrator_url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(error(
-            "QUARANTINE_MAINTENANCE_URL",
-            "must be a nonempty PostgreSQL connection URL without whitespace or control characters",
-        ));
-    }
-    let interval_secs = interval(lookup, "QUARANTINE_MAINTENANCE_INTERVAL", 3600, 86400)?;
-    if interval_secs < 60 {
-        return Err(error(
-            "QUARANTINE_MAINTENANCE_INTERVAL",
-            "must be between 60 and 86400 seconds",
-        ));
-    }
-    let max_expire = maintenance_limit(lookup, "QUARANTINE_MAINTENANCE_MAX_EXPIRE", 32)?;
-    let max_purge = maintenance_limit(lookup, "QUARANTINE_MAINTENANCE_MAX_PURGE", 32)?;
-    let tombstone_age_days = retention_days(lookup, "QUARANTINE_TOMBSTONE_AGE_DAYS", 7)?;
-    Ok(Some(QuarantineMaintenanceConfig {
-        migrator_url,
-        interval_secs,
-        max_expire,
-        max_purge,
-        tombstone_age_days,
-    }))
-}
-
-fn maintenance_limit(
-    lookup: &impl Fn(&str) -> Option<String>,
-    field: &'static str,
-    default: u32,
-) -> Result<u32, ConfigError> {
-    match lookup(field) {
-        None => Ok(default),
-        Some(value) => match value.parse::<u32>() {
-            Ok(limit) if (1..=128).contains(&limit) => Ok(limit),
-            _ => Err(error(field, "must be between 1 and 128")),
         },
     }
 }

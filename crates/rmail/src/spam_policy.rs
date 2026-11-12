@@ -3,7 +3,8 @@
 //!
 //! Tiers, lowest first: below `tag` the message is clean; from `tag` it gets
 //! `X-Spam: Yes`; from `junk` it is also marked `X-Rmail-Spam: junk` so local
-//! delivery files it into the Junk folder; from `reject` it is refused with
+//! delivery files it into the Junk folder; from the optional `quarantine` it
+//! is held for review instead of delivered; from `reject` it is refused with
 //! 554 at SMTP. Inbound `X-Spam*`/`X-Rmail-*` headers are stripped first, so a
 //! sender can neither plant nor suppress these markers.
 
@@ -22,7 +23,19 @@ const CACHE_TTL: Duration = Duration::from_secs(30);
 pub struct SpamThresholds {
     pub tag_score: f64,
     pub junk_score: f64,
+    /// `None` turns the quarantine tier off.
+    #[serde(default)]
+    pub quarantine_score: Option<f64>,
     pub reject_score: f64,
+}
+
+/// What to do with an accepted message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    /// Header lines to prepend.
+    pub headers: String,
+    /// Hold for review instead of delivering.
+    pub quarantine: bool,
 }
 
 impl Default for SpamThresholds {
@@ -32,6 +45,7 @@ impl Default for SpamThresholds {
         Self {
             tag_score: 4.0,
             junk_score: 6.0,
+            quarantine_score: None,
             reject_score: 15.0,
         }
     }
@@ -44,10 +58,13 @@ impl SpamThresholds {
             .all(|s| s.is_finite() && (-100.0..=1000.0).contains(s))
             && self.tag_score <= self.junk_score
             && self.junk_score <= self.reject_score
+            && self
+                .quarantine_score
+                .is_none_or(|q| q.is_finite() && self.junk_score <= q && q <= self.reject_score)
     }
 
-    /// Headers to prepend for this score, or the SMTP refusal.
-    pub fn apply(&self, score: f64, required: f64) -> Result<String, Failure> {
+    /// Headers and action for this score, or the SMTP refusal.
+    pub fn apply(&self, score: f64, required: f64) -> Result<Verdict, Failure> {
         if !score.is_finite() {
             return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
         }
@@ -58,10 +75,15 @@ impl SpamThresholds {
         if score >= self.tag_score {
             headers.insert_str(0, "X-Spam: Yes\r\nX-Spam-Flag: YES\r\n");
         }
-        if score >= self.junk_score {
+        let quarantine = self.quarantine_score.is_some_and(|q| score >= q);
+        // A held message is released to the inbox, so it carries no Junk mark.
+        if score >= self.junk_score && !quarantine {
             headers.insert_str(0, &format!("{JUNK_HEADER}: junk\r\n"));
         }
-        Ok(headers)
+        Ok(Verdict {
+            headers,
+            quarantine,
+        })
     }
 }
 
@@ -113,13 +135,15 @@ impl SpamSettings {
 
 pub async fn load(pool: &PgPool) -> Result<SpamThresholds, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT tag_score, junk_score, reject_score FROM rmail.antispam_settings WHERE singleton",
+        "SELECT tag_score, junk_score, quarantine_score, reject_score \
+         FROM rmail.antispam_settings WHERE singleton",
     )
     .fetch_one(pool)
     .await?;
     Ok(SpamThresholds {
         tag_score: row.get("tag_score"),
         junk_score: row.get("junk_score"),
+        quarantine_score: row.get("quarantine_score"),
         reject_score: row.get("reject_score"),
     })
 }
@@ -185,12 +209,12 @@ mod tests {
     fn tiers_tag_junk_and_reject() {
         let t = SpamThresholds::default();
         assert_eq!(
-            t.apply(1.0, 15.0).unwrap(),
+            t.apply(1.0, 15.0).unwrap().headers,
             "X-Spam-Score: 1.00 / 15.00\r\n"
         );
-        let tagged = t.apply(4.5, 15.0).unwrap();
+        let tagged = t.apply(4.5, 15.0).unwrap().headers;
         assert!(tagged.starts_with("X-Spam: Yes\r\n") && !tagged.contains(JUNK_HEADER));
-        let junk = t.apply(7.0, 15.0).unwrap();
+        let junk = t.apply(7.0, 15.0).unwrap().headers;
         assert!(junk.starts_with("X-Rmail-Spam: junk\r\nX-Spam: Yes\r\n"));
         assert!(is_junk(format!("{junk}Subject: x\r\n\r\nbody").as_bytes()));
         assert_eq!(t.apply(15.0, 15.0).unwrap_err().code, 554);
@@ -198,6 +222,22 @@ mod tests {
         assert!(
             !SpamThresholds {
                 tag_score: 7.0,
+                ..t
+            }
+            .is_valid()
+        );
+        // Quarantine tier: held and tagged, but never Junk-marked.
+        let q = SpamThresholds {
+            quarantine_score: Some(10.0),
+            ..t
+        };
+        let held = q.apply(11.0, 15.0).unwrap();
+        assert!(held.quarantine && held.headers.contains("X-Spam: Yes"));
+        assert!(!held.headers.contains(JUNK_HEADER));
+        assert!(!q.apply(8.0, 15.0).unwrap().quarantine);
+        assert!(
+            !SpamThresholds {
+                quarantine_score: Some(5.0),
                 ..t
             }
             .is_valid()

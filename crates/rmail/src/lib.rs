@@ -72,7 +72,7 @@ pub mod outbound_smtp;
 mod password_verify;
 pub mod pop3;
 pub mod legacy_http;
-pub mod quarantine_admin;
+pub mod quarantine_store;
 pub mod queue_dsn;
 pub mod queue_payload;
 pub mod queue_publish;
