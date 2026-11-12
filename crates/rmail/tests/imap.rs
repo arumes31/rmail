@@ -153,7 +153,7 @@ fn normal_flow_capability_login_list_status_select_logout() {
     assert_eq!(session.authenticated_user(), Some("alice"));
 
     let response = reply(&mut session, "a5 CAPABILITY\r\n");
-    assert!(response.contains("* CAPABILITY IMAP4rev1\r\n"));
+    assert!(response.contains("* CAPABILITY IMAP4rev1 MOVE\r\n"));
     assert!(!response.contains("AUTH=PLAIN"));
 
     let response = reply(&mut session, "a6 LIST \"\" \"*\"\r\n");
@@ -938,7 +938,7 @@ async fn live_imap_server_greets_and_responds() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(test_tls_config());
 
     let server_handle = tokio::spawn(rmail::imap::serve(
-        listener, false, false, None, None, None, None, None, None, tls_rx, stop_rx,
+        listener, false, false, None, None, None, None, None, None, tls_rx, None, stop_rx,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1071,7 +1071,7 @@ async fn live_imap_starttls_upgrades_and_reports_secure_capabilities() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(server_config);
 
     let server_handle = tokio::spawn(rmail::imap::serve(
-        listener, false, true, None, None, None, None, None, None, tls_rx, stop_rx,
+        listener, false, true, None, None, None, None, None, None, tls_rx, None, stop_rx,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1262,4 +1262,33 @@ fn fetch_over_response_limit_does_not_mark_message_seen() {
     );
     let response = reply(&mut limited, "f2 FETCH 2 FLAGS\r\n");
     assert!(response.contains("* 2 FETCH (FLAGS ())"), "{response}");
+}
+
+#[test]
+fn copy_and_move_between_mailboxes() {
+    let mut session = session();
+    login(&mut session);
+    select_inbox(&mut session);
+
+    let response = reply(&mut session, "c1 COPY 1:2 Archive\r\n");
+    assert!(response.contains("c1 OK COPY completed"), "{response}");
+    let response = reply(&mut session, "c2 STATUS Archive (MESSAGES)\r\n");
+    assert!(response.contains("(MESSAGES 3)"), "{response}");
+
+    // UID MOVE of 2 and 4: sequence numbers shift after the first EXPUNGE.
+    let response = reply(&mut session, "c3 UID MOVE 2,4 Archive\r\n");
+    assert!(
+        response.contains("* 2 EXPUNGE\r\n* 3 EXPUNGE\r\n"),
+        "{response}"
+    );
+    assert!(response.contains("c3 OK MOVE completed"), "{response}");
+    let response = reply(&mut session, "c4 STATUS Archive (MESSAGES)\r\n");
+    assert!(response.contains("(MESSAGES 5)"), "{response}");
+    let response = reply(&mut session, "c5 SEARCH ALL\r\n");
+    assert!(response.contains("* SEARCH 1 2\r\n"), "{response}");
+
+    let response = reply(&mut session, "c6 MOVE 1 Missing\r\n");
+    assert!(response.contains("c6 NO [TRYCREATE]"), "{response}");
+    let response = reply(&mut session, "c7 MOVE 1 inbox\r\n");
+    assert!(response.contains("c7 NO"), "{response}");
 }

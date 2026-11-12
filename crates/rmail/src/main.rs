@@ -456,6 +456,14 @@ async fn serve() -> Result<(), String> {
             quarantine_store.clone(),
             stop.subscribe(),
         ));
+        // IMAP moves into / out of Junk train rspamd through its controller.
+        let spam_learner = match rmail::spam_learn::from_lookup(|key| std::env::var(key).ok())? {
+            Some((learner, worker)) => {
+                services.spawn(worker.run(stop.subscribe()));
+                Some(learner)
+            }
+            None => None,
+        };
         // Quarantine digests to local mailboxes (QUARANTINE_DIGEST_HOURS).
         if let Some(interval) =
             rmail::user_quarantine::digest_interval(|key| std::env::var(key).ok())?
@@ -740,6 +748,7 @@ async fn serve() -> Result<(), String> {
                 Some(dovecot_stats.clone()),
                 Some(connections.clone()),
                 certificates.clone(),
+                spam_learner.clone(),
                 stop.subscribe(),
             ));
         }
@@ -755,6 +764,7 @@ async fn serve() -> Result<(), String> {
                 Some(dovecot_stats.clone()),
                 Some(connections.clone()),
                 certificates.clone(),
+                spam_learner.clone(),
                 stop.subscribe(),
             ));
         }

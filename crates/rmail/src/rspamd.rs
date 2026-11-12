@@ -545,6 +545,42 @@ impl RspamdClient {
     /// if the caller wants the consistency guard applied.
     pub async fn check(&self, request: &CheckRequest<'_>) -> Result<RspamdResult, RspamdError> {
         let payload = self.build_request(request)?;
+        parse_result(&self.send(&payload).await?)
+    }
+
+    /// Train the classifier through the controller (`/learnspam` or
+    /// `/learnham`); the endpoint must be the controller port.
+    pub async fn learn(
+        &self,
+        message: &[u8],
+        spam: bool,
+        password: Option<&str>,
+    ) -> Result<(), RspamdError> {
+        let path = if spam { "/learnspam" } else { "/learnham" };
+        let mut head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+            self.config.authority(),
+            message.len()
+        );
+        if let Some(password) = password {
+            validate_context_value("Password", password)?;
+            push_context(&mut head, "Password", password);
+        }
+        head.push_str("\r\n");
+        let size = head.len().saturating_add(message.len());
+        if size > self.config.max_request_bytes {
+            return Err(RspamdError::RequestTooLarge {
+                size,
+                limit: self.config.max_request_bytes,
+            });
+        }
+        let mut payload = head.into_bytes();
+        payload.extend_from_slice(message);
+        self.send(&payload).await.map(drop)
+    }
+
+    /// One bounded exchange on a fresh connection; returns the body of a 2xx.
+    async fn send(&self, payload: &[u8]) -> Result<Vec<u8>, RspamdError> {
         let authority = self.config.authority();
         let stream = match timeout(
             self.config.connect_timeout,
@@ -557,7 +593,7 @@ impl RspamdClient {
             Err(_) => return Err(RspamdError::ConnectTimeout),
         };
 
-        match timeout(self.config.request_timeout, self.exchange(stream, &payload)).await {
+        match timeout(self.config.request_timeout, self.exchange(stream, payload)).await {
             Ok(result) => result,
             Err(_) => Err(RspamdError::RequestTimeout),
         }
@@ -630,10 +666,9 @@ impl RspamdClient {
         &self,
         mut stream: TcpStream,
         payload: &[u8],
-    ) -> Result<RspamdResult, RspamdError> {
+    ) -> Result<Vec<u8>, RspamdError> {
         stream.write_all(payload).await.map_err(RspamdError::Io)?;
-        let body = read_response(&mut stream, &self.config).await?;
-        parse_result(&body)
+        read_response(&mut stream, &self.config).await
     }
 }
 

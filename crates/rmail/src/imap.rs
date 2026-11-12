@@ -8,7 +8,7 @@
 //!
 //! Included commands: CAPABILITY, NOOP, LOGOUT, LOGIN, AUTHENTICATE PLAIN,
 //! LIST, LSUB, SELECT, EXAMINE, STATUS, FETCH, STORE, EXPUNGE, CLOSE, SEARCH,
-//! and UID FETCH/STORE/SEARCH/EXPUNGE. APPEND, COPY, CREATE, DELETE, RENAME,
+//! COPY, MOVE and UID FETCH/STORE/SEARCH/EXPUNGE/COPY/MOVE. APPEND, CREATE, DELETE, RENAME,
 //! SUBSCRIBE/UNSUBSCRIBE, STARTTLS, IDLE, NAMESPACE, ID, SORT/THREAD and the
 //! ENVELOPE/BODYSTRUCTURE fetch items are intentionally unsupported and are
 //! answered with tagged BAD or NO responses.
@@ -253,6 +253,18 @@ pub trait Mailbox {
     ) -> Result<Option<Vec<String>>, MailboxError>;
     /// Remove `uids` and return only the UIDs actually removed.
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError>;
+    /// Copy (or with `remove`, move) `uids` from `from` into the existing
+    /// mailbox `to`. Returns the source UIDs actually handled; `NotFound`
+    /// means `to` does not exist.
+    fn copy(
+        &mut self,
+        _from: &str,
+        _uids: &[u32],
+        _to: &str,
+        _remove: bool,
+    ) -> Result<Vec<u32>, MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
     /// Hierarchy delimiter used by LIST/LSUB responses and `%` matching.
     fn delimiter(&self) -> char {
         '/'
@@ -453,6 +465,33 @@ impl Mailbox for InMemoryMailbox {
             }
         });
         Ok(removed)
+    }
+
+    fn copy(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<Vec<u32>, MailboxError> {
+        let from = self.stored_name(from).ok_or(MailboxError::NotFound)?;
+        let to = self.stored_name(to).ok_or(MailboxError::NotFound)?;
+        let picked: Vec<Message> = self.mailboxes[&from]
+            .messages
+            .iter()
+            .filter(|message| uids.contains(&message.uid))
+            .cloned()
+            .collect();
+        let handled: Vec<u32> = picked.iter().map(|message| message.uid).collect();
+        for message in picked {
+            let flags: Vec<&str> = message.flags.iter().map(String::as_str).collect();
+            self.add_message(&to, &flags, message.internal_date, message.raw)
+                .ok_or(MailboxError::Limit)?;
+        }
+        if remove {
+            self.expunge(&from, &handled)?;
+        }
+        Ok(handled)
     }
 
     fn delimiter(&self) -> char {
@@ -1208,6 +1247,12 @@ enum Command {
         uid: bool,
         criteria: SearchKey,
     },
+    Copy {
+        uid: bool,
+        set: SequenceSet,
+        mailbox: String,
+        remove: bool,
+    },
 }
 
 struct CommandRequest {
@@ -1352,6 +1397,12 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
             }
         }
         "EXPUNGE" => Command::Expunge { uid_set: None },
+        "COPY" | "MOVE" => Command::Copy {
+            uid: false,
+            set: cursor.sequence_set()?,
+            mailbox: cursor.mailbox_name()?,
+            remove: verb == "MOVE",
+        },
         "CLOSE" => Command::Close,
         "SEARCH" => {
             let criteria = cursor.search_criteria()?;
@@ -1393,12 +1444,18 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
                     let set = cursor.sequence_set()?;
                     Command::Expunge { uid_set: Some(set) }
                 }
+                "COPY" | "MOVE" => Command::Copy {
+                    uid: true,
+                    set: cursor.sequence_set()?,
+                    mailbox: cursor.mailbox_name()?,
+                    remove: sub == "MOVE",
+                },
                 _ => return Err(ParseError::invalid("Unsupported UID command")),
             }
         }
         "STARTTLS" => Command::StartTls,
         "APPEND" | "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE" | "CHECK"
-        | "COPY" | "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "SORT" | "THREAD" => {
+        | "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "SORT" | "THREAD" => {
             return Err(ParseError::invalid("Unsupported command"));
         }
         _ => return Err(ParseError::invalid("Unknown command")),
@@ -2020,6 +2077,7 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     /// A deferred login awaits its passdb result; later input stays buffered.
     auth_in_flight: bool,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
+    learner: Option<crate::spam_learn::Learner>,
 }
 
 /// One login waiting for an asynchronous passdb decision.
@@ -2078,7 +2136,14 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             deferred_login: None,
             auth_in_flight: false,
             stats: None,
+            learner: None,
         })
+    }
+
+    /// Train the spam filter when the user moves mail into or out of Junk.
+    pub fn with_learner(mut self, learner: Option<crate::spam_learn::Learner>) -> Self {
+        self.learner = learner;
+        self
     }
 
     /// Attach the shared service statistics.
@@ -2336,7 +2401,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         format!("IMAP4rev1{starttls} AUTH=PLAIN")
                     }
                 } else {
-                    format!("IMAP4rev1{starttls}")
+                    format!("IMAP4rev1{starttls} MOVE")
                 };
                 vec![
                     untagged(&format!("CAPABILITY {capabilities}")),
@@ -2465,6 +2530,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     return vec![bad_state(&tag)];
                 }
                 self.handle_search(tag, uid, &criteria)
+            }
+            Command::Copy {
+                uid,
+                set,
+                mailbox,
+                remove,
+            } => {
+                if self.state != SessionState::Selected {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_copy(tag, uid, set, mailbox, remove)
             }
         }
     }
@@ -2977,6 +3053,107 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         out
     }
 
+    fn handle_copy(
+        &mut self,
+        tag: String,
+        uid: bool,
+        set: SequenceSet,
+        destination: String,
+        remove: bool,
+    ) -> Vec<Vec<u8>> {
+        let Some(selected) = self.selected.clone() else {
+            return vec![bad_state(&tag)];
+        };
+        let done = if remove {
+            "MOVE completed"
+        } else {
+            "COPY completed"
+        };
+        if remove && selected.read_only {
+            return vec![tagged_no(&tag, "[READ-ONLY] Mailbox is read-only")];
+        }
+        let same = destination == selected.name
+            || (destination.eq_ignore_ascii_case("INBOX")
+                && selected.name.eq_ignore_ascii_case("INBOX"));
+        if remove && same {
+            return vec![tagged_no(&tag, "Cannot move into the same mailbox")];
+        }
+        let snapshot = match self.snapshot_for(&selected, &tag) {
+            Ok(snapshot) => snapshot,
+            Err(responses) => return responses,
+        };
+        let star = if uid {
+            snapshot
+                .messages
+                .iter()
+                .map(|message| message.uid)
+                .max()
+                .unwrap_or(0)
+        } else {
+            u32::try_from(snapshot.messages.len()).unwrap_or(u32::MAX)
+        };
+        let targets: Vec<(usize, u32)> = snapshot
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(index, message)| {
+                let key = if uid {
+                    message.uid
+                } else {
+                    u32::try_from(index + 1).unwrap_or(u32::MAX)
+                };
+                set.includes(key, star)
+            })
+            .map(|(index, message)| (index + 1, message.uid))
+            .collect();
+        if targets.is_empty() {
+            return vec![tagged_ok(&tag, done)];
+        }
+        let uids: Vec<u32> = targets.iter().map(|(_, uid)| *uid).collect();
+        let handled = match self
+            .mailbox
+            .copy(&selected.name, &uids, &destination, remove)
+        {
+            Ok(handled) => handled,
+            Err(MailboxError::NotFound) => {
+                return vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")];
+            }
+            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+        };
+        let handled: HashSet<u32> = handled.into_iter().collect();
+        if let Some(learner) = &self.learner
+            && let Some(spam) = crate::spam_learn::learn_class(&selected.name, &destination)
+        {
+            for message in &snapshot.messages {
+                if handled.contains(&message.uid) {
+                    learner.offer(spam, &message.raw);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if remove {
+            let mut used = 0usize;
+            let mut shifted = 0usize;
+            for (sequence, uid) in targets {
+                if handled.contains(&uid) {
+                    let reported = sequence.saturating_sub(shifted).max(1);
+                    if !push_bounded(
+                        &mut out,
+                        &mut used,
+                        self.limits.max_response_bytes,
+                        untagged(&format!("{reported} EXPUNGE")),
+                    ) {
+                        out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+                        return out;
+                    }
+                    shifted = shifted.saturating_add(1);
+                }
+            }
+        }
+        out.push(tagged_ok(&tag, done));
+        out
+    }
+
     fn handle_close(&mut self, tag: String) -> Vec<Vec<u8>> {
         let Some(selected) = self.selected.clone() else {
             return vec![bad_state(&tag)];
@@ -3403,6 +3580,7 @@ pub async fn serve(
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
+    learner: Option<crate::spam_learn::Learner>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let mut sessions = tokio::task::JoinSet::new();
@@ -3443,10 +3621,11 @@ pub async fn serve(
                 let home_lookup = home_lookup.clone();
                 let stats = stats.clone();
                 let registry = registry.clone();
+                let learner = learner.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-                    let _ = tokio::time::timeout_at(deadline, handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, deadline)).await;
+                    let _ = tokio::time::timeout_at(deadline, handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, learner, deadline)).await;
                 });
             }
         }
@@ -3477,6 +3656,7 @@ async fn handle_imap_session(
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
+    learner: Option<crate::spam_learn::Learner>,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
     let _stats_guard = stats.as_ref().map(|stats| {
@@ -3507,7 +3687,8 @@ async fn handle_imap_session(
     let session = ImapSession::new(mailbox, InMemoryAuthenticator::new(), ImapLimits::default())
         .map_err(|_| "imap session creation failed")?
         .with_tls_policy(implicit_tls, require_tls)
-        .with_deferred_auth(passdb.is_some());
+        .with_deferred_auth(passdb.is_some())
+        .with_learner(learner);
     let session = match stats {
         Some(stats) => session.with_stats(stats),
         None => session,

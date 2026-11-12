@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::imap::{
     FlagUpdate, Mailbox, MailboxEntry, MailboxError, MailboxSnapshot, Message, StoreMode,
 };
-use crate::maildir::{Maildir, MaildirEntry, MaildirLimits};
+use crate::maildir::{Maildir, MaildirEntry, MaildirLimits, MaildirLocation};
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -289,6 +289,53 @@ impl Mailbox for MaildirMailbox {
         }
         removed.sort_unstable();
         Ok(removed)
+    }
+
+    fn copy(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<Vec<u32>, MailboxError> {
+        let target = self.mailbox_directory(to)?.ok_or(MailboxError::NotFound)?;
+        let target = Maildir::open(target).map_err(|_| MailboxError::NotFound)?;
+        let Some(source) = self.mailbox_directory(from)? else {
+            return Err(MailboxError::NotFound);
+        };
+        let source = Maildir::open(source).map_err(|_| MailboxError::Unavailable)?;
+        let listing = source
+            .list(self.maildir_limits())
+            .map_err(|_| MailboxError::Unavailable)?;
+        let mut handled = Vec::new();
+        for entry in listing.entries {
+            let uid = uid_for(&entry)?;
+            if !uids.contains(&uid) {
+                continue;
+            }
+            if remove {
+                // A rename keeps the unique name, flags and mtime and is atomic.
+                let sub = match entry.location {
+                    MaildirLocation::New => "new",
+                    MaildirLocation::Cur => "cur",
+                };
+                let name = entry.path.file_name().ok_or(MailboxError::Unavailable)?;
+                fs::rename(&entry.path, target.root().join(sub).join(name))
+                    .map_err(|_| MailboxError::Unavailable)?;
+            } else {
+                let raw = fs::read(&entry.path).map_err(|_| MailboxError::Unavailable)?;
+                let copied = target
+                    .deliver(&raw, self.maildir_limits())
+                    .map_err(|_| MailboxError::Limit)?;
+                if !entry.flags.is_empty() {
+                    target
+                        .set_flags(&copied, &entry.flags, self.maildir_limits())
+                        .map_err(|_| MailboxError::Unavailable)?;
+                }
+            }
+            handled.push(uid);
+        }
+        Ok(handled)
     }
 }
 
@@ -641,5 +688,59 @@ mod tests {
             "14-Nov-2023 22:13:20 +0000"
         );
         assert_eq!(internal_date(UNIX_EPOCH), "01-Jan-1970 00:00:00 +0000");
+    }
+
+    #[test]
+    fn copy_keeps_flags_and_move_renames() {
+        let (root, mut mailbox, maildir) = mailbox();
+        let junk = Maildir::create(root.path().join("Maildir").join(".Junk")).unwrap();
+        let limits = MaildirLimits::default();
+        let first = maildir
+            .deliver(b"Subject: one\r\n\r\none\r\n", limits)
+            .unwrap();
+        maildir.set_flags(&first, &['S'], limits).unwrap();
+        maildir
+            .deliver(b"Subject: two\r\n\r\ntwo\r\n", limits)
+            .unwrap();
+        let uids: Vec<u32> = mailbox
+            .snapshot("INBOX")
+            .unwrap()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|message| message.uid)
+            .collect();
+        let seen = mailbox
+            .snapshot("INBOX")
+            .unwrap()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|message| !message.flags.is_empty())
+            .unwrap()
+            .uid;
+
+        assert_eq!(
+            mailbox.copy("INBOX", &[seen], "Junk", false).unwrap().len(),
+            1
+        );
+        let copied = mailbox.snapshot("Junk").unwrap().unwrap();
+        assert_eq!(copied.messages.len(), 1);
+        assert_eq!(copied.messages[0].flags, vec!["\\Seen".to_owned()]);
+
+        assert_eq!(mailbox.copy("INBOX", &uids, "Junk", true).unwrap().len(), 2);
+        assert!(
+            mailbox
+                .snapshot("INBOX")
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        assert_eq!(junk.list(limits).unwrap().entries.len(), 3);
+        assert_eq!(
+            mailbox.copy("Junk", &uids, "Nope", true),
+            Err(MailboxError::NotFound)
+        );
     }
 }

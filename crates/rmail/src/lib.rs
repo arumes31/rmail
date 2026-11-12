@@ -104,6 +104,7 @@ pub mod smtp_checks;
 pub mod smtp_hook_planner;
 pub mod smtp_routes;
 pub mod spam_admin;
+pub mod spam_learn;
 pub mod spam_policy;
 pub mod spam_report;
 pub mod spam_trainer;

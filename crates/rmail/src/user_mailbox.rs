@@ -181,6 +181,19 @@ impl Mailbox for UserMailbox {
             None => Ok(Vec::new()),
         }
     }
+
+    fn copy(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<Vec<u32>, MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.copy(from, uids, to, remove),
+            None => Err(MailboxError::NotFound),
+        }
+    }
 }
 
 pub(crate) fn valid_user(value: &str) -> bool {
