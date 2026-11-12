@@ -56,6 +56,7 @@ pub mod login_passdb;
 pub mod mail_home;
 pub mod mail_home_db;
 pub mod mail_policy;
+pub mod mail_rules;
 pub mod mailbox_admin;
 pub mod maildir;
 pub mod maildir_mailbox;

@@ -249,6 +249,8 @@ async fn serve() -> Result<(), String> {
     let spam_settings = rmail::spam_policy::SpamSettings::new(pool.clone());
     // Allow/block lists: MX (admin-wide), local delivery (per mailbox), admin.
     let sender_lists = rmail::sender_lists::SenderLists::new(pool.clone());
+    // Mail flow rules for MX (inbound) and submission (outbound).
+    let mail_rules = rmail::mail_rules::MailRules::new(pool.clone());
     // Early talker, HELO, DNSBL, FCrDNS and karma in front of rspamd (MX only).
     let connection_checks =
         rmail::connection_checks::ConnectionChecks::from_lookup(|key| std::env::var(key).ok())?;
@@ -619,6 +621,13 @@ async fn serve() -> Result<(), String> {
                 None => admin_router,
             };
             let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::mail_rules::RulesAdminState::new(
+                    mail_rules.clone(),
+                    dkim_authorizer.clone(),
+                ))
+                .router(),
+            );
+            let admin_router = admin_router.merge(
                 std::sync::Arc::new(rmail::sender_lists::ListsAdminState::new(
                     sender_lists.clone(),
                     dkim_authorizer.clone(),
@@ -907,6 +916,7 @@ async fn serve() -> Result<(), String> {
                         quarantine: Some(quarantine_store.clone()),
                         lists: Some(sender_lists.clone()),
                         checks: Some(connection_checks.clone()),
+                        rules: Some(mail_rules.clone()),
                         srs: rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,
@@ -938,6 +948,8 @@ async fn serve() -> Result<(), String> {
                             dkim: std::env::var_os("DKIM_KEY_DIR")
                                 .map(|dir| std::sync::Arc::new(rmail::dkim::DkimSigner::new(dir))),
                             throttle: throttle.clone(),
+                            rules: Some(mail_rules.clone()),
+                            quarantine: Some(quarantine_store.clone()),
                         }
                         .sink_factory(),
                         rmail::connection_diagnostics::Service::Submission,

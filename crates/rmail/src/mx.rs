@@ -438,9 +438,15 @@ pub struct MxSink {
     checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
     /// Connection-check outcome, evaluated once per connection.
     checked: Option<Option<Failure>>,
+    rules: Option<Arc<crate::mail_rules::MailRules>>,
 }
 
 impl MxSink {
+    pub fn with_rules(mut self, rules: Option<Arc<crate::mail_rules::MailRules>>) -> Self {
+        self.rules = rules;
+        self
+    }
+
     pub fn with_checks(
         mut self,
         checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
@@ -502,6 +508,7 @@ impl MxSink {
             allowed: false,
             checks: None,
             checked: None,
+            rules: None,
         }
     }
 }
@@ -509,7 +516,8 @@ impl MxSink {
 impl MxSink {
     /// Queue the message for every route target of `recipients`; external
     /// targets get the SRS sender.
-    fn publish_targets(&self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+    /// Delivery targets of the accepted recipients (deduplicated).
+    fn targets(&self, recipients: &[String]) -> Vec<String> {
         let mut targets: Vec<String> = Vec::new();
         for recipient in recipients {
             for target in self
@@ -523,6 +531,10 @@ impl MxSink {
                 }
             }
         }
+        targets
+    }
+
+    fn publish_targets(&self, targets: Vec<String>, message: &[u8]) -> DeliveryResult {
         if targets.is_empty() {
             return DeliveryResult::Delivered;
         }
@@ -574,25 +586,15 @@ impl MxSink {
     /// Hold for review under the resolved delivery targets (what a release
     /// delivers to). Without a store the message goes to Junk instead, so a
     /// misconfiguration never silently delivers spam to the inbox.
-    fn hold(&self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+    fn hold(&self, targets: Vec<String>, message: &[u8]) -> DeliveryResult {
         let Some(store) = &self.quarantine else {
             let mut junk = format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER).into_bytes();
             junk.extend_from_slice(message);
-            return self.publish_targets(recipients, &junk);
+            return self.publish_targets(targets, &junk);
         };
-        let local: Vec<String> = recipients
-            .iter()
-            .flat_map(|r| {
-                self.routes
-                    .get(&r.to_ascii_lowercase())
-                    .into_iter()
-                    .flatten()
-            })
-            .cloned()
-            .collect();
-        match store.hold(self.sender.as_deref(), &local, message) {
+        match store.hold(self.sender.as_deref(), &targets, message) {
             Ok(_) => DeliveryResult::Delivered,
-            Err(crate::quarantine_store::QuarantineError::Invalid) if local.is_empty() => {
+            Err(crate::quarantine_store::QuarantineError::Invalid) if targets.is_empty() => {
                 DeliveryResult::Delivered
             }
             Err(_) => DeliveryResult::Failed(Failure::temporary("4.3.0", "Quarantine unavailable")),
@@ -689,6 +691,7 @@ impl RecipientSink for MxSink {
         let stripped = crate::spam_policy::strip_spam_headers(message);
         let mut filtered;
         let mut message = stripped.as_slice();
+        let mut spam_quarantine = false;
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
             let verdict = runtime.block_on(self.filter.check(
@@ -704,9 +707,7 @@ impl RecipientSink for MxSink {
                     filtered = verdict.headers.into_bytes();
                     filtered.extend_from_slice(message);
                     message = &filtered;
-                    if verdict.quarantine {
-                        return self.hold(recipients, message);
-                    }
+                    spam_quarantine = verdict.quarantine;
                 }
                 Err(failure) => {
                     if failure.code >= 500 {
@@ -716,8 +717,37 @@ impl RecipientSink for MxSink {
                 }
             }
         }
+        let mut targets = self.targets(recipients);
+        let mut ruled;
+        if let Some(rules) = &self.rules {
+            let outcome = crate::mail_rules::evaluate(
+                &rules.for_direction(true),
+                &crate::mail_rules::MessageFacts {
+                    sender: self.sender.as_deref(),
+                    recipients,
+                    message,
+                },
+            );
+            if let Some(failure) = outcome.reject {
+                return DeliveryResult::Failed(failure);
+            }
+            targets = outcome.recipients(&targets);
+            let mut prefix = outcome.headers.clone();
+            if outcome.junk {
+                prefix.insert_str(0, &format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER));
+            }
+            if !prefix.is_empty() {
+                ruled = prefix.into_bytes();
+                ruled.extend_from_slice(message);
+                message = &ruled;
+            }
+            spam_quarantine |= outcome.quarantine;
+        }
         self.karma(crate::connection_checks::KARMA_ACCEPTED);
-        self.publish_targets(recipients, message)
+        if spam_quarantine {
+            return self.hold(targets, message);
+        }
+        self.publish_targets(targets, message)
     }
 }
 
@@ -730,6 +760,7 @@ pub struct MxServices {
     pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
     pub lists: Option<Arc<crate::sender_lists::SenderLists>>,
     pub checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
+    pub rules: Option<Arc<crate::mail_rules::MailRules>>,
     pub srs: Option<SrsRewriter>,
 }
 
@@ -750,6 +781,7 @@ impl MxServices {
             .with_quarantine(self.quarantine.clone())
             .with_lists(self.lists.clone())
             .with_checks(self.checks.clone())
+            .with_rules(self.rules.clone())
         }
     }
 }
@@ -1123,6 +1155,7 @@ mod tests {
                 quarantine: None,
                 lists: None,
                 checks: None,
+                rules: None,
                 srs: None,
             }
             .sink_factory("mx.test".into()),

@@ -189,6 +189,8 @@ async fn mx_directory_postgres_contract() {
         wake: Arc::new(tokio::sync::Notify::new()),
         dkim: None,
         throttle: rmail::submit::default_throttle(),
+        rules: None,
+        quarantine: None,
     }
     .sink_factory();
     let transcript = tokio::task::spawn_blocking(move || {
@@ -257,6 +259,8 @@ async fn mx_directory_postgres_contract() {
         wake: Arc::new(tokio::sync::Notify::new()),
         dkim: None,
         throttle: rmail::submit::default_throttle(),
+        rules: None,
+        quarantine: None,
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -316,6 +320,8 @@ async fn mx_directory_postgres_contract() {
         wake: Arc::new(tokio::sync::Notify::new()),
         dkim: None,
         throttle: rmail::submit::default_throttle(),
+        rules: None,
+        quarantine: None,
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -373,6 +379,8 @@ async fn mx_directory_postgres_contract() {
         wake: Arc::new(tokio::sync::Notify::new()),
         dkim: None,
         throttle: rmail::submit::default_throttle(),
+        rules: None,
+        quarantine: None,
     }
     .sink_factory();
     let codes = tokio::task::spawn_blocking(move || {

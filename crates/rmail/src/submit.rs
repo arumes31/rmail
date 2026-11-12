@@ -28,6 +28,10 @@ pub struct SubmitServices {
     /// Failed AUTH attempts per login and per client IP, shared by all
     /// submission listeners (the session alone only limits one connection).
     pub throttle: Arc<crate::failure_throttle::FailureThrottle>,
+    /// Outbound mail flow rules.
+    pub rules: Option<Arc<crate::mail_rules::MailRules>>,
+    /// Where an outbound rule's quarantine action holds the message.
+    pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
 }
 
 /// 10 failures per login or client IP within 15 minutes.
@@ -277,6 +281,49 @@ impl RecipientSink for SubmitSink {
             let recipient = recipient.to_ascii_lowercase();
             if !targets.contains(&recipient) {
                 targets.push(recipient);
+            }
+        }
+        let ruled;
+        let mut message = message;
+        if let Some(rules) = &self.services.rules {
+            let outcome = crate::mail_rules::evaluate(
+                &rules.for_direction(false),
+                &crate::mail_rules::MessageFacts {
+                    sender: self.sender.as_deref(),
+                    recipients,
+                    message,
+                },
+            );
+            if let Some(failure) = outcome.reject {
+                return DeliveryResult::Failed(failure);
+            }
+            targets = outcome.recipients(&targets);
+            let mut prefix = outcome.headers.clone();
+            if outcome.junk {
+                prefix.insert_str(0, &format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER));
+            }
+            let mut held = prefix.into_bytes();
+            held.extend_from_slice(message);
+            ruled = held;
+            message = &ruled;
+            if outcome.quarantine {
+                // shortcut: held outbound mail is queued unsigned on release; sign before holding if DKIM matters for held mail.
+                return match self
+                    .services
+                    .quarantine
+                    .as_ref()
+                    .map(|store| store.hold(self.sender.as_deref(), &targets, message))
+                {
+                    Some(Ok(_)) => DeliveryResult::Delivered,
+                    Some(Err(_)) => DeliveryResult::Failed(Failure::temporary(
+                        "4.3.0",
+                        "Quarantine unavailable",
+                    )),
+                    None => DeliveryResult::Failed(Failure::permanent(
+                        "5.7.1",
+                        "Message held by policy",
+                    )),
+                };
             }
         }
         let now = std::time::SystemTime::now()

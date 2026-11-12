@@ -198,6 +198,7 @@
     "protection/quarantine": { title: "quarantine", description: "Messages held by the antispam policy.", load: loadQuarantine },
     "protection/dkim": { title: "DKIM", description: "Signing keys per domain and the DNS records to publish.", load: loadDkim },
     "protection/spam": { title: "spam filter", description: "Actions taken on the spam score of inbound mail.", load: loadSpamFilter },
+    "mailflow/rules": { title: "rules", description: "Mail flow rules: conditions on sender, recipients, subject, headers, attachments or size, and the actions to take.", load: loadRules },
     "protection/lists": { title: "allow & block lists", description: "Admin-wide IP, domain and sender lists, and each mailbox's safe and blocked senders.", load: loadLists },
     "recipients/mailboxes": { title: "mailboxes", description: "User mailboxes, forwarding and access.", load: loadMailboxes },
     "mailflow/accepteddomains": { title: "accepted domains", description: "Domains this server receives mail for.", load: loadDomains },
@@ -708,6 +709,130 @@
       }
     );
     main.appendChild(view.element);
+  }
+
+  async function loadRules(main) {
+    const data = await api("/rules");
+    const describe = (items) =>
+      items.map((item) => Object.entries(item).map(([key, value]) => (key === "type" ? value : `${key}=${Array.isArray(value) ? value.join(",") : value}`)).join(" ")).join("; ");
+    const rows = (data.rules || []).map((rule) => ({
+      id: rule.id,
+      name: rule.name,
+      priority: rule.priority,
+      direction: rule.applies_to,
+      state: rule.enabled ? "enabled" : "disabled",
+      rule,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const remove = () => {
+      const row = selected();
+      if (!row) return toast("Select a rule first.", "warning");
+      showConfirm("Delete rule?", `Rule "${row.name}" is deleted.`, "Delete", async () => {
+        try {
+          await api(`/rules/${row.id}`, "DELETE");
+          state.selectedId = null;
+          toast("Rule deleted.");
+          render();
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: () => ruleDialog() },
+          { label: "Edit", icon: "Edit", run: () => (selected() ? ruleDialog(selected().rule) : toast("Select a rule first.", "warning")) },
+          { label: "Delete", icon: "Delete", run: remove },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "priority", label: "Priority", width: "10%" },
+        { key: "name", label: "Name", width: "45%" },
+        { key: "direction", label: "Applies to", width: "20%" },
+        { key: "state", label: "State", status: true },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.name, `priority ${row.priority}`, row.state);
+        detailSection(pane, "rule", [
+          ["Applies to", row.direction],
+          ["If all of", describe(row.rule.conditions)],
+          ["Then", describe(row.rule.actions)],
+          ["Stop after match", row.rule.stop ? "Yes" : "No"],
+        ]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  function ruleDialog(rule) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const name = field(wrapper, "Name", input("text", rule ? rule.name : ""));
+    const priority = field(wrapper, "Priority", input("number", rule ? rule.priority : 100), "Lower runs first.");
+    const direction = document.createElement("select");
+    direction.className = "mt-select";
+    for (const [value, label] of [["inbound", "Inbound (MX)"], ["outbound", "Outbound (submission)"], ["all", "Both"]]) {
+      const option = node("option", "", label);
+      option.value = value;
+      option.selected = rule ? rule.applies_to === value : value === "inbound";
+      direction.appendChild(option);
+    }
+    field(wrapper, "Applies to", direction);
+    const conditions = field(
+      wrapper,
+      "Conditions (all must match)",
+      textarea('[{"type":"attachment_extension","extensions":["exe","js"]}]'),
+      "JSON list. Types: sender/recipient {value: @domain or address}, subject_contains {value}, header_contains {name, value}, attachment_extension {extensions}, size_over {bytes}."
+    );
+    conditions.value = JSON.stringify(rule ? rule.conditions : [], null, 1);
+    const actions = field(
+      wrapper,
+      "Actions",
+      textarea('[{"type":"reject","message":"Executable attachments are not accepted"}]'),
+      "JSON list. Types: reject {message}, add_header {name, value}, redirect {to: [..]}, add_recipient {to: [..]}, quarantine, junk."
+    );
+    actions.value = JSON.stringify(rule ? rule.actions : [], null, 1);
+    const enabled = checkbox(wrapper, "Enabled", rule ? rule.enabled : true);
+    const stop = checkbox(wrapper, "Stop processing more rules after this one", rule ? rule.stop : false);
+    showDialog({
+      title: rule ? `Edit ${rule.name}` : "New rule",
+      body: wrapper,
+      confirmLabel: "Save",
+      onConfirm: async () => {
+        let body;
+        try {
+          body = {
+            name: name.value.trim(),
+            priority: Number(priority.value),
+            applies_to: direction.value,
+            conditions: JSON.parse(conditions.value || "[]"),
+            actions: JSON.parse(actions.value || "[]"),
+            enabled: enabled.checked,
+            stop: stop.checked,
+          };
+        } catch {
+          toast("Conditions and actions must be valid JSON lists.", "warning");
+          return false;
+        }
+        try {
+          await api(rule ? `/rules/${rule.id}` : "/rules", rule ? "PUT" : "POST", body);
+          toast("Rule saved.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
   }
 
   async function loadLists(main) {

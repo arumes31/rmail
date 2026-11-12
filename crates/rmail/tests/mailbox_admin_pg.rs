@@ -332,4 +332,54 @@ async fn mailbox_admin_postgres_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Mail flow rules: CRUD through the API and the cached read the SMTP
+    // paths use.
+    let rules = rmail::mail_rules::MailRules::new(app.clone());
+    let rules_router = Arc::new(rmail::mail_rules::RulesAdminState::new(
+        rules.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+    ))
+    .router();
+    let rule = r#"{"name":"block exe","priority":1,"conditions":[{"type":"attachment_extension","extensions":["exe"]}],"actions":[{"type":"reject","message":"No executables"}]}"#;
+    let (status, created) = call(&rules_router, "POST", "/api/v1/admin/rules", Some(rule)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let (status, _) = call(
+        &rules_router,
+        "POST",
+        "/api/v1/admin/rules",
+        Some(r#"{"name":"bad","conditions":[],"actions":[{"type":"junk"}]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let outbound = r#"{"name":"block exe","priority":1,"applies_to":"outbound","conditions":[{"type":"attachment_extension","extensions":["exe"]}],"actions":[{"type":"reject","message":"No executables"}]}"#;
+    let (status, _) = call(
+        &rules_router,
+        "PUT",
+        &format!("/api/v1/admin/rules/{id}"),
+        Some(outbound),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (inbound, outbound) = tokio::task::spawn_blocking({
+        let rules = rules.clone();
+        move || {
+            (
+                rules.for_direction(true).len(),
+                rules.for_direction(false).len(),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((inbound, outbound), (0, 1));
+    let (status, _) = call(
+        &rules_router,
+        "DELETE",
+        &format!("/api/v1/admin/rules/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
