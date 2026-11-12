@@ -521,10 +521,15 @@ impl QueueSpool {
                 listing.skipped = listing.skipped.saturating_add(1);
                 continue;
             };
-            let job = parse(&bytes)?;
-            if job.id != id {
-                return Err(QueueError::Corrupt);
-            }
+            // A damaged file is skipped, not fatal: it must not stall the
+            // whole queue or quarantine; `load` still reports it as Corrupt.
+            let job = match parse(&bytes) {
+                Ok(job) if job.id == id => job,
+                _ => {
+                    listing.skipped = listing.skipped.saturating_add(1);
+                    continue;
+                }
+            };
             if keep(&job) {
                 listing.jobs.push((path, job));
             }
@@ -1133,7 +1138,9 @@ mod tests {
         bytes.push(b'x');
         fs::write(&path, bytes).unwrap();
         assert_eq!(spool.load("job-1"), Err(QueueError::Corrupt));
-        assert_eq!(spool.list(10), Err(QueueError::Corrupt));
+        let listing = spool.list(10).unwrap();
+        assert!(listing.jobs.is_empty());
+        assert_eq!(listing.skipped, 1);
 
         let mut missing = make_job("job-2", b"x");
         missing.id = "job-2".into();

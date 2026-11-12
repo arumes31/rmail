@@ -11,7 +11,7 @@
 //!
 //! Outcomes come from [`crate::smtp_hook_planner`]: a DNSBL listing or an
 //! early talker rejects; a missing/mismatched HELO or reverse DNS only lowers
-//! karma. Admin-wide allow entries skip all of it (checked by the caller).
+//! karma. Allow entries do not skip these checks.
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};

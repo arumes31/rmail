@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -81,11 +81,16 @@ pub struct UserQuarantineState {
 }
 
 impl UserQuarantineState {
-    pub fn new(store: Arc<QuarantineStore>, auth: SmtpAuthenticator) -> Self {
+    /// `throttle` is shared with SMTP AUTH, so both count against one budget.
+    pub fn new(
+        store: Arc<QuarantineStore>,
+        auth: SmtpAuthenticator,
+        throttle: Arc<crate::failure_throttle::FailureThrottle>,
+    ) -> Self {
         Self {
             store,
             auth,
-            throttle: crate::submit::default_throttle(),
+            throttle,
             sessions: Sessions::default(),
         }
     }
@@ -125,18 +130,36 @@ struct Login {
     password: String,
 }
 
-async fn login(State(state): State<Arc<UserQuarantineState>>, Json(body): Json<Login>) -> Response {
-    let key = format!("user:{}", body.login.trim().to_ascii_lowercase());
-    if state
-        .throttle
-        .reserve(&key, crate::failure_throttle::now_ms())
-        .is_err()
-    {
-        return reply(
+async fn login(
+    State(state): State<Arc<UserQuarantineState>>,
+    client: Option<Extension<crate::http_guard::ClientAddr>>,
+    Json(body): Json<Login>,
+) -> Response {
+    // Same keys as SMTP AUTH: one failure budget per login and per client IP.
+    let key = format!("login:{}", body.login.trim().to_ascii_lowercase());
+    let ip_key = client.map(|Extension(addr)| format!("ip:{}", addr.0));
+    let now = crate::failure_throttle::now_ms();
+    let too_many = || {
+        reply(
             StatusCode::TOO_MANY_REQUESTS,
             "too many attempts, try again later",
-        );
+        )
+    };
+    if state.throttle.reserve(&key, now).is_err() {
+        return too_many();
     }
+    if let Some(ip_key) = &ip_key
+        && state.throttle.reserve(ip_key, now).is_err()
+    {
+        state.throttle.release(&key);
+        return too_many();
+    }
+    let release = || {
+        state.throttle.release(&key);
+        if let Some(ip_key) = &ip_key {
+            state.throttle.release(ip_key);
+        }
+    };
     let password = zeroize::Zeroizing::new(body.password.into_bytes());
     let grant = match state
         .auth
@@ -148,7 +171,7 @@ async fn login(State(state): State<Arc<UserQuarantineState>>, Json(body): Json<L
             return reply(StatusCode::UNAUTHORIZED, "wrong address or password");
         }
         Err(_) => {
-            state.throttle.release(&key);
+            release();
             return reply(StatusCode::SERVICE_UNAVAILABLE, "sign-in unavailable");
         }
     };
@@ -157,9 +180,15 @@ async fn login(State(state): State<Arc<UserQuarantineState>>, Json(body): Json<L
             context.address().to_ascii_lowercase()
         }
         Ok(_) => return reply(StatusCode::UNAUTHORIZED, "wrong address or password"),
-        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "sign-in unavailable"),
+        Err(_) => {
+            release();
+            return reply(StatusCode::SERVICE_UNAVAILABLE, "sign-in unavailable");
+        }
     };
     state.throttle.clear(&key);
+    if let Some(ip_key) = &ip_key {
+        state.throttle.release(ip_key);
+    }
     match state.sessions.issue(&address) {
         Some(token) => Json(json!({ "token": token, "address": address })).into_response(),
         None => reply(StatusCode::SERVICE_UNAVAILABLE, "too many sessions"),

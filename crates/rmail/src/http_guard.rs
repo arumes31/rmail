@@ -176,9 +176,18 @@ impl std::fmt::Display for GuardConfigError {
 
 impl std::error::Error for GuardConfigError {}
 
+/// The resolved client address of an allowed request, for handlers that
+/// throttle per client (proxy headers already checked against the policy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientAddr(pub IpAddr);
+
 /// Axum middleware. Attach with
 /// `layer(middleware::from_fn_with_state(state, guard))`.
-pub async fn guard(State(state): State<Arc<GuardState>>, request: Request, next: Next) -> Response {
+pub async fn guard(
+    State(state): State<Arc<GuardState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let Some(peer) = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -215,10 +224,8 @@ pub async fn guard(State(state): State<Arc<GuardState>>, request: Request, next:
         .as_millis()
         .min(u128::from(u64::MAX)) as u64;
     match state.check(peer, forwarded, now_ms) {
-        Ok(GuardDecision::Allow {
-            client: _client,
-            remaining,
-        }) => {
+        Ok(GuardDecision::Allow { client, remaining }) => {
+            request.extensions_mut().insert(ClientAddr(client));
             let mut response = next.run(request).await;
             response.headers_mut().insert(
                 HeaderName::from_static("x-ratelimit-remaining"),
@@ -293,10 +300,10 @@ fn error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::Router;
     use axum::body::Body;
     use axum::middleware;
     use axum::routing::get;
+    use axum::{Extension, Router};
     use std::net::{Ipv4Addr, SocketAddr};
     use tower::ServiceExt;
 
@@ -348,6 +355,25 @@ mod tests {
             .await
             .unwrap();
         (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn handlers_see_the_resolved_client() {
+        let app = Router::new()
+            .route(
+                "/x",
+                get(|Extension(ClientAddr(ip)): Extension<ClientAddr>| async move {
+                    ip.to_string()
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                state("10.0.0.0/8", 2, 1),
+                guard,
+            ));
+        let (status, _, body) =
+            send(&app, request(Some("10.0.0.5:1000"), Some("198.51.100.9"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "198.51.100.9");
     }
 
     #[tokio::test]

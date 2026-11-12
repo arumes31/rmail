@@ -296,7 +296,7 @@ impl ContentFilter {
         recipients: &[&str],
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
-        skip_spam: bool,
+        allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
             match clamav.scan(message).await {
@@ -307,8 +307,7 @@ impl ContentFilter {
                 _ => return Err(Failure::temporary("4.3.0", "Virus scanner unavailable")),
             }
         }
-        // An admin-wide allow entry skips spam scoring, never malware scanning.
-        let Some(rspamd) = self.rspamd.as_ref().filter(|_| !skip_spam) else {
+        let Some(rspamd) = self.rspamd.as_ref() else {
             return Ok(crate::spam_policy::Verdict {
                 headers: String::new(),
                 quarantine: false,
@@ -332,8 +331,10 @@ impl ContentFilter {
         match result.effective_policy() {
             // rspamd's own reject/greylist stand; otherwise the admin tiers
             // decide tag / Junk / reject from the score.
+            // An allow entry can be spoofed, so it only lowers the score.
             RspamdPolicy::Accept | RspamdPolicy::AddHeader => {
-                thresholds.apply(result.score, result.required_score)
+                let bonus = if allowed { ALLOW_SCORE_BONUS } else { 0.0 };
+                thresholds.apply(result.score - bonus, result.required_score)
             }
             RspamdPolicy::Greylist => Err(Failure::new(
                 451,
@@ -668,11 +669,7 @@ impl RecipientSink for MxSink {
                 Some(crate::sender_lists::ListKind::Block) => {
                     return Some(Failure::permanent("5.7.1", "Rejected by local policy"));
                 }
-                Some(crate::sender_lists::ListKind::Allow) => {
-                    // Allow-listed senders/IPs skip the connection checks too.
-                    self.allowed = true;
-                    return None;
-                }
+                Some(crate::sender_lists::ListKind::Allow) => self.allowed = true,
                 None => {}
             }
         }
@@ -794,6 +791,10 @@ pub enum TlsMode {
     /// TLS handshake before the greeting (port 465).
     Implicit,
 }
+
+/// Points an admin-wide allow entry takes off the rspamd score. Allow entries
+/// match the envelope sender, which anyone can type, so they never skip checks.
+pub const ALLOW_SCORE_BONUS: f64 = 5.0;
 
 pub const MAX_CONNECTIONS: usize = 128;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -1253,6 +1254,34 @@ mod tests {
             ),
             None,
         )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn allow_entries_lower_the_score_but_still_scan() {
+        let port = fake_rspamd(vec![
+            r#"{"score": 7.5, "required_score": 15.0, "action": "add header"}"#,
+            r#"{"score": 7.5, "required_score": 15.0, "action": "add header"}"#,
+        ]);
+        let filter = rspamd_filter(port);
+        let normal = filter
+            .check(b"hi\r\n", None, &["a@example.test"], None, None, false)
+            .await
+            .unwrap();
+        let allowed = filter
+            .check(b"hi\r\n", None, &["a@example.test"], None, None, true)
+            .await
+            .unwrap();
+        assert!(normal.headers.contains("X-Spam: Yes"), "{}", normal.headers);
+        assert!(
+            allowed.headers.contains("X-Spam-Score: 2.50"),
+            "{}",
+            allowed.headers
+        );
+        assert!(
+            !allowed.headers.contains("X-Spam: Yes"),
+            "{}",
+            allowed.headers
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

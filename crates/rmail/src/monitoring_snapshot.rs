@@ -289,17 +289,15 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_jobs_and_invalid_limits_fail_closed() {
+    fn corrupt_jobs_are_skipped_and_invalid_limits_fail_closed() {
         let (_root, spool) = spool();
         spool.publish(&job("job", 0)).unwrap();
         let path = spool.root().join("jobs").join("job.job");
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.push(b'x');
         std::fs::write(&path, bytes).unwrap();
-        assert!(matches!(
-            queue_section(&spool, policy(), 0, SnapshotLimits::default()),
-            Err(SnapshotError::Queue(QueueError::Corrupt))
-        ));
+        let section = queue_section(&spool, policy(), 0, SnapshotLimits::default()).unwrap();
+        assert_eq!(section.messages, 0);
 
         for max_jobs in [0, MAX_JOBS + 1] {
             assert_eq!(

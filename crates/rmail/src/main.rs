@@ -485,18 +485,29 @@ async fn serve() -> Result<(), String> {
             ));
         }
         let mut router = rmail::http_router(pool.clone(), http_settings.clone());
-        // End-user quarantine page API (mailbox sign-in).
-        router = router.merge(
-            std::sync::Arc::new(rmail::user_quarantine::UserQuarantineState::new(
-                quarantine_store.clone(),
-                rmail::smtp_auth::SmtpAuthenticator::new(
-                    &config.database_url,
-                    rmail::smtp_auth::SmtpAuthPolicy::default(),
-                )
-                .map_err(|_| "invalid quarantine sign-in configuration")?,
-            ))
-            .router(),
+        // One failure budget for SMTP AUTH and the quarantine sign-in.
+        let auth_throttle = rmail::submit::default_throttle();
+        // End-user quarantine page API (mailbox sign-in), rate-limited per client IP.
+        let user_guard = std::sync::Arc::new(
+            rmail::http_guard::GuardState::new(
+                config.http_trusted_proxies.clone(),
+                8,
+                rmail::http_rate_limit::RateLimitPolicy::default(),
+                "user",
+            )
+            .map_err(|_| "invalid user rate limit configuration")?,
         );
+        let user_router = std::sync::Arc::new(rmail::user_quarantine::UserQuarantineState::new(
+            quarantine_store.clone(),
+            rmail::smtp_auth::SmtpAuthenticator::new(
+                &config.database_url,
+                rmail::smtp_auth::SmtpAuthPolicy::default(),
+            )
+            .map_err(|_| "invalid quarantine sign-in configuration")?,
+            auth_throttle.clone(),
+        ))
+        .router();
+        router = router.merge(rmail::admin_api::with_guard(user_router, user_guard));
         let acme = match config.acme.clone() {
             Some(acme) => {
                 let http_bind = acme.http_bind;
@@ -974,7 +985,7 @@ async fn serve() -> Result<(), String> {
                 ));
             }
             if let Some(auth) = auth {
-                let throttle = rmail::submit::default_throttle();
+                let throttle = auth_throttle.clone();
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;

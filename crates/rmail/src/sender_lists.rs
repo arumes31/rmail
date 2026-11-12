@@ -1,8 +1,8 @@
 //! Allow/block lists (Exchange connection filter + safe/blocked senders).
 //!
 //! Admin-wide entries (owner `""`) act at the MX: a block refuses the
-//! sender/IP at `MAIL`, an allow skips spam scoring (malware scanning still
-//! runs). Per-mailbox entries act at local delivery: a blocked sender goes to
+//! sender/IP at `MAIL`, an allow only takes `mx::ALLOW_SCORE_BONUS` off the
+//! spam score (senders can be spoofed, so nothing is skipped). Per-mailbox entries act at local delivery: a blocked sender goes to
 //! Junk, a safe sender never does. Block wins when both match.
 //!
 //! ```text

@@ -332,16 +332,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_queue_state_is_an_error() {
+    async fn corrupt_queue_job_is_skipped() {
         let (_root, state) = state();
         let path = state.spool.root().join("jobs").join("pending.job");
         let router = state.router();
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.push(b'x');
         std::fs::write(&path, bytes).unwrap();
-        let (status, value) = call(&router, request(Some(TOKEN))).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(value["error"].as_str().unwrap().contains("corrupt"));
+        // One damaged file must not take the status page down.
+        let (status, _) = call(&router, request(Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[test]
