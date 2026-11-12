@@ -226,6 +226,8 @@ pub struct ContentFilter {
     clamav: Option<Arc<crate::clamav::ClamAvClient>>,
     /// Admin score tiers; defaults when unset.
     settings: Option<Arc<crate::spam_policy::SpamSettings>>,
+    /// Local classifier (+ optional LLM) second opinion; see [`crate::antispam`].
+    antispam: Option<crate::antispam::AntispamConfig>,
 }
 
 impl ContentFilter {
@@ -237,6 +239,7 @@ impl ContentFilter {
             rspamd: rspamd.map(Arc::new),
             clamav: clamav.map(Arc::new),
             settings: None,
+            antispam: None,
         }
     }
 
@@ -281,11 +284,13 @@ impl ContentFilter {
             ),
             _ => None,
         };
-        Ok(Self::new(rspamd, clamav))
+        let mut filter = Self::new(rspamd, clamav);
+        filter.antispam = crate::antispam::config_from_lookup(&lookup)?;
+        Ok(filter)
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.rspamd.is_some() || self.clamav.is_some()
+        self.rspamd.is_some() || self.clamav.is_some() || self.antispam.is_some()
     }
 
     /// Returns header lines to prepend, or the refusal.
@@ -307,12 +312,48 @@ impl ContentFilter {
                 _ => return Err(Failure::temporary("4.3.0", "Virus scanner unavailable")),
             }
         }
-        let Some(rspamd) = self.rspamd.as_ref() else {
-            return Ok(crate::spam_policy::Verdict {
+        let mut verdict = match self.rspamd.as_ref() {
+            Some(rspamd) => {
+                self.rspamd_verdict(
+                    rspamd, message, sender, recipients, helo, client_ip, allowed,
+                )
+                .await?
+            }
+            None => crate::spam_policy::Verdict {
                 headers: String::new(),
                 quarantine: false,
-            });
+            },
         };
+        if let Some(config) = &self.antispam {
+            let parts = crate::antispam::mime::parts_from_message(
+                message,
+                &crate::antispam::mime::Envelope {
+                    helo,
+                    peer_ip: client_ip,
+                    mail_from: sender,
+                    rcpt_count: recipients.len(),
+                },
+            );
+            // A configuration error is logged and treated like an unavailable scanner.
+            match crate::antispam::evaluate_parts(config, parts).await {
+                Ok(outcome) => merge_classifier(&mut verdict, outcome.verdict),
+                Err(_) => eprintln!("antispam pipeline misconfigured"),
+            }
+        }
+        Ok(verdict)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rspamd_verdict(
+        &self,
+        rspamd: &crate::rspamd::RspamdClient,
+        message: &[u8],
+        sender: Option<&str>,
+        recipients: &[&str],
+        helo: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+        allowed: bool,
+    ) -> Result<crate::spam_policy::Verdict, Failure> {
         let request = crate::rspamd::CheckRequest {
             message,
             sender,
@@ -792,6 +833,41 @@ pub enum TlsMode {
     Implicit,
 }
 
+/// Fold the local classifier's verdict into the rspamd tiers: it can only make
+/// handling stricter. Suspect tags, Spam goes to Junk, Phishing is quarantined
+/// (Junk without a quarantine store). Unavailable changes nothing: the
+/// pipeline is an optional second opinion, rspamd stays the gate.
+fn merge_classifier(verdict: &mut crate::spam_policy::Verdict, outcome: crate::antispam::Verdict) {
+    use crate::antispam::Verdict as V;
+    let tag = "X-Spam: Yes\r\nX-Spam-Flag: YES\r\n";
+    let junk = format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER);
+    let label = match outcome {
+        V::Clean => "clean",
+        V::Suspect => "suspect",
+        V::Spam => "spam",
+        V::Phishing => "phishing",
+        V::Unavailable { .. } => "unavailable",
+    };
+    let tagged = verdict.headers.contains("X-Spam: Yes");
+    if matches!(outcome, V::Suspect | V::Spam | V::Phishing) && !tagged {
+        verdict.headers.insert_str(0, tag);
+    }
+    match outcome {
+        V::Spam if !verdict.quarantine && !verdict.headers.contains(&junk) => {
+            verdict.headers.insert_str(0, &junk);
+        }
+        V::Phishing => {
+            // A held message is released to the inbox, so it carries no Junk mark.
+            verdict.headers = verdict.headers.replace(&junk, "");
+            verdict.quarantine = true;
+        }
+        _ => {}
+    }
+    verdict
+        .headers
+        .insert_str(0, &format!("X-Rmail-Antispam: {label}\r\n"));
+}
+
 /// Points an admin-wide allow entry takes off the rspamd score. Allow entries
 /// match the envelope sender, which anyone can type, so they never skip checks.
 pub const ALLOW_SCORE_BONUS: f64 = 5.0;
@@ -1254,6 +1330,43 @@ mod tests {
             ),
             None,
         )
+    }
+
+    #[test]
+    fn classifier_verdicts_only_tighten() {
+        use crate::antispam::Verdict as V;
+        let base = || crate::spam_policy::Verdict {
+            headers: "X-Spam-Score: 1.00 / 15.00\r\n".into(),
+            quarantine: false,
+        };
+        let mut clean = base();
+        merge_classifier(&mut clean, V::Clean);
+        assert_eq!(
+            clean.headers,
+            "X-Rmail-Antispam: clean\r\nX-Spam-Score: 1.00 / 15.00\r\n"
+        );
+
+        let mut spam = base();
+        merge_classifier(&mut spam, V::Spam);
+        assert!(spam.headers.contains("X-Rmail-Spam: junk\r\n"));
+        assert!(spam.headers.contains("X-Spam: Yes\r\n"));
+        assert!(!spam.quarantine);
+
+        let mut phish = base();
+        phish.headers.insert_str(0, "X-Rmail-Spam: junk\r\n");
+        merge_classifier(&mut phish, V::Phishing);
+        assert!(phish.quarantine);
+        assert!(!phish.headers.contains("X-Rmail-Spam"));
+
+        let mut down = base();
+        merge_classifier(
+            &mut down,
+            V::Unavailable {
+                tier: crate::antispam::Tier::Classifier,
+                reason: crate::antispam::UnavailableReason::Timeout,
+            },
+        );
+        assert!(!down.quarantine && !down.headers.contains("X-Spam: Yes"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

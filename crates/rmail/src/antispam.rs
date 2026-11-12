@@ -14,6 +14,7 @@ pub mod client;
 pub mod data_post;
 pub mod heuristics;
 pub mod llm;
+pub mod mime;
 pub mod policy;
 pub mod protocol;
 pub mod snapshot;
@@ -45,6 +46,79 @@ use tokio::time::Instant;
 pub const DEFAULT_CLASSIFIER_PATH: &str = "/v1/systemone";
 /// Default llama.cpp completion endpoint inside a private compose network.
 pub const DEFAULT_LLM_PATH: &str = "/completion";
+
+/// Server configuration from the environment; `None` when
+/// `ANTISPAM_CLASSIFIER_URL` is unset.
+///
+/// ```text
+/// ANTISPAM_CLASSIFIER_URL=http://laya:8080/v1/systemone   tier 1 (required)
+/// ANTISPAM_LLM_URL=http://llama:8080/completion           tier 2 (optional)
+/// ANTISPAM_TOKEN_FILE=/run/secrets/laya-token             classifier bearer
+/// ANTISPAM_CA_FILE / ANTISPAM_CLIENT_CERT_FILE / ANTISPAM_CLIENT_KEY_FILE   https
+/// ```
+pub fn config_from_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<AntispamConfig>, &'static str> {
+    let Some(classifier_url) = lookup("ANTISPAM_CLASSIFIER_URL").filter(|v| !v.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let read = |key: &str| -> Result<Option<Vec<u8>>, &'static str> {
+        let Some(path) = lookup(key).filter(|v| !v.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let metadata =
+            std::fs::metadata(path.trim()).map_err(|_| "cannot read an ANTISPAM_* file")?;
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 1024 * 1024 {
+            return Err("ANTISPAM_* files must be non-empty regular files up to 1 MiB");
+        }
+        std::fs::read(path.trim())
+            .map(Some)
+            .map_err(|_| "cannot read an ANTISPAM_* file")
+    };
+    let tls = match (
+        read("ANTISPAM_CA_FILE")?,
+        read("ANTISPAM_CLIENT_CERT_FILE")?,
+        read("ANTISPAM_CLIENT_KEY_FILE")?,
+    ) {
+        (None, None, None) => None,
+        (Some(ca), cert, key) if cert.is_some() == key.is_some() => Some(
+            SidecarTls::from_pem(&ca, cert.as_deref(), key.as_deref())
+                .map_err(|_| "invalid ANTISPAM TLS files")?,
+        ),
+        _ => return Err("ANTISPAM client cert/key need ANTISPAM_CA_FILE and each other"),
+    };
+    let endpoint = |raw: &str| -> Result<SidecarEndpoint, &'static str> {
+        let raw = raw.trim();
+        if raw.starts_with("https://") {
+            let tls = tls
+                .clone()
+                .ok_or("an https ANTISPAM endpoint needs ANTISPAM_CA_FILE")?;
+            SidecarEndpoint::parse_tls(raw, tls).map_err(|_| "invalid ANTISPAM endpoint URL")
+        } else {
+            SidecarEndpoint::parse(raw).map_err(|_| "invalid ANTISPAM endpoint URL")
+        }
+    };
+    let mut classifier = endpoint(&classifier_url)?;
+    if let Some(token) = read("ANTISPAM_TOKEN_FILE")? {
+        let token = String::from_utf8(token).map_err(|_| "ANTISPAM_TOKEN_FILE is not UTF-8")?;
+        classifier = classifier
+            .with_bearer(token.trim().trim_start_matches('\u{feff}'))
+            .map_err(|_| "invalid ANTISPAM_TOKEN_FILE token")?;
+    }
+    let llm = match lookup("ANTISPAM_LLM_URL").filter(|v| !v.trim().is_empty()) {
+        Some(url) => Some(endpoint(&url)?),
+        None => None,
+    };
+    AntispamConfig::new(
+        Some(classifier),
+        llm,
+        Thresholds::default(),
+        Limits::default(),
+    )
+    .map(Some)
+    .map_err(|_| "invalid antispam configuration")
+}
 
 /// One local sidecar endpoint. Plain HTTP unless a [`SidecarTls`] is attached;
 /// the sidecars live on an `internal: true` network and no redirect or proxy is
