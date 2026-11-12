@@ -69,6 +69,7 @@ pub struct LocalDelivery {
     alias_forwarder: Option<Arc<dyn AliasForwarder + Send + Sync>>,
     sieve: Option<Arc<SieveScripts>>,
     home: Option<HomeDelivery>,
+    lists: Option<Arc<crate::sender_lists::SenderLists>>,
 }
 
 impl LocalDelivery {
@@ -117,9 +118,16 @@ impl LocalDelivery {
             alias_forwarder,
             sieve,
             home,
+            lists: None,
         };
         delivery.sink()?;
         Ok(delivery)
+    }
+
+    /// Apply per-mailbox safe/blocked senders to every sink.
+    pub fn with_sender_lists(mut self, lists: Arc<crate::sender_lists::SenderLists>) -> Self {
+        self.lists = Some(lists);
+        self
     }
 
     /// A fresh per-session sink with every configured layer applied.
@@ -142,6 +150,10 @@ impl LocalDelivery {
         };
         let sink = match &self.sieve {
             Some(scripts) => sink.with_sieve(scripts.clone()),
+            None => sink,
+        };
+        let sink = match &self.lists {
+            Some(lists) => sink.with_sender_lists(lists.clone()),
             None => sink,
         };
         Ok(match &self.home {

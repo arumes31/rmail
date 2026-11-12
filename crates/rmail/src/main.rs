@@ -247,6 +247,8 @@ async fn serve() -> Result<(), String> {
         rmail::stats::StatsRecorder::new(stats_registry.clone(), daily_stats.clone());
     // One shared spam-tier cache for the MX filter and the admin API.
     let spam_settings = rmail::spam_policy::SpamSettings::new(pool.clone());
+    // Allow/block lists: MX (admin-wide), local delivery (per mailbox), admin.
+    let sender_lists = rmail::sender_lists::SenderLists::new(pool.clone());
     let connections = std::sync::Arc::new(
         rmail::connection_registry::ConnectionRegistry::new(
             rmail::connection_registry::RegistryLimits::default(),
@@ -614,6 +616,13 @@ async fn serve() -> Result<(), String> {
                 None => admin_router,
             };
             let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::sender_lists::ListsAdminState::new(
+                    sender_lists.clone(),
+                    dkim_authorizer.clone(),
+                ))
+                .router(),
+            );
+            let admin_router = admin_router.merge(
                 std::sync::Arc::new(rmail::spam_admin::SpamAdminState::new(
                     spam_settings.clone(),
                     dkim_authorizer.clone(),
@@ -823,14 +832,17 @@ async fn serve() -> Result<(), String> {
         let local_route = if mx_listener.is_some() || !mail_listeners.is_empty() {
             Some(rmail::queue_service::LocalRoute {
                 directory: std::sync::Arc::new(rmail::mx::PgDirectory::new(pool.clone())),
-                delivery: std::sync::Arc::new(rmail::lmtp_server::LocalDelivery::open(
-                    layout.mail.clone(),
-                    quota_store.clone(),
-                    alias_store.clone(),
-                    alias_forwarder.clone(),
-                    sieve_store.clone(),
-                    home.clone(),
-                )?),
+                delivery: std::sync::Arc::new(
+                    rmail::lmtp_server::LocalDelivery::open(
+                        layout.mail.clone(),
+                        quota_store.clone(),
+                        alias_store.clone(),
+                        alias_forwarder.clone(),
+                        sieve_store.clone(),
+                        home.clone(),
+                    )?
+                    .with_sender_lists(sender_lists.clone()),
+                ),
             })
         } else {
             None
@@ -890,6 +902,7 @@ async fn serve() -> Result<(), String> {
                         })?
                         .with_settings(spam_settings.clone()),
                         quarantine: Some(quarantine_store.clone()),
+                        lists: Some(sender_lists.clone()),
                         srs: rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,

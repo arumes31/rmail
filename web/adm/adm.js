@@ -168,7 +168,7 @@
     },
     {
       id: "protection", label: "protection", icon: "Shield",
-      children: [["protection/quarantine", "quarantine"], ["protection/malware", "malware filter"], ["protection/spam", "spam filter"], ["protection/llmantispam", "LLM antispam"], ["protection/dkim", "DKIM"]],
+      children: [["protection/quarantine", "quarantine"], ["protection/malware", "malware filter"], ["protection/spam", "spam filter"], ["protection/lists", "allow & block lists"], ["protection/llmantispam", "LLM antispam"], ["protection/dkim", "DKIM"]],
     },
     {
       id: "mailflow", label: "mail flow", icon: "MailForward",
@@ -198,6 +198,7 @@
     "protection/quarantine": { title: "quarantine", description: "Messages held by the antispam policy.", load: loadQuarantine },
     "protection/dkim": { title: "DKIM", description: "Signing keys per domain and the DNS records to publish.", load: loadDkim },
     "protection/spam": { title: "spam filter", description: "Actions taken on the spam score of inbound mail.", load: loadSpamFilter },
+    "protection/lists": { title: "allow & block lists", description: "Admin-wide IP, domain and sender lists, and each mailbox's safe and blocked senders.", load: loadLists },
     "recipients/mailboxes": { title: "mailboxes", description: "User mailboxes, forwarding and access.", load: loadMailboxes },
     "mailflow/accepteddomains": { title: "accepted domains", description: "Domains this server receives mail for.", load: loadDomains },
     "reporting/mailboxusage": { title: "mailbox usage", description: "Storage quotas per mailbox and domain.", load: loadQuota },
@@ -707,6 +708,100 @@
       }
     );
     main.appendChild(view.element);
+  }
+
+  async function loadLists(main) {
+    const data = await api("/lists");
+    const rows = (data.entries || []).map((entry) => ({
+      id: entry.id,
+      scope: entry.owner || "everyone",
+      kind: entry.kind,
+      pattern: entry.pattern,
+      entry,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const remove = () => {
+      const row = selected();
+      if (!row) return toast("Select an entry first.", "warning");
+      showConfirm("Remove entry?", `${row.kind} ${row.pattern} for ${row.scope} is removed.`, "Remove", async () => {
+        try {
+          await api(`/lists/${row.id}`, "DELETE");
+          state.selectedId = null;
+          toast("Entry removed.");
+          render();
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: listDialog },
+          { label: "Remove", icon: "Delete", run: remove },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "scope", label: "Applies to", width: "35%" },
+        { key: "kind", label: "Action", width: "15%", status: true },
+        { key: "pattern", label: "IP, domain or sender" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.pattern, row.scope, row.kind);
+        detailSection(pane, "effect", [
+          ["Applies to", row.scope === "everyone" ? "All inbound mail (checked at MAIL FROM)" : `Mail delivered to ${row.scope}`],
+          [
+            "Effect",
+            row.scope === "everyone"
+              ? row.kind === "block" ? "Rejected with 550" : "Skips spam scoring (virus scan still runs)"
+              : row.kind === "block" ? "Delivered to Junk" : "Never delivered to Junk",
+          ],
+        ]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  function listDialog() {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const owner = field(wrapper, "Mailbox", input("email", ""), "Leave empty for an admin-wide entry; a mailbox address makes it that user's safe/blocked sender.");
+    const kind = document.createElement("select");
+    kind.className = "mt-select";
+    for (const [value, label] of [["block", "Block"], ["allow", "Allow"]]) {
+      const option = node("option", "", label);
+      option.value = value;
+      kind.appendChild(option);
+    }
+    field(wrapper, "Action", kind);
+    const pattern = field(wrapper, "IP, domain or sender", input("text", ""), "192.0.2.0/24, example.com (includes subdomains) or name@example.com. IP entries are admin-wide only.");
+    showDialog({
+      title: "New list entry",
+      body: wrapper,
+      confirmLabel: "Add",
+      onConfirm: async () => {
+        if (!pattern.value.trim()) {
+          toast("Enter an IP, domain or sender.", "warning");
+          return false;
+        }
+        try {
+          await api("/lists", "POST", { owner: owner.value.trim(), kind: kind.value, pattern: pattern.value.trim() });
+          toast("Entry added.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
   }
 
   async function loadSpamFilter(main) {

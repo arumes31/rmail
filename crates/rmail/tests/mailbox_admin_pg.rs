@@ -256,4 +256,80 @@ async fn mailbox_admin_postgres_contract() {
             .is_err(),
         "the app role may only update the score columns"
     );
+
+    // Allow/block lists through the API, then the lookups MX and delivery use.
+    let lists = rmail::sender_lists::SenderLists::new(app.clone());
+    let lists_router = Arc::new(rmail::sender_lists::ListsAdminState::new(
+        lists.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+    ))
+    .router();
+    for (body, expected) in [
+        (
+            r#"{"kind":"block","pattern":"192.0.2.0/24"}"#,
+            StatusCode::CREATED,
+        ),
+        (
+            r#"{"kind":"allow","pattern":"@partner.example"}"#,
+            StatusCode::CREATED,
+        ),
+        (
+            r#"{"owner":"Ann@native.test","kind":"allow","pattern":"friend@x.example"}"#,
+            StatusCode::CREATED,
+        ),
+        (
+            r#"{"owner":"ann@native.test","kind":"block","pattern":"192.0.2.1"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"{"kind":"block","pattern":"not a pattern"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, reply) = call(&lists_router, "POST", "/api/v1/admin/lists", Some(body)).await;
+        assert_eq!(status, expected, "{body}: {reply}");
+    }
+    let (_, listed) = call(
+        &lists_router,
+        "GET",
+        "/api/v1/admin/lists?owner=ann@native.test",
+        None,
+    )
+    .await;
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    let verdicts = tokio::task::spawn_blocking({
+        let lists = lists.clone();
+        move || {
+            use rmail::sender_lists::ListKind;
+            let s = |v: &str| vec![v.to_owned()];
+            assert_eq!(
+                lists.global(Some("192.0.2.9".parse().unwrap()), &[]),
+                Some(ListKind::Block)
+            );
+            assert_eq!(
+                lists.global(None, &s("a@mail.partner.example")),
+                Some(ListKind::Allow)
+            );
+            assert_eq!(lists.global(None, &s("a@other.example")), None);
+            assert_eq!(
+                lists.for_mailbox("ANN@native.test", &s("friend@x.example")),
+                Some(ListKind::Allow)
+            );
+            assert_eq!(
+                lists.for_mailbox("bob@native.test", &s("friend@x.example")),
+                None
+            );
+        }
+    })
+    .await;
+    assert!(verdicts.is_ok());
+    let id = listed["entries"][0]["id"].as_i64().unwrap();
+    let (status, _) = call(
+        &lists_router,
+        "DELETE",
+        &format!("/api/v1/admin/lists/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }

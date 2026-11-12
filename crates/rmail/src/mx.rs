@@ -296,6 +296,7 @@ impl ContentFilter {
         recipients: &[&str],
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
+        skip_spam: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
             match clamav.scan(message).await {
@@ -306,7 +307,8 @@ impl ContentFilter {
                 _ => return Err(Failure::temporary("4.3.0", "Virus scanner unavailable")),
             }
         }
-        let Some(rspamd) = &self.rspamd else {
+        // An admin-wide allow entry skips spam scoring, never malware scanning.
+        let Some(rspamd) = self.rspamd.as_ref().filter(|_| !skip_spam) else {
             return Ok(crate::spam_policy::Verdict {
                 headers: String::new(),
                 quarantine: false,
@@ -430,9 +432,17 @@ pub struct MxSink {
     client: (Option<std::net::IpAddr>, String),
     srs: Option<SrsRewriter>,
     quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    lists: Option<Arc<crate::sender_lists::SenderLists>>,
+    /// The current transaction matched an admin-wide allow entry.
+    allowed: bool,
 }
 
 impl MxSink {
+    pub fn with_lists(mut self, lists: Option<Arc<crate::sender_lists::SenderLists>>) -> Self {
+        self.lists = lists;
+        self
+    }
+
     pub fn with_quarantine(
         mut self,
         quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
@@ -471,6 +481,8 @@ impl MxSink {
             client: (None, String::new()),
             srs: None,
             quarantine: None,
+            lists: None,
+            allowed: false,
         }
     }
 }
@@ -624,6 +636,22 @@ impl RecipientSink for MxSink {
         self.client = (peer, helo.to_owned());
     }
 
+    fn check_mail(&mut self, sender: Option<&str>) -> Option<Failure> {
+        self.allowed = false;
+        let lists = self.lists.as_ref()?;
+        let senders: Vec<String> = sender.map(str::to_ascii_lowercase).into_iter().collect();
+        match lists.global(self.client.0, &senders) {
+            Some(crate::sender_lists::ListKind::Block) => {
+                Some(Failure::permanent("5.7.1", "Rejected by local policy"))
+            }
+            Some(crate::sender_lists::ListKind::Allow) => {
+                self.allowed = true;
+                None
+            }
+            None => None,
+        }
+    }
+
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
         // Planted spam markers are never trusted.
         let stripped = crate::spam_policy::strip_spam_headers(message);
@@ -637,6 +665,7 @@ impl RecipientSink for MxSink {
                 &rcpts,
                 Some(self.client.1.as_str()).filter(|h| !h.is_empty()),
                 self.client.0,
+                self.allowed,
             ));
             match verdict {
                 Ok(verdict) => {
@@ -661,6 +690,7 @@ pub struct MxServices {
     pub wake: Arc<Notify>,
     pub filter: ContentFilter,
     pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    pub lists: Option<Arc<crate::sender_lists::SenderLists>>,
     pub srs: Option<SrsRewriter>,
 }
 
@@ -679,6 +709,7 @@ impl MxServices {
             .with_filter(self.filter.clone(), runtime.clone())
             .with_srs(self.srs.clone())
             .with_quarantine(self.quarantine.clone())
+            .with_lists(self.lists.clone())
         }
     }
 }
@@ -1024,6 +1055,7 @@ mod tests {
                 wake: wake.clone(),
                 filter: ContentFilter::default(),
                 quarantine: None,
+                lists: None,
                 srs: None,
             }
             .sink_factory("mx.test".into()),

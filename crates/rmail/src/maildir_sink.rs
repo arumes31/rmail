@@ -87,6 +87,7 @@ pub struct MaildirSink {
     overrides: crate::mail_home::HomeOverrides,
     allowed_home_roots: Vec<PathBuf>,
     marks: Option<DeliveryMarks>,
+    lists: Option<Arc<crate::sender_lists::SenderLists>>,
 }
 
 /// Current used bytes for one recipient domain, supplied by the caller.
@@ -168,6 +169,7 @@ impl MaildirSink {
             overrides: crate::mail_home::HomeOverrides::new(),
             allowed_home_roots: vec![mail_root],
             marks: None,
+            lists: None,
         })
     }
 
@@ -251,6 +253,12 @@ impl MaildirSink {
     }
 
     /// Apply per-recipient Sieve scripts on top of the normal delivery.
+    /// Per-mailbox safe/blocked senders adjust the Junk decision.
+    pub fn with_sender_lists(mut self, lists: Arc<crate::sender_lists::SenderLists>) -> Self {
+        self.lists = Some(lists);
+        self
+    }
+
     pub fn with_sieve(mut self, scripts: Arc<SieveScripts>) -> Self {
         self.sieve = Some(scripts);
         self
@@ -594,6 +602,23 @@ impl MaildirSink {
     /// The default delivery (no Sieve decision): INBOX, or Junk when MX
     /// marked the message as spam. Explicit Sieve keep/fileinto still win.
     fn keep(&mut self, address: &str, junk: bool, message: &[u8]) -> DeliveryResult {
+        // A mailbox's safe senders never go to Junk; its blocked senders do.
+        let junk = match self.lists.as_ref() {
+            Some(lists) => {
+                let senders: Vec<String> = self
+                    .sender
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .chain(crate::dkim::from_address(message))
+                    .collect();
+                match lists.for_mailbox(address, &senders) {
+                    Some(crate::sender_lists::ListKind::Allow) => false,
+                    Some(crate::sender_lists::ListKind::Block) => true,
+                    None => junk,
+                }
+            }
+            None => junk,
+        };
         if !junk {
             return self.once(&format!("{address}\0INBOX"), |sink| {
                 sink.deliver_direct(address, message)

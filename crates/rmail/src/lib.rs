@@ -91,6 +91,7 @@ pub mod reputation_checks;
 pub mod reputation_store;
 pub mod roundcube_bridge;
 pub mod rspamd;
+pub mod sender_lists;
 pub mod sender_normalization;
 pub mod sender_policy;
 pub mod sieve;
