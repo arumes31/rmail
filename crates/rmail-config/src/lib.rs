@@ -55,7 +55,7 @@ pub struct Config {
     pub http_trusted_proxies: RelayAcl,
     /// Parsed the legacy server image environment. Most switches are recorded for the
     /// compatibility layer; they do not silently change rmail defaults.
-    pub legacy: LegacyEnvironment,
+    pub rmail: RmailEnvironment,
     /// ACME certificate automation; `None` unless `ACME_ENABLED=true`.
     pub acme: Option<acme::AcmeConfig>,
 }
@@ -86,7 +86,7 @@ impl MonitoringConfig {
 /// are false, every other nonempty value is true. This is a deliberate,
 /// documented deviation that keeps `DISABLE_*=0` from disabling a feature.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LegacyEnvironment {
+pub struct RmailEnvironment {
     pub https: bool,
     pub http_port: u16,
     pub https_port: u16,
@@ -103,7 +103,7 @@ pub struct LegacyEnvironment {
     pub redis_maxmemory_policy: Option<String>,
 }
 
-impl Default for LegacyEnvironment {
+impl Default for RmailEnvironment {
     fn default() -> Self {
         Self {
             https: true,
@@ -269,19 +269,19 @@ impl fmt::Debug for Config {
             .field("monitoring_token", &"[REDACTED]")
             .field("heartbeat", &self.heartbeat)
             .field("cleaning", &self.cleaning)
-            .field("legacy_https", &self.legacy.https)
-            .field("legacy_http_port", &self.legacy.http_port)
-            .field("legacy_https_port", &self.legacy.https_port)
-            .field("legacy_app_env", &self.legacy.app_env)
+            .field("rmail_https", &self.rmail.https)
+            .field("rmail_http_port", &self.rmail.http_port)
+            .field("rmail_https_port", &self.rmail.https_port)
+            .field("rmail_app_env", &self.rmail.app_env)
             .field(
-                "legacy_flags",
+                "rmail_flags",
                 &(
-                    self.legacy.disable_clamav,
-                    self.legacy.disable_rspamd,
-                    self.legacy.disable_roundcube,
-                    self.legacy.disable_webmail_admin_links,
-                    self.legacy.download_clamav_bootstrap,
-                    self.legacy.debug,
+                    self.rmail.disable_clamav,
+                    self.rmail.disable_rspamd,
+                    self.rmail.disable_roundcube,
+                    self.rmail.disable_webmail_admin_links,
+                    self.rmail.download_clamav_bootstrap,
+                    self.rmail.debug,
                 ),
             )
             .finish()
@@ -336,11 +336,11 @@ impl Config {
             .parse()
             .map_err(|_| error("HTTP_BIND", "must be an IP address and port"))?;
         let mail_hostname = advertised_hostname(&lookup)?;
-        let mode = legacy_mode(&lookup)?;
+        let mode = rmail_mode(&lookup)?;
         let monitoring = monitoring_config(&lookup)?;
         let heartbeat = heartbeat_config(&lookup)?;
         let cleaning = cleaning_config(&lookup)?;
-        let legacy = legacy_environment(&lookup)?;
+        let rmail = rmail_environment(&lookup)?;
         let relay_acl = match lookup("RELAY_NETWORKS").or_else(|| lookup("RELAY_ACL")) {
             Some(networks) => RelayAcl::parse(&networks).map_err(|_| {
                 error(
@@ -574,7 +574,7 @@ impl Config {
             cleaning,
             relay_acl,
             http_trusted_proxies,
-            legacy,
+            rmail,
             acme,
         })
     }
@@ -594,7 +594,7 @@ fn advertised_hostname(lookup: &impl Fn(&str) -> Option<String>) -> Result<Strin
     Ok(value)
 }
 
-fn legacy_mode(lookup: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+fn rmail_mode(lookup: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
     let mode = lookup("MODE")
         .unwrap_or_else(|| "FREE".into())
         .to_ascii_uppercase();
@@ -770,15 +770,15 @@ fn monitoring_config(
     })
 }
 
-fn legacy_environment(
+fn rmail_environment(
     lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<LegacyEnvironment, ConfigError> {
+) -> Result<RmailEnvironment, ConfigError> {
     let https = match lookup("HTTPS").as_deref() {
         None => true,
-        Some(value) => !legacy_false_word(value),
+        Some(value) => !rmail_false_word(value),
     };
-    let http_port = legacy_port(lookup, "HTTP_PORT", 80)?;
-    let https_port = legacy_port(lookup, "HTTPS_PORT", 443)?;
+    let http_port = rmail_port(lookup, "HTTP_PORT", 80)?;
+    let https_port = rmail_port(lookup, "HTTPS_PORT", 443)?;
     let app_env = lookup("APP_ENV").unwrap_or_else(|| "prod".into());
     if app_env.is_empty()
         || app_env.len() > 32
@@ -789,25 +789,25 @@ fn legacy_environment(
             "must be 1 to 32 bytes without whitespace or control characters",
         ));
     }
-    Ok(LegacyEnvironment {
+    Ok(RmailEnvironment {
         https,
         http_port,
         https_port,
         app_env,
         timezone: optional_text(lookup, "TZ", 64)?,
-        disable_clamav: legacy_flag(lookup, "DISABLE_CLAMAV"),
-        disable_rspamd: legacy_flag(lookup, "DISABLE_RSPAMD"),
-        disable_roundcube: legacy_flag(lookup, "DISABLE_ROUNDCUBE"),
-        disable_webmail_admin_links: legacy_flag(lookup, "DISABLE_WEBMAIL_ADMIN_LINKS"),
-        download_clamav_bootstrap: legacy_flag(lookup, "DOWNLOAD_CLAMAV_BOOTSTRAP"),
-        debug: legacy_flag(lookup, "DEBUG"),
+        disable_clamav: rmail_flag(lookup, "DISABLE_CLAMAV"),
+        disable_rspamd: rmail_flag(lookup, "DISABLE_RSPAMD"),
+        disable_roundcube: rmail_flag(lookup, "DISABLE_ROUNDCUBE"),
+        disable_webmail_admin_links: rmail_flag(lookup, "DISABLE_WEBMAIL_ADMIN_LINKS"),
+        download_clamav_bootstrap: rmail_flag(lookup, "DOWNLOAD_CLAMAV_BOOTSTRAP"),
+        debug: rmail_flag(lookup, "DEBUG"),
         elasticsearch: optional_text(lookup, "ELASTICSEARCH", 255)?,
         redis_maxmemory: optional_text(lookup, "REDIS_MAXMEMORY", 64)?,
         redis_maxmemory_policy: optional_text(lookup, "REDIS_MAXMEMORY_POLICY", 64)?,
     })
 }
 
-fn legacy_port(
+fn rmail_port(
     lookup: &impl Fn(&str) -> Option<String>,
     field: &'static str,
     default: u16,
@@ -821,14 +821,14 @@ fn legacy_port(
     }
 }
 
-fn legacy_flag(lookup: &impl Fn(&str) -> Option<String>, field: &str) -> bool {
+fn rmail_flag(lookup: &impl Fn(&str) -> Option<String>, field: &str) -> bool {
     match lookup(field) {
         None => false,
-        Some(value) => !value.is_empty() && !legacy_false_word(&value),
+        Some(value) => !value.is_empty() && !rmail_false_word(&value),
     }
 }
 
-fn legacy_false_word(value: &str) -> bool {
+fn rmail_false_word(value: &str) -> bool {
     matches!(
         value.to_ascii_lowercase().as_str(),
         "0" | "false" | "no" | "off"

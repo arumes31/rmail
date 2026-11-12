@@ -277,7 +277,7 @@ async fn submission_limits_store_postgres_contract() {
     refused(hit_committed(&mut app, "guard|missing", 1).await, "22023");
     let empty = snapshot(&mut owner).await;
     let mut setup = begin(&mut owner, Guard::Exclusive, false).await;
-    let first: i64 = sqlx::query_scalar("INSERT INTO rmail.smtp_submission_limits_profile(singleton,enabled,profile,source_key,timezone,policy_version) VALUES(true,true,'LegacySubmissionLimitsV1','isolated-store-contract','UTC',1) RETURNING policy_version")
+    let first: i64 = sqlx::query_scalar("INSERT INTO rmail.smtp_submission_limits_profile(singleton,enabled,profile,source_key,timezone,policy_version) VALUES(true,true,'RmailSubmissionLimitsV1','isolated-store-contract','UTC',1) RETURNING policy_version")
         .fetch_one(&mut *setup).await.unwrap();
     setup.commit().await.unwrap();
 

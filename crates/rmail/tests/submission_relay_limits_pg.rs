@@ -89,7 +89,7 @@ async fn submission_relay_limits_postgres_contract() {
     sqlx::query(
         "INSERT INTO rmail.smtp_submission_limits_profile
          (singleton,enabled,profile,source_key,timezone,policy_version)
-         VALUES(true,true,'LegacySubmissionLimitsV1','relay-contract','UTC',1)",
+         VALUES(true,true,'RmailSubmissionLimitsV1','relay-contract','UTC',1)",
     )
     .execute(&mut owner)
     .await

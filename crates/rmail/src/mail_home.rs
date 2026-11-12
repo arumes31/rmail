@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_override_keeps_the_legacy_layout() {
+    fn absent_override_keeps_the_rmail_layout() {
         let root = Path::new("/data/mail");
         assert_eq!(
             resolve_user_maildir(

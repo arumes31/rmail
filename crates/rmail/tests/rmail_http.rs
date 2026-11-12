@@ -104,7 +104,7 @@ async fn monitoring_health_is_200_even_when_the_database_is_unavailable() {
 }
 
 #[tokio::test]
-async fn prometheus_metrics_use_the_legacy_names_and_bounded_labels() {
+async fn prometheus_metrics_use_the_rmail_names_and_bounded_labels() {
     let response = request(
         http_router(unavailable_database(), settings()),
         "GET",
@@ -120,10 +120,10 @@ async fn prometheus_metrics_use_the_legacy_names_and_bounded_labels() {
     );
     let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
-    assert!(text.contains("legacy_up 0"));
-    assert!(text.contains("legacy_health_status 2"));
-    assert!(text.contains("legacy_service_up{service=\"http\"} 1"));
-    assert!(text.contains("legacy_build_info{version=\"0.1.0_FREE\"} 1"));
+    assert!(text.contains("rmail_up 0"));
+    assert!(text.contains("rmail_health_status 2"));
+    assert!(text.contains("rmail_service_up{service=\"http\"} 1"));
+    assert!(text.contains("rmail_build_info{version=\"0.1.0_FREE\"} 1"));
     assert!(!text.contains("0123456789abcdef"));
 }
 
@@ -368,6 +368,6 @@ async fn monitoring_reports_storage_capacity_for_the_data_root() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
-    assert!(text.contains("legacy_storage_total_bytes"), "{text}");
-    assert!(text.contains("legacy_storage_used_percent"), "{text}");
+    assert!(text.contains("rmail_storage_total_bytes"), "{text}");
+    assert!(text.contains("rmail_storage_used_percent"), "{text}");
 }

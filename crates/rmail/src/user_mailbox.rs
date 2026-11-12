@@ -253,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn activation_creates_the_legacy_layout_and_exposes_it() {
+    fn activation_creates_the_rmail_layout_and_exposes_it() {
         let directory = root();
         let mail_root = directory.path().join("mail");
         let mut mailbox = UserMailbox::new(&mail_root, MaildirMailboxLimits::default()).unwrap();

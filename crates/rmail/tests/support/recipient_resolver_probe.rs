@@ -82,7 +82,7 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
         ),
         "missing policy must never become implicit relay permission"
     );
-    execute(owner, "INSERT INTO rmail.smtp_recipient_policy(singleton,enabled,profile,source_key,authenticated_relay,policy_version) VALUES(true,true,'LegacyRecipientV1','synthetic-recipient-resolver',false,1); UPDATE rmail.identity_domains SET name='example.invalid',disabled=false,forward=false,domain_bin=false,force_route=false WHERE lower(name)='example.invalid'; UPDATE rmail.identity_users SET redirect_only=false,discard=false,internal_only=false WHERE address='a@example.invalid'").await;
+    execute(owner, "INSERT INTO rmail.smtp_recipient_policy(singleton,enabled,profile,source_key,authenticated_relay,policy_version) VALUES(true,true,'RmailRecipientV1','synthetic-recipient-resolver',false,1); UPDATE rmail.identity_domains SET name='example.invalid',disabled=false,forward=false,domain_bin=false,force_route=false WHERE lower(name)='example.invalid'; UPDATE rmail.identity_users SET redirect_only=false,discard=false,internal_only=false WHERE address='a@example.invalid'").await;
     let result = auth
         .inspect_recipient(
             &grant,

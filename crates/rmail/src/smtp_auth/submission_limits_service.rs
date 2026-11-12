@@ -85,7 +85,7 @@ impl SmtpAuthenticator {
             let timezone: String = settings.try_get("timezone").map_err(db_error)?;
             let version: i64 = settings.try_get("policy_version").map_err(db_error)?;
             let valid_zone: bool = settings.try_get("valid_zone").map_err(db_error)?;
-            if !enabled || profile != "LegacySubmissionLimitsV1" || source.is_empty()
+            if !enabled || profile != "RmailSubmissionLimitsV1" || source.is_empty()
                 || source.len()>256 || timezone.is_empty() || timezone.len()>128
                 || version<=0 || !valid_zone {
                 return Err(SubmissionLimitError::InvalidPolicy);

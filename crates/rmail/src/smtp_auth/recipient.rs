@@ -196,7 +196,7 @@ impl RecipientPlan {
     }
     /// Bounded failure semantics are explicit deviations from legacy swallowing.
     pub fn execution_profile(&self) -> &'static str {
-        "LegacyRecipientBoundedV1"
+        "RmailRecipientBoundedV1"
     }
 }
 
@@ -855,7 +855,7 @@ async fn snapshot(
     let routing_version = routing_version
         .filter(|v| *v > 0)
         .ok_or(RecipientError::Unavailable)?;
-    if profile != "LegacyRecipientV1" || source_key.is_empty() || policy_version <= 0 {
+    if profile != "RmailRecipientV1" || source_key.is_empty() || policy_version <= 0 {
         return Err(RecipientError::Unavailable);
     }
     Ok(Snapshot {
@@ -890,7 +890,7 @@ async fn mx_snapshot(
     let routing_version = routing_version
         .filter(|v| *v > 0)
         .ok_or(RecipientError::Unavailable)?;
-    if profile != "LegacyRecipientV1" || source_key.is_empty() || policy_version <= 0 {
+    if profile != "RmailRecipientV1" || source_key.is_empty() || policy_version <= 0 {
         return Err(RecipientError::Unavailable);
     }
     Ok(Snapshot {

@@ -13,17 +13,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const LEGACY_MAIL_UID: u32 = 8;
-pub const LEGACY_MAIL_GID: u32 = 8;
-pub const LEGACY_DELIVERY_UID: u32 = 88;
-pub const LEGACY_DELIVERY_GID: u32 = 88;
+pub const RMAIL_MAIL_UID: u32 = 8;
+pub const RMAIL_MAIL_GID: u32 = 8;
+pub const RMAIL_DELIVERY_UID: u32 = 88;
+pub const RMAIL_DELIVERY_GID: u32 = 88;
 pub const RMAIL_DATA_UID: u32 = 10_001;
 pub const RMAIL_DATA_GID: u32 = 10_001;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnershipDecision {
-    LegacyMail,
-    LegacyDelivery,
+    RmailMail,
+    RmailDelivery,
     AlreadyMapped,
     Unsupported,
 }
@@ -31,17 +31,17 @@ pub enum OwnershipDecision {
 impl OwnershipDecision {
     pub fn target(self) -> Option<(u32, u32)> {
         match self {
-            Self::LegacyMail | Self::LegacyDelivery => Some((RMAIL_DATA_UID, RMAIL_DATA_GID)),
+            Self::RmailMail | Self::RmailDelivery => Some((RMAIL_DATA_UID, RMAIL_DATA_GID)),
             Self::AlreadyMapped | Self::Unsupported => None,
         }
     }
 }
 
 /// Exact owner-pair mapping. Mixed pairs are intentionally unsupported.
-pub fn map_legacy_owner(uid: u32, gid: u32) -> OwnershipDecision {
+pub fn map_rmail_owner(uid: u32, gid: u32) -> OwnershipDecision {
     match (uid, gid) {
-        (LEGACY_MAIL_UID, LEGACY_MAIL_GID) => OwnershipDecision::LegacyMail,
-        (LEGACY_DELIVERY_UID, LEGACY_DELIVERY_GID) => OwnershipDecision::LegacyDelivery,
+        (RMAIL_MAIL_UID, RMAIL_MAIL_GID) => OwnershipDecision::RmailMail,
+        (RMAIL_DELIVERY_UID, RMAIL_DELIVERY_GID) => OwnershipDecision::RmailDelivery,
         (RMAIL_DATA_UID, RMAIL_DATA_GID) => OwnershipDecision::AlreadyMapped,
         _ => OwnershipDecision::Unsupported,
     }
@@ -80,8 +80,8 @@ pub enum OwnershipMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnershipSummary {
     pub entries_scanned: u64,
-    pub legacy_mail_entries: u64,
-    pub legacy_delivery_entries: u64,
+    pub rmail_mail_entries: u64,
+    pub rmail_delivery_entries: u64,
     pub already_mapped_entries: u64,
     pub unsupported_entries: u64,
     pub remap_candidates: u64,
@@ -191,14 +191,14 @@ fn walk_ownership(
 #[cfg(unix)]
 fn record_decision(summary: &mut OwnershipSummary, uid: u32, gid: u32) -> OwnershipDecision {
     summary.entries_scanned = summary.entries_scanned.saturating_add(1);
-    let decision = map_legacy_owner(uid, gid);
+    let decision = map_rmail_owner(uid, gid);
     match decision {
-        OwnershipDecision::LegacyMail => {
-            summary.legacy_mail_entries = summary.legacy_mail_entries.saturating_add(1);
+        OwnershipDecision::RmailMail => {
+            summary.rmail_mail_entries = summary.rmail_mail_entries.saturating_add(1);
             summary.remap_candidates = summary.remap_candidates.saturating_add(1);
         }
-        OwnershipDecision::LegacyDelivery => {
-            summary.legacy_delivery_entries = summary.legacy_delivery_entries.saturating_add(1);
+        OwnershipDecision::RmailDelivery => {
+            summary.rmail_delivery_entries = summary.rmail_delivery_entries.saturating_add(1);
             summary.remap_candidates = summary.remap_candidates.saturating_add(1);
         }
         OwnershipDecision::AlreadyMapped => {
@@ -384,13 +384,13 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<bool, Strin
     let summary = reconcile_ownership(&root, mode, limits).map_err(|error| error.to_string())?;
     if json {
         println!(
-            "{{\"entries_scanned\":{},\"legacy_mail_entries\":{},\"legacy_delivery_entries\":{},\
+            "{{\"entries_scanned\":{},\"rmail_mail_entries\":{},\"rmail_delivery_entries\":{},\
              \"already_mapped_entries\":{},\"unsupported_entries\":{},\"remap_candidates\":{},\
              \"mapped_entries\":{},\"symlinks_skipped\":{},\"errors\":{},\"truncated\":{},\
              \"completed\":{}}}",
             summary.entries_scanned,
-            summary.legacy_mail_entries,
-            summary.legacy_delivery_entries,
+            summary.rmail_mail_entries,
+            summary.rmail_delivery_entries,
             summary.already_mapped_entries,
             summary.unsupported_entries,
             summary.remap_candidates,
@@ -406,12 +406,12 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<bool, Strin
             OwnershipMode::Apply => "apply",
         };
         println!(
-            "ownership {action}: scanned={} legacy_mail={} legacy_delivery={} \
+            "ownership {action}: scanned={} rmail_mail={} rmail_delivery={} \
              already_mapped={} unsupported={} candidates={} mapped={} \
              symlinks_skipped={} errors={} truncated={} completed={}",
             summary.entries_scanned,
-            summary.legacy_mail_entries,
-            summary.legacy_delivery_entries,
+            summary.rmail_mail_entries,
+            summary.rmail_delivery_entries,
             summary.already_mapped_entries,
             summary.unsupported_entries,
             summary.remap_candidates,
@@ -481,26 +481,26 @@ mod tests {
     }
 
     #[test]
-    fn legacy_pairs_are_exact_and_fail_closed() {
+    fn rmail_pairs_are_exact_and_fail_closed() {
         assert_eq!(
-            map_legacy_owner(LEGACY_MAIL_UID, LEGACY_MAIL_GID),
-            OwnershipDecision::LegacyMail
+            map_rmail_owner(RMAIL_MAIL_UID, RMAIL_MAIL_GID),
+            OwnershipDecision::RmailMail
         );
         assert_eq!(
-            map_legacy_owner(LEGACY_DELIVERY_UID, LEGACY_DELIVERY_GID),
-            OwnershipDecision::LegacyDelivery
+            map_rmail_owner(RMAIL_DELIVERY_UID, RMAIL_DELIVERY_GID),
+            OwnershipDecision::RmailDelivery
         );
         assert_eq!(
-            map_legacy_owner(RMAIL_DATA_UID, RMAIL_DATA_GID),
+            map_rmail_owner(RMAIL_DATA_UID, RMAIL_DATA_GID),
             OwnershipDecision::AlreadyMapped
         );
         assert_eq!(
-            OwnershipDecision::LegacyMail.target(),
+            OwnershipDecision::RmailMail.target(),
             Some((RMAIL_DATA_UID, RMAIL_DATA_GID))
         );
         for pair in [(8, 88), (88, 8), (0, 0), (1000, 1000), (8, 0)] {
             assert_eq!(
-                map_legacy_owner(pair.0, pair.1),
+                map_rmail_owner(pair.0, pair.1),
                 OwnershipDecision::Unsupported,
                 "mixed/unknown pair {pair:?} must not be guessed"
             );
@@ -555,7 +555,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn apply_remaps_only_exact_legacy_pairs() {
+    fn apply_remaps_only_exact_rmail_pairs() {
         use std::os::unix::fs::{MetadataExt, chown};
 
         if effective_uid() != Some(0) {
@@ -573,8 +573,8 @@ mod tests {
 
         let summary = reconcile_ownership(&root, OwnershipMode::Apply, OwnershipLimits::default())
             .expect("apply");
-        assert_eq!(summary.legacy_mail_entries, 1);
-        assert_eq!(summary.legacy_delivery_entries, 1);
+        assert_eq!(summary.rmail_mail_entries, 1);
+        assert_eq!(summary.rmail_delivery_entries, 1);
         assert_eq!(summary.mapped_entries, 2);
         // The root and mail directories are root-owned and the mixed file is an
         // unknown pair; all three are preserved and counted.

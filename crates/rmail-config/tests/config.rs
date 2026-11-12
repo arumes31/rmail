@@ -431,7 +431,7 @@ fn reload_and_copy_intervals_have_independent_bounds() {
 }
 
 #[test]
-fn legacy_compatible_hostname_and_mode_have_safe_defaults() {
+fn rmail_compatible_hostname_and_mode_have_safe_defaults() {
     let config = parse(&[DB]).unwrap();
     assert_eq!(config.mail_hostname, "localhost");
     assert_eq!(config.mode, "FREE");
@@ -492,14 +492,14 @@ fn monitoring_is_opt_in_and_the_token_never_appears_in_debug_output() {
 }
 
 #[test]
-fn legacy_image_environment_defaults_and_overrides_are_typed() {
+fn rmail_image_environment_defaults_and_overrides_are_typed() {
     let config = parse(&[DB]).unwrap();
-    assert_eq!(config.legacy, rmail_config::LegacyEnvironment::default());
-    assert!(config.legacy.https);
-    assert_eq!(config.legacy.http_port, 80);
-    assert_eq!(config.legacy.https_port, 443);
-    assert_eq!(config.legacy.app_env, "prod");
-    assert!(!config.legacy.disable_clamav);
+    assert_eq!(config.rmail, rmail_config::RmailEnvironment::default());
+    assert!(config.rmail.https);
+    assert_eq!(config.rmail.http_port, 80);
+    assert_eq!(config.rmail.https_port, 443);
+    assert_eq!(config.rmail.app_env, "prod");
+    assert!(!config.rmail.disable_clamav);
 
     let config = parse(&[
         DB,
@@ -519,24 +519,24 @@ fn legacy_image_environment_defaults_and_overrides_are_typed() {
         ("REDIS_MAXMEMORY_POLICY", "allkeys-lru"),
     ])
     .unwrap();
-    assert!(!config.legacy.https);
-    assert_eq!(config.legacy.http_port, 8080);
-    assert_eq!(config.legacy.https_port, 8443);
-    assert_eq!(config.legacy.app_env, "dev");
-    assert_eq!(config.legacy.timezone.as_deref(), Some("Europe/Vienna"));
-    assert!(config.legacy.disable_clamav);
-    assert!(config.legacy.disable_rspamd);
-    assert!(!config.legacy.disable_roundcube);
-    assert!(config.legacy.disable_webmail_admin_links);
-    assert!(config.legacy.download_clamav_bootstrap);
-    assert!(config.legacy.debug);
+    assert!(!config.rmail.https);
+    assert_eq!(config.rmail.http_port, 8080);
+    assert_eq!(config.rmail.https_port, 8443);
+    assert_eq!(config.rmail.app_env, "dev");
+    assert_eq!(config.rmail.timezone.as_deref(), Some("Europe/Vienna"));
+    assert!(config.rmail.disable_clamav);
+    assert!(config.rmail.disable_rspamd);
+    assert!(!config.rmail.disable_roundcube);
+    assert!(config.rmail.disable_webmail_admin_links);
+    assert!(config.rmail.download_clamav_bootstrap);
+    assert!(config.rmail.debug);
     assert_eq!(
-        config.legacy.elasticsearch.as_deref(),
+        config.rmail.elasticsearch.as_deref(),
         Some("http://elasticsearch:9200")
     );
-    assert_eq!(config.legacy.redis_maxmemory.as_deref(), Some("2gb"));
+    assert_eq!(config.rmail.redis_maxmemory.as_deref(), Some("2gb"));
     assert_eq!(
-        config.legacy.redis_maxmemory_policy.as_deref(),
+        config.rmail.redis_maxmemory_policy.as_deref(),
         Some("allkeys-lru")
     );
     let debug = format!("{config:?}");
@@ -545,7 +545,7 @@ fn legacy_image_environment_defaults_and_overrides_are_typed() {
 }
 
 #[test]
-fn legacy_image_flags_use_an_explicit_truth_table_and_reject_bad_ports() {
+fn rmail_image_flags_use_an_explicit_truth_table_and_reject_bad_ports() {
     for (value, expected) in [
         ("", false),
         ("0", false),
@@ -558,7 +558,7 @@ fn legacy_image_flags_use_an_explicit_truth_table_and_reject_bad_ports() {
         ("anything", true),
     ] {
         let config = parse(&[DB, ("DISABLE_CLAMAV", value)]).unwrap();
-        assert_eq!(config.legacy.disable_clamav, expected, "value={value}");
+        assert_eq!(config.rmail.disable_clamav, expected, "value={value}");
     }
     for field in ["HTTP_PORT", "HTTPS_PORT"] {
         for value in ["0", "65536", "abc", "-1", "1.5"] {

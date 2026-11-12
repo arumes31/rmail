@@ -69,7 +69,6 @@ pub mod outbound;
 pub mod outbound_smtp;
 mod password_verify;
 pub mod pop3;
-pub mod legacy_http;
 pub mod quarantine_store;
 pub mod queue_dsn;
 pub mod queue_payload;
@@ -86,6 +85,7 @@ pub mod redirect_membership;
 pub mod redis_admin;
 pub mod reputation_checks;
 pub mod reputation_store;
+pub mod rmail_http;
 pub mod rspamd;
 pub mod sender_lists;
 pub mod sender_normalization;
@@ -119,8 +119,8 @@ pub mod user_quarantine;
 pub mod web_ui;
 pub mod webauthn_projection;
 
-pub use legacy_http::{HttpSettings, http_router};
 pub use rmail_config::MonitoringConfig;
+pub use rmail_http::{HttpSettings, http_router};
 
 /// Historical process/database probes. Monitoring stays disabled here so the
 /// `/api/v1/monitoring/*` routes are absent unless an explicit operator token

@@ -312,7 +312,7 @@ async fn visibility_and_tokens(owner: &mut PgConnection) {
 }
 
 async fn policy_tokens(owner: &mut PgConnection) {
-    const INSERT: &str = "INSERT INTO rmail.smtp_recipient_policy(singleton,enabled,profile,source_key,authenticated_relay,policy_version) VALUES(true,true,'LegacyRecipientV1','synthetic-recipient-policy',false,1)";
+    const INSERT: &str = "INSERT INTO rmail.smtp_recipient_policy(singleton,enabled,profile,source_key,authenticated_relay,policy_version) VALUES(true,true,'RmailRecipientV1','synthetic-recipient-policy',false,1)";
     execute(owner, INSERT).await;
     let initial = policy_version(owner).await;
     assert!(initial > 0);

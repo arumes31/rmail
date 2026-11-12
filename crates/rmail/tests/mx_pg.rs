@@ -242,7 +242,7 @@ async fn mx_directory_postgres_contract() {
         &mut owner,
         "INSERT INTO rmail.smtp_submission_limits_profile
             (singleton,enabled,profile,source_key,timezone,policy_version)
-         VALUES(true,true,'LegacySubmissionLimitsV1','mx-contract','UTC',1)",
+         VALUES(true,true,'RmailSubmissionLimitsV1','mx-contract','UTC',1)",
     )
     .await;
     exec(

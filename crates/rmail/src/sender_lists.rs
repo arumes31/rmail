@@ -1,4 +1,4 @@
-//! Allow/block lists (Exchange connection filter + safe/blocked senders).
+//! Allow/block lists (connection filter + safe/blocked senders).
 //!
 //! Admin-wide entries (owner `""`) act at the MX: a block refuses the
 //! sender/IP at `MAIL`, an allow only takes `mx::ALLOW_SCORE_BONUS` off the

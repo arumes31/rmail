@@ -721,19 +721,19 @@ fn prometheus(report: &Value) -> String {
     let mut out = String::new();
     gauge(
         &mut out,
-        "legacy_up",
+        "rmail_up",
         "Whether the legacy server is healthy (0 when overall status is critical).",
         Some(if status == "critical" { 0.0 } else { 1.0 }),
     );
     gauge(
         &mut out,
-        "legacy_health_status",
+        "rmail_health_status",
         "Overall status as a number: 0 = ok, 1 = warning, 2 = critical.",
         Some(health_status as f64),
     );
     gauge(
         &mut out,
-        "legacy_uptime_seconds",
+        "rmail_uptime_seconds",
         "Rmail process uptime.",
         report
             .get("instance")
@@ -742,8 +742,8 @@ fn prometheus(report: &Value) -> String {
             .map(|value| value as f64),
     );
     if let Some(services) = report.get("services").and_then(Value::as_object) {
-        out.push_str("# HELP legacy_service_up Whether a service is healthy.\n");
-        out.push_str("# TYPE legacy_service_up gauge\n");
+        out.push_str("# HELP rmail_service_up Whether a service is healthy.\n");
+        out.push_str("# TYPE rmail_service_up gauge\n");
         for (name, service) in services {
             let up = if service.get("status").and_then(Value::as_str) == Some("ok") {
                 1
@@ -751,7 +751,7 @@ fn prometheus(report: &Value) -> String {
                 0
             };
             out.push_str(&format!(
-                "legacy_service_up{{service=\"{}\"}} {}\n",
+                "rmail_service_up{{service=\"{}\"}} {}\n",
                 label(name),
                 up
             ));
@@ -760,23 +760,23 @@ fn prometheus(report: &Value) -> String {
     }
     if let Some(storage) = report.get("storage").filter(|value| !value.is_null()) {
         for (name, help) in [
-            ("legacy_storage_total_bytes", "Mail storage filesystem size."),
-            ("legacy_storage_used_bytes", "Mail storage used bytes."),
-            ("legacy_storage_free_bytes", "Mail storage free bytes."),
+            ("rmail_storage_total_bytes", "Mail storage filesystem size."),
+            ("rmail_storage_used_bytes", "Mail storage used bytes."),
+            ("rmail_storage_free_bytes", "Mail storage free bytes."),
         ] {
             gauge(
                 &mut out,
                 name,
                 help,
                 storage
-                    .get(name.trim_start_matches("legacy_storage_"))
+                    .get(name.trim_start_matches("rmail_storage_"))
                     .and_then(Value::as_u64)
                     .map(|value| value as f64),
             );
         }
         gauge(
             &mut out,
-            "legacy_storage_used_percent",
+            "rmail_storage_used_percent",
             "Mail storage usage in percent.",
             storage.get("used_percent").and_then(Value::as_f64),
         );
@@ -787,7 +787,7 @@ fn prometheus(report: &Value) -> String {
     {
         gauge(
             &mut out,
-            "legacy_certificate_expiry_timestamp_seconds",
+            "rmail_certificate_expiry_timestamp_seconds",
             "TLS certificate expiration Unix timestamp.",
             Some(seconds as f64),
         );
@@ -795,7 +795,7 @@ fn prometheus(report: &Value) -> String {
     if let Some(inventory) = report.get("inventory").filter(|value| !value.is_null()) {
         gauge(
             &mut out,
-            "legacy_domains_total",
+            "rmail_domains_total",
             "Number of configured domains.",
             inventory
                 .get("domains")
@@ -804,7 +804,7 @@ fn prometheus(report: &Value) -> String {
         );
         gauge(
             &mut out,
-            "legacy_mailboxes_total",
+            "rmail_mailboxes_total",
             "Number of mailboxes.",
             inventory
                 .get("mailboxes")
@@ -817,10 +817,10 @@ fn prometheus(report: &Value) -> String {
         .and_then(|instance| instance.get("version"))
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    out.push_str("# HELP legacy_build_info Rmail build information.\n");
-    out.push_str("# TYPE legacy_build_info gauge\n");
+    out.push_str("# HELP rmail_build_info Rmail build information.\n");
+    out.push_str("# TYPE rmail_build_info gauge\n");
     out.push_str(&format!(
-        "legacy_build_info{{version=\"{}\"}} 1\n",
+        "rmail_build_info{{version=\"{}\"}} 1\n",
         label(version)
     ));
     out

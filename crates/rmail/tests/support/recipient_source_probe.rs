@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use std::collections::BTreeSet;
 
-const FIXTURE: &[u8] = include_bytes!("../fixtures/legacy-recipient-reference.json");
+const FIXTURE: &[u8] = include_bytes!("../fixtures/rmail-recipient-reference.json");
 const FIXTURE_SHA: &str = "ea575ab7d67413ba86d015a4623b92d772ce483616f72289b29db17972e14ad4";
 const PRINCIPAL: &str = "principal@auth.recipient-source.invalid";
 const AUTH_DOMAIN: &str = "auth.recipient-source.invalid";
@@ -161,7 +161,7 @@ async fn execute(owner: &mut PgConnection, sql: &str) {
 }
 
 async fn prepare(owner: &mut PgConnection) -> (i64, i64) {
-    execute(owner, "BEGIN; CREATE TABLE rmail.recipient_source_saved_activation AS SELECT generation_id FROM rmail.identity_activation WHERE singleton; CREATE TABLE rmail.recipient_source_saved_policy AS SELECT * FROM rmail.smtp_recipient_policy; DELETE FROM rmail.smtp_recipient_policy; INSERT INTO rmail.smtp_recipient_policy(singleton,enabled,profile,source_key,authenticated_relay,policy_version) VALUES(true,true,'LegacyRecipientV1','synthetic-recipient-source-corpus',false,1)").await;
+    execute(owner, "BEGIN; CREATE TABLE rmail.recipient_source_saved_activation AS SELECT generation_id FROM rmail.identity_activation WHERE singleton; CREATE TABLE rmail.recipient_source_saved_policy AS SELECT * FROM rmail.smtp_recipient_policy; DELETE FROM rmail.smtp_recipient_policy; INSERT INTO rmail.smtp_recipient_policy(singleton,enabled,profile,source_key,authenticated_relay,policy_version) VALUES(true,true,'RmailRecipientV1','synthetic-recipient-source-corpus',false,1)").await;
     let import: i64 = sqlx::query_scalar("INSERT INTO rmail.identity_imports(source_key,codec_version,descriptor,fingerprint,table_count,row_count) VALUES('synthetic-recipient-source-corpus',1,decode('00','hex'),decode(repeat('00',32),'hex'),3,9) RETURNING id")
         .fetch_one(&mut *owner).await.expect("synthetic recipient Source import identity");
     sqlx::query("INSERT INTO rmail.identity_import_rows(import_id,table_ordinal,ordinal,payload) SELECT $1,t,n,decode('00','hex') FROM (VALUES(0::bigint,2::bigint),(1,5),(2,2)) AS slots(t,total) CROSS JOIN LATERAL generate_series(0::bigint,total-1) n")
@@ -305,7 +305,7 @@ fn assert_parity(case: &Value, actual: RecipientResolution) {
                 "actual Source ordered targets/duplicates differ: {name}"
             );
             assert!(plan.policy_version() > 0 && plan.routing_version() > 0);
-            assert_eq!(plan.execution_profile(), "LegacyRecipientBoundedV1");
+            assert_eq!(plan.execution_profile(), "RmailRecipientBoundedV1");
             for (target, source) in plan.targets().iter().zip(targets) {
                 let expected_kind = if name == "discard" {
                     RecipientTargetKind::Discard

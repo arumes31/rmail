@@ -1,4 +1,4 @@
-//! Mail flow (transport) rules, Exchange style.
+//! Mail flow (transport) rules.
 //!
 //! Rules run in priority order (lowest first) on inbound mail at the MX
 //! (after the content filter) and/or on submitted mail before it is queued.
