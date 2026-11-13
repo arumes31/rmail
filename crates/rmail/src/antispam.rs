@@ -55,6 +55,7 @@ pub const DEFAULT_LLM_PATH: &str = "/completion";
 /// ANTISPAM_LLM_URL=http://llama:8080/completion           tier 2 (optional)
 /// ANTISPAM_TOKEN_FILE=/run/secrets/laya-token             classifier bearer
 /// ANTISPAM_CA_FILE / ANTISPAM_CLIENT_CERT_FILE / ANTISPAM_CLIENT_KEY_FILE   https
+/// ANTISPAM_GRAY_BAND=0.35-0.65                            scores the LLM reviews
 /// ```
 pub fn config_from_lookup(
     lookup: impl Fn(&str) -> Option<String>,
@@ -113,11 +114,29 @@ pub fn config_from_lookup(
     AntispamConfig::new(
         Some(classifier),
         llm,
-        Thresholds::default(),
+        gray_band(lookup("ANTISPAM_GRAY_BAND").as_deref())?,
         Limits::default(),
     )
     .map(Some)
     .map_err(|_| "invalid antispam configuration")
+}
+
+/// Default thresholds with the uncertain band from `ANTISPAM_GRAY_BAND`
+/// (`low-high`, 0..1); a wider band sends more mail to the LLM.
+fn gray_band(value: Option<&str>) -> Result<Thresholds, &'static str> {
+    let mut thresholds = Thresholds::default();
+    if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+        let (low, high) = value
+            .split_once('-')
+            .and_then(|(l, h)| Some((l.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))
+            .ok_or("ANTISPAM_GRAY_BAND must be low-high, e.g. 0.35-0.65")?;
+        thresholds.gray_low = low;
+        thresholds.gray_high = high;
+        thresholds
+            .validate()
+            .map_err(|_| "ANTISPAM_GRAY_BAND must satisfy 0 <= low < high <= 1")?;
+    }
+    Ok(thresholds)
 }
 
 /// One local sidecar endpoint. Plain HTTP unless a [`SidecarTls`] is attached;
@@ -1001,6 +1020,18 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gray_band_comes_from_the_environment() {
+        assert_eq!(gray_band(None).unwrap(), Thresholds::default());
+        let wide = gray_band(Some("0.01 - 0.99")).unwrap();
+        assert_eq!((wide.gray_low, wide.gray_high), (0.01, 0.99));
+        assert!(policy::needs_llm(&wide, 0.05, 0.02));
+        assert!(!policy::needs_llm(&Thresholds::default(), 0.05, 0.02));
+        for bad in ["0.7-0.3", "x-1", "0.5", "-0.1-0.5", "0.2-1.5"] {
+            assert!(gray_band(Some(bad)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn config_rejects_limits_below_the_question_set() {

@@ -891,8 +891,9 @@ impl RecipientSink for MxSink {
 
 impl MxSink {
     fn accept_inner(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
-        // Planted spam markers are never trusted.
+        // Planted spam markers are never trusted, nor results claiming to be ours.
         let stripped = crate::spam_policy::strip_spam_headers(message);
+        let stripped = strip_own_authentication_results(&stripped, &self.filter.authserv_id);
         let mut filtered;
         let mut message = stripped.as_slice();
         let mut spam_quarantine = false;
@@ -1040,10 +1041,24 @@ pub enum TlsMode {
 /// handling stricter. Suspect tags, Spam goes to Junk, Phishing is quarantined
 /// (Junk without a quarantine store). Unavailable changes nothing: the
 /// pipeline is an optional second opinion, rspamd stays the gate.
+/// Drop incoming `Authentication-Results` that carry our authserv-id: only
+/// this server may claim them (RFC 8601 section 5); others' results stay.
+fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8> {
+    if authserv_id.is_empty() {
+        return message.to_vec();
+    }
+    crate::spam_policy::strip_headers(message, |name, value| {
+        name.trim().eq_ignore_ascii_case("authentication-results")
+            && value
+                .split(';')
+                .next()
+                .is_some_and(|id| id.trim().eq_ignore_ascii_case(authserv_id))
+    })
+}
+
 /// `Authentication-Results` (RFC 8601) from rspamd's SPF, DKIM and DMARC
 /// symbols, as the legacy server's Haraka wrote it. It goes on top, where clients and
 /// Sieve rules look first.
-// shortcut: forged Authentication-Results from the sender are kept below ours; strip ours-by-id if clients misread them.
 fn authentication_results(authserv_id: &str, symbols: &[crate::rspamd::RspamdSymbol]) -> String {
     const METHODS: &[(&str, &[(&str, &str)])] = &[
         (
@@ -1328,6 +1343,27 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forged_authentication_results_with_our_id_are_dropped() {
+        let message: &[u8] = b"Authentication-Results: MX.example.com; dkim=pass\r\n\
+            \theader.d=bank.example\r\n\
+            Authentication-Results: relay.example.org; spf=pass\r\n\
+            Subject: hi\r\n\
+            \r\n\
+            body Authentication-Results: mx.example.com\r\n";
+        let cleaned =
+            String::from_utf8(strip_own_authentication_results(message, "mx.example.com")).unwrap();
+        assert_eq!(
+            cleaned,
+            "Authentication-Results: relay.example.org; spf=pass\r\nSubject: hi\r\n\r\n\
+             body Authentication-Results: mx.example.com\r\n"
+        );
+        assert_eq!(
+            strip_own_authentication_results(message, ""),
+            message.to_vec()
+        );
+    }
 
     #[test]
     fn authentication_results_from_rspamd_symbols() {

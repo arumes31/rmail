@@ -183,6 +183,12 @@ fn summary(uid: u32, entry: &MaildirEntry) -> Message {
 }
 
 impl Mailbox for MaildirMailbox {
+    /// Maildir++ keeps subfolders as `.Parent.Child`, like the legacy server's Dovecot,
+    /// so clients see the same hierarchy (and `A/B` was never storable).
+    fn delimiter(&self) -> char {
+        '.'
+    }
+
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError> {
         let mut entries = vec![MailboxEntry {
             name: "INBOX".into(),
@@ -422,6 +428,26 @@ impl Mailbox for MaildirMailbox {
             .find(|(_, entry)| entry.unique == unique)
             .map(|(uid, _)| *uid)
             .ok_or(MailboxError::Unavailable)
+    }
+
+    /// INTERNALDATE is the file's modification time.
+    fn set_internal_date(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        date: SystemTime,
+    ) -> Result<(), MailboxError> {
+        let listing = self.listing(mailbox)?.ok_or(MailboxError::NotFound)?;
+        let (_, entry) = listing
+            .entries
+            .iter()
+            .find(|(found, _)| *found == uid)
+            .ok_or(MailboxError::NotFound)?;
+        fs::File::options()
+            .write(true)
+            .open(&entry.path)
+            .and_then(|file| file.set_modified(date))
+            .map_err(|_| MailboxError::Unavailable)
     }
 
     fn copy(

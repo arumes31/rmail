@@ -238,6 +238,12 @@ fn is_spam_header(name: &str) -> bool {
 /// Remove every `X-Spam*` / `X-Rmail-*` header field (with its folded lines)
 /// from the header section; the body is left untouched.
 pub fn strip_spam_headers(message: &[u8]) -> Vec<u8> {
+    strip_headers(message, |name, _| is_spam_header(name))
+}
+
+/// Remove each header field (with its folded lines) for which
+/// `drop(name, value of the first line)` is true; the body is left untouched.
+pub fn strip_headers(message: &[u8], drop: impl Fn(&str, &str) -> bool) -> Vec<u8> {
     let head_end = message
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -256,8 +262,9 @@ pub fn strip_spam_headers(message: &[u8]) -> Vec<u8> {
                 out.extend_from_slice(line);
             }
         } else {
-            let name = line.split(|b| *b == b':').next().unwrap_or_default();
-            skipping = is_spam_header(&String::from_utf8_lossy(name));
+            let text = String::from_utf8_lossy(line);
+            let (name, value) = text.split_once(':').unwrap_or((&text, ""));
+            skipping = drop(name, value.trim());
             if !skipping {
                 out.extend_from_slice(line);
             }

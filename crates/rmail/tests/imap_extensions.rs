@@ -56,11 +56,19 @@ fn append_fetch_structure_idle_and_folder_roles() {
     );
     let list = reply(&mut session, "l1 LIST \"\" \"*\"\r\n");
     assert!(
-        list.contains("* LIST (\\Sent \\HasNoChildren) \"/\" \"Sent\""),
+        list.contains("* LIST (\\Sent \\HasNoChildren) \".\" \"Sent\""),
         "{list}"
     );
     let ns = reply(&mut session, "n1 NAMESPACE\r\n");
-    assert!(ns.contains("* NAMESPACE ((\"\" \"/\")) NIL NIL"), "{ns}");
+    assert!(ns.contains("* NAMESPACE ((\"\" \".\")) NIL NIL"), "{ns}");
+    // Subfolders use the Maildir++ separator, as on the legacy server's Dovecot.
+    assert!(reply(&mut session, "h1 CREATE Work.2026\r\n").contains("h1 OK"));
+    let nested = reply(&mut session, "h2 LIST \"\" \"Work.%\"\r\n");
+    assert!(
+        nested.contains("\".\" \"Work.2026\"") || nested.contains("\".\" Work.2026"),
+        "{nested}"
+    );
+    assert!(reply(&mut session, "h3 CREATE A/B\r\n").contains("h3 NO"));
     assert!(reply(&mut session, "i1 ID (\"name\" \"test\")\r\n").contains("i1 OK"));
 
     assert!(reply(&mut session, "s1 SELECT INBOX\r\n").contains("* 1 EXISTS"));
@@ -104,6 +112,30 @@ fn append_fetch_structure_idle_and_folder_roles() {
     let missing = reply(&mut session, "p2 APPEND Nowhere {5}\r\n");
     let missing = missing + &reply(&mut session, "hello\r\n");
     assert!(missing.contains("p2 NO [TRYCREATE]"), "{missing}");
+    // An APPEND date-time becomes the message's INTERNALDATE.
+    let started = reply(
+        &mut session,
+        &format!(
+            "p3 APPEND Sent \" 7-Feb-2024 13:00:00 +0100\" {{{}}}\r\n",
+            message.len()
+        ),
+    );
+    assert!(started.starts_with("+ "), "{started}");
+    assert!(reply(&mut session, &format!("{message}\r\n")).contains("p3 OK"));
+    let dated = reply(&mut session, "p4 EXAMINE Sent\r\n");
+    assert!(dated.contains("* 2 EXISTS"), "{dated}");
+    let dated = reply(&mut session, "p5 FETCH 2 (INTERNALDATE)\r\n");
+    assert!(
+        dated.contains("INTERNALDATE \"07-Feb-2024 12:00:00 +0000\""),
+        "{dated}"
+    );
+    let bad = reply(
+        &mut session,
+        "p6 APPEND Sent \"31-Foo-2024 00:00:00 +0000\" {5}\r\n",
+    );
+    let bad = bad + &reply(&mut session, "hello\r\n");
+    assert!(bad.contains("p6 BAD"), "{bad}");
+    assert!(reply(&mut session, "p7 SELECT INBOX\r\n").contains("p7 OK"));
 
     // IDLE reports new mail; DONE ends it.
     let idle = reply(&mut session, "d1 IDLE\r\n");

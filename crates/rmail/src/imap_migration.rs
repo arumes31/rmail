@@ -556,20 +556,29 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
         let mut highest = last;
         for uid in uids {
             let replies = client
-                .command(&format!("UID FETCH {uid} (FLAGS BODY.PEEK[])"))
+                .command(&format!("UID FETCH {uid} (FLAGS INTERNALDATE BODY.PEEK[])"))
                 .await?;
             let Some(reply) = replies.into_iter().find(|r| !r.literals.is_empty()) else {
                 continue; // expunged meanwhile
             };
             let flags = parse_flags(&reply.line);
+            let date = reply
+                .line
+                .split_once("INTERNALDATE \"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .and_then(|(value, _)| crate::imap::parse_internal_date(value));
             let message = reply.literals.into_iter().next().unwrap_or_default();
             let (target, local) = (target.clone(), local.clone());
             tokio::task::spawn_blocking(move || {
-                local
-                    .lock()
-                    .map_err(|_| "lock")?
+                let mut mailbox = local.lock().map_err(|_| "lock")?;
+                let stored = mailbox
                     .append(&target, &message, &flags)
-                    .map_err(|_| "cannot store a message locally")
+                    .map_err(|_| "cannot store a message locally")?;
+                if let Some(date) = date {
+                    // Keep the original received date (INTERNALDATE).
+                    let _ = mailbox.set_internal_date(&target, stored, date);
+                }
+                Ok::<u32, &'static str>(stored)
             })
             .await
             .map_err(|_| "local task failed")??;
@@ -882,7 +891,7 @@ mod tests {
                 let uid = command.split_whitespace().nth(2).unwrap();
                 let body = format!("Subject: {folder} {uid}\r\n\r\nbody {uid}\r\n");
                 out.push_str(&format!(
-                    "* 1 FETCH (UID {uid} FLAGS (\\Seen \\Recent) BODY[] {{{}}}\r\n{body})\r\n",
+                    "* 1 FETCH (UID {uid} FLAGS (\\Seen \\Recent) INTERNALDATE \"07-Feb-2024 12:00:00 +0100\" BODY[] {{{}}}\r\n{body})\r\n",
                     body.len()
                 ));
             } else if upper.starts_with("LOGOUT") {
@@ -958,6 +967,19 @@ mod tests {
                 .messages
                 .iter()
                 .all(|m| m.flags.iter().any(|f| f == "\\Seen"))
+        );
+        // The remote INTERNALDATE (11:00 UTC) is kept, not the copy time.
+        assert!(
+            inbox
+                .messages
+                .iter()
+                .all(|m| m.internal_date == "07-Feb-2024 11:00:00 +0000"),
+            "{:?}",
+            inbox
+                .messages
+                .iter()
+                .map(|m| &m.internal_date)
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             local

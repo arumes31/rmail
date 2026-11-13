@@ -140,6 +140,10 @@ impl Mailbox for UserMailbox {
             .map_err(|_| MailboxError::Unavailable)
     }
 
+    fn delimiter(&self) -> char {
+        '.'
+    }
+
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError> {
         match &self.active {
             Some(maildir) => maildir.entries(),
@@ -236,6 +240,18 @@ impl Mailbox for UserMailbox {
     ) -> Result<u32, MailboxError> {
         match &mut self.active {
             Some(maildir) => maildir.append(mailbox, message, flags),
+            None => Err(MailboxError::NotFound),
+        }
+    }
+
+    fn set_internal_date(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        date: std::time::SystemTime,
+    ) -> Result<(), MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.set_internal_date(mailbox, uid, date),
             None => Err(MailboxError::NotFound),
         }
     }

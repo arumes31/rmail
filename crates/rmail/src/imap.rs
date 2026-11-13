@@ -291,6 +291,15 @@ pub trait Mailbox {
     ) -> Result<u32, MailboxError> {
         Err(MailboxError::Unavailable)
     }
+    /// Set the INTERNALDATE of a stored message (APPEND date-time, migration).
+    fn set_internal_date(
+        &mut self,
+        _mailbox: &str,
+        _uid: u32,
+        _date: std::time::SystemTime,
+    ) -> Result<(), MailboxError> {
+        Ok(())
+    }
     /// Create an empty mailbox.
     fn create_mailbox(&mut self, _name: &str) -> Result<(), MailboxError> {
         Err(MailboxError::Unavailable)
@@ -1361,6 +1370,7 @@ enum Command {
     Append {
         mailbox: String,
         flags: Vec<String>,
+        date: Option<std::time::SystemTime>,
         message: Vec<u8>,
     },
     Idle,
@@ -1651,13 +1661,20 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
                 Vec::new()
             };
             // An optional date-time (quoted) precedes the message literal.
+            let mut date = None;
             if matches!(cursor.peek(), Some(Token::String(_)))
                 && matches!(
                     cursor.tokens.get(cursor.position + 1),
                     Some(Token::String(_))
                 )
+                && let Some(Token::String(value)) = cursor.next()
             {
-                cursor.next();
+                date = Some(
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(parse_internal_date)
+                        .ok_or_else(|| ParseError::invalid("Invalid date-time"))?,
+                );
             }
             let message = match cursor.next() {
                 Some(Token::String(bytes)) if !bytes.is_empty() => bytes.clone(),
@@ -1666,6 +1683,7 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
             Command::Append {
                 mailbox,
                 flags,
+                date,
                 message,
             }
         }
@@ -2037,6 +2055,33 @@ fn search_day(value: &str) -> Option<i64> {
     let mp = (month + 9) % 12;
     let doy = (153 * mp + 2) / 5 + day - 1;
     Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy)
+}
+
+/// `dd-Mon-yyyy hh:mm:ss +zzzz` (IMAP date-time, the day may be
+/// space-padded) as a point in time.
+pub(crate) fn parse_internal_date(value: &str) -> Option<std::time::SystemTime> {
+    let (date, rest) = value.trim().split_once(' ')?;
+    let (time, zone) = rest.trim().split_once(' ')?;
+    let day = search_day(date)? - 719_468; // days since 1970-01-01
+    let parts: Vec<i64> = time
+        .split(':')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let [h, m, s] = parts[..] else { return None };
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let zone: i64 = zone.get(1..).filter(|z| z.len() == 4)?.parse().ok()?;
+    if h > 23 || m > 59 || s > 60 || zone % 100 > 59 {
+        return None;
+    }
+    let seconds =
+        day * 86_400 + h * 3600 + m * 60 + s - sign * ((zone / 100) * 3600 + (zone % 100) * 60);
+    u64::try_from(seconds)
+        .ok()
+        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
 fn looks_like_sequence_set(value: &str) -> bool {
@@ -2804,8 +2849,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Command::Append {
                 mailbox,
                 flags,
+                date,
                 message,
-            } => self.handle_append(tag, mailbox, flags, message),
+            } => self.handle_append(tag, mailbox, flags, date, message),
             Command::Idle => {
                 if !matches!(
                     self.state,
@@ -3305,6 +3351,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         tag: String,
         mailbox: String,
         flags: Vec<String>,
+        date: Option<std::time::SystemTime>,
         message: Vec<u8>,
     ) -> Vec<Vec<u8>> {
         if !matches!(
@@ -3323,6 +3370,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         };
         match self.mailbox.append(&mailbox, &message, &flags) {
             Ok(uid) => {
+                if let Some(date) = date {
+                    // The message is stored; a date that cannot be set keeps the arrival time.
+                    let _ = self.mailbox.set_internal_date(&mailbox, uid, date);
+                }
                 let mut out = Vec::new();
                 if self
                     .selected
