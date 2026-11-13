@@ -270,6 +270,9 @@ pub struct ContentFilter {
     settings: Option<Arc<crate::spam_policy::SpamSettings>>,
     /// Local classifier (+ optional LLM) second opinion; see [`crate::antispam`].
     antispam: Option<crate::antispam::AntispamConfig>,
+    /// `MAIL_HOSTNAME`, the authserv-id of the `Authentication-Results`
+    /// header written from rspamd's SPF/DKIM/DMARC results (none when empty).
+    authserv_id: String,
 }
 
 impl ContentFilter {
@@ -282,6 +285,7 @@ impl ContentFilter {
             clamav: clamav.map(Arc::new),
             settings: None,
             antispam: None,
+            authserv_id: String::new(),
         }
     }
 
@@ -328,6 +332,10 @@ impl ContentFilter {
         };
         let mut filter = Self::new(rspamd, clamav);
         filter.antispam = crate::antispam::config_from_lookup(&lookup)?;
+        filter.authserv_id = lookup("MAIL_HOSTNAME")
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| crate::smtp_checks::valid_hostname(h))
+            .unwrap_or_default();
         Ok(filter)
     }
 
@@ -449,7 +457,14 @@ impl ContentFilter {
             // An allow entry can be spoofed, so it only lowers the score.
             RspamdPolicy::Accept | RspamdPolicy::AddHeader => {
                 let bonus = if allowed { ALLOW_SCORE_BONUS } else { 0.0 };
-                thresholds.apply(result.score - bonus, result.required_score)
+                let mut verdict = thresholds.apply(result.score - bonus, result.required_score)?;
+                if !self.authserv_id.is_empty() {
+                    verdict.headers.insert_str(
+                        0,
+                        &authentication_results(&self.authserv_id, &result.symbols),
+                    );
+                }
+                Ok(verdict)
             }
             RspamdPolicy::Greylist => Err(Failure::new(
                 451,
@@ -1025,6 +1040,65 @@ pub enum TlsMode {
 /// handling stricter. Suspect tags, Spam goes to Junk, Phishing is quarantined
 /// (Junk without a quarantine store). Unavailable changes nothing: the
 /// pipeline is an optional second opinion, rspamd stays the gate.
+/// `Authentication-Results` (RFC 8601) from rspamd's SPF, DKIM and DMARC
+/// symbols, as the legacy server's Haraka wrote it. It goes on top, where clients and
+/// Sieve rules look first.
+// shortcut: forged Authentication-Results from the sender are kept below ours; strip ours-by-id if clients misread them.
+fn authentication_results(authserv_id: &str, symbols: &[crate::rspamd::RspamdSymbol]) -> String {
+    const METHODS: &[(&str, &[(&str, &str)])] = &[
+        (
+            "spf",
+            &[
+                ("R_SPF_ALLOW", "pass"),
+                ("R_SPF_FAIL", "fail"),
+                ("R_SPF_SOFTFAIL", "softfail"),
+                ("R_SPF_NEUTRAL", "neutral"),
+                ("R_SPF_DNSFAIL", "temperror"),
+                ("R_SPF_PERMFAIL", "permerror"),
+                ("R_SPF_NA", "none"),
+            ],
+        ),
+        (
+            "dkim",
+            &[
+                ("R_DKIM_ALLOW", "pass"),
+                ("R_DKIM_REJECT", "fail"),
+                ("R_DKIM_TEMPFAIL", "temperror"),
+                ("R_DKIM_PERMFAIL", "permerror"),
+                ("R_DKIM_NA", "none"),
+            ],
+        ),
+        (
+            "dmarc",
+            &[
+                ("DMARC_POLICY_ALLOW", "pass"),
+                ("DMARC_POLICY_REJECT", "fail"),
+                ("DMARC_POLICY_QUARANTINE", "fail"),
+                ("DMARC_POLICY_SOFTFAIL", "fail"),
+                ("DMARC_DNSFAIL", "temperror"),
+                ("DMARC_BAD_POLICY", "permerror"),
+                ("DMARC_NA", "none"),
+            ],
+        ),
+    ];
+    let results: Vec<String> = METHODS
+        .iter()
+        .filter_map(|(method, map)| {
+            map.iter()
+                .find(|(symbol, _)| symbols.iter().any(|s| s.name == *symbol))
+                .map(|(_, result)| format!("{method}={result}"))
+        })
+        .collect();
+    if results.is_empty() {
+        format!("Authentication-Results: {authserv_id}; none\r\n")
+    } else {
+        format!(
+            "Authentication-Results: {authserv_id};\r\n\t{}\r\n",
+            results.join(";\r\n\t")
+        )
+    }
+}
+
 fn merge_classifier(verdict: &mut crate::spam_policy::Verdict, outcome: crate::antispam::Verdict) {
     use crate::antispam::Verdict as V;
     let tag = "X-Spam: Yes\r\nX-Spam-Flag: YES\r\n";
@@ -1254,6 +1328,39 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authentication_results_from_rspamd_symbols() {
+        let symbols = |names: &[&str]| -> Vec<crate::rspamd::RspamdSymbol> {
+            names
+                .iter()
+                .map(|n| crate::rspamd::RspamdSymbol {
+                    name: (*n).into(),
+                    score: 0.0,
+                })
+                .collect()
+        };
+        assert_eq!(
+            authentication_results(
+                "mx.example.com",
+                &symbols(&[
+                    "R_SPF_ALLOW",
+                    "R_DKIM_ALLOW",
+                    "DMARC_POLICY_ALLOW",
+                    "BAYES_HAM"
+                ])
+            ),
+            "Authentication-Results: mx.example.com;\r\n\tspf=pass;\r\n\tdkim=pass;\r\n\tdmarc=pass\r\n"
+        );
+        assert_eq!(
+            authentication_results("mx.example.com", &symbols(&["R_SPF_FAIL", "R_DKIM_NA"])),
+            "Authentication-Results: mx.example.com;\r\n\tspf=fail;\r\n\tdkim=none\r\n"
+        );
+        assert_eq!(
+            authentication_results("mx.example.com", &symbols(&["MISSING_DATE"])),
+            "Authentication-Results: mx.example.com; none\r\n"
+        );
+    }
     use std::sync::Mutex;
 
     struct Directory;

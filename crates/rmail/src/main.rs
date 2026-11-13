@@ -1379,6 +1379,14 @@ fn resolve_probe_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, Str
     if host.eq_ignore_ascii_case("localhost") {
         return Ok(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
     }
+    // Service names such as `clamav` or `rspamd` (Compose DNS).
+    if rmail::smtp_checks::valid_hostname(host) {
+        use std::net::ToSocketAddrs as _;
+        if let Some(addr) = (host, port).to_socket_addrs().ok().and_then(|mut a| a.next()) {
+            return Ok(addr);
+        }
+        return Err(format!("probe host '{host}' does not resolve"));
+    }
     Err(format!("invalid probe host IP or hostname: '{host}'"))
 }
 
@@ -1771,4 +1779,22 @@ async fn check_server() -> Result<(), String> {
     }
     println!("healthcheck: server is healthy");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_probe_addr;
+
+    #[test]
+    fn probe_hosts_accept_ips_and_service_names() {
+        assert_eq!(
+            resolve_probe_addr("192.0.2.7", 3310).unwrap(),
+            "192.0.2.7:3310".parse().unwrap()
+        );
+        assert_eq!(resolve_probe_addr("localhost", 11333).unwrap().port(), 11333);
+        // A Compose service name is resolved, not rejected as before.
+        let unknown = resolve_probe_addr("clamav.invalid", 3310).unwrap_err();
+        assert!(unknown.contains("does not resolve"), "{unknown}");
+        assert!(resolve_probe_addr("bad host!", 3310).unwrap_err().contains("invalid"));
+    }
 }

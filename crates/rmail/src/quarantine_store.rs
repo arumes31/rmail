@@ -191,8 +191,9 @@ impl QuarantineStore {
 /// Copy the legacy server's quarantine (`<legacy>/<YYYYMMDD>/<id>.1` holds the raw
 /// message, `<id>.1.meta` the JSON envelope) into rmail's held spool under
 /// `rmail_root`. The hold time is the file's modification time, so the
-/// 30-day retention continues; entries already past it are skipped, and a
-/// rerun skips entries imported before (ids are derived from Legacy's).
+/// 30-day retention continues; entries already past it are skipped. Imported
+/// ids are listed in `<rmail_root>/legacy-imported`, so a rerun skips them even
+/// after they were released or deleted.
 /// Returns (imported, skipped).
 pub fn import_legacy(legacy: &Path, rmail_root: &Path, now: u64) -> Result<(usize, usize), String> {
     #[derive(Deserialize)]
@@ -207,6 +208,17 @@ pub fn import_legacy(legacy: &Path, rmail_root: &Path, now: u64) -> Result<(usiz
         expiry_secs: RETENTION_SECS,
         ..QueuePolicy::default()
     };
+    let ledger_path = rmail_root.join("legacy-imported");
+    let mut done: std::collections::HashSet<String> = std::fs::read_to_string(&ledger_path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut ledger = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ledger_path)
+        .map_err(|e| format!("cannot write {}: {e}", ledger_path.display()))?;
     let (mut imported, mut skipped) = (0, 0);
     for day in std::fs::read_dir(legacy)
         .map_err(|e| e.to_string())?
@@ -229,6 +241,10 @@ pub fn import_legacy(legacy: &Path, rmail_root: &Path, now: u64) -> Result<(usiz
                 continue;
             };
             let id = format!("legacy-{}", txn.to_ascii_lowercase());
+            if done.contains(&id) {
+                skipped += 1;
+                continue;
+            }
             let read = || -> Option<(Meta, Vec<u8>, u64)> {
                 let meta: Meta = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
                 let message_path = path.with_file_name(txn);
@@ -270,7 +286,12 @@ pub fn import_legacy(legacy: &Path, rmail_root: &Path, now: u64) -> Result<(usiz
                     .ok()
                 });
             match job.map(|job| spool.publish(&job)) {
-                Some(Ok(_)) => imported += 1,
+                Some(Ok(_)) => {
+                    use std::io::Write as _;
+                    writeln!(ledger, "{id}").map_err(|e| e.to_string())?;
+                    done.insert(id);
+                    imported += 1;
+                }
                 _ => skipped += 1,
             }
         }
@@ -521,11 +542,14 @@ mod tests {
         assert_eq!(held[0].sender, "spam@bad.example");
         assert_eq!(held[0].score, Some(12.1));
         assert_eq!(held[0].held_at, held_at);
-        // A rerun imports nothing new; entries past retention are skipped.
+        // A rerun imports nothing new, even after a release removed the entry.
+        store.release("legacy-35aa-c836.1", None).unwrap();
         assert_eq!(
             import_legacy(legacy.path(), rmail.path(), now).unwrap(),
             (0, 2)
         );
+        assert!(store.list(None).unwrap().is_empty());
+        // Entries past retention are skipped.
         let later = tempfile::tempdir().unwrap();
         let expired = held_at + RETENTION_SECS;
         assert_eq!(
