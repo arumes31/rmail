@@ -130,7 +130,7 @@ impl ImapLimits {
 
 /// Extensions offered after sign-in.
 const AUTHENTICATED_CAPABILITIES: &str =
-    "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE CHILDREN LIST-EXTENDED";
+    "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE CHILDREN";
 
 fn in_range(value: usize, min: usize, max: usize) -> bool {
     (min..=max).contains(&value)
