@@ -27,3 +27,4 @@
 
 # generated knowledge graph
 graphify-out/
+.device.env

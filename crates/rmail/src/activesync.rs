@@ -28,8 +28,8 @@
 //! are sent in UTC).
 //! Recurrence (daily/weekly/monthly/yearly), organizer and attendees are
 //! mapped; invitation mails appear as meeting requests and MeetingResponse
-//! files accepted ones into the calendar. Deleted occurrences map to
-//! exceptions; changed single occurrences are not kept. Base64-encoded request lines
+//! files accepted ones into the calendar. Deleted and edited occurrences
+//! map to exceptions (EXDATE / RECURRENCE-ID). Base64-encoded request lines
 //! (Windows clients) are decoded too.
 
 use std::collections::BTreeMap;
@@ -2140,7 +2140,17 @@ fn eas_time(value: &str) -> String {
 fn pim_data(text: &str, calendar: bool) -> Element {
     let mut data = Element::new("AirSync:ApplicationData");
     if calendar {
-        let props = props(text, "VEVENT");
+        let events = vevents(text);
+        // The series master has no RECURRENCE-ID; edited occurrences do.
+        let is_override =
+            |e: &Vec<(String, String, String)>| e.iter().any(|(n, _, _)| n == "RECURRENCE-ID");
+        let props = events
+            .iter()
+            .find(|e| !is_override(e))
+            .cloned()
+            .unwrap_or_default();
+        let overrides: Vec<&Vec<(String, String, String)>> =
+            events.iter().filter(|e| is_override(e)).take(256).collect();
         let get = |n: &str| props.iter().find(|(name, _, _)| name == n);
         let all_day = get("DTSTART")
             .is_some_and(|(_, p, v)| p.to_ascii_uppercase().contains("VALUE=DATE") || v.len() == 8);
@@ -2214,7 +2224,7 @@ fn pim_data(text: &str, calendar: bool) -> Element {
                 .filter(|t| !t.is_empty())
                 .take(256)
                 .collect();
-            if !removed.is_empty() {
+            if !removed.is_empty() || !overrides.is_empty() {
                 let mut exceptions = Element::new("Calendar:Exceptions");
                 for start in removed {
                     exceptions.push(
@@ -2222,6 +2232,37 @@ fn pim_data(text: &str, calendar: bool) -> Element {
                             .with(Element::text("Calendar:Deleted", "1"))
                             .with(Element::text("Calendar:ExceptionStartTime", start)),
                     );
+                }
+                // Edited occurrences: their own times, title and place.
+                for event in &overrides {
+                    let field = |n: &str| {
+                        event
+                            .iter()
+                            .find(|(name, _, _)| name == n)
+                            .map(|p| p.2.as_str())
+                    };
+                    let Some(original) = field("RECURRENCE-ID")
+                        .map(eas_time)
+                        .filter(|t| !t.is_empty())
+                    else {
+                        continue;
+                    };
+                    let mut exception = Element::new("Calendar:Exception")
+                        .with(Element::text("Calendar:Deleted", "0"))
+                        .with(Element::text("Calendar:ExceptionStartTime", original));
+                    if let Some(subject) = field("SUMMARY") {
+                        exception.push(Element::text("Calendar:Subject", subject));
+                    }
+                    if let Some(start) = field("DTSTART") {
+                        exception.push(Element::text("Calendar:StartTime", eas_time(start)));
+                    }
+                    if let Some(end) = field("DTEND") {
+                        exception.push(Element::text("Calendar:EndTime", eas_time(end)));
+                    }
+                    if let Some(location) = field("LOCATION") {
+                        exception.push(Element::text("Calendar:Location", location));
+                    }
+                    exceptions.push(exception);
                 }
                 data.push(exceptions);
             }
@@ -2420,7 +2461,7 @@ fn ics_from(data: &Element, uid: &str) -> String {
             .take(256)
         {
             if exception.child_text("Calendar:Deleted") != Some("1") {
-                continue; // shortcut: changed single occurrences are not kept
+                continue; // edited occurrences become their own VEVENT below
             }
             let start = exception
                 .child("Calendar:ExceptionStartTime")
@@ -2464,8 +2505,65 @@ fn ics_from(data: &Element, uid: &str) -> String {
             email.trim()
         ));
     }
-    ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    ics.push_str("END:VEVENT\r\n");
+    // Edited occurrences: one VEVENT each with RECURRENCE-ID.
+    let series = data.child("Calendar:Recurrence").is_some();
+    for exception in data
+        .child("Calendar:Exceptions")
+        .into_iter()
+        .flat_map(|e| e.children_named("Calendar:Exception"))
+        .filter(|_| series)
+        .filter(|e| e.child_text("Calendar:Deleted") != Some("1"))
+        .take(256)
+    {
+        let field = |n: &str| {
+            exception
+                .child(n)
+                .and_then(Element::value)
+                .unwrap_or_default()
+        };
+        let Some(original) = time(field("Calendar:ExceptionStartTime")) else {
+            continue;
+        };
+        let subject = Some(field("Calendar:Subject"))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| value("Calendar:Subject"));
+        ics.push_str(&format!(
+            "BEGIN:VEVENT\r\nUID:{}\r\nRECURRENCE-ID{kind}:{original}\r\nSUMMARY:{}\r\n",
+            e(&event_uid),
+            e(&subject)
+        ));
+        let start = time(field("Calendar:StartTime")).unwrap_or_else(|| original.clone());
+        ics.push_str(&format!("DTSTART{kind}:{start}\r\n"));
+        if let Some(end) = time(field("Calendar:EndTime")) {
+            ics.push_str(&format!("DTEND{kind}:{end}\r\n"));
+        }
+        let location = field("Calendar:Location");
+        if !location.trim().is_empty() {
+            ics.push_str(&format!("LOCATION:{}\r\n", e(location.trim())));
+        }
+        ics.push_str("END:VEVENT\r\n");
+    }
+    ics.push_str("END:VCALENDAR\r\n");
     ics
+}
+
+/// Every VEVENT's properties, in file order.
+fn vevents(text: &str) -> Vec<Vec<(String, String, String)>> {
+    let mut events = Vec::new();
+    let mut current: Option<Vec<(String, String, String)>> = None;
+    for (name, params, value) in crate::pim::lines(text) {
+        match (name.as_str(), value.to_ascii_uppercase().as_str()) {
+            ("BEGIN", "VEVENT") => current = Some(Vec::new()),
+            ("END", "VEVENT") => events.extend(current.take()),
+            _ => {
+                if let Some(event) = current.as_mut() {
+                    event.push((name, params, value));
+                }
+            }
+        }
+    }
+    events
 }
 
 fn mailto(value: &str) -> String {
@@ -3051,6 +3149,36 @@ mod tests {
             Some("20261118T080000Z")
         );
         assert!(ics_from(&data, "r1").contains("EXDATE:20261118T080000Z"));
+        // An edited occurrence (moved Friday stand-up) maps both ways.
+        let moved = ics.replace(
+            "END:VEVENT\r\nEND:VCALENDAR",
+            "END:VEVENT\r\nBEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID:20261120T080000Z\r\nSUMMARY:Standup (moved)\r\nDTSTART:20261120T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR",
+        );
+        let data = pim_data(&moved, true);
+        assert_eq!(
+            data.child_text("Calendar:Subject"),
+            Some("Standup"),
+            "master wins"
+        );
+        let edited = data
+            .child("Calendar:Exceptions")
+            .unwrap()
+            .children_named("Calendar:Exception")
+            .find(|e| e.child_text("Calendar:Deleted") == Some("0"))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            edited.child_text("Calendar:ExceptionStartTime"),
+            Some("20261120T080000Z")
+        );
+        assert_eq!(
+            edited.child_text("Calendar:StartTime"),
+            Some("20261120T100000Z")
+        );
+        let back = ics_from(&data, "r1");
+        assert!(back.contains("RECURRENCE-ID:20261120T080000Z\r\nSUMMARY:Standup (moved)\r\nDTSTART:20261120T100000Z"), "{back}");
+        assert_eq!(vevents(&back).len(), 2);
+        assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
         assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
     }
 
