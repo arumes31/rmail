@@ -804,8 +804,6 @@ async fn remove(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::imap::Mailbox as _;
-    use tokio::io::AsyncWriteExt as _;
 
     #[test]
     fn parses_list_flags_and_names() {
