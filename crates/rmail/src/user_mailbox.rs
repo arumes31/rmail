@@ -227,6 +227,18 @@ impl Mailbox for UserMailbox {
             None => Err(MailboxError::NotFound),
         }
     }
+
+    fn append(
+        &mut self,
+        mailbox: &str,
+        message: &[u8],
+        flags: &[String],
+    ) -> Result<u32, MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.append(mailbox, message, flags),
+            None => Err(MailboxError::NotFound),
+        }
+    }
 }
 
 pub(crate) fn valid_user(value: &str) -> bool {

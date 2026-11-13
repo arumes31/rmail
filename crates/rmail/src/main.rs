@@ -45,6 +45,7 @@ async fn run() -> Result<(), String> {
         (Some("quota"), _) => rmail::quota_cli::run(&args).await,
         (Some("admin"), _) => rmail::admin_users::run(&args).await,
         (Some("backup"), _) => rmail::backup_web::run_cli(&args),
+        (Some("import-legacy"), _) => rmail::legacy_import::run_cli(&args),
         (Some("migrate"), 1) => {
             let url = std::env::var("MIGRATION_DATABASE_URL")
                 .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;

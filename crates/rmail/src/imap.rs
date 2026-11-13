@@ -8,10 +8,11 @@
 //!
 //! Included commands: CAPABILITY, NOOP, LOGOUT, LOGIN, AUTHENTICATE PLAIN,
 //! LIST, LSUB, SELECT, EXAMINE, STATUS, FETCH, STORE, EXPUNGE, CLOSE, SEARCH,
-//! COPY, MOVE and UID FETCH/STORE/SEARCH/EXPUNGE/COPY/MOVE. APPEND, CREATE, DELETE, RENAME,
-//! SUBSCRIBE/UNSUBSCRIBE, STARTTLS, IDLE, NAMESPACE, ID, SORT/THREAD and the
-//! ENVELOPE/BODYSTRUCTURE fetch items are intentionally unsupported and are
-//! answered with tagged BAD or NO responses.
+//! COPY, MOVE, UID FETCH/STORE/SEARCH/EXPUNGE/COPY/MOVE, APPEND (UIDPLUS),
+//! CREATE, DELETE, RENAME, SUBSCRIBE/UNSUBSCRIBE, STARTTLS, IDLE, NAMESPACE,
+//! ID, ENABLE, and the ENVELOPE/BODYSTRUCTURE/RFC822 fetch items with
+//! numbered body parts (`BODY[1.2.MIME]`). NOOP, CHECK and IDLE report new,
+//! removed and re-flagged messages. SORT/THREAD are answered with BAD.
 //!
 //! Resource policy is explicit in [`ImapLimits`]. Command lines, literals,
 //! sequences, fetch item lists, LIST results, messages and response bytes are
@@ -74,8 +75,8 @@ impl Default for ImapLimits {
     fn default() -> Self {
         Self {
             max_command_line_bytes: 8_192,
-            max_command_bytes: 1_048_576,
-            max_literal_bytes: 262_144,
+            max_command_bytes: 36_700_160,
+            max_literal_bytes: 35_651_584,
             max_literals_per_command: 8,
             max_mailboxes: 4_096,
             max_messages: 100_000,
@@ -84,7 +85,7 @@ impl Default for ImapLimits {
             max_sequence_ranges: 256,
             max_search_terms: 128,
             max_search_depth: 8,
-            max_response_bytes: 4_194_304,
+            max_response_bytes: 41_943_040,
             max_tag_bytes: 64,
             max_mailbox_name_bytes: 1_024,
             max_flag_bytes: 128,
@@ -100,8 +101,8 @@ impl ImapLimits {
     /// Reject limits that would permit overflow or nonsensical policy.
     pub fn validate(&self) -> Result<(), ImapError> {
         if !in_range(self.max_command_line_bytes, 64, 1_048_576)
-            || !in_range(self.max_command_bytes, 64, 16_777_216)
-            || !in_range(self.max_literal_bytes, 0, 16_777_216)
+            || !in_range(self.max_command_bytes, 64, 67_108_864)
+            || !in_range(self.max_literal_bytes, 0, 67_108_864)
             || !in_range(self.max_literals_per_command, 1, 256)
             || !in_range(self.max_mailboxes, 1, 1_000_000)
             || !in_range(self.max_messages, 1, 10_000_000)
@@ -126,6 +127,10 @@ impl ImapLimits {
         Ok(())
     }
 }
+
+/// Extensions offered after sign-in.
+const AUTHENTICATED_CAPABILITIES: &str =
+    "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE CHILDREN LIST-EXTENDED";
 
 fn in_range(value: usize, min: usize, max: usize) -> bool {
     (min..=max).contains(&value)
@@ -274,6 +279,16 @@ pub trait Mailbox {
         _to: &str,
         _remove: bool,
     ) -> Result<Vec<u32>, MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Store `message` in the existing `mailbox` with `flags` (APPEND) and
+    /// return its UID; `NotFound` means the mailbox does not exist.
+    fn append(
+        &mut self,
+        _mailbox: &str,
+        _message: &[u8],
+        _flags: &[String],
+    ) -> Result<u32, MailboxError> {
         Err(MailboxError::Unavailable)
     }
     /// Create an empty mailbox.
@@ -1195,7 +1210,12 @@ enum Section {
     Full,
     Header,
     Text,
-    HeaderFields { fields: Vec<String>, invert: bool },
+    HeaderFields {
+        fields: Vec<String>,
+        invert: bool,
+    },
+    /// The MIME header of a numbered part (`BODY[2.MIME]`).
+    Mime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1204,11 +1224,41 @@ enum FetchItem {
     Uid,
     Rfc822Size,
     InternalDate,
+    Envelope,
+    /// `BODYSTRUCTURE` (extensible) or `BODY` (not).
+    BodyStructure {
+        extensible: bool,
+    },
+    /// `RFC822` (whole), `RFC822.HEADER` or `RFC822.TEXT`.
+    Rfc822(Section),
     Body {
         peek: bool,
+        /// Part path (`[2, 1]` for `BODY[2.1]`); empty for the message.
+        part: Vec<u32>,
         section: Section,
         partial: Option<Partial>,
     },
+}
+
+impl FetchItem {
+    /// Whether the message content must be loaded.
+    fn needs_body(&self) -> bool {
+        matches!(
+            self,
+            FetchItem::Body { .. }
+                | FetchItem::Rfc822(_)
+                | FetchItem::Envelope
+                | FetchItem::BodyStructure { .. }
+        )
+    }
+
+    /// Whether fetching it marks the message \Seen.
+    fn sets_seen(&self) -> bool {
+        matches!(
+            self,
+            FetchItem::Body { peek: false, .. } | FetchItem::Rfc822(Section::Full | Section::Text)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1282,6 +1332,15 @@ enum Command {
     Capability,
     StartTls,
     Noop,
+    Append {
+        mailbox: String,
+        flags: Vec<String>,
+        message: Vec<u8>,
+    },
+    Idle,
+    Namespace,
+    Id,
+    Enable,
     Logout,
     Login {
         username: String,
@@ -1558,7 +1617,45 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
             }
         }
         "STARTTLS" => Command::StartTls,
-        "APPEND" | "CHECK" | "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "SORT" | "THREAD" => {
+        "APPEND" => {
+            let mailbox = cursor.mailbox_name()?;
+            let flags = if matches!(cursor.peek(), Some(Token::LParen)) {
+                cursor.parse_flags()?
+            } else {
+                Vec::new()
+            };
+            // An optional date-time (quoted) precedes the message literal.
+            if matches!(cursor.peek(), Some(Token::String(_)))
+                && matches!(
+                    cursor.tokens.get(cursor.position + 1),
+                    Some(Token::String(_))
+                )
+            {
+                cursor.next();
+            }
+            let message = match cursor.next() {
+                Some(Token::String(bytes)) if !bytes.is_empty() => bytes.clone(),
+                _ => return Err(ParseError::invalid("APPEND needs a message literal")),
+            };
+            Command::Append {
+                mailbox,
+                flags,
+                message,
+            }
+        }
+        "CHECK" => Command::Noop,
+        "IDLE" => Command::Idle,
+        "NAMESPACE" => Command::Namespace,
+        // Client details and extension wishes are accepted and ignored.
+        "ID" | "ENABLE" => {
+            while cursor.next().is_some() {}
+            if verb == "ID" {
+                Command::Id
+            } else {
+                Command::Enable
+            }
+        }
+        "SORT" | "THREAD" => {
             return Err(ParseError::invalid("Unsupported command"));
         }
         _ => return Err(ParseError::invalid("Unknown command")),
@@ -1678,10 +1775,21 @@ impl<'a> Cursor<'a> {
                 items.push(FetchItem::InternalDate);
                 items.push(FetchItem::Rfc822Size);
             }
-            "ALL" | "FULL" | "BODY" | "BODYSTRUCTURE" | "ENVELOPE" | "RFC822" | "RFC822.HEADER"
-            | "RFC822.TEXT" => {
-                return Err(ParseError::invalid("Unsupported fetch item"));
+            "ALL" | "FULL" => {
+                items.push(FetchItem::Flags);
+                items.push(FetchItem::InternalDate);
+                items.push(FetchItem::Rfc822Size);
+                items.push(FetchItem::Envelope);
+                if upper == "FULL" {
+                    items.push(FetchItem::BodyStructure { extensible: false });
+                }
             }
+            "ENVELOPE" => items.push(FetchItem::Envelope),
+            "BODY" => items.push(FetchItem::BodyStructure { extensible: false }),
+            "BODYSTRUCTURE" => items.push(FetchItem::BodyStructure { extensible: true }),
+            "RFC822" => items.push(FetchItem::Rfc822(Section::Full)),
+            "RFC822.HEADER" => items.push(FetchItem::Rfc822(Section::Header)),
+            "RFC822.TEXT" => items.push(FetchItem::Rfc822(Section::Text)),
             _ if upper.starts_with("BODY[") || upper.starts_with("BODY.PEEK[") => {
                 items.push(parse_body_fetch_item(atom, self.limits)?);
             }
@@ -1959,9 +2067,10 @@ fn parse_body_fetch_item(atom: &str, limits: &ImapLimits) -> Result<FetchItem, P
     } else {
         Some(parse_partial(after, limits)?)
     };
-    let section = parse_section(inside, limits)?;
+    let (part, section) = parse_part_section(inside, limits)?;
     Ok(FetchItem::Body {
         peek,
+        part,
         section,
         partial,
     })
@@ -2000,6 +2109,43 @@ fn parse_partial(value: &str, limits: &ImapLimits) -> Result<Partial, ParseError
         return Err(ParseError::invalid("Partial fetch too large"));
     }
     Ok(Partial { start, count })
+}
+
+/// `2.1.HEADER` -> (`[2, 1]`, Header); `3` -> (`[3]`, Full); `TEXT` -> (`[]`, Text).
+fn parse_part_section(
+    inside: &str,
+    limits: &ImapLimits,
+) -> Result<(Vec<u32>, Section), ParseError> {
+    let mut rest = inside.trim();
+    let mut part = Vec::new();
+    loop {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            break;
+        }
+        let number = rest[..digits]
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| ParseError::invalid("Invalid body part number"))?;
+        part.push(number);
+        if part.len() > 16 {
+            return Err(ParseError::invalid("Body part path too deep"));
+        }
+        rest = &rest[digits..];
+        match rest.strip_prefix('.') {
+            Some(after) => rest = after,
+            None if rest.is_empty() => return Ok((part, Section::Full)),
+            None => return Err(ParseError::invalid("Invalid fetch section")),
+        }
+    }
+    if !part.is_empty() && rest.eq_ignore_ascii_case("MIME") {
+        return Ok((part, Section::Mime));
+    }
+    if !part.is_empty() && rest.is_empty() {
+        return Err(ParseError::invalid("Invalid fetch section"));
+    }
+    Ok((part, parse_section(rest, limits)?))
 }
 
 fn parse_section(inside: &str, limits: &ImapLimits) -> Result<Section, ParseError> {
@@ -2154,6 +2300,8 @@ fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
 struct SelectedMailbox {
     name: String,
     read_only: bool,
+    /// UIDs and flags the client last saw, in message-number order.
+    known: Vec<(u32, Vec<String>)>,
 }
 
 struct PendingAuthentication {
@@ -2168,6 +2316,9 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     authenticator: A,
     state: SessionState,
     selected: Option<SelectedMailbox>,
+    /// Tag of a running IDLE; input then only ends it with DONE.
+    idling: Option<String>,
+    idle_line: Vec<u8>,
     pending_auth: Option<PendingAuthentication>,
     auth_failures: u32,
     user: Option<String>,
@@ -2228,6 +2379,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             authenticator,
             state: SessionState::NotAuthenticated,
             selected: None,
+            idling: None,
+            idle_line: Vec::new(),
             pending_auth: None,
             auth_failures: 0,
             user: None,
@@ -2409,8 +2562,34 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if self.state == SessionState::Logout {
             return Vec::new();
         }
-        self.decoder.push(bytes);
         let mut responses = Vec::new();
+        let mut bytes = bytes;
+        if let Some(tag) = self.idling.clone() {
+            // During IDLE only "DONE" is valid; it ends the command.
+            let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
+                if self.idle_line.len() + bytes.len() > 1024 {
+                    self.idling = None;
+                    self.idle_line.clear();
+                    return vec![tagged_bad(&tag, "Expected DONE")];
+                }
+                self.idle_line.extend_from_slice(bytes);
+                return Vec::new();
+            };
+            self.idle_line.extend_from_slice(&bytes[..end]);
+            let line = std::mem::take(&mut self.idle_line);
+            self.idling = None;
+            let done = String::from_utf8_lossy(&line)
+                .trim()
+                .eq_ignore_ascii_case("DONE");
+            responses.extend(self.mailbox_updates());
+            responses.push(if done {
+                tagged_ok(&tag, "IDLE terminated")
+            } else {
+                tagged_bad(&tag, "Expected DONE")
+            });
+            bytes = &bytes[end + 1..];
+        }
+        self.decoder.push(bytes);
         loop {
             if self.auth_in_flight {
                 break;
@@ -2504,7 +2683,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         format!("IMAP4rev1{starttls} AUTH=PLAIN")
                     }
                 } else {
-                    format!("IMAP4rev1{starttls} MOVE")
+                    format!("IMAP4rev1{starttls} {AUTHENTICATED_CAPABILITIES}")
                 };
                 vec![
                     untagged(&format!("CAPABILITY {capabilities}")),
@@ -2524,7 +2703,48 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 self.starttls_pending = true;
                 vec![tagged_ok(&tag, "Begin TLS negotiation now")]
             }
-            Command::Noop => vec![tagged_ok(&tag, "NOOP completed")],
+            Command::Noop => {
+                let mut out = self.mailbox_updates();
+                out.push(tagged_ok(&tag, "NOOP completed"));
+                out
+            }
+            Command::Append {
+                mailbox,
+                flags,
+                message,
+            } => self.handle_append(tag, mailbox, flags, message),
+            Command::Idle => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                let mut out = self.mailbox_updates();
+                out.push(b"+ idling\r\n".to_vec());
+                self.idling = Some(tag);
+                out
+            }
+            Command::Namespace => {
+                if self.state == SessionState::NotAuthenticated {
+                    return vec![bad_state(&tag)];
+                }
+                let delimiter = quote_string(&self.mailbox.delimiter().to_string());
+                vec![
+                    untagged(&format!("NAMESPACE ((\"\" {delimiter})) NIL NIL")),
+                    tagged_ok(&tag, "NAMESPACE completed"),
+                ]
+            }
+            Command::Id => vec![
+                untagged("ID (\"name\" \"rmail\")"),
+                tagged_ok(&tag, "ID completed"),
+            ],
+            Command::Enable => {
+                if self.state == SessionState::NotAuthenticated {
+                    return vec![bad_state(&tag)];
+                }
+                vec![untagged("ENABLED"), tagged_ok(&tag, "ENABLE completed")]
+            }
             Command::Logout => {
                 self.state = SessionState::Logout;
                 self.selected = None;
@@ -2849,6 +3069,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         let delimiter = self.mailbox.delimiter();
         let pattern = resolve_list_pattern(&reference, &pattern, delimiter);
+        let all_names: Vec<String> = names.iter().map(|e| e.name.clone()).collect();
         let mut entries: Vec<MailboxEntry> = names
             .into_iter()
             .filter(|entry| glob_matches(&pattern, &entry.name, delimiter))
@@ -2856,7 +3077,41 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         let mut out = Vec::new();
         let mut used = 0usize;
-        for entry in entries {
+        for mut entry in entries {
+            // RFC 6154 roles by conventional folder name, and RFC 3348 children.
+            let role = match entry.name.to_ascii_lowercase().as_str() {
+                "sent" | "sent items" | "sent messages" => Some("\\Sent"),
+                "drafts" => Some("\\Drafts"),
+                "trash" | "deleted items" | "deleted messages" => Some("\\Trash"),
+                "junk" | "spam" | "junk e-mail" => Some("\\Junk"),
+                "archive" | "archives" => Some("\\Archive"),
+                _ => None,
+            };
+            if let Some(role) = role.filter(|_| !subscribed)
+                && !entry
+                    .attributes
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(role))
+            {
+                entry.attributes.insert(0, role.to_owned());
+            }
+            let prefix = format!("{}{}", entry.name, delimiter);
+            let has_children = all_names.iter().any(|n| n.starts_with(&prefix));
+            if !subscribed
+                && !entry.attributes.iter().any(|a| {
+                    a.eq_ignore_ascii_case("\\HasChildren")
+                        || a.eq_ignore_ascii_case("\\HasNoChildren")
+                })
+            {
+                entry.attributes.push(
+                    if has_children {
+                        "\\HasChildren"
+                    } else {
+                        "\\HasNoChildren"
+                    }
+                    .to_owned(),
+                );
+            }
             let verb = if subscribed { "LSUB" } else { "LIST" };
             let line = format!(
                 "* {verb} ({}) {} {}\r\n",
@@ -2883,6 +3138,117 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             },
         ));
         out
+    }
+
+    /// Whether an IDLE is running (the listener then polls for changes).
+    pub fn is_idling(&self) -> bool {
+        self.idling.is_some()
+    }
+
+    /// Changes to the selected mailbox while idling.
+    pub fn idle_poll(&mut self) -> Vec<Vec<u8>> {
+        if self.idling.is_none() {
+            return Vec::new();
+        }
+        self.mailbox_updates()
+    }
+
+    /// Untagged EXPUNGE / FETCH (FLAGS) / EXISTS for what changed in the
+    /// selected mailbox since the client last saw it.
+    fn mailbox_updates(&mut self) -> Vec<Vec<u8>> {
+        let Some(selected) = self.selected.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(Some(snapshot)) = self.mailbox.snapshot(&selected.name) else {
+            return Vec::new();
+        };
+        let current: std::collections::HashMap<u32, &Vec<String>> = snapshot
+            .messages
+            .iter()
+            .map(|message| (message.uid, &message.flags))
+            .collect();
+        let Some(selected) = self.selected.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // Expunges from the highest number down, so numbers stay valid.
+        for index in (0..selected.known.len()).rev() {
+            if !current.contains_key(&selected.known[index].0) {
+                out.push(untagged(&format!("{} EXPUNGE", index + 1)));
+                selected.known.remove(index);
+            }
+        }
+        for (index, (uid, flags)) in selected.known.iter_mut().enumerate() {
+            if let Some(now) = current.get(uid)
+                && *now != flags
+            {
+                *flags = (*now).clone();
+                out.push(untagged(&format!(
+                    "{} FETCH (FLAGS ({}) UID {uid})",
+                    index + 1,
+                    render_flags(flags)
+                )));
+            }
+        }
+        let before = selected.known.len();
+        let known: std::collections::HashSet<u32> =
+            selected.known.iter().map(|(uid, _)| *uid).collect();
+        let mut added: Vec<(u32, Vec<String>)> = snapshot
+            .messages
+            .iter()
+            .filter(|message| !known.contains(&message.uid))
+            .map(|message| (message.uid, message.flags.clone()))
+            .collect();
+        added.sort_by_key(|(uid, _)| *uid);
+        selected.known.extend(added);
+        if selected.known.len() != before {
+            out.push(untagged(&format!("{} EXISTS", selected.known.len())));
+        }
+        out
+    }
+
+    fn handle_append(
+        &mut self,
+        tag: String,
+        mailbox: String,
+        flags: Vec<String>,
+        message: Vec<u8>,
+    ) -> Vec<Vec<u8>> {
+        if !matches!(
+            self.state,
+            SessionState::Authenticated | SessionState::Selected
+        ) {
+            return vec![bad_state(&tag)];
+        }
+        if message.len() > self.limits.max_message_bytes {
+            return vec![tagged_no(&tag, "[LIMIT] Message too large")];
+        }
+        let uid_validity = match self.mailbox.snapshot(&mailbox) {
+            Ok(Some(snapshot)) => snapshot.uid_validity,
+            Ok(None) => return vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")],
+            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+        };
+        match self.mailbox.append(&mailbox, &message, &flags) {
+            Ok(uid) => {
+                let mut out = Vec::new();
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.name == mailbox)
+                {
+                    out.extend(self.mailbox_updates());
+                }
+                out.push(tagged_ok(
+                    &tag,
+                    &format!("[APPENDUID {uid_validity} {uid}] APPEND completed"),
+                ));
+                out
+            }
+            Err(MailboxError::NotFound) => {
+                vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")]
+            }
+            Err(error) => vec![tagged_no(&tag, mailbox_error_text(error))],
+        }
     }
 
     fn handle_select(&mut self, tag: String, mailbox: String, read_only: bool) -> Vec<Vec<u8>> {
@@ -2933,6 +3299,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         self.selected = Some(SelectedMailbox {
             name: mailbox,
             read_only,
+            known: snapshot
+                .messages
+                .iter()
+                .map(|message| (message.uid, message.flags.clone()))
+                .collect(),
         });
         self.state = SessionState::Selected;
         lines
@@ -3030,10 +3401,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 return out;
             }
             let loaded;
-            let message = if effective
-                .iter()
-                .any(|item| matches!(item, FetchItem::Body { .. }))
-            {
+            let message = if effective.iter().any(FetchItem::needs_body) {
                 match self.with_body(&selected.name, message) {
                     Ok(full) => {
                         loaded = full;
@@ -3048,9 +3416,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 message
             };
             let mut flags = message.flags.clone();
-            let wants_unpeeked_body = effective
-                .iter()
-                .any(|item| matches!(item, FetchItem::Body { peek: false, .. }));
+            let wants_unpeeked_body = effective.iter().any(FetchItem::sets_seen);
             let mark_seen =
                 wants_unpeeked_body && !selected.read_only && !has_flag(&flags, "\\Seen");
             // Bound with \Seen included so the size check precedes the update.
@@ -3452,48 +3818,104 @@ fn fetch_item_bound(item: &FetchItem, message: &Message, flags: &[String]) -> us
         FetchItem::Rfc822Size => 24,
         FetchItem::InternalDate => 16 + message.internal_date.len() + 2,
         FetchItem::Body {
-            section, partial, ..
+            part,
+            section,
+            partial,
+            ..
         } => {
             let data = partial
                 .map(|partial| partial.count)
-                .unwrap_or_else(|| section_upper_bound(section, message));
-            section_name(section, *partial).len() + 16 + data
+                .unwrap_or_else(|| section_upper_bound(part, section, message));
+            section_name(part, section, *partial).len() + 16 + data
+        }
+        FetchItem::Rfc822(section) => 32 + section_upper_bound(&[], section, message),
+        FetchItem::Envelope | FetchItem::BodyStructure { .. } => {
+            render_fetch_item(item, message, flags).len()
         }
     }
 }
 
-fn section_upper_bound(section: &Section, message: &Message) -> usize {
+fn section_upper_bound(part: &[u32], section: &Section, message: &Message) -> usize {
+    if !part.is_empty() {
+        return section_data(message, part, section, None).len();
+    }
     match section {
         Section::Full => message.raw.len(),
-        Section::Header => split_message(&message.raw).0.len() + 4,
+        Section::Header | Section::Mime => split_message(&message.raw).0.len() + 4,
         Section::Text => split_message(&message.raw).1.len(),
         Section::HeaderFields { .. } => split_message(&message.raw).0.len() + 4,
     }
 }
 
-fn section_name(section: &Section, partial: Option<Partial>) -> String {
-    let base = match section {
-        Section::Full => "BODY[]".to_owned(),
-        Section::Header => "BODY[HEADER]".to_owned(),
-        Section::Text => "BODY[TEXT]".to_owned(),
+fn section_name(part: &[u32], section: &Section, partial: Option<Partial>) -> String {
+    let spec = match section {
+        Section::Full => String::new(),
+        Section::Header => "HEADER".to_owned(),
+        Section::Text => "TEXT".to_owned(),
+        Section::Mime => "MIME".to_owned(),
         Section::HeaderFields { fields, invert } => {
             let suffix = if *invert {
                 "HEADER.FIELDS.NOT"
             } else {
                 "HEADER.FIELDS"
             };
-            format!("BODY[{suffix} ({})]", fields.join(" "))
+            format!("{suffix} ({})", fields.join(" "))
         }
     };
+    let path: Vec<String> = part.iter().map(u32::to_string).collect();
+    let inside = match (path.is_empty(), spec.is_empty()) {
+        (true, _) => spec,
+        (false, true) => path.join("."),
+        (false, false) => format!("{}.{spec}", path.join(".")),
+    };
+    let base = format!("BODY[{inside}]");
     match partial {
         Some(partial) => format!("{base}<{}>", partial.start),
         None => base,
     }
 }
 
-fn section_data(message: &Message, section: &Section, partial: Option<Partial>) -> Vec<u8> {
+/// The bytes of a section of a numbered part (RFC 3501 6.4.5).
+fn part_data(raw: &[u8], part: &[u32], section: &Section) -> Vec<u8> {
+    let root = crate::imap_mime::parse(raw);
+    let Some(node) = crate::imap_mime::find(&root, part) else {
+        return Vec::new();
+    };
+    let header_block = |header: &[u8]| {
+        let mut value = header.to_vec();
+        value.extend_from_slice(b"\r\n");
+        value
+    };
+    match section {
+        Section::Full => node.body.to_vec(),
+        Section::Mime => header_block(node.header),
+        // HEADER/TEXT of a part address its encapsulated message.
+        Section::Header | Section::Text | Section::HeaderFields { .. } => match &node.message {
+            Some(message) => match section {
+                Section::Header => header_block(message.header),
+                Section::Text => message.body.to_vec(),
+                Section::HeaderFields { fields, invert } => {
+                    let mut value = extract_header_fields(message.header, fields, *invert);
+                    value.extend_from_slice(b"\r\n");
+                    value
+                }
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        },
+    }
+}
+
+fn section_data(
+    message: &Message,
+    part: &[u32],
+    section: &Section,
+    partial: Option<Partial>,
+) -> Vec<u8> {
     let (header, body) = split_message(&message.raw);
     let mut data = match section {
+        _ if !part.is_empty() => part_data(&message.raw, part, section),
+        Section::Mime => Vec::new(),
         Section::Full => message.raw.clone(),
         // RFC 3501 §6.4.5: HEADER and HEADER.FIELDS include the terminating
         // blank line, so HEADER + TEXT reassembles BODY[].
@@ -3533,13 +3955,40 @@ fn render_fetch_item(item: &FetchItem, message: &Message, flags: &[String]) -> V
             format!("INTERNALDATE {}", quote_string(&message.internal_date)).into_bytes()
         }
         FetchItem::Body {
-            section, partial, ..
+            part,
+            section,
+            partial,
+            ..
         } => {
-            let name = section_name(section, *partial);
-            let data = section_data(message, section, *partial);
+            let name = section_name(part, section, *partial);
+            let data = section_data(message, part, section, *partial);
             let mut output = format!("{name} {{{}}}\r\n", data.len()).into_bytes();
             output.extend_from_slice(&data);
             output
+        }
+        FetchItem::Rfc822(section) => {
+            let name = match section {
+                Section::Header => "RFC822.HEADER",
+                Section::Text => "RFC822.TEXT",
+                _ => "RFC822",
+            };
+            let data = section_data(message, &[], section, None);
+            let mut output = format!("{name} {{{}}}\r\n", data.len()).into_bytes();
+            output.extend_from_slice(&data);
+            output
+        }
+        FetchItem::Envelope => {
+            let (header, _) = crate::imap_mime::split(&message.raw);
+            format!("ENVELOPE {}", crate::imap_mime::envelope(header)).into_bytes()
+        }
+        FetchItem::BodyStructure { extensible } => {
+            let name = if *extensible { "BODYSTRUCTURE" } else { "BODY" };
+            let root = crate::imap_mime::parse(&message.raw);
+            format!(
+                "{name} {}",
+                crate::imap_mime::bodystructure(&root, *extensible)
+            )
+            .into_bytes()
         }
     }
 }
@@ -3763,11 +4212,14 @@ fn plain_credentials(decoded: &[u8]) -> Option<(String, &[u8])> {
     Some((username.to_owned(), password))
 }
 
+const INACTIVITY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(20);
+
 fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
     static SESSIONS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
     SESSIONS
-        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(128)))
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(512)))
         .clone()
 }
 
@@ -3833,7 +4285,8 @@ pub async fn serve(
                 let learner = learner.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+                    // Clients keep IMAP connections open; inactivity ends them.
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
                     let _ = tokio::time::timeout_at(deadline, handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, learner, deadline)).await;
                 });
             }
@@ -4003,21 +4456,42 @@ where
             .map_err(|_| "imap flush greeting failed")?;
     }
 
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 16384];
+    let mut last_activity = tokio::time::Instant::now();
     while session.state() != SessionState::Logout {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let read_result = tokio::time::timeout(
-            std::time::Duration::from_secs(60).min(remaining),
-            stream.read(&mut buf),
-        )
-        .await;
-
-        let Ok(Ok(n)) = read_result else {
-            break;
+        // RFC 3501 5.4: at least 30 minutes of inactivity before logout.
+        // While idling, wake every 20 s to report mailbox changes.
+        let wait = if session.is_idling() {
+            IDLE_POLL
+        } else {
+            INACTIVITY_LIMIT.saturating_sub(last_activity.elapsed())
         };
+        let read_result = tokio::time::timeout(wait.min(remaining), stream.read(&mut buf)).await;
+        let n = match read_result {
+            Ok(Ok(n)) => n,
+            Err(_) if session.is_idling() && last_activity.elapsed() < INACTIVITY_LIMIT => {
+                let (returned, updates) = tokio::task::spawn_blocking(move || {
+                    let updates = session.idle_poll();
+                    (session, updates)
+                })
+                .await
+                .map_err(|_| "imap session worker failed")?;
+                session = returned;
+                for update in updates {
+                    stream
+                        .write_all(&update)
+                        .await
+                        .map_err(|_| "imap write failed")?;
+                }
+                continue;
+            }
+            _ => break,
+        };
+        last_activity = tokio::time::Instant::now();
         if n == 0 {
             break;
         }

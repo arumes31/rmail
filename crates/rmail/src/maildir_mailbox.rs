@@ -392,6 +392,38 @@ impl Mailbox for MaildirMailbox {
         fs::rename(&temp, self.root.join("subscriptions")).map_err(|_| MailboxError::Unavailable)
     }
 
+    fn append(
+        &mut self,
+        mailbox: &str,
+        message: &[u8],
+        flags: &[String],
+    ) -> Result<u32, MailboxError> {
+        let directory = self
+            .mailbox_directory(mailbox)?
+            .ok_or(MailboxError::NotFound)?;
+        let target = Maildir::open(directory).map_err(|_| MailboxError::NotFound)?;
+        let delivered = target
+            .deliver(message, self.maildir_limits())
+            .map_err(|_| MailboxError::Limit)?;
+        let letters: Vec<char> = flags
+            .iter()
+            .filter_map(|flag| flags_to_letter(flag))
+            .collect();
+        let unique = delivered.unique.clone();
+        if !letters.is_empty() {
+            target
+                .set_flags(&delivered, &letters, self.maildir_limits())
+                .map_err(|_| MailboxError::Unavailable)?;
+        }
+        let listing = self.listing(mailbox)?.ok_or(MailboxError::NotFound)?;
+        listing
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.unique == unique)
+            .map(|(uid, _)| *uid)
+            .ok_or(MailboxError::Unavailable)
+    }
+
     fn copy(
         &mut self,
         from: &str,

@@ -153,20 +153,23 @@ fn normal_flow_capability_login_list_status_select_logout() {
     assert_eq!(session.authenticated_user(), Some("alice"));
 
     let response = reply(&mut session, "a5 CAPABILITY\r\n");
-    assert!(response.contains("* CAPABILITY IMAP4rev1 MOVE\r\n"));
+    assert!(
+        response.contains("* CAPABILITY IMAP4rev1 MOVE IDLE UIDPLUS NAMESPACE"),
+        "{response}"
+    );
     assert!(!response.contains("AUTH=PLAIN"));
 
     let response = reply(&mut session, "a6 LIST \"\" \"*\"\r\n");
     assert!(
-        response.contains("* LIST () \"/\" \"Archive\"\r\n"),
+        response.contains("* LIST (\\Archive \\HasNoChildren) \"/\" \"Archive\"\r\n"),
         "{response}"
     );
     assert!(
-        response.contains("* LIST () \"/\" \"INBOX\"\r\n"),
+        response.contains("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n"),
         "{response}"
     );
     assert!(
-        response.contains("* LIST () \"/\" \"Projects/Alpha\"\r\n"),
+        response.contains("* LIST (\\HasNoChildren) \"/\" \"Projects/Alpha\"\r\n"),
         "{response}"
     );
     assert!(response.contains("a6 OK LIST completed\r\n"), "{response}");
