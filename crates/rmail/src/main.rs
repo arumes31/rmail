@@ -125,7 +125,11 @@ async fn serve() -> Result<(), String> {
     let data_root = std::env::var("RMAIL_DATA_DIR")
         .or_else(|_| std::env::var("DATA_DIR"))
         .unwrap_or_else(|_| "/data".into());
-    let layout = rmail::data_layout::DataLayout::new(&data_root);
+    let mut layout = rmail::data_layout::DataLayout::new(&data_root);
+    // the legacy server keeps mailboxes at /data/domains/<domain>/<user>/Maildir.
+    if let Some(dir) = std::env::var_os("RMAIL_MAIL_DIR") {
+        layout.mail = std::path::PathBuf::from(dir);
+    }
     match layout.initialize() {
         Ok(summary) => {
             eprintln!(
@@ -1183,6 +1187,7 @@ async fn serve() -> Result<(), String> {
                     rules: Some(mail_rules.clone()),
                     quarantine: Some(quarantine_store.clone()),
                     trace: Some(tracer.clone()),
+                    mail_root: Some(layout.mail.clone()),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());

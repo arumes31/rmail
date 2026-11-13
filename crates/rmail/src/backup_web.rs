@@ -27,7 +27,15 @@ use crate::admin_auth::AdminAuthorizer;
 use crate::backup::{self, BackupLimits};
 
 /// Top-level data entries worth keeping (queue and caches are not).
-const INCLUDES: &[&str] = &["mail", "dav", "sieve", "ssl", "quarantine", "dkim"];
+const INCLUDES: &[&str] = &[
+    "mail",
+    "domains",
+    "dav",
+    "sieve",
+    "ssl",
+    "quarantine",
+    "dkim",
+];
 
 fn existing_includes(data: &Path) -> Vec<&'static str> {
     INCLUDES

@@ -34,6 +34,8 @@ pub struct SubmitServices {
     pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
     /// Message trace (sent / rejected).
     pub trace: Option<crate::message_trace::Tracer>,
+    /// Mail root for `copyToSent` copies into the sender's Sent folder.
+    pub mail_root: Option<std::path::PathBuf>,
 }
 
 /// 10 failures per login or client IP within 15 minutes.
@@ -62,6 +64,8 @@ impl SubmitServices {
             account: None,
             sender: None,
             peer: None,
+            // Webmail and ActiveSync file their own Sent copy.
+            caller_files_sent: true,
         };
         match sink.bind(grant) {
             AuthResult::Accepted => {}
@@ -101,6 +105,7 @@ impl SubmitServices {
             account: None,
             sender: None,
             peer: None,
+            caller_files_sent: false,
         }
     }
 }
@@ -120,9 +125,43 @@ pub struct SubmitSink {
     account: Option<Account>,
     sender: Option<String>,
     peer: Option<std::net::IpAddr>,
+    caller_files_sent: bool,
 }
 
 impl SubmitSink {
+    /// Best effort (as in the legacy server): a failed Sent copy never fails the send.
+    fn copy_to_sent(&self, message: &[u8]) {
+        let (Some(account), Some(root)) = (self.account.as_ref(), self.services.mail_root.as_ref())
+        else {
+            return;
+        };
+        if self.caller_files_sent
+            || !matches!(
+                self.services.directory.copy_to_sent(&account.address),
+                Ok(true)
+            )
+        {
+            return;
+        }
+        let Some((user, domain)) = account.address.split_once('@') else {
+            return;
+        };
+        let home = crate::user_mailbox::user_maildir_path(
+            root,
+            &crate::imap::AuthenticatedUser {
+                username: user.to_owned(),
+                domain: Some(domain.to_owned()),
+            },
+        );
+        let filed = home.map(|home| crate::webmail::file_copy(&home, "Sent", message, &['S']));
+        if !matches!(filed, Ok(Ok(()))) {
+            eprintln!(
+                "submission: could not file the Sent copy for {}",
+                account.address
+            );
+        }
+    }
+
     /// Read the account's sender policy for a proven grant.
     fn bind(&mut self, grant: Arc<SmtpAuthGrant>) -> AuthResult {
         match self
@@ -431,6 +470,7 @@ impl SubmitSink {
             return DeliveryResult::Failed(Failure::temporary("4.3.0", "Queue unavailable"));
         }
         self.services.wake.notify_one();
+        self.copy_to_sent(message);
         // Charge only after the durable publish; the mail is already accepted,
         // so a failed charge is logged instead of refusing it.
         if let Some(account) = self.account.as_ref()

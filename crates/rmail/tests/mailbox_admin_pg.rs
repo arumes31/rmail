@@ -155,6 +155,20 @@ async fn mailbox_admin_postgres_contract() {
         route,
         Route::Deliver(vec!["ann@native.test".into(), "copy@remote.example".into()])
     );
+    // Plus-addressing delivers to the base mailbox; copyToSent defaults off.
+    let (plus, copy) = tokio::task::spawn_blocking({
+        let directory = directory.clone();
+        move || {
+            (
+                directory.route("Ann+news@native.test").unwrap(),
+                directory.copy_to_sent("ann@native.test").unwrap(),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(plus, route);
+    assert!(!copy);
     let auth = rmail::smtp_auth::SmtpAuthenticator::new(&app_url, Default::default()).unwrap();
     assert!(
         auth.authenticate_grant("ann@native.test", b"correct horse battery")

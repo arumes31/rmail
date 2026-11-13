@@ -251,6 +251,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0034_admin_totp_and_api_tokens.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            35,
+            "recipient copy to sent".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0035_recipient_copy_to_sent.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
@@ -350,6 +357,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=34).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=35).collect::<Vec<_>>());
     }
 }

@@ -50,6 +50,11 @@ impl std::error::Error for LookupError {}
 /// Blocking recipient directory; callers run it on the blocking pool.
 pub trait RecipientDirectory: Send + Sync {
     fn route(&self, address: &str) -> Result<Route, LookupError>;
+    /// Whether mail `address` submits gets a copy in its Sent folder
+    /// (imported the legacy server `copyToSent`).
+    fn copy_to_sent(&self, _address: &str) -> Result<bool, LookupError> {
+        Ok(false)
+    }
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError>;
     /// Whether `user` may use `sender` as envelope sender because `sender`
     /// is an alias that redirects to `user`.
@@ -72,6 +77,15 @@ pub struct UserRow {
     pub redirect_only: bool,
     pub redirect_to: Option<String>,
     pub discard: bool,
+    /// Accepts only mail from this server's own users, not from the internet.
+    pub internal_only: bool,
+}
+
+/// `box+tag@domain` -> `box@domain` (first `+` of the local part).
+pub fn without_plus_tag(address: &str) -> Option<String> {
+    let (local, domain) = address.rsplit_once('@')?;
+    let (base, _) = local.split_once('+')?;
+    (!base.is_empty()).then(|| format!("{base}@{domain}"))
 }
 
 /// Pure routing decision over the looked-up rows.
@@ -85,6 +99,12 @@ pub fn route_from(address: &str, domain: Option<&DomainRow>, user: Option<&UserR
     if let Some(user) = user {
         if user.disabled {
             return Route::Rejected(Failure::permanent("5.2.1", "Mailbox is disabled"));
+        }
+        if user.internal_only {
+            return Route::Rejected(Failure::permanent(
+                "5.7.1",
+                "This mailbox accepts internal mail only",
+            ));
         }
         if user.discard {
             return Route::Discard;
@@ -180,26 +200,48 @@ impl RecipientDirectory for PgDirectory {
         if domain.is_none() {
             return Ok(route_from(address, None, None));
         }
-        let user = self.block(
-            sqlx::query(
-                "SELECT address, disabled, redirect_only, redirect_to_legacy, discard \
-                 FROM rmail.identity_recipient_users WHERE lower(address) = lower($1) LIMIT 1",
+        let lookup = |address: &str| {
+            self.block(
+                sqlx::query(
+                    "SELECT address, disabled, redirect_only, redirect_to_legacy, discard, internal_only \
+                     FROM rmail.identity_recipient_users WHERE lower(address) = lower($1) LIMIT 1",
+                )
+                .bind(address)
+                .fetch_optional(&self.pool),
             )
-            .bind(address)
-            .fetch_optional(&self.pool),
-        )?;
+        };
+        let mut user = lookup(address)?;
+        // Plus-addressing (the legacy server): `box+tag@domain` delivers to `box@domain`.
+        if user.is_none()
+            && let Some(base) = without_plus_tag(address)
+        {
+            user = lookup(&base)?;
+        }
         let user = user.map(|row| UserRow {
             address: row.get("address"),
             disabled: row.get::<Option<bool>, _>("disabled").unwrap_or(false),
             redirect_only: row.get::<Option<bool>, _>("redirect_only").unwrap_or(false),
             redirect_to: row.get("redirect_to_legacy"),
             discard: row.get::<Option<bool>, _>("discard").unwrap_or(false),
+            internal_only: row.get::<Option<bool>, _>("internal_only").unwrap_or(false),
         });
         Ok(route_from(address, domain.as_ref(), user.as_ref()))
     }
 
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {
         Ok(self.domain(domain)?.is_some_and(|row| !row.disabled))
+    }
+
+    fn copy_to_sent(&self, address: &str) -> Result<bool, LookupError> {
+        let flag: Option<Option<bool>> = self.block(
+            sqlx::query_scalar(
+                "SELECT copy_to_sent FROM rmail.identity_recipient_users \
+                 WHERE lower(address) = lower($1) LIMIT 1",
+            )
+            .bind(address)
+            .fetch_optional(&self.pool),
+        )?;
+        Ok(flag.flatten().unwrap_or(false))
     }
 
     fn may_send_as(&self, sender: &str, user: &str) -> Result<bool, LookupError> {
@@ -1713,6 +1755,24 @@ mod tests {
             route_from("x@other.example", None, None),
             Route::Rejected(f) if f.status == "5.7.1"
         ));
+        let internal = UserRow {
+            internal_only: true,
+            ..user(false, None)
+        };
+        assert!(matches!(
+            route_from("box@example.test", Some(&domain), Some(&internal)),
+            Route::Rejected(f) if f.status == "5.7.1"
+        ));
+        assert_eq!(
+            without_plus_tag("Box+news@example.test").as_deref(),
+            Some("Box@example.test")
+        );
+        assert_eq!(
+            without_plus_tag("a+b+c@x.test").as_deref(),
+            Some("a@x.test")
+        );
+        assert_eq!(without_plus_tag("+tag@x.test"), None);
+        assert_eq!(without_plus_tag("plain@x.test"), None);
         let forward = DomainRow {
             forward_domain: Some("new.example".into()),
             ..DomainRow::default()
