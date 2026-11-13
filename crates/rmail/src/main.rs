@@ -43,6 +43,7 @@ async fn run() -> Result<(), String> {
         (Some("reap-payloads"), _) => payload_cli::run(&args).await,
         (Some("quota"), _) => rmail::quota_cli::run(&args).await,
         (Some("admin"), _) => rmail::admin_users::run(&args).await,
+        (Some("backup"), _) => rmail::backup_web::run_cli(&args),
         (Some("migrate"), 1) => {
             let url = std::env::var("MIGRATION_DATABASE_URL")
                 .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
@@ -166,7 +167,7 @@ async fn serve() -> Result<(), String> {
         disable_clamav: config.rmail.disable_clamav,
         disable_rspamd: config.rmail.disable_rspamd,
         dav_enabled: false,
-        activesync_enabled: false,
+        activesync_enabled: true,
         started_at: std::time::Instant::now(),
     };
     let pool = PgPoolOptions::new()
@@ -532,9 +533,35 @@ async fn serve() -> Result<(), String> {
                 layout.mail.clone(),
                 spam_learner.clone(),
             )
-            .with_sieve(sieve_library.clone()),
+            .with_sieve(sieve_library.clone())
+            .with_pool(pool.clone()),
         );
-        let user_router = users.router().merge(webmail.clone().router());
+        // Calendars and contacts (CalDAV/CardDAV) with the mailbox password.
+        let dav_root = layout.root.join("dav");
+        std::fs::create_dir_all(&dav_root).map_err(|_| "cannot create the DAV data directory")?;
+        let dav = std::sync::Arc::new(rmail::dav_server::DavState::new(
+            dav_root,
+            users.authenticator().clone(),
+            auth_throttle.clone(),
+        ));
+        router = router.merge(dav.router());
+        // ActiveSync for phones (mail), with the mailbox password.
+        let activesync = std::sync::Arc::new(rmail::activesync::ActiveSync::new(
+            layout.mail.clone(),
+            layout.root.join("activesync"),
+            users.authenticator().clone(),
+            auth_throttle.clone(),
+            stop.subscribe(),
+        ));
+        router = router.merge(activesync.clone().router());
+        let pim = std::sync::Arc::new(rmail::pim::PimState::new(
+            users.clone(),
+            layout.root.join("dav"),
+        ));
+        let user_router = users
+            .router()
+            .merge(webmail.clone().router())
+            .merge(pim.router());
         router = router.merge(rmail::admin_api::with_guard(user_router, user_guard));
         let acme = match config.acme.clone() {
             Some(acme) => {
@@ -577,6 +604,28 @@ async fn serve() -> Result<(), String> {
             }
             None => None,
         };
+        // Greylisting at the MX (off until enabled in the admin center).
+        let greylist = rmail::greylist::Greylist::new(pool.clone());
+        tokio::spawn({
+            let greylist = greylist.clone();
+            async move { greylist.load().await }
+        });
+        let url_policy = rmail::url_policy::UrlPolicy::new(pool.clone());
+        // Settings load in the background so a slow database never delays startup.
+        tokio::spawn({
+            let url_policy = url_policy.clone();
+            async move { url_policy.load().await }
+        });
+        // Relay routes (smarthosts): edited in the admin center, read by the queue.
+        let smtp_routes = rmail::relay_admin::SharedRoutes::default();
+        tokio::spawn({
+            let (pool, smtp_routes) = (pool.clone(), smtp_routes.clone());
+            async move {
+                if let Err(error) = rmail::relay_admin::load(&pool, &smtp_routes).await {
+                    eprintln!("rmail: {error}; outbound mail uses MX delivery only");
+                }
+            }
+        });
         // Session login for dedicated admin accounts (`rmail admin add`) is
         // always available; ADMIN_API_TOKEN stays an optional machine credential.
         {
@@ -604,6 +653,10 @@ async fn serve() -> Result<(), String> {
             if let Some(authorizer) = static_authorizer {
                 authorizers.push(authorizer);
             }
+            // API tokens created in the admin center (permissions -> API tokens).
+            let api_tokens = rmail::admin_users::ApiTokens::new(pool.clone());
+            services.spawn(api_tokens.clone().refresh_loop(stop.subscribe()));
+            authorizers.push(api_tokens.clone());
             let session_router = std::sync::Arc::new(rmail::admin_session::SessionWebState::new(
                 store,
                 admin_lookup,
@@ -791,6 +844,32 @@ async fn serve() -> Result<(), String> {
                 login_audit.clone(),
                 gate_authorizer.clone(),
             ));
+            let admin_router = admin_router
+                .merge(api_tokens.clone().router(gate_authorizer.clone()))
+                .merge(rmail::dmarc_report::admin_router(gate_authorizer.clone()))
+                .merge(activesync.clone().admin_router(gate_authorizer.clone()))
+                .merge(greylist.clone().router(gate_authorizer.clone()))
+                .merge(url_policy.clone().router(gate_authorizer.clone()))
+                .merge(
+                    std::env::var_os("BACKUP_DIR")
+                        .and_then(|dir| {
+                            rmail::backup_web::BackupWeb::new(
+                                layout.root.clone(),
+                                dir.into(),
+                                gate_authorizer.clone(),
+                            )
+                        })
+                        .map(|backups| std::sync::Arc::new(backups).router())
+                        .unwrap_or_default(),
+                )
+                .merge(
+                    std::sync::Arc::new(rmail::relay_admin::RelayAdmin::new(
+                        pool.clone(),
+                        smtp_routes.clone(),
+                        gate_authorizer.clone(),
+                    ))
+                    .router(),
+                );
             let admin_router = rmail::admin_api::with_auth(admin_router, gate_authorizer);
             router = router.merge(rmail::admin_api::with_guard(admin_router, guard));
         }
@@ -1003,6 +1082,7 @@ async fn serve() -> Result<(), String> {
         let outbound =
             rmail::queue_service::QueueService::from_env(&layout.queue, &config.mail_hostname)
                 .map_err(|_| "invalid outbound queue configuration".to_string())?;
+        let outbound = outbound.map(|service| service.with_smtp_routes(smtp_routes.clone()));
         let queue = match (outbound, local_route.clone()) {
             (Some(service), Some(route)) => Some(service.with_local(route)),
             (Some(service), None) => Some(service),
@@ -1048,6 +1128,8 @@ async fn serve() -> Result<(), String> {
                         )?,
                         stats: Some(stats_recorder.clone()),
                         trace: Some(tracer.clone()),
+                        greylist: Some(greylist.clone()),
+                        urls: Some(url_policy.clone()),
                     }
                     .sink_factory(config.mail_hostname.clone()),
                     rmail::connection_diagnostics::Service::Smtp,
@@ -1073,6 +1155,7 @@ async fn serve() -> Result<(), String> {
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());
+                activesync.enable_sending(submit.clone());
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;

@@ -67,11 +67,22 @@ impl std::fmt::Debug for AdminRecord {
 pub type LookupFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<AdminRecord>, ()>> + Send + 'a>>;
 pub type RecordFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+/// The account's TOTP secret (base32), `None` when two-factor is off.
+pub type TotpFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<String>, ()>> + Send + 'a>>;
+pub type SetTotpFuture<'a> = Pin<Box<dyn Future<Output = Result<bool, ()>> + Send + 'a>>;
 
 /// Admin account seam. `username` is already validated and lower-cased.
 pub trait AdminUserLookup: Send + Sync {
     fn lookup(&self, username: &str) -> LookupFuture<'_>;
     fn record_login(&self, id: i64) -> RecordFuture<'_>;
+    /// Two-factor secret of `username` (default: two-factor unsupported).
+    fn totp(&self, _username: &str) -> TotpFuture<'_> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Store (`Some`) or clear (`None`) the two-factor secret.
+    fn set_totp(&self, _username: &str, _secret: Option<String>) -> SetTotpFuture<'_> {
+        Box::pin(async { Err(()) })
+    }
 }
 
 /// The verified account a session is bound to.
@@ -140,6 +151,8 @@ pub enum SessionError {
     StoreFull,
     Unauthorized,
     Verifier,
+    /// Password right; the account needs its authenticator code too.
+    CodeRequired,
 }
 
 impl std::fmt::Display for SessionError {
@@ -153,6 +166,7 @@ impl std::fmt::Display for SessionError {
             Self::StoreFull => "admin session store is full",
             Self::Unauthorized => "admin session is missing or expired",
             Self::Verifier => "admin login verifier is unavailable",
+            Self::CodeRequired => "enter the code from your authenticator app",
         })
     }
 }
@@ -202,6 +216,21 @@ impl SessionStore {
         now_ms: u64,
         client: Option<std::net::IpAddr>,
     ) -> Result<(String, Role, u64), SessionError> {
+        self.login_with_code(lookup, username, password, None, now_ms, client)
+            .await
+    }
+
+    /// [`Self::login`] plus the authenticator code for accounts with
+    /// two-factor sign-in.
+    pub async fn login_with_code(
+        &self,
+        lookup: &dyn AdminUserLookup,
+        username: &str,
+        password: &[u8],
+        code: Option<&str>,
+        now_ms: u64,
+        client: Option<std::net::IpAddr>,
+    ) -> Result<(String, Role, u64), SessionError> {
         let username = normalize_username(username).ok_or(SessionError::InvalidUsername)?;
         if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
             return Err(SessionError::InvalidPassword);
@@ -230,6 +259,26 @@ impl SessionStore {
         };
         match verify_admin(lookup, &username, password).await {
             Ok(Some(identity)) => {
+                match lookup.totp(&username).await {
+                    Ok(None) => {}
+                    Ok(Some(secret)) => {
+                        let now = now_ms / 1000;
+                        match code {
+                            // The password was right: asking for the code is
+                            // not a failed attempt.
+                            None => {
+                                release();
+                                return Err(SessionError::CodeRequired);
+                            }
+                            Some(code) if crate::totp::verify(&secret, code, now) => {}
+                            Some(_) => return Err(SessionError::InvalidCredentials),
+                        }
+                    }
+                    Err(()) => {
+                        release();
+                        return Err(SessionError::Verifier);
+                    }
+                }
                 self.clear_failures(&user_key);
                 if let Some(ip_key) = &ip_key {
                     self.release_attempt(ip_key);
@@ -537,6 +586,10 @@ impl SessionWebState {
             .route("/api/v1/admin/session", post(login))
             .route("/api/v1/admin/session", get(whoami))
             .route("/api/v1/admin/session", delete(logout))
+            .route(
+                "/api/v1/admin/session/totp",
+                get(totp_status).post(totp_enable).delete(totp_disable),
+            )
             .layer(DefaultBodyLimit::max(16 * 1024))
             .with_state(self)
     }
@@ -547,6 +600,9 @@ impl SessionWebState {
 struct LoginRequest {
     username: String,
     password: String,
+    /// Authenticator code, for accounts with two-factor sign-in.
+    #[serde(default)]
+    code: Option<String>,
 }
 
 async fn login(
@@ -558,10 +614,11 @@ async fn login(
     let password = zeroize::Zeroizing::new(request.password);
     match state
         .store
-        .login(
+        .login_with_code(
             state.lookup.as_ref(),
             &request.username,
             password.as_bytes(),
+            request.code.as_deref(),
             now,
             client.map(|axum::extract::Extension(addr)| addr.0),
         )
@@ -598,6 +655,101 @@ async fn logout(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -
     }
 }
 
+/// The signed-in admin account's username (sessions only, not machine tokens).
+async fn session_user(
+    state: &SessionWebState,
+    headers: &HeaderMap,
+) -> Result<String, SessionError> {
+    match state
+        .store
+        .recheck(state.lookup.as_ref(), headers, unix_ms())
+        .await
+    {
+        Ok((_, Some(username))) => Ok(username),
+        Ok((_, None)) => Err(SessionError::Unauthorized),
+        Err(error) => Err(error),
+    }
+}
+
+async fn totp_status(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -> Response {
+    let username = match session_user(&state, &headers).await {
+        Ok(username) => username,
+        Err(error) => return error_response(error),
+    };
+    match state.lookup.totp(&username).await {
+        Ok(secret) => Json(json!({ "enabled": secret.is_some() })).into_response(),
+        Err(()) => error_response(SessionError::Verifier),
+    }
+}
+
+#[derive(Deserialize)]
+struct TotpRequest {
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Without a body secret: a new secret to scan. With secret + code: turn
+/// two-factor sign-in on once the authenticator app produces a valid code.
+async fn totp_enable(
+    State(state): State<Arc<SessionWebState>>,
+    headers: HeaderMap,
+    Json(request): Json<TotpRequest>,
+) -> Response {
+    let username = match session_user(&state, &headers).await {
+        Ok(username) => username,
+        Err(error) => return error_response(error),
+    };
+    let Some(secret) = request.secret else {
+        let Some(secret) = crate::totp::generate_secret() else {
+            return error_response(SessionError::Verifier);
+        };
+        let uri = crate::totp::otpauth_uri("Rmail", &username, &secret);
+        return Json(json!({ "secret": secret, "uri": uri })).into_response();
+    };
+    let code = request.code.unwrap_or_default();
+    if !crate::totp::verify(&secret, &code, unix_ms() / 1000) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "the code does not match; check the time on your phone" })),
+        )
+            .into_response();
+    }
+    match state.lookup.set_totp(&username, Some(secret)).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        _ => error_response(SessionError::Verifier),
+    }
+}
+
+/// Turn two-factor sign-in off; needs a current code.
+async fn totp_disable(
+    State(state): State<Arc<SessionWebState>>,
+    headers: HeaderMap,
+    Json(request): Json<TotpRequest>,
+) -> Response {
+    let username = match session_user(&state, &headers).await {
+        Ok(username) => username,
+        Err(error) => return error_response(error),
+    };
+    let secret = match state.lookup.totp(&username).await {
+        Ok(Some(secret)) => secret,
+        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+        Err(()) => return error_response(SessionError::Verifier),
+    };
+    if !crate::totp::verify(
+        &secret,
+        request.code.as_deref().unwrap_or(""),
+        unix_ms() / 1000,
+    ) {
+        return error_response(SessionError::InvalidCredentials);
+    }
+    match state.lookup.set_totp(&username, None).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        _ => error_response(SessionError::Verifier),
+    }
+}
+
 fn error_response(error: SessionError) -> Response {
     let status = match error {
         SessionError::InvalidLimits
@@ -608,9 +760,15 @@ fn error_response(error: SessionError) -> Response {
         SessionError::StoreFull => StatusCode::SERVICE_UNAVAILABLE,
         SessionError::Unauthorized => StatusCode::UNAUTHORIZED,
         SessionError::Verifier => StatusCode::SERVICE_UNAVAILABLE,
+        SessionError::CodeRequired => StatusCode::UNAUTHORIZED,
     };
     let message = error.to_string();
-    (status, Json(json!({"error": message}))).into_response()
+    let code_required = error == SessionError::CodeRequired;
+    (
+        status,
+        Json(json!({"error": message, "code_required": code_required})),
+    )
+        .into_response()
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -690,6 +848,7 @@ mod tests {
         lookups: AtomicUsize,
         logins: Mutex<Vec<i64>>,
         fail: std::sync::atomic::AtomicBool,
+        totp: Mutex<Option<String>>,
     }
 
     impl Fake {
@@ -699,6 +858,7 @@ mod tests {
                 lookups: AtomicUsize::new(0),
                 logins: Mutex::new(Vec::new()),
                 fail: std::sync::atomic::AtomicBool::new(false),
+                totp: Mutex::new(None),
             });
             fake.put(ADMIN, 1, PASSWORD, false);
             fake
@@ -732,6 +892,60 @@ mod tests {
             self.logins.lock().unwrap().push(id);
             Box::pin(async {})
         }
+
+        fn totp(&self, _username: &str) -> TotpFuture<'_> {
+            let secret = self.totp.lock().unwrap().clone();
+            Box::pin(async move { Ok(secret) })
+        }
+    }
+
+    #[tokio::test]
+    async fn two_factor_accounts_need_the_current_code() {
+        let (store, lookup) = store(SessionLimits::default());
+        // RFC 6238 test secret; at t=59 s the code is 287082.
+        *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        assert_eq!(
+            store
+                .login(lookup.as_ref(), ADMIN, PASSWORD, 59_000, None)
+                .await
+                .unwrap_err(),
+            SessionError::CodeRequired
+        );
+        assert_eq!(
+            store
+                .login_with_code(
+                    lookup.as_ref(),
+                    ADMIN,
+                    PASSWORD,
+                    Some("000000"),
+                    59_000,
+                    None
+                )
+                .await
+                .unwrap_err(),
+            SessionError::InvalidCredentials
+        );
+        assert!(
+            store
+                .login_with_code(
+                    lookup.as_ref(),
+                    ADMIN,
+                    PASSWORD,
+                    Some("287082"),
+                    59_000,
+                    None
+                )
+                .await
+                .is_ok()
+        );
+        // A wrong password never reveals whether a code is needed.
+        assert_eq!(
+            store
+                .login(lookup.as_ref(), ADMIN, b"wrong", 59_000, None)
+                .await
+                .unwrap_err(),
+            SessionError::InvalidCredentials
+        );
     }
 
     fn store(limits: SessionLimits) -> (Arc<SessionStore>, Arc<Fake>) {

@@ -265,6 +265,36 @@ async fn implicit_target(
 
 /// Resolve A then AAAA. Returns the bounded usable addresses and whether any
 /// address was dropped because it points back to this host.
+/// Plan for a relay route ("smarthost"): the relay host replaces the
+/// domain's MX targets. An IP literal is used as given; an unresolvable relay
+/// leaves no targets, so delivery defers instead of failing.
+pub async fn relay_plan(
+    domain: &str,
+    relay_host: &str,
+    resolver: &dyn DnsResolver,
+    limits: OutboundLimits,
+) -> DomainPlan {
+    let host = relay_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let addresses = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => resolve_addresses(resolver, &host, limits).await.0,
+    };
+    DomainPlan {
+        domain: domain.to_owned(),
+        targets: if addresses.is_empty() {
+            Vec::new()
+        } else {
+            vec![OutboundTarget {
+                host,
+                preference: 0,
+                implicit: false,
+                addresses,
+            }]
+        },
+        failure: None,
+    }
+}
+
 async fn resolve_addresses(
     resolver: &dyn DnsResolver,
     host: &str,

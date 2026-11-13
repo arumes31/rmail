@@ -93,6 +93,48 @@ impl SpamThresholds {
 pub struct SpamSettings {
     pool: PgPool,
     cache: Mutex<(Option<Instant>, SpamThresholds)>,
+    /// Per recipient domain overrides (`server_settings` key below).
+    overrides: Mutex<(
+        Option<Instant>,
+        std::collections::HashMap<String, SpamThresholds>,
+    )>,
+}
+
+/// `rmail.server_settings` key of the per-domain overrides.
+pub const DOMAIN_OVERRIDES_KEY: &str = "spam-domain-overrides";
+
+/// The strictest of two tier sets (each score the lower one).
+fn strictest(a: SpamThresholds, b: SpamThresholds) -> SpamThresholds {
+    SpamThresholds {
+        tag_score: a.tag_score.min(b.tag_score),
+        junk_score: a.junk_score.min(b.junk_score),
+        quarantine_score: match (a.quarantine_score, b.quarantine_score) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        },
+        reject_score: a.reject_score.min(b.reject_score),
+    }
+}
+
+/// Tiers for a message to `recipients`: each recipient domain's override or
+/// `base`, combined so the strictest score of every tier applies.
+pub fn tiers_for(
+    base: SpamThresholds,
+    overrides: &std::collections::HashMap<String, SpamThresholds>,
+    recipients: &[&str],
+) -> SpamThresholds {
+    let mut result: Option<SpamThresholds> = None;
+    for recipient in recipients {
+        let domain = recipient
+            .rsplit_once('@')
+            .map(|(_, d)| d.trim_end_matches('>').to_ascii_lowercase())
+            .unwrap_or_default();
+        let tiers = overrides.get(&domain).copied().unwrap_or(base);
+        result = Some(result.map_or(tiers, |r| strictest(r, tiers)));
+    }
+    let result = result.unwrap_or(base);
+    // Mixing domains can break the ordering; fall back to the base tiers.
+    if result.is_valid() { result } else { base }
 }
 
 impl SpamSettings {
@@ -100,7 +142,44 @@ impl SpamSettings {
         Arc::new(Self {
             pool,
             cache: Mutex::new((None, SpamThresholds::default())),
+            overrides: Mutex::new((None, std::collections::HashMap::new())),
         })
+    }
+
+    /// Per-domain overrides (cached like the base tiers).
+    pub async fn overrides(&self) -> std::collections::HashMap<String, SpamThresholds> {
+        if let Ok(cache) = self.overrides.lock()
+            && let (Some(at), map) = &*cache
+            && at.elapsed() < CACHE_TTL
+        {
+            return map.clone();
+        }
+        let loaded: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
+                .bind(DOMAIN_OVERRIDES_KEY)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten();
+        let map: std::collections::HashMap<String, SpamThresholds> = loaded
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        let map: std::collections::HashMap<String, SpamThresholds> =
+            map.into_iter().filter(|(_, t)| t.is_valid()).collect();
+        if let Ok(mut cache) = self.overrides.lock() {
+            *cache = (Some(Instant::now()), map.clone());
+        }
+        map
+    }
+
+    /// Tiers for a message to `recipients` (base tiers plus overrides).
+    pub async fn for_recipients(&self, recipients: &[&str]) -> SpamThresholds {
+        let base = self.current().await;
+        let overrides = self.overrides().await;
+        if overrides.is_empty() {
+            return base;
+        }
+        tiers_for(base, &overrides, recipients)
     }
 
     pub async fn current(&self) -> SpamThresholds {
@@ -124,6 +203,9 @@ impl SpamSettings {
     /// Drop the cache after an admin change.
     pub fn invalidate(&self) {
         if let Ok(mut cache) = self.cache.lock() {
+            cache.0 = None;
+        }
+        if let Ok(mut cache) = self.overrides.lock() {
             cache.0 = None;
         }
     }
@@ -204,6 +286,25 @@ pub fn is_junk(message: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn domain_overrides_apply_and_mixed_domains_take_the_strictest() {
+        let base = SpamThresholds::default();
+        let lax = SpamThresholds {
+            tag_score: 8.0,
+            junk_score: 12.0,
+            quarantine_score: None,
+            reject_score: 30.0,
+        };
+        let overrides = std::collections::HashMap::from([("lax.example".to_owned(), lax)]);
+        assert_eq!(tiers_for(base, &overrides, &["a@lax.example"]), lax);
+        assert_eq!(tiers_for(base, &overrides, &["a@other.example"]), base);
+        let mixed = tiers_for(base, &overrides, &["a@lax.example", "<b@Other.Example>"]);
+        assert_eq!(mixed.reject_score, base.reject_score.min(lax.reject_score));
+        assert_eq!(mixed.tag_score, base.tag_score.min(lax.tag_score));
+        assert!(mixed.is_valid());
+        assert_eq!(tiers_for(base, &overrides, &[]), base);
+    }
 
     #[test]
     fn tiers_tag_junk_and_reject() {

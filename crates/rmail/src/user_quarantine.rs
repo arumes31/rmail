@@ -131,7 +131,7 @@ impl UserQuarantineState {
     }
 
     /// The authenticator that issued the session grants.
-    pub(crate) fn authenticator(&self) -> &SmtpAuthenticator {
+    pub fn authenticator(&self) -> &SmtpAuthenticator {
         &self.auth
     }
 }

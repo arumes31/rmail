@@ -398,7 +398,7 @@ impl ContentFilter {
         };
         use crate::rspamd::RspamdPolicy;
         let thresholds = match &self.settings {
-            Some(settings) => settings.current().await,
+            Some(settings) => settings.for_recipients(recipients).await,
             None => crate::spam_policy::SpamThresholds::default(),
         };
         match result.effective_policy() {
@@ -518,6 +518,8 @@ pub struct MxSink {
     trace: Option<crate::message_trace::Tracer>,
     /// What the last accepted message became, for the trace.
     outcome: &'static str,
+    greylist: Option<Arc<crate::greylist::Greylist>>,
+    urls: Option<Arc<crate::url_policy::UrlPolicy>>,
 }
 
 impl MxSink {
@@ -528,6 +530,16 @@ impl MxSink {
 
     pub fn with_trace(mut self, trace: Option<crate::message_trace::Tracer>) -> Self {
         self.trace = trace;
+        self
+    }
+
+    pub fn with_greylist(mut self, greylist: Option<Arc<crate::greylist::Greylist>>) -> Self {
+        self.greylist = greylist;
+        self
+    }
+
+    pub fn with_url_policy(mut self, urls: Option<Arc<crate::url_policy::UrlPolicy>>) -> Self {
+        self.urls = urls;
         self
     }
 
@@ -607,6 +619,8 @@ impl MxSink {
             stats: None,
             trace: None,
             outcome: "received",
+            greylist: None,
+            urls: None,
         }
     }
 }
@@ -780,6 +794,20 @@ impl RecipientSink for MxSink {
         self.checked.clone().flatten()
     }
 
+    fn check_data(&mut self, recipients: &[String]) -> Option<Failure> {
+        // Allow-listed senders skip greylisting.
+        if self.allowed {
+            return None;
+        }
+        let (greylist, ip) = (self.greylist.as_ref()?, self.client.0?);
+        let wait = greylist.check(ip, self.sender.as_deref().unwrap_or(""), recipients)?;
+        Some(Failure::new(
+            451,
+            "4.7.1",
+            format!("Greylisted, please try again in {wait} seconds"),
+        ))
+    }
+
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
         self.outcome = "received";
         let result = self.accept_inner(recipients, message);
@@ -833,6 +861,24 @@ impl MxSink {
                         self.karma(crate::connection_checks::KARMA_REJECTED);
                     }
                     return DeliveryResult::Failed(failure);
+                }
+            }
+        }
+        // Admin URL block list.
+        let mut linked;
+        if let Some((action, domain)) = self.urls.as_ref().and_then(|u| u.verdict(message)) {
+            match action {
+                crate::url_policy::UrlAction::Reject => {
+                    return DeliveryResult::Failed(Failure::new(
+                        554,
+                        "5.7.1",
+                        format!("Message links to a blocked site ({domain})"),
+                    ));
+                }
+                crate::url_policy::UrlAction::Junk => {
+                    linked = format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER).into_bytes();
+                    linked.extend_from_slice(message);
+                    message = &linked;
                 }
             }
         }
@@ -894,6 +940,8 @@ pub struct MxServices {
     pub srs: Option<SrsRewriter>,
     pub stats: Option<crate::stats::StatsRecorder>,
     pub trace: Option<crate::message_trace::Tracer>,
+    pub greylist: Option<Arc<crate::greylist::Greylist>>,
+    pub urls: Option<Arc<crate::url_policy::UrlPolicy>>,
 }
 
 impl MxServices {
@@ -916,6 +964,8 @@ impl MxServices {
             .with_rules(self.rules.clone())
             .with_stats(self.stats.clone())
             .with_trace(self.trace.clone())
+            .with_greylist(self.greylist.clone())
+            .with_url_policy(self.urls.clone())
         }
     }
 }
@@ -1332,6 +1382,8 @@ mod tests {
                 srs: None,
                 stats: None,
                 trace: None,
+                greylist: None,
+                urls: None,
             }
             .sink_factory("mx.test".into()),
             crate::connection_diagnostics::Service::Smtp,

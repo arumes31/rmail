@@ -45,7 +45,11 @@ impl SpamAdminState {
         Router::new()
             .route("/api/v1/admin/antispam", get(show).put(update))
             .route("/api/v1/admin/antispam/scanners", get(scanners))
-            .layer(axum::extract::DefaultBodyLimit::max(4096))
+            .route(
+                "/api/v1/admin/antispam/domains",
+                get(show_domains).put(update_domains),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
             .with_state(self)
     }
 }
@@ -60,6 +64,62 @@ async fn show(State(state): State<Arc<SpamAdminState>>, headers: HeaderMap) -> R
     }
     match crate::spam_policy::load(state.settings.pool()).await {
         Ok(thresholds) => Json(thresholds).into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),
+    }
+}
+
+/// Per-domain score tiers: `{"example.com": {tag_score, junk_score,
+/// quarantine_score, reject_score}}`; domains left out use the base tiers.
+async fn show_domains(State(state): State<Arc<SpamAdminState>>, headers: HeaderMap) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    state.settings.invalidate();
+    Json(json!({ "domains": state.settings.overrides().await })).into_response()
+}
+
+async fn update_domains(
+    State(state): State<Arc<SpamAdminState>>,
+    headers: HeaderMap,
+    Json(request): Json<std::collections::HashMap<String, crate::spam_policy::SpamThresholds>>,
+) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if request.len() > 500 {
+        return reply(StatusCode::BAD_REQUEST, "too many domains");
+    }
+    let mut domains = std::collections::HashMap::new();
+    for (domain, tiers) in request {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let domain_ok = !domain.is_empty()
+            && domain.len() <= 253
+            && domain.contains('.')
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if !domain_ok || !tiers.is_valid() {
+            return reply(StatusCode::BAD_REQUEST, "invalid domain or score tiers");
+        }
+        domains.insert(domain, tiers);
+    }
+    let Ok(value) = serde_json::to_value(&domains) else {
+        return reply(StatusCode::BAD_REQUEST, "invalid score tiers");
+    };
+    let saved = sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
+            revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(crate::spam_policy::DOMAIN_OVERRIDES_KEY)
+    .bind(value)
+    .execute(state.settings.pool())
+    .await;
+    match saved {
+        Ok(_) => {
+            state.settings.invalidate();
+            Json(json!({ "domains": domains })).into_response()
+        }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),
     }
 }

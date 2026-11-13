@@ -13,6 +13,12 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 
 pub const MAX_RECORDS: usize = 1_024;
+/// Failed logins from one address within `BLOCK_WINDOW_SECS` that block it
+/// for `BLOCK_SECS` (fail2ban-like; loopback is never blocked).
+pub const BLOCK_AFTER: u32 = 10;
+pub const BLOCK_WINDOW_SECS: u64 = 600;
+pub const BLOCK_SECS: u64 = 3_600;
+const MAX_TRACKED: usize = 10_000;
 pub const MAX_USERNAME_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +90,10 @@ pub struct LoginAuditor {
     records: Mutex<VecDeque<String>>,
     counters: Mutex<LoginCounters>,
     capacity: usize,
+    /// Address -> (failures, first failure of the window).
+    failures: Mutex<std::collections::HashMap<IpAddr, (u32, u64)>>,
+    /// Address -> blocked until (Unix seconds).
+    blocked: Mutex<std::collections::HashMap<IpAddr, u64>>,
 }
 
 impl Default for LoginAuditor {
@@ -99,7 +109,89 @@ impl LoginAuditor {
             records: Mutex::new(VecDeque::with_capacity(capacity.min(MAX_RECORDS))),
             counters: Mutex::new(LoginCounters::default()),
             capacity,
+            failures: Mutex::default(),
+            blocked: Mutex::default(),
         }
+    }
+
+    fn track(&self, outcome: LoginOutcome, peer: IpAddr, now: u64) {
+        if peer.is_loopback() {
+            return;
+        }
+        let Ok(mut failures) = self.failures.lock() else {
+            return;
+        };
+        match outcome {
+            LoginOutcome::Success => {
+                failures.remove(&peer);
+            }
+            LoginOutcome::Unavailable => {}
+            LoginOutcome::Failure => {
+                if failures.len() >= MAX_TRACKED {
+                    failures.retain(|_, (_, start)| now.saturating_sub(*start) < BLOCK_WINDOW_SECS);
+                    if failures.len() >= MAX_TRACKED {
+                        failures.clear();
+                    }
+                }
+                let entry = failures.entry(peer).or_insert((0, now));
+                if now.saturating_sub(entry.1) >= BLOCK_WINDOW_SECS {
+                    *entry = (0, now);
+                }
+                entry.0 += 1;
+                if entry.0 >= BLOCK_AFTER {
+                    failures.remove(&peer);
+                    if let Ok(mut blocked) = self.blocked.lock() {
+                        if blocked.len() >= MAX_TRACKED {
+                            blocked.retain(|_, until| *until > now);
+                        }
+                        if blocked.len() < MAX_TRACKED {
+                            blocked.insert(peer, now + BLOCK_SECS);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether connections from `peer` are refused right now.
+    pub fn is_blocked(&self, peer: IpAddr) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.is_blocked_at(peer, now)
+    }
+
+    fn is_blocked_at(&self, peer: IpAddr, now: u64) -> bool {
+        self.blocked
+            .lock()
+            .is_ok_and(|blocked| blocked.get(&peer).is_some_and(|until| *until > now))
+    }
+
+    /// Blocked addresses with their end time, soonest first.
+    pub fn blocked(&self) -> Vec<(IpAddr, u64)> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut list: Vec<(IpAddr, u64)> = self
+            .blocked
+            .lock()
+            .map(|blocked| {
+                blocked
+                    .iter()
+                    .filter(|(_, u)| **u > now)
+                    .map(|(ip, u)| (*ip, *u))
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort_by_key(|(_, until)| *until);
+        list
+    }
+
+    /// Lift a block; true when the address was blocked.
+    pub fn unblock(&self, peer: IpAddr) -> bool {
+        self.blocked
+            .lock()
+            .is_ok_and(|mut blocked| blocked.remove(&peer).is_some())
     }
 
     /// Record one decision and return the rendered line (also retained).
@@ -128,6 +220,7 @@ impl LoginAuditor {
         if let Ok(mut counters) = self.counters.lock() {
             counters.increment(service, outcome);
         }
+        self.track(outcome, peer, now_unix);
         if let Ok(mut records) = self.records.lock() {
             if records.len() == self.capacity {
                 records.pop_front();
@@ -313,29 +406,83 @@ pub fn admin_router(
     authorizer: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
 ) -> axum::Router {
     use axum::response::IntoResponse;
-    axum::Router::new().route(
-        "/api/v1/admin/logins",
-        axum::routing::get(move |headers: axum::http::HeaderMap| {
-            let auditor = auditor.clone();
-            let authorizer = authorizer.clone();
-            async move {
-                if !authorizer.authorize(&headers) {
-                    return (
-                        axum::http::StatusCode::UNAUTHORIZED,
-                        axum::Json(serde_json::json!({ "error": "unauthorized" })),
-                    )
-                        .into_response();
-                }
-                let records: Vec<serde_json::Value> = auditor
-                    .snapshot()
-                    .iter()
-                    .rev()
-                    .map(|line| parse_line(line))
-                    .collect();
-                axum::Json(serde_json::json!({ "records": records })).into_response()
+    let blocked_auditor = auditor.clone();
+    let blocked_authorizer = authorizer.clone();
+    let blocked = axum::routing::get({
+        let auditor = blocked_auditor.clone();
+        let authorizer = blocked_authorizer.clone();
+        move |headers: axum::http::HeaderMap| async move {
+            if !authorizer.authorize(&headers) {
+                return unauthorized();
             }
-        }),
+            let list: Vec<serde_json::Value> = auditor
+                .blocked()
+                .into_iter()
+                .map(|(ip, until)| serde_json::json!({ "ip": ip.to_string(), "until": until }))
+                .collect();
+            axum::Json(serde_json::json!({ "blocked": list })).into_response()
+        }
+    })
+    .delete(
+        move |headers: axum::http::HeaderMap,
+              axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >| async move {
+            if !blocked_authorizer.authorize(&headers) {
+                return unauthorized();
+            }
+            let Some(ip) = query.get("ip").and_then(|ip| ip.parse::<IpAddr>().ok()) else {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({ "error": "give an IP address" })),
+                )
+                    .into_response();
+            };
+            if blocked_auditor.unblock(ip) {
+                axum::http::StatusCode::NO_CONTENT.into_response()
+            } else {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({ "error": "that address is not blocked" })),
+                )
+                    .into_response()
+            }
+        },
+    );
+    axum::Router::new()
+        .route("/api/v1/admin/logins/blocked", blocked)
+        .route(
+            "/api/v1/admin/logins",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let auditor = auditor.clone();
+                let authorizer = authorizer.clone();
+                async move {
+                    if !authorizer.authorize(&headers) {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({ "error": "unauthorized" })),
+                        )
+                            .into_response();
+                    }
+                    let records: Vec<serde_json::Value> = auditor
+                        .snapshot()
+                        .iter()
+                        .rev()
+                        .map(|line| parse_line(line))
+                        .collect();
+                    axum::Json(serde_json::json!({ "records": records })).into_response()
+                }
+            }),
+        )
+}
+
+fn unauthorized() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({ "error": "unauthorized" })),
     )
+        .into_response()
 }
 
 /// `imap login failure user=x peer=1.2.3.4 tls=yes at=170...` as JSON.
@@ -356,6 +503,71 @@ fn parse_line(line: &str) -> serde_json::Value {
 #[cfg(test)]
 mod admin_tests {
     use super::*;
+
+    #[test]
+    fn repeated_failures_block_an_address_for_an_hour() {
+        let auditor = LoginAuditor::default();
+        let peer: IpAddr = "198.51.100.7".parse().unwrap();
+        let now = 1_000_000;
+        for i in 0..BLOCK_AFTER - 1 {
+            auditor.record(
+                LoginService::Imap,
+                LoginOutcome::Failure,
+                "x",
+                peer,
+                true,
+                now + u64::from(i),
+            );
+        }
+        assert!(!auditor.is_blocked_at(peer, now + 20));
+        // A success resets the count.
+        auditor.record(
+            LoginService::Imap,
+            LoginOutcome::Success,
+            "x",
+            peer,
+            true,
+            now + 20,
+        );
+        for i in 0..BLOCK_AFTER {
+            auditor.record(
+                LoginService::Pop3,
+                LoginOutcome::Failure,
+                "x",
+                peer,
+                true,
+                now + 30 + u64::from(i),
+            );
+        }
+        assert!(auditor.is_blocked_at(peer, now + 100));
+        assert!(!auditor.is_blocked_at(peer, now + 100 + BLOCK_SECS));
+        assert!(auditor.unblock(peer));
+        assert!(!auditor.is_blocked_at(peer, now + 100));
+        // Failures spread beyond the window never block; loopback never does.
+        for i in 0..BLOCK_AFTER {
+            auditor.record(
+                LoginService::Imap,
+                LoginOutcome::Failure,
+                "x",
+                peer,
+                true,
+                now + 10_000 + u64::from(i) * BLOCK_WINDOW_SECS,
+            );
+        }
+        assert!(!auditor.is_blocked_at(peer, now + 20_000));
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..BLOCK_AFTER * 2 {
+            auditor.record(
+                LoginService::Imap,
+                LoginOutcome::Failure,
+                "x",
+                local,
+                false,
+                now,
+            );
+        }
+        assert!(!auditor.is_blocked_at(local, now));
+    }
 
     #[test]
     fn lines_parse_into_fields() {

@@ -182,6 +182,8 @@ pub struct SmtpClient {
     limits: SmtpClientLimits,
     pool: Option<Arc<Mutex<ConnectionPool>>>,
     pool_policy: PoolPolicy,
+    /// Relay routes ("smarthosts"), shared with the admin API.
+    routes: Arc<std::sync::RwLock<crate::smtp_routes::SmtpRoutes>>,
 }
 
 impl std::fmt::Debug for SmtpClient {
@@ -218,7 +220,17 @@ impl SmtpClient {
             limits,
             pool: None,
             pool_policy: PoolPolicy::default(),
+            routes: Arc::default(),
         })
+    }
+
+    /// Use `routes` (edited by the admin API) to pick relay hosts.
+    pub fn set_routes(&mut self, routes: Arc<std::sync::RwLock<crate::smtp_routes::SmtpRoutes>>) {
+        self.routes = routes;
+    }
+
+    fn route_for(&self, domain: &str) -> Option<crate::smtp_routes::SmtpRoute> {
+        self.routes.read().ok()?.route_for_domain(domain).cloned()
     }
 
     /// Enable bounded idle-connection reuse.
@@ -262,6 +274,33 @@ impl SmtpClient {
         recipients: &[String],
         message: &[u8],
     ) -> DomainDelivery {
+        self.deliver_domain_via(
+            plan,
+            tls,
+            cleartext_fallback,
+            sender,
+            recipients,
+            message,
+            self.limits.port,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::deliver_domain`] on `port`, signing in with `auth` after
+    /// STARTTLS (relay routes).
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_domain_via(
+        &self,
+        plan: &DomainPlan,
+        tls: TlsPolicy,
+        cleartext_fallback: bool,
+        sender: &str,
+        recipients: &[String],
+        message: &[u8],
+        port: u16,
+        auth: Option<&crate::smtp_routes::SmtpAuth>,
+    ) -> DomainDelivery {
         if recipients.is_empty() {
             return DomainDelivery {
                 target: None,
@@ -304,7 +343,7 @@ impl SmtpClient {
         let mut last_reason = "4.4.1 no reachable target".to_owned();
         for target in &plan.targets[..usable] {
             for address in &target.addresses {
-                let key = self.pool_key(&target.host, tls, cleartext_fallback);
+                let key = self.pool_key(&target.host, port, auth, tls, cleartext_fallback);
                 if let Some(pool) = &self.pool {
                     let taken = pool
                         .lock()
@@ -336,15 +375,22 @@ impl SmtpClient {
                         }
                     }
                 }
-                match self
+                let connected = match self
                     .connect(
                         &target.host,
-                        SocketAddr::new(*address, self.limits.port),
+                        SocketAddr::new(*address, port),
                         tls,
                         cleartext_fallback,
                     )
                     .await
                 {
+                    Ok(mut stream) => match auth {
+                        Some(auth) => self.authenticate(&mut *stream, auth).await.map(|()| stream),
+                        None => Ok(stream),
+                    },
+                    Err(failure) => Err(failure),
+                };
+                match connected {
                     Ok(mut stream) => match self
                         .transaction(&mut *stream, sender, recipients, message)
                         .await
@@ -382,7 +428,14 @@ impl SmtpClient {
         }
     }
 
-    fn pool_key(&self, host: &str, tls: TlsPolicy, cleartext_fallback: bool) -> String {
+    fn pool_key(
+        &self,
+        host: &str,
+        port: u16,
+        auth: Option<&crate::smtp_routes::SmtpAuth>,
+        tls: TlsPolicy,
+        cleartext_fallback: bool,
+    ) -> String {
         // A cleartext-fallback session must never serve a recipient whose TLS
         // retries are not used up yet.
         let mode = match tls {
@@ -391,12 +444,9 @@ impl SmtpClient {
             TlsPolicy::Opportunistic => "opportunistic",
             TlsPolicy::Required => "required",
         };
-        format!(
-            "{}:{}:{}",
-            host.to_ascii_lowercase(),
-            self.limits.port,
-            mode
-        )
+        // A signed-in relay session only serves the same account.
+        let user = auth.map_or("", |auth| auth.username.as_str());
+        format!("{}:{port}:{mode}:{user}", host.to_ascii_lowercase())
     }
 
     async fn release(&self, key: String, mut stream: Box<dyn AsyncStream>) {
@@ -536,6 +586,33 @@ impl SmtpClient {
                 .split_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("STARTTLS")),
         })
+    }
+
+    /// AUTH PLAIN on an encrypted relay session (RFC 4954). Refused
+    /// credentials defer the mail so the admin can fix the route.
+    async fn authenticate<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+        &self,
+        stream: &mut S,
+        auth: &crate::smtp_routes::SmtpAuth,
+    ) -> Result<(), SessionFailure> {
+        use base64::Engine as _;
+        let mut plain = Vec::with_capacity(auth.username.len() + auth.password.len() + 2);
+        plain.push(0);
+        plain.extend_from_slice(auth.username.as_bytes());
+        plain.push(0);
+        plain.extend_from_slice(auth.password.as_bytes());
+        let command = format!(
+            "AUTH PLAIN {}\r\n",
+            base64::engine::general_purpose::STANDARD.encode(&plain)
+        );
+        self.send(stream, command.as_bytes()).await?;
+        match self.read_reply(stream).await? {
+            (235, _) => Ok(()),
+            (code, text) => Err(SessionFailure::Retryable(format!(
+                "4.7.0 relay refused the sign-in {code} {}",
+                sanitize(&text)
+            ))),
+        }
     }
 
     async fn transaction<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
@@ -747,6 +824,24 @@ pub async fn deliver_job(
     };
     let mut statuses = Vec::with_capacity(job.recipients.len());
     for domain in &plan.domains {
+        let route = client.route_for(&domain.domain);
+        let relay = match &route {
+            Some(route) => Some(
+                crate::outbound::relay_plan(&domain.domain, route.relay_host(), resolver, limits)
+                    .await,
+            ),
+            None => None,
+        };
+        let (target, port, auth) = match (&route, &relay) {
+            (Some(route), Some(relay)) => (relay, route.port(), route.auth()),
+            _ => (domain, client.limits.port, None),
+        };
+        // Credentials only ever travel encrypted.
+        let tls = if auth.is_some() {
+            TlsPolicy::Required
+        } else {
+            plan.tls
+        };
         // Recipients whose TLS retries are used up travel separately so the
         // others never ride a cleartext fallback session.
         for fallback in [false, true] {
@@ -763,13 +858,15 @@ pub async fn deliver_job(
                 continue;
             }
             let delivery = client
-                .deliver_domain(
-                    domain,
-                    plan.tls,
+                .deliver_domain_via(
+                    target,
+                    tls,
                     fallback,
                     &job.sender,
                     &recipients,
                     &job.payload,
+                    port,
+                    auth,
                 )
                 .await;
             statuses.extend(delivery.statuses);
@@ -1413,6 +1510,64 @@ mod tests {
             statuses[0].status.as_deref(),
             Some("5.4.6 MX loops back to this host")
         );
+    }
+
+    #[tokio::test]
+    async fn relay_routes_send_through_the_relay_and_keep_credentials_encrypted() {
+        let relay = spawn_server(vec!["alice@example.test".into()], 250, false, 1);
+        // The domain's own MX is unreachable; only the relay route delivers.
+        let resolver = FakeResolver::default()
+            .mx("example.test", &[(10, "mx.example.test")])
+            .a("mx.example.test", &["192.0.2.1"]);
+        let job = QueueJob::new(
+            "job",
+            "sender@example.org",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            b"Subject: x\r\n\r\nbody\r\n".to_vec(),
+            0,
+            QueuePolicy::default(),
+        )
+        .unwrap();
+        let mut client = client(1);
+        let routes = crate::smtp_routes::parse_definition(&format!(
+            "example.test:127.0.0.1;{}",
+            relay.address.port()
+        ))
+        .unwrap();
+        client.set_routes(Arc::new(std::sync::RwLock::new(routes)));
+        let statuses = deliver_job(
+            &client,
+            &resolver,
+            &job,
+            OutboundLimits::default(),
+            TlsPolicy::None,
+        )
+        .await;
+        assert_eq!(
+            statuses[0].outcome,
+            RecipientOutcome::Delivered,
+            "{statuses:?}"
+        );
+
+        // A route with credentials never signs in over a cleartext session:
+        // the relay offers no STARTTLS, so the mail waits.
+        let plain = spawn_server(vec!["alice@example.test".into()], 250, false, 1);
+        client.set_routes(Arc::new(std::sync::RwLock::new(
+            crate::smtp_routes::parse_definition(&format!(
+                "example.test:127.0.0.1;{}|user|secret",
+                plain.address.port()
+            ))
+            .unwrap(),
+        )));
+        let statuses = deliver_job(
+            &client,
+            &resolver,
+            &job,
+            OutboundLimits::default(),
+            TlsPolicy::None,
+        )
+        .await;
+        assert_eq!(statuses[0].outcome, RecipientOutcome::Deferred);
     }
 
     #[tokio::test]

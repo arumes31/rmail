@@ -9,6 +9,7 @@
 //! POST /api/v1/user/mail/folders/delete {"name"}             with its messages
 //! GET  /api/v1/user/mail/messages?folder=INBOX&offset=0&limit=50   newest first
 //! GET  /api/v1/user/mail/message?folder=INBOX&uid=7                marks it read
+//! GET  /api/v1/user/mail/search?folder=INBOX&q=invoice              headers + small bodies
 //! GET  /api/v1/user/mail/attachment?folder=INBOX&uid=7&index=1     download
 //! POST /api/v1/user/mail/flags   {"folder","uids":[..],"add":[..],"remove":[..]}
 //! POST /api/v1/user/mail/move    {"folder","uids":[..],"to":"Archive"}
@@ -18,6 +19,9 @@
 //! POST /api/v1/user/mail/draft   same body; saved to Drafts
 //! GET  /api/v1/user/mail/settings  {"vacation":{..},"rules":[..],"custom_script":false}
 //! PUT  /api/v1/user/mail/settings  out-of-office + inbox rules -> the user's Sieve script
+//! GET/PUT /api/v1/user/mail/prefs   {"display_name","signature"}
+//! GET  /api/v1/user/mail/identities  own address + aliases that deliver to it
+//! POST /api/v1/user/password        {"current","new"}
 //! ```
 //! Sending goes through [`crate::submit::SubmitServices::submit_as`] with the
 //! session's authentication grant: the same sender rules, sending limits,
@@ -61,6 +65,8 @@ pub struct WebmailState {
     submit: std::sync::OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
     /// The users' Sieve scripts (`SIEVE_STORE_DIR`); settings need it.
     sieve: Option<Arc<crate::sieve_store::SieveLibrary>>,
+    /// Preferences and password changes.
+    pool: Option<sqlx::PgPool>,
 }
 
 impl WebmailState {
@@ -75,7 +81,14 @@ impl WebmailState {
             learner,
             submit: std::sync::OnceLock::new(),
             sieve: None,
+            pool: None,
         }
+    }
+
+    /// Enable preferences and password changes (PostgreSQL).
+    pub fn with_pool(mut self, pool: sqlx::PgPool) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     /// Enable out-of-office and inbox rules (stored as the user's Sieve script).
@@ -103,6 +116,7 @@ impl WebmailState {
             .route("/api/v1/user/mail/folders/delete", post(delete_folder))
             .route("/api/v1/user/mail/messages", get(messages))
             .route("/api/v1/user/mail/message", get(message))
+            .route("/api/v1/user/mail/search", get(search))
             .route("/api/v1/user/mail/attachment", get(attachment))
             .route("/api/v1/user/mail/flags", post(flags))
             .route("/api/v1/user/mail/move", post(move_messages))
@@ -113,6 +127,9 @@ impl WebmailState {
                 "/api/v1/user/mail/settings",
                 get(get_settings).put(put_settings),
             )
+            .route("/api/v1/user/mail/prefs", get(get_prefs).put(put_prefs))
+            .route("/api/v1/user/mail/identities", get(identities))
+            .route("/api/v1/user/password", post(change_password))
             // Base64 attachments: 25 MiB of files is about 34 MiB of JSON.
             .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024))
             .with_state(self)
@@ -325,6 +342,71 @@ async fn messages(
             .map(summary)
             .collect();
         Ok(Json(json!({ "folder": folder, "total": total, "messages": page })).into_response())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    folder: Option<String>,
+    q: String,
+}
+
+/// Bodies above this size are matched on their headers only.
+const SEARCH_BODY_BYTES: u64 = 256 * 1024;
+const SEARCH_RESULTS: usize = 200;
+
+async fn search(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let needle = query.q.trim().to_lowercase();
+    if needle.is_empty() || needle.len() > 200 {
+        return reply(StatusCode::BAD_REQUEST, "enter what to search for");
+    }
+    let folder = query.folder.unwrap_or_else(|| "INBOX".into());
+    blocking(move || {
+        let snapshot = mailbox
+            .snapshot(&folder)
+            .map_err(mailbox_error)?
+            .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
+        let mut found = Vec::new();
+        for message in snapshot.messages.iter().rev() {
+            let head = String::from_utf8_lossy(&head_of(message)).to_lowercase();
+            let fields = crate::mime::header_fields(head.as_bytes());
+            let decoded: String = ["from", "to", "cc", "subject"]
+                .iter()
+                .filter_map(|name| crate::mime::header(&fields, name))
+                .map(crate::mime::decode_words)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            let mut hit = decoded.contains(&needle);
+            if !hit && message.size <= SEARCH_BODY_BYTES {
+                let mut full = message.clone();
+                if mailbox.load_body(&folder, &mut full).is_ok() {
+                    hit = crate::mime::parts(&full.raw)
+                        .iter()
+                        .filter(|p| !p.attachment && p.media_type.starts_with("text/"))
+                        .any(|p| p.text().to_lowercase().contains(&needle));
+                }
+            }
+            if hit {
+                found.push(summary(message));
+                if found.len() >= SEARCH_RESULTS {
+                    break;
+                }
+            }
+        }
+        Ok(
+            Json(json!({ "folder": folder, "total": found.len(), "messages": found }))
+                .into_response(),
+        )
     })
     .await
 }
@@ -677,6 +759,8 @@ struct SendRequest {
     references: Option<String>,
     #[serde(default)]
     attachments: Vec<Upload>,
+    /// Send as one of the user's identities (default: the mailbox address).
+    from: Option<String>,
 }
 
 const MAX_RECIPIENTS: usize = 100;
@@ -768,7 +852,9 @@ fn compose(
     if recipients.len() > MAX_RECIPIENTS || recipients.iter().any(|a| !valid_address(a)) {
         return Err("check the recipient addresses");
     }
-    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    let domain = from
+        .rsplit_once('@')
+        .map_or("localhost", |(_, d)| d.trim_end_matches('>'));
     let mut head = String::new();
     head.push_str(&format!("From: {from}\r\n"));
     if !request.to.is_empty() {
@@ -845,7 +931,7 @@ Content-Disposition: attachment; filename=\"{0}\"\r\nContent-Transfer-Encoding: 
 }
 
 /// Store a copy in `folder` (created if missing) with `flags` letters.
-fn file_copy(
+pub(crate) fn file_copy(
     mailbox_root: &std::path::Path,
     folder: &str,
     message: &[u8],
@@ -902,14 +988,34 @@ async fn send(
     if request.to.is_empty() && request.cc.is_empty() && request.bcc.is_empty() {
         return reply(StatusCode::BAD_REQUEST, "add at least one recipient");
     }
-    let (message, recipients) = match compose(&address, &request, now_secs()) {
+    // The chosen identity must be the user's; submission re-checks send-as.
+    let mut sender = address.clone();
+    if let (Some(chosen), Some(pool)) = (request.from.as_deref(), &state.pool) {
+        let chosen = chosen.trim().to_ascii_lowercase();
+        if !identity_list(pool, &address).await.contains(&chosen) {
+            return reply(StatusCode::FORBIDDEN, "you cannot send as that address");
+        }
+        sender = chosen;
+    }
+    let from = match &state.pool {
+        Some(pool) => {
+            let name = load_prefs(pool, &address).await.display_name;
+            if name.trim().is_empty() {
+                sender.clone()
+            } else {
+                format!("{} <{sender}>", encode_header(name.trim()))
+            }
+        }
+        None => sender.clone(),
+    };
+    let (message, recipients) = match compose(&from, &request, now_secs()) {
         Ok(built) => built,
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
     let root = state.maildir_root(&address);
     blocking(move || {
         services
-            .submit_as(runtime, grant, &address, &recipients, &message)
+            .submit_as(runtime, grant, &sender, &recipients, &message)
             .map_err(|failure| {
                 let status = if failure.code >= 500 {
                     StatusCode::UNPROCESSABLE_ENTITY
@@ -949,6 +1055,169 @@ async fn draft(
         Ok(Json(json!({ "saved": true })).into_response())
     })
     .await
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+struct Prefs {
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    signature: String,
+}
+
+fn prefs_key(address: &str) -> String {
+    format!("user-prefs:{}", address.to_ascii_lowercase())
+}
+
+async fn load_prefs(pool: &sqlx::PgPool, address: &str) -> Prefs {
+    sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT value FROM rmail.server_settings WHERE key = $1",
+    )
+    .bind(prefs_key(address))
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| serde_json::from_value(v).ok())
+    .unwrap_or_default()
+}
+
+async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = &state.pool else {
+        return Json(Prefs::default()).into_response();
+    };
+    Json(load_prefs(pool, &address).await).into_response()
+}
+
+async fn put_prefs(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(prefs): Json<Prefs>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = &state.pool else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    if prefs.display_name.len() > 120
+        || prefs
+            .display_name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"'))
+        || prefs.signature.len() > 4000
+    {
+        return reply(StatusCode::BAD_REQUEST, "check the name and signature");
+    }
+    let value = serde_json::to_value(&prefs).unwrap_or_default();
+    match sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
+            revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(prefs_key(&address))
+    .bind(value)
+    .execute(pool)
+    .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
+    }
+}
+
+/// The mailbox address plus forward-only aliases (groups) that deliver to it.
+async fn identity_list(pool: &sqlx::PgPool, address: &str) -> Vec<String> {
+    let mut list = vec![address.to_owned()];
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT address, redirect_to FROM rmail.admin_mailbox_list(NULL) WHERE redirect_only",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (alias, targets) in rows {
+        let delivers_here = targets
+            .unwrap_or_default()
+            .split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case(address));
+        if delivers_here && !list.contains(&alias) {
+            list.push(alias);
+        }
+    }
+    list
+}
+
+async fn identities(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let list = match &state.pool {
+        Some(pool) => identity_list(pool, &address).await,
+        None => vec![address],
+    };
+    Json(json!({ "identities": list })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PasswordChange {
+    current: String,
+    new: String,
+}
+
+async fn change_password(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(change): Json<PasswordChange>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = state.pool.clone() else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "password changes are unavailable",
+        );
+    };
+    let current = zeroize::Zeroizing::new(change.current.into_bytes());
+    let new = zeroize::Zeroizing::new(change.new.into_bytes());
+    if let Err(problem) = crate::admin_users::check_new_password(&new) {
+        return reply(StatusCode::BAD_REQUEST, problem);
+    }
+    match state
+        .users
+        .authenticator()
+        .authenticate_grant(&address, &current)
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => {
+            return reply(StatusCode::FORBIDDEN, "the current password is wrong");
+        }
+        Err(_) => {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "password check unavailable",
+            );
+        }
+    }
+    let hash =
+        match tokio::task::spawn_blocking(move || crate::admin_users::hash_password(&new)).await {
+            Ok(Ok(hash)) => hash,
+            _ => return reply(StatusCode::SERVICE_UNAVAILABLE, "password change failed"),
+        };
+    // The same narrow function the admin center uses; the 0029 trigger also
+    // ends imported WebAuthn session passwords.
+    match sqlx::query("SELECT rmail.admin_mailbox_upsert($1, NULL, $2, NULL, NULL, NULL, NULL)")
+        .bind(&address)
+        .bind(hash)
+        .execute(&pool)
+        .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "password change failed"),
+    }
 }
 
 /// Marks a script written from these settings (and carries them back).

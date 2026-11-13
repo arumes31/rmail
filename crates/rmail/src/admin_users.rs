@@ -105,6 +105,41 @@ impl AdminUserLookup for PgAdminUsers {
         })
     }
 
+    fn totp(&self, username: &str) -> crate::admin_session::TotpFuture<'_> {
+        let username = username.to_owned();
+        Box::pin(async move {
+            tokio::time::timeout(
+                DB_TIMEOUT,
+                sqlx::query_scalar::<_, Option<String>>("SELECT rmail.admin_user_totp($1)")
+                    .bind(&username)
+                    .fetch_one(&self.pool),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+        })
+    }
+
+    fn set_totp(
+        &self,
+        username: &str,
+        secret: Option<String>,
+    ) -> crate::admin_session::SetTotpFuture<'_> {
+        let username = username.to_owned();
+        Box::pin(async move {
+            tokio::time::timeout(
+                DB_TIMEOUT,
+                sqlx::query_scalar::<_, bool>("SELECT rmail.admin_user_set_totp($1,$2)")
+                    .bind(&username)
+                    .bind(secret)
+                    .fetch_one(&self.pool),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+        })
+    }
+
     fn record_login(&self, id: i64) -> RecordFuture<'_> {
         Box::pin(async move {
             // Best effort: a failed timestamp update never blocks a verified login.
@@ -466,9 +501,233 @@ async fn delete_admin(
     }
 }
 
+/// API tokens for automation (`rmail.admin_api_tokens`, migration 34). A
+/// token is shown once; only its SHA-256 is stored. `authorize` checks a
+/// bearer against an in-memory set reloaded every 30 seconds and after any
+/// change, so admin API calls never wait on the database.
+///
+/// ```text
+/// GET    /api/v1/admin/tokens
+/// POST   /api/v1/admin/tokens          {"name"} -> {"token"} (shown once)
+/// DELETE /api/v1/admin/tokens/{id}
+/// ```
+pub struct ApiTokens {
+    pool: PgPool,
+    hashes: std::sync::RwLock<std::collections::HashSet<String>>,
+}
+
+const TOKEN_PREFIX: &str = "rmail_";
+
+fn token_hash(token: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl ApiTokens {
+    pub fn new(pool: PgPool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            pool,
+            hashes: Default::default(),
+        })
+    }
+
+    pub async fn reload(&self) {
+        if let Ok(hashes) =
+            sqlx::query_scalar::<_, String>("SELECT token_hash FROM rmail.admin_api_tokens")
+                .fetch_all(&self.pool)
+                .await
+            && let Ok(mut set) = self.hashes.write()
+        {
+            *set = hashes.into_iter().collect();
+        }
+    }
+
+    /// Keep the token set fresh until `stop`.
+    pub async fn refresh_loop(
+        self: std::sync::Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), &'static str> {
+        loop {
+            self.reload().await;
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            }
+        }
+    }
+
+    pub fn router(
+        self: std::sync::Arc<Self>,
+        authorizer: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
+    ) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/api/v1/admin/tokens",
+                axum::routing::get(list_tokens).post(create_token),
+            )
+            .route(
+                "/api/v1/admin/tokens/{id}",
+                axum::routing::delete(delete_token),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(4096))
+            .with_state((self, authorizer))
+    }
+}
+
+impl crate::admin_auth::AdminAuthorizer for ApiTokens {
+    fn authorize(&self, headers: &axum::http::HeaderMap) -> bool {
+        let Some(token) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .filter(|t| t.starts_with(TOKEN_PREFIX) && t.len() <= 100)
+        else {
+            return false;
+        };
+        self.hashes
+            .read()
+            .map(|set| set.contains(&token_hash(token)))
+            .unwrap_or(false)
+    }
+}
+
+type TokenState = (
+    std::sync::Arc<ApiTokens>,
+    std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
+);
+
+async fn list_tokens(
+    axum::extract::State((tokens, authorizer)): axum::extract::State<TokenState>,
+    headers: axum::http::HeaderMap,
+) -> Web {
+    use axum::response::IntoResponse;
+    if !authorizer.authorize(&headers) {
+        return web_reply(axum::http::StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let rows: Result<Vec<(i64, String, String)>, _> = sqlx::query_as(
+        "SELECT id, name, to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+         FROM rmail.admin_api_tokens ORDER BY id",
+    )
+    .fetch_all(&tokens.pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let list: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|(id, name, created)| serde_json::json!({ "id": id, "name": name, "created_at": created }))
+                .collect();
+            axum::Json(serde_json::json!({ "tokens": list })).into_response()
+        }
+        Err(error) => web_db_error(error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct NewToken {
+    name: String,
+}
+
+async fn create_token(
+    axum::extract::State((tokens, authorizer)): axum::extract::State<TokenState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(request): axum::Json<NewToken>,
+) -> Web {
+    use axum::response::IntoResponse;
+    if !authorizer.authorize(&headers) {
+        return web_reply(axum::http::StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let name = request.name.trim();
+    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+        return web_reply(axum::http::StatusCode::BAD_REQUEST, "give the token a name");
+    }
+    let mut raw = [0u8; 24];
+    if rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut raw)
+        .is_err()
+    {
+        return web_reply(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "token generation failed",
+        );
+    }
+    let token: String = std::iter::once(TOKEN_PREFIX.to_owned())
+        .chain(raw.iter().map(|b| format!("{b:02x}")))
+        .collect();
+    match sqlx::query("INSERT INTO rmail.admin_api_tokens(name, token_hash) VALUES($1, $2)")
+        .bind(name)
+        .bind(token_hash(&token))
+        .execute(&tokens.pool)
+        .await
+    {
+        Ok(_) => {
+            tokens.reload().await;
+            (
+                axum::http::StatusCode::CREATED,
+                axum::Json(serde_json::json!({ "token": token })),
+            )
+                .into_response()
+        }
+        Err(error) => web_db_error(error),
+    }
+}
+
+async fn delete_token(
+    axum::extract::State((tokens, authorizer)): axum::extract::State<TokenState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    headers: axum::http::HeaderMap,
+) -> Web {
+    use axum::response::IntoResponse;
+    if !authorizer.authorize(&headers) {
+        return web_reply(axum::http::StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match sqlx::query("DELETE FROM rmail.admin_api_tokens WHERE id = $1")
+        .bind(id)
+        .execute(&tokens.pool)
+        .await
+    {
+        Ok(done) if done.rows_affected() > 0 => {
+            tokens.reload().await;
+            axum::http::StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(_) => web_reply(axum::http::StatusCode::NOT_FOUND, "no such token"),
+        Err(error) => web_db_error(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn api_tokens_accept_only_known_bearer_hashes() {
+        use crate::admin_auth::AdminAuthorizer as _;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let tokens = ApiTokens::new(pool);
+        let good = "rmail_00112233445566778899aabbccddeeff0011223344556677";
+        tokens.hashes.write().unwrap().insert(token_hash(good));
+        let bearer = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {value}").parse().unwrap(),
+            );
+            headers
+        };
+        assert!(tokens.authorize(&bearer(good)));
+        assert!(!tokens.authorize(&bearer("rmail_0000")));
+        assert!(!tokens.authorize(&bearer(&good[6..])), "prefix required");
+        assert!(!tokens.authorize(&axum::http::HeaderMap::new()));
+    }
 
     #[test]
     fn usernames_are_lowercase_bounded_and_never_addresses() {

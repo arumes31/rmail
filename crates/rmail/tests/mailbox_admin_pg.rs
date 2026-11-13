@@ -169,6 +169,45 @@ async fn mailbox_admin_postgres_contract() {
             .is_none()
     );
 
+    // CSV import: one good row, one short password, one unknown domain.
+    let import = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/admin/mailboxes/import")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "text/csv")
+                .body(Body::from(
+                    "address,name,password,forward
+bea@native.test,Bea,correct horse battery,
+cid@native.test,Cid,short,
+x@unknown.test,X,correct horse battery,
+",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(import.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let results: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let oks: Vec<bool> = results["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(oks, vec![true, false, false], "{results}");
+    let (status, _) = call(
+        &router,
+        "DELETE",
+        "/api/v1/admin/mailboxes/bea@native.test",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // Catch-all: unknown recipients of the domain go to one address.
     let (status, _) = call(
         &router,
@@ -293,6 +332,17 @@ async fn mailbox_admin_postgres_contract() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(&router, "DELETE", "/api/v1/admin/domains/native.test", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Version and database status as the app role sees them.
+    let org = Arc::new(rmail::org_settings::OrgState::new(
+        app.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+    ))
+    .admin_router();
+    let (status, system) = call(&org, "GET", "/api/v1/admin/system", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(system["database"]["reachable"], true, "{system}");
+    assert!(system["database"]["schema_version"].as_i64().unwrap() >= 1);
 
     // Spam score tiers: defaults, ordered updates only, app cannot insert rows.
     let spam = Arc::new(rmail::spam_admin::SpamAdminState::new(

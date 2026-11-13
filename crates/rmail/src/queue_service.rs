@@ -334,6 +334,17 @@ impl QueueService {
         }))
     }
 
+    /// Relay routes for outbound delivery (no effect without outbound).
+    pub fn with_smtp_routes(
+        mut self,
+        routes: Arc<std::sync::RwLock<crate::smtp_routes::SmtpRoutes>>,
+    ) -> Self {
+        if let Some(outbound) = &mut self.outbound {
+            outbound.client.set_routes(routes);
+        }
+        self
+    }
+
     pub fn config(&self) -> &QueueServiceConfig {
         &self.config
     }

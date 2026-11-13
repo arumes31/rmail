@@ -72,6 +72,10 @@
           <label class="adm-login__label" for="adm-login-password">Password</label>
           <input class="mt-input" id="adm-login-password" type="password" autocomplete="current-password" />
         </div>
+        <div id="adm-login-code-box" hidden>
+          <label class="adm-login__label" for="adm-login-code">Authenticator code</label>
+          <input class="mt-input" id="adm-login-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" />
+        </div>
         <div class="adm-login__error" id="adm-login-error" role="alert"></div>
         <button class="mt-btn mt-btn--primary adm-login__submit" id="adm-login-submit" type="submit">Sign in</button>
       </form>

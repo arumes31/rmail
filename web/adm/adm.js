@@ -86,7 +86,9 @@
     const data = await response.json().catch(() => null);
     if (!response.ok) {
       const message = data && typeof data.error === "string" ? data.error : `HTTP ${response.status}`;
-      throw new ApiError(response.status, message, response.status === 404 && !(data && data.error));
+      const failure = new ApiError(response.status, message, response.status === 404 && !(data && data.error));
+      failure.codeRequired = Boolean(data && data.code_required);
+      throw failure;
     }
     return data;
   }
@@ -160,7 +162,7 @@
     },
     {
       id: "permissions", label: "permissions", icon: "Permissions",
-      children: [["permissions/adminroles", "admin accounts"]],
+      children: [["permissions/adminroles", "admin accounts"], ["permissions/apitokens", "API tokens"]],
     },
     {
       id: "organization", label: "organization", icon: "Org",
@@ -168,7 +170,7 @@
     },
     {
       id: "protection", label: "protection", icon: "Shield",
-      children: [["protection/quarantine", "quarantine"], ["protection/malware", "malware filter"], ["protection/spam", "spam filter"], ["protection/lists", "allow & block lists"], ["protection/llmantispam", "LLM antispam"], ["protection/dkim", "DKIM"]],
+      children: [["protection/quarantine", "quarantine"], ["protection/malware", "malware filter"], ["protection/spam", "spam filter"], ["protection/lists", "allow & block lists"], ["protection/llmantispam", "LLM antispam"], ["protection/dkim", "DKIM"], ["protection/dmarc", "DMARC reports"], ["protection/urls", "URL block list"]],
     },
     {
       id: "mailflow", label: "mail flow", icon: "MailForward",
@@ -184,7 +186,7 @@
     },
     {
       id: "servers", label: "servers", icon: "Server",
-      children: [["servers/haraka", "SMTP status"], ["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/dns", "DNS health"]],
+      children: [["servers/haraka", "SMTP status"], ["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/dns", "DNS health"]],
     },
   ];
 
@@ -205,6 +207,9 @@
     "reporting/logins": { title: "sign-in log", description: "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
     "reporting/traffic": { title: "mail traffic", description: "Messages, spam and delivery results per day.", load: loadTraffic },
     "servers/dns": { title: "DNS health", description: "MX, SPF, DKIM and DMARC records of each accepted domain, as other mail servers see them.", load: loadDnsHealth },
+    "mailflow/sendconnectors": { title: "send connectors", description: "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.", load: loadRelays },
+    "servers/databases": { title: "databases", description: "Version of this server and the state of its PostgreSQL database.", load: loadDatabases },
+    "permissions/apitokens": { title: "API tokens", description: "Bearer tokens for scripts and automation. They have full admin rights; a token is shown only once.", load: loadTokens },
     "permissions/adminroles": { title: "admin accounts", description: "Accounts that can sign in to this admin center. They are separate from mailboxes.", load: loadAdmins },
     "recipients/groups": { title: "aliases & groups", description: "Addresses without a mailbox that forward to one address (alias) or many (distribution group).", load: loadGroups },
     "mailflow/accepteddomains": { title: "accepted domains", description: "Domains this server receives mail for.", load: loadDomains },
@@ -213,6 +218,11 @@
     "servers/haraka": { title: "SMTP status", description: "Imported Haraka configuration and live SMTP counters.", load: loadHaraka },
     "servers/connections": { title: "connections", description: "Open client connections per service.", load: loadConnections },
     "servers/certificates": { title: "certificates", description: "Replace the TLS certificate used by the mail services.", load: loadCertificates },
+    "protection/urls": { title: "URL block list", description: "Inbound mail with a link to one of these domains (or their subdomains) goes to Junk or is refused.", load: loadUrlPolicy },
+    "protection/dmarc": { title: "DMARC reports", description: "Open an aggregate report (XML or .gz) that a receiving provider sent to your rua address, and see which servers sent mail as your domain and whether SPF and DKIM passed.", load: loadDmarc },
+    "mobile/mailboxes": { title: "mobile device mailboxes", description: "Phones and tablets syncing mail over ActiveSync (server URL: https://<mail host>/Microsoft-Server-ActiveSync, user name = mail address).", load: loadDevices },
+    "mobile/deviceaccess": { title: "mobile device access", description: "Block a device to stop it syncing, or remove its partnership so it starts over.", load: loadDevices },
+    "servers/backup": { title: "backup", description: "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. The PostgreSQL database is not included; dump it with pg_dump. Restore with: rmail backup restore <backup> <new data dir>, services stopped.", load: loadBackups },
     "servers/redis": { title: "Redis", description: "Flush cached Redis data.", load: loadRedis },
   };
 
@@ -988,6 +998,110 @@
     );
     form.appendChild(actions);
     main.appendChild(form);
+    main.appendChild(await spamDomainPanel(current));
+    main.appendChild(await greylistPanel());
+  }
+
+  async function greylistPanel() {
+    const panel = section("greylisting");
+    let data;
+    try {
+      data = await api("/greylisting");
+    } catch (error) {
+      if (!error.notConfigured) throw error;
+      return panel;
+    }
+    const form = node("div", "adm-form");
+    form.appendChild(node("div", "adm-form__notice", "The first message from an unknown sending network to a recipient is deferred (451); real mail servers retry and get through, most spam bots do not. Allow-listed senders and private networks are never delayed."));
+    const enabled = checkbox(form, "Greylist new senders", data.enabled);
+    const delay = field(form, "Delay (seconds)", input("number", String(data.delay_secs)), "30 to 3600; 300 is common.");
+    form.appendChild(node("div", "adm-form__notice", `Remembered now: ${data.passed} passed and ${data.pending} waiting sender/recipient pairs, ${data.networks} known networks.`));
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save", "mt-btn mt-btn--primary", async () => {
+        try {
+          await api("/greylisting", "PUT", { enabled: enabled.checked, delay_secs: Number(delay.value) });
+          toast("Greylisting saved.");
+        } catch (error) {
+          if (error.status === 400) toast(error.message, "error");
+          else handleError(error);
+        }
+      })
+    );
+    form.appendChild(actions);
+    panel.appendChild(form);
+    return panel;
+  }
+
+  // Per-domain score tiers; mail to several domains uses the strictest.
+  async function spamDomainPanel(base) {
+    const panel = section("per-domain levels");
+    const data = await api("/antispam/domains").catch(() => ({ domains: {} }));
+    const domains = data.domains || {};
+    const save = async (next, done) => {
+      try {
+        await api("/antispam/domains", "PUT", next);
+        toast(done);
+        render();
+        return true;
+      } catch (error) {
+        if (error.status === 400) toast(error.message, "error");
+        else handleError(error);
+        return false;
+      }
+    };
+    const rows = Object.entries(domains).map(([domain, t]) => ({
+      domain,
+      levels: `tag ${t.tag_score} · Junk ${t.junk_score} · quarantine ${t.quarantine_score ?? "off"} · reject ${t.reject_score}`,
+    }));
+    panel.appendChild(node("div", "adm-form__notice", "A domain listed here uses its own levels instead of the ones above. A message to several domains gets the strictest level of each kind."));
+    panel.appendChild(buildTable([{ key: "domain", label: "Domain", width: "30%" }, { key: "levels", label: "Levels" }], rows));
+    const edit = () => {
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const domain = field(wrapper, "Domain", input("text", ""), "An accepted domain; saving an existing one replaces its levels.");
+      const num = (label, value) => {
+        const control = input("number", value);
+        control.step = "0.5";
+        return field(wrapper, label, control);
+      };
+      const tag = num("Tag from score", base.tag_score);
+      const junk = num("Junk folder from score", base.junk_score);
+      const quarantine = num("Quarantine from score (empty = off)", base.quarantine_score ?? "");
+      const reject = num("Reject from score", base.reject_score);
+      showDialog({
+        title: "Domain spam levels",
+        body: wrapper,
+        confirmLabel: "Save",
+        onConfirm: () => {
+          const next = { ...domains };
+          next[domain.value.trim().toLowerCase()] = {
+            tag_score: Number(tag.value),
+            junk_score: Number(junk.value),
+            quarantine_score: quarantine.value.trim() === "" ? null : Number(quarantine.value),
+            reject_score: Number(reject.value),
+          };
+          return save(next, "Domain levels saved.");
+        },
+      });
+    };
+    const removeDialog = () => {
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const domain = field(wrapper, "Domain", input("text", ""));
+      showDialog({
+        title: "Remove domain levels",
+        body: wrapper,
+        confirmLabel: "Remove",
+        onConfirm: () => {
+          const next = { ...domains };
+          delete next[domain.value.trim().toLowerCase()];
+          return save(next, "Domain uses the default levels again.");
+        },
+      });
+    };
+    const actions = node("div", "adm-form__actions");
+    actions.append(button("Add or change domain", "mt-btn", edit), button("Remove domain", "mt-btn", removeDialog));
+    panel.appendChild(actions);
+    return panel;
   }
 
   async function loadDkim(main) {
@@ -1190,6 +1304,7 @@
           { label: "New", icon: "Add", run: () => mailboxDialog() },
           { label: "Edit", icon: "Edit", run: () => (selected() ? mailboxDialog(selected()) : toast("Select a mailbox first.", "warning")) },
           { label: "Delete", icon: "Delete", run: remove },
+          { label: "Import CSV", icon: "Upload", run: importDialog },
         ],
         true,
         () => view.update()
@@ -1428,6 +1543,58 @@
       }
     );
     host.appendChild(view.element);
+    if (which === "malware") host.appendChild(await attachmentFilterPanel());
+  }
+
+  // The common attachment filter is a mail flow rule with a fixed name, so
+  // it shows up (and can be fine-tuned) on the rules page too.
+  const ATTACHMENT_RULE = "Common attachment filter";
+  const RISKY_EXTENSIONS = "ace,ani,apk,app,appx,arj,bat,cab,cmd,com,deb,dex,dll,docm,elf,exe,hta,img,iso,jar,jnlp,js,jse,kext,lnk,lzh,msi,msix,pif,ps1,reg,scr,sh,sys,vb,vbe,vbs,vhd,vxd,wsc,wsf,wsh,xll,xlsm,z";
+
+  async function attachmentFilterPanel() {
+    const panel = section("common attachment filter");
+    let rules = [];
+    try {
+      rules = (await api("/rules")).rules || [];
+    } catch (error) {
+      if (!error.notConfigured) throw error;
+      panel.appendChild(node("div", "adm-listempty", "Mail flow rules are not available on this server."));
+      return panel;
+    }
+    const existing = rules.find((rule) => rule.name === ATTACHMENT_RULE);
+    const current = existing ? (existing.conditions.find((c) => c.type === "attachment_extension") || {}).extensions || [] : [];
+    const form = node("div", "adm-form");
+    const enabled = checkbox(form, "Reject inbound mail with these attachment types", existing ? existing.enabled : false);
+    const list = document.createElement("textarea");
+    list.className = "mt-textarea";
+    list.rows = 3;
+    list.value = (current.length ? current : RISKY_EXTENSIONS.split(",")).join(", ");
+    field(form, "File extensions", list, "Comma-separated, without dots. Up to 50 extensions.");
+    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    save.type = "button";
+    save.addEventListener("click", async () => {
+      const extensions = list.value.split(/[\s,;]+/).map((e) => e.replace(/^\./, "").trim().toLowerCase()).filter(Boolean).slice(0, 50);
+      const body = {
+        name: ATTACHMENT_RULE,
+        priority: existing ? existing.priority : 5,
+        enabled: enabled.checked,
+        applies_to: "inbound",
+        conditions: [{ type: "attachment_extension", extensions }],
+        actions: [{ type: "reject", message: "Attachments of this type are not accepted" }],
+        stop: true,
+      };
+      try {
+        await api(existing ? `/rules/${existing.id}` : "/rules", existing ? "PUT" : "POST", body);
+        toast("Attachment filter saved.");
+        render();
+      } catch (error) {
+        if (error.status === 400) toast(error.message, "error");
+        else handleError(error);
+      }
+    });
+    form.appendChild(save);
+    panel.appendChild(form);
+    return panel;
   }
 
   async function loadLogins(main) {
@@ -1458,6 +1625,29 @@
       }
     );
     main.appendChild(view.element);
+    // Addresses blocked after repeated failures (IMAP/POP3, 10 in 10 minutes, for 1 hour).
+    const blocked = await api("/logins/blocked").catch(() => ({ blocked: [] }));
+    const panel = section("blocked addresses");
+    const list = blocked.blocked || [];
+    if (!list.length) panel.appendChild(node("div", "adm-listempty", "No address is blocked. 10 failed IMAP or POP3 sign-ins within 10 minutes block an address for an hour."));
+    for (const entry of list) {
+      const line = node("div", "adm-blocked");
+      line.append(document.createTextNode(`${entry.ip} until ${new Date(entry.until * 1000).toLocaleString()} `));
+      const unblock = node("button", "mt-btn", "Unblock");
+      unblock.type = "button";
+      unblock.addEventListener("click", async () => {
+        try {
+          await api(`/logins/blocked?ip=${encodeURIComponent(entry.ip)}`, "DELETE");
+          toast(`${entry.ip} unblocked.`);
+          render();
+        } catch (error) {
+          handleError(error);
+        }
+      });
+      line.appendChild(unblock);
+      panel.appendChild(line);
+    }
+    main.appendChild(panel);
   }
 
   async function loadTraffic(main) {
@@ -1522,6 +1712,143 @@
         pane.textContent = "";
         detailHead(pane, `${row.check} for ${row.domain}`, row.detail, row.state);
         detailSection(pane, "published records", row.records.length ? row.records.map((r, i) => [i === 0 ? "Found" : "", r]) : [["Found", "none"]]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  async function twoFactorDialog() {
+    let status;
+    try {
+      status = await api("/session/totp");
+    } catch (error) {
+      handleError(error);
+      return;
+    }
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const code = input("text", "");
+    code.inputMode = "numeric";
+    code.maxLength = 6;
+    code.autocomplete = "one-time-code";
+    if (status.enabled) {
+      field(wrapper, "Current code", code, "Two-factor sign-in is on. Enter a code from your authenticator app to turn it off.");
+      showDialog({
+        title: "Two-factor sign-in",
+        body: wrapper,
+        confirmLabel: "Turn off",
+        onConfirm: async () => {
+          try {
+            await api("/session/totp", "DELETE", { code: code.value.trim() });
+            toast("Two-factor sign-in is off.");
+            return true;
+          } catch (error) {
+            if (error.status === 401) toast("The code was not accepted.", "error");
+            else handleError(error);
+            return false;
+          }
+        },
+      });
+      return;
+    }
+    let fresh;
+    try {
+      fresh = await api("/session/totp", "POST", {});
+    } catch (error) {
+      handleError(error);
+      return;
+    }
+    const secret = input("text", fresh.secret);
+    secret.readOnly = true;
+    field(wrapper, "Secret key", secret, "Add this key to your authenticator app (time-based, 6 digits, 30 seconds), or open the link below on your phone.");
+    const link = document.createElement("a");
+    link.href = fresh.uri;
+    link.textContent = "otpauth link";
+    wrapper.appendChild(link);
+    field(wrapper, "Code from the app", code);
+    showDialog({
+      title: "Turn on two-factor sign-in",
+      body: wrapper,
+      confirmLabel: "Turn on",
+      onConfirm: async () => {
+        try {
+          await api("/session/totp", "POST", { secret: fresh.secret, code: code.value.trim() });
+          toast("Two-factor sign-in is on.");
+          return true;
+        } catch (error) {
+          if (error.status === 400) toast(error.message, "error");
+          else handleError(error);
+          return false;
+        }
+      },
+    });
+  }
+
+  async function loadTokens(main) {
+    const data = await api("/tokens");
+    const rows = (data.tokens || []).map((token) => ({ id: token.id, name: token.name, created: token.created_at }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          {
+            label: "New",
+            icon: "Add",
+            run: () => {
+              const wrapper = node("div", "adm-form adm-form--dialog");
+              const name = field(wrapper, "Name", input("text", ""), "What the token is for, for example \"backup script\".");
+              showDialog({
+                title: "New API token",
+                body: wrapper,
+                confirmLabel: "Create",
+                onConfirm: async () => {
+                  try {
+                    const result = await api("/tokens", "POST", { name: name.value.trim() });
+                    showConfirm("Copy the token now", `${result.token}\n\nIt will not be shown again. Send it as: Authorization: Bearer <token>`, "Done", () => true);
+                    render();
+                    return true;
+                  } catch (error) {
+                    handleError(error);
+                    return false;
+                  }
+                },
+              });
+            },
+          },
+          {
+            label: "Revoke",
+            icon: "Delete",
+            run: () => {
+              const row = selected();
+              if (!row) return toast("Select a token first.", "warning");
+              showConfirm("Revoke token?", `Scripts using "${row.name}" stop working.`, "Revoke", async () => {
+                try {
+                  await api(`/tokens/${row.id}`, "DELETE");
+                  state.selectedId = null;
+                  toast("Token revoked.");
+                  render();
+                } catch (error) {
+                  handleError(error);
+                  return false;
+                }
+              });
+            },
+          },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "name", label: "Name", width: "60%" },
+        { key: "created", label: "Created" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.name, "API token", "active");
+        detailSection(pane, "token", [["Created", row.created]]);
       }
     );
     main.appendChild(view.element);
@@ -1718,6 +2045,48 @@
             redirect_only: true,
           });
           toast("Saved.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
+  }
+
+  function importDialog() {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const text = document.createElement("textarea");
+    text.className = "mt-textarea";
+    text.rows = 10;
+    text.placeholder = "address,name,password,forward\nanna@example.com,Anna Berger,a long password here,\n";
+    field(wrapper, "Mailboxes (CSV)", text, "One mailbox per line: address, display name, password (12+ characters, empty keeps the current one), optional forward addresses separated by ;. Existing mailboxes are updated.");
+    const file = document.createElement("input");
+    file.type = "file";
+    file.accept = ".csv,text/csv,text/plain";
+    file.addEventListener("change", async () => {
+      if (file.files[0]) text.value = await file.files[0].text();
+    });
+    field(wrapper, "Or choose a file", file);
+    showDialog({
+      title: "Import mailboxes",
+      body: wrapper,
+      confirmLabel: "Import",
+      onConfirm: async () => {
+        try {
+          const response = await fetch(`${API}/mailboxes/import`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "text/csv" },
+            body: text.value,
+          });
+          if (!response.ok) throw new Error(`Import failed (${response.status})`);
+          const data = await response.json();
+          const failed = data.results.filter((r) => !r.ok);
+          toast(`${data.results.length - failed.length} imported, ${failed.length} failed.`, failed.length ? "warning" : undefined);
+          if (failed.length) {
+            showConfirm("Some lines were not imported", failed.slice(0, 8).map((r) => `line ${r.line}: ${r.address || ""} ${r.error}`).join("\n"), "OK", () => true);
+          }
           render();
           return true;
         } catch (error) {
@@ -1963,9 +2332,344 @@
     });
   }
 
+  function systemPanel(system) {
+    const db = system.database || {};
+    const sys = section("system");
+    sys.appendChild(
+      buildTable(
+        [{ key: "item", label: "Item", width: "30%" }, { key: "value", label: "Value" }],
+        [
+          { item: "rmail version", value: system.version },
+          { item: "Database", value: db.reachable ? db.version : "not reachable" },
+          { item: "Database size", value: db.reachable ? `${(db.size_bytes / 1048576).toFixed(1)} MB` : "-" },
+          { item: "Schema version", value: db.reachable ? db.schema_version : "-" },
+          { item: "Database connections", value: db.reachable ? db.connections : "-" },
+        ]
+      )
+    );
+    return sys;
+  }
+
+  async function loadUrlPolicy(main) {
+    const data = await api("/url-policy");
+    const form = node("div", "adm-form");
+    const list = document.createElement("textarea");
+    list.className = "mt-textarea";
+    list.rows = 10;
+    list.value = (data.domains || []).join("\n");
+    field(form, "Blocked domains", list, "One per line, for example phish.example. Subdomains are included. Up to 1000.");
+    const action = document.createElement("select");
+    action.className = "mt-select";
+    for (const [value, label] of [["junk", "Deliver to the Junk folder"], ["reject", "Refuse the message (554)"]]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      option.selected = data.action === value;
+      action.appendChild(option);
+    }
+    field(form, "Action", action);
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save", "mt-btn mt-btn--primary", async () => {
+        try {
+          const saved = await api("/url-policy", "PUT", { domains: list.value.split(/\s+/).filter(Boolean), action: action.value });
+          list.value = saved.domains.join("\n");
+          toast("URL block list saved.");
+        } catch (error) {
+          if (error.status === 400) toast(error.message, "error");
+          else handleError(error);
+        }
+      })
+    );
+    form.appendChild(actions);
+    main.appendChild(form);
+  }
+
+  async function loadDmarc(main) {
+    const host = node("div");
+    const file = document.createElement("input");
+    file.type = "file";
+    file.accept = ".xml,.gz,application/xml,application/gzip";
+    file.setAttribute("aria-label", "DMARC report file");
+    file.addEventListener("change", async () => {
+      const chosen = file.files[0];
+      if (!chosen) return;
+      try {
+        let body = chosen;
+        if (/\.gz$/i.test(chosen.name)) {
+          body = await new Response(chosen.stream().pipeThrough(new DecompressionStream("gzip"))).blob();
+        } else if (/\.zip$/i.test(chosen.name)) {
+          toast("Unpack .zip reports first; .xml and .gz open directly.", "warning");
+          return;
+        }
+        const response = await fetch(`${API}/dmarc/report`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "application/xml" },
+          body,
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new ApiError(response.status, data.error || `HTTP ${response.status}`, false);
+        host.textContent = "";
+        const day = (secs) => new Date(secs * 1000).toISOString().slice(0, 10);
+        const head = section("report");
+        head.appendChild(
+          buildTable(
+            [{ key: "item", label: "Item", width: "30%" }, { key: "value", label: "Value" }],
+            [
+              { item: "From", value: data.org_name },
+              { item: "Report ID", value: data.report_id },
+              { item: "Period", value: `${day(data.begin)} to ${day(data.end)}` },
+              { item: "Domain / policy", value: `${data.domain} (p=${data.policy})` },
+            ]
+          )
+        );
+        host.appendChild(head);
+        const rows = section("sending servers");
+        rows.appendChild(
+          buildTable(
+            [
+              { key: "source_ip", label: "Source IP", width: "22%" },
+              { key: "count", label: "Messages", width: "12%" },
+              { key: "header_from", label: "From domain", width: "24%" },
+              { key: "dkim", label: "DKIM", width: "12%" },
+              { key: "spf", label: "SPF", width: "12%" },
+              { key: "disposition", label: "Applied" },
+            ],
+            data.rows || []
+          )
+        );
+        host.appendChild(rows);
+      } catch (error) {
+        if (error.status === 400) toast(error.message, "error");
+        else handleError(error);
+      }
+    });
+    const form = node("div", "adm-form");
+    field(form, "Report file", file, "Reports arrive by mail at the rua address of your DMARC record, usually as .gz or .zip attachments.");
+    main.append(form, host);
+  }
+
+  async function loadDevices(main) {
+    const data = await api("/mobile/devices");
+    const rows = (data.devices || []).map((d) => ({
+      id: `${d.address}/${d.device}`,
+      address: d.address,
+      device: d.device,
+      type: d.device_type || "-",
+      lastSeen: d.last_seen,
+      state: d.blocked ? "blocked" : "allowed",
+      d,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const need = (run) => () => (selected() ? run(selected()) : toast("Select a device first.", "warning"));
+    const block = async (row, blocked) => {
+      try {
+        await api("/mobile/devices/block", "POST", { address: row.address, device: row.device, blocked });
+        toast(blocked ? "Device blocked." : "Device allowed.");
+        render();
+      } catch (error) {
+        handleError(error);
+      }
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "Block", icon: "Blocked", run: need((row) => block(row, true)) },
+          { label: "Allow", icon: "CheckMark", run: need((row) => block(row, false)) },
+          {
+            label: "Remove partnership",
+            icon: "Delete",
+            run: need((row) =>
+              showConfirm("Remove partnership?", `${row.device} of ${row.address} syncs all mail again from the start. A blocked device is allowed again.`, "Remove", async () => {
+                try {
+                  await api(`/mobile/devices?address=${encodeURIComponent(row.address)}&device=${encodeURIComponent(row.device)}`, "DELETE");
+                  state.selectedId = null;
+                  toast("Partnership removed.");
+                  render();
+                } catch (error) {
+                  handleError(error);
+                  return false;
+                }
+              })
+            ),
+          },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "address", label: "Mailbox", width: "30%" },
+        { key: "type", label: "Device type", width: "18%" },
+        { key: "lastSeen", label: "Last sync", width: "24%" },
+        { key: "state", label: "Access", status: true },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.type, row.address, row.state);
+        detailSection(pane, "device", [
+          ["Device ID", row.device],
+          ["User agent", row.d.user_agent || "-"],
+          ["First sync", row.d.first_seen],
+          ["Last sync", row.lastSeen],
+        ]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  async function loadBackups(main) {
+    const data = await api("/backups");
+    main.appendChild(
+      toolbar([
+        { label: "Refresh", icon: "Refresh", run: render },
+        {
+          label: "Back up now",
+          icon: "Upload",
+          run: async () => {
+            try {
+              await api("/backups", "POST");
+              toast("Backup started. Refresh to see when it is done.");
+              render();
+            } catch (error) {
+              if (error.status === 409) toast(error.message, "warning");
+              else handleError(error);
+            }
+          },
+        },
+      ])
+    );
+    const info = section("status");
+    info.appendChild(
+      buildTable(
+        [{ key: "item", label: "Item", width: "30%" }, { key: "value", label: "Value" }],
+        [
+          { item: "State", value: data.running ? "backup running" : "idle" },
+          { item: "Last error", value: data.last_error || "-" },
+          { item: "Included", value: (data.includes || []).join(", ") || "-" },
+        ]
+      )
+    );
+    main.appendChild(info);
+    const list = section("backups");
+    const rows = (data.backups || []).map((b) => ({ name: b.name, size: `${(b.bytes / 1048576).toFixed(1)} MB` }));
+    list.appendChild(buildTable([{ key: "name", label: "Name", width: "60%" }, { key: "size", label: "Size" }], rows));
+    if (!rows.length) list.appendChild(node("div", "adm-listempty", "No backups yet."));
+    main.appendChild(list);
+  }
+
+  async function loadDatabases(main) {
+    const system = await api("/system");
+    main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }]));
+    main.appendChild(systemPanel(system));
+  }
+
+  async function loadRelays(main) {
+    const data = await api("/relays");
+    const routes = data.routes || [];
+    const rows = routes.map((route, index) => ({
+      id: index,
+      domain: route.domain || "(all other domains)",
+      host: `${route.host}:${route.port}`,
+      auth: route.username ? `${route.username}${route.has_password ? "" : " (no password)"}` : "-",
+      state: route.disabled ? "disabled" : "active",
+      route,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    // The API takes the whole list; passwords left out stay as stored.
+    const saveAll = async (list, done) => {
+      try {
+        await api("/relays", "PUT", { routes: list.map(({ has_password, ...route }) => route) });
+        toast(done);
+        render();
+        return true;
+      } catch (error) {
+        if (error.status === 400) toast(error.message, "error");
+        else handleError(error);
+        return false;
+      }
+    };
+    const edit = (row) => {
+      const route = row ? row.route : { domain: "", host: "", port: 587, username: "", disabled: false };
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const domain = field(wrapper, "Recipient domain", input("text", route.domain), "Mail to this domain goes through the relay. Leave empty for all other domains. Without an empty one, the first route is used for every domain.");
+      const host = field(wrapper, "Relay host", input("text", route.host));
+      const port = field(wrapper, "Port", input("number", String(route.port)), "Usually 587 (submission with STARTTLS) or 25.");
+      const username = field(wrapper, "User name", input("text", route.username), "Leave empty if the relay accepts this server without signing in. With a user name, mail is only sent over STARTTLS.");
+      const password = field(wrapper, "Password", input("password", ""), row && route.has_password ? "Leave empty to keep the stored password." : "");
+      password.autocomplete = "new-password";
+      const disabled = checkbox(wrapper, "Disabled", route.disabled);
+      showDialog({
+        title: row ? "Edit send connector" : "New send connector",
+        body: wrapper,
+        confirmLabel: "Save",
+        onConfirm: () => {
+          const next = {
+            domain: domain.value.trim(),
+            host: host.value.trim(),
+            port: Number(port.value) || 25,
+            username: username.value.trim(),
+            disabled: disabled.checked,
+          };
+          if (password.value) next.password = password.value;
+          const list = routes.slice();
+          if (row) list[row.id] = next;
+          else list.push(next);
+          return saveAll(list, "Send connector saved.");
+        },
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: () => edit(null) },
+          { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a connector first.", "warning")) },
+          {
+            label: "Delete",
+            icon: "Delete",
+            run: () => {
+              const row = selected();
+              if (!row) return toast("Select a connector first.", "warning");
+              showConfirm("Delete send connector?", `Mail for ${row.domain} goes directly to the recipient's mail servers again.`, "Delete", () => {
+                state.selectedId = null;
+                return saveAll(routes.filter((_, index) => index !== row.id), "Send connector deleted.");
+              });
+            },
+          },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "domain", label: "Domain", width: "28%" },
+        { key: "host", label: "Relay host", width: "30%" },
+        { key: "auth", label: "Signs in as", width: "24%" },
+        { key: "state", label: "State", status: true },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.domain, "send connector", row.state);
+        detailSection(pane, "route", [
+          ["Relay host", row.host],
+          ["Signs in as", row.auth],
+          ["Encryption", row.route.username ? "STARTTLS required" : "STARTTLS when offered"],
+        ]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
   async function loadStatus(main) {
-    const [status, thresholds] = await Promise.all([
+    const [status, thresholds, system] = await Promise.all([
       api("/status"),
+      api("/system").catch(() => null),
       api("/status/thresholds").catch((error) => (error.notConfigured ? null : Promise.reject(error))),
     ]);
     const queue = status.queue || {};
@@ -1982,6 +2686,7 @@
         ["Oldest", queue.oldest_age_seconds ? fmtDuration(queue.oldest_age_seconds) : "-"],
       ])
     );
+    if (system) main.appendChild(systemPanel(system));
     if (thresholds) {
       state.breaches = thresholds.breaches || [];
       updateBadge();
@@ -2379,14 +3084,24 @@
       if (username.includes("@")) {
         throw new ApiError(400, "Admin users are separate from mailboxes; enter an admin user name, not an email address.", false);
       }
-      const result = await api("/session", "POST", { username, password });
+      const codeBox = el("adm-login-code-box");
+      const code = codeBox.hidden ? undefined : el("adm-login-code").value.trim();
+      const result = await api("/session", "POST", { username, password, code });
       session.token = result.token;
       session.role = result.role || "";
       el("adm-login-password").value = "";
+      el("adm-login-code").value = "";
+      codeBox.hidden = true;
       enterApp(result.username || username);
     } catch (failure) {
-      if (failure.notConfigured || failure.status === 503) {
+      if (failure.codeRequired) {
+        el("adm-login-code-box").hidden = false;
+        el("adm-login-code").focus();
+        error.textContent = "Enter the 6-digit code from your authenticator app.";
+      } else if (failure.notConfigured || failure.status === 503) {
         error.textContent = `Admin sign-in is not available on this server. ${CREATE_ADMIN_HINT}`;
+      } else if (failure.status === 401 && !el("adm-login-code-box").hidden) {
+        error.textContent = "The password or authenticator code was not accepted.";
       } else if (failure.status === 401) {
         error.textContent = `The admin user or password was not accepted. ${CREATE_ADMIN_HINT}`;
       } else {
@@ -2430,6 +3145,7 @@
       } else if (action === "me") {
         openFlyout(target, [
           { label: session.role ? `Role: ${session.role}` : "Signed in", icon: "Contact" },
+          { label: "Two-factor sign-in", icon: "Permissions", action: twoFactorDialog },
           { separator: true },
           { label: "Sign out", icon: "SignOut", action: signOut },
         ]);

@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! GET/PUT /api/v1/admin/organization     (admin)
+//! GET     /api/v1/admin/system           version and database status (admin)
 //! GET     /api/v1/branding               {"name","support"}   (public)
 //! ```
 
@@ -81,6 +82,7 @@ impl OrgState {
     pub fn admin_router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/admin/organization", get(show).put(update))
+            .route("/api/v1/admin/system", get(system))
             .layer(axum::extract::DefaultBodyLimit::max(8 * 1024))
             .with_state(self)
     }
@@ -105,6 +107,28 @@ async fn show(State(state): State<Arc<OrgState>>, headers: HeaderMap) -> Respons
         Ok(org) => Json(org).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),
     }
+}
+
+/// Version of this server and the state of its PostgreSQL database.
+async fn system(State(state): State<Arc<OrgState>>, headers: HeaderMap) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let row: Result<(String, i64, i64, i64), _> = sqlx::query_as(
+        "SELECT version(), pg_database_size(current_database()),
+                (SELECT version FROM rmail.runtime_schema),
+                (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database())",
+    )
+    .fetch_one(&state.pool)
+    .await;
+    let database = match row {
+        Ok((version, size, schema, connections)) => json!({
+            "reachable": true, "version": version, "size_bytes": size,
+            "schema_version": schema, "connections": connections,
+        }),
+        Err(_) => json!({ "reachable": false }),
+    };
+    Json(json!({ "version": env!("CARGO_PKG_VERSION"), "database": database })).into_response()
 }
 
 async fn update(

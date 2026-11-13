@@ -1623,10 +1623,14 @@ pub async fn serve(
             accepted = listener.accept() => {
                 // accept() also reports per-connection network errors and
                 // EMFILE; one bad client must not stop the listener.
-                let Ok((stream, _)) = accepted else {
+                let Ok((stream, peer)) = accepted else {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     continue;
                 };
+                // Addresses with too many failed logins are refused for a while.
+                if auditor.as_ref().is_some_and(|a| a.is_blocked(peer.ip())) {
+                    continue;
+                }
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     continue;
                 };

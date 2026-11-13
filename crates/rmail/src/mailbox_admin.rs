@@ -12,6 +12,7 @@
 //!                                          "disabled":false,"redirect_to":..,
 //!                                          "redirect_only":false,"domain_admin":false}
 //! DELETE /api/v1/admin/mailboxes/{address}
+//! POST   /api/v1/admin/mailboxes/import   text/csv: address,name,password[,forward]
 //! ```
 
 use std::sync::Arc;
@@ -121,6 +122,10 @@ impl MailboxAdminState {
             .route(
                 "/api/v1/admin/mailboxes/{address}",
                 axum::routing::delete(delete_mailbox),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/import",
+                axum::routing::post(import_mailboxes),
             )
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(self)
@@ -325,6 +330,87 @@ async fn upsert_mailbox(
             .into_response(),
         Err(error) => db_error(error),
     }
+}
+
+/// One CSV row: `address,name,password[,forward]` (forward: `;`-separated).
+fn import_row(line: &str) -> Option<(String, String, String, Option<String>)> {
+    let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+    if fields.len() < 3 || fields[0].is_empty() {
+        return None;
+    }
+    let forward = fields
+        .get(3)
+        .filter(|f| !f.is_empty())
+        .map(|f| f.replace(';', ","));
+    Some((
+        fields[0].to_ascii_lowercase(),
+        fields[1].to_owned(),
+        fields[2].to_owned(),
+        forward,
+    ))
+}
+
+/// Create or update many mailboxes from CSV; returns per-line results.
+async fn import_mailboxes(
+    State(state): State<Arc<MailboxAdminState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    authorize!(state, headers);
+    let mut results = Vec::new();
+    for (number, line) in body.lines().enumerate().take(1000) {
+        let line = line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || (number == 0 && line.to_ascii_lowercase().starts_with("address,"))
+        {
+            continue;
+        }
+        let Some((address, name, password, forward)) = import_row(line) else {
+            results.push(json!({ "line": number + 1, "ok": false, "error": "expected address,name,password[,forward]" }));
+            continue;
+        };
+        let password = Zeroizing::new(password.into_bytes());
+        let hash = if password.is_empty() {
+            None
+        } else if crate::admin_users::check_new_password(&password).is_err() {
+            results.push(json!({ "line": number + 1, "address": address, "ok": false, "error": "password must be 12 to 1024 bytes" }));
+            continue;
+        } else {
+            let password = password.clone();
+            match tokio::task::spawn_blocking(move || crate::admin_users::hash_password(&password))
+                .await
+            {
+                Ok(Ok(hash)) => Some(hash),
+                _ => {
+                    results.push(json!({ "line": number + 1, "address": address, "ok": false, "error": "password hashing failed" }));
+                    continue;
+                }
+            }
+        };
+        let outcome = sqlx::query_scalar::<_, bool>(
+            "SELECT rmail.admin_mailbox_upsert($1,$2,$3,NULL,$4,NULL,NULL)",
+        )
+        .bind(&address)
+        .bind(Some(name).filter(|n| !n.is_empty()))
+        .bind(hash)
+        .bind(forward)
+        .fetch_one(&state.pool)
+        .await;
+        results.push(match outcome {
+            Ok(created) => {
+                json!({ "line": number + 1, "address": address, "ok": true, "created": created })
+            }
+            Err(error) => {
+                let message = match &error {
+                    sqlx::Error::Database(db) => db.message().to_owned(),
+                    _ => "database unavailable".to_owned(),
+                };
+                json!({ "line": number + 1, "address": address, "ok": false, "error": message })
+            }
+        });
+    }
+    Json(json!({ "results": results })).into_response()
 }
 
 async fn delete_mailbox(

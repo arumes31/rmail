@@ -1597,3 +1597,98 @@ fn parse_character_reference(body: &[u8], line: usize) -> Result<char, DmarcRepo
     }
     Ok(decoded)
 }
+
+/// Admin viewer: `POST /api/v1/admin/dmarc/report` with the XML of one
+/// aggregate report (browsers unpack `.gz` first) returns its rows as JSON.
+pub fn admin_router(
+    authorizer: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
+) -> axum::Router {
+    axum::Router::new()
+        .route(
+            "/api/v1/admin/dmarc/report",
+            axum::routing::post(view_report),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
+        .with_state(authorizer)
+}
+
+async fn view_report(
+    axum::extract::State(authorizer): axum::extract::State<
+        std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
+    >,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use serde_json::json;
+    if !authorizer.authorize(&headers) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+    match report_json(&body) {
+        Ok(value) => axum::Json(value).into_response(),
+        Err(message) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(json!({ "error": message })),
+        )
+            .into_response(),
+    }
+}
+
+fn report_json(body: &[u8]) -> Result<serde_json::Value, String> {
+    let report =
+        parse_bytes(body).map_err(|error| format!("not a DMARC aggregate report: {error}"))?;
+    let result = |r: Option<AuthResult>| r.map_or("-", AuthResult::as_str);
+    let rows: Vec<serde_json::Value> = report
+        .records
+        .iter()
+        .map(|record| {
+            let row = &record.row;
+            serde_json::json!({
+                "source_ip": row.source_ip.to_string(),
+                "count": row.count,
+                "disposition": row.policy_evaluated.disposition.to_string(),
+                "dkim": result(row.policy_evaluated.dkim),
+                "spf": result(row.policy_evaluated.spf),
+                "header_from": record.identifiers.header_from,
+            })
+        })
+        .collect();
+    let meta = &report.report_metadata;
+    Ok(serde_json::json!({
+        "org_name": meta.org_name,
+        "report_id": meta.report_id,
+        "begin": meta.date_range.begin,
+        "end": meta.date_range.end,
+        "domain": report.policy_published.domain,
+        "policy": report.policy_published.p.to_string(),
+        "rows": rows,
+    }))
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    #[test]
+    fn aggregate_reports_become_rows() {
+        let xml = r#"<feedback><version>1.0</version><report_metadata><org_name>google.com</org_name>
+<email>noreply@google.com</email><report_id>42</report_id>
+<date_range><begin>1700000000</begin><end>1700086399</end></date_range></report_metadata>
+<policy_published><domain>example.com</domain><p>quarantine</p></policy_published>
+<record><row><source_ip>192.0.2.7</source_ip><count>3</count>
+<policy_evaluated><disposition>none</disposition><dkim>pass</dkim><spf>fail</spf></policy_evaluated></row>
+<identifiers><header_from>example.com</header_from></identifiers>
+<auth_results><spf><domain>example.com</domain><result>fail</result></spf></auth_results></record>
+</feedback>"#;
+        let value = super::report_json(xml.as_bytes()).unwrap();
+        assert_eq!(value["domain"], "example.com");
+        assert_eq!(value["policy"], "quarantine");
+        assert_eq!(value["rows"][0]["source_ip"], "192.0.2.7");
+        assert_eq!(value["rows"][0]["count"], 3);
+        assert_eq!(value["rows"][0]["dkim"], "pass");
+        assert_eq!(value["rows"][0]["spf"], "fail");
+        assert!(super::report_json(b"<html/>").is_err());
+    }
+}

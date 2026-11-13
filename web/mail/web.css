@@ -1259,6 +1259,8 @@
 .web-launcher__tile--mail { background: #0072c6; }
 .web-launcher__tile--calendar { background: #2560a8; }
 .web-launcher__tile--people { background: #008272; }
+.web-launcher__tile--tasks { background: #2564cf; }
+.web-task--done strong { text-decoration: line-through; opacity: .6; }
 .web-launcher__tile--tasks { background: #b4009e; }
 .web-launcher__tile--admin { background: #6b5b95; }
 
@@ -1446,4 +1448,46 @@
   .web-rule {
     grid-template-columns: 1fr 1fr;
   }
+}
+
+/* Calendar and People views. */
+.web-view {
+  flex: 1 1 auto;
+  max-width: 900px;
+  padding: 16px 24px 40px;
+  overflow: auto;
+}
+
+.web-view__title {
+  margin: 0 0 12px;
+  font-family: var(--mt-font-light);
+  font-size: 24px;
+  font-weight: 300;
+}
+
+.web-event {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 0;
+  border-bottom: 1px solid #eaeaea;
+}
+
+.web-event__when,
+.web-event__where {
+  color: #666;
+}
+
+/* Dark theme: invert the whole surface, then flip media and
+   mail content back so photos and HTML mail keep their real colours. */
+body.web.is-dark {
+  background: #111;
+  filter: invert(0.9) hue-rotate(180deg);
+}
+
+body.web.is-dark img,
+body.web.is-dark video,
+body.web.is-dark .web-reading__frame {
+  filter: invert(1) hue-rotate(180deg);
 }

@@ -92,9 +92,10 @@ async fn admin_script_uses_the_real_session_api_and_keeps_the_token_in_memory() 
         assert!(!script.contains(forbidden), "adm.js uses {forbidden}");
     }
     // Admin accounts sign in by username; no mailbox address or token fallback.
-    assert!(script.contains("{ username, password }"));
+    assert!(script.contains("{ username, password, code }"));
     assert!(script.contains("rmail admin add <username>"));
-    for forbidden in ["adm-login-token", "{ address, password }", "API token"] {
+    // (API tokens are managed on their own page, never typed into the login form.)
+    for forbidden in ["adm-login-token", "{ address, password }"] {
         assert!(
             !script.contains(forbidden),
             "adm.js still has {forbidden:?}"
