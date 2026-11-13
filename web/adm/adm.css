@@ -938,6 +938,16 @@
     grid-template-columns: 1fr;
     gap: 3px;
   }
+
+  /* Every toolbar action and the search stay reachable on phones. */
+  .adm-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .adm-search {
+    width: 100%;
+    margin-left: 0;
+  }
 }
 
 /* Sign-in, empty states and live-data helpers */
