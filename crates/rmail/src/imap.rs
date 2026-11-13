@@ -1273,10 +1273,36 @@ enum StatusItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SearchKey {
     All,
-    Flag { flag: String, present: bool },
+    Flag {
+        flag: String,
+        present: bool,
+    },
     Sequence(SequenceSet),
     Uid(SequenceSet),
-    Header { field: String, needle: Vec<u8> },
+    Header {
+        field: String,
+        needle: Vec<u8>,
+    },
+    /// BODY: the body section; TEXT: header and body.
+    Body {
+        needle: Vec<u8>,
+        whole: bool,
+    },
+    /// BEFORE/ON/SINCE on INTERNALDATE (`sent: false`) or SENTBEFORE/SENTON/
+    /// SENTSINCE on the Date header (`sent: true`), by day (RFC 3501 6.4.4).
+    Date {
+        sent: bool,
+        order: std::cmp::Ordering,
+        day: i64,
+        inclusive: bool,
+    },
+    /// LARGER (`larger: true`) or SMALLER than this many bytes.
+    Size {
+        larger: bool,
+        bytes: u64,
+    },
+    /// Never matches (RECENT/NEW: rmail keeps no \Recent state).
+    Nothing,
     Not(Box<SearchKey>),
     Or(Box<SearchKey>, Box<SearchKey>),
     And(Vec<SearchKey>),
@@ -1923,12 +1949,51 @@ impl<'a> Cursor<'a> {
                             needle,
                         })
                     }
-                    "NEW" | "OLD" | "RECENT" | "KEYWORD" | "UNKEYWORD" | "FROM" | "TO" | "CC"
-                    | "BCC" | "SUBJECT" | "BODY" | "TEXT" | "BEFORE" | "SINCE" | "ON"
-                    | "SENTBEFORE" | "SENTSINCE" | "SENTON" | "LARGER" | "SMALLER"
-                    | "MESSAGEID" | "INREPLYTO" | "CHARSET" => {
-                        Err(ParseError::invalid("Unsupported search key"))
+                    "FROM" | "TO" | "CC" | "BCC" | "SUBJECT" => Ok(SearchKey::Header {
+                        field: upper,
+                        needle: self.astring()?,
+                    }),
+                    "BODY" | "TEXT" => Ok(SearchKey::Body {
+                        needle: self.astring()?,
+                        whole: upper == "TEXT",
+                    }),
+                    "BEFORE" | "ON" | "SINCE" | "SENTBEFORE" | "SENTON" | "SENTSINCE" => {
+                        let value = String::from_utf8(self.astring()?)
+                            .map_err(|_| ParseError::invalid("Invalid search date"))?;
+                        let day = search_day(&value)
+                            .ok_or_else(|| ParseError::invalid("Invalid search date"))?;
+                        let sent = upper.starts_with("SENT");
+                        let (order, inclusive) = match upper.trim_start_matches("SENT") {
+                            "BEFORE" => (std::cmp::Ordering::Less, false),
+                            "ON" => (std::cmp::Ordering::Equal, true),
+                            _ => (std::cmp::Ordering::Greater, true),
+                        };
+                        Ok(SearchKey::Date {
+                            sent,
+                            order,
+                            day,
+                            inclusive,
+                        })
                     }
+                    "LARGER" | "SMALLER" => {
+                        let bytes = self
+                            .atom()?
+                            .parse()
+                            .map_err(|_| ParseError::invalid("Invalid search size"))?;
+                        Ok(SearchKey::Size {
+                            larger: upper == "LARGER",
+                            bytes,
+                        })
+                    }
+                    "KEYWORD" | "UNKEYWORD" => {
+                        let flag = self.atom()?.to_owned();
+                        Ok(SearchKey::Flag {
+                            flag,
+                            present: upper == "KEYWORD",
+                        })
+                    }
+                    "OLD" => Ok(SearchKey::All),
+                    "NEW" | "RECENT" => Ok(SearchKey::Nothing),
                     _ => {
                         if looks_like_sequence_set(atom) {
                             Ok(SearchKey::Sequence(parse_sequence_set(
@@ -1944,6 +2009,34 @@ impl<'a> Cursor<'a> {
             _ => Err(ParseError::invalid("Invalid search criteria")),
         }
     }
+}
+
+/// Day number of an IMAP search date (`1-Feb-1994`), an INTERNALDATE date
+/// part (`07-Feb-2024`) or an RFC 5322 Date (`Wed, 7 Feb 2024 12:00 +0000`);
+/// time and zone are ignored, as RFC 3501 asks.
+fn search_day(value: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let value = value.trim().trim_matches('"');
+    let value = value.split_once(',').map_or(value, |(_, rest)| rest);
+    let mut parts = value
+        .split(|c: char| c == '-' || c.is_whitespace())
+        .filter(|p| !p.is_empty());
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = parts.next()?.to_ascii_lowercase();
+    let month = MONTHS.iter().position(|m| month.starts_with(m))? as i64 + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || !(1..=9999).contains(&year) {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy)
 }
 
 fn looks_like_sequence_set(value: &str) -> bool {
@@ -3774,13 +3867,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
 
 fn search_needs_body(key: &SearchKey) -> bool {
     match key {
-        SearchKey::Header { .. } => true,
+        SearchKey::Header { .. } | SearchKey::Body { .. } => true,
+        SearchKey::Date { sent, .. } => *sent,
         SearchKey::Not(inner) => search_needs_body(inner),
         SearchKey::Or(left, right) => search_needs_body(left) || search_needs_body(right),
         SearchKey::And(keys) => keys.iter().any(search_needs_body),
-        SearchKey::All | SearchKey::Flag { .. } | SearchKey::Sequence(_) | SearchKey::Uid(_) => {
-            false
-        }
+        SearchKey::All
+        | SearchKey::Flag { .. }
+        | SearchKey::Sequence(_)
+        | SearchKey::Uid(_)
+        | SearchKey::Size { .. }
+        | SearchKey::Nothing => false,
     }
 }
 
@@ -3800,6 +3897,35 @@ fn search_matches(
             let (header, _) = split_message(&message.raw);
             header_value(header, field).is_some_and(|value| contains_ci(value, needle))
         }
+        SearchKey::Body { needle, whole } => {
+            // shortcut: raw bytes, no MIME/transfer decoding; decode parts if clients need it.
+            let (_, body) = split_message(&message.raw);
+            contains_ci(if *whole { &message.raw } else { body }, needle)
+        }
+        SearchKey::Date {
+            sent,
+            order,
+            day,
+            inclusive,
+        } => {
+            let date = if *sent {
+                let (header, _) = split_message(&message.raw);
+                header_value(header, "DATE")
+                    .and_then(|v| std::str::from_utf8(v).ok())
+                    .and_then(search_day)
+            } else {
+                search_day(message.internal_date.split(' ').next().unwrap_or(""))
+            };
+            date.is_some_and(|date| date.cmp(day) == *order || (*inclusive && date == *day))
+        }
+        SearchKey::Size { larger, bytes } => {
+            if *larger {
+                message.size > *bytes
+            } else {
+                message.size < *bytes
+            }
+        }
+        SearchKey::Nothing => false,
         SearchKey::Not(inner) => !search_matches(inner, message, sequence, count, max_uid),
         SearchKey::Or(left, right) => {
             search_matches(left, message, sequence, count, max_uid)

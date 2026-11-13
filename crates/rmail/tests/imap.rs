@@ -711,6 +711,42 @@ fn store_search_and_read_only_semantics() {
         reply(&mut session, "r15 SEARCH X-UNKNOWN\r\n")
             .contains("r15 BAD Unsupported search key\r\n")
     );
+    // RFC 3501 header shorthands, body/text, dates, sizes and keywords.
+    for (command, expected) in [
+        ("s1 SEARCH SUBJECT welcome\r\n", "* SEARCH 1 3\r\n"),
+        (
+            "s2 SEARCH FROM alice@example.test\r\n",
+            "* SEARCH 1 2 3 4\r\n",
+        ),
+        ("s3 SEARCH TO nobody\r\n", "* SEARCH\r\n"),
+        ("s4 SEARCH BODY \"second body\"\r\n", "* SEARCH 1\r\n"),
+        ("s5 SEARCH TEXT quarterly\r\n", "* SEARCH 2\r\n"),
+        ("s6 SEARCH BODY quarterly\r\n", "* SEARCH\r\n"),
+        ("s7 SEARCH SINCE 7-Feb-2024\r\n", "* SEARCH 1 2 3 4\r\n"),
+        ("s8 SEARCH BEFORE 7-Feb-2024\r\n", "* SEARCH\r\n"),
+        ("s9 SEARCH ON 07-Feb-2024\r\n", "* SEARCH 1 2 3 4\r\n"),
+        ("s10 SEARCH SENTSINCE 8-Feb-2024\r\n", "* SEARCH\r\n"),
+        (
+            "s11 SEARCH SENTBEFORE 1-Mar-2024\r\n",
+            "* SEARCH 1 2 3 4\r\n",
+        ),
+        ("s12 SEARCH LARGER 1000000\r\n", "* SEARCH\r\n"),
+        (
+            "s13 SEARCH SMALLER 1000000 SUBJECT archived\r\n",
+            "* SEARCH 4\r\n",
+        ),
+        ("s14 SEARCH OLD\r\n", "* SEARCH 1 2 3 4\r\n"),
+        ("s15 SEARCH NEW\r\n", "* SEARCH\r\n"),
+        ("s16 SEARCH KEYWORD $Label1\r\n", "* SEARCH\r\n"),
+        ("s17 SEARCH UNKEYWORD $Label1\r\n", "* SEARCH 1 2 3 4\r\n"),
+    ] {
+        let response = reply(&mut session, command);
+        assert!(response.contains(expected), "{command}: {response}");
+    }
+    assert!(
+        reply(&mut session, "s18 SEARCH SINCE 31-Foo-2024\r\n")
+            .contains("s18 BAD Invalid search date\r\n")
+    );
 
     // EXAMINE is read-only even though it enters the Selected state.
     let response = reply(&mut session, "r16 EXAMINE INBOX\r\n");
