@@ -331,6 +331,22 @@ const PAGES: &[(u8, &str, &[&str])] = &[
         ],
     ),
     (
+        8,
+        "MeetingResponse",
+        &[
+            "CalendarId",
+            "CollectionId",
+            "MeetingResponse",
+            "RequestId",
+            "Request",
+            "Result",
+            "Status",
+            "UserResponse",
+            "Version",
+            "InstanceId",
+        ],
+    ),
+    (
         7,
         "FolderHierarchy",
         &[

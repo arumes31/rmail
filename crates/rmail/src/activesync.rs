@@ -27,8 +27,10 @@
 //! `@calendar` from the CalDAV/CardDAV files (both directions; event times
 //! are sent in UTC).
 //! Recurrence (daily/weekly/monthly/yearly), organizer and attendees are
-//! mapped; exceptions and meeting-request mail are not. Base64-encoded request lines
-//! (older Windows clients) are not decoded.
+//! mapped; invitation mails appear as meeting requests and MeetingResponse
+//! files accepted ones into the calendar. Deleted occurrences map to
+//! exceptions; changed single occurrences are not kept. Base64-encoded request lines
+//! (Windows clients) are decoded too.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +56,7 @@ use crate::wbxml::{self, Element};
 
 const PATH: &str = "/Microsoft-Server-ActiveSync";
 const VERSIONS: &str = "2.5,12.0,12.1,14.0,14.1";
-const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,MoveItems,GetItemEstimate,Settings,Ping,ItemOperations,Provision";
+const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,MoveItems,GetItemEstimate,Settings,Ping,ItemOperations,Provision,MeetingResponse";
 const WBXML: &str = "application/vnd.ms-sync.wbxml";
 const MAX_REQUEST: usize = 40 * 1024 * 1024;
 const MAX_WINDOW: usize = 200;
@@ -153,7 +155,7 @@ fn valid_address(address: &str) -> bool {
 
 // ---- protocol endpoint -------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct EasQuery {
     #[serde(rename = "Cmd", default)]
     cmd: String,
@@ -163,6 +165,90 @@ struct EasQuery {
     device_type: String,
     #[serde(rename = "SaveInSent", default)]
     save_in_sent: String,
+}
+
+/// MS-ASHTTP 2.2.1.1.1.1: the request line as base64 binary (Windows
+/// clients). Only the fields the server uses are kept.
+fn base64_query(raw: &str) -> Option<EasQuery> {
+    const COMMANDS: [&str; 23] = [
+        "Sync",
+        "SendMail",
+        "SmartForward",
+        "SmartReply",
+        "GetAttachment",
+        "",
+        "",
+        "",
+        "",
+        "FolderSync",
+        "FolderCreate",
+        "FolderDelete",
+        "FolderUpdate",
+        "MoveItems",
+        "GetItemEstimate",
+        "MeetingResponse",
+        "Search",
+        "Settings",
+        "Ping",
+        "ItemOperations",
+        "Provision",
+        "ResolveRecipients",
+        "ValidateCert",
+    ];
+    let decoded = percent_decode(raw);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(decoded.trim())
+        .ok()?;
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let slice = bytes.get(at..at.checked_add(n)?)?;
+        at += n;
+        Some(slice)
+    };
+    let _version = take(1)?;
+    let command = *COMMANDS.get(usize::from(take(1)?[0]))?;
+    let _locale = take(2)?;
+    let id_len = usize::from(take(1)?[0]);
+    let device_id = String::from_utf8(take(id_len)?.to_vec()).ok()?;
+    let key_len = usize::from(take(1)?[0]);
+    let _policy_key = take(key_len)?;
+    let type_len = usize::from(take(1)?[0]);
+    let device_type = String::from_utf8(take(type_len)?.to_vec()).ok()?;
+    let mut query = EasQuery {
+        cmd: command.to_owned(),
+        device_id,
+        device_type,
+        save_in_sent: String::new(),
+    };
+    // Parameters: tag, length, value. Tag 7 = Options (bit 0x01 SaveInSent).
+    while let Some(tag) = take(1) {
+        let tag = tag[0];
+        let len = usize::from(take(1)?[0]);
+        let value = take(len)?;
+        if tag == 7 && value.first().is_some_and(|v| v & 0x01 != 0) {
+            query.save_in_sent = "T".into();
+        }
+    }
+    (!query.cmd.is_empty()).then_some(query)
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = raw.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn unauthorized() -> Response {
@@ -193,7 +279,7 @@ fn wbxml_reply(root: &Element) -> Response {
 async fn endpoint(
     State(state): State<Arc<ActiveSync>>,
     method: Method,
-    Query(query): Query<EasQuery>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -205,6 +291,17 @@ async fn endpoint(
     if method == Method::OPTIONS {
         return with_eas_headers(StatusCode::OK.into_response());
     }
+    let raw_query = uri.query().unwrap_or("");
+    let query = if raw_query.contains('=') && raw_query.contains("Cmd") {
+        Query::<EasQuery>::try_from_uri(&uri)
+            .map(|q| q.0)
+            .unwrap_or_default()
+    } else {
+        match base64_query(raw_query) {
+            Some(query) => query,
+            None => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    };
     if method != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -270,6 +367,11 @@ async fn endpoint(
         "ItemOperations" => {
             session
                 .blocking(move |s| s.item_operations(request.as_ref()))
+                .await
+        }
+        "MeetingResponse" => {
+            session
+                .blocking(move |s| s.meeting_response(request.as_ref()))
                 .await
         }
         "Ping" => session.ping(request).await,
@@ -1294,7 +1396,16 @@ fn application_data(message: &Message, state: &CollectionState, folder: &str) ->
             data.push(attachments);
         }
     }
-    data.push(Element::text("Email:MessageClass", "IPM.Note"));
+    match meeting_request(&parts) {
+        Some(request) => {
+            data.push(request);
+            data.push(Element::text(
+                "Email:MessageClass",
+                "IPM.Schedule.Meeting.Request",
+            ));
+        }
+        None => data.push(Element::text("Email:MessageClass", "IPM.Note")),
+    }
     data.push(Element::text("Email:InternetCPID", "65001"));
     data.push(if flagged {
         Element::new("Email:Flag").with(Element::text("Email:FlagStatus", "2"))
@@ -1843,6 +1954,152 @@ impl Session {
     }
 }
 
+/// The VEVENT text of an invitation (`text/calendar` with METHOD:REQUEST).
+fn invitation(parts: &[crate::mime::Part]) -> Option<String> {
+    parts
+        .iter()
+        .filter(|p| p.media_type == "text/calendar" || p.media_type == "application/ics")
+        .map(crate::mime::Part::text)
+        .find(|text| {
+            text.to_ascii_uppercase().contains("METHOD:REQUEST") && text.contains("BEGIN:VEVENT")
+        })
+}
+
+/// GlobalObjId for an iCalendar UID (MS-OXOCAL 2.2.1.27).
+fn global_obj_id(uid: &str) -> String {
+    let mut data = b"vCal-Uid".to_vec();
+    data.extend_from_slice(&[1, 0, 0, 0]);
+    data.extend_from_slice(uid.as_bytes());
+    data.push(0);
+    let mut id = vec![
+        0x04, 0x00, 0x00, 0x00, 0x82, 0x00, 0xE0, 0x00, 0x74, 0xC5, 0xB7, 0x10, 0x1A, 0x82, 0xE0,
+        0x08,
+    ];
+    id.extend_from_slice(&[0u8; 20]); // instance date, creation time, reserved
+    id.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    id.extend_from_slice(&data);
+    base64::engine::general_purpose::STANDARD.encode(id)
+}
+
+/// `Email:MeetingRequest` for an invitation mail, or `None`.
+fn meeting_request(parts: &[crate::mime::Part]) -> Option<Element> {
+    let text = invitation(parts)?;
+    let props = props(&text, "VEVENT");
+    let get = |n: &str| props.iter().find(|(name, _, _)| name == n);
+    let all_day = get("DTSTART")
+        .is_some_and(|(_, p, v)| p.to_ascii_uppercase().contains("VALUE=DATE") || v.len() == 8);
+    let mut request = Element::new("Email:MeetingRequest").with(Element::text(
+        "Email:AllDayEvent",
+        if all_day { "1" } else { "0" },
+    ));
+    if let Some((_, _, start)) = get("DTSTART") {
+        request.push(Element::text("Email:StartTime", eas_time(start)));
+    }
+    if let Some((_, _, stamp)) = get("DTSTAMP") {
+        request.push(Element::text("Email:DTStamp", eas_time(stamp)));
+    }
+    if let Some((_, _, end)) = get("DTEND").or_else(|| get("DTSTART")) {
+        request.push(Element::text("Email:EndTime", eas_time(end)));
+    }
+    request.push(Element::text("Email:InstanceType", "0"));
+    if let Some((_, _, location)) = get("LOCATION") {
+        request.push(Element::text("Email:Location", location.as_str()));
+    }
+    if let Some((_, params, organizer)) = get("ORGANIZER") {
+        let email = mailto(organizer);
+        let shown = match param(params, "CN") {
+            Some(name) => format!("\"{name}\" <{email}>"),
+            None => email,
+        };
+        request.push(Element::text("Email:Organizer", shown));
+    }
+    request.push(Element::text("Email:ResponseRequested", "1"));
+    request.push(Element::text("Email:Sensitivity", "0"));
+    request.push(Element::text("Email:BusyStatus", "2"));
+    request.push(Element::text(
+        "Email:TimeZone",
+        base64::engine::general_purpose::STANDARD.encode([0u8; 172]),
+    ));
+    if let Some((_, _, uid)) = get("UID") {
+        request.push(Element::text("Email:GlobalObjId", global_obj_id(uid)));
+    }
+    Some(request)
+}
+
+impl Session {
+    /// Accept (1), tentatively accept (2) or decline (3) an invitation: the
+    /// event goes into (or out of) the default calendar. The phone sends the
+    /// reply mail to the organizer itself.
+    fn meeting_response(&self, request: Option<&Element>) -> Response {
+        let Some(mailbox) = self.mailbox() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let calendar = self.pim_dir(CALENDAR_ID);
+        let mut root = Element::new("MeetingResponse:MeetingResponse");
+        for item in request
+            .iter()
+            .flat_map(|r| r.children_named("MeetingResponse:Request"))
+        {
+            let id = item.child_text("MeetingResponse:RequestId").unwrap_or("");
+            let folder = item
+                .child_text("MeetingResponse:CollectionId")
+                .unwrap_or("");
+            let answer = item
+                .child_text("MeetingResponse:UserResponse")
+                .unwrap_or("");
+            let mut result = Element::new("MeetingResponse:Result")
+                .with(Element::text("MeetingResponse:RequestId", id));
+            let event = uid_of(id, folder)
+                .and_then(|uid| load_message(&mailbox, folder, uid))
+                .and_then(|message| invitation(&crate::mime::parts(&message.raw)));
+            match (event, &calendar, answer) {
+                (Some(text), Some((dir, extension)), "1" | "2" | "3") => {
+                    let uid = props(&text, "VEVENT")
+                        .into_iter()
+                        .find(|(n, _, _)| n == "UID")
+                        .map(|(_, _, v)| v)
+                        .unwrap_or_default();
+                    let stem = if safe_stem(&uid) {
+                        uid
+                    } else {
+                        content_hash(&uid)
+                    };
+                    let path = dir.join(format!("{stem}{extension}"));
+                    let stored = if answer == "3" {
+                        match std::fs::remove_file(&path) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                            _ => Ok(()),
+                        }
+                    } else {
+                        // Keep the event, without the iTIP method.
+                        let event: String = text
+                            .lines()
+                            .filter(|l| !l.to_ascii_uppercase().starts_with("METHOD:"))
+                            .map(|l| format!("{}\r\n", l.trim_end_matches('\r')))
+                            .collect();
+                        std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, event))
+                    };
+                    match stored {
+                        Ok(()) => {
+                            result.push(Element::text("MeetingResponse:Status", "1"));
+                            if answer != "3" {
+                                result.push(Element::text(
+                                    "MeetingResponse:CalendarId",
+                                    server_pim_id(CALENDAR_ID, &stem),
+                                ));
+                            }
+                        }
+                        Err(_) => result.push(Element::text("MeetingResponse:Status", "4")),
+                    }
+                }
+                _ => result.push(Element::text("MeetingResponse:Status", "2")),
+            }
+            root.push(result);
+        }
+        wbxml_reply(&root)
+    }
+}
+
 fn server_pim_id(folder: &str, stem: &str) -> String {
     format!("{folder}:{stem}")
 }
@@ -1949,6 +2206,25 @@ fn pim_data(text: &str, calendar: bool) -> Element {
             && let Some(recurrence) = recurrence_from(rule)
         {
             data.push(recurrence);
+            // Deleted occurrences of the series.
+            let removed: Vec<String> = props
+                .iter()
+                .filter(|(n, _, _)| n == "EXDATE")
+                .flat_map(|(_, _, v)| v.split(',').map(eas_time).collect::<Vec<_>>())
+                .filter(|t| !t.is_empty())
+                .take(256)
+                .collect();
+            if !removed.is_empty() {
+                let mut exceptions = Element::new("Calendar:Exceptions");
+                for start in removed {
+                    exceptions.push(
+                        Element::new("Calendar:Exception")
+                            .with(Element::text("Calendar:Deleted", "1"))
+                            .with(Element::text("Calendar:ExceptionStartTime", start)),
+                    );
+                }
+                data.push(exceptions);
+            }
         }
         data.push(Element::text("Calendar:Sensitivity", "0"));
         data.push(Element::text("Calendar:BusyStatus", "2"));
@@ -2137,6 +2413,23 @@ fn ics_from(data: &Element, uid: &str) -> String {
     }
     if let Some(rule) = data.child("Calendar:Recurrence").and_then(rrule_from) {
         ics.push_str(&format!("RRULE:{rule}\r\n"));
+        for exception in data
+            .child("Calendar:Exceptions")
+            .into_iter()
+            .flat_map(|e| e.children_named("Calendar:Exception"))
+            .take(256)
+        {
+            if exception.child_text("Calendar:Deleted") != Some("1") {
+                continue; // shortcut: changed single occurrences are not kept
+            }
+            let start = exception
+                .child("Calendar:ExceptionStartTime")
+                .and_then(Element::value)
+                .unwrap_or_default();
+            if let Some(start) = time(start) {
+                ics.push_str(&format!("EXDATE{kind}:{start}\r\n"));
+            }
+        }
     }
     let organizer = value("Calendar:OrganizerEmail");
     if valid_address(organizer.trim()) {
@@ -2749,6 +3042,15 @@ mod tests {
             "{back}"
         );
         assert!(back.contains("ORGANIZER:mailto:ann@example.test"));
+        // A deleted occurrence survives the round trip.
+        let with_gap = ics.replace("RRULE:", "EXDATE:20261118T080000Z\r\nRRULE:");
+        let data = pim_data(&with_gap, true);
+        let exception = data.child("Calendar:Exceptions").unwrap().children[0].clone();
+        assert_eq!(
+            exception.child_text("Calendar:ExceptionStartTime"),
+            Some("20261118T080000Z")
+        );
+        assert!(ics_from(&data, "r1").contains("EXDATE:20261118T080000Z"));
         assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
     }
 
@@ -2812,6 +3114,134 @@ mod tests {
         );
         provision(Some(&done), root.path(), &device);
         assert!(device.join("blocked").exists() && !device.join("wipe").exists());
+    }
+
+    #[tokio::test]
+    async fn invitations_show_as_meeting_requests_and_can_be_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let mail_root = root.path().join("mail");
+        let maildir =
+            crate::maildir::Maildir::create(mail_root.join("example.test/ann/Maildir")).unwrap();
+        let invite = "From: Bob <bob@example.org>\r\nTo: ann@example.test\r\nSubject: Planning\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nJoin us\r\n--b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:plan-42@example.org\r\nSUMMARY:Planning\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nORGANIZER;CN=Bob:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b--\r\n";
+        maildir
+            .deliver(invite.as_bytes(), crate::maildir::MaildirLimits::default())
+            .unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let session = Session {
+            state: Arc::new(
+                ActiveSync::new(
+                    mail_root,
+                    root.path().join("activesync"),
+                    SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default())
+                        .unwrap(),
+                    crate::submit::default_throttle(),
+                    stop,
+                )
+                .with_dav_root(root.path().join("dav")),
+            ),
+            address: "ann@example.test".into(),
+            device_dir: root.path().join("activesync/ann@example.test/dev1"),
+        };
+        let mailbox = session.mailbox().unwrap();
+        let mut message = mailbox
+            .snapshot("INBOX")
+            .unwrap()
+            .unwrap()
+            .messages
+            .remove(0);
+        mailbox.load_body("INBOX", &mut message).unwrap();
+        let data = application_data(
+            &message,
+            &CollectionState {
+                body_type: 1,
+                ..CollectionState::default()
+            },
+            "INBOX",
+        );
+        assert_eq!(
+            data.child_text("Email:MessageClass"),
+            Some("IPM.Schedule.Meeting.Request")
+        );
+        let request = data.child("Email:MeetingRequest").unwrap();
+        assert_eq!(
+            request.child_text("Email:StartTime"),
+            Some("20261201T090000Z")
+        );
+        assert_eq!(
+            request.child_text("Email:Organizer"),
+            Some("\"Bob\" <bob@example.org>")
+        );
+        assert!(request.child_text("Email:GlobalObjId").is_some());
+        assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
+
+        let respond = |answer: &str| {
+            Element::new("MeetingResponse:MeetingResponse").with(
+                Element::new("MeetingResponse:Request")
+                    .with(Element::text("MeetingResponse:UserResponse", answer))
+                    .with(Element::text("MeetingResponse:CollectionId", "INBOX"))
+                    .with(Element::text(
+                        "MeetingResponse:RequestId",
+                        format!("INBOX:{}", message.uid),
+                    )),
+            )
+        };
+        let accepted = decoded(session.meeting_response(Some(&respond("1")))).await;
+        let result = accepted.child("MeetingResponse:Result").unwrap();
+        assert_eq!(result.child_text("MeetingResponse:Status"), Some("1"));
+        assert_eq!(
+            result.child_text("MeetingResponse:CalendarId"),
+            Some("@calendar:plan-42@example.org")
+        );
+        let event = std::fs::read_to_string(
+            root.path()
+                .join("dav/ann@example.test/calendars/default/plan-42@example.org.ics"),
+        )
+        .unwrap();
+        assert!(event.contains("SUMMARY:Planning") && !event.contains("METHOD:"));
+        let declined = decoded(session.meeting_response(Some(&respond("3")))).await;
+        assert_eq!(
+            declined
+                .child("MeetingResponse:Result")
+                .unwrap()
+                .child_text("MeetingResponse:Status"),
+            Some("1")
+        );
+        assert!(
+            !root
+                .path()
+                .join("dav/ann@example.test/calendars/default/plan-42@example.org.ics")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn base64_request_lines_decode() {
+        // Version 141, Sync (0), locale 0x0409, device "Dev1", no policy
+        // key, type "WP8", Options parameter with SaveInSent.
+        let mut raw = vec![141u8, 0, 0x09, 0x04, 4];
+        raw.extend_from_slice(b"Dev1");
+        raw.push(0);
+        raw.push(3);
+        raw.extend_from_slice(b"WP8");
+        raw.extend_from_slice(&[7, 1, 0x01]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let query = base64_query(&encoded.replace('+', "%2B")).unwrap();
+        assert_eq!(
+            (
+                query.cmd.as_str(),
+                query.device_id.as_str(),
+                query.device_type.as_str()
+            ),
+            ("Sync", "Dev1", "WP8")
+        );
+        assert_eq!(query.save_in_sent, "T");
+        raw[1] = 18;
+        let ping = base64_query(&base64::engine::general_purpose::STANDARD.encode(&raw)).unwrap();
+        assert_eq!(ping.cmd, "Ping");
+        assert!(base64_query("not base64!").is_none());
+        assert!(
+            base64_query(&base64::engine::general_purpose::STANDARD.encode([141u8, 99])).is_none()
+        );
     }
 
     #[test]
