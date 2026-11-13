@@ -316,9 +316,291 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     Ok(())
 }
 
+// ---- accounts (users.db) -------------------------------------------------
+
+/// One `users` row of a the legacy server `users.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyUser {
+    pub address: String,
+    pub name: Option<String>,
+    /// SHA512-CRYPT without the `{SHA512-CRYPT}` scheme prefix.
+    pub password_hash: Option<String>,
+    pub disabled: bool,
+    pub domain_admin: bool,
+    pub super_admin: bool,
+    pub strict_from_disabled: bool,
+    pub redirect_only: bool,
+    pub redirect_to: Option<String>,
+    pub discard: bool,
+    pub internal_only: bool,
+    pub copy_to_sent: bool,
+    pub quota: Option<i64>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LegacyAccounts {
+    /// (name, disabled)
+    pub domains: Vec<(String, bool)>,
+    pub users: Vec<LegacyUser>,
+    /// (CIDR, block) from the `guard` table.
+    pub guard: Vec<(String, bool)>,
+    /// Rows in tables rmail does not import (limits, passkeys).
+    pub not_imported: Vec<(String, i64)>,
+}
+
+/// Read accounts, domains and IP allow/block entries (read-only).
+pub fn read_accounts(users_db: &Path) -> Result<LegacyAccounts, String> {
+    let db = open(users_db).ok_or_else(|| format!("cannot open {}", users_db.display()))?;
+    let flag =
+        |r: &rusqlite::Row<'_>, i: usize| r.get::<_, Option<bool>>(i).map(|v| v.unwrap_or(false));
+    let mut accounts = LegacyAccounts::default();
+    let mut domains = db
+        .prepare("SELECT name, disabled FROM domains ORDER BY name")
+        .map_err(|e| e.to_string())?;
+    accounts.domains = domains
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?.to_ascii_lowercase(), flag(r, 1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut users = db
+        .prepare(
+            "SELECT address, name, password, disabled, domainAdmin, superAdmin, strictFromDisabled, \
+             redirectOnly, redirectTo, discard, internalOnly, copyToSent, quota FROM users ORDER BY address",
+        )
+        .map_err(|e| e.to_string())?;
+    accounts.users = users
+        .query_map([], |r| {
+            let password: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let hash = password
+                .strip_prefix("{SHA512-CRYPT}")
+                .or_else(|| password.strip_prefix("{CRYPT}"))
+                .unwrap_or(&password)
+                .to_owned();
+            Ok(LegacyUser {
+                address: r.get::<_, String>(0)?.to_ascii_lowercase(),
+                name: r
+                    .get::<_, Option<String>>(1)?
+                    .filter(|n| !n.trim().is_empty()),
+                password_hash: Some(hash).filter(|h| h.starts_with("$6$")),
+                disabled: flag(r, 3)?,
+                domain_admin: flag(r, 4)?,
+                super_admin: flag(r, 5)?,
+                strict_from_disabled: flag(r, 6)?,
+                redirect_only: flag(r, 7)?,
+                redirect_to: r
+                    .get::<_, Option<String>>(8)?
+                    .filter(|t| !t.trim().is_empty()),
+                discard: flag(r, 9)?,
+                internal_only: flag(r, 10)?,
+                copy_to_sent: flag(r, 11)?,
+                quota: r.get(12)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = db.prepare("SELECT identifier, block FROM guard ORDER BY identifier") {
+        accounts.guard = guard
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, flag(r, 1)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+    }
+    for table in ["limits_domain", "limits_box", "limits_ip_relay", "webauthn"] {
+        let count: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > 0 {
+            accounts.not_imported.push((table.to_owned(), count));
+        }
+    }
+    Ok(accounts)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AccountImportSummary {
+    pub domains: usize,
+    pub mailboxes: usize,
+    pub aliases: usize,
+    pub flags_set: usize,
+    pub list_entries: usize,
+    pub failed: Vec<String>,
+}
+
+/// Create domains, mailboxes (with their existing password hashes), aliases
+/// and IP allow/block entries in rmail, then copy the account flags the admin
+/// functions do not take. Re-running updates instead of duplicating.
+pub async fn import_accounts(
+    accounts: &LegacyAccounts,
+    app_url: &str,
+    migrator_url: &str,
+) -> Result<AccountImportSummary, String> {
+    let app = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(app_url)
+        .await
+        .map_err(|_| "cannot connect DATABASE_URL")?;
+    let owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(migrator_url)
+        .await
+        .map_err(|_| "cannot connect MIGRATION_DATABASE_URL")?;
+    let mut summary = AccountImportSummary::default();
+    for (name, disabled) in &accounts.domains {
+        match sqlx::query("SELECT rmail.admin_domain_upsert($1,$2)")
+            .bind(name)
+            .bind(disabled)
+            .execute(&app)
+            .await
+        {
+            Ok(_) => summary.domains += 1,
+            Err(e) => summary.failed.push(format!("domain {name}: {e}")),
+        }
+    }
+    for user in &accounts.users {
+        let result = sqlx::query("SELECT rmail.admin_mailbox_upsert($1,$2,$3,$4,$5,$6,$7)")
+            .bind(&user.address)
+            .bind(&user.name)
+            .bind(&user.password_hash)
+            .bind(user.disabled)
+            .bind(&user.redirect_to)
+            .bind(user.redirect_only)
+            .bind(user.domain_admin)
+            .execute(&app)
+            .await;
+        match result {
+            Ok(_) if user.redirect_only => summary.aliases += 1,
+            Ok(_) => summary.mailboxes += 1,
+            Err(e) => {
+                summary.failed.push(format!("{}: {e}", user.address));
+                continue;
+            }
+        }
+        if user.strict_from_disabled
+            || user.discard
+            || user.internal_only
+            || user.copy_to_sent
+            || user.super_admin
+        {
+            let updated = sqlx::query(
+                "UPDATE rmail.identity_users u SET strict_from_disabled=$2, discard=$3, \
+                 internal_only=$4, copy_to_sent=$5, super_admin=$6 \
+                 FROM rmail.identity_activation a \
+                 WHERE a.singleton AND u.generation_id=a.generation_id AND u.address=$1",
+            )
+            .bind(&user.address)
+            .bind(user.strict_from_disabled)
+            .bind(user.discard)
+            .bind(user.internal_only)
+            .bind(user.copy_to_sent)
+            .bind(user.super_admin)
+            .execute(&owner)
+            .await;
+            match updated {
+                Ok(done) if done.rows_affected() == 1 => summary.flags_set += 1,
+                Ok(_) => summary
+                    .failed
+                    .push(format!("{}: flags not stored", user.address)),
+                Err(e) => summary.failed.push(format!("{} flags: {e}", user.address)),
+            }
+        }
+    }
+    for (pattern, block) in &accounts.guard {
+        match sqlx::query(
+            "INSERT INTO rmail.sender_lists (owner, kind, pattern) VALUES ('', $1, $2) \
+             ON CONFLICT (owner, kind, pattern) DO NOTHING",
+        )
+        .bind(if *block { "block" } else { "allow" })
+        .bind(pattern)
+        .execute(&app)
+        .await
+        {
+            Ok(_) => summary.list_entries += 1,
+            Err(e) => summary.failed.push(format!("guard {pattern}: {e}")),
+        }
+    }
+    Ok(summary)
+}
+
+/// `rmail import-legacy-users <users.db-copy>` (DATABASE_URL + MIGRATION_DATABASE_URL).
+pub async fn run_users_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let [_, path] = args else {
+        return Err("usage: rmail import-legacy-users <copy-of-users.db>".into());
+    };
+    let app = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
+    let owner = std::env::var("MIGRATION_DATABASE_URL")
+        .map_err(|_| "MIGRATION_DATABASE_URL is required")?;
+    let accounts = read_accounts(Path::new(path))?;
+    let quota = accounts.users.iter().filter(|u| u.quota.is_some()).count();
+    let summary = import_accounts(&accounts, &app, &owner).await?;
+    println!(
+        "domains {}, mailboxes {}, aliases {}, flags {}, IP list entries {}, failed {}",
+        summary.domains,
+        summary.mailboxes,
+        summary.aliases,
+        summary.flags_set,
+        summary.list_entries,
+        summary.failed.len()
+    );
+    for failure in &summary.failed {
+        println!("  failed: {failure}");
+    }
+    if quota > 0 {
+        println!("  note: {quota} quotas not imported (set them in the admin center)");
+    }
+    for (table, count) in &accounts.not_imported {
+        println!("  note: {count} rows in {table} not imported");
+    }
+    if summary.failed.is_empty() {
+        Ok(())
+    } else {
+        Err("some accounts were not imported".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_legacy_accounts_strips_hash_scheme_and_counts_skipped_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE domains (name CLOB, disabled BOOLEAN);
+             CREATE TABLE users (address CLOB, name CLOB, password CLOB, disabled BOOLEAN, domainAdmin BOOLEAN,
+               superAdmin BOOLEAN, strictFromDisabled BOOLEAN, redirectOnly BOOLEAN, redirectTo CLOB, discard BOOLEAN,
+               internalOnly BOOLEAN, copyToSent BOOLEAN, quota INTEGER);
+             CREATE TABLE guard (identifier CLOB, block BOOLEAN);
+             CREATE TABLE limits_box (identifier CLOB);
+             CREATE TABLE limits_domain (identifier CLOB);
+             CREATE TABLE limits_ip_relay (identifier CLOB);
+             CREATE TABLE webauthn (id INTEGER);
+             INSERT INTO domains VALUES ('Example.com', 0);
+             INSERT INTO users VALUES ('Ann@example.com','Ann','{SHA512-CRYPT}$6$salt$hash',0,0,1,1,0,NULL,0,0,0,NULL);
+             INSERT INTO users VALUES ('info@example.com',NULL,'',0,0,0,0,1,'ann@example.com,bob@example.org',0,0,0,NULL);
+             INSERT INTO guard VALUES ('192.0.2.0/24', 0);
+             INSERT INTO limits_box VALUES ('ann@example.com');",
+        )
+        .unwrap();
+        let accounts = read_accounts(&path).unwrap();
+        assert_eq!(accounts.domains, vec![("example.com".to_owned(), false)]);
+        let ann = &accounts.users[0];
+        assert_eq!(ann.address, "ann@example.com");
+        assert_eq!(ann.password_hash.as_deref(), Some("$6$salt$hash"));
+        assert!(ann.strict_from_disabled && ann.super_admin && !ann.redirect_only);
+        let alias = &accounts.users[1];
+        assert!(alias.redirect_only && alias.password_hash.is_none());
+        assert_eq!(
+            alias.redirect_to.as_deref(),
+            Some("ann@example.com,bob@example.org")
+        );
+        assert_eq!(accounts.guard, vec![("192.0.2.0/24".to_owned(), false)]);
+        assert_eq!(accounts.not_imported, vec![("limits_box".to_owned(), 1)]);
+    }
 
     #[test]
     fn imports_dav_shares_roundcube_and_sieve_from_a_legacy_copy() {
