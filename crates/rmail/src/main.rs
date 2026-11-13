@@ -325,8 +325,11 @@ async fn serve() -> Result<(), String> {
                     Ok((TlsSource::Npm(copier), initial))
                 } else {
                     // Disabled NPM never opens a copier or touches its source/state.
-                    let initial = rmail_tls::load(&files)
-                        .map_err(|_| "TLS initial material is invalid or unavailable")?;
+                    let initial = rmail_tls::load(&files).map_err(|error| {
+                        // The variant only (e.g. InvalidValidity for an expired certificate).
+                        eprintln!("rmail: {error}");
+                        "TLS initial material is invalid or unavailable"
+                    })?;
                     Ok((TlsSource::File(files), initial))
                 }
             }),

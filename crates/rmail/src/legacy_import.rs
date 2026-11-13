@@ -1,7 +1,7 @@
 //! Import user data from a copy of a the legacy server data directory into rmail:
 //! calendars, address books and their shares (Sabre `dav.db`), Roundcube
 //! contacts (`roundcube/roundcube.db`) and each mailbox's active Sieve script
-//! (`mail/<domain>/<user>/.dovecot.sieve`).
+//! (`domains/<domain>/<user>/.dovecot.sieve`).
 //!
 //! ```text
 //! rmail import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir>
@@ -33,9 +33,20 @@ fn open(path: &Path) -> Option<Connection> {
     if !path.is_file() {
         return None;
     }
+    // immutable: a copy in a directory we may not write to (WAL/-shm/locks
+    // would otherwise fail with "attempt to write a readonly database").
+    let uri = format!(
+        "file:{}?immutable=1",
+        path.to_str()?
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23")
+    );
     Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
     )
     .ok()
 }
@@ -290,7 +301,7 @@ pub fn import(
     if let Some(db) = open(&legacy_data.join("roundcube").join("roundcube.db")) {
         import_roundcube(&db, dav_root, &mut summary).map_err(|e| format!("roundcube.db: {e}"))?;
     }
-    import_sieve(&legacy_data.join("mail"), sieve_dir, &mut summary);
+    import_sieve(&legacy_data.join("domains"), sieve_dir, &mut summary);
     Ok(summary)
 }
 
@@ -630,7 +641,7 @@ mod tests {
              INSERT INTO contacts VALUES (6, 1, 1, NULL, 'Deleted', 'gone@example.org');",
         )
         .unwrap();
-        let home = legacy.path().join("mail/example.com/ann");
+        let home = legacy.path().join("domains/example.com/ann");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(
             home.join(".dovecot.sieve"),
