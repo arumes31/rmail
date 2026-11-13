@@ -202,7 +202,17 @@ async fn serve() -> Result<(), String> {
             dovecot_pool = Some(connected);
             Some(auth)
         }
-        None => None,
+        None => {
+            let mail_logins = ["IMAP_BIND", "IMAPS_BIND", "POP3_BIND", "POP3S_BIND"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some());
+            if mail_logins {
+                eprintln!(
+                    "rmail: DOVECOT_DATABASE_URL is not set; IMAP and POP3 logins will be refused"
+                );
+            }
+            None
+        }
     };
     let login_audit = std::sync::Arc::new(rmail::login_audit::LoginAuditor::default());
     // One pool and one validated `identity_userdb.home` map for every login

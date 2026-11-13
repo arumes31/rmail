@@ -70,6 +70,8 @@ services:
     command: ["serve"]
     environment:
       DATABASE_URL: "postgresql://rmail_app:${RMAIL_LAB_APP_PASSWORD:?}@postgres:5432/rmail"
+      # IMAP/POP3 passwords are checked through the separate Dovecot role.
+      DOVECOT_DATABASE_URL: "postgresql://rmail_dovecot:${RMAIL_LAB_DOVECOT_PASSWORD:?}@postgres:5432/rmail"
       MAIL_HOSTNAME: "${RMAIL_DEVICE_HOST:?}"
       HTTP_BIND: "0.0.0.0:8443"
       HEALTH_BIND: "127.0.0.1:8081"
