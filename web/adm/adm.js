@@ -186,7 +186,7 @@
     },
     {
       id: "servers", label: "servers", icon: "Server",
-      children: [["servers/haraka", "SMTP status"], ["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/dns", "DNS health"]],
+      children: [["servers/haraka", "SMTP status"], ["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/logs", "logs"], ["servers/dns", "DNS health"]],
     },
   ];
 
@@ -207,6 +207,7 @@
     "reporting/logins": { title: "sign-in log", description: "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
     "reporting/traffic": { title: "mail traffic", description: "Messages, spam and delivery results per day.", load: loadTraffic },
     "servers/dns": { title: "DNS health", description: "MX, SPF, DKIM and DMARC records of each accepted domain, as other mail servers see them.", load: loadDnsHealth },
+    "mailflow/remotedomains": { title: "remote domains", description: "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.", load: loadRemoteDomains },
     "mailflow/sendconnectors": { title: "send connectors", description: "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.", load: loadRelays },
     "servers/databases": { title: "databases", description: "Version of this server and the state of its PostgreSQL database.", load: loadDatabases },
     "permissions/apitokens": { title: "API tokens", description: "Bearer tokens for scripts and automation. They have full admin rights; a token is shown only once.", load: loadTokens },
@@ -222,6 +223,7 @@
     "protection/dmarc": { title: "DMARC reports", description: "Open an aggregate report (XML or .gz) that a receiving provider sent to your rua address, and see which servers sent mail as your domain and whether SPF and DKIM passed.", load: loadDmarc },
     "mobile/mailboxes": { title: "mobile device mailboxes", description: "Phones and tablets syncing mail over ActiveSync (server URL: https://<mail host>/Microsoft-Server-ActiveSync, user name = mail address).", load: loadDevices },
     "mobile/deviceaccess": { title: "mobile device access", description: "Block a device to stop it syncing, or remove its partnership so it starts over.", load: loadDevices },
+    "servers/logs": { title: "logs", description: "Recent server log lines (sign-ins, delivery, errors). Kept in memory; docker logs and SYSLOG_TARGET keep the full history.", load: loadLogs },
     "servers/backup": { title: "backup", description: "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. The PostgreSQL database is not included; dump it with pg_dump. Restore with: rmail backup restore <backup> <new data dir>, services stopped.", load: loadBackups },
     "servers/redis": { title: "Redis", description: "Flush cached Redis data.", load: loadRedis },
   };
@@ -2494,6 +2496,22 @@
               })
             ),
           },
+          {
+            label: "Remote wipe",
+            icon: "Warning",
+            run: need((row) =>
+              showConfirm("Wipe this device?", `At its next sync, ${row.device} of ${row.address} is told to erase itself (for a lost phone; some apps only remove the account). It is blocked afterwards.`, "Wipe", async () => {
+                try {
+                  await api("/mobile/devices/wipe", "POST", { address: row.address, device: row.device });
+                  toast("Wipe requested; it runs at the next sync.");
+                  render();
+                } catch (error) {
+                  handleError(error);
+                  return false;
+                }
+              })
+            ),
+          },
         ],
         true,
         () => view.update()
@@ -2515,10 +2533,58 @@
           ["User agent", row.d.user_agent || "-"],
           ["First sync", row.d.first_seen],
           ["Last sync", row.lastSeen],
+          ["Remote wipe", row.d.wipe_pending ? "pending" : "-"],
         ]);
       }
     );
     main.appendChild(view.element);
+    // Device policy for all ActiveSync devices.
+    const policy = await api("/mobile/policy").catch(() => null);
+    if (!policy) return;
+    const panel = section("device policy");
+    const form = node("div", "adm-form");
+    const require = checkbox(form, "Require a device password (PIN) to sync", policy.require_password);
+    const length = field(form, "Minimum password length", input("number", String(policy.min_password_length || 4)), "1 to 16. Devices accept the policy at their next sync.");
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save", "mt-btn mt-btn--primary", async () => {
+        try {
+          await api("/mobile/policy", "PUT", { require_password: require.checked, min_password_length: Number(length.value) || 4 });
+          toast("Device policy saved.");
+        } catch (error) {
+          if (error.status === 400) toast(error.message, "error");
+          else handleError(error);
+        }
+      })
+    );
+    form.appendChild(actions);
+    panel.appendChild(form);
+    main.appendChild(panel);
+  }
+
+  async function loadLogs(main) {
+    const search = input("search", state.logQuery || "");
+    search.placeholder = "Filter, e.g. failure, queue, imap";
+    search.setAttribute("aria-label", "Filter log lines");
+    const box = node("pre", "adm-log");
+    const show = async () => {
+      state.logQuery = search.value;
+      try {
+        const data = await api(`/logs?limit=1000&q=${encodeURIComponent(search.value)}`);
+        const lines = (data.lines || []).map((l) => `${new Date(l.at * 1000).toLocaleString()}  ${l.line}`);
+        box.textContent = lines.length ? lines.join("\n") : "No matching lines.";
+      } catch (error) {
+        handleError(error);
+      }
+    };
+    search.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") show();
+    });
+    main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: show }]));
+    const form = node("div", "adm-form");
+    field(form, "Filter", search, "Newest first; the last 5000 lines since the server started.");
+    main.append(form, box);
+    await show();
   }
 
   async function loadBackups(main) {
@@ -2565,6 +2631,87 @@
     const system = await api("/system");
     main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }]));
     main.appendChild(systemPanel(system));
+  }
+
+  async function loadRemoteDomains(main) {
+    const data = await api("/remote-domains");
+    const domains = data.domains || [];
+    const rows = domains.map((d, index) => ({
+      id: index,
+      domain: d.domain === "*" ? "* (all other domains)" : d.domain,
+      reply: d.auto_reply ? "allowed" : "blocked",
+      forward: d.auto_forward ? "allowed" : "blocked",
+      d,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const save = async (list, done) => {
+      try {
+        await api("/remote-domains", "PUT", { domains: list });
+        toast(done);
+        render();
+        return true;
+      } catch (error) {
+        if (error.status === 400) toast(error.message, "error");
+        else handleError(error);
+        return false;
+      }
+    };
+    const edit = (row) => {
+      const current = row ? row.d : { domain: domains.some((d) => d.domain === "*") ? "" : "*", auto_reply: true, auto_forward: false };
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const domain = field(wrapper, "Domain", input("text", current.domain), "* for all other domains; a domain also covers its subdomains.");
+      const reply = checkbox(wrapper, "Allow automatic replies", current.auto_reply);
+      const forward = checkbox(wrapper, "Allow automatic forwarding", current.auto_forward);
+      showDialog({
+        title: row ? "Edit remote domain" : "New remote domain",
+        body: wrapper,
+        confirmLabel: "Save",
+        onConfirm: () => {
+          const next = { domain: domain.value.trim(), auto_reply: reply.checked, auto_forward: forward.checked };
+          const list = domains.slice();
+          if (row) list[row.id] = next;
+          else list.push(next);
+          return save(list, "Remote domain saved.");
+        },
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: () => edit(null) },
+          { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a domain first.", "warning")) },
+          {
+            label: "Delete",
+            icon: "Delete",
+            run: () => {
+              const row = selected();
+              if (!row) return toast("Select a domain first.", "warning");
+              showConfirm("Delete remote domain?", `${row.domain} falls back to the * entry.`, "Delete", () => {
+                state.selectedId = null;
+                return save(domains.filter((_, index) => index !== row.id), "Remote domain deleted.");
+              });
+            },
+          },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "domain", label: "Domain", width: "40%" },
+        { key: "reply", label: "Automatic replies", width: "25%" },
+        { key: "forward", label: "Automatic forwarding" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.domain, "remote domain", "");
+        detailSection(pane, "settings", [["Automatic replies", row.reply], ["Automatic forwarding", row.forward]]);
+      }
+    );
+    main.appendChild(view.element);
   }
 
   async function loadRelays(main) {

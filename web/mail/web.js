@@ -358,6 +358,18 @@
     senderRow.appendChild(sender);
     header.appendChild(senderRow);
     reading.appendChild(header);
+    const SECURITY = {
+      "pgp-signed": ["Lock", "Signed with PGP. The signature is not checked here; open the message in a PGP-capable app to verify it."],
+      "smime-signed": ["Certificate", "Signed with S/MIME. The signature is not checked here; Outlook, Apple Mail or Thunderbird verify it."],
+      "pgp-encrypted": ["Lock", "Encrypted with PGP. Open it in a mail app that has your private key (for example Thunderbird)."],
+      "smime-encrypted": ["Lock", "Encrypted with S/MIME. Open it in a mail app that has your certificate."],
+    };
+    if (SECURITY[data.security]) {
+      const [iconName, text] = SECURITY[data.security];
+      const notice = node("div", "web-security");
+      notice.append(icon(iconName), document.createTextNode(` ${text}`));
+      reading.appendChild(notice);
+    }
 
     if (data.attachments.length) {
       const box = node("div", "web-attachments");
@@ -841,11 +853,19 @@ ${state.signature}${draft.text}` : draft.text;
     signature.setAttribute("aria-label", "Signature");
     personal.appendChild(node("span", "web-setting__label", "Signature"));
     personal.appendChild(signature);
-    const savePrefs = node("button", "mt-btn", "Save name and signature");
+    const pgpKey = node("textarea", "mt-textarea");
+    pgpKey.rows = 4;
+    pgpKey.value = prefs.pgp_public_key || "";
+    pgpKey.placeholder = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+    pgpKey.setAttribute("aria-label", "PGP public key");
+    personal.appendChild(node("span", "web-setting__label", "PGP public key (optional)"));
+    personal.appendChild(pgpKey);
+    personal.appendChild(node("p", "web-setting__hint", "Sent with your mail (Autocrypt), so recipients' mail apps can encrypt replies to you. Only the public key; keep the private key in your mail app."));
+    const savePrefs = node("button", "mt-btn", "Save name, signature and key");
     savePrefs.type = "button";
     savePrefs.addEventListener("click", async () => {
       try {
-        await api("/mail/prefs", { method: "PUT", body: { display_name: displayName.value.trim(), signature: signature.value } });
+        await api("/mail/prefs", { method: "PUT", body: { display_name: displayName.value.trim(), signature: signature.value, pgp_public_key: pgpKey.value.trim() } });
         state.signature = signature.value;
         toast("Saved.");
       } catch (error) {

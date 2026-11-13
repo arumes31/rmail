@@ -1100,3 +1100,14 @@
 .adm-tracebar .adm-field {
   min-width: 180px;
 }
+
+.adm-log {
+  max-height: 60vh;
+  overflow: auto;
+  padding: 12px;
+  font: 12px/1.5 Consolas, "Courier New", monospace;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--mt-surface-alt, #f3f2f1);
+  border: 1px solid var(--mt-border, #e1dfdd);
+}

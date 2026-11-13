@@ -8,8 +8,9 @@
 //! ```
 //!
 //! Settings live in `rmail.server_settings` (key `greylisting`).
-//! shortcut: triplets are kept in memory (bounded), so a restart greylists
-//! senders once more; persist them if that delay matters.
+//! Triplets and known networks live in memory (bounded) and are saved to
+//! `<data>/greylist.json` every five minutes and at shutdown, so a restart
+//! does not greylist known senders again.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -53,7 +54,7 @@ impl Default for GreylistSettings {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 struct Store {
     /// Triplet -> (first seen, passed, last seen).
     triplets: HashMap<String, (u64, bool, u64)>,
@@ -65,6 +66,7 @@ pub struct Greylist {
     pool: PgPool,
     settings: Mutex<GreylistSettings>,
     store: Mutex<Store>,
+    file: Option<std::path::PathBuf>,
 }
 
 /// /24 for IPv4, /64 for IPv6: providers retry from neighbouring addresses.
@@ -96,11 +98,67 @@ fn now_secs() -> u64 {
 
 impl Greylist {
     pub fn new(pool: PgPool) -> Arc<Self> {
+        Self::with_file(pool, None)
+    }
+
+    /// Like [`Self::new`], restoring and saving the triplets in `file`.
+    pub fn with_file(pool: PgPool, file: Option<std::path::PathBuf>) -> Arc<Self> {
+        let store = file
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).ok())
+            .filter(|store| {
+                store.triplets.len() <= MAX_ENTRIES && store.networks.len() <= MAX_ENTRIES
+            })
+            .unwrap_or_default();
         Arc::new(Self {
             pool,
             settings: Mutex::default(),
-            store: Mutex::default(),
+            store: Mutex::new(store),
+            file,
         })
+    }
+
+    /// Write the triplets to the file (temp file + rename).
+    pub fn save(&self) {
+        let Some(path) = &self.file else {
+            return;
+        };
+        let Ok(bytes) = self.store.lock().map(|store| serde_json::to_vec(&*store)) else {
+            return;
+        };
+        let Ok(bytes) = bytes else {
+            return;
+        };
+        let temp = path.with_extension("tmp");
+        if std::fs::write(&temp, bytes)
+            .and_then(|()| std::fs::rename(&temp, path))
+            .is_err()
+        {
+            eprintln!("rmail: could not save the greylist");
+        }
+    }
+
+    /// Save every five minutes and once more at `stop`.
+    pub async fn save_loop(
+        self: Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), &'static str> {
+        loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        let greylist = self.clone();
+                        let _ = tokio::task::spawn_blocking(move || greylist.save()).await;
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {
+                    let greylist = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || greylist.save()).await;
+                }
+            }
+        }
     }
 
     /// Load the stored settings (startup).
@@ -287,5 +345,29 @@ mod tests {
         );
         let lan: IpAddr = "192.168.1.5".parse().unwrap();
         assert_eq!(greylist.check_at(lan, "a@b.example", &rcpt, 1400), None);
+
+        // Saved triplets and networks survive a restart.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("greylist.json");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let first = Greylist::with_file(pool.clone(), Some(file.clone()));
+        *first.settings.lock().unwrap() = GreylistSettings {
+            enabled: true,
+            delay_secs: 300,
+        };
+        assert!(first.check_at(ip, "a@b.example", &rcpt, 1000).is_some());
+        assert_eq!(first.check_at(ip, "a@b.example", &rcpt, 1300), None);
+        first.save();
+        let second = Greylist::with_file(pool, Some(file));
+        *second.settings.lock().unwrap() = GreylistSettings {
+            enabled: true,
+            delay_secs: 300,
+        };
+        assert_eq!(
+            second.check_at(neighbour, "new@sender.example", &rcpt, 2000),
+            None
+        );
     }
 }

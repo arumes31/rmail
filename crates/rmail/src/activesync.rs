@@ -8,15 +8,25 @@
 //! GET          /api/v1/admin/mobile/devices                       (admin)
 //! POST         /api/v1/admin/mobile/devices/block {address,device,blocked}
 //! DELETE       /api/v1/admin/mobile/devices?address=&device=      (remove partnership)
+//! POST         /api/v1/admin/mobile/devices/wipe {address,device}  (remote wipe)
+//! GET/PUT      /api/v1/admin/mobile/policy {require_password,min_password_length}
+//! ```
+//!
+//! Device policy and remote wipe use provisioning: a device that has not
+//! accepted the current policy, or has a wipe pending, gets HTTP 449 until it
+//! sends Provision. A wiped device is blocked afterwards.
+//!
+//! ```text
 //! ```
 //!
 //! Sign-in is HTTP Basic with the mailbox password. Sync state lives in
 //! `<data>/activesync/<address>/<device>/`: per folder the last two sync
 //! keys with the message UIDs and read flags the phone has, so a lost
 //! response can be retried with the previous key.
-//! shortcut: mail only; calendar and contacts sync over ActiveSync, remote
-//! wipe and enforced device policies are not implemented yet (CalDAV and
-//! CardDAV cover calendars and contacts). Base64-encoded request lines
+//! Contacts and the default calendar sync as the folders `@contacts` and
+//! `@calendar` from the CalDAV/CardDAV files (both directions; event times
+//! are sent in UTC).
+//! shortcut: recurrence, attendees and meeting requests are not mapped. Base64-encoded request lines
 //! (older Windows clients) are not decoded.
 
 use std::collections::BTreeMap;
@@ -56,6 +66,8 @@ pub struct ActiveSync {
     throttle: Arc<crate::failure_throttle::FailureThrottle>,
     submit: OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
     stop: tokio::sync::watch::Receiver<bool>,
+    /// CalDAV/CardDAV data, synced as the Contacts and Calendar folders.
+    dav_root: Option<PathBuf>,
 }
 
 impl ActiveSync {
@@ -73,7 +85,14 @@ impl ActiveSync {
             throttle,
             submit: OnceLock::new(),
             stop,
+            dav_root: None,
         }
+    }
+
+    /// Sync contacts and the default calendar from the DAV store.
+    pub fn with_dav_root(mut self, dav_root: PathBuf) -> Self {
+        self.dav_root = Some(dav_root);
+        self
     }
 
     /// Allow SendMail. Call inside the server runtime.
@@ -101,6 +120,11 @@ impl ActiveSync {
                 get(list_devices).delete(remove_device),
             )
             .route("/api/v1/admin/mobile/devices/block", post(block_device))
+            .route("/api/v1/admin/mobile/devices/wipe", post(wipe_device))
+            .route(
+                "/api/v1/admin/mobile/policy",
+                get(show_policy).put(update_policy),
+            )
             .with_state((self, authorizer))
     }
 
@@ -189,6 +213,19 @@ async fn endpoint(
     if device_dir.join("blocked").exists() {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // Pending wipe or a policy the device has not accepted: provision first.
+    if query.cmd != "Provision" {
+        let policy = load_policy(&state.state_root);
+        let accepted = std::fs::read_to_string(device_dir.join("policy_key")).unwrap_or_default();
+        let must_accept = policy.require_password && accepted.trim() != policy.key().to_string();
+        if device_dir.join("wipe").exists() || must_accept {
+            return with_eas_headers(
+                StatusCode::from_u16(449)
+                    .unwrap_or(StatusCode::FORBIDDEN)
+                    .into_response(),
+            );
+        }
+    }
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -236,7 +273,7 @@ async fn endpoint(
         }
         "Ping" => session.ping(request).await,
         "Settings" => settings(&session.address, request.as_ref()),
-        "Provision" => provision(request.as_ref()),
+        "Provision" => provision(request.as_ref(), &state.state_root, &session.device_dir),
         "SendMail" | "SmartReply" | "SmartForward" => {
             let save = query.save_in_sent.eq_ignore_ascii_case("T");
             session
@@ -377,11 +414,15 @@ impl Session {
             return folder_status(6);
         };
         let delimiter = mailbox.delimiter();
-        let current: Vec<String> = entries
+        let mut current: Vec<String> = entries
             .into_iter()
             .map(|e| e.name)
-            .filter(|n| n.len() <= 64)
+            .filter(|n| n.len() <= 64 && !n.starts_with('@'))
             .collect();
+        if self.state.dav_root.is_some() {
+            current.push(CONTACTS_ID.to_owned());
+            current.push(CALENDAR_ID.to_owned());
+        }
         let path = self.device_dir.join("folders.json");
         let stored: FolderState = read_json(&path).unwrap_or_default();
         let known: Vec<String> = match key {
@@ -403,9 +444,13 @@ impl Session {
             );
         }
         for folder in added {
-            let (parent, display) = match folder.rsplit_once(delimiter) {
-                Some((parent, name)) if current.iter().any(|f| f == parent) => (parent, name),
-                _ => ("0", folder.as_str()),
+            let (parent, display) = match folder.as_str() {
+                CONTACTS_ID => ("0", "Contacts"),
+                CALENDAR_ID => ("0", "Calendar"),
+                _ => match folder.rsplit_once(delimiter) {
+                    Some((parent, name)) if current.iter().any(|f| f == parent) => (parent, name),
+                    _ => ("0", folder.as_str()),
+                },
             };
             changes.push(
                 Element::new("FolderHierarchy:Add")
@@ -455,7 +500,12 @@ impl Session {
         };
         let mut out = Element::new("AirSync:Collections");
         for collection in collections.children_named("AirSync:Collection") {
-            out.push(self.sync_collection(&mut mailbox, collection, window));
+            let folder = collection.child_text("AirSync:CollectionId").unwrap_or("");
+            if folder.starts_with('@') {
+                out.push(self.sync_pim(collection, window));
+            } else {
+                out.push(self.sync_collection(&mut mailbox, collection, window));
+            }
         }
         wbxml_reply(&Element::new("AirSync:Sync").with(out))
     }
@@ -709,6 +759,19 @@ impl Session {
             let state: CollectionState =
                 read_json(&self.collection_path(folder)).unwrap_or_default();
             let mut response = Element::new("GetItemEstimate:Response");
+            if self.pim_dir(folder).is_some() {
+                response.push(Element::text("GetItemEstimate:Status", "1"));
+                response.push(
+                    Element::new("GetItemEstimate:Collection")
+                        .with(Element::text("GetItemEstimate:CollectionId", folder))
+                        .with(Element::text(
+                            "GetItemEstimate:Estimate",
+                            self.pim_pending(folder).to_string(),
+                        )),
+                );
+                root.push(response);
+                continue;
+            }
             match mailbox.snapshot(folder) {
                 Ok(Some(snapshot)) => {
                     let pending = snapshot
@@ -874,7 +937,10 @@ impl Session {
             if let Some(folders) = request.child("Ping:Folders") {
                 settings.folders = folders
                     .children_named("Ping:Folder")
-                    .filter(|f| f.child_text("Ping:Class").is_none_or(|c| c == "Email"))
+                    .filter(|f| {
+                        f.child_text("Ping:Class")
+                            .is_none_or(|c| matches!(c, "Email" | "Contacts" | "Calendar"))
+                    })
                     .filter_map(|f| f.child_text("Ping:Id").map(str::to_owned))
                     .take(64)
                     .collect();
@@ -936,6 +1002,9 @@ impl Session {
         folders
             .iter()
             .filter(|folder| {
+                if self.pim_dir(folder).is_some() {
+                    return self.pim_pending(folder) > 0;
+                }
                 let state: CollectionState =
                     read_json(&self.collection_path(folder)).unwrap_or_default();
                 let Ok(Some(snapshot)) = mailbox.snapshot(folder) else {
@@ -1039,6 +1108,11 @@ fn sync_status(status: u8) -> Response {
 
 /// Folder type codes (MS-ASCMD 2.2.3.186.3).
 fn folder_type(name: &str) -> u8 {
+    match name {
+        CONTACTS_ID => return 9,
+        CALENDAR_ID => return 8,
+        _ => {}
+    }
     match name.to_ascii_lowercase().as_str() {
         "inbox" => 2,
         "drafts" => 3,
@@ -1405,7 +1479,53 @@ fn settings(address: &str, request: Option<&Element>) -> Response {
 
 /// Provisioning without enforced policies: the device gets a policy key and
 /// an empty policy document, so clients that insist on it can continue.
-fn provision(request: Option<&Element>) -> Response {
+/// Device policy for every ActiveSync device (`<state>/policy.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DevicePolicy {
+    #[serde(default)]
+    pub require_password: bool,
+    #[serde(default)]
+    pub min_password_length: u8,
+}
+
+impl DevicePolicy {
+    /// Policy key: changes whenever the policy does.
+    fn key(&self) -> u32 {
+        1_000_000_000
+            + u32::from(self.require_password) * 1000
+            + u32::from(self.min_password_length)
+    }
+}
+
+fn load_policy(state_root: &Path) -> DevicePolicy {
+    read_json(&state_root.join("policy.json")).unwrap_or_default()
+}
+
+fn provision(request: Option<&Element>, state_root: &Path, device_dir: &Path) -> Response {
+    let wipe = device_dir.join("wipe");
+    // The device confirms a remote wipe: block it from now on.
+    if let Some(status) = request
+        .and_then(|r| r.child("Provision:RemoteWipe"))
+        .and_then(|w| w.child_text("Provision:Status"))
+    {
+        if status == "1" {
+            let _ = std::fs::rename(&wipe, device_dir.join("blocked"));
+        }
+        return wbxml_reply(
+            &Element::new("Provision:Provision")
+                .with(Element::text("Provision:Status", "1"))
+                .with(Element::new("Provision:RemoteWipe")),
+        );
+    }
+    if wipe.exists() {
+        return wbxml_reply(
+            &Element::new("Provision:Provision")
+                .with(Element::text("Provision:Status", "1"))
+                .with(Element::new("Provision:RemoteWipe")),
+        );
+    }
+    let device_policy = load_policy(state_root);
+    let key = device_policy.key().to_string();
     let policy_type = request
         .and_then(|r| r.child("Provision:Policies"))
         .and_then(|p| p.child("Provision:Policy"))
@@ -1416,18 +1536,35 @@ fn provision(request: Option<&Element>) -> Response {
         .and_then(|r| r.child("Provision:Policies"))
         .and_then(|p| p.child("Provision:Policy"))
         .and_then(|p| p.child_text("Provision:PolicyKey"))
-        .is_some();
+        .map(str::to_owned);
     let mut policy = Element::new("Provision:Policy")
         .with(Element::text("Provision:PolicyType", policy_type))
         .with(Element::text("Provision:Status", "1"))
-        .with(Element::text("Provision:PolicyKey", "1307200001"));
-    if !acknowledged {
-        policy.push(
-            Element::new("Provision:Data").with(
-                Element::new("Provision:EASProvisionDoc")
-                    .with(Element::text("Provision:DevicePasswordEnabled", "0")),
-            ),
-        );
+        .with(Element::text("Provision:PolicyKey", key.clone()));
+    match acknowledged {
+        // The device applied the policy it was sent.
+        Some(acked) if acked == key => {
+            let _ = std::fs::write(device_dir.join("policy_key"), &key);
+        }
+        Some(_) => {}
+        None => {
+            let mut doc = Element::new("Provision:EASProvisionDoc").with(Element::text(
+                "Provision:DevicePasswordEnabled",
+                if device_policy.require_password {
+                    "1"
+                } else {
+                    "0"
+                },
+            ));
+            if device_policy.require_password {
+                doc.push(Element::text("Provision:AllowSimpleDevicePassword", "1"));
+                doc.push(Element::text(
+                    "Provision:MinDevicePasswordLength",
+                    device_policy.min_password_length.clamp(1, 16).to_string(),
+                ));
+            }
+            policy.push(Element::new("Provision:Data").with(doc));
+        }
     }
     let mut root = Element::new("Provision:Provision").with(Element::text("Provision:Status", "1"));
     if request
@@ -1440,6 +1577,527 @@ fn provision(request: Option<&Element>) -> Response {
     }
     root.push(Element::new("Provision:Policies").with(policy));
     wbxml_reply(&root)
+}
+
+// ---- contacts and calendar (DAV files) ---------------------------------
+
+/// Folder ids of the DAV-backed collections (never valid Maildir names).
+const CONTACTS_ID: &str = "@contacts";
+const CALENDAR_ID: &str = "@calendar";
+
+/// Sync state of a contacts/calendar folder: file stem -> content hash.
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct PimSnapshot {
+    key: u32,
+    items: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct PimCollection {
+    current: PimSnapshot,
+    previous: Option<PimSnapshot>,
+}
+
+fn content_hash(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes())[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn safe_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem.len() <= 80
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        && !stem.starts_with('.')
+}
+
+impl Session {
+    /// `(directory, extension)` of a DAV-backed folder.
+    fn pim_dir(&self, folder: &str) -> Option<(PathBuf, &'static str)> {
+        let root = self.state.dav_root.as_ref()?.join(&self.address);
+        match folder {
+            CONTACTS_ID => Some((root.join("addressbooks").join("default"), ".vcf")),
+            CALENDAR_ID => Some((root.join("calendars").join("default"), ".ics")),
+            _ => None,
+        }
+    }
+
+    /// Stem -> (hash, text) of the folder's items.
+    fn pim_items(&self, folder: &str) -> Option<BTreeMap<String, (String, String)>> {
+        let (dir, extension) = self.pim_dir(folder)?;
+        let _ = std::fs::create_dir_all(&dir);
+        Some(
+            crate::pim::files(&dir, extension)
+                .into_iter()
+                .filter_map(|(file, text)| {
+                    let stem = file.strip_suffix(extension)?.to_owned();
+                    safe_stem(&stem).then(|| (stem, (content_hash(&text), text)))
+                })
+                .collect(),
+        )
+    }
+
+    fn sync_pim(&self, request: &Element, window: Option<usize>) -> Element {
+        let folder = request.child_text("AirSync:CollectionId").unwrap_or("");
+        let key = request.child_text("AirSync:SyncKey").unwrap_or("0");
+        let reply = |key: &str, status: &str| {
+            Element::new("AirSync:Collection")
+                .with(Element::text("AirSync:SyncKey", key))
+                .with(Element::text("AirSync:CollectionId", folder))
+                .with(Element::text("AirSync:Status", status))
+        };
+        let (Some((dir, extension)), Some(_)) = (self.pim_dir(folder), self.pim_items(folder))
+        else {
+            return reply(key, "8");
+        };
+        let path = self.collection_path(folder);
+        let mut state: PimCollection = read_json(&path).unwrap_or_default();
+        if key == "0" {
+            state = PimCollection {
+                current: PimSnapshot {
+                    key: 1,
+                    items: BTreeMap::new(),
+                },
+                previous: None,
+            };
+            return match write_json(&path, &state) {
+                Ok(()) => reply("1", "1"),
+                Err(_) => reply(key, "5"),
+            };
+        }
+        let base = match key.parse::<u32>() {
+            Ok(k) if k == state.current.key => state.current.clone(),
+            Ok(k) if state.previous.as_ref().is_some_and(|p| p.key == k) => {
+                state.previous.clone().unwrap_or_default()
+            }
+            _ => return reply("0", "3"),
+        };
+        let mut held = base.items.clone();
+        let mut responses = Element::new("AirSync:Responses");
+        let calendar = folder == CALENDAR_ID;
+        let stem_of = |id: &str| {
+            id.strip_prefix(folder)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .filter(|stem| safe_stem(stem))
+                .map(str::to_owned)
+        };
+        if let Some(commands) = request.child("AirSync:Commands") {
+            for command in &commands.children {
+                let data = command.child("AirSync:ApplicationData");
+                match command.name {
+                    "AirSync:Add" => {
+                        let client_id = command.child_text("AirSync:ClientId").unwrap_or("");
+                        let uid = crate::pim::new_uid();
+                        let text = data.map(|d| {
+                            if calendar {
+                                ics_from(d, &uid)
+                            } else {
+                                vcard_from(d, &uid)
+                            }
+                        });
+                        let mut added = Element::new("AirSync:Add")
+                            .with(Element::text("AirSync:ClientId", client_id));
+                        match text
+                            .map(|t| (std::fs::write(dir.join(format!("{uid}{extension}")), &t), t))
+                        {
+                            Some((Ok(()), text)) => {
+                                held.insert(uid.clone(), content_hash(&text));
+                                added.push(Element::text(
+                                    "AirSync:ServerId",
+                                    server_pim_id(folder, &uid),
+                                ));
+                                added.push(Element::text("AirSync:Status", "1"));
+                            }
+                            _ => added.push(Element::text("AirSync:Status", "6")),
+                        }
+                        responses.push(added);
+                    }
+                    "AirSync:Change" => {
+                        let Some((stem, data)) = command
+                            .child_text("AirSync:ServerId")
+                            .and_then(stem_of)
+                            .zip(data)
+                        else {
+                            continue;
+                        };
+                        let text = if calendar {
+                            ics_from(data, &stem)
+                        } else {
+                            vcard_from(data, &stem)
+                        };
+                        if std::fs::write(dir.join(format!("{stem}{extension}")), &text).is_ok() {
+                            held.insert(stem, content_hash(&text));
+                        }
+                    }
+                    "AirSync:Delete" => {
+                        if let Some(stem) = command.child_text("AirSync:ServerId").and_then(stem_of)
+                        {
+                            let _ = std::fs::remove_file(dir.join(format!("{stem}{extension}")));
+                            held.remove(&stem);
+                        }
+                    }
+                    "AirSync:Fetch" => {
+                        let id = command.child_text("AirSync:ServerId").unwrap_or("");
+                        let mut fetched = Element::new("AirSync:Fetch")
+                            .with(Element::text("AirSync:ServerId", id));
+                        let item = stem_of(id).and_then(|stem| {
+                            std::fs::read_to_string(dir.join(format!("{stem}{extension}"))).ok()
+                        });
+                        match item {
+                            Some(text) => {
+                                fetched.push(Element::text("AirSync:Status", "1"));
+                                fetched.push(pim_data(&text, calendar));
+                            }
+                            None => fetched.push(Element::text("AirSync:Status", "8")),
+                        }
+                        responses.push(fetched);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let present = self.pim_items(folder).unwrap_or_default();
+        let window = window.unwrap_or(100).clamp(1, MAX_WINDOW);
+        let mut commands = Element::new("AirSync:Commands");
+        let mut more = false;
+        let mut sent = 0;
+        let gone: Vec<String> = held
+            .keys()
+            .filter(|s| !present.contains_key(*s))
+            .cloned()
+            .collect();
+        for stem in gone {
+            if sent >= window {
+                more = true;
+                break;
+            }
+            commands.push(Element::new("AirSync:Delete").with(Element::text(
+                "AirSync:ServerId",
+                server_pim_id(folder, &stem),
+            )));
+            held.remove(&stem);
+            sent += 1;
+        }
+        for (stem, (hash, text)) in &present {
+            let change = match held.get(stem) {
+                Some(old) if old == hash => continue,
+                Some(_) => "AirSync:Change",
+                None => "AirSync:Add",
+            };
+            if sent >= window {
+                more = true;
+                break;
+            }
+            commands.push(
+                Element::new(change)
+                    .with(Element::text(
+                        "AirSync:ServerId",
+                        server_pim_id(folder, stem),
+                    ))
+                    .with(pim_data(text, calendar)),
+            );
+            held.insert(stem.clone(), hash.clone());
+            sent += 1;
+        }
+        let next = base.key + 1;
+        state.previous = Some(base);
+        state.current = PimSnapshot {
+            key: next,
+            items: held,
+        };
+        if write_json(&path, &state).is_err() {
+            return reply(key, "5");
+        }
+        let mut element = reply(&next.to_string(), "1");
+        if !commands.children.is_empty() {
+            element.push(commands);
+        }
+        if !responses.children.is_empty() {
+            element.push(responses);
+        }
+        if more {
+            element.push(Element::new("AirSync:MoreAvailable"));
+        }
+        element
+    }
+
+    /// Items not yet on the phone, changed or gone (DAV folders).
+    fn pim_pending(&self, folder: &str) -> usize {
+        let state: PimCollection = read_json(&self.collection_path(folder)).unwrap_or_default();
+        let present = self.pim_items(folder).unwrap_or_default();
+        present
+            .iter()
+            .filter(|(stem, (hash, _))| state.current.items.get(*stem) != Some(hash))
+            .count()
+            + state
+                .current
+                .items
+                .keys()
+                .filter(|s| !present.contains_key(*s))
+                .count()
+    }
+}
+
+fn server_pim_id(folder: &str, stem: &str) -> String {
+    format!("{folder}:{stem}")
+}
+
+/// Properties of a vCard or the first VEVENT, by name (value unescaped).
+fn props(text: &str, component: &str) -> Vec<(String, String, String)> {
+    let lines = crate::pim::lines(text);
+    let begin = format!("BEGIN:{component}");
+    let mut inside = component == "VCARD";
+    let mut out = Vec::new();
+    for (name, params, value) in lines {
+        let line = format!("{name}:{value}");
+        if line.eq_ignore_ascii_case(&begin) {
+            inside = true;
+            continue;
+        }
+        if name == "END" && value.eq_ignore_ascii_case(component) {
+            break;
+        }
+        if inside {
+            out.push((name, params, value));
+        }
+    }
+    out
+}
+
+/// iCalendar time -> ActiveSync compact UTC (`20261113T100000Z`).
+fn eas_time(value: &str) -> String {
+    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+    match digits.len() {
+        8 => format!("{digits}T000000Z"),
+        n if n >= 14 => format!("{}T{}Z", &digits[..8], &digits[8..14]),
+        _ => String::new(),
+    }
+}
+
+/// `ApplicationData` for a contact or event file.
+fn pim_data(text: &str, calendar: bool) -> Element {
+    let mut data = Element::new("AirSync:ApplicationData");
+    if calendar {
+        let props = props(text, "VEVENT");
+        let get = |n: &str| props.iter().find(|(name, _, _)| name == n);
+        let all_day = get("DTSTART")
+            .is_some_and(|(_, p, v)| p.to_ascii_uppercase().contains("VALUE=DATE") || v.len() == 8);
+        // UTC (an all-zero TIME_ZONE_INFORMATION); times are sent in UTC.
+        data.push(Element::text(
+            "Calendar:TimeZone",
+            base64::engine::general_purpose::STANDARD.encode([0u8; 172]),
+        ));
+        data.push(Element::text(
+            "Calendar:AllDayEvent",
+            if all_day { "1" } else { "0" },
+        ));
+        if let Some((_, _, stamp)) = get("DTSTAMP") {
+            data.push(Element::text("Calendar:DtStamp", eas_time(stamp)));
+        }
+        if let Some((_, _, start)) = get("DTSTART") {
+            data.push(Element::text("Calendar:StartTime", eas_time(start)));
+        }
+        if let Some((_, _, end)) = get("DTEND").or_else(|| get("DTSTART")) {
+            data.push(Element::text("Calendar:EndTime", eas_time(end)));
+        }
+        data.push(Element::text(
+            "Calendar:Subject",
+            get("SUMMARY").map_or("", |p| p.2.as_str()),
+        ));
+        if let Some((_, _, location)) = get("LOCATION") {
+            data.push(Element::text("Calendar:Location", location.as_str()));
+        }
+        if let Some((_, _, uid)) = get("UID") {
+            data.push(Element::text("Calendar:UID", uid.as_str()));
+        }
+        data.push(Element::text("Calendar:Sensitivity", "0"));
+        data.push(Element::text("Calendar:BusyStatus", "2"));
+        data.push(Element::text("Calendar:MeetingStatus", "0"));
+        if let Some((_, _, notes)) = get("DESCRIPTION") {
+            data.push(body_element(notes));
+        }
+        return data;
+    }
+    let props = props(text, "VCARD");
+    let get = |n: &str| {
+        props
+            .iter()
+            .find(|(name, _, _)| name == n)
+            .map(|p| p.2.clone())
+    };
+    let fn_name = get("FN").unwrap_or_default();
+    data.push(Element::text("Contacts:FileAs", fn_name.clone()));
+    let (last, first) = match get("N") {
+        Some(n) => {
+            let mut parts = n.split(';');
+            (
+                parts.next().unwrap_or("").to_owned(),
+                parts.next().unwrap_or("").to_owned(),
+            )
+        }
+        None => (fn_name.clone(), String::new()),
+    };
+    if !first.is_empty() {
+        data.push(Element::text("Contacts:FirstName", first));
+    }
+    if !last.is_empty() {
+        data.push(Element::text("Contacts:LastName", last));
+    }
+    let emails: Vec<&String> = props
+        .iter()
+        .filter(|(n, _, _)| n == "EMAIL")
+        .map(|p| &p.2)
+        .take(3)
+        .collect();
+    for (name, email) in [
+        "Contacts:Email1Address",
+        "Contacts:Email2Address",
+        "Contacts:Email3Address",
+    ]
+    .iter()
+    .zip(emails)
+    {
+        data.push(Element::text(name, email.as_str()));
+    }
+    for (_, params, number) in props.iter().filter(|(n, _, _)| n == "TEL") {
+        let params = params.to_ascii_uppercase();
+        let name = if params.contains("CELL") {
+            "Contacts:MobilePhoneNumber"
+        } else if params.contains("WORK") {
+            "Contacts:BusinessPhoneNumber"
+        } else {
+            "Contacts:HomePhoneNumber"
+        };
+        if !data.children.iter().any(|c| c.name == name) {
+            data.push(Element::text(name, number.as_str()));
+        }
+    }
+    if let Some(org) = get("ORG") {
+        data.push(Element::text(
+            "Contacts:CompanyName",
+            org.split(';').next().unwrap_or("").to_owned(),
+        ));
+    }
+    if let Some(title) = get("TITLE") {
+        data.push(Element::text("Contacts:JobTitle", title));
+    }
+    if let Some(note) = get("NOTE") {
+        data.push(body_element(&note));
+    }
+    data
+}
+
+fn body_element(text: &str) -> Element {
+    Element::new("AirSyncBase:Body")
+        .with(Element::text("AirSyncBase:Type", "1"))
+        .with(Element::text(
+            "AirSyncBase:EstimatedDataSize",
+            text.len().to_string(),
+        ))
+        .with(Element::text("AirSyncBase:Data", text))
+}
+
+fn body_text(data: &Element) -> Option<String> {
+    data.child("AirSyncBase:Body")
+        .and_then(|b| b.child("AirSyncBase:Data"))
+        .and_then(Element::value)
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// vCard 3.0 from a phone's contact.
+fn vcard_from(data: &Element, uid: &str) -> String {
+    let value = |n: &str| data.child(n).and_then(Element::value).unwrap_or_default();
+    let (first, last) = (value("Contacts:FirstName"), value("Contacts:LastName"));
+    let file_as = value("Contacts:FileAs");
+    let full = if file_as.trim().is_empty() {
+        format!("{first} {last}").trim().to_owned()
+    } else {
+        file_as
+    };
+    let e = |v: &str| crate::pim::escape(v);
+    let mut card = format!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{}\r\nFN:{}\r\nN:{};{};;;\r\n",
+        e(uid),
+        e(&full),
+        e(&last),
+        e(&first)
+    );
+    for name in [
+        "Contacts:Email1Address",
+        "Contacts:Email2Address",
+        "Contacts:Email3Address",
+    ] {
+        let email = value(name);
+        if !email.trim().is_empty() {
+            card.push_str(&format!("EMAIL;TYPE=INTERNET:{}\r\n", e(email.trim())));
+        }
+    }
+    for (name, kind) in [
+        ("Contacts:MobilePhoneNumber", "CELL"),
+        ("Contacts:BusinessPhoneNumber", "WORK"),
+        ("Contacts:HomePhoneNumber", "HOME"),
+    ] {
+        let number = value(name);
+        if !number.trim().is_empty() {
+            card.push_str(&format!("TEL;TYPE={kind}:{}\r\n", e(number.trim())));
+        }
+    }
+    let company = value("Contacts:CompanyName");
+    if !company.trim().is_empty() {
+        card.push_str(&format!("ORG:{}\r\n", e(company.trim())));
+    }
+    let title = value("Contacts:JobTitle");
+    if !title.trim().is_empty() {
+        card.push_str(&format!("TITLE:{}\r\n", e(title.trim())));
+    }
+    if let Some(note) = body_text(data) {
+        card.push_str(&format!("NOTE:{}\r\n", e(&note)));
+    }
+    card.push_str("END:VCARD\r\n");
+    card
+}
+
+/// iCalendar event from a phone's appointment (times in UTC).
+fn ics_from(data: &Element, uid: &str) -> String {
+    let value = |n: &str| data.child(n).and_then(Element::value).unwrap_or_default();
+    let e = |v: &str| crate::pim::escape(v);
+    let all_day = value("Calendar:AllDayEvent") == "1";
+    let time = |v: String| {
+        let digits: String = v.chars().filter(char::is_ascii_digit).collect();
+        if all_day {
+            digits.get(..8).map(str::to_owned)
+        } else {
+            (digits.len() >= 14).then(|| format!("{}T{}Z", &digits[..8], &digits[8..14]))
+        }
+    };
+    let kind = if all_day { ";VALUE=DATE" } else { "" };
+    let event_uid = Some(value("Calendar:UID"))
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| uid.to_owned());
+    let mut ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//ActiveSync//EN\r\nBEGIN:VEVENT\r\nUID:{}\r\nSUMMARY:{}\r\n",
+        e(&event_uid),
+        e(&value("Calendar:Subject"))
+    );
+    if let Some(start) = time(value("Calendar:StartTime")) {
+        ics.push_str(&format!("DTSTART{kind}:{start}\r\n"));
+    }
+    if let Some(end) = time(value("Calendar:EndTime")) {
+        ics.push_str(&format!("DTEND{kind}:{end}\r\n"));
+    }
+    let location = value("Calendar:Location");
+    if !location.trim().is_empty() {
+        ics.push_str(&format!("LOCATION:{}\r\n", e(location.trim())));
+    }
+    if let Some(notes) = body_text(data) {
+        ics.push_str(&format!("DESCRIPTION:{}\r\n", e(&notes)));
+    }
+    ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    ics
 }
 
 // ---- admin: mobile devices --------------------------------------------
@@ -1477,6 +2135,7 @@ async fn list_devices(
                     "first_seen": iso_time(record.first_seen),
                     "last_seen": iso_time(record.last_seen),
                     "blocked": device.path().join("blocked").exists(),
+                    "wipe_pending": device.path().join("wipe").exists(),
                 }));
                 if out.len() >= 10_000 {
                     return out;
@@ -1524,6 +2183,53 @@ async fn block_device(
             StatusCode::SERVICE_UNAVAILABLE,
             "could not change the device",
         ),
+    }
+}
+
+async fn wipe_device(
+    State((sync, authorizer)): State<AdminState>,
+    headers: HeaderMap,
+    Json(request): Json<DeviceKey>,
+) -> Response {
+    if !authorizer.authorize(&headers) {
+        return admin_reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(dir) = sync.device_dir(&request.address.to_ascii_lowercase(), &request.device) else {
+        return admin_reply(StatusCode::BAD_REQUEST, "invalid device");
+    };
+    if !dir.is_dir() {
+        return admin_reply(StatusCode::NOT_FOUND, "no such device");
+    }
+    match std::fs::write(dir.join("wipe"), b"") {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => admin_reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "could not request the wipe",
+        ),
+    }
+}
+
+async fn show_policy(State((sync, authorizer)): State<AdminState>, headers: HeaderMap) -> Response {
+    if !authorizer.authorize(&headers) {
+        return admin_reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    Json(load_policy(&sync.state_root)).into_response()
+}
+
+async fn update_policy(
+    State((sync, authorizer)): State<AdminState>,
+    headers: HeaderMap,
+    Json(policy): Json<DevicePolicy>,
+) -> Response {
+    if !authorizer.authorize(&headers) {
+        return admin_reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if policy.min_password_length > 16 {
+        return admin_reply(StatusCode::BAD_REQUEST, "the minimum length is at most 16");
+    }
+    match write_json(&sync.state_root.join("policy.json"), &policy) {
+        Ok(()) => Json(policy).into_response(),
+        Err(_) => admin_reply(StatusCode::SERVICE_UNAVAILABLE, "could not save the policy"),
     }
 }
 
@@ -1704,6 +2410,190 @@ mod tests {
         let bad = decoded(session.sync(Some(&sync_request("99", None)))).await;
         assert_eq!(collection(&bad).child_text("AirSync:Status"), Some("3"));
         assert!(session.changed_folders(&["INBOX".into()]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn contacts_and_calendar_sync_both_ways() {
+        let root = tempfile::tempdir().unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let state = Arc::new(
+            ActiveSync::new(
+                root.path().join("mail"),
+                root.path().join("activesync"),
+                SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+                crate::submit::default_throttle(),
+                stop,
+            )
+            .with_dav_root(root.path().join("dav")),
+        );
+        let session = Session {
+            state,
+            address: "ann@example.test".into(),
+            device_dir: root.path().join("activesync/ann@example.test/dev1"),
+        };
+        let book = root
+            .path()
+            .join("dav/ann@example.test/addressbooks/default");
+        std::fs::create_dir_all(&book).unwrap();
+        std::fs::write(
+            book.join("bob.vcf"),
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bob\r\nFN:Bob Builder\r\nN:Builder;Bob;;;\r\nEMAIL:bob@example.org\r\nTEL;TYPE=CELL:+43 1\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        let request = |folder: &str, key: &str, commands: Option<Element>| {
+            let mut c = Element::new("AirSync:Collection")
+                .with(Element::text("AirSync:SyncKey", key))
+                .with(Element::text("AirSync:CollectionId", folder));
+            if let Some(commands) = commands {
+                c.push(commands);
+            }
+            c
+        };
+        assert_eq!(
+            session
+                .sync_pim(&request(CONTACTS_ID, "0", None), None)
+                .child_text("AirSync:SyncKey"),
+            Some("1")
+        );
+        let first = session.sync_pim(&request(CONTACTS_ID, "1", None), None);
+        let add = first
+            .child("AirSync:Commands")
+            .unwrap()
+            .child("AirSync:Add")
+            .unwrap();
+        assert_eq!(add.child_text("AirSync:ServerId"), Some("@contacts:bob"));
+        let data = add.child("AirSync:ApplicationData").unwrap();
+        assert_eq!(data.child_text("Contacts:FirstName"), Some("Bob"));
+        assert_eq!(
+            data.child_text("Contacts:Email1Address"),
+            Some("bob@example.org")
+        );
+        assert_eq!(data.child_text("Contacts:MobilePhoneNumber"), Some("+43 1"));
+
+        // The phone adds a contact; it becomes a vCard and is not echoed back.
+        let phone_add = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "c1"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Contacts:FirstName", "Cid"))
+                        .with(Element::text("Contacts:LastName", "Ng"))
+                        .with(Element::text("Contacts:Email1Address", "cid@example.org")),
+                ),
+        );
+        let second = session.sync_pim(&request(CONTACTS_ID, "2", Some(phone_add)), None);
+        assert!(second.child("AirSync:Commands").is_none());
+        let response = second
+            .child("AirSync:Responses")
+            .unwrap()
+            .child("AirSync:Add")
+            .unwrap();
+        assert_eq!(response.child_text("AirSync:Status"), Some("1"));
+        let cards = crate::pim::files(&book, ".vcf");
+        assert_eq!(cards.len(), 2);
+        assert!(cards.iter().any(
+            |(_, text)| text.contains("EMAIL;TYPE=INTERNET:cid@example.org")
+                && text.contains("FN:Cid Ng")
+        ));
+        assert_eq!(session.pim_pending(CONTACTS_ID), 0);
+
+        // Calendar: a phone event becomes an .ics in the default calendar.
+        assert_eq!(
+            session
+                .sync_pim(&request(CALENDAR_ID, "0", None), None)
+                .child_text("AirSync:Status"),
+            Some("1")
+        );
+        let event = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "e1"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Calendar:Subject", "Dentist"))
+                        .with(Element::text("Calendar:StartTime", "20261120T090000Z"))
+                        .with(Element::text("Calendar:EndTime", "20261120T093000Z"))
+                        .with(Element::text("Calendar:AllDayEvent", "0")),
+                ),
+        );
+        session.sync_pim(&request(CALENDAR_ID, "1", Some(event)), None);
+        let events = crate::pim::files(
+            &root.path().join("dav/ann@example.test/calendars/default"),
+            ".ics",
+        );
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0].1.contains("DTSTART:20261120T090000Z")
+                && events[0].1.contains("SUMMARY:Dentist")
+        );
+        let data = pim_data(&events[0].1, true);
+        assert_eq!(
+            data.child_text("Calendar:StartTime"),
+            Some("20261120T090000Z")
+        );
+        assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
+        assert_eq!(folder_type(CALENDAR_ID), 8);
+    }
+
+    #[tokio::test]
+    async fn policy_acceptance_and_remote_wipe_go_through_provisioning() {
+        let root = tempfile::tempdir().unwrap();
+        let device = root.path().join("dev");
+        std::fs::create_dir_all(&device).unwrap();
+        write_json(
+            &root.path().join("policy.json"),
+            &DevicePolicy {
+                require_password: true,
+                min_password_length: 6,
+            },
+        )
+        .unwrap();
+        let ask = Element::new("Provision:Provision").with(
+            Element::new("Provision:Policies").with(Element::new("Provision:Policy").with(
+                Element::text("Provision:PolicyType", "MS-EAS-Provisioning-WBXML"),
+            )),
+        );
+        let offered = decoded(provision(Some(&ask), root.path(), &device)).await;
+        let policy = offered
+            .child("Provision:Policies")
+            .unwrap()
+            .child("Provision:Policy")
+            .unwrap();
+        let key = policy.child_text("Provision:PolicyKey").unwrap().to_owned();
+        let doc = policy
+            .child("Provision:Data")
+            .unwrap()
+            .child("Provision:EASProvisionDoc")
+            .unwrap();
+        assert_eq!(doc.child_text("Provision:DevicePasswordEnabled"), Some("1"));
+        assert_eq!(
+            doc.child_text("Provision:MinDevicePasswordLength"),
+            Some("6")
+        );
+        let ack = Element::new("Provision:Provision").with(
+            Element::new("Provision:Policies").with(
+                Element::new("Provision:Policy")
+                    .with(Element::text(
+                        "Provision:PolicyType",
+                        "MS-EAS-Provisioning-WBXML",
+                    ))
+                    .with(Element::text("Provision:PolicyKey", key.as_str()))
+                    .with(Element::text("Provision:Status", "1")),
+            ),
+        );
+        provision(Some(&ack), root.path(), &device);
+        assert_eq!(
+            std::fs::read_to_string(device.join("policy_key")).unwrap(),
+            key
+        );
+
+        std::fs::write(device.join("wipe"), b"").unwrap();
+        let wiping = decoded(provision(Some(&ask), root.path(), &device)).await;
+        assert!(wiping.child("Provision:RemoteWipe").is_some());
+        let done = Element::new("Provision:Provision").with(
+            Element::new("Provision:RemoteWipe").with(Element::text("Provision:Status", "1")),
+        );
+        provision(Some(&done), root.path(), &device);
+        assert!(device.join("blocked").exists() && !device.join("wipe").exists());
     }
 
     #[test]

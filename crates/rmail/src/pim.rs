@@ -92,7 +92,7 @@ fn reply(status: StatusCode, message: &str) -> Response {
 }
 
 /// Unfolded `NAME;PARAMS:VALUE` lines of an iCalendar / vCard text.
-fn lines(text: &str) -> Vec<(String, String, String)> {
+pub(crate) fn lines(text: &str) -> Vec<(String, String, String)> {
     let mut unfolded: Vec<String> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix([' ', '\t']) {
@@ -126,7 +126,7 @@ fn unescape(value: &str) -> String {
         .replace("\\\\", "\\")
 }
 
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     value
         .chars()
         .filter(|c| *c == '\n' || !c.is_control())
@@ -178,7 +178,7 @@ fn safe_uid(uid: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "@._-".contains(c))
 }
 
-fn new_uid() -> String {
+pub(crate) fn new_uid() -> String {
     let mut raw = [0u8; 12];
     let _ = rustls::crypto::ring::default_provider()
         .secure_random
@@ -204,7 +204,7 @@ fn event_json(text: &str, owner: &str, file: &str) -> Option<Value> {
     }))
 }
 
-fn files(dir: &Path, extension: &str) -> Vec<(String, String)> {
+pub(crate) fn files(dir: &Path, extension: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = std::fs::read_dir(dir)
         .map(|read| {
             read.filter_map(|e| e.ok())

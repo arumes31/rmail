@@ -20,6 +20,7 @@ fn main() -> ExitCode {
     // A kernel-blocked filesystem read cannot be cancelled by Tokio. Do not let
     // a stalled operator mount prevent process termination indefinitely.
     runtime.shutdown_timeout(Duration::from_secs(1));
+    rmail::log_capture::finish();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -98,6 +99,11 @@ async fn run() -> Result<(), String> {
 }
 
 async fn serve() -> Result<(), String> {
+    // Admin log viewer: keep the recent stderr lines (still printed as before).
+    let log_ring = std::sync::Arc::new(rmail::log_capture::LogRing::default());
+    if rmail::log_capture::install(log_ring.clone()).is_err() {
+        eprintln!("rmail: log capture unavailable; the admin log viewer stays empty");
+    }
     let config = Config::from_env().map_err(|e| e.to_string())?;
     // These configured the removed Haraka-parity submission parser; refuse
     // them instead of silently ignoring a setting the operator relies on.
@@ -546,13 +552,16 @@ async fn serve() -> Result<(), String> {
         ));
         router = router.merge(dav.router());
         // ActiveSync for phones (mail), with the mailbox password.
-        let activesync = std::sync::Arc::new(rmail::activesync::ActiveSync::new(
-            layout.mail.clone(),
-            layout.root.join("activesync"),
-            users.authenticator().clone(),
-            auth_throttle.clone(),
-            stop.subscribe(),
-        ));
+        let activesync = std::sync::Arc::new(
+            rmail::activesync::ActiveSync::new(
+                layout.mail.clone(),
+                layout.root.join("activesync"),
+                users.authenticator().clone(),
+                auth_throttle.clone(),
+                stop.subscribe(),
+            )
+            .with_dav_root(layout.root.join("dav")),
+        );
         router = router.merge(activesync.clone().router());
         let pim = std::sync::Arc::new(rmail::pim::PimState::new(
             users.clone(),
@@ -605,10 +614,19 @@ async fn serve() -> Result<(), String> {
             None => None,
         };
         // Greylisting at the MX (off until enabled in the admin center).
-        let greylist = rmail::greylist::Greylist::new(pool.clone());
+        let greylist = rmail::greylist::Greylist::with_file(
+            pool.clone(),
+            Some(layout.root.join("greylist.json")),
+        );
+        services.spawn(greylist.clone().save_loop(stop.subscribe()));
         tokio::spawn({
             let greylist = greylist.clone();
             async move { greylist.load().await }
+        });
+        let remote_domains = rmail::remote_domains::RemoteDomainsAdmin::new(pool.clone());
+        tokio::spawn({
+            let remote_domains = remote_domains.clone();
+            async move { remote_domains.load().await }
         });
         let url_policy = rmail::url_policy::UrlPolicy::new(pool.clone());
         // Settings load in the background so a slow database never delays startup.
@@ -850,6 +868,8 @@ async fn serve() -> Result<(), String> {
                 .merge(activesync.clone().admin_router(gate_authorizer.clone()))
                 .merge(greylist.clone().router(gate_authorizer.clone()))
                 .merge(url_policy.clone().router(gate_authorizer.clone()))
+                .merge(log_ring.clone().router(gate_authorizer.clone()))
+                .merge(remote_domains.clone().router(gate_authorizer.clone()))
                 .merge(
                     std::env::var_os("BACKUP_DIR")
                         .and_then(|dir| {

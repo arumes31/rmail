@@ -497,6 +497,7 @@ async fn message(
             "text": body("text/plain"),
             "html": body("text/html"),
             "attachments": attachments,
+            "security": security_of(&message.raw),
         }))
         .into_response())
     })
@@ -997,19 +998,25 @@ async fn send(
         }
         sender = chosen;
     }
-    let from = match &state.pool {
-        Some(pool) => {
-            let name = load_prefs(pool, &address).await.display_name;
-            if name.trim().is_empty() {
-                sender.clone()
-            } else {
-                format!("{} <{sender}>", encode_header(name.trim()))
-            }
-        }
-        None => sender.clone(),
+    let prefs = match &state.pool {
+        Some(pool) => load_prefs(pool, &address).await,
+        None => Prefs::default(),
+    };
+    let from = if prefs.display_name.trim().is_empty() {
+        sender.clone()
+    } else {
+        format!("{} <{sender}>", encode_header(prefs.display_name.trim()))
     };
     let (message, recipients) = match compose(&from, &request, now_secs()) {
-        Ok(built) => built,
+        Ok((message, recipients)) => match autocrypt_header(&sender, &prefs.pgp_public_key) {
+            // Only the mailbox's own key: never advertise it for an alias.
+            Some(header) if sender == address => {
+                let mut with_key = header.into_bytes();
+                with_key.extend_from_slice(&message);
+                (with_key, recipients)
+            }
+            _ => (message, recipients),
+        },
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
     let root = state.maildir_root(&address);
@@ -1063,6 +1070,99 @@ struct Prefs {
     display_name: String,
     #[serde(default)]
     signature: String,
+    /// ASCII-armored OpenPGP public key, sent as an Autocrypt header.
+    #[serde(default)]
+    pgp_public_key: String,
+}
+
+/// Base64 key data of an armored OpenPGP public key, or `None`.
+fn pgp_keydata(armored: &str) -> Option<String> {
+    use base64::Engine as _;
+    let mut lines = armored.lines().map(str::trim);
+    lines.find(|l| *l == "-----BEGIN PGP PUBLIC KEY BLOCK-----")?;
+    let mut data = String::new();
+    let mut in_headers = true;
+    for line in lines {
+        if line.starts_with("-----END PGP PUBLIC KEY BLOCK-----") {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&data)
+                .ok()?;
+            // First packet must be a public key (tag 6, old or new format).
+            let tag = bytes.first().map(|b| {
+                if b & 0x40 != 0 {
+                    b & 0x3f
+                } else {
+                    (b >> 2) & 0x0f
+                }
+            });
+            return (tag == Some(6)).then_some(data);
+        }
+        if in_headers {
+            if line.is_empty() {
+                in_headers = false;
+            } else if !line.contains(": ") {
+                in_headers = false;
+                data.push_str(line);
+            }
+            continue;
+        }
+        if line.starts_with('=') {
+            continue; // CRC24 checksum
+        }
+        data.push_str(line);
+    }
+    None
+}
+
+/// `Autocrypt` header (RFC-like Level 1) carrying the sender's key, folded.
+fn autocrypt_header(address: &str, armored: &str) -> Option<String> {
+    let keydata = pgp_keydata(armored)?;
+    let mut header = format!("Autocrypt: addr={address}; prefer-encrypt=mutual; keydata=");
+    for chunk in keydata.as_bytes().chunks(76) {
+        header.push_str("\r\n ");
+        header.push_str(std::str::from_utf8(chunk).ok()?);
+    }
+    header.push_str("\r\n");
+    Some(header)
+}
+
+/// Signed / encrypted state of a message (not verified or decrypted here).
+fn security_of(message: &[u8]) -> Option<&'static str> {
+    let (head, body) = crate::mime::split(message);
+    let fields = crate::mime::header_fields(head);
+    let content_type = crate::mime::header(&fields, "content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let protocol = crate::mime::parameter(&content_type, "protocol").unwrap_or_default();
+    if content_type.starts_with("multipart/encrypted") {
+        return Some("pgp-encrypted");
+    }
+    if content_type.starts_with("multipart/signed") {
+        return Some(if protocol.contains("pgp") {
+            "pgp-signed"
+        } else {
+            "smime-signed"
+        });
+    }
+    if content_type.starts_with("application/pkcs7-mime")
+        || content_type.starts_with("application/x-pkcs7-mime")
+    {
+        let kind = crate::mime::parameter(&content_type, "smime-type").unwrap_or_default();
+        return Some(if kind.contains("signed") {
+            "smime-signed"
+        } else {
+            "smime-encrypted"
+        });
+    }
+    let start = &body[..body.len().min(64 * 1024)];
+    let text = String::from_utf8_lossy(start);
+    if text.contains("-----BEGIN PGP MESSAGE-----") {
+        return Some("pgp-encrypted");
+    }
+    if text.contains("-----BEGIN PGP SIGNED MESSAGE-----") {
+        return Some("pgp-signed");
+    }
+    None
 }
 
 fn prefs_key(address: &str) -> String {
@@ -1111,6 +1211,14 @@ async fn put_prefs(
         || prefs.signature.len() > 4000
     {
         return reply(StatusCode::BAD_REQUEST, "check the name and signature");
+    }
+    if !prefs.pgp_public_key.trim().is_empty()
+        && (prefs.pgp_public_key.len() > 32 * 1024 || pgp_keydata(&prefs.pgp_public_key).is_none())
+    {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "paste an ASCII-armored PGP public key (BEGIN PGP PUBLIC KEY BLOCK)",
+        );
     }
     let value = serde_json::to_value(&prefs).unwrap_or_default();
     match sqlx::query(
@@ -1415,6 +1523,34 @@ async fn put_settings(
 mod tests {
     use super::*;
     use crate::maildir::{Maildir, MaildirLimits};
+
+    #[test]
+    fn pgp_keys_autocrypt_and_security_detection() {
+        // Old-format packet header 0x99 = public key (tag 6).
+        let armored = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nComment: test\n\nmQABBA==\n=abcd\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        assert_eq!(pgp_keydata(armored).as_deref(), Some("mQABBA=="));
+        assert!(pgp_keydata("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nlQABBA==\n-----END PGP PUBLIC KEY BLOCK-----").is_none(), "secret key refused");
+        assert!(pgp_keydata("not a key").is_none());
+        let header = autocrypt_header("ann@example.test", armored).unwrap();
+        assert!(header.starts_with(
+            "Autocrypt: addr=ann@example.test; prefer-encrypt=mutual; keydata=\r\n mQABBA==\r\n"
+        ));
+        assert_eq!(
+            security_of(b"Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=x\r\n\r\n"),
+            Some("pgp-signed")
+        );
+        assert_eq!(
+            security_of(
+                b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\r\nMIA"
+            ),
+            Some("smime-encrypted")
+        );
+        assert_eq!(
+            security_of(b"Subject: x\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n"),
+            Some("pgp-encrypted")
+        );
+        assert_eq!(security_of(b"Subject: x\r\n\r\nhello"), None);
+    }
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;

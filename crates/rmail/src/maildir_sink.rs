@@ -507,6 +507,8 @@ impl MaildirSink {
         // RFC 5228 §2.10.3: one copy per mailbox / redirect target; "INBOX" is keep.
         let mut filed: Vec<String> = Vec::new();
         let mut redirected: Vec<String> = Vec::new();
+        // A forward the remote-domain policy refuses keeps the mail here.
+        let mut forward_refused = false;
         for action in &outcome.actions {
             let mailbox = match action {
                 SieveAction::Keep => Some("INBOX"),
@@ -563,6 +565,13 @@ impl MaildirSink {
                         continue;
                     }
                     redirected.push(target.to_owned());
+                    if !crate::remote_domains::allows(
+                        crate::remote_domains::Automatic::Forward,
+                        target,
+                    ) {
+                        forward_refused = true;
+                        continue;
+                    }
                     let target = &target.to_owned();
                     let Some(forwarder) = self.alias_forwarder.clone() else {
                         return DeliveryResult::Failed(Failure::permanent(
@@ -621,7 +630,8 @@ impl MaildirSink {
                 }
             }
         }
-        if outcome.implicit_keep && !filed.iter().any(|known| known == "INBOX") {
+        if (outcome.implicit_keep || forward_refused) && !filed.iter().any(|known| known == "INBOX")
+        {
             return self.keep(&address, junk, message);
         }
         DeliveryResult::Delivered
@@ -637,6 +647,9 @@ impl MaildirSink {
         let Some(sender) = self.sender.clone().map(|s| s.to_ascii_lowercase()) else {
             return;
         };
+        if !crate::remote_domains::allows(crate::remote_domains::Automatic::Reply, &sender) {
+            return;
+        }
         let local = sender.split('@').next().unwrap_or("");
         if sender.eq_ignore_ascii_case(address)
             || local.eq_ignore_ascii_case("mailer-daemon")
