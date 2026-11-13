@@ -293,6 +293,38 @@ impl ContentFilter {
         self.rspamd.is_some() || self.clamav.is_some() || self.antispam.is_some()
     }
 
+    /// Live state of each configured scanner, for the admin center.
+    pub async fn status(&self) -> serde_json::Value {
+        let rspamd = match &self.rspamd {
+            Some(client) => serde_json::json!({
+                "configured": true,
+                "endpoint": client.config().authority(),
+                "reachable": client.ping().await,
+            }),
+            None => serde_json::json!({ "configured": false }),
+        };
+        let clamav = match &self.clamav {
+            Some(client) => {
+                let version = client.version().await;
+                serde_json::json!({
+                    "configured": true,
+                    "endpoint": format!("{}:{}", client.config().host, client.config().port),
+                    "reachable": version.is_some(),
+                    "version": version,
+                })
+            }
+            None => serde_json::json!({ "configured": false }),
+        };
+        let classifier = match &self.antispam {
+            Some(config) => serde_json::json!({
+                "configured": true,
+                "llm": config.llm().is_some(),
+            }),
+            None => serde_json::json!({ "configured": false }),
+        };
+        serde_json::json!({ "rspamd": rspamd, "clamav": clamav, "classifier": classifier })
+    }
+
     /// Returns header lines to prepend, or the refusal.
     pub async fn check(
         &self,
@@ -481,9 +513,30 @@ pub struct MxSink {
     /// Connection-check outcome, evaluated once per connection.
     checked: Option<Option<Failure>>,
     rules: Option<Arc<crate::mail_rules::MailRules>>,
+    /// Daily spam / quarantine counters for the reporting charts.
+    stats: Option<crate::stats::StatsRecorder>,
+    trace: Option<crate::message_trace::Tracer>,
+    /// What the last accepted message became, for the trace.
+    outcome: &'static str,
 }
 
 impl MxSink {
+    pub fn with_stats(mut self, stats: Option<crate::stats::StatsRecorder>) -> Self {
+        self.stats = stats;
+        self
+    }
+
+    pub fn with_trace(mut self, trace: Option<crate::message_trace::Tracer>) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    fn count(&self, counter: crate::stats::Counter) {
+        if let Some(stats) = &self.stats {
+            stats.add(counter, 1);
+        }
+    }
+
     pub fn with_rules(mut self, rules: Option<Arc<crate::mail_rules::MailRules>>) -> Self {
         self.rules = rules;
         self
@@ -551,6 +604,9 @@ impl MxSink {
             checks: None,
             checked: None,
             rules: None,
+            stats: None,
+            trace: None,
+            outcome: "received",
         }
     }
 }
@@ -725,6 +781,31 @@ impl RecipientSink for MxSink {
     }
 
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        self.outcome = "received";
+        let result = self.accept_inner(recipients, message);
+        crate::message_trace::record(self.trace.as_ref(), || {
+            let (event, detail) = match &result {
+                DeliveryResult::Delivered => (self.outcome, String::new()),
+                DeliveryResult::Failed(failure) => (
+                    "rejected",
+                    format!("{} {} {}", failure.code, failure.status, failure.text),
+                ),
+            };
+            crate::message_trace::Event::about(
+                crate::message_trace::Direction::Inbound,
+                event,
+                self.sender.as_deref(),
+                recipients,
+                message,
+                &detail,
+            )
+        });
+        result
+    }
+}
+
+impl MxSink {
+    fn accept_inner(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
         // Planted spam markers are never trusted.
         let stripped = crate::spam_policy::strip_spam_headers(message);
         let mut filtered;
@@ -782,7 +863,18 @@ impl RecipientSink for MxSink {
             spam_quarantine |= outcome.quarantine;
         }
         self.karma(crate::connection_checks::KARMA_ACCEPTED);
+        if crate::spam_policy::is_junk(message)
+            || crate::mime::header(
+                &crate::mime::header_fields(crate::mime::split(message).0),
+                "x-spam",
+            )
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+        {
+            self.count(crate::stats::Counter::SmtpSpam);
+        }
         if spam_quarantine {
+            self.count(crate::stats::Counter::Quarantined);
+            self.outcome = "quarantined";
             return self.hold(targets, message);
         }
         self.publish_targets(targets, message)
@@ -800,6 +892,8 @@ pub struct MxServices {
     pub checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
     pub rules: Option<Arc<crate::mail_rules::MailRules>>,
     pub srs: Option<SrsRewriter>,
+    pub stats: Option<crate::stats::StatsRecorder>,
+    pub trace: Option<crate::message_trace::Tracer>,
 }
 
 impl MxServices {
@@ -820,6 +914,8 @@ impl MxServices {
             .with_lists(self.lists.clone())
             .with_checks(self.checks.clone())
             .with_rules(self.rules.clone())
+            .with_stats(self.stats.clone())
+            .with_trace(self.trace.clone())
         }
     }
 }
@@ -1234,6 +1330,8 @@ mod tests {
                 checks: None,
                 rules: None,
                 srs: None,
+                stats: None,
+                trace: None,
             }
             .sink_factory("mx.test".into()),
             crate::connection_diagnostics::Service::Smtp,

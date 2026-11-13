@@ -130,7 +130,8 @@ where
         truncated: listing.truncated,
         ..CycleSummary::default()
     };
-    for (_, mut job) in listing.jobs {
+    let mut due = Vec::new();
+    for (_, job) in listing.jobs {
         let state = job.state(now, policy);
         if !matches!(state, QueueState::Pending | QueueState::Deferred) || job.next_attempt_at > now
         {
@@ -150,51 +151,68 @@ where
             }
             continue;
         }
-        summary.attempted += 1;
-        let result = if received_hops(&job.payload) > MAX_RECEIVED_HOPS {
-            Ok(loop_results(&job))
-        } else {
-            deliver(&job).await
-        };
-        match result {
-            Ok(results) => {
-                apply_results(&mut job, &results)?;
-                if job.all_delivered() {
-                    // Terminal jobs leave the spool: the listing is bounded, so
-                    // retained jobs would eventually starve new ones.
-                    if save_unless_deleted(spool, &job)? {
-                        spool.remove(&job.id)?;
-                    }
-                    summary.delivered += 1;
-                    continue;
+        due.push(job);
+    }
+    // A few deliveries at once, so one slow or blackholed domain does not hold
+    // up every other job in the cycle.
+    let mut due = due.into_iter().peekable();
+    while due.peek().is_some() {
+        let batch: Vec<QueueJob> = due.by_ref().take(DELIVERY_CONCURRENCY).collect();
+        let results = futures_util::future::join_all(batch.iter().map(|job| {
+            let attempt = (received_hops(&job.payload) <= MAX_RECEIVED_HOPS).then(|| deliver(job));
+            async move {
+                match attempt {
+                    Some(attempt) => attempt.await,
+                    None => Ok(loop_results(job)),
                 }
             }
-            Err(()) => {
-                // Temporary failure: keep recorded outcomes and reschedule.
+        }))
+        .await;
+        for (mut job, result) in batch.into_iter().zip(results) {
+            summary.attempted += 1;
+            match result {
+                Ok(results) => {
+                    apply_results(&mut job, &results)?;
+                    if job.all_delivered() {
+                        // Terminal jobs leave the spool: the listing is bounded, so
+                        // retained jobs would eventually starve new ones.
+                        if save_unless_deleted(spool, &job)? {
+                            spool.remove(&job.id)?;
+                        }
+                        summary.delivered += 1;
+                        continue;
+                    }
+                }
+                Err(()) => {
+                    // Temporary failure: keep recorded outcomes and reschedule.
+                }
             }
-        }
-        let scheduled = job.schedule_next(now, policy)?;
-        if !save_unless_deleted(spool, &job)? {
-            summary.skipped += 1;
-            continue;
-        }
-        if job.all_delivered() {
-            spool.remove(&job.id)?;
-            summary.delivered += 1;
-        } else if scheduled {
-            summary.deferred += 1;
-        } else {
-            summary.failed += 1;
-            if let Some(dsn) = dsn {
-                let generated = enqueue_dsns(spool, &job, now, policy, dsn)?;
-                summary.dsns_enqueued += generated.enqueued;
-                summary.dsn_duplicates += generated.duplicates;
+            let scheduled = job.schedule_next(now, policy)?;
+            if !save_unless_deleted(spool, &job)? {
+                summary.skipped += 1;
+                continue;
+            }
+            if job.all_delivered() {
                 spool.remove(&job.id)?;
+                summary.delivered += 1;
+            } else if scheduled {
+                summary.deferred += 1;
+            } else {
+                summary.failed += 1;
+                if let Some(dsn) = dsn {
+                    let generated = enqueue_dsns(spool, &job, now, policy, dsn)?;
+                    summary.dsns_enqueued += generated.enqueued;
+                    summary.dsn_duplicates += generated.duplicates;
+                    spool.remove(&job.id)?;
+                }
             }
         }
     }
     Ok(summary)
 }
+
+/// Deliveries run concurrently within one cycle.
+const DELIVERY_CONCURRENCY: usize = 4;
 
 /// Save a job unless an admin deleted it while it was being delivered: that
 /// save is refused on purpose and must not abort the rest of the cycle.

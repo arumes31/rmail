@@ -20,6 +20,7 @@ use crate::spam_policy::{SpamSettings, SpamThresholds};
 pub struct SpamAdminState {
     settings: Arc<SpamSettings>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    filter: Option<crate::mx::ContentFilter>,
 }
 
 impl SpamAdminState {
@@ -30,12 +31,20 @@ impl SpamAdminState {
         Self {
             settings,
             authorizer,
+            filter: None,
         }
+    }
+
+    /// Report the scanners' live state at `GET /api/v1/admin/antispam/scanners`.
+    pub fn with_filter(mut self, filter: crate::mx::ContentFilter) -> Self {
+        self.filter = Some(filter);
+        self
     }
 
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/admin/antispam", get(show).put(update))
+            .route("/api/v1/admin/antispam/scanners", get(scanners))
             .layer(axum::extract::DefaultBodyLimit::max(4096))
             .with_state(self)
     }
@@ -52,6 +61,21 @@ async fn show(State(state): State<Arc<SpamAdminState>>, headers: HeaderMap) -> R
     match crate::spam_policy::load(state.settings.pool()).await {
         Ok(thresholds) => Json(thresholds).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),
+    }
+}
+
+async fn scanners(State(state): State<Arc<SpamAdminState>>, headers: HeaderMap) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match &state.filter {
+        Some(filter) => Json(filter.status().await).into_response(),
+        None => Json(serde_json::json!({
+            "rspamd": { "configured": false },
+            "clamav": { "configured": false },
+            "classifier": { "configured": false },
+        }))
+        .into_response(),
     }
 }
 

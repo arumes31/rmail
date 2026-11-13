@@ -587,9 +587,20 @@ impl AcmeManager {
             if *stop.borrow() {
                 return Ok(());
             }
+            let check = self.check(force);
+            tokio::pin!(check);
             let outcome = tokio::select! {
-                outcome = self.check(force) => outcome,
-                _ = stop.wait_for(|stop| *stop) => return Ok(()),
+                outcome = &mut check => Some(outcome),
+                _ = stop.wait_for(|stop| *stop) => None,
+            };
+            let Some(outcome) = outcome else {
+                // Let a running order finish, so it removes the challenge
+                // tokens / TXT records it published.
+                // shortcut: an order still in DNS propagation after the grace
+                // period is dropped with its TXT records; add a persisted
+                // cleanup list if that shows up in practice.
+                let _ = tokio::time::timeout(STOP_GRACE, &mut check).await;
+                return Ok(());
             };
             force = false;
             let wait = match outcome {
@@ -619,6 +630,9 @@ impl AcmeManager {
             }))
     }
 }
+
+/// How long shutdown waits for a running ACME order to finish and clean up.
+const STOP_GRACE: Duration = Duration::from_secs(20);
 
 enum Cleanup {
     Token(String),

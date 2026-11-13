@@ -191,6 +191,7 @@ async fn mx_directory_postgres_contract() {
         throttle: rmail::submit::default_throttle(),
         rules: None,
         quarantine: None,
+        trace: None,
     }
     .sink_factory();
     let transcript = tokio::task::spawn_blocking(move || {
@@ -261,6 +262,7 @@ async fn mx_directory_postgres_contract() {
         throttle: rmail::submit::default_throttle(),
         rules: None,
         quarantine: None,
+        trace: None,
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -322,6 +324,7 @@ async fn mx_directory_postgres_contract() {
         throttle: rmail::submit::default_throttle(),
         rules: None,
         quarantine: None,
+        trace: None,
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -381,6 +384,7 @@ async fn mx_directory_postgres_contract() {
         throttle: rmail::submit::default_throttle(),
         rules: None,
         quarantine: None,
+        trace: None,
     }
     .sink_factory();
     let codes = tokio::task::spawn_blocking(move || {
@@ -408,4 +412,79 @@ async fn mx_directory_postgres_contract() {
     .unwrap();
     assert_eq!(codes[..10], ["535"; 10], "{codes:?}");
     assert_eq!(codes[10], "454", "{codes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires fresh isolated PostgreSQL and service-role env"]
+async fn message_trace_postgres_contract() {
+    let migrator = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("migrator URL");
+    rmail::migration::run(&migrator).await.expect("migrations");
+    let app_url = std::env::var("RMAIL_TEST_APP_URL").expect("app URL");
+    let app = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&app_url)
+        .await
+        .expect("app pool");
+    let (tracer, writer) = rmail::message_trace::channel(app.clone());
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(writer.run(stop));
+    for (event, recipient) in [
+        ("received", "Bob@Example.TEST"),
+        ("delivered", "carol@example.test"),
+    ] {
+        tracer.record(rmail::message_trace::Event::about(
+            rmail::message_trace::Direction::Inbound,
+            event,
+            Some("trace-sender@example.org"),
+            &[recipient.to_owned()],
+            b"Subject: Traced\r\nMessage-ID: <t1@example.org>\r\n\r\nbody\r\n",
+            "",
+        ));
+    }
+    // Stopping flushes everything already queued.
+    stop_tx.send(true).unwrap();
+    running.await.unwrap().unwrap();
+
+    struct Allow;
+    impl rmail::admin_auth::AdminAuthorizer for Allow {
+        fn authorize(&self, _headers: &axum::http::HeaderMap) -> bool {
+            true
+        }
+    }
+    let router = Arc::new(rmail::message_trace::TraceAdminState::new(
+        app.clone(),
+        Arc::new(Allow),
+    ))
+    .router();
+    let get = |uri: &'static str| {
+        let router = router.clone();
+        async move {
+            use tower::ServiceExt;
+            let response = router
+                .oneshot(
+                    axum::http::Request::get(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+    let by_sender = get("/api/v1/admin/trace?sender=Trace-Sender@example.org").await;
+    assert_eq!(by_sender["events"].as_array().unwrap().len(), 2);
+    let by_recipient = get("/api/v1/admin/trace?recipient=bob@example.test").await;
+    let events = by_recipient["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "received");
+    assert_eq!(events[0]["subject"], "Traced");
+    let by_id = get("/api/v1/admin/trace?message_id=%3Ct1@example.org%3E").await;
+    assert_eq!(by_id["events"].as_array().unwrap().len(), 2);
+    let top = get("/api/v1/admin/trace/top?days=1").await;
+    assert_eq!(top["senders"][0]["address"], "trace-sender@example.org");
+    assert_eq!(top["recipients"][0]["address"], "bob@example.test");
 }

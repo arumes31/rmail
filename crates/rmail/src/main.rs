@@ -251,6 +251,8 @@ async fn serve() -> Result<(), String> {
     let sender_lists = rmail::sender_lists::SenderLists::new(pool.clone());
     // Mail flow rules for MX (inbound) and submission (outbound).
     let mail_rules = rmail::mail_rules::MailRules::new(pool.clone());
+    // Message trace / delivery reports (30 days in PostgreSQL).
+    let (tracer, trace_writer) = rmail::message_trace::channel(pool.clone());
     // Early talker, HELO, DNSBL, FCrDNS and karma in front of rspamd (MX only).
     let connection_checks =
         rmail::connection_checks::ConnectionChecks::from_lookup(|key| std::env::var(key).ok())?;
@@ -452,6 +454,7 @@ async fn serve() -> Result<(), String> {
             )
             .map_err(|_| "cannot open the quarantine store")?,
         );
+        services.spawn(trace_writer.run(stop.subscribe()));
         services.spawn(rmail::quarantine_store::expire_loop(
             quarantine_store.clone(),
             stop.subscribe(),
@@ -484,7 +487,8 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             ));
         }
-        let mut router = rmail::http_router(pool.clone(), http_settings.clone());
+        let mut router = rmail::http_router(pool.clone(), http_settings.clone())
+            .merge(rmail::org_settings::public_router(pool.clone()));
         // One failure budget for SMTP AUTH and the quarantine sign-in.
         let auth_throttle = rmail::submit::default_throttle();
         // End-user quarantine page API (mailbox sign-in), rate-limited per client IP.
@@ -497,7 +501,7 @@ async fn serve() -> Result<(), String> {
             )
             .map_err(|_| "invalid user rate limit configuration")?,
         );
-        let user_router = std::sync::Arc::new(rmail::user_quarantine::UserQuarantineState::new(
+        let users = std::sync::Arc::new(rmail::user_quarantine::UserQuarantineState::new(
             quarantine_store.clone(),
             rmail::smtp_auth::SmtpAuthenticator::new(
                 &config.database_url,
@@ -505,8 +509,32 @@ async fn serve() -> Result<(), String> {
             )
             .map_err(|_| "invalid quarantine sign-in configuration")?,
             auth_throttle.clone(),
-        ))
-        .router();
+        ));
+        // Webmail (/web/) shares the mailbox sign-in and session.
+        // Users' Sieve scripts: one shared, reloadable library for delivery,
+        // webmail settings and ManageSieve.
+        let sieve_library = match std::env::var_os("SIEVE_STORE_DIR") {
+            Some(dir) => Some(
+                rmail::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir))
+                    .map_err(|_| "SIEVE_STORE_DIR is invalid")?,
+            ),
+            None => None,
+        };
+        if let Some(library) = &sieve_library {
+            services.spawn(rmail::sieve_store::reload_loop(
+                library.clone(),
+                stop.subscribe(),
+            ));
+        }
+        let webmail = std::sync::Arc::new(
+            rmail::webmail::WebmailState::new(
+                users.clone(),
+                layout.mail.clone(),
+                spam_learner.clone(),
+            )
+            .with_sieve(sieve_library.clone()),
+        );
+        let user_router = users.router().merge(webmail.clone().router());
         router = router.merge(rmail::admin_api::with_guard(user_router, user_guard));
         let acme = match config.acme.clone() {
             Some(acme) => {
@@ -649,6 +677,7 @@ async fn serve() -> Result<(), String> {
                 .as_ref()
                 .map(|manager| manager.clone().admin_router(authorizer.clone()));
             let dkim_authorizer = authorizer.clone();
+            let gate_authorizer = authorizer.clone();
             let parts = rmail::admin_api::AdminApiParts {
                 authorizer,
                 quarantine: Some(quarantine_store.clone()),
@@ -686,10 +715,15 @@ async fn serve() -> Result<(), String> {
                 .router(),
             );
             let admin_router = admin_router.merge(
-                std::sync::Arc::new(rmail::spam_admin::SpamAdminState::new(
-                    spam_settings.clone(),
-                    dkim_authorizer.clone(),
-                ))
+                std::sync::Arc::new(
+                    rmail::spam_admin::SpamAdminState::new(
+                        spam_settings.clone(),
+                        dkim_authorizer.clone(),
+                    )
+                    .with_filter(rmail::mx::ContentFilter::from_lookup(
+                        |key| std::env::var(key).ok(),
+                    )?),
+                )
                 .router(),
             );
             let admin_router = admin_router.merge(
@@ -724,6 +758,40 @@ async fn serve() -> Result<(), String> {
                 )
                 .map_err(|_| "invalid admin rate limit configuration")?,
             );
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::admin_users::AdminAccountsState::new(
+                    pool.clone(),
+                    gate_authorizer.clone(),
+                ))
+                .router(),
+            );
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::dns_health::DnsHealthState::from_lookup(
+                    |key| std::env::var(key).ok(),
+                    config.mail_hostname.clone(),
+                    gate_authorizer.clone(),
+                )?)
+                .router(),
+            );
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::message_trace::TraceAdminState::new(
+                    pool.clone(),
+                    gate_authorizer.clone(),
+                ))
+                .router(),
+            );
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::org_settings::OrgState::new(
+                    pool.clone(),
+                    gate_authorizer.clone(),
+                ))
+                .admin_router(),
+            );
+            let admin_router = admin_router.merge(rmail::login_audit::admin_router(
+                login_audit.clone(),
+                gate_authorizer.clone(),
+            ));
+            let admin_router = rmail::admin_api::with_auth(admin_router, gate_authorizer);
             router = router.merge(rmail::admin_api::with_guard(admin_router, guard));
         }
         services.spawn(rmail::tls_server::serve_tls_source_published(
@@ -816,6 +884,10 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
                 config.auth_require_tls,
                 Some(dovecot_stats.clone()),
+                passdb.clone(),
+                std::env::var_os("SIEVE_STORE_DIR").and_then(|dir| {
+                    rmail::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
+                }),
             ));
         }
         let quota_store = std::env::var_os("QUOTA_STORE_DIR").map(std::path::PathBuf::from);
@@ -974,6 +1046,8 @@ async fn serve() -> Result<(), String> {
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,
                         )?,
+                        stats: Some(stats_recorder.clone()),
+                        trace: Some(tracer.clone()),
                     }
                     .sink_factory(config.mail_hostname.clone()),
                     rmail::connection_diagnostics::Service::Smtp,
@@ -985,7 +1059,20 @@ async fn serve() -> Result<(), String> {
                 ));
             }
             if let Some(auth) = auth {
-                let throttle = auth_throttle.clone();
+                let submit = rmail::submit::SubmitServices {
+                    auth: auth.clone(),
+                    directory: route.directory.clone(),
+                    queue: forwarder.clone(),
+                    wake: queue.wake(),
+                    dkim: std::env::var_os("DKIM_KEY_DIR")
+                        .map(|dir| std::sync::Arc::new(rmail::dkim::DkimSigner::new(dir))),
+                    throttle: auth_throttle.clone(),
+                    rules: Some(mail_rules.clone()),
+                    quarantine: Some(quarantine_store.clone()),
+                    trace: Some(tracer.clone()),
+                };
+                // Webmail sends through the same submission checks.
+                webmail.enable_sending(submit.clone());
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;
@@ -993,18 +1080,7 @@ async fn serve() -> Result<(), String> {
                         listener,
                         session,
                         mode,
-                        rmail::submit::SubmitServices {
-                            auth: auth.clone(),
-                            directory: route.directory.clone(),
-                            queue: forwarder.clone(),
-                            wake: queue.wake(),
-                            dkim: std::env::var_os("DKIM_KEY_DIR")
-                                .map(|dir| std::sync::Arc::new(rmail::dkim::DkimSigner::new(dir))),
-                            throttle: throttle.clone(),
-                            rules: Some(mail_rules.clone()),
-                            quarantine: Some(quarantine_store.clone()),
-                        }
-                        .sink_factory(),
+                        submit.clone().sink_factory(),
                         rmail::connection_diagnostics::Service::Submission,
                         certificates.clone(),
                         Some(connections.clone()),
@@ -1019,6 +1095,7 @@ async fn serve() -> Result<(), String> {
             services.spawn(
                 service
                     .with_stats(stats_recorder.clone())
+                    .with_trace(Some(tracer.clone()))
                     .serve(stop.subscribe()),
             );
         }

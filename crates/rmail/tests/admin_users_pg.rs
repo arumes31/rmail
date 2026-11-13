@@ -242,6 +242,90 @@ async fn admin_users_postgres_contract() {
         .expect("admin password works");
     // Leave the identity tables as found for the other passdb contracts.
     remove_mailbox(&mut owner).await;
+
+    // Admin accounts from the admin center (migration 32).
+    let app = pool("RMAIL_TEST_APP_URL").await;
+    let router = std::sync::Arc::new(rmail::admin_users::AdminAccountsState::new(
+        app.clone(),
+        std::sync::Arc::new(rmail::admin_auth::StaticToken::new(API_TOKEN).unwrap()),
+    ))
+    .router();
+    let (status, list) = api(&router, "GET", "/api/v1/admin/admins", None).await;
+    assert_eq!(status, 200);
+    assert!(
+        list["admins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["username"] == ADMIN)
+    );
+    let (status, _) = api(
+        &router,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"Second-Admin","password":"second admin password"}"#),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, _) = api(
+        &router,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"short","password":"short"}"#),
+    )
+    .await;
+    assert_eq!(status, 400);
+    store
+        .login(&lookup, "second-admin", b"second admin password", 0, None)
+        .await
+        .expect("new admin can sign in");
+    // Disable everyone but one; the last enabled admin stays.
+    for user in [ADMIN, "mbox"] {
+        let body = format!(r#"{{"username":"{user}","disabled":true}}"#);
+        let (status, _) = api(&router, "POST", "/api/v1/admin/admins", Some(&body)).await;
+        assert_eq!(status, 200);
+    }
+    let (status, _) = api(
+        &router,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"second-admin","disabled":true}"#),
+    )
+    .await;
+    assert_eq!(status, 409);
+    let (status, _) = api(&router, "DELETE", "/api/v1/admin/admins/second-admin", None).await;
+    assert_eq!(status, 409);
+    let (status, _) = api(&router, "DELETE", "/api/v1/admin/admins/mbox", None).await;
+    assert_eq!(status, 204);
+}
+
+const API_TOKEN: &str = "admin-accounts-contract-token-0123456789";
+
+async fn api(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {API_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(body.map_or_else(axum::body::Body::empty, |b| {
+            axum::body::Body::from(b.to_owned())
+        }))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 /// Undo [`install_mailbox`]; other contracts insert users for every generation.

@@ -154,6 +154,7 @@ pub struct QueueService {
     local: Option<LocalRoute>,
     wake: Arc<Notify>,
     stats: Option<crate::stats::StatsRecorder>,
+    trace: Option<crate::message_trace::Tracer>,
     config: QueueServiceConfig,
 }
 
@@ -171,6 +172,7 @@ impl QueueService {
             local: None,
             wake: Arc::new(Notify::new()),
             stats: None,
+            trace: None,
             config,
         })
     }
@@ -189,6 +191,7 @@ impl QueueService {
             local: Some(local),
             wake: Arc::new(Notify::new()),
             stats: None,
+            trace: None,
             config,
         })
     }
@@ -196,6 +199,12 @@ impl QueueService {
     /// Count delivered, deferred and bounced jobs per cycle.
     pub fn with_stats(mut self, stats: crate::stats::StatsRecorder) -> Self {
         self.stats = Some(stats);
+        self
+    }
+
+    /// Record each delivery attempt's per-recipient result in the trace.
+    pub fn with_trace(mut self, trace: Option<crate::message_trace::Tracer>) -> Self {
+        self.trace = trace;
         self
     }
 
@@ -320,6 +329,7 @@ impl QueueService {
             local: None,
             wake: Arc::new(Notify::new()),
             stats: None,
+            trace: None,
             config,
         }))
     }
@@ -341,6 +351,7 @@ impl QueueService {
 
     /// One worker cycle with an explicit timestamp (deterministic for tests).
     pub async fn run_once(&self, now: u64) -> Result<CycleSummary, WorkerError> {
+        let trace = self.trace.clone();
         let outbound = self.outbound.clone();
         let local = self.local.clone();
         let outbound_limits = self.config.outbound_limits;
@@ -355,7 +366,15 @@ impl QueueService {
                 let job = job.clone();
                 let outbound = outbound.clone();
                 let local = local.clone();
-                async move { Ok(deliver_split(job, local, outbound, outbound_limits, tls).await) }
+                let trace = trace.clone();
+                async move {
+                    let results =
+                        deliver_split(job.clone(), local, outbound, outbound_limits, tls).await;
+                    if let Some(trace) = &trace {
+                        trace_results(trace, &job, &results);
+                    }
+                    Ok(results)
+                }
             },
         )
         .await
@@ -539,6 +558,45 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// One trace event per outcome group of a delivery attempt.
+fn trace_results(
+    trace: &crate::message_trace::Tracer,
+    job: &QueueJob,
+    results: &[RecipientResult],
+) {
+    for (outcome, event) in [
+        (RecipientOutcome::Delivered, "delivered"),
+        (RecipientOutcome::Deferred, "deferred"),
+        (RecipientOutcome::Failed, "bounced"),
+    ] {
+        let group: Vec<&RecipientResult> =
+            results.iter().filter(|r| r.outcome == outcome).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let recipients: Vec<String> = group
+            .iter()
+            .filter_map(|r| {
+                job.recipients
+                    .get(r.index)
+                    .map(|state| state.address.clone())
+            })
+            .collect();
+        let detail = group
+            .iter()
+            .find_map(|r| r.status.clone())
+            .unwrap_or_default();
+        trace.record(crate::message_trace::Event::about(
+            crate::message_trace::Direction::Delivery,
+            event,
+            Some(job.sender.as_str()),
+            &recipients,
+            &job.payload,
+            &detail,
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 use crate::admin_auth::AdminAuthorizer;
 use crate::connection_registry::ConnectionRegistry;
@@ -157,6 +157,28 @@ async fn no_store(mut response: Response) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// Refuse an unauthenticated admin call before its body is read or parsed (a
+/// handler's own check only runs after JSON extraction). The session endpoint
+/// stays open because it is the login itself.
+pub fn with_auth(router: Router, authorizer: Arc<dyn AdminAuthorizer + Send + Sync>) -> Router {
+    router.layer(middleware::from_fn(
+        move |request: axum::extract::Request, next: middleware::Next| {
+            let allowed = request.uri().path() == "/api/v1/admin/session"
+                || authorizer.authorize(request.headers());
+            async move {
+                if !allowed {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({ "error": "unauthorized" })),
+                    )
+                        .into_response();
+                }
+                next.run(request).await
+            }
+        },
+    ))
 }
 
 /// Apply the shared HTTP guard (trusted-proxy client IP + token bucket) to the

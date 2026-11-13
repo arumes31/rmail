@@ -5,6 +5,7 @@
 //! ```text
 //! GET    /api/v1/admin/domains
 //! POST   /api/v1/admin/domains            {"name":"example.com","disabled":false}
+//! PUT    /api/v1/admin/domains/{name}     {"catch_all":"bin@example.com"|""}
 //! DELETE /api/v1/admin/domains/{name}
 //! GET    /api/v1/admin/mailboxes[?domain=example.com]
 //! POST   /api/v1/admin/mailboxes          {"address":..,"name":..,"password":..,
@@ -34,6 +35,12 @@ struct DomainRow {
     name: String,
     disabled: bool,
     mailboxes: i64,
+    catch_all: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DomainSettings {
+    catch_all: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -105,7 +112,7 @@ impl MailboxAdminState {
             )
             .route(
                 "/api/v1/admin/domains/{name}",
-                axum::routing::delete(delete_domain),
+                axum::routing::delete(delete_domain).put(update_domain),
             )
             .route(
                 "/api/v1/admin/mailboxes",
@@ -150,7 +157,7 @@ macro_rules! authorize {
 
 async fn list_domains(State(state): State<Arc<MailboxAdminState>>, headers: HeaderMap) -> Response {
     authorize!(state, headers);
-    match sqlx::query("SELECT name, disabled, mailboxes FROM rmail.admin_domain_list()")
+    match sqlx::query("SELECT name, disabled, mailboxes, catch_all FROM rmail.admin_domain_list()")
         .fetch_all(&state.pool)
         .await
     {
@@ -161,6 +168,7 @@ async fn list_domains(State(state): State<Arc<MailboxAdminState>>, headers: Head
                     name: row.get("name"),
                     disabled: row.get("disabled"),
                     mailboxes: row.get("mailboxes"),
+                    catch_all: row.get("catch_all"),
                 })
                 .collect();
             Json(json!({ "domains": domains })).into_response()
@@ -187,6 +195,26 @@ async fn upsert_domain(
         .await
     {
         Ok(_) => Json(json!({ "name": name, "disabled": request.disabled })).into_response(),
+        Err(error) => db_error(error),
+    }
+}
+
+async fn update_domain(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<DomainSettings>,
+) -> Response {
+    authorize!(state, headers);
+    let catch_all = request.catch_all.unwrap_or_default();
+    match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_domain_catch_all($1,$2)")
+        .bind(name.to_ascii_lowercase())
+        .bind(catch_all.trim())
+        .fetch_one(&state.pool)
+        .await
+    {
+        Ok(true) => Json(json!({ "name": name, "catch_all": catch_all.trim() })).into_response(),
+        Ok(false) => reply(StatusCode::NOT_FOUND, "no such domain"),
         Err(error) => db_error(error),
     }
 }

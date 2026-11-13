@@ -164,7 +164,7 @@ impl RspamdConfig {
     }
 
     /// Value for the HTTP `Host` header and the TCP connect target.
-    fn authority(&self) -> String {
+    pub fn authority(&self) -> String {
         match self.host.parse::<IpAddr>() {
             Ok(IpAddr::V6(address)) => format!("[{address}]:{}", self.port),
             _ => format!("{}:{}", self.host, self.port),
@@ -577,6 +577,15 @@ impl RspamdClient {
         let mut payload = head.into_bytes();
         payload.extend_from_slice(message);
         self.send(&payload).await.map(drop)
+    }
+
+    /// `GET /ping` on this endpoint answers 2xx.
+    pub async fn ping(&self) -> bool {
+        let request = format!(
+            "GET /ping HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            self.config.authority()
+        );
+        self.send(request.as_bytes()).await.is_ok()
     }
 
     /// One bounded exchange on a fresh connection; returns the body of a 2xx.

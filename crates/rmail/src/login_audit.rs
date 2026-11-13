@@ -305,3 +305,74 @@ mod tests {
         assert!(!auditor.is_empty());
     }
 }
+
+/// `GET /api/v1/admin/logins`: the retained login decisions, newest first,
+/// for the admin center's sign-in log (memory only; cleared on restart).
+pub fn admin_router(
+    auditor: std::sync::Arc<LoginAuditor>,
+    authorizer: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
+) -> axum::Router {
+    use axum::response::IntoResponse;
+    axum::Router::new().route(
+        "/api/v1/admin/logins",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let auditor = auditor.clone();
+            let authorizer = authorizer.clone();
+            async move {
+                if !authorizer.authorize(&headers) {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({ "error": "unauthorized" })),
+                    )
+                        .into_response();
+                }
+                let records: Vec<serde_json::Value> = auditor
+                    .snapshot()
+                    .iter()
+                    .rev()
+                    .map(|line| parse_line(line))
+                    .collect();
+                axum::Json(serde_json::json!({ "records": records })).into_response()
+            }
+        }),
+    )
+}
+
+/// `imap login failure user=x peer=1.2.3.4 tls=yes at=170...` as JSON.
+fn parse_line(line: &str) -> serde_json::Value {
+    let mut parts = line.split(' ');
+    let service = parts.next().unwrap_or("");
+    let _ = parts.next();
+    let outcome = parts.next().unwrap_or("");
+    let mut record = serde_json::json!({ "service": service, "outcome": outcome });
+    for part in parts {
+        if let Some((key, value)) = part.split_once('=') {
+            record[key] = serde_json::Value::String(value.to_owned());
+        }
+    }
+    record
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::*;
+
+    #[test]
+    fn lines_parse_into_fields() {
+        let auditor = LoginAuditor::new(4);
+        let line = auditor.record(
+            LoginService::Imap,
+            LoginOutcome::Failure,
+            "alice@example.test",
+            "192.0.2.1".parse().unwrap(),
+            true,
+            1_700_000_000,
+        );
+        let record = parse_line(&line);
+        assert_eq!(record["service"], "imap");
+        assert_eq!(record["outcome"], "failure");
+        assert_eq!(record["user"], "alice@example.test");
+        assert_eq!(record["peer"], "192.0.2.1");
+        assert_eq!(record["at"], "1700000000");
+    }
+}

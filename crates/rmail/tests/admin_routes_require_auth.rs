@@ -69,6 +69,22 @@ fn routers(dir: &std::path::Path) -> Router {
 }
 
 #[tokio::test]
+async fn the_gate_refuses_before_the_body_is_parsed() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = rmail::admin_api::with_auth(routers(dir.path()), Arc::new(DenyAll));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/admin/rules")
+        .header("content-type", "application/json")
+        .body(Body::from("not json at all"))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
 async fn anonymous_calls_are_refused_on_every_route() {
     let dir = tempfile::tempdir().unwrap();
     let app = routers(dir.path());

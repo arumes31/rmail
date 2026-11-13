@@ -169,6 +169,78 @@ async fn mailbox_admin_postgres_contract() {
             .is_none()
     );
 
+    // Catch-all: unknown recipients of the domain go to one address.
+    let (status, _) = call(
+        &router,
+        "PUT",
+        "/api/v1/admin/domains/native.test",
+        Some(r#"{"catch_all":"Ann@native.test"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, domains) = call(&router, "GET", "/api/v1/admin/domains", None).await;
+    assert_eq!(domains["domains"][0]["catch_all"], "ann@native.test");
+    let caught = tokio::task::spawn_blocking({
+        let directory = directory.clone();
+        move || directory.route("nobody@native.test").unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(caught, Route::Deliver(vec!["ann@native.test".into()]));
+    let (status, _) = call(
+        &router,
+        "PUT",
+        "/api/v1/admin/domains/native.test",
+        Some(r#"{"catch_all":"not an address"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &router,
+        "PUT",
+        "/api/v1/admin/domains/native.test",
+        Some(r#"{"catch_all":""}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A password change ends imported WebAuthn session passwords (0029).
+    sqlx::query(
+        "INSERT INTO rmail.identity_webauthn_projections(generation_id,mapping,credential_count)
+         SELECT generation_id,decode('00','hex'),1 FROM rmail.identity_users
+         WHERE address='ann@native.test' ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rmail.identity_webauthn(generation_id,import_id,source_table_ordinal,
+            source_row_ordinal,id,box_address,credential_id,public_key,sign_count,
+            session_password,session_password_expires_legacy,created_legacy)
+         SELECT generation_id,import_id,1000002,rmail.admin_identity_row(import_id,1000002),1,
+            address,'cred','pk',0,
+            'session-secret','2999-01-01 00:00:00','2020-01-01 00:00:00'
+         FROM rmail.identity_users WHERE address='ann@native.test'",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"ann@native.test","password":"another horse battery"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session: Option<String> = sqlx::query_scalar(
+        "SELECT session_password FROM rmail.identity_webauthn WHERE box_address='ann@native.test'",
+    )
+    .fetch_one(&mut owner)
+    .await
+    .unwrap();
+    assert_eq!(session, None);
+
     // Disable, then the domain cannot be removed while mailboxes exist.
     let (status, _) = call(
         &router,

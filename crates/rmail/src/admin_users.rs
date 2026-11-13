@@ -299,6 +299,173 @@ fn stty(mode: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// `/api/v1/admin/admins`: manage admin accounts from the admin center.
+///
+/// ```text
+/// GET    /api/v1/admin/admins
+/// POST   /api/v1/admin/admins              {"username","password"?,"disabled"?}
+/// DELETE /api/v1/admin/admins/{username}
+/// ```
+pub struct AdminAccountsState {
+    pool: PgPool,
+    authorizer: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
+}
+
+impl AdminAccountsState {
+    pub fn new(
+        pool: PgPool,
+        authorizer: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
+    ) -> Self {
+        Self { pool, authorizer }
+    }
+
+    pub fn router(self: std::sync::Arc<Self>) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/api/v1/admin/admins",
+                axum::routing::get(list_admins).post(save_admin),
+            )
+            .route(
+                "/api/v1/admin/admins/{username}",
+                axum::routing::delete(delete_admin),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(8 * 1024))
+            .with_state(self)
+    }
+}
+
+type Web = axum::response::Response;
+/// username, disabled, created, last sign-in.
+type AdminRow = (String, bool, String, Option<String>);
+
+fn web_reply(status: axum::http::StatusCode, message: &str) -> Web {
+    use axum::response::IntoResponse;
+    (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+fn web_db_error(error: sqlx::Error) -> Web {
+    use axum::http::StatusCode;
+    if let sqlx::Error::Database(db) = &error {
+        match db.code().as_deref() {
+            Some("22023") => return web_reply(StatusCode::BAD_REQUEST, db.message()),
+            Some("23514") => return web_reply(StatusCode::CONFLICT, db.message()),
+            _ => {}
+        }
+    }
+    web_reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "admin accounts unavailable",
+    )
+}
+
+async fn list_admins(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<AdminAccountsState>>,
+    headers: axum::http::HeaderMap,
+) -> Web {
+    use axum::response::IntoResponse;
+    if !state.authorizer.authorize(&headers) {
+        return web_reply(axum::http::StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let rows: Result<Vec<AdminRow>, _> = sqlx::query_as(
+        "SELECT username, disabled,
+            to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+            to_char(last_login_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+         FROM rmail.admin_users_list()",
+    )
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let admins: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|(username, disabled, created, last_login)| {
+                    serde_json::json!({
+                        "username": username,
+                        "disabled": disabled,
+                        "created_at": created,
+                        "last_login_at": last_login,
+                    })
+                })
+                .collect();
+            axum::Json(serde_json::json!({ "admins": admins })).into_response()
+        }
+        Err(error) => web_db_error(error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SaveAdmin {
+    username: String,
+    password: Option<String>,
+    disabled: Option<bool>,
+}
+
+async fn save_admin(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<AdminAccountsState>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(request): axum::Json<SaveAdmin>,
+) -> Web {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    if !state.authorizer.authorize(&headers) {
+        return web_reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(username) = normalize_username(&request.username) else {
+        return web_reply(StatusCode::BAD_REQUEST, "invalid admin username");
+    };
+    let hash = match request.password.map(|p| Zeroizing::new(p.into_bytes())) {
+        Some(password) => {
+            if let Err(problem) = check_new_password(&password) {
+                return web_reply(StatusCode::BAD_REQUEST, problem);
+            }
+            match tokio::task::spawn_blocking(move || hash_password(&password)).await {
+                Ok(Ok(hash)) => Some(hash),
+                _ => return web_reply(StatusCode::SERVICE_UNAVAILABLE, HASH_FAILED),
+            }
+        }
+        None => None,
+    };
+    match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_users_upsert($1,$2,$3)")
+        .bind(&username)
+        .bind(hash)
+        .bind(request.disabled)
+        .fetch_one(&state.pool)
+        .await
+    {
+        Ok(created) => (
+            if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            axum::Json(serde_json::json!({ "username": username })),
+        )
+            .into_response(),
+        Err(error) => web_db_error(error),
+    }
+}
+
+async fn delete_admin(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<AdminAccountsState>>,
+    axum::extract::Path(username): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Web {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    if !state.authorizer.authorize(&headers) {
+        return web_reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_users_delete($1)")
+        .bind(username.to_ascii_lowercase())
+        .fetch_one(&state.pool)
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => web_reply(StatusCode::NOT_FOUND, "no such admin"),
+        Err(error) => web_db_error(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

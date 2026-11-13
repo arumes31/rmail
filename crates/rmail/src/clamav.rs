@@ -151,6 +151,29 @@ impl ClamAvClient {
         }
     }
 
+    /// The daemon's `VERSION` line (engine and signature database), or `None`
+    /// when it cannot be reached.
+    pub async fn version(&self) -> Option<String> {
+        let exchange = async {
+            let mut stream = TcpStream::connect((self.config.host.as_str(), self.config.port))
+                .await
+                .ok()?;
+            stream.write_all(b"zVERSION\0").await.ok()?;
+            let reply = read_reply(&mut stream, self.config.max_response_bytes)
+                .await
+                .ok()?;
+            let text = String::from_utf8_lossy(&reply);
+            Some(
+                text.trim_end_matches('\0')
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect(),
+            )
+        };
+        timeout(self.config.timeout, exchange).await.ok().flatten()
+    }
+
     fn check_limits(&self, message_bytes: usize) -> Result<(), ScanError> {
         if message_bytes > self.config.max_message_bytes {
             return Err(ScanError::MessageTooLarge);

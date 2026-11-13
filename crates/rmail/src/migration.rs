@@ -223,6 +223,27 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0030_mailbox_delete_shared_home.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            31,
+            "domain catch-all".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0031_domain_catch_all.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            32,
+            "admin users management".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0032_admin_users_management.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            33,
+            "message trace".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0033_message_trace.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
@@ -322,6 +343,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=30).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=33).collect::<Vec<_>>());
     }
 }

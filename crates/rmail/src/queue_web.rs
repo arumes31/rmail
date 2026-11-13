@@ -76,6 +76,7 @@ impl QueueWebState {
             .route("/api/v1/admin/queue", get(list))
             .route("/api/v1/admin/queue/{id}", get(show))
             .route("/api/v1/admin/queue/{id}/retry", post(retry))
+            .route("/api/v1/admin/queue/retry-all", post(retry_all))
             .route("/api/v1/admin/queue/{id}", delete(remove))
             .layer(DefaultBodyLimit::max(16 * 1024))
             .with_state(self)
@@ -184,6 +185,35 @@ async fn retry(
         return error_response(error.into());
     }
     Json(job_json(&job, now, state.policy)).into_response()
+}
+
+/// Make every waiting (pending or deferred) job due now.
+async fn retry_all(State(state): State<Arc<QueueWebState>>, headers: HeaderMap) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return unauthorized();
+    }
+    let now = unix_now();
+    let policy = state.policy;
+    let listing = match state
+        .spool
+        .list_filtered(crate::queue_spool::MAX_JOBS, |job| {
+            matches!(
+                job.state(now, policy),
+                QueueState::Pending | QueueState::Deferred
+            ) && job.next_attempt_at > now
+        }) {
+        Ok(listing) => listing,
+        Err(error) => return error_response(error.into()),
+    };
+    let mut retried = 0usize;
+    for (_, mut job) in listing.jobs {
+        job.next_attempt_at = now;
+        // A job delivered or removed meanwhile is simply skipped.
+        if state.spool.save(&job).is_ok() {
+            retried += 1;
+        }
+    }
+    Json(json!({ "retried": retried })).into_response()
 }
 
 async fn remove(
@@ -398,6 +428,26 @@ mod tests {
         )
         .await;
         assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn retry_all_makes_every_waiting_job_due() {
+        let (_root, state, spool) = state();
+        let mut later = spool.load("deferred").unwrap();
+        later.next_attempt_at = unix_now() + 3600;
+        spool.save(&later).unwrap();
+        let router = state.router();
+        let response = router
+            .oneshot(
+                Request::post("/api/v1/admin/queue/retry-all")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(spool.load("deferred").unwrap().next_attempt_at <= unix_now());
     }
 
     #[tokio::test]

@@ -156,15 +156,15 @@
     { id: "dashboard", label: "dashboard", icon: "Home", page: "dashboard" },
     {
       id: "recipients", label: "recipients", icon: "People",
-      children: [["recipients/mailboxes", "mailboxes"], ["recipients/groups", "groups"], ["recipients/resources", "resources"], ["recipients/contacts", "contacts"], ["recipients/shared", "shared"], ["recipients/migration", "migration"]],
+      children: [["recipients/mailboxes", "mailboxes"], ["recipients/groups", "aliases & groups"], ["recipients/migration", "migration"]],
     },
     {
       id: "permissions", label: "permissions", icon: "Permissions",
-      children: [["permissions/adminroles", "admin roles"], ["permissions/userroles", "user roles"], ["permissions/webpolicies", "Web policies"]],
+      children: [["permissions/adminroles", "admin accounts"]],
     },
     {
       id: "organization", label: "organization", icon: "Org",
-      children: [["organization/sharing", "sharing"], ["organization/settings", "organization settings"], ["organization/addresslists", "address lists"]],
+      children: [["organization/settings", "organization settings"], ["organization/sharing", "sharing"]],
     },
     {
       id: "protection", label: "protection", icon: "Shield",
@@ -179,16 +179,12 @@
       children: [["mobile/deviceaccess", "mobile device access"], ["mobile/mailboxes", "mobile device mailboxes"]],
     },
     {
-      id: "compliance", label: "compliance", icon: "ComplianceAudit",
-      children: [["compliance/auditing", "auditing"], ["compliance/retentionpolicies", "retention policies"], ["compliance/journalrules", "journal rules"]],
-    },
-    {
       id: "reporting", label: "reporting", icon: "BarChartVertical",
-      children: [["reporting/mailboxusage", "mailbox usage"], ["reporting/status", "server status"]],
+      children: [["reporting/traffic", "mail traffic"], ["reporting/logins", "sign-in log"], ["reporting/mailboxusage", "mailbox usage"], ["reporting/status", "server status"]],
     },
     {
       id: "servers", label: "servers", icon: "Server",
-      children: [["servers/haraka", "SMTP status"], ["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"]],
+      children: [["servers/haraka", "SMTP status"], ["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/dns", "DNS health"]],
     },
   ];
 
@@ -201,6 +197,16 @@
     "mailflow/rules": { title: "rules", description: "Mail flow rules: conditions on sender, recipients, subject, headers, attachments or size, and the actions to take.", load: loadRules },
     "protection/lists": { title: "allow & block lists", description: "Admin-wide IP, domain and sender lists, and each mailbox's safe and blocked senders.", load: loadLists },
     "recipients/mailboxes": { title: "mailboxes", description: "User mailboxes, forwarding and access.", load: loadMailboxes },
+    "organization/settings": { title: "organization settings", description: "Name, help contact, language and time zone shown to users.", load: loadOrganization },
+    "mailflow/messagetrace": { title: "message trace", description: "Find messages by sender, recipient or Message-ID and follow them from receipt to delivery (last 30 days).", load: (main) => loadTrace(main, "trace") },
+    "mailflow/deliveryreports": { title: "delivery reports", description: "What happened to the messages a mailbox sent and received.", load: (main) => loadTrace(main, "mailbox") },
+    "protection/malware": { title: "malware filter", description: "Virus and spam scanners checking inbound mail. Infected mail is rejected; a configured scanner that does not answer defers mail (451) instead of letting it through.", load: (main) => loadScanners("malware", main) },
+    "protection/llmantispam": { title: "LLM antispam", description: "The optional local classifier and LLM second opinion (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). It can only make handling stricter.", load: (main) => loadScanners("classifier", main) },
+    "reporting/logins": { title: "sign-in log", description: "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
+    "reporting/traffic": { title: "mail traffic", description: "Messages, spam and delivery results per day.", load: loadTraffic },
+    "servers/dns": { title: "DNS health", description: "MX, SPF, DKIM and DMARC records of each accepted domain, as other mail servers see them.", load: loadDnsHealth },
+    "permissions/adminroles": { title: "admin accounts", description: "Accounts that can sign in to this admin center. They are separate from mailboxes.", load: loadAdmins },
+    "recipients/groups": { title: "aliases & groups", description: "Addresses without a mailbox that forward to one address (alias) or many (distribution group).", load: loadGroups },
     "mailflow/accepteddomains": { title: "accepted domains", description: "Domains this server receives mail for.", load: loadDomains },
     "reporting/mailboxusage": { title: "mailbox usage", description: "Storage quotas per mailbox and domain.", load: loadQuota },
     "reporting/status": { title: "server status", description: "Queue, daily counters, service connections and monitoring thresholds.", load: loadStatus },
@@ -589,6 +595,19 @@
         [
           { label: "Refresh", icon: "Refresh", run: render },
           { label: "Retry now", icon: "Send", run: retry },
+          {
+            label: "Retry all",
+            icon: "SendMirrored",
+            run: async () => {
+              try {
+                const result = await api("/queue/retry-all", "POST");
+                toast(`${result.retried} message(s) will be retried now.`);
+                render();
+              } catch (error) {
+                handleError(error);
+              }
+            },
+          },
           { label: "Remove", icon: "Delete", run: remove },
         ],
         true,
@@ -1056,7 +1075,7 @@
 
   async function loadDomains(main) {
     const data = await api("/domains");
-    const rows = (data.domains || []).map((domain) => ({ id: domain.name, name: domain.name, state: domain.disabled ? "disabled" : "active", mailboxes: domain.mailboxes, domain }));
+    const rows = (data.domains || []).map((domain) => ({ id: domain.name, name: domain.name, state: domain.disabled ? "disabled" : "active", mailboxes: domain.mailboxes, catchAll: domain.catch_all || "-", domain }));
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
     const remove = () => {
       const row = selected();
@@ -1087,9 +1106,10 @@
     );
     const view = listView(
       [
-        { key: "name", label: "Domain", width: "50%" },
-        { key: "state", label: "State", width: "20%", status: true },
-        { key: "mailboxes", label: "Mailboxes" },
+        { key: "name", label: "Domain", width: "36%" },
+        { key: "state", label: "State", width: "16%", status: true },
+        { key: "mailboxes", label: "Mailboxes", width: "16%" },
+        { key: "catchAll", label: "Catch-all" },
       ],
       rows,
       (row, pane) => {
@@ -1098,6 +1118,7 @@
         detailSection(pane, "domain", [
           ["Mailboxes", row.mailboxes],
           ["Receives mail", row.domain.disabled ? "No" : "Yes"],
+          ["Catch-all", row.domain.catch_all || "Off (unknown recipients are rejected)"],
         ]);
       }
     );
@@ -1109,6 +1130,7 @@
     const name = field(wrapper, "Domain", input("text", row ? row.name : ""));
     name.readOnly = Boolean(row);
     const disabled = checkbox(wrapper, "Disabled (reject mail for this domain)", row ? row.domain.disabled : false);
+    const catchAll = field(wrapper, "Catch-all address", input("email", row ? row.domain.catch_all || "" : ""), "Mail to unknown addresses of this domain goes here. Leave empty to reject it.");
     showDialog({
       title: row ? `Edit ${row.name}` : "New accepted domain",
       body: wrapper,
@@ -1120,6 +1142,10 @@
         }
         try {
           await api("/domains", "POST", { name: name.value.trim(), disabled: disabled.checked });
+          const previous = row ? row.domain.catch_all || "" : "";
+          if (catchAll.value.trim() !== previous) {
+            await api(`/domains/${encodeURIComponent(name.value.trim().toLowerCase())}`, "PUT", { catch_all: catchAll.value.trim() });
+          }
           toast("Domain saved.");
           render();
           return true;
@@ -1190,6 +1216,516 @@
       }
     );
     main.appendChild(view.element);
+  }
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const CHART_COLORS = ["#0078d4", "#107c10", "#d83b01", "#8764b8", "#a4262c", "#008272"];
+
+  function svg(tag, attributes) {
+    const element = document.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries(attributes || {})) element.setAttribute(key, String(value));
+    return element;
+  }
+
+  // Grouped bars, one group per day; values from the daily counters.
+  function barChart(title, days, series) {
+    const box = section(title);
+    const width = 760;
+    const height = 220;
+    const pad = { left: 44, right: 12, top: 12, bottom: 36 };
+    const max = Math.max(1, ...series.flatMap((s) => s.values));
+    const groupWidth = (width - pad.left - pad.right) / Math.max(1, days.length);
+    const barWidth = Math.max(2, (groupWidth - 6) / series.length);
+    const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": title, class: "adm-chart" });
+    for (let i = 0; i <= 4; i += 1) {
+      const y = pad.top + ((height - pad.top - pad.bottom) * i) / 4;
+      chart.appendChild(svg("line", { x1: pad.left, x2: width - pad.right, y1: y, y2: y, stroke: "#edebe9" }));
+      const label = svg("text", { x: pad.left - 6, y: y + 4, "text-anchor": "end", "font-size": 10, fill: "#605e5c" });
+      label.textContent = String(Math.round((max * (4 - i)) / 4));
+      chart.appendChild(label);
+    }
+    days.forEach((day, d) => {
+      const x0 = pad.left + d * groupWidth + 3;
+      series.forEach((s, k) => {
+        const value = s.values[d] || 0;
+        const h = ((height - pad.top - pad.bottom) * value) / max;
+        const bar = svg("rect", { x: x0 + k * barWidth, y: height - pad.bottom - h, width: barWidth - 1, height: h, fill: CHART_COLORS[k % CHART_COLORS.length] });
+        const tip = svg("title");
+        tip.textContent = `${day} ${s.label}: ${value}`;
+        bar.appendChild(tip);
+        chart.appendChild(bar);
+      });
+      const label = svg("text", { x: x0 + groupWidth / 2 - 3, y: height - pad.bottom + 14, "text-anchor": "middle", "font-size": 10, fill: "#605e5c" });
+      label.textContent = day.slice(5);
+      chart.appendChild(label);
+    });
+    box.appendChild(chart);
+    const legend = node("div", "adm-chart__legend");
+    series.forEach((s, k) => {
+      const item = node("span", "adm-chart__key");
+      const swatch = svg("svg", { width: 10, height: 10, "aria-hidden": "true" });
+      swatch.appendChild(svg("rect", { width: 10, height: 10, fill: CHART_COLORS[k % CHART_COLORS.length] }));
+      item.append(swatch, document.createTextNode(` ${s.label} (${s.values.reduce((a, b) => a + b, 0)})`));
+      legend.appendChild(item);
+    });
+    box.appendChild(legend);
+    return box;
+  }
+
+  async function loadOrganization(main) {
+    const org = await api("/organization");
+    const form = node("div", "adm-form");
+    const name = field(form, "Organization name", input("text", org.name || ""), "Shown in the web mail header and on the quarantine page.");
+    const support = field(form, "Help contact", input("text", org.support || ""), "An address or link users can contact for help.");
+    const language = field(form, "Default language", input("text", org.language || ""), "For example de-AT or en-GB.");
+    const timezone = field(form, "Time zone", input("text", org.timezone || ""), "For example Europe/Vienna.");
+    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    save.type = "button";
+    save.addEventListener("click", async () => {
+      try {
+        await api("/organization", "PUT", { name: name.value.trim(), support: support.value.trim(), language: language.value.trim(), timezone: timezone.value.trim() });
+        toast("Organization settings saved.");
+      } catch (error) {
+        handleError(error);
+      }
+    });
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(save);
+    form.appendChild(actions);
+    main.appendChild(form);
+  }
+
+  const traceFilter = { sender: "", recipient: "", message_id: "", mailbox: "", days: "7" };
+
+  async function loadTrace(main, mode) {
+    const form = node("form", "adm-form adm-tracebar");
+    const inputs = {};
+    const add = (key, label, type) => {
+      inputs[key] = field(form, label, input(type || "text", traceFilter[key]));
+    };
+    if (mode === "mailbox") {
+      add("mailbox", "Mailbox", "email");
+    } else {
+      add("sender", "Sender", "email");
+      add("recipient", "Recipient", "email");
+      add("message_id", "Message-ID");
+    }
+    const days = document.createElement("select");
+    days.className = "mt-select";
+    for (const value of ["1", "7", "14", "30"]) {
+      const option = node("option", "", `${value} day${value === "1" ? "" : "s"}`);
+      option.value = value;
+      option.selected = value === traceFilter.days;
+      days.appendChild(option);
+    }
+    field(form, "Period", days);
+    const search = node("button", "mt-btn mt-btn--primary", "Search");
+    search.type = "submit";
+    form.appendChild(search);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      for (const [key, control] of Object.entries(inputs)) traceFilter[key] = control.value.trim();
+      traceFilter.days = days.value;
+      render();
+    });
+    main.appendChild(form);
+
+    const query = (params) => {
+      const search = new URLSearchParams({ days: traceFilter.days, limit: "500" });
+      for (const [key, value] of Object.entries(params)) if (value) search.set(key, value);
+      return api(`/trace?${search}`);
+    };
+    let events = [];
+    if (mode === "mailbox") {
+      if (!traceFilter.mailbox) {
+        main.appendChild(node("div", "adm-listempty", "Enter a mailbox to see its delivery reports."));
+        return;
+      }
+      const [sent, received] = await Promise.all([query({ sender: traceFilter.mailbox }), query({ recipient: traceFilter.mailbox })]);
+      const seen = new Set();
+      for (const event of sent.events.concat(received.events)) {
+        const key = `${event.at}|${event.event}|${event.message_id}|${event.recipients.join(",")}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          events.push(event);
+        }
+      }
+      events.sort((a, b) => b.at.localeCompare(a.at));
+    } else {
+      events = (await query({ sender: traceFilter.sender, recipient: traceFilter.recipient, message_id: traceFilter.message_id })).events;
+    }
+    const rows = events.map((event, index) => ({
+      id: index,
+      at: event.at.replace("T", " ").replace("Z", ""),
+      state: event.event,
+      direction: event.direction,
+      sender: event.sender,
+      recipients: event.recipients.join(", "),
+      subject: event.subject || "(no subject)",
+      event,
+    }));
+    const view = listView(
+      [
+        { key: "at", label: "Time (UTC)", width: "16%" },
+        { key: "state", label: "Event", width: "11%", status: true },
+        { key: "sender", label: "Sender", width: "22%" },
+        { key: "recipients", label: "Recipients", width: "24%" },
+        { key: "subject", label: "Subject" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.subject, `${row.direction} - ${row.state}`, row.state);
+        detailSection(pane, "message", [
+          ["Time (UTC)", row.at],
+          ["Sender", row.sender],
+          ["Recipients", row.recipients],
+          ["Message-ID", row.event.message_id || "-"],
+          ["Details", row.event.detail || "-"],
+        ]);
+        if (row.event.message_id) {
+          const follow = node("button", "mt-btn", "Show every event of this message");
+          follow.type = "button";
+          follow.addEventListener("click", () => {
+            traceFilter.sender = "";
+            traceFilter.recipient = "";
+            traceFilter.message_id = row.event.message_id;
+            navigate("mailflow/messagetrace");
+          });
+          pane.appendChild(follow);
+        }
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  async function loadScanners(which, host) {
+    const data = await api("/antispam/scanners");
+    host.appendChild(toolbar([{ label: "Check again", icon: "Refresh", run: render }]));
+    const scannerState = (scanner) => (!scanner.configured ? "not configured" : scanner.reachable === false ? "unreachable" : "active");
+    const rows = which === "classifier"
+      ? [
+          ["Classifier", data.classifier, "ANTISPAM_CLASSIFIER_URL", data.classifier.configured ? "configured" : "-"],
+          ["LLM second opinion", { configured: Boolean(data.classifier.llm) }, "ANTISPAM_LLM_URL", data.classifier.llm ? "configured" : "-"],
+        ]
+      : [
+          ["ClamAV (viruses)", data.clamav, "CLAMAV_HOST / CLAMAV_PORT", data.clamav.version || data.clamav.endpoint || "-"],
+          ["rspamd (spam score)", data.rspamd, "RSPAMD_HOST / RSPAMD_PORT", data.rspamd.endpoint || "-"],
+        ];
+    const table = rows.map(([name, scanner, setting, detail]) => ({ id: name, name, state: scannerState(scanner), setting, detail }));
+    const view = listView(
+      [
+        { key: "name", label: "Scanner", width: "26%" },
+        { key: "state", label: "State", width: "16%", status: true },
+        { key: "setting", label: "Setting", width: "28%" },
+        { key: "detail", label: "Details" },
+      ],
+      table,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.name, row.setting, row.state);
+        detailSection(pane, "scanner", [["Details", row.detail], ["Configured by", row.setting]]);
+      }
+    );
+    host.appendChild(view.element);
+  }
+
+  async function loadLogins(main) {
+    const data = await api("/logins");
+    const rows = (data.records || []).map((record, index) => ({
+      id: index,
+      at: record.at ? new Date(Number(record.at) * 1000).toLocaleString() : "-",
+      state: record.outcome,
+      service: record.service,
+      user: record.user || "-",
+      peer: record.peer || "-",
+      tls: record.tls || "-",
+    }));
+    main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }], true, () => view.update()));
+    const view = listView(
+      [
+        { key: "at", label: "Time", width: "22%" },
+        { key: "state", label: "Result", width: "12%", status: true },
+        { key: "service", label: "Service", width: "10%" },
+        { key: "user", label: "User", width: "30%" },
+        { key: "peer", label: "Client address" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.user, `${row.service} sign-in`, row.state);
+        detailSection(pane, "attempt", [["Time", row.at], ["Client address", row.peer], ["Encrypted (TLS)", row.tls]]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  async function loadTraffic(main) {
+    const status = await api("/status");
+    const buckets = (status.daily || []).slice().sort((a, b) => String(a.day).localeCompare(String(b.day)));
+    main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }]));
+    if (!buckets.length) {
+      main.appendChild(node("div", "adm-listempty", "No traffic recorded yet."));
+      return;
+    }
+    const days = buckets.map((b) => String(b.day));
+    const series = (pairs) => pairs.map(([key, label]) => ({ label, values: buckets.map((b) => Number((b.values || {})[key] || 0)) }));
+    main.appendChild(barChart("mail traffic", days, series([["smtp_messages", "received"], ["delivered", "delivered"], ["deferred", "deferred"], ["bounced", "bounced"]])));
+    main.appendChild(barChart("spam and rejections", days, series([["smtp_spam", "spam"], ["quarantined", "quarantined"], ["smtp_rejected", "rejected"]])));
+    main.appendChild(barChart("sign-ins", days, series([["auth_success", "successful"], ["auth_failure", "failed"]])));
+    const top = await api("/trace/top?days=7").catch(() => null);
+    if (top) {
+      for (const [key, title] of [["senders", "top senders (7 days)"], ["recipients", "top recipients (7 days)"]]) {
+        const box = section(title);
+        box.appendChild(buildTable([{ key: "address", label: "Address" }, { key: "messages", label: "Messages", width: "20%" }], top[key]));
+        if (!top[key].length) box.appendChild(node("div", "adm-listempty", "No messages recorded yet."));
+        main.appendChild(box);
+      }
+    }
+  }
+
+  async function loadDnsHealth(main) {
+    const data = await api("/domains");
+    const domains = (data.domains || []).map((d) => d.name);
+    if (!domains.length) {
+      main.appendChild(node("p", "adm-hint", "Add an accepted domain first."));
+      return;
+    }
+    const rows = [];
+    for (const domain of domains) {
+      try {
+        const result = await api(`/dns-health?domain=${encodeURIComponent(domain)}`);
+        for (const item of result.checks) {
+          rows.push({
+            id: `${domain}/${item.name}`,
+            domain,
+            check: item.name,
+            state: item.status,
+            detail: item.detail,
+            records: item.records,
+          });
+        }
+      } catch (error) {
+        rows.push({ id: `${domain}/error`, domain, check: "lookup", state: "error", detail: error.message, records: [] });
+      }
+    }
+    main.appendChild(toolbar([{ label: "Check again", icon: "Refresh", run: render }], true, () => view.update()));
+    const view = listView(
+      [
+        { key: "domain", label: "Domain", width: "26%" },
+        { key: "check", label: "Record", width: "12%" },
+        { key: "state", label: "State", width: "12%", status: true },
+        { key: "detail", label: "Finding" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, `${row.check} for ${row.domain}`, row.detail, row.state);
+        detailSection(pane, "published records", row.records.length ? row.records.map((r, i) => [i === 0 ? "Found" : "", r]) : [["Found", "none"]]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  async function loadAdmins(main) {
+    const data = await api("/admins");
+    const rows = (data.admins || []).map((admin) => ({
+      id: admin.username,
+      name: admin.username,
+      state: admin.disabled ? "disabled" : "active",
+      created: admin.created_at,
+      lastLogin: admin.last_login_at || "never",
+      admin,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const need = (run) => () => (selected() ? run(selected()) : toast("Select an admin first.", "warning"));
+    const save = async (body, done) => {
+      try {
+        await api("/admins", "POST", body);
+        toast(done);
+        render();
+        return true;
+      } catch (error) {
+        handleError(error);
+        return false;
+      }
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: () => adminDialog(null, save) },
+          { label: "Reset password", icon: "Permissions", run: need((row) => adminDialog(row, save)) },
+          {
+            label: "Enable / disable",
+            icon: "Blocked",
+            run: need((row) => save({ username: row.id, disabled: !row.admin.disabled }, row.admin.disabled ? "Admin enabled." : "Admin disabled.")),
+          },
+          {
+            label: "Delete",
+            icon: "Delete",
+            run: need((row) =>
+              showConfirm("Delete admin?", `${row.id} can no longer sign in to the admin center.`, "Delete", async () => {
+                try {
+                  await api(`/admins/${encodeURIComponent(row.id)}`, "DELETE");
+                  state.selectedId = null;
+                  toast("Admin deleted.");
+                  render();
+                } catch (error) {
+                  handleError(error);
+                  return false;
+                }
+              })
+            ),
+          },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "name", label: "Username", width: "30%" },
+        { key: "state", label: "State", width: "16%", status: true },
+        { key: "created", label: "Created", width: "27%" },
+        { key: "lastLogin", label: "Last sign-in" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.name, "admin account", row.state);
+        detailSection(pane, "account", [
+          ["Created", row.created],
+          ["Last sign-in", row.lastLogin],
+        ]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  function adminDialog(row, save) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const username = field(wrapper, "Username", input("text", row ? row.id : ""), "Lowercase letters, digits, dot, dash and underscore. Not an email address.");
+    username.readOnly = Boolean(row);
+    const password = field(wrapper, row ? "New password" : "Password", input("password", ""), "At least 12 characters.");
+    password.autocomplete = "new-password";
+    showDialog({
+      title: row ? `Reset password for ${row.id}` : "New admin account",
+      body: wrapper,
+      confirmLabel: "Save",
+      onConfirm: async () => {
+        if (!username.value.trim() || !password.value) {
+          toast("Enter a username and password.", "warning");
+          return false;
+        }
+        const ok = await save({ username: username.value.trim(), password: password.value }, row ? "Password changed." : "Admin created.");
+        password.value = "";
+        return ok;
+      },
+    });
+  }
+
+  async function loadGroups(main) {
+    const data = await api("/mailboxes");
+    const rows = (data.mailboxes || [])
+      .filter((box) => box.redirect_only)
+      .map((box) => {
+        const members = (box.redirect_to || "").split(",").map((m) => m.trim()).filter(Boolean);
+        return {
+          id: box.address,
+          name: box.name || box.address.split("@")[0],
+          address: box.address,
+          type: members.length > 1 ? "distribution group" : "alias",
+          members: members.length,
+          state: box.disabled ? "disabled" : "active",
+          box,
+          list: members,
+        };
+      });
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const remove = () => {
+      const row = selected();
+      if (!row) return toast("Select an alias or group first.", "warning");
+      showConfirm("Delete address?", `${row.address} stops receiving mail.`, "Delete", async () => {
+        try {
+          await api(`/mailboxes/${encodeURIComponent(row.address)}`, "DELETE");
+          state.selectedId = null;
+          toast("Address deleted.");
+          render();
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: () => groupDialog() },
+          { label: "Edit", icon: "Edit", run: () => (selected() ? groupDialog(selected()) : toast("Select an alias or group first.", "warning")) },
+          { label: "Delete", icon: "Delete", run: remove },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "name", label: "Display name", width: "24%" },
+        { key: "address", label: "Email address", width: "36%" },
+        { key: "type", label: "Type", width: "20%" },
+        { key: "members", label: "Members" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.name, row.address, row.state);
+        detailSection(pane, row.type, row.list.map((member, index) => [index === 0 ? "Delivers to" : "", member]));
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  function groupDialog(row) {
+    const box = row ? row.box : {};
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const address = field(wrapper, "Email address", input("email", row ? row.address : ""));
+    address.readOnly = Boolean(row);
+    const name = field(wrapper, "Display name", input("text", box.name || ""));
+    const members = document.createElement("textarea");
+    members.className = "mt-textarea";
+    members.rows = 6;
+    members.value = row ? row.list.join("\n") : "";
+    field(wrapper, "Delivers to", members, "One address per line. One address makes an alias, several a distribution group.");
+    const disabled = checkbox(wrapper, "Disabled (reject mail to this address)", Boolean(box.disabled));
+    showDialog({
+      title: row ? `Edit ${row.address}` : "New alias or group",
+      body: wrapper,
+      confirmLabel: "Save",
+      onConfirm: async () => {
+        const list = members.value.split(/[\s,;]+/).map((m) => m.trim()).filter(Boolean);
+        if (!address.value.trim() || !list.length) {
+          toast("Enter the address and at least one member.", "warning");
+          return false;
+        }
+        try {
+          await api("/mailboxes", "POST", {
+            address: address.value.trim(),
+            name: name.value.trim(),
+            disabled: disabled.checked,
+            redirect_to: list.join(","),
+            redirect_only: true,
+          });
+          toast("Saved.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
   }
 
   function mailboxDialog(row) {
