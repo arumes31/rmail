@@ -169,6 +169,96 @@ async fn mailbox_admin_postgres_contract() {
             .is_none()
     );
 
+    // ActiveSync over HTTP with the real mailbox sign-in.
+    {
+        use base64::Engine as _;
+        use rmail::wbxml::{Element, decode, encode};
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let eas = Arc::new(
+            rmail::activesync::ActiveSync::new(
+                mail_root.clone(),
+                data.path().join("activesync"),
+                auth.clone(),
+                rmail::submit::default_throttle(),
+                stop,
+            )
+            .with_dav_root(data.path().join("dav")),
+        )
+        .router();
+        let basic = |password: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(format!("ann@native.test:{password}"))
+            )
+        };
+        let options = eas
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/Microsoft-Server-ActiveSync")
+                    .header(header::AUTHORIZATION, basic("correct horse battery"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(options.status(), StatusCode::OK);
+        assert!(
+            options.headers()["MS-ASProtocolVersions"]
+                .to_str()
+                .unwrap()
+                .contains("14.1")
+        );
+        let refused = eas
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/Microsoft-Server-ActiveSync")
+                    .header(header::AUTHORIZATION, basic("wrong password!!"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let folder_sync = encode(
+            &Element::new("FolderHierarchy:FolderSync")
+                .with(Element::text("FolderHierarchy:SyncKey", "0")),
+        );
+        let synced = eas
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/Microsoft-Server-ActiveSync?Cmd=FolderSync&User=ann&DeviceId=Test1&DeviceType=iPhone")
+                    .header(header::AUTHORIZATION, basic("correct horse battery"))
+                    .header(header::CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
+                    .body(Body::from(folder_sync))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(synced.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(synced.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let doc = decode(&bytes).unwrap();
+        assert_eq!(doc.child_text("FolderHierarchy:Status"), Some("1"));
+        let ids: Vec<&str> = doc
+            .child("FolderHierarchy:Changes")
+            .unwrap()
+            .children_named("FolderHierarchy:Add")
+            .filter_map(|a| a.child_text("FolderHierarchy:ServerId"))
+            .collect();
+        assert!(
+            ids.contains(&"INBOX") && ids.contains(&"@contacts") && ids.contains(&"@calendar"),
+            "{ids:?}"
+        );
+    }
+
     // CSV import: one good row, one short password, one unknown domain.
     let import = router
         .clone()

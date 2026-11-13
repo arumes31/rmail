@@ -135,7 +135,13 @@ async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
     fs::write(&cert_file, certificate.cert.pem()).unwrap();
     fs::write(&key_file, certificate.signing_key.serialize_pem()).unwrap();
     let client = connector(&[&certificate]);
-    for enabled in [false, true] {
+    // Ports are reserved by binding and releasing them, so a parallel test can
+    // take one in between; a failed TLS handshake retries with fresh ports.
+    let mut passed = false;
+    for (enabled, attempt) in [(false, 0), (false, 1), (false, 2), (true, 0)] {
+        if !enabled && passed {
+            continue;
+        }
         let reservations: Vec<_> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -194,13 +200,16 @@ async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
             );
             sleep(Duration::from_millis(20)).await;
         };
-        let mut tls = timeout(
+        let mut tls = match timeout(
             Duration::from_secs(3),
             client.connect(ServerName::try_from("localhost").unwrap(), socket),
         )
         .await
-        .unwrap()
-        .unwrap();
+        {
+            Ok(Ok(tls)) => tls,
+            _ if attempt < 2 => continue,
+            other => panic!("SMTPS handshake failed: {other:?}"),
+        };
         assert_eq!(smtp_code(&mut tls).await, 220);
         // SMTPS runs the shared submission session; the legacy Haraka input
         // profile no longer changes the wire behaviour.
@@ -222,6 +231,8 @@ async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
             );
         }
         assert!(process.0.try_wait().unwrap().is_none());
+        // Passed; the remaining retries are skipped.
+        passed = true;
     }
 }
 

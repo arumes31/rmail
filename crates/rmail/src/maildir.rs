@@ -348,8 +348,9 @@ fn unique_name() -> String {
         })
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "localhost".to_owned());
+    // Zero-padded nanoseconds keep name order equal to delivery order.
     format!(
-        "{}.{}.{}.{}.{}",
+        "{}.{:09}.{}.{}.{}",
         now.as_secs(),
         now.subsec_nanos(),
         std::process::id(),
@@ -428,6 +429,15 @@ fn sync_dir(_path: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_names_have_fixed_width_nanoseconds() {
+        let name = unique_name();
+        let nanos = name.split('.').nth(1).unwrap();
+        assert_eq!(nanos.len(), 9, "{name}");
+        // Fixed width makes string order follow time order.
+        assert!("1700000000.099000000" < "1700000000.100000000");
+    }
 
     fn maildir() -> (tempfile::TempDir, Maildir) {
         let root = tempfile::tempdir().unwrap();

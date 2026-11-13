@@ -117,12 +117,10 @@ pub(crate) fn user_maildir_path(
 impl Mailbox for UserMailbox {
     fn activate(&mut self, user: &AuthenticatedUser) -> Result<(), MailboxError> {
         let path = self.mailbox_path(user)?;
-        let maildir = if path.is_dir() {
-            MaildirMailbox::open(&path, self.limits)
-        } else {
-            crate::maildir::Maildir::create(&path).map_err(|_| MailboxError::Unavailable)?;
-            MaildirMailbox::open(&path, self.limits)
-        }?;
+        // Creates a missing Maildir and fills in missing cur/new/tmp of an
+        // incomplete one (import, crash); symlinks are still refused.
+        crate::maildir::Maildir::create(&path).map_err(|_| MailboxError::Unavailable)?;
+        let maildir = MaildirMailbox::open(&path, self.limits)?;
         self.active = Some(maildir);
         Ok(())
     }
