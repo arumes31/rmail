@@ -26,7 +26,8 @@
 //! Contacts and the default calendar sync as the folders `@contacts` and
 //! `@calendar` from the CalDAV/CardDAV files (both directions; event times
 //! are sent in UTC).
-//! shortcut: recurrence, attendees and meeting requests are not mapped. Base64-encoded request lines
+//! Recurrence (daily/weekly/monthly/yearly), organizer and attendees are
+//! mapped; exceptions and meeting-request mail are not. Base64-encoded request lines
 //! (older Windows clients) are not decoded.
 
 use std::collections::BTreeMap;
@@ -1914,9 +1915,47 @@ fn pim_data(text: &str, calendar: bool) -> Element {
         if let Some((_, _, uid)) = get("UID") {
             data.push(Element::text("Calendar:UID", uid.as_str()));
         }
+        if let Some((_, params, organizer)) = get("ORGANIZER") {
+            data.push(Element::text("Calendar:OrganizerEmail", mailto(organizer)));
+            if let Some(name) = param(params, "CN") {
+                data.push(Element::text("Calendar:OrganizerName", name));
+            }
+        }
+        let attendees: Vec<&(String, String, String)> = props
+            .iter()
+            .filter(|(n, _, _)| n == "ATTENDEE")
+            .take(100)
+            .collect();
+        if !attendees.is_empty() {
+            let mut list = Element::new("Calendar:Attendees");
+            for (_, params, value) in attendees {
+                let mut attendee = Element::new("Calendar:Attendee")
+                    .with(Element::text("Calendar:Email", mailto(value)));
+                attendee.push(Element::text(
+                    "Calendar:Name",
+                    param(params, "CN").unwrap_or_else(|| mailto(value)),
+                ));
+                let optional = param(params, "ROLE")
+                    .is_some_and(|r| r.eq_ignore_ascii_case("OPT-PARTICIPANT"));
+                attendee.push(Element::text(
+                    "Calendar:AttendeeType",
+                    if optional { "2" } else { "1" },
+                ));
+                list.push(attendee);
+            }
+            data.push(list);
+        }
+        if let Some((_, _, rule)) = get("RRULE")
+            && let Some(recurrence) = recurrence_from(rule)
+        {
+            data.push(recurrence);
+        }
         data.push(Element::text("Calendar:Sensitivity", "0"));
         data.push(Element::text("Calendar:BusyStatus", "2"));
-        data.push(Element::text("Calendar:MeetingStatus", "0"));
+        data.push(Element::text(
+            "Calendar:MeetingStatus",
+            if get("ATTENDEE").is_some() { "1" } else { "0" },
+        ));
         if let Some((_, _, notes)) = get("DESCRIPTION") {
             data.push(body_element(notes));
         }
@@ -2096,8 +2135,161 @@ fn ics_from(data: &Element, uid: &str) -> String {
     if let Some(notes) = body_text(data) {
         ics.push_str(&format!("DESCRIPTION:{}\r\n", e(&notes)));
     }
+    if let Some(rule) = data.child("Calendar:Recurrence").and_then(rrule_from) {
+        ics.push_str(&format!("RRULE:{rule}\r\n"));
+    }
+    let organizer = value("Calendar:OrganizerEmail");
+    if valid_address(organizer.trim()) {
+        ics.push_str(&format!("ORGANIZER:mailto:{}\r\n", organizer.trim()));
+    }
+    for attendee in data
+        .child("Calendar:Attendees")
+        .into_iter()
+        .flat_map(|a| a.children_named("Calendar:Attendee"))
+        .take(100)
+    {
+        let email = attendee
+            .child("Calendar:Email")
+            .and_then(Element::value)
+            .unwrap_or_default();
+        if !valid_address(email.trim()) {
+            continue;
+        }
+        let name = attendee
+            .child("Calendar:Name")
+            .and_then(Element::value)
+            .unwrap_or_default();
+        let role = if attendee.child_text("Calendar:AttendeeType") == Some("2") {
+            "OPT-PARTICIPANT"
+        } else {
+            "REQ-PARTICIPANT"
+        };
+        let cn = name.replace(['"', ';', ':', ','], " ");
+        ics.push_str(&format!(
+            "ATTENDEE;ROLE={role};CN=\"{}\":mailto:{}\r\n",
+            cn.trim(),
+            email.trim()
+        ));
+    }
     ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
     ics
+}
+
+fn mailto(value: &str) -> String {
+    let v = value.trim();
+    v.strip_prefix("mailto:")
+        .or_else(|| v.strip_prefix("MAILTO:"))
+        .unwrap_or(v)
+        .to_owned()
+}
+
+/// A property parameter value (`CN="Ann Example"` -> `Ann Example`).
+fn param(params: &str, name: &str) -> Option<String> {
+    params.split(';').find_map(|p| {
+        let (key, value) = p.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().trim_matches('"').to_owned())
+    })
+}
+
+const WEEKDAYS: [(&str, u8); 7] = [
+    ("SU", 1),
+    ("MO", 2),
+    ("TU", 4),
+    ("WE", 8),
+    ("TH", 16),
+    ("FR", 32),
+    ("SA", 64),
+];
+
+/// RRULE -> ActiveSync `Calendar:Recurrence` (daily, weekly, monthly by
+/// date, yearly; other rules are left out).
+fn recurrence_from(rule: &str) -> Option<Element> {
+    let parts: BTreeMap<String, String> = rule
+        .split(';')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.to_ascii_uppercase(), v.to_owned()))
+        .collect();
+    let kind = match parts.get("FREQ")?.to_ascii_uppercase().as_str() {
+        "DAILY" => "0",
+        "WEEKLY" => "1",
+        "MONTHLY" => "2",
+        "YEARLY" => "5",
+        _ => return None,
+    };
+    let mut recurrence =
+        Element::new("Calendar:Recurrence").with(Element::text("Calendar:Type", kind));
+    if let Some(interval) = parts.get("INTERVAL").filter(|i| i.parse::<u32>().is_ok()) {
+        recurrence.push(Element::text("Calendar:Interval", interval.as_str()));
+    }
+    if let Some(until) = parts.get("UNTIL") {
+        recurrence.push(Element::text("Calendar:Until", eas_time(until)));
+    }
+    if let Some(count) = parts.get("COUNT").filter(|c| c.parse::<u32>().is_ok()) {
+        recurrence.push(Element::text("Calendar:Occurrences", count.as_str()));
+    }
+    if let Some(days) = parts.get("BYDAY") {
+        let mask: u8 = days
+            .split(',')
+            .filter_map(|d| {
+                let code = d
+                    .trim()
+                    .trim_start_matches(|c: char| c == '-' || c == '+' || c.is_ascii_digit());
+                WEEKDAYS
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(code))
+                    .map(|(_, bit)| bit)
+            })
+            .fold(0, |mask, bit| mask | bit);
+        if mask != 0 {
+            recurrence.push(Element::text("Calendar:DayOfWeek", mask.to_string()));
+        }
+    }
+    Some(recurrence)
+}
+
+/// ActiveSync `Calendar:Recurrence` -> RRULE.
+fn rrule_from(recurrence: &Element) -> Option<String> {
+    let text = |n: &str| {
+        recurrence
+            .child(n)
+            .and_then(Element::value)
+            .unwrap_or_default()
+    };
+    let freq = match text("Calendar:Type").trim() {
+        "0" => "DAILY",
+        "1" => "WEEKLY",
+        "2" | "3" => "MONTHLY",
+        "5" | "6" => "YEARLY",
+        _ => return None,
+    };
+    let mut rule = format!("FREQ={freq}");
+    if let Ok(interval) = text("Calendar:Interval").trim().parse::<u32>() {
+        rule.push_str(&format!(";INTERVAL={interval}"));
+    }
+    if let Ok(count) = text("Calendar:Occurrences").trim().parse::<u32>() {
+        rule.push_str(&format!(";COUNT={count}"));
+    } else {
+        let digits: String = text("Calendar:Until")
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        if digits.len() >= 14 {
+            rule.push_str(&format!(";UNTIL={}T{}Z", &digits[..8], &digits[8..14]));
+        }
+    }
+    if let Ok(mask) = text("Calendar:DayOfWeek").trim().parse::<u8>() {
+        let days: Vec<&str> = WEEKDAYS
+            .iter()
+            .filter(|(_, bit)| mask & bit != 0)
+            .map(|(name, _)| *name)
+            .collect();
+        if !days.is_empty() {
+            rule.push_str(&format!(";BYDAY={}", days.join(",")));
+        }
+    }
+    Some(rule)
 }
 
 // ---- admin: mobile devices --------------------------------------------
@@ -2532,6 +2724,32 @@ mod tests {
         );
         assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
         assert_eq!(folder_type(CALENDAR_ID), 8);
+
+        // Recurrence and attendees map both ways.
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r1\r\nSUMMARY:Standup\r\nDTSTART:20261116T080000Z\r\nRRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=10\r\nORGANIZER;CN=Ann:mailto:ann@example.test\r\nATTENDEE;CN=\"Bob B\";ROLE=OPT-PARTICIPANT:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let data = pim_data(ics, true);
+        let recurrence = data.child("Calendar:Recurrence").unwrap();
+        assert_eq!(recurrence.child_text("Calendar:Type"), Some("1"));
+        assert_eq!(recurrence.child_text("Calendar:DayOfWeek"), Some("42"));
+        assert_eq!(recurrence.child_text("Calendar:Occurrences"), Some("10"));
+        assert_eq!(
+            data.child_text("Calendar:OrganizerEmail"),
+            Some("ann@example.test")
+        );
+        let attendee = data.child("Calendar:Attendees").unwrap().children[0].clone();
+        assert_eq!(attendee.child_text("Calendar:Name"), Some("Bob B"));
+        assert_eq!(attendee.child_text("Calendar:AttendeeType"), Some("2"));
+        let back = ics_from(&data, "r1");
+        assert!(
+            back.contains("RRULE:FREQ=WEEKLY;INTERVAL=1;COUNT=10;BYDAY=MO,WE,FR"),
+            "{back}"
+        );
+        assert!(
+            back.contains("ATTENDEE;ROLE=OPT-PARTICIPANT;CN=\"Bob B\":mailto:bob@example.org"),
+            "{back}"
+        );
+        assert!(back.contains("ORGANIZER:mailto:ann@example.test"));
+        assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
     }
 
     #[tokio::test]

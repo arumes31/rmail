@@ -2744,7 +2744,7 @@
       const wrapper = node("div", "adm-form adm-form--dialog");
       const domain = field(wrapper, "Recipient domain", input("text", route.domain), "Mail to this domain goes through the relay. Leave empty for all other domains. Without an empty one, the first route is used for every domain.");
       const host = field(wrapper, "Relay host", input("text", route.host));
-      const port = field(wrapper, "Port", input("number", String(route.port)), "Usually 587 (submission with STARTTLS) or 25.");
+      const port = field(wrapper, "Port", input("number", String(route.port)), "587 (STARTTLS), 465 (TLS from the start) or 25.");
       const username = field(wrapper, "User name", input("text", route.username), "Leave empty if the relay accepts this server without signing in. With a user name, mail is only sent over STARTTLS.");
       const password = field(wrapper, "Password", input("password", ""), row && route.has_password ? "Leave empty to keep the stored password." : "");
       password.autocomplete = "new-password";

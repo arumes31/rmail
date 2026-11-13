@@ -511,6 +511,29 @@ impl SmtpClient {
         .map_err(|_| SessionFailure::Retryable("4.4.1 connect failed".to_owned()))?;
         let _ = tcp.set_nodelay(true);
 
+        // Port 465 (submissions, RFC 8314): TLS from the first byte.
+        if address.port() == 465 {
+            let Some(config) = &self.tls else {
+                return Err(SessionFailure::Retryable(
+                    "5.7.10 TLS required but no trust store".to_owned(),
+                ));
+            };
+            let server_name = ServerName::try_from(host.to_owned())
+                .map_err(|_| SessionFailure::Retryable("5.7.0 invalid TLS name".to_owned()))?;
+            let upgraded = io_timeout(
+                self.limits.io_timeout,
+                TlsConnector::from(config.clone()).connect(server_name, tcp),
+                "4.4.2 TLS handshake timeout",
+            )
+            .await
+            .map_err(|_| {
+                SessionFailure::Retryable("4.4.2 implicit TLS handshake failed".to_owned())
+            })?;
+            let mut boxed: Box<dyn AsyncStream> = Box::new(upgraded);
+            self.handshake(&mut *boxed).await?;
+            return Ok(boxed);
+        }
+
         let capabilities = self.handshake(&mut tcp).await?;
         let stream: Box<dyn AsyncStream> =
             if capabilities.starttls && tls != TlsPolicy::None && try_starttls {
@@ -1874,6 +1897,14 @@ mod tests {
                     .write_all(b"250-fake.test\r\n250-8BITMIME\r\n250 SIZE 10485760\r\n")
                     .await
                     .unwrap();
+            } else if let Some(token) = line.strip_prefix("AUTH PLAIN ") {
+                // "\0user\0secret"
+                let reply: &[u8] = if token == "AHVzZXIAc2VjcmV0" {
+                    b"235 2.7.0 ok\r\n"
+                } else {
+                    b"535 5.7.8 no\r\n"
+                };
+                stream.write_all(reply).await.unwrap();
             } else if line.starts_with("MAIL FROM:") {
                 stream.write_all(b"250 2.1.0 Ok\r\n").await.unwrap();
             } else if let Some(rest) = line.strip_prefix("RCPT TO:<") {
@@ -1900,6 +1931,62 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn port_465_uses_implicit_tls_and_signs_in() {
+        // Needs the real port number; skipped where 465 cannot be bound.
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:465") else {
+            eprintln!("skipped: cannot bind 127.0.0.1:465");
+            return;
+        };
+        listener.set_nonblocking(true).unwrap();
+        let (server_config, client_config) = tls_configs();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut tls = tokio_rustls::TlsAcceptor::from(server_config)
+                    .accept(stream)
+                    .await
+                    .unwrap();
+                tls.write_all(b"220 fake.test ESMTP\r\n").await.unwrap();
+                tls_session(tls, vec!["alice@example.test".into()]).await;
+            });
+        });
+        let client = SmtpClient::new(
+            "mail.example.test",
+            Some(client_config),
+            SmtpClientLimits {
+                connect_timeout: Duration::from_secs(2),
+                io_timeout: Duration::from_secs(2),
+                ..SmtpClientLimits::default()
+            },
+        )
+        .unwrap();
+        let auth = crate::smtp_routes::SmtpAuth::new("user", "secret");
+        let delivery = client
+            .deliver_domain_via(
+                &plan("mx.test", 10, "127.0.0.1"),
+                TlsPolicy::Required,
+                false,
+                "sender@example.org",
+                &["alice@example.test".into()],
+                b"Subject: x\r\n\r\nbody\r\n",
+                465,
+                Some(&auth),
+            )
+            .await;
+        assert_eq!(
+            delivery.statuses[0].outcome,
+            RecipientOutcome::Delivered,
+            "{:?}",
+            delivery.statuses
+        );
     }
 
     #[tokio::test]
