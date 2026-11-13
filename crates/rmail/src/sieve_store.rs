@@ -153,6 +153,12 @@ impl SieveLibrary {
         if let Some(library) = map.get(root) {
             return Ok(library.clone());
         }
+        // A configured directory that does not exist yet is created; a
+        // symlink or file in its place is still refused by `load`.
+        if matches!(fs::symlink_metadata(root), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            fs::create_dir_all(root).map_err(|_| SieveStoreError::Io)?;
+        }
         let library = std::sync::Arc::new(Self {
             root: root.to_path_buf(),
             current: std::sync::RwLock::new(std::sync::Arc::new(SieveScripts::load(root)?)),
@@ -266,6 +272,17 @@ fn normalize(address: &str) -> Result<String, SieveStoreError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_store_directory_is_created_but_a_file_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("sieve");
+        assert!(super::SieveLibrary::shared(&missing).is_ok());
+        assert!(missing.is_dir());
+        let file = directory.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(super::SieveLibrary::shared(&file).is_err());
+    }
+
     #[test]
     fn library_writes_validated_scripts_and_reloads() {
         let directory = root();
