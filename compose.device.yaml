@@ -48,6 +48,7 @@ services:
 
   migrate:
     image: rmail:device
+    pull_policy: build
     build:
       context: .
       dockerfile: Dockerfile
@@ -65,6 +66,7 @@ services:
 
   rmail:
     image: rmail:device
+    pull_policy: never
     command: ["serve"]
     environment:
       DATABASE_URL: "postgresql://rmail_app:${RMAIL_LAB_APP_PASSWORD:?}@postgres:5432/rmail"
