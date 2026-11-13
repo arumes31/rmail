@@ -30,3 +30,4 @@ graphify-out/
 .device.env
 rmail.prod.env
 .rehearsal.env
+.rehearsal/

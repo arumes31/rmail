@@ -188,6 +188,108 @@ impl QuarantineStore {
     }
 }
 
+/// Copy the legacy server's quarantine (`<legacy>/<YYYYMMDD>/<id>.1` holds the raw
+/// message, `<id>.1.meta` the JSON envelope) into rmail's held spool under
+/// `rmail_root`. The hold time is the file's modification time, so the
+/// 30-day retention continues; entries already past it are skipped, and a
+/// rerun skips entries imported before (ids are derived from Legacy's).
+/// Returns (imported, skipped).
+pub fn import_legacy(legacy: &Path, rmail_root: &Path, now: u64) -> Result<(usize, usize), String> {
+    #[derive(Deserialize)]
+    struct Meta {
+        from: Option<String>,
+        #[serde(default)]
+        to: Vec<String>,
+    }
+    let spool = QueueSpool::create(rmail_root.join("held"))
+        .map_err(|_| format!("cannot open {}/held", rmail_root.display()))?;
+    let policy = QueuePolicy {
+        expiry_secs: RETENTION_SECS,
+        ..QueuePolicy::default()
+    };
+    let (mut imported, mut skipped) = (0, 0);
+    for day in std::fs::read_dir(legacy)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let name = day.file_name().to_string_lossy().into_owned();
+        if name.len() != 8 || !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue; // tmp/, held/ and anything else
+        }
+        for entry in std::fs::read_dir(day.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let Some(meta_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(txn) = meta_name.strip_suffix(".meta") else {
+                continue;
+            };
+            let id = format!("legacy-{}", txn.to_ascii_lowercase());
+            let read = || -> Option<(Meta, Vec<u8>, u64)> {
+                let meta: Meta = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+                let message_path = path.with_file_name(txn);
+                let held_at = std::fs::metadata(&message_path)
+                    .ok()?
+                    .modified()
+                    .ok()?
+                    .duration_since(UNIX_EPOCH)
+                    .ok()?
+                    .as_secs();
+                Some((meta, std::fs::read(&message_path).ok()?, held_at))
+            };
+            let Some((meta, message, held_at)) = read() else {
+                skipped += 1;
+                continue;
+            };
+            if spool.contains(&id) || held_at.saturating_add(RETENTION_SECS) <= now {
+                skipped += 1;
+                continue;
+            }
+            let job = meta
+                .to
+                .iter()
+                .map(|r| RecipientState::new(r.as_str()))
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+                .and_then(|recipients| {
+                    QueueJob::new(
+                        &id,
+                        meta.from
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("<>"),
+                        recipients,
+                        crlf(&message),
+                        held_at,
+                        policy,
+                    )
+                    .ok()
+                });
+            match job.map(|job| spool.publish(&job)) {
+                Some(Ok(_)) => imported += 1,
+                _ => skipped += 1,
+            }
+        }
+    }
+    Ok((imported, skipped))
+}
+
+/// Bare LF line ends to CRLF (the queue and the summary expect CRLF).
+fn crlf(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(message.len() + message.len() / 32);
+    for (i, &b) in message.iter().enumerate() {
+        if b == b'\n' && (i == 0 || message[i - 1] != b'\r') {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
+}
+
 fn holds_for(job: &QueueJob, recipient: &str) -> bool {
     job.recipients
         .iter()
@@ -379,6 +481,57 @@ mod tests {
                 .push((sender.map(str::to_owned), recipients.to_vec()));
             Ok(())
         }
+    }
+
+    #[test]
+    fn imports_legacy_quarantine_keeping_hold_time_and_skipping_reruns() {
+        let legacy = tempfile::tempdir().unwrap();
+        let rmail = tempfile::tempdir().unwrap();
+        let day = legacy.path().join("20261110");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(legacy.path().join("tmp")).unwrap();
+        std::fs::write(
+            day.join("35AA-C836.1"),
+            "Subject: Cheap pills\nX-Spam-Score: 12.1\n\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            day.join("35AA-C836.1.meta"),
+            r#"{"transaction":"35AA-C836.1","from":"spam@bad.example","to":["ann@example.com"],"ip":"192.0.2.9"}"#,
+        )
+        .unwrap();
+        std::fs::write(day.join("broken.1.meta"), "not json").unwrap();
+        let held_at = std::fs::metadata(day.join("35AA-C836.1"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = held_at + 60;
+        assert_eq!(
+            import_legacy(legacy.path(), rmail.path(), now).unwrap(),
+            (1, 1)
+        );
+        let store = QuarantineStore::open(rmail.path(), Arc::new(Queue::default())).unwrap();
+        let held = store.list(Some("ann@example.com")).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, "legacy-35aa-c836.1");
+        assert_eq!(held[0].subject, "Cheap pills");
+        assert_eq!(held[0].sender, "spam@bad.example");
+        assert_eq!(held[0].score, Some(12.1));
+        assert_eq!(held[0].held_at, held_at);
+        // A rerun imports nothing new; entries past retention are skipped.
+        assert_eq!(
+            import_legacy(legacy.path(), rmail.path(), now).unwrap(),
+            (0, 2)
+        );
+        let later = tempfile::tempdir().unwrap();
+        let expired = held_at + RETENTION_SECS;
+        assert_eq!(
+            import_legacy(legacy.path(), later.path(), expired).unwrap(),
+            (0, 2)
+        );
     }
 
     #[test]

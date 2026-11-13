@@ -26,6 +26,7 @@ pub struct ImportSummary {
     pub shares: usize,
     pub roundcube_contacts: usize,
     pub sieve_scripts: usize,
+    pub quarantined: usize,
     pub skipped: usize,
 }
 
@@ -290,6 +291,7 @@ pub fn import(
     legacy_data: &Path,
     dav_root: &Path,
     sieve_dir: &Path,
+    quarantine_dir: &Path,
 ) -> Result<ImportSummary, String> {
     if !legacy_data.is_dir() {
         return Err(format!("{} is not a directory", legacy_data.display()));
@@ -302,19 +304,34 @@ pub fn import(
         import_roundcube(&db, dav_root, &mut summary).map_err(|e| format!("roundcube.db: {e}"))?;
     }
     import_sieve(&legacy_data.join("domains"), sieve_dir, &mut summary);
+    let legacy_quarantine = legacy_data.join("quarantine");
+    if legacy_quarantine.is_dir() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let (imported, skipped) =
+            crate::quarantine_store::import_legacy(&legacy_quarantine, quarantine_dir, now)?;
+        summary.quarantined += imported;
+        summary.skipped += skipped;
+    }
     Ok(summary)
 }
 
-/// `rmail import-legacy <legacy-data-copy> <dav-root> <sieve-dir>`.
+/// `rmail import-legacy <legacy-data-copy> <dav-root> <sieve-dir> <quarantine-dir>`.
 pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
-    let [_, data, dav, sieve] = args else {
+    let [_, data, dav, sieve, quarantine] = args else {
         return Err(
-            "usage: rmail import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir>".into(),
+            "usage: rmail import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir> <rmail-quarantine-dir>".into(),
         );
     };
-    let summary = import(Path::new(data), Path::new(dav), Path::new(sieve))?;
+    let summary = import(
+        Path::new(data),
+        Path::new(dav),
+        Path::new(sieve),
+        Path::new(quarantine),
+    )?;
     println!(
-        "calendars {} (events {}, shares {}), address books {} (cards {}), Roundcube contacts {}, Sieve scripts {}, skipped {}",
+        "calendars {} (events {}, shares {}), address books {} (cards {}), Roundcube contacts {}, Sieve scripts {}, quarantined messages {}, skipped {}",
         summary.calendars,
         summary.events,
         summary.shares,
@@ -322,6 +339,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         summary.cards,
         summary.roundcube_contacts,
         summary.sieve_scripts,
+        summary.quarantined,
         summary.skipped
     );
     Ok(())
@@ -651,7 +669,13 @@ mod tests {
 
         let dav_root = rmail.path().join("dav");
         let sieve = rmail.path().join("sieve");
-        let summary = import(legacy.path(), &dav_root, &sieve).unwrap();
+        let summary = import(
+            legacy.path(),
+            &dav_root,
+            &sieve,
+            &rmail.path().join("quarantine"),
+        )
+        .unwrap();
         assert_eq!(
             (
                 summary.address_books,
@@ -694,7 +718,13 @@ mod tests {
         assert!(carol.contains("FN:Carol") && carol.contains("carol@example.org"));
         assert!(sieve.join("ann@example.com.sieve").is_file());
         // A second run keeps what exists and imports nothing twice.
-        let again = import(legacy.path(), &dav_root, &sieve).unwrap();
+        let again = import(
+            legacy.path(),
+            &dav_root,
+            &sieve,
+            &rmail.path().join("quarantine"),
+        )
+        .unwrap();
         assert_eq!(
             (
                 again.cards,

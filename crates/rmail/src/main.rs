@@ -1179,6 +1179,20 @@ async fn serve() -> Result<(), String> {
                     stop.subscribe(),
                 ));
             }
+            if let Some(dir) = std::env::var_os("DKIM_KEY_DIR") {
+                let report = rmail::dkim::DkimSigner::new(dir).check_all();
+                if report.is_empty() {
+                    eprintln!("rmail: DKIM_KEY_DIR has no domain keys; mail leaves unsigned");
+                }
+                for (domain, result) in report {
+                    match result {
+                        Ok(selector) => {
+                            eprintln!("rmail: DKIM key for {domain} (selector {selector}) ok")
+                        }
+                        Err(error) => eprintln!("rmail: DKIM key for {domain} unusable: {error}"),
+                    }
+                }
+            }
             if let Some(auth) = auth {
                 let submit = rmail::submit::SubmitServices {
                     auth: auth.clone(),

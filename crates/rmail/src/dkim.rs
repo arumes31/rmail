@@ -117,7 +117,41 @@ impl DkimSigner {
         let Some(domain) = from_domain(message) else {
             return Ok(None);
         };
-        let dir = self.dir.join(&domain);
+        let Some((key, selector)) = self.load(&domain)? else {
+            return Ok(None);
+        };
+        let header = signature_header(message, &domain, &selector, &key, now)?;
+        let mut signed = header.into_bytes();
+        signed.extend_from_slice(message);
+        Ok(Some(signed))
+    }
+
+    /// Every domain directory with a `private` key and whether it can sign:
+    /// `(domain, Ok(selector) | Err(why))`, sorted. Logged at startup so a
+    /// broken or missing key shows up before mail leaves unsigned.
+    pub fn check_all(&self) -> Vec<(String, Result<String, DkimError>)> {
+        let mut found: Vec<_> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().join("private").is_file())
+            .map(|entry| {
+                let domain = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let result = self.load(&domain).and_then(|loaded| {
+                    loaded
+                        .map(|(_, selector)| selector)
+                        .ok_or(DkimError::InvalidKey)
+                });
+                (domain, result)
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    /// Key and selector for `domain`; `None` when it has no key.
+    fn load(&self, domain: &str) -> Result<Option<(DkimKey, String)>, DkimError> {
+        let dir = self.dir.join(domain);
         let Ok(meta) = std::fs::metadata(dir.join("private")) else {
             return Ok(None);
         };
@@ -137,10 +171,7 @@ impl DkimSigner {
         {
             return Err(DkimError::InvalidSelector);
         }
-        let header = signature_header(message, &domain, selector, &key, now)?;
-        let mut signed = header.into_bytes();
-        signed.extend_from_slice(message);
-        Ok(Some(signed))
+        Ok(Some((key, selector.to_owned())))
     }
 }
 
@@ -326,6 +357,32 @@ pub(crate) fn from_address(message: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_all_reports_each_key_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.test");
+        std::fs::create_dir_all(&good).unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref())
+        );
+        std::fs::write(good.join("private"), pem).unwrap();
+        std::fs::write(good.join("selector"), "s1\n").unwrap();
+        let bad = dir.path().join("bad.test");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("private"), "garbage").unwrap();
+        std::fs::create_dir_all(dir.path().join("nokey.test")).unwrap();
+        let report = DkimSigner::new(dir.path()).check_all();
+        assert_eq!(
+            report,
+            vec![
+                ("bad.test".to_owned(), Err(DkimError::InvalidKey)),
+                ("good.test".to_owned(), Ok("s1".to_owned())),
+            ]
+        );
+    }
     use ring::signature::{
         ED25519, RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, UnparsedPublicKey,
     };
