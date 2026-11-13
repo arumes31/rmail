@@ -303,14 +303,62 @@ fn access(state: &DavState, user: &str, owner: &str, kind: Kind, collection: &st
 }
 
 fn shares(state: &DavState, owner: &str, kind: Kind, collection: &str) -> Vec<Share> {
+    read_shares(&state.root, owner, kind, collection)
+}
+
+/// The share list of `owner`'s collection (empty when there is none).
+pub fn read_shares(root: &Path, owner: &str, kind: Kind, collection: &str) -> Vec<Share> {
     std::fs::read(
-        state
-            .collection_dir(owner, kind, collection)
+        root.join(owner)
+            .join(kind.dir())
+            .join(collection)
             .join(".shares.json"),
     )
     .ok()
     .and_then(|bytes| serde_json::from_slice(&bytes).ok())
     .unwrap_or_default()
+}
+
+/// Every shared calendar and address book under `root`:
+/// (owner, kind, collection, shares), sorted by owner and collection.
+pub fn all_shares(root: &Path) -> Vec<(String, Kind, String, Vec<Share>)> {
+    let mut found = Vec::new();
+    for owner in std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(10_000)
+    {
+        let Ok(owner_name) = owner.file_name().into_string() else {
+            continue;
+        };
+        if !segment_ok(&owner_name) {
+            continue;
+        }
+        for kind in [Kind::Calendar, Kind::Contacts] {
+            for collection in std::fs::read_dir(owner.path().join(kind.dir()))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .take(MAX_COLLECTIONS)
+            {
+                let Ok(name) = collection.file_name().into_string() else {
+                    continue;
+                };
+                let list = read_shares(root, &owner_name, kind, &name);
+                if segment_ok(&name) && !list.is_empty() {
+                    found.push((owner_name.clone(), kind, name, list));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| (&a.0, &a.2).cmp(&(&b.0, &b.2)));
+    found
+}
+
+/// A user or collection name that is safe as one path segment.
+pub fn valid_segment(value: &str) -> bool {
+    segment_ok(value)
 }
 
 /// Write the share list of `owner`'s collection (the owner only).

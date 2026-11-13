@@ -200,6 +200,7 @@
     "protection/lists": { title: "allow & block lists", description: "Admin-wide IP, domain and sender lists, and each mailbox's safe and blocked senders.", load: loadLists },
     "recipients/mailboxes": { title: "mailboxes", description: "User mailboxes, forwarding and access.", load: loadMailboxes },
     "organization/settings": { title: "organization settings", description: "Name, help contact, language and time zone shown to users.", load: loadOrganization },
+    "organization/sharing": { title: "sharing", description: "Calendars and address books mailboxes share with each other. Users manage their own shares in the webmail.", load: loadSharing },
     "mailflow/messagetrace": { title: "message trace", description: "Find messages by sender, recipient or Message-ID and follow them from receipt to delivery (last 30 days).", load: (main) => loadTrace(main, "trace") },
     "mailflow/deliveryreports": { title: "delivery reports", description: "What happened to the messages a mailbox sent and received.", load: (main) => loadTrace(main, "mailbox") },
     "protection/malware": { title: "malware filter", description: "Virus and spam scanners checking inbound mail. Infected mail is rejected; a configured scanner that does not answer defers mail (451) instead of letting it through.", load: (main) => loadScanners("malware", main) },
@@ -212,6 +213,7 @@
     "servers/databases": { title: "databases", description: "Version of this server and the state of its PostgreSQL database.", load: loadDatabases },
     "permissions/apitokens": { title: "API tokens", description: "Bearer tokens for scripts and automation. They have full admin rights; a token is shown only once.", load: loadTokens },
     "permissions/adminroles": { title: "admin accounts", description: "Accounts that can sign in to this admin center. They are separate from mailboxes.", load: loadAdmins },
+    "recipients/migration": { title: "migration", description: "Copy mail from another IMAP server into a mailbox, folder by folder with flags. Running a job again copies only new mail.", load: loadMigration },
     "recipients/groups": { title: "aliases & groups", description: "Addresses without a mailbox that forward to one address (alias) or many (distribution group).", load: loadGroups },
     "mailflow/accepteddomains": { title: "accepted domains", description: "Domains this server receives mail for.", load: loadDomains },
     "reporting/mailboxusage": { title: "mailbox usage", description: "Storage quotas per mailbox and domain.", load: loadQuota },
@@ -2709,6 +2711,214 @@
         pane.textContent = "";
         detailHead(pane, row.domain, "remote domain", "");
         detailSection(pane, "settings", [["Automatic replies", row.reply], ["Automatic forwarding", row.forward]]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  async function loadSharing(main) {
+    const data = await api("/sharing");
+    const rows = (data.shares || []).map((share, index) => ({
+      id: index,
+      owner: share.owner,
+      what: `${share.kind === "calendar" ? "calendar" : "address book"} "${share.collection}"`,
+      address: share.address,
+      access: share.write ? "can edit" : "can view",
+      share,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const send = async (method, body, done) => {
+      try {
+        await api("/sharing", method, body);
+        toast(done);
+        render();
+        return true;
+      } catch (error) {
+        if (error.status === 400 || error.status === 404) toast(error.message, "error");
+        else handleError(error);
+        return false;
+      }
+    };
+    const edit = (row) => {
+      const current = row ? row.share : { owner: "", kind: "calendar", collection: "default", address: "", write: false };
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const owner = field(wrapper, "Owner mailbox", input("email", current.owner), "The mailbox whose calendar or address book is shared.");
+      const kind = document.createElement("select");
+      kind.className = "mt-select";
+      for (const [value, label] of [["calendar", "Calendar"], ["contacts", "Address book"]]) {
+        const option = node("option", "", label);
+        option.value = value;
+        option.selected = value === current.kind;
+        kind.appendChild(option);
+      }
+      field(wrapper, "Type", kind);
+      const collection = field(wrapper, "Name", input("text", current.collection), "default is the mailbox's main calendar or address book.");
+      const address = field(wrapper, "Shared with", input("email", current.address));
+      const write = checkbox(wrapper, "Can edit (not only view)", current.write);
+      if (row) for (const control of [owner, kind, collection, address]) control.disabled = true;
+      showDialog({
+        title: row ? "Change access" : "New share",
+        body: wrapper,
+        confirmLabel: "Save",
+        onConfirm: () =>
+          send("PUT", {
+            owner: owner.value.trim(),
+            kind: kind.value,
+            collection: collection.value.trim(),
+            address: address.value.trim(),
+            write: write.checked,
+          }, "Share saved."),
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: () => edit(null) },
+          { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a share first.", "warning")) },
+          {
+            label: "Remove",
+            icon: "Delete",
+            run: () => {
+              const row = selected();
+              if (!row) return toast("Select a share first.", "warning");
+              showConfirm("Remove share?", `${row.address} loses access to ${row.owner}'s ${row.what}.`, "Remove", () => {
+                state.selectedId = null;
+                return send("DELETE", row.share, "Share removed.");
+              });
+            },
+          },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "owner", label: "Owner", width: "30%" },
+        { key: "what", label: "Shared item", width: "25%" },
+        { key: "address", label: "Shared with", width: "30%" },
+        { key: "access", label: "Access" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.what, row.owner, "");
+        detailSection(pane, "access", [["Shared with", row.address], ["Access", row.access]]);
+      }
+    );
+    main.appendChild(view.element);
+  }
+
+  async function loadMigration(main) {
+    const data = await api("/migration");
+    const when = (secs) => (secs ? new Date(secs * 1000).toLocaleString() : "-");
+    const rows = (data.jobs || []).map((job) => ({
+      id: job.id,
+      mailbox: job.mailbox,
+      remote: `${job.username} @ ${job.host}:${job.port}`,
+      state: job.state === "failed" ? `failed: ${job.error || ""}` : job.state,
+      copied: `${job.copied} messages, ${job.folders} folders`,
+      job,
+    }));
+    const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
+    const call = async (path, method, body, done) => {
+      try {
+        await api(path, method, body);
+        toast(done);
+        render();
+        return true;
+      } catch (error) {
+        if ([400, 404, 409].includes(error.status)) toast(error.message, "error");
+        else handleError(error);
+        return false;
+      }
+    };
+    const create = () => {
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const mailbox = field(wrapper, "Local mailbox", input("email", ""), "The mail is copied into this existing mailbox.");
+      const host = field(wrapper, "Remote IMAP server", input("text", ""), "Host name of the old server, e.g. imap.example.com.");
+      const security = document.createElement("select");
+      security.className = "mt-select";
+      for (const [value, label] of [["tls", "TLS (port 993)"], ["starttls", "STARTTLS (port 143)"], ["none", "None (port 143, unencrypted)"]]) {
+        const option = node("option", "", label);
+        option.value = value;
+        security.appendChild(option);
+      }
+      field(wrapper, "Encryption", security);
+      const port = field(wrapper, "Port", input("number", ""), "Leave empty for the usual port.");
+      const username = field(wrapper, "Remote user name", input("text", ""));
+      const password = field(wrapper, "Remote password", input("password", ""), "Kept only until the copy finishes.");
+      const insecure = checkbox(wrapper, "Accept any certificate (old servers with self-signed certificates)", false);
+      showDialog({
+        title: "New migration",
+        body: wrapper,
+        confirmLabel: "Start",
+        onConfirm: () =>
+          call("/migration", "POST", {
+            mailbox: mailbox.value.trim(),
+            host: host.value.trim(),
+            port: port.value ? Number(port.value) : null,
+            security: security.value,
+            username: username.value,
+            password: password.value,
+            insecure: insecure.checked,
+          }, "Migration queued."),
+      });
+    };
+    const rerun = (row) => {
+      if (row.job.has_password) return call(`/migration/${encodeURIComponent(row.id)}/run`, "POST", {}, "Migration queued again.");
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const password = field(wrapper, "Remote password", input("password", ""), "Only new mail since the last run is copied.");
+      showDialog({
+        title: "Run again",
+        body: wrapper,
+        confirmLabel: "Start",
+        onConfirm: () => call(`/migration/${encodeURIComponent(row.id)}/run`, "POST", { password: password.value }, "Migration queued again."),
+      });
+    };
+    main.appendChild(
+      toolbar(
+        [
+          { label: "Refresh", icon: "Refresh", run: render },
+          { label: "New", icon: "Add", run: create },
+          { label: "Run again", icon: "Sync", run: () => (selected() ? rerun(selected()) : toast("Select a job first.", "warning")) },
+          {
+            label: "Delete",
+            icon: "Delete",
+            run: () => {
+              const row = selected();
+              if (!row) return toast("Select a job first.", "warning");
+              showConfirm("Delete migration job?", `The copied mail stays in ${row.mailbox}.`, "Delete", () => {
+                state.selectedId = null;
+                return call(`/migration/${encodeURIComponent(row.id)}`, "DELETE", null, "Migration job deleted.");
+              });
+            },
+          },
+        ],
+        true,
+        () => view.update()
+      )
+    );
+    const view = listView(
+      [
+        { key: "mailbox", label: "Local mailbox", width: "25%" },
+        { key: "remote", label: "Remote account", width: "30%" },
+        { key: "state", label: "State", width: "20%" },
+        { key: "copied", label: "Copied" },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.mailbox, "migration", "");
+        detailSection(pane, "job", [
+          ["Remote", row.remote],
+          ["Encryption", `${row.job.security}${row.job.insecure ? " (any certificate)" : ""}`],
+          ["State", row.state],
+          ["Copied", row.copied],
+          ["Created", when(row.job.created_at)],
+          ["Finished", when(row.job.finished_at)],
+        ]);
       }
     );
     main.appendChild(view.element);

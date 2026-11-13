@@ -334,7 +334,10 @@ fn summary(job: &QueueJob) -> HeldMessage {
             })
             .unwrap_or_default()
     };
-    let subject: String = header("subject").chars().take(200).collect();
+    let subject: String = crate::mime::decode_words(&header("subject"))
+        .chars()
+        .take(200)
+        .collect();
     let score = header("x-spam-score")
         .split_whitespace()
         .next()
@@ -513,7 +516,7 @@ mod tests {
         std::fs::create_dir_all(legacy.path().join("tmp")).unwrap();
         std::fs::write(
             day.join("35AA-C836.1"),
-            "Subject: Cheap pills\nX-Spam-Score: 12.1\n\nbody\n",
+            "Subject: =?UTF-8?Q?Cheap_pills?=\nX-Spam-Score: 12.1\n\nbody\n",
         )
         .unwrap();
         std::fs::write(

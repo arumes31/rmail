@@ -848,6 +848,22 @@ async fn serve() -> Result<(), String> {
                 )
                 .map_err(|_| "invalid admin rate limit configuration")?,
             );
+            // IMAP migration jobs (copy a remote IMAP account into a mailbox).
+            let migration = rmail::imap_migration::MigrationState::open(
+                layout.root.join("migration"),
+                layout.mail.clone(),
+                gate_authorizer.clone(),
+            )
+            .map_err(|_| "cannot open the migration job store")?;
+            services.spawn(migration.clone().run_loop(stop.subscribe()));
+            let admin_router = admin_router.merge(migration.router());
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::sharing_admin::SharingAdminState::new(
+                    layout.root.join("dav"),
+                    gate_authorizer.clone(),
+                ))
+                .router(),
+            );
             let admin_router = admin_router.merge(
                 std::sync::Arc::new(rmail::admin_users::AdminAccountsState::new(
                     pool.clone(),
@@ -1382,7 +1398,11 @@ fn resolve_probe_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, Str
     // Service names such as `clamav` or `rspamd` (Compose DNS).
     if rmail::smtp_checks::valid_hostname(host) {
         use std::net::ToSocketAddrs as _;
-        if let Some(addr) = (host, port).to_socket_addrs().ok().and_then(|mut a| a.next()) {
+        if let Some(addr) = (host, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+        {
             return Ok(addr);
         }
         return Err(format!("probe host '{host}' does not resolve"));
@@ -1791,10 +1811,17 @@ mod tests {
             resolve_probe_addr("192.0.2.7", 3310).unwrap(),
             "192.0.2.7:3310".parse().unwrap()
         );
-        assert_eq!(resolve_probe_addr("localhost", 11333).unwrap().port(), 11333);
+        assert_eq!(
+            resolve_probe_addr("localhost", 11333).unwrap().port(),
+            11333
+        );
         // A Compose service name is resolved, not rejected as before.
         let unknown = resolve_probe_addr("clamav.invalid", 3310).unwrap_err();
         assert!(unknown.contains("does not resolve"), "{unknown}");
-        assert!(resolve_probe_addr("bad host!", 3310).unwrap_err().contains("invalid"));
+        assert!(
+            resolve_probe_addr("bad host!", 3310)
+                .unwrap_err()
+                .contains("invalid")
+        );
     }
 }
