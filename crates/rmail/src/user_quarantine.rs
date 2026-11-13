@@ -27,19 +27,23 @@ use sha2::{Digest, Sha256};
 
 use crate::alias_forward::AliasForwarder;
 use crate::quarantine_store::{QuarantineError, QuarantineStore};
-use crate::smtp_auth::SmtpAuthenticator;
+use crate::smtp_auth::{SmtpAuthGrant, SmtpAuthenticator};
 
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 const MAX_SESSIONS: usize = 4096;
 
-/// Bounded in-memory sessions: token hash -> (mailbox, expiry).
+/// Signed-in user: mailbox address, the grant that proved it (webmail sends
+/// with it; it is re-validated on every use), and expiry.
+type UserSession = (String, Option<Arc<SmtpAuthGrant>>, Instant);
+
+/// Bounded in-memory sessions: token hash -> session.
 #[derive(Default)]
 struct Sessions {
-    map: Mutex<HashMap<[u8; 32], (String, Instant)>>,
+    map: Mutex<HashMap<[u8; 32], UserSession>>,
 }
 
 impl Sessions {
-    fn issue(&self, address: &str) -> Option<String> {
+    fn issue(&self, address: &str, grant: Option<Arc<SmtpAuthGrant>>) -> Option<String> {
         let mut raw = [0u8; 32];
         rustls::crypto::ring::default_provider()
             .secure_random
@@ -48,18 +52,18 @@ impl Sessions {
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let mut map = self.map.lock().ok()?;
         let now = Instant::now();
-        map.retain(|_, (_, expiry)| *expiry > now);
+        map.retain(|_, (_, _, expiry)| *expiry > now);
         if map.len() >= MAX_SESSIONS {
             return None;
         }
-        map.insert(hash(&token), (address.to_owned(), now + SESSION_TTL));
+        map.insert(hash(&token), (address.to_owned(), grant, now + SESSION_TTL));
         Some(token)
     }
 
-    fn address(&self, token: &str) -> Option<String> {
+    fn get(&self, token: &str) -> Option<(String, Option<Arc<SmtpAuthGrant>>)> {
         let map = self.map.lock().ok()?;
-        let (address, expiry) = map.get(&hash(token))?;
-        (*expiry > Instant::now()).then(|| address.clone())
+        let (address, grant, expiry) = map.get(&hash(token))?;
+        (*expiry > Instant::now()).then(|| (address.clone(), grant.clone()))
     }
 
     fn revoke(&self, token: &str) {
@@ -105,9 +109,30 @@ impl UserQuarantineState {
             .with_state(self)
     }
 
-    fn signed_in(&self, headers: &HeaderMap) -> Option<String> {
+    /// A session for `address` without a password check (tests only).
+    #[cfg(test)]
+    pub(crate) fn session_for_test(&self, address: &str) -> String {
+        self.sessions.issue(address, None).expect("session")
+    }
+
+    pub(crate) fn signed_in(&self, headers: &HeaderMap) -> Option<String> {
         let token = bearer(headers)?;
-        self.sessions.address(token)
+        self.sessions.get(token).map(|(address, _)| address)
+    }
+
+    /// The signed-in address and its authentication grant.
+    pub(crate) fn session_grant(
+        &self,
+        headers: &HeaderMap,
+    ) -> Option<(String, Arc<SmtpAuthGrant>)> {
+        let token = bearer(headers)?;
+        let (address, grant) = self.sessions.get(token)?;
+        Some((address, grant?))
+    }
+
+    /// The authenticator that issued the session grants.
+    pub(crate) fn authenticator(&self) -> &SmtpAuthenticator {
+        &self.auth
     }
 }
 
@@ -189,7 +214,7 @@ async fn login(
     if let Some(ip_key) = &ip_key {
         state.throttle.release(ip_key);
     }
-    match state.sessions.issue(&address) {
+    match state.sessions.issue(&address, Some(Arc::new(grant))) {
         Some(token) => Json(json!({ "token": token, "address": address })).into_response(),
         None => reply(StatusCode::SERVICE_UNAVAILABLE, "too many sessions"),
     }
@@ -466,13 +491,13 @@ mod tests {
     #[test]
     fn sessions_expire_and_revoke() {
         let sessions = Sessions::default();
-        let token = sessions.issue("ann@example.test").unwrap();
+        let token = sessions.issue("ann@example.test", None).unwrap();
         assert_eq!(
-            sessions.address(&token).as_deref(),
+            sessions.get(&token).map(|(address, _)| address).as_deref(),
             Some("ann@example.test")
         );
         sessions.revoke(&token);
-        assert_eq!(sessions.address(&token), None);
+        assert!(sessions.get(&token).is_none());
         assert_eq!(
             digest_interval(|_| None).unwrap(),
             Some(Duration::from_secs(86_400))

@@ -189,6 +189,34 @@ impl Mailbox for UserMailbox {
         }
     }
 
+    fn create_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        self.active
+            .as_mut()
+            .ok_or(MailboxError::Unavailable)?
+            .create_mailbox(name)
+    }
+
+    fn delete_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        self.active
+            .as_mut()
+            .ok_or(MailboxError::Unavailable)?
+            .delete_mailbox(name)
+    }
+
+    fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<(), MailboxError> {
+        self.active
+            .as_mut()
+            .ok_or(MailboxError::Unavailable)?
+            .rename_mailbox(from, to)
+    }
+
+    fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
+        self.active
+            .as_mut()
+            .ok_or(MailboxError::Unavailable)?
+            .set_subscribed(name, subscribed)
+    }
+
     fn copy(
         &mut self,
         from: &str,

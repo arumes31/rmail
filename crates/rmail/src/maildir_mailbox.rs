@@ -323,6 +323,75 @@ impl Mailbox for MaildirMailbox {
         Ok(removed)
     }
 
+    fn create_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("INBOX") || self.mailbox_directory(name)?.is_some() {
+            return Err(MailboxError::Exists);
+        }
+        if !valid_mailbox_name(name) {
+            return Err(MailboxError::NotFound);
+        }
+        Maildir::create(self.root.join(format!(".{name}")))
+            .map_err(|_| MailboxError::Unavailable)?;
+        self.set_subscribed(name, true)
+    }
+
+    fn delete_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        if name.eq_ignore_ascii_case("INBOX") {
+            return Err(MailboxError::ReadOnly);
+        }
+        let directory = self
+            .mailbox_directory(name)?
+            .ok_or(MailboxError::NotFound)?;
+        fs::remove_dir_all(directory).map_err(|_| MailboxError::Unavailable)?;
+        self.set_subscribed(name, false)
+    }
+
+    fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<(), MailboxError> {
+        let to = to.trim();
+        if from.eq_ignore_ascii_case("INBOX") || to.eq_ignore_ascii_case("INBOX") {
+            return Err(MailboxError::ReadOnly);
+        }
+        let source = self
+            .mailbox_directory(from)?
+            .ok_or(MailboxError::NotFound)?;
+        if !valid_mailbox_name(to) {
+            return Err(MailboxError::NotFound);
+        }
+        if self.mailbox_directory(to)?.is_some() {
+            return Err(MailboxError::Exists);
+        }
+        fs::rename(source, self.root.join(format!(".{to}")))
+            .map_err(|_| MailboxError::Unavailable)?;
+        let was_subscribed = self.subscriptions.iter().any(|s| s == from);
+        self.set_subscribed(from, false)?;
+        if was_subscribed {
+            self.set_subscribed(to, true)?;
+        }
+        Ok(())
+    }
+
+    fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
+        let present = self.subscriptions.iter().any(|s| s == name);
+        if present == subscribed {
+            return Ok(());
+        }
+        if subscribed {
+            if self.subscriptions.len() >= self.limits.max_mailboxes {
+                return Err(MailboxError::Limit);
+            }
+            self.subscriptions.push(name.to_owned());
+        } else {
+            self.subscriptions.retain(|s| s != name);
+        }
+        // Dovecot's `subscriptions` file: one name per line, replaced atomically.
+        let mut text = self.subscriptions.join("\n");
+        text.push('\n');
+        let temp = self.root.join("subscriptions.tmp");
+        fs::write(&temp, text).map_err(|_| MailboxError::Unavailable)?;
+        fs::rename(&temp, self.root.join("subscriptions")).map_err(|_| MailboxError::Unavailable)
+    }
+
     fn copy(
         &mut self,
         from: &str,
@@ -706,6 +775,46 @@ mod tests {
             "14-Nov-2023 22:13:20 +0000"
         );
         assert_eq!(internal_date(UNIX_EPOCH), "01-Jan-1970 00:00:00 +0000");
+    }
+
+    #[test]
+    fn folders_create_rename_subscribe_and_delete() {
+        let (root, mut mailbox, _maildir) = mailbox();
+        mailbox.create_mailbox("Projects").unwrap();
+        assert_eq!(
+            mailbox.create_mailbox("Projects"),
+            Err(MailboxError::Exists)
+        );
+        assert!(mailbox.snapshot("Projects").unwrap().is_some());
+        assert_eq!(
+            mailbox.subscriptions().unwrap(),
+            vec!["Projects".to_owned()]
+        );
+        mailbox.rename_mailbox("Projects", "Archive2026").unwrap();
+        assert!(mailbox.snapshot("Projects").unwrap().is_none());
+        assert_eq!(
+            mailbox.subscriptions().unwrap(),
+            vec!["Archive2026".to_owned()]
+        );
+        let reopened =
+            MaildirMailbox::open(root.path().join("Maildir"), MaildirMailboxLimits::default())
+                .unwrap();
+        assert_eq!(
+            reopened.subscriptions().unwrap(),
+            vec!["Archive2026".to_owned()]
+        );
+        assert_eq!(mailbox.delete_mailbox("INBOX"), Err(MailboxError::ReadOnly));
+        assert_eq!(
+            mailbox.rename_mailbox("INBOX", "x"),
+            Err(MailboxError::ReadOnly)
+        );
+        mailbox.delete_mailbox("Archive2026").unwrap();
+        assert!(mailbox.snapshot("Archive2026").unwrap().is_none());
+        assert!(mailbox.subscriptions().unwrap().is_empty());
+        assert_eq!(
+            mailbox.create_mailbox("../escape"),
+            Err(MailboxError::NotFound)
+        );
     }
 
     #[test]

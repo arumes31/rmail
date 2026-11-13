@@ -123,6 +123,129 @@ impl SieveScripts {
     }
 }
 
+/// The scripts of one directory, shared by delivery, webmail and ManageSieve:
+/// writes are validated before they reach disk, and every writer reloads the
+/// one shared instance, so the next delivery uses the new script. A reload
+/// that fails (e.g. a hand-edited bad file) keeps the previous scripts.
+pub struct SieveLibrary {
+    root: std::path::PathBuf,
+    current: std::sync::RwLock<std::sync::Arc<SieveScripts>>,
+}
+
+impl fmt::Debug for SieveLibrary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SieveLibrary")
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+type Registry =
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<SieveLibrary>>>;
+
+impl SieveLibrary {
+    /// The process-wide library for `root`, loaded on first use.
+    pub fn shared(root: &Path) -> Result<std::sync::Arc<Self>, SieveStoreError> {
+        static LIBRARIES: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+        let registry = LIBRARIES.get_or_init(Default::default);
+        let mut map = registry.lock().map_err(|_| SieveStoreError::Io)?;
+        if let Some(library) = map.get(root) {
+            return Ok(library.clone());
+        }
+        let library = std::sync::Arc::new(Self {
+            root: root.to_path_buf(),
+            current: std::sync::RwLock::new(std::sync::Arc::new(SieveScripts::load(root)?)),
+        });
+        map.insert(root.to_path_buf(), library.clone());
+        Ok(library)
+    }
+
+    pub fn current(&self) -> std::sync::Arc<SieveScripts> {
+        self.current
+            .read()
+            .map(|scripts| scripts.clone())
+            .unwrap_or_else(|_| std::sync::Arc::new(SieveScripts::empty()))
+    }
+
+    /// Re-read the directory; on failure the previous scripts stay active.
+    pub fn reload(&self) -> Result<(), SieveStoreError> {
+        let scripts = SieveScripts::load(&self.root)?;
+        if let Ok(mut current) = self.current.write() {
+            *current = std::sync::Arc::new(scripts);
+        }
+        Ok(())
+    }
+
+    fn file_for(&self, address: &str) -> Result<std::path::PathBuf, SieveStoreError> {
+        let address = normalize(address)?;
+        if address.starts_with('.') || address.contains(['/', '\\']) {
+            return Err(SieveStoreError::InvalidName);
+        }
+        Ok(self.root.join(format!("{address}.sieve")))
+    }
+
+    /// The stored script text for `address`, if any.
+    pub fn read(&self, address: &str) -> Result<Option<String>, SieveStoreError> {
+        match fs::read(self.file_for(address)?) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(SieveStoreError::Io),
+        }
+    }
+
+    /// Validate and store `text` as the script of `address` (atomic), then reload.
+    pub fn write(&self, address: &str, text: &str) -> Result<(), SieveStoreError> {
+        let path = self.file_for(address)?;
+        if text.len() > MAX_SCRIPT_BYTES {
+            return Err(SieveStoreError::TooMany);
+        }
+        let script = sieve::Validator::new(Limits::default())
+            .map_err(|_| SieveStoreError::InvalidScript)?
+            .validate(text.as_bytes())
+            .map_err(|_| SieveStoreError::InvalidScript)?;
+        check_supported(&script).map_err(|_| SieveStoreError::Unsupported)?;
+        let temp = path.with_extension("sieve.tmp");
+        fs::write(&temp, text).map_err(|_| SieveStoreError::Io)?;
+        fs::rename(&temp, &path).map_err(|_| {
+            let _ = fs::remove_file(&temp);
+            SieveStoreError::Io
+        })?;
+        self.reload()
+    }
+
+    /// Remove the script of `address` (no error when there is none), then reload.
+    pub fn remove(&self, address: &str) -> Result<(), SieveStoreError> {
+        match fs::remove_file(self.file_for(address)?) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(SieveStoreError::Io),
+        }
+        self.reload()
+    }
+}
+
+/// Pick up script files changed outside rmail (e.g. a restore) every minute.
+pub async fn reload_loop(
+    library: std::sync::Arc<SieveLibrary>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                if library.reload().is_err() {
+                    eprintln!("sieve: reload failed; the previous scripts stay active");
+                }
+            }
+        }
+    }
+}
+
 fn normalize(address: &str) -> Result<String, SieveStoreError> {
     let address = address.trim();
     let Some((local, domain)) = address.split_once('@') else {
@@ -143,6 +266,47 @@ fn normalize(address: &str) -> Result<String, SieveStoreError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn library_writes_validated_scripts_and_reloads() {
+        let directory = root();
+        let library = SieveLibrary::shared(directory.path()).unwrap();
+        assert!(library.current().get("ann@example.test").is_none());
+        library
+            .write(
+                "Ann@Example.test",
+                "require [\"fileinto\"];
+fileinto \"Archive\";
+",
+            )
+            .unwrap();
+        assert!(library.current().get("ann@example.test").is_some());
+        assert!(
+            library
+                .read("ann@example.test")
+                .unwrap()
+                .unwrap()
+                .contains("Archive")
+        );
+        assert_eq!(
+            library.write("ann@example.test", "not sieve {"),
+            Err(SieveStoreError::InvalidScript)
+        );
+        assert_eq!(
+            library.write("../x@example.test", "keep;"),
+            Err(SieveStoreError::InvalidName)
+        );
+        // The same root gives the same instance.
+        assert!(
+            SieveLibrary::shared(directory.path())
+                .unwrap()
+                .current()
+                .get("ann@example.test")
+                .is_some()
+        );
+        library.remove("ann@example.test").unwrap();
+        assert!(library.current().get("ann@example.test").is_none());
+    }
+
     use super::*;
     use std::path::PathBuf;
 
@@ -179,7 +343,7 @@ mod tests {
         let directory = root();
         fs::write(
             directory.path().join("a@b.sieve"),
-            "require [\"vacation\"];\nvacation \"away\";\n",
+            "require [\"vacation\"];\nvacation :mime \"away\";\n",
         )
         .unwrap();
         assert_eq!(

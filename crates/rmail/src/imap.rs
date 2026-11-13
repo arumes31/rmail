@@ -200,6 +200,8 @@ pub struct MailboxEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailboxError {
+    /// The mailbox to create (or rename to) already exists.
+    Exists,
     NotFound,
     ReadOnly,
     Limit,
@@ -210,6 +212,7 @@ impl fmt::Display for MailboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => f.write_str("mailbox not found"),
+            Self::Exists => f.write_str("mailbox already exists"),
             Self::ReadOnly => f.write_str("mailbox is read-only"),
             Self::Limit => f.write_str("mailbox limit exceeded"),
             Self::Unavailable => f.write_str("mailbox is unavailable"),
@@ -271,6 +274,22 @@ pub trait Mailbox {
         _to: &str,
         _remove: bool,
     ) -> Result<Vec<u32>, MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Create an empty mailbox.
+    fn create_mailbox(&mut self, _name: &str) -> Result<(), MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Delete a mailbox and its messages (never INBOX).
+    fn delete_mailbox(&mut self, _name: &str) -> Result<(), MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Rename a mailbox (never INBOX).
+    fn rename_mailbox(&mut self, _from: &str, _to: &str) -> Result<(), MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Add or remove a subscription.
+    fn set_subscribed(&mut self, _name: &str, _subscribed: bool) -> Result<(), MailboxError> {
         Err(MailboxError::Unavailable)
     }
     /// Hierarchy delimiter used by LIST/LSUB responses and `%` matching.
@@ -476,6 +495,52 @@ impl Mailbox for InMemoryMailbox {
             }
         });
         Ok(removed)
+    }
+
+    fn create_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        if self.add_mailbox(name) {
+            Ok(())
+        } else {
+            Err(MailboxError::Exists)
+        }
+    }
+
+    fn delete_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        let stored = self.stored_name(name).ok_or(MailboxError::NotFound)?;
+        if stored == "INBOX" {
+            return Err(MailboxError::ReadOnly);
+        }
+        self.mailboxes.remove(&stored);
+        self.subscriptions.remove(&stored);
+        Ok(())
+    }
+
+    fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<(), MailboxError> {
+        let stored = self.stored_name(from).ok_or(MailboxError::NotFound)?;
+        if stored == "INBOX" || to.eq_ignore_ascii_case("INBOX") {
+            return Err(MailboxError::ReadOnly);
+        }
+        if self.stored_name(to).is_some() {
+            return Err(MailboxError::Exists);
+        }
+        let mailbox = self
+            .mailboxes
+            .remove(&stored)
+            .ok_or(MailboxError::NotFound)?;
+        self.mailboxes.insert(to.to_owned(), mailbox);
+        if self.subscriptions.remove(&stored) {
+            self.subscriptions.insert(to.to_owned());
+        }
+        Ok(())
+    }
+
+    fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
+        if subscribed {
+            self.subscribe(name);
+        } else {
+            self.subscriptions.remove(name);
+        }
+        Ok(())
     }
 
     fn copy(
@@ -1264,6 +1329,20 @@ enum Command {
         mailbox: String,
         remove: bool,
     },
+    Create {
+        mailbox: String,
+    },
+    Delete {
+        mailbox: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Subscribe {
+        mailbox: String,
+        subscribed: bool,
+    },
 }
 
 struct CommandRequest {
@@ -1415,6 +1494,20 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
             remove: verb == "MOVE",
         },
         "CLOSE" => Command::Close,
+        "CREATE" => Command::Create {
+            mailbox: cursor.mailbox_name()?,
+        },
+        "DELETE" => Command::Delete {
+            mailbox: cursor.mailbox_name()?,
+        },
+        "RENAME" => Command::Rename {
+            from: cursor.mailbox_name()?,
+            to: cursor.mailbox_name()?,
+        },
+        "SUBSCRIBE" | "UNSUBSCRIBE" => Command::Subscribe {
+            mailbox: cursor.mailbox_name()?,
+            subscribed: verb == "SUBSCRIBE",
+        },
         "SEARCH" => {
             let criteria = cursor.search_criteria()?;
             Command::Search {
@@ -1465,8 +1558,7 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
             }
         }
         "STARTTLS" => Command::StartTls,
-        "APPEND" | "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE" | "CHECK"
-        | "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "SORT" | "THREAD" => {
+        "APPEND" | "CHECK" | "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "SORT" | "THREAD" => {
             return Err(ParseError::invalid("Unsupported command"));
         }
         _ => return Err(ParseError::invalid("Unknown command")),
@@ -2553,6 +2645,35 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
                 self.handle_copy(tag, uid, set, mailbox, remove)
             }
+            Command::Create { mailbox } => {
+                self.mailbox_change(&tag, "CREATE", |m| m.create_mailbox(&mailbox))
+            }
+            Command::Delete { mailbox } => {
+                let selected = self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| s.name.eq_ignore_ascii_case(&mailbox));
+                let out = self.mailbox_change(&tag, "DELETE", |m| m.delete_mailbox(&mailbox));
+                if selected && self.state == SessionState::Selected {
+                    self.selected = None;
+                    self.state = SessionState::Authenticated;
+                }
+                out
+            }
+            Command::Rename { from, to } => {
+                self.mailbox_change(&tag, "RENAME", |m| m.rename_mailbox(&from, &to))
+            }
+            Command::Subscribe {
+                mailbox,
+                subscribed,
+            } => {
+                let verb = if subscribed {
+                    "SUBSCRIBE"
+                } else {
+                    "UNSUBSCRIBE"
+                };
+                self.mailbox_change(&tag, verb, |m| m.set_subscribed(&mailbox, subscribed))
+            }
         }
     }
 
@@ -2649,6 +2770,26 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             tag,
             "[AUTHENTICATIONFAILED] Authentication failed",
         )]
+    }
+
+    /// CREATE/DELETE/RENAME/(UN)SUBSCRIBE: authenticated state, one change.
+    fn mailbox_change(
+        &mut self,
+        tag: &str,
+        verb: &str,
+        change: impl FnOnce(&mut M) -> Result<(), MailboxError>,
+    ) -> Vec<Vec<u8>> {
+        if !matches!(
+            self.state,
+            SessionState::Authenticated | SessionState::Selected
+        ) {
+            return vec![bad_state(tag)];
+        }
+        match change(&mut self.mailbox) {
+            Ok(()) => vec![tagged_ok(tag, &format!("{verb} completed"))],
+            Err(MailboxError::ReadOnly) => vec![tagged_no(tag, "[CANNOT] INBOX cannot be changed")],
+            Err(error) => vec![tagged_no(tag, mailbox_error_text(error))],
+        }
     }
 
     /// A copy of `message` with its content loaded.
@@ -3538,6 +3679,7 @@ fn bad_state(tag: &str) -> Vec<u8> {
 fn mailbox_error_text(error: MailboxError) -> &'static str {
     match error {
         MailboxError::NotFound => "[NONEXISTENT] Mailbox does not exist",
+        MailboxError::Exists => "[ALREADYEXISTS] Mailbox already exists",
         MailboxError::ReadOnly => "[READ-ONLY] Mailbox is read-only",
         MailboxError::Limit => "[LIMIT] Mailbox limit exceeded",
         MailboxError::Unavailable => "[UNAVAILABLE] Mailbox is temporarily unavailable",

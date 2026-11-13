@@ -1402,3 +1402,48 @@
     width: 100%;
   }
 }
+
+/* Webmail reading: plain text keeps its line breaks; HTML mail is shown in a
+   sandboxed frame (no scripts, no remote content under the page CSP). */
+.web-reading__text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+}
+
+.web-reading__frame {
+  width: 100%;
+  min-height: 60vh;
+  border: 0;
+  background: #fff;
+}
+
+.web-signin {
+  display: grid;
+  gap: 12px;
+  min-width: 280px;
+  text-align: left;
+}
+
+.web-moveto {
+  min-width: 160px;
+}
+
+.web-rules {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.web-rule {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+@media (max-width: 720px) {
+  .web-rule {
+    grid-template-columns: 1fr 1fr;
+  }
+}

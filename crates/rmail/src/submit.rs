@@ -32,6 +32,8 @@ pub struct SubmitServices {
     pub rules: Option<Arc<crate::mail_rules::MailRules>>,
     /// Where an outbound rule's quarantine action holds the message.
     pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    /// Message trace (sent / rejected).
+    pub trace: Option<crate::message_trace::Tracer>,
 }
 
 /// 10 failures per login or client IP within 15 minutes.
@@ -43,6 +45,53 @@ pub fn default_throttle() -> Arc<crate::failure_throttle::FailureThrottle> {
 }
 
 impl SubmitServices {
+    /// Submit one message for an already authenticated grant (webmail) with
+    /// the same sender, sending-limit, rule and DKIM checks as SMTP
+    /// submission. Blocks: call from a blocking thread inside `runtime`.
+    pub fn submit_as(
+        &self,
+        runtime: tokio::runtime::Handle,
+        grant: Arc<SmtpAuthGrant>,
+        sender: &str,
+        recipients: &[String],
+        message: &[u8],
+    ) -> Result<(), Failure> {
+        let mut sink = SubmitSink {
+            services: self.clone(),
+            runtime,
+            account: None,
+            sender: None,
+            peer: None,
+        };
+        match sink.bind(grant) {
+            AuthResult::Accepted => {}
+            AuthResult::Rejected => {
+                return Err(Failure::new(
+                    535,
+                    "5.7.8",
+                    "Credentials are no longer valid",
+                ));
+            }
+            AuthResult::Unavailable => {
+                return Err(Failure::temporary(
+                    "4.3.0",
+                    "Authentication service unavailable",
+                ));
+            }
+        }
+        if let Some(failure) = sink.check_mail(Some(sender)) {
+            return Err(failure);
+        }
+        sink.set_sender(Some(sender));
+        if let Some(failure) = sink.check_data(recipients) {
+            return Err(failure);
+        }
+        match sink.accept(recipients, message) {
+            DeliveryResult::Delivered => Ok(()),
+            DeliveryResult::Failed(failure) => Err(failure),
+        }
+    }
+
     /// Must be called inside the Tokio runtime that serves the sessions.
     pub fn sink_factory(self) -> impl Fn() -> SubmitSink + Send + Sync + 'static {
         let runtime = tokio::runtime::Handle::current();
@@ -57,7 +106,7 @@ impl SubmitServices {
 }
 
 struct Account {
-    grant: SmtpAuthGrant,
+    grant: Arc<SmtpAuthGrant>,
     address: String,
     any_sender: bool,
     /// The imported sender policy is enabled: the `From:` header must also
@@ -74,6 +123,29 @@ pub struct SubmitSink {
 }
 
 impl SubmitSink {
+    /// Read the account's sender policy for a proven grant.
+    fn bind(&mut self, grant: Arc<SmtpAuthGrant>) -> AuthResult {
+        match self
+            .runtime
+            .block_on(self.services.auth.read_sender_policy_context(&grant, None))
+        {
+            Ok(Some(policy)) if policy.account().disabled() != Some(true) => {
+                let context = policy.account();
+                let any_sender = context.strict_from_disabled() == Some(true);
+                self.account = Some(Account {
+                    address: context.address().to_owned(),
+                    check_header: !any_sender
+                        && policy.settings().is_some_and(|settings| settings.enabled()),
+                    any_sender,
+                    grant,
+                });
+                AuthResult::Accepted
+            }
+            Ok(_) => AuthResult::Rejected,
+            Err(_) => AuthResult::Unavailable,
+        }
+    }
+
     fn sender_allowed(&self, account: &Account, sender: &str) -> Result<bool, ()> {
         if account.any_sender || sender.eq_ignore_ascii_case(&account.address) {
             return Ok(true);
@@ -139,25 +211,7 @@ impl RecipientSink for SubmitSink {
         if let Some(ip_key) = &ip_key {
             throttle.release(ip_key);
         }
-        match self
-            .runtime
-            .block_on(auth.read_sender_policy_context(&grant, None))
-        {
-            Ok(Some(policy)) if policy.account().disabled() != Some(true) => {
-                let context = policy.account();
-                let any_sender = context.strict_from_disabled() == Some(true);
-                self.account = Some(Account {
-                    address: context.address().to_owned(),
-                    check_header: !any_sender
-                        && policy.settings().is_some_and(|settings| settings.enabled()),
-                    any_sender,
-                    grant,
-                });
-                AuthResult::Accepted
-            }
-            Ok(_) => AuthResult::Rejected,
-            Err(_) => AuthResult::Unavailable,
-        }
+        self.bind(Arc::new(grant))
     }
 
     fn check_mail(&mut self, sender: Option<&str>) -> Option<Failure> {
@@ -247,6 +301,30 @@ impl RecipientSink for SubmitSink {
     }
 
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        let result = self.accept_inner(recipients, message);
+        crate::message_trace::record(self.services.trace.as_ref(), || {
+            let (event, detail) = match &result {
+                DeliveryResult::Delivered => ("sent", String::new()),
+                DeliveryResult::Failed(failure) => (
+                    "rejected",
+                    format!("{} {} {}", failure.code, failure.status, failure.text),
+                ),
+            };
+            crate::message_trace::Event::about(
+                crate::message_trace::Direction::Outbound,
+                event,
+                self.sender.as_deref(),
+                recipients,
+                message,
+                &detail,
+            )
+        });
+        result
+    }
+}
+
+impl SubmitSink {
+    fn accept_inner(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
         // A user must not be able to route a colleague's copy into Junk.
         let stripped = crate::spam_policy::strip_spam_headers(message);
         let message = stripped.as_slice();

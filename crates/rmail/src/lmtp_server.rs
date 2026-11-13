@@ -22,7 +22,7 @@ use crate::lmtp::{Config, Session};
 use crate::mail_home::HomeOverrides;
 use crate::maildir::MaildirLimits;
 use crate::maildir_sink::MaildirSink;
-use crate::sieve_store::SieveScripts;
+use crate::sieve_store::SieveLibrary;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -67,7 +67,7 @@ pub struct LocalDelivery {
     quota: Option<Arc<crate::quota_report::QuotaConfig>>,
     aliases: Option<Arc<crate::alias_resolver::AliasResolver>>,
     alias_forwarder: Option<Arc<dyn AliasForwarder + Send + Sync>>,
-    sieve: Option<Arc<SieveScripts>>,
+    sieve: Option<Arc<SieveLibrary>>,
     home: Option<HomeDelivery>,
     lists: Option<Arc<crate::sender_lists::SenderLists>>,
 }
@@ -106,9 +106,9 @@ impl LocalDelivery {
         };
         // A script this interpreter cannot run fails startup instead of being ignored.
         let sieve = match sieve_store {
-            Some(path) => Some(Arc::new(
-                SieveScripts::load(&path).map_err(|_| "LMTP sieve configuration is invalid")?,
-            )),
+            Some(path) => Some(
+                SieveLibrary::shared(&path).map_err(|_| "LMTP sieve configuration is invalid")?,
+            ),
             None => None,
         };
         let delivery = Self {
@@ -148,8 +148,9 @@ impl LocalDelivery {
             Some(forwarder) => sink.with_alias_forwarder(forwarder.clone()),
             None => sink,
         };
+        // The current scripts: webmail and ManageSieve edits apply to the next session.
         let sink = match &self.sieve {
-            Some(scripts) => sink.with_sieve(scripts.clone()),
+            Some(library) => sink.with_sieve(library.current()),
             None => sink,
         };
         let sink = match &self.lists {

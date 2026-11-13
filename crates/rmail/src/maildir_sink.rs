@@ -595,12 +595,122 @@ impl MaildirSink {
                         "Message rejected by filter",
                     ));
                 }
+                SieveAction::Vacation {
+                    reason,
+                    subject,
+                    days,
+                    handle,
+                    addresses,
+                    ..
+                } => {
+                    // Best effort: an auto-reply never fails the delivery.
+                    if !junk {
+                        self.vacation(
+                            &address,
+                            &maildir_path,
+                            message,
+                            &Reply {
+                                reason,
+                                subject: subject.as_deref(),
+                                days: *days,
+                                handle: handle.as_deref(),
+                                addresses,
+                            },
+                        );
+                    }
+                }
             }
         }
         if outcome.implicit_keep && !filed.iter().any(|known| known == "INBOX") {
             return self.keep(&address, junk, message);
         }
         DeliveryResult::Delivered
+    }
+
+    /// RFC 5230 auto-reply: at most once per sender per `days`, never to
+    /// lists, bulk or automatic mail, the null sender, or mail not addressed
+    /// to this mailbox.
+    fn vacation(&mut self, address: &str, maildir_path: &Path, message: &[u8], reply: &Reply<'_>) {
+        let Some(forwarder) = self.alias_forwarder.clone() else {
+            return;
+        };
+        let Some(sender) = self.sender.clone().map(|s| s.to_ascii_lowercase()) else {
+            return;
+        };
+        let local = sender.split('@').next().unwrap_or("");
+        if sender.eq_ignore_ascii_case(address)
+            || local.eq_ignore_ascii_case("mailer-daemon")
+            || local.starts_with("owner-")
+            || local.ends_with("-request")
+            || local.eq_ignore_ascii_case("postmaster")
+        {
+            return;
+        }
+        let (head, _) = crate::mime::split(message);
+        let fields = crate::mime::header_fields(head);
+        let header = |name: &str| {
+            crate::mime::header(&fields, name)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        if (!header("auto-submitted").is_empty() && header("auto-submitted") != "no")
+            || matches!(header("precedence").as_str(), "bulk" | "list" | "junk")
+            || !header("list-id").is_empty()
+            || !header("list-unsubscribe").is_empty()
+        {
+            return;
+        }
+        let mine: Vec<String> = std::iter::once(address.to_ascii_lowercase())
+            .chain(reply.addresses.iter().map(|a| a.to_ascii_lowercase()))
+            .collect();
+        let visible = format!("{} {} {}", header("to"), header("cc"), header("resent-to"));
+        if !mine.iter().any(|own| visible.contains(own.as_str())) {
+            return;
+        }
+        // One marker per correspondent (and handle/reason) in the Maildir.
+        let marker_dir = maildir_path.join(".rmail-vacation");
+        let key = {
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(
+                format!("{sender}\0{}", reply.handle.unwrap_or(reply.reason)).as_bytes(),
+            );
+            digest
+                .iter()
+                .take(16)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let marker = marker_dir.join(key);
+        let recent = std::fs::metadata(&marker)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < reply.days.saturating_mul(86_400));
+        if recent
+            || std::fs::create_dir_all(&marker_dir).is_err()
+            || std::fs::write(&marker, b"").is_err()
+        {
+            return;
+        }
+        let original_subject = crate::mime::header(&fields, "subject")
+            .map(crate::mime::decode_words)
+            .unwrap_or_default();
+        let subject = reply
+            .subject
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Auto: {original_subject}"));
+        let message_id = crate::mime::header(&fields, "message-id")
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let response = vacation_message(address, &sender, &subject, &message_id, reply.reason);
+        // Sent with the null sender, so it can never cause another auto-reply loop.
+        if forwarder
+            .publish(None, std::slice::from_ref(&sender), &response)
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&marker);
+        }
     }
 
     /// The default delivery (no Sieve decision): INBOX, or Junk when MX
@@ -855,6 +965,69 @@ fn with_delivered_to(address: &str, message: &[u8]) -> Vec<u8> {
     let mut out = format!("Delivered-To: {address}\r\n").into_bytes();
     out.extend_from_slice(message);
     out
+}
+
+/// The parts of a Sieve `vacation` action delivery needs.
+struct Reply<'a> {
+    reason: &'a str,
+    subject: Option<&'a str>,
+    days: u64,
+    handle: Option<&'a str>,
+    addresses: &'a [String],
+}
+
+fn vacation_message(
+    from: &str,
+    to: &str,
+    subject: &str,
+    in_reply_to: &str,
+    reason: &str,
+) -> Vec<u8> {
+    use base64::Engine as _;
+    let clean = |value: &str| {
+        value
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(900)
+            .collect::<String>()
+    };
+    let subject = clean(subject);
+    let subject = if subject.is_ascii() {
+        subject
+    } else {
+        format!(
+            "=?UTF-8?B?{}?=",
+            base64::engine::general_purpose::STANDARD.encode(subject.as_bytes())
+        )
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    let mut head = format!(
+        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nDate: {}\r\n\
+Message-ID: <vacation.{now}.{}@{domain}>\r\nAuto-Submitted: auto-replied (vacation)\r\n",
+        crate::queue_dsn::rfc5322_date(now),
+        std::process::id()
+    );
+    let in_reply_to = clean(in_reply_to);
+    if !in_reply_to.is_empty() {
+        head.push_str(&format!(
+            "In-Reply-To: {in_reply_to}\r\nReferences: {in_reply_to}\r\n"
+        ));
+    }
+    let body =
+        base64::engine::general_purpose::STANDARD.encode(reason.replace('\n', "\r\n").as_bytes());
+    let mut wrapped = String::new();
+    for line in body.as_bytes().chunks(76) {
+        wrapped.push_str(std::str::from_utf8(line).unwrap_or(""));
+        wrapped.push_str("\r\n");
+    }
+    format!(
+        "{head}MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{wrapped}"
+    )
+    .into_bytes()
 }
 
 #[cfg(test)]
@@ -1500,6 +1673,72 @@ mod tests {
                 "5.7.1",
                 "Filter forwarding is not configured"
             ))
+        );
+    }
+
+    #[test]
+    fn sieve_vacation_replies_once_and_never_to_lists() {
+        let (root, mail_root) = root();
+        let sieve = scripts(
+            &root.path().join("sieve-vacation"),
+            "alice@example.test",
+            "require [\"vacation\"];\nvacation :days 3 :subject \"Away\" \"I am away until Monday.\";\n",
+        );
+        let spool_root = tempfile::tempdir().unwrap();
+        let spool =
+            crate::queue_spool::QueueSpool::create(spool_root.path().join("queue")).unwrap();
+        let forwarder = Arc::new(
+            crate::alias_forward::QueueForwarder::new(
+                spool.clone(),
+                crate::queue_spool::QueuePolicy::default(),
+            )
+            .unwrap(),
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_sieve(sieve)
+            .with_alias_forwarder(forwarder);
+        sink.set_sender(Some("bob@example.org"));
+        let mail = b"From: bob@example.org\r\nTo: alice@example.test\r\nSubject: Hi\r\nMessage-ID: <m1@example.org>\r\n\r\nhello\r\n";
+        assert_eq!(
+            sink.deliver("alice@example.test", mail),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(
+            sink.deliver("alice@example.test", mail),
+            DeliveryResult::Delivered
+        );
+        let jobs = spool.list(10).unwrap().jobs;
+        assert_eq!(jobs.len(), 1, "one reply per sender within :days");
+        let reply = String::from_utf8(jobs[0].1.payload.clone()).unwrap();
+        assert_eq!(jobs[0].1.sender, "<>");
+        assert_eq!(jobs[0].1.recipients[0].address, "bob@example.org");
+        assert!(reply.contains("Subject: Away\r\n"));
+        assert!(reply.contains("Auto-Submitted: auto-replied"));
+        assert!(reply.contains("In-Reply-To: <m1@example.org>"));
+        // The mail itself is kept.
+        assert_eq!(
+            files(&mail_root.join("example.test").join("alice").join("Maildir")),
+            2
+        );
+
+        sink.set_sender(Some("news@lists.example.org"));
+        let list = b"From: news@lists.example.org\r\nTo: alice@example.test\r\nList-Id: <n.lists.example.org>\r\nSubject: News\r\n\r\nx\r\n";
+        assert_eq!(
+            sink.deliver("alice@example.test", list),
+            DeliveryResult::Delivered
+        );
+        sink.set_sender(Some("carol@example.org"));
+        let bcc =
+            b"From: carol@example.org\r\nTo: someone@example.org\r\nSubject: Bcc\r\n\r\nx\r\n";
+        assert_eq!(
+            sink.deliver("alice@example.test", bcc),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(
+            spool.list(10).unwrap().jobs.len(),
+            1,
+            "no reply to lists or Bcc copies"
         );
     }
 

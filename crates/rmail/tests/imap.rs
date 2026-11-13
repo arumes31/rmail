@@ -1292,3 +1292,29 @@ fn copy_and_move_between_mailboxes() {
     let response = reply(&mut session, "c7 MOVE 1 inbox\r\n");
     assert!(response.contains("c7 NO"), "{response}");
 }
+
+#[test]
+fn create_rename_subscribe_and_delete_mailboxes() {
+    let mut session = session();
+    login(&mut session);
+    let response = reply(&mut session, "f1 CREATE Projects\r\n");
+    assert!(response.contains("f1 OK CREATE completed"), "{response}");
+    let response = reply(&mut session, "f2 CREATE Projects\r\n");
+    assert!(response.contains("f2 NO [ALREADYEXISTS]"), "{response}");
+    let response = reply(&mut session, "f3 SUBSCRIBE Projects\r\n");
+    assert!(response.contains("f3 OK SUBSCRIBE completed"), "{response}");
+    let response = reply(&mut session, "f4 RENAME Projects Done\r\n");
+    assert!(response.contains("f4 OK RENAME completed"), "{response}");
+    let response = reply(&mut session, "f5 LSUB \"\" \"*\"\r\n");
+    assert!(response.contains("Done"), "{response}");
+    assert!(!response.contains("Projects"), "{response}");
+    let response = reply(&mut session, "f6 DELETE INBOX\r\n");
+    assert!(response.contains("f6 NO [CANNOT]"), "{response}");
+    let response = reply(&mut session, "f7 DELETE Done\r\n");
+    assert!(response.contains("f7 OK DELETE completed"), "{response}");
+    let response = reply(&mut session, "f8 UNSUBSCRIBE Archive\r\n");
+    assert!(
+        response.contains("f8 OK UNSUBSCRIBE completed"),
+        "{response}"
+    );
+}

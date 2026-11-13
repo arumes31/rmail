@@ -27,9 +27,26 @@ pub const MAX_ADDRESSES_PER_VALUE: usize = 256;
 pub enum Action {
     Keep,
     Discard,
-    FileInto { mailbox: String, copy: bool },
-    Redirect { address: String, copy: bool },
-    Reject { reason: String },
+    FileInto {
+        mailbox: String,
+        copy: bool,
+    },
+    Redirect {
+        address: String,
+        copy: bool,
+    },
+    Reject {
+        reason: String,
+    },
+    /// RFC 5230 auto-reply; delivery decides whether one is actually sent.
+    Vacation {
+        reason: String,
+        subject: Option<String>,
+        days: u64,
+        handle: Option<String>,
+        from: Option<String>,
+        addresses: Vec<String>,
+    },
 }
 
 impl Action {
@@ -39,6 +56,7 @@ impl Action {
             Self::Keep | Self::Discard => true,
             Self::FileInto { copy, .. } | Self::Redirect { copy, .. } => !copy,
             Self::Reject { .. } => true,
+            Self::Vacation { .. } => false,
         }
     }
 }
@@ -163,6 +181,8 @@ fn check_commands(commands: &[Command]) -> Result<(), EvalError> {
             | Command::FileInto { .. }
             | Command::Redirect { .. }
             | Command::Reject { .. } => {}
+            // A MIME reason (:mime) is not supported; plain-text replies are.
+            Command::Vacation(vacation) if !vacation.mime => {}
             Command::If {
                 arms, otherwise, ..
             } => {
@@ -275,6 +295,18 @@ fn run(
                 state,
                 Action::Reject {
                     reason: reason.clone(),
+                },
+            ),
+            Command::Vacation(vacation) => push(
+                state,
+                Action::Vacation {
+                    reason: vacation.reason.clone(),
+                    subject: vacation.subject.clone(),
+                    // RFC 5230 4.1: at least one day, default seven.
+                    days: vacation.days.unwrap_or(7).clamp(1, 365),
+                    handle: vacation.handle.clone(),
+                    from: vacation.from.clone(),
+                    addresses: vacation.addresses.clone().unwrap_or_default(),
                 },
             ),
             _ => return Err(EvalError::Unsupported),
@@ -636,7 +668,7 @@ mod tests {
     fn unsupported_constructs_and_bad_messages_fail_closed() {
         let view = MessageView::new(MESSAGE, None, "alice@example.test").unwrap();
         for source in [
-            "require [\"vacation\"];\nvacation \"away\";\n",
+            "require [\"vacation\"];\nvacation :mime \"away\";\n",
             "require [\"fileinto\", \"body\"];\nif body :contains \"x\" { fileinto \"B\"; }\n",
             "require [\"regex\"];\nif header :regex \"subject\" \"H.*\" { keep; }\n",
             "require [\"variables\"];\nset \"x\" \"y\";\n",

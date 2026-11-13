@@ -270,6 +270,79 @@ where
     }
 }
 
+/// Production login: the SQL passdb (same check as IMAP/POP3). The session
+/// API is synchronous, so the lookup blocks on the multi-threaded server
+/// runtime. The identity is the canonical mailbox address.
+pub struct PassdbSieveAuth {
+    passdb: crate::login_passdb::PassdbAuth,
+    runtime: tokio::runtime::Handle,
+}
+
+impl PassdbSieveAuth {
+    pub fn new(passdb: crate::login_passdb::PassdbAuth, runtime: tokio::runtime::Handle) -> Self {
+        Self { passdb, runtime }
+    }
+}
+
+impl Authenticator for PassdbSieveAuth {
+    fn authenticate(&self, authcid: &str, password: &[u8]) -> Option<String> {
+        // TLS policy is enforced by the session before it calls this.
+        let check = tokio::task::block_in_place(|| {
+            self.runtime
+                .block_on(self.passdb.authenticate(authcid, password, true))
+        })
+        .ok()?;
+        match check {
+            crate::login_passdb::LoginCheck::Verified {
+                username,
+                domain: Some(domain),
+            } => Some(format!("{username}@{domain}")),
+            _ => None,
+        }
+    }
+}
+
+/// Without a passdb nobody can sign in (a listener without SQL logins).
+#[derive(Debug, Default)]
+pub struct NoLogins;
+
+impl Authenticator for NoLogins {
+    fn authenticate(&self, _authcid: &str, _password: &[u8]) -> Option<String> {
+        None
+    }
+}
+
+/// Either production login source.
+pub enum SieveAuth {
+    Passdb(PassdbSieveAuth),
+    None(NoLogins),
+}
+
+impl Authenticator for SieveAuth {
+    fn authenticate(&self, authcid: &str, password: &[u8]) -> Option<String> {
+        match self {
+            Self::Passdb(auth) => auth.authenticate(authcid, password),
+            Self::None(auth) => auth.authenticate(authcid, password),
+        }
+    }
+}
+
+/// Full Sieve validation: the script must parse and use only what delivery
+/// can execute, so a stored script never fails at delivery time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SieveSyntaxValidator;
+
+impl ScriptValidator for SieveSyntaxValidator {
+    fn validate(&self, script: &[u8]) -> Result<(), String> {
+        let parsed = crate::sieve::Validator::new(crate::sieve::Limits::default())
+            .map_err(|_| "validator unavailable".to_owned())?
+            .validate(script)
+            .map_err(|error| format!("{error}"))?;
+        crate::sieve_exec::check_supported(&parsed)
+            .map_err(|_| "uses a Sieve extension this server cannot run".to_owned())
+    }
+}
+
 /// Small in-memory credential table for tests and local examples. It is not
 /// a password database: values are stored verbatim and compared directly.
 #[derive(Debug, Default)]
@@ -499,6 +572,14 @@ where
 
     pub fn identity(&self) -> Option<&str> {
         self.identity.as_deref()
+    }
+
+    /// Put `content` in as the active script `name` (the user's stored
+    /// script, loaded after login).
+    pub fn seed_active(&mut self, name: &str, content: &[u8]) {
+        if self.store.put(name, content).is_ok() {
+            let _ = self.store.set_active(Some(name));
+        }
     }
 
     pub fn store(&self) -> &ScriptStore {
@@ -1269,12 +1350,17 @@ fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
 }
 
 /// Serve ManageSieve connections on the provided TCP listener until `stop` fires.
+/// Accept ManageSieve connections. Logins go through `passdb`; the active
+/// script of each user is the one in `library` (shared with delivery).
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: tokio::net::TcpListener,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     mut stop: tokio::sync::watch::Receiver<bool>,
     require_tls: bool,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
+    passdb: Option<crate::login_passdb::PassdbAuth>,
+    library: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
 ) -> Result<(), &'static str> {
     let _ = tls; // Available for ManageSieve STARTTLS capability
     let mut sessions = tokio::task::JoinSet::new();
@@ -1310,10 +1396,12 @@ pub async fn serve(
                 };
                 let tls = tls.clone();
                 let stats = stats.clone();
+                let passdb = passdb.clone();
+                let library = library.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-                    let _ = tokio::time::timeout_at(deadline, handle_sieve_session(stream, tls, require_tls, stats, deadline)).await;
+                    let _ = tokio::time::timeout_at(deadline, handle_sieve_session(stream, tls, require_tls, stats, passdb, library, deadline)).await;
                 });
             }
         }
@@ -1332,11 +1420,14 @@ enum SieveLoopEnd {
     StartTls,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_sieve_session(
     stream: tokio::net::TcpStream,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     require_tls: bool,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
+    passdb: Option<crate::login_passdb::PassdbAuth>,
+    library: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
     let _stats_guard = stats.as_ref().map(|stats| {
@@ -1345,21 +1436,29 @@ async fn handle_sieve_session(
             crate::dovecot_stats::Service::Sieve,
         )
     });
-    let session = Session::new(
-        Limits::default(),
-        InMemoryAuthenticator::new(),
-        Utf8ScriptValidator,
-    )
-    .map_err(|_| "sieve session creation failed")?
-    .with_tls_policy(false, require_tls)
-    .with_starttls(true);
+    let authenticator = match passdb {
+        Some(passdb) => SieveAuth::Passdb(PassdbSieveAuth::new(
+            passdb,
+            tokio::runtime::Handle::current(),
+        )),
+        None => SieveAuth::None(NoLogins),
+    };
+    let session = Session::new(Limits::default(), authenticator, SieveSyntaxValidator)
+        .map_err(|_| "sieve session creation failed")?
+        .with_tls_policy(false, require_tls)
+        .with_starttls(true);
     let mut session = match stats {
         Some(stats) => session.with_stats(stats),
         None => session,
     };
 
     let mut stream = stream;
-    let outcome = run_sieve_session(&mut stream, &mut session, deadline, true).await?;
+    let mut sync = LibrarySync {
+        library,
+        loaded: false,
+        synced: None,
+    };
+    let outcome = run_sieve_session(&mut stream, &mut session, &mut sync, deadline, true).await?;
     let SieveLoopEnd::StartTls = outcome else {
         return Ok(());
     };
@@ -1370,13 +1469,61 @@ async fn handle_sieve_session(
         .map_err(|_| "sieve starttls handshake failed")?;
     let _ = session.tls_established();
     // RFC 5804 requires fresh capabilities after the handshake.
-    run_sieve_session(tls_stream, &mut session, deadline, true).await?;
+    run_sieve_session(tls_stream, &mut session, &mut sync, deadline, true).await?;
     Ok(())
 }
 
-async fn run_sieve_session<T>(
+/// Keeps the session's active script and the user's stored script equal.
+struct LibrarySync {
+    library: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
+    loaded: bool,
+    synced: Option<Vec<u8>>,
+}
+
+impl LibrarySync {
+    fn after<A: Authenticator, V: ScriptValidator>(&mut self, session: &mut Session<A, V>) {
+        let Some(library) = self.library.clone() else {
+            return;
+        };
+        let Some(identity) = session.identity().map(str::to_owned) else {
+            return;
+        };
+        if !self.loaded {
+            self.loaded = true;
+            if let Ok(Some(text)) = library.read(&identity) {
+                session.seed_active("rmail", text.as_bytes());
+            }
+            self.synced = active_script(session);
+            return;
+        }
+        let active = active_script(session);
+        if active == self.synced {
+            return;
+        }
+        let saved = match &active {
+            Some(content) => library.write(&identity, &String::from_utf8_lossy(content)),
+            None => library.remove(&identity),
+        };
+        if saved.is_ok() {
+            self.synced = active;
+        } else {
+            eprintln!("managesieve: could not store the active script");
+        }
+    }
+}
+
+fn active_script<A: Authenticator, V: ScriptValidator>(session: &Session<A, V>) -> Option<Vec<u8>> {
+    let store = session.store();
+    store
+        .active()
+        .and_then(|name| store.get(name))
+        .map(<[u8]>::to_vec)
+}
+
+async fn run_sieve_session<T, A: Authenticator, V: ScriptValidator>(
     mut stream: T,
-    session: &mut Session<InMemoryAuthenticator, Utf8ScriptValidator>,
+    session: &mut Session<A, V>,
+    sync: &mut LibrarySync,
     deadline: tokio::time::Instant,
     greet: bool,
 ) -> Result<SieveLoopEnd, &'static str>
@@ -1417,6 +1564,7 @@ where
         }
 
         let out = session.feed(&buf[..n]);
+        sync.after(session);
         if !out.is_empty() {
             stream
                 .write_all(&out)
