@@ -276,29 +276,112 @@ where
 pub struct PassdbSieveAuth {
     passdb: crate::login_passdb::PassdbAuth,
     runtime: tokio::runtime::Handle,
+    guard: LoginGuard,
 }
 
 impl PassdbSieveAuth {
     pub fn new(passdb: crate::login_passdb::PassdbAuth, runtime: tokio::runtime::Handle) -> Self {
-        Self { passdb, runtime }
+        Self {
+            passdb,
+            runtime,
+            guard: LoginGuard::default(),
+        }
+    }
+
+    /// Count logins like IMAP/POP3 (per-IP blocking) and SMTP AUTH (the
+    /// shared per-client/per-account throttle).
+    pub fn with_guard(mut self, guard: LoginGuard) -> Self {
+        self.guard = guard;
+        self
+    }
+}
+
+/// Throttling and audit context of one ManageSieve connection.
+#[derive(Clone, Default)]
+pub struct LoginGuard {
+    pub peer: Option<std::net::IpAddr>,
+    pub auditor: Option<std::sync::Arc<crate::login_audit::LoginAuditor>>,
+    pub throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
+    /// Set once STARTTLS completed (recorded in the audit line).
+    pub secure: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Success,
+    Failure,
+    Unavailable,
+}
+
+impl LoginGuard {
+    /// Run `check` under the throttle and record the outcome. A throttled
+    /// attempt fails without reaching `check`.
+    fn run(
+        &self,
+        authcid: &str,
+        check: impl FnOnce() -> (Verdict, Option<String>),
+    ) -> Option<String> {
+        let keys = crate::failure_throttle::LoginKeys::new(self.peer, authcid);
+        let throttled = self.throttle.as_ref().is_some_and(|throttle| {
+            throttle
+                .reserve_login(&keys, crate::failure_throttle::now_ms())
+                .is_err()
+        });
+        let (verdict, identity) = if throttled {
+            (Verdict::Failure, None)
+        } else {
+            check()
+        };
+        if !throttled && let Some(throttle) = &self.throttle {
+            match verdict {
+                Verdict::Success => throttle.succeed_login(&keys),
+                Verdict::Unavailable => throttle.release_login(&keys),
+                Verdict::Failure => {}
+            }
+        }
+        if let (Some(auditor), Some(peer)) = (&self.auditor, self.peer) {
+            let outcome = match verdict {
+                Verdict::Success => crate::login_audit::LoginOutcome::Success,
+                Verdict::Failure => crate::login_audit::LoginOutcome::Failure,
+                Verdict::Unavailable => crate::login_audit::LoginOutcome::Unavailable,
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let line = auditor.record(
+                crate::login_audit::LoginService::Sieve,
+                outcome,
+                authcid,
+                peer,
+                self.secure.load(std::sync::atomic::Ordering::Relaxed),
+                now,
+            );
+            eprintln!("{line}");
+        }
+        identity
     }
 }
 
 impl Authenticator for PassdbSieveAuth {
     fn authenticate(&self, authcid: &str, password: &[u8]) -> Option<String> {
-        // TLS policy is enforced by the session before it calls this.
-        let check = tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(self.passdb.authenticate(authcid, password, true))
+        self.guard.run(authcid, || {
+            // TLS policy is enforced by the session before it calls this.
+            let check = tokio::task::block_in_place(|| {
+                self.runtime
+                    .block_on(self.passdb.authenticate(authcid, password, true))
+            });
+            match check {
+                Ok(crate::login_passdb::LoginCheck::Verified {
+                    username,
+                    domain: Some(domain),
+                }) => (Verdict::Success, Some(format!("{username}@{domain}"))),
+                Ok(_) | Err(crate::login_passdb::PassdbError::InvalidInput) => {
+                    (Verdict::Failure, None)
+                }
+                Err(_) => (Verdict::Unavailable, None),
+            }
         })
-        .ok()?;
-        match check {
-            crate::login_passdb::LoginCheck::Verified {
-                username,
-                domain: Some(domain),
-            } => Some(format!("{username}@{domain}")),
-            _ => None,
-        }
     }
 }
 
@@ -1361,6 +1444,8 @@ pub async fn serve(
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     passdb: Option<crate::login_passdb::PassdbAuth>,
     library: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
+    auditor: Option<std::sync::Arc<crate::login_audit::LoginAuditor>>,
+    throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
 ) -> Result<(), &'static str> {
     let _ = tls; // Available for ManageSieve STARTTLS capability
     let mut sessions = tokio::task::JoinSet::new();
@@ -1387,10 +1472,14 @@ pub async fn serve(
             accepted = listener.accept() => {
                 // accept() also reports per-connection network errors and
                 // EMFILE; one bad client must not stop the listener.
-                let Ok((stream, _)) = accepted else {
+                let Ok((stream, peer)) = accepted else {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     continue;
                 };
+                // Addresses with too many failed logins are refused for a while.
+                if auditor.as_ref().is_some_and(|a| a.is_blocked(peer.ip())) {
+                    continue;
+                }
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     continue;
                 };
@@ -1398,10 +1487,16 @@ pub async fn serve(
                 let stats = stats.clone();
                 let passdb = passdb.clone();
                 let library = library.clone();
+                let guard = LoginGuard {
+                    peer: Some(peer.ip()),
+                    auditor: auditor.clone(),
+                    throttle: throttle.clone(),
+                    secure: Default::default(),
+                };
                 sessions.spawn(async move {
                     let _permit = permit;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-                    let _ = tokio::time::timeout_at(deadline, handle_sieve_session(stream, tls, require_tls, stats, passdb, library, deadline)).await;
+                    let _ = tokio::time::timeout_at(deadline, handle_sieve_session(stream, tls, require_tls, stats, passdb, library, guard, deadline)).await;
                 });
             }
         }
@@ -1428,6 +1523,7 @@ async fn handle_sieve_session(
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     passdb: Option<crate::login_passdb::PassdbAuth>,
     library: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
+    guard: LoginGuard,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
     let _stats_guard = stats.as_ref().map(|stats| {
@@ -1436,11 +1532,11 @@ async fn handle_sieve_session(
             crate::dovecot_stats::Service::Sieve,
         )
     });
+    let secure = guard.secure.clone();
     let authenticator = match passdb {
-        Some(passdb) => SieveAuth::Passdb(PassdbSieveAuth::new(
-            passdb,
-            tokio::runtime::Handle::current(),
-        )),
+        Some(passdb) => SieveAuth::Passdb(
+            PassdbSieveAuth::new(passdb, tokio::runtime::Handle::current()).with_guard(guard),
+        ),
         None => SieveAuth::None(NoLogins),
     };
     let session = Session::new(Limits::default(), authenticator, SieveSyntaxValidator)
@@ -1467,6 +1563,7 @@ async fn handle_sieve_session(
         .accept(stream)
         .await
         .map_err(|_| "sieve starttls handshake failed")?;
+    secure.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = session.tls_established();
     // RFC 5804 requires fresh capabilities after the handshake.
     run_sieve_session(tls_stream, &mut session, &mut sync, deadline, true).await?;
@@ -1577,4 +1674,59 @@ where
         }
     }
     Ok(SieveLoopEnd::Closed)
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn logins_are_throttled_before_the_password_check_and_audited() {
+        let throttle = Arc::new(
+            crate::failure_throttle::FailureThrottle::new(2, std::time::Duration::from_secs(60))
+                .unwrap(),
+        );
+        let auditor = Arc::new(crate::login_audit::LoginAuditor::default());
+        let guard = LoginGuard {
+            peer: Some("198.51.100.7".parse().unwrap()),
+            auditor: Some(auditor.clone()),
+            throttle: Some(throttle),
+            secure: Default::default(),
+        };
+        let calls = std::cell::Cell::new(0);
+        let wrong = || {
+            calls.set(calls.get() + 1);
+            (Verdict::Failure, None)
+        };
+        assert_eq!(guard.run("ann", wrong), None);
+        assert_eq!(guard.run("ann", wrong), None);
+        // Third attempt: refused without reaching the passdb, even if right.
+        let right = || {
+            calls.set(calls.get() + 1);
+            (Verdict::Success, Some("ann@example.test".to_owned()))
+        };
+        assert_eq!(guard.run("ann", right), None);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(auditor.counters().sieve_failure, 3);
+        // An unavailable backend is not held against the client.
+        let other = LoginGuard {
+            peer: Some("192.0.2.8".parse().unwrap()),
+            ..guard.clone()
+        };
+        for _ in 0..3 {
+            assert_eq!(guard_unavailable(&other), None);
+        }
+        assert_eq!(
+            other.run("bob", || (
+                Verdict::Success,
+                Some("bob@example.test".into())
+            )),
+            Some("bob@example.test".into())
+        );
+    }
+
+    fn guard_unavailable(guard: &LoginGuard) -> Option<String> {
+        guard.run("bob", || (Verdict::Unavailable, None))
+    }
 }

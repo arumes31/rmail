@@ -64,11 +64,13 @@ async fn execute(db: &mut PgConnection, sql: &'static str) {
 }
 
 async fn count(db: &mut PgConnection, address: &str) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM rmail.identity_smtp_candidates WHERE address=$1")
-        .bind(address)
-        .fetch_one(db)
-        .await
-        .unwrap_or_else(|_| panic!("SMTP candidate view unavailable"))
+    sqlx::query_scalar(
+        "SELECT count(*) FROM rmail.identity_smtp_candidates_for($1) WHERE address=$1",
+    )
+    .bind(address)
+    .fetch_one(db)
+    .await
+    .unwrap_or_else(|_| panic!("SMTP candidate view unavailable"))
 }
 
 async fn denied(db: &mut PgConnection, sql: &'static str) {
@@ -94,7 +96,7 @@ async fn smtp_auth_postgres_contract() {
     let barrier: bool = sqlx::query_scalar("SELECT coalesce(reloptions @> ARRAY['security_barrier=true'],false) FROM pg_class WHERE oid='rmail.identity_smtp_candidates'::regclass")
         .fetch_one(&mut owner).await.expect("view security query");
     assert!(barrier, "SMTP view must be a security barrier");
-    let read_only: bool = sqlx::query_scalar("SELECT has_table_privilege('rmail_app','rmail.identity_smtp_candidates','SELECT') AND NOT has_table_privilege('rmail_app','rmail.identity_smtp_candidates','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')")
+    let read_only: bool = sqlx::query_scalar("SELECT NOT has_table_privilege('rmail_app','rmail.identity_smtp_candidates','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND has_function_privilege('rmail_app','rmail.identity_smtp_candidates_for(text)','EXECUTE')")
         .fetch_one(&mut owner).await.expect("view privilege query");
     assert!(read_only, "SMTP application view must be read-only");
     denied(&mut dovecot, "SELECT * FROM rmail.identity_smtp_candidates").await;
@@ -189,7 +191,7 @@ async fn smtp_auth_postgres_contract() {
     }
     assert_eq!(count(&mut app, "n@null.invalid").await, 1);
     let metadata: bool = sqlx::query_scalar("SELECT count(*)=9 AND bool_and(generation_id=$1 AND user_revision=1) AND count(*) FILTER (WHERE address='z@example.invalid' AND disabled IS TRUE)=2 AND count(*) FILTER (WHERE address='m@example.invalid' AND disabled IS NULL)=2 FROM rmail.identity_smtp_candidates")
-        .bind(generation).fetch_one(&mut app).await.expect("candidate metadata query");
+        .bind(generation).fetch_one(&mut owner).await.expect("candidate metadata query");
     assert!(metadata, "candidate account metadata changed");
 
     // Reassign existing synthetic orphan rows so no raw source FK is fabricated.
@@ -222,7 +224,7 @@ async fn smtp_auth_postgres_contract() {
         "empty and NULL passwords must remain distinct candidates"
     );
     let null_empty: bool = sqlx::query_scalar("SELECT count(*) FILTER (WHERE password IS NULL)=1 AND count(*) FILTER (WHERE password='')=1 AND bool_and(user_revision=2) FROM rmail.identity_smtp_candidates WHERE address='a@example.invalid'")
-        .fetch_one(&mut app).await.expect("nullable candidate query");
+        .fetch_one(&mut owner).await.expect("nullable candidate query");
     assert!(null_empty, "NULL/empty hash or revision was not preserved");
 
     // Expiry is strict raw TEXT against UTC seconds, including NULL exclusion.
@@ -439,7 +441,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     );
     execute(
         owner,
-        "REVOKE SELECT ON rmail.identity_smtp_candidates FROM rmail_app",
+        "REVOKE EXECUTE ON FUNCTION rmail.identity_smtp_candidates_for(text) FROM rmail_app",
     )
     .await;
     assert!(
@@ -451,7 +453,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     );
     execute(
         owner,
-        "GRANT SELECT ON rmail.identity_smtp_candidates TO rmail_app",
+        "GRANT EXECUTE ON FUNCTION rmail.identity_smtp_candidates_for(text) TO rmail_app",
     )
     .await;
     verified(

@@ -31,3 +31,4 @@ graphify-out/
 rmail.prod.env
 .rehearsal.env
 .rehearsal/
+rmail.compose.env

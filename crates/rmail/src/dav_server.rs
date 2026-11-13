@@ -210,19 +210,25 @@ fn unauthorized() -> Response {
 }
 
 /// HTTP Basic with the mailbox credentials; returns the canonical address.
-async fn sign_in(state: &DavState, headers: &HeaderMap) -> Option<String> {
-    basic_sign_in(&state.auth, &state.throttle, headers)
+async fn sign_in(
+    state: &DavState,
+    headers: &HeaderMap,
+    client: Option<std::net::IpAddr>,
+) -> Option<String> {
+    basic_sign_in(&state.auth, &state.throttle, headers, client)
         .await
         .map(|(address, _)| address)
 }
 
 /// HTTP Basic sign-in with mailbox credentials (DAV, ActiveSync): the
 /// canonical address and the grant for sending. Failures are throttled per
-/// login; disabled mailboxes are refused.
+/// client and login ([`crate::failure_throttle::LoginKeys`]); disabled
+/// mailboxes are refused. `client` is the guard's resolved client address.
 pub(crate) async fn basic_sign_in(
     auth: &SmtpAuthenticator,
     throttle: &crate::failure_throttle::FailureThrottle,
     headers: &HeaderMap,
+    client: Option<std::net::IpAddr>,
 ) -> Option<(String, crate::smtp_auth::SmtpAuthGrant)> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let encoded = value.strip_prefix("Basic ")?;
@@ -236,15 +242,36 @@ pub(crate) async fn basic_sign_in(
         .trim()
         .to_ascii_lowercase();
     let password = &decoded[colon + 1..];
-    let key = format!("login:{login}");
-    let now = crate::failure_throttle::now_ms();
-    throttle.reserve(&key, now).ok()?;
-    let grant = auth.authenticate_grant(&login, password).await.ok()??;
-    let context = auth.read_sender_context(&grant).await.ok()??;
+    let keys = crate::failure_throttle::LoginKeys::new(client, &login);
+    throttle
+        .reserve_login(&keys, crate::failure_throttle::now_ms())
+        .ok()?;
+    let grant = match auth.authenticate_grant(&login, password).await {
+        Ok(Some(grant)) => grant,
+        Ok(None)
+        | Err(
+            crate::smtp_auth::SmtpAuthError::InvalidInput
+            | crate::smtp_auth::SmtpAuthError::LimitExceeded
+            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
+        ) => return None,
+        // No verdict (backend down or busy): do not count it as a failure.
+        Err(_) => {
+            throttle.release_login(&keys);
+            return None;
+        }
+    };
+    let context = match auth.read_sender_context(&grant).await {
+        Ok(Some(context)) => context,
+        Ok(None) => return None,
+        Err(_) => {
+            throttle.release_login(&keys);
+            return None;
+        }
+    };
     if context.disabled() == Some(true) {
         return None;
     }
-    throttle.clear(&key);
+    throttle.succeed_login(&keys);
     Some((context.address().to_ascii_lowercase(), grant))
 }
 
@@ -361,6 +388,16 @@ pub fn valid_segment(value: &str) -> bool {
     segment_ok(value)
 }
 
+/// Serializes every share-list write in this process, so a read-modify-write
+/// ([`update_shares`]) never loses a concurrent change.
+static SHARES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn shares_guard() -> std::sync::MutexGuard<'static, ()> {
+    SHARES_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Write the share list of `owner`'s collection (the owner only).
 pub fn set_shares(
     root: &Path,
@@ -369,14 +406,47 @@ pub fn set_shares(
     collection: &str,
     list: &[Share],
 ) -> std::io::Result<()> {
+    let _guard = shares_guard();
+    write_shares(root, owner, kind, collection, list)
+}
+
+/// Change the share list of `owner`'s collection atomically with respect to
+/// every other share write: read, `change`, write, all under one lock.
+pub fn update_shares(
+    root: &Path,
+    owner: &str,
+    kind: Kind,
+    collection: &str,
+    change: impl FnOnce(&mut Vec<Share>),
+) -> std::io::Result<()> {
+    let _guard = shares_guard();
+    let mut list = read_shares(root, owner, kind, collection);
+    change(&mut list);
+    write_shares(root, owner, kind, collection, &list)
+}
+
+fn write_shares(
+    root: &Path,
+    owner: &str,
+    kind: Kind,
+    collection: &str,
+    list: &[Share],
+) -> std::io::Result<()> {
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = root.join(owner).join(kind.dir()).join(collection);
     if !dir.is_dir() {
         return Err(std::io::ErrorKind::NotFound.into());
     }
     let bytes = serde_json::to_vec(list).map_err(|_| std::io::ErrorKind::InvalidData)?;
-    let temp = dir.join(".shares.json.tmp");
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, dir.join(".shares.json"))
+    // Unique per writer, so two processes never share (and tear) one temp file.
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".shares.json.{}.{seq}.tmp", std::process::id()));
+    let written = std::fs::write(&temp, bytes)
+        .and_then(|()| std::fs::rename(&temp, dir.join(".shares.json")));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// Collections of `owner` (creating the default one on first use).
@@ -534,7 +604,11 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
         );
         return response;
     }
-    let Some(user) = sign_in(&state, &headers).await else {
+    let client = request
+        .extensions()
+        .get::<crate::http_guard::ClientAddr>()
+        .map(|addr| addr.0);
+    let Some(user) = sign_in(&state, &headers, client).await else {
         return unauthorized();
     };
     let Some(target) = parse_target(&path) else {

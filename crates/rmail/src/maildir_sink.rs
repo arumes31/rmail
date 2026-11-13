@@ -26,6 +26,8 @@ use sha2::{Digest, Sha256};
 
 /// Distinct Sieve `redirect` targets published per delivery (Dovecot default).
 const MAX_SIEVE_REDIRECTS: usize = 4;
+/// Carries a Sieve `reject` reason on the copy filed in Junk instead of a DSN.
+const SIEVE_REJECT_HEADER: &str = "X-Rmail-Sieve-Reject";
 
 /// Below the mail root; flat marker files are skipped by domain/user scans.
 const DELIVERED_MARKERS: &str = ".lmtp-delivered";
@@ -88,6 +90,8 @@ pub struct MaildirSink {
     allowed_home_roots: Vec<PathBuf>,
     marks: Option<DeliveryMarks>,
     lists: Option<Arc<crate::sender_lists::SenderLists>>,
+    /// Sieve redirects to external targets get the SRS sender (as MX forwards).
+    srs: Option<crate::mx::SrsRewriter>,
 }
 
 /// Current used bytes for one recipient domain, supplied by the caller.
@@ -170,7 +174,36 @@ impl MaildirSink {
             allowed_home_roots: vec![mail_root],
             marks: None,
             lists: None,
+            srs: None,
         })
+    }
+
+    /// Rewrite the envelope sender of Sieve redirects to external targets.
+    pub fn with_srs(mut self, srs: Option<crate::mx::SrsRewriter>) -> Self {
+        self.srs = srs;
+        self
+    }
+
+    /// Envelope sender for a Sieve redirect to `target`: SRS-rewritten when
+    /// the target is not hosted here, so SPF passes at the receiver.
+    // shortcut: "hosted here" means a domain directory under the mail root; pass the directory's is_local_domain if homes move elsewhere.
+    fn redirect_sender(&self, target: &str) -> Result<Option<String>, ()> {
+        let (Some(srs), Some(sender)) = (self.srs.as_ref(), self.sender.as_deref()) else {
+            return Ok(self.sender.clone());
+        };
+        let domain = target
+            .rsplit_once('@')
+            .map_or("", |(_, domain)| domain)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let local = !domain.is_empty()
+            && !domain.starts_with('.')
+            && !domain.contains(['/', '\\'])
+            && self.mail_root.join(&domain).is_dir();
+        if local {
+            return Ok(Some(sender.to_owned()));
+        }
+        srs.forward(sender).map(Some)
     }
 
     /// Apply caller-supplied `identity_userdb.home` overrides.
@@ -579,11 +612,17 @@ impl MaildirSink {
                             "Filter forwarding is not configured",
                         ));
                     };
+                    let Ok(sender) = self.redirect_sender(target) else {
+                        return DeliveryResult::Failed(Failure::temporary(
+                            "4.3.0",
+                            "SRS rewrite failed",
+                        ));
+                    };
                     let copy = format!("{address}\0redirect\0{target}");
                     let hop = with_delivered_to(&address, message);
-                    let result = self.once(&copy, |sink| {
+                    let result = self.once(&copy, |_| {
                         match forwarder.publish(
-                            sink.sender.as_deref(),
+                            sender.as_deref(),
                             std::slice::from_ref(target),
                             &hop,
                         ) {
@@ -598,11 +637,32 @@ impl MaildirSink {
                         return result;
                     }
                 }
-                SieveAction::Reject { .. } => {
-                    return DeliveryResult::Failed(Failure::permanent(
-                        "5.7.1",
-                        "Message rejected by filter",
-                    ));
+                SieveAction::Reject { reason, .. } => {
+                    // The null sender gets no DSN anyway: keep the plain refusal.
+                    if self.sender.is_none() {
+                        return DeliveryResult::Failed(Failure::permanent(
+                            "5.7.1",
+                            "Message rejected by filter",
+                        ));
+                    }
+                    // The mail is already accepted: a DSN would go to a
+                    // possibly forged sender (backscatter). File it in Junk
+                    // with the reason; discard when Junk cannot take it.
+                    let reason: String = reason
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .take(200)
+                        .collect();
+                    let mut held =
+                        format!("{SIEVE_REJECT_HEADER}: {}\r\n", reason.trim()).into_bytes();
+                    held.extend_from_slice(message);
+                    let result = self.once(&format!("{address}\0reject"), |sink| {
+                        sink.deliver_fileinto(&address, &maildir_path, "Junk", &held)
+                    });
+                    if !matches!(result, DeliveryResult::Delivered) {
+                        eprintln!("sieve reject: Junk unavailable for {address}, discarded");
+                    }
+                    return DeliveryResult::Delivered;
                 }
                 SieveAction::Vacation {
                     reason,
@@ -1790,5 +1850,93 @@ mod tests {
             sink.deliver("alice@example.test", b"Subject: x\r\n\r\nbody\r\n"),
             DeliveryResult::Failed(Failure::permanent("5.3.0", "Mailbox is invalid"))
         );
+    }
+
+    /// Every message file below `folder` (new and cur).
+    fn folder_messages(folder: &Path) -> Vec<Vec<u8>> {
+        ["new", "cur"]
+            .iter()
+            .filter_map(|sub| std::fs::read_dir(folder.join(sub)).ok())
+            .flatten()
+            .flatten()
+            .map(|entry| std::fs::read(entry.path()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn sieve_reject_after_acceptance_files_in_junk_instead_of_a_dsn() {
+        let (root, mail_root) = root();
+        let sieve = scripts(
+            &root.path().join("sieve-reject-junk"),
+            "alice@example.test",
+            "require [\"reject\"];\nreject \"go away\r\nBcc: x\";\n",
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_sieve(sieve);
+        sink.set_sender(Some("maybe-forged@example.org"));
+        assert_eq!(
+            sink.deliver("alice@example.test", b"Subject: x\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        let maildir = mail_root.join("example.test").join("alice").join("Maildir");
+        assert_eq!(files(&maildir), 0, "never in the inbox");
+        let junk = folder_messages(&maildir.join(".Junk"));
+        assert_eq!(junk.len(), 1);
+        let text = String::from_utf8(junk[0].clone()).unwrap();
+        assert!(
+            text.starts_with("X-Rmail-Sieve-Reject: go away  Bcc: x\r\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("Subject: x\r\n\r\nbody\r\n"));
+    }
+
+    #[test]
+    fn sieve_redirect_uses_srs_for_external_targets_only() {
+        let (root, mail_root) = root();
+        std::fs::create_dir(mail_root.join("local.test")).unwrap();
+        let sieve = scripts(
+            &root.path().join("sieve-srs"),
+            "alice@example.test",
+            "redirect \"outside@example.org\";\nredirect \"bob@local.test\";\n",
+        );
+        let spool_root = tempfile::tempdir().unwrap();
+        let spool =
+            crate::queue_spool::QueueSpool::create(spool_root.path().join("queue")).unwrap();
+        let forwarder = Arc::new(
+            crate::alias_forward::QueueForwarder::new(
+                spool.clone(),
+                crate::queue_spool::QueuePolicy::default(),
+            )
+            .unwrap(),
+        );
+        let srs = crate::mx::SrsRewriter::new(
+            crate::srs::Srs::new("secret-one-for-tests").unwrap(),
+            "mx.test",
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_sieve(sieve)
+            .with_alias_forwarder(forwarder)
+            .with_srs(Some(srs));
+        sink.set_sender(Some("sender@example.net"));
+        assert_eq!(
+            sink.deliver("alice@example.test", b"Subject: r\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        let jobs = spool.list(10).unwrap().jobs;
+        assert_eq!(jobs.len(), 2);
+        let sender_of = |target: &str| {
+            jobs.iter()
+                .find(|job| job.1.recipients[0].address == target)
+                .map(|job| job.1.sender.clone())
+                .unwrap()
+        };
+        let external = sender_of("outside@example.org");
+        assert!(
+            external.starts_with("SRS0=") && external.ends_with("@mx.test"),
+            "{external}"
+        );
+        assert_eq!(sender_of("bob@local.test"), "sender@example.net");
     }
 }

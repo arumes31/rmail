@@ -58,6 +58,9 @@ impl SubmitServices {
         recipients: &[String],
         message: &[u8],
     ) -> Result<(), Failure> {
+        if let Some(failure) = size_failure(recipients.len(), message.len()) {
+            return Err(failure);
+        }
         let mut sink = SubmitSink {
             services: self.clone(),
             runtime,
@@ -110,13 +113,87 @@ impl SubmitServices {
     }
 }
 
+/// Webmail and ActiveSync messages get the limits SMTP submission enforces in
+/// its session (`lmtp::Limits::default()`), so no path can send more.
+fn size_failure(recipients: usize, message_bytes: usize) -> Option<Failure> {
+    let limits = crate::lmtp::Limits::default();
+    if recipients > limits.max_recipients {
+        return Some(Failure::new(550, "5.5.3", "Too many recipients"));
+    }
+    if message_bytes > limits.max_message_bytes {
+        return Some(Failure::new(
+            552,
+            "5.3.4",
+            "Message size exceeds fixed maximum message size",
+        ));
+    }
+    None
+}
+
+/// Strict From (the legacy server default, independent of any policy row): exactly one
+/// `From:` that the account owns (its address or a send-as alias, `owns`),
+/// unless strict-from is disabled for it. `Ok(true)` when the message may get
+/// this server's DKIM signature for the From domain: an owned address, or a
+/// free From in the account's own domain; any other domain goes out unsigned.
+fn check_from(
+    account: &str,
+    any_sender: bool,
+    message: &[u8],
+    owns: impl FnOnce(&str) -> Result<bool, ()>,
+) -> Result<bool, Failure> {
+    // Clients may show the first From while DKIM signs the last.
+    if crate::dkim::from_count(message) > 1 {
+        return Err(Failure::new(550, "5.7.1", "Multiple From headers"));
+    }
+    let Some(from) = crate::dkim::from_address(message) else {
+        return Err(Failure::new(550, "5.7.1", "Missing From header"));
+    };
+    let owned = from.eq_ignore_ascii_case(account)
+        || owns(&from).map_err(|()| Failure::temporary("4.3.0", "Sender lookup unavailable"))?;
+    if owned {
+        return Ok(true);
+    }
+    if !any_sender {
+        return Err(Failure::new(
+            550,
+            "5.7.1",
+            "From header not owned by the authenticated user",
+        ));
+    }
+    let own_domain = account.rsplit_once('@').map(|(_, domain)| domain);
+    Ok(crate::dkim::from_domain(message)
+        .is_some_and(|domain| own_domain.is_some_and(|own| own.eq_ignore_ascii_case(&domain))))
+}
+
+/// Serializes the final limit check, publish and charge of every submission
+/// in this process, so parallel sessions cannot both take the last slot.
+// shortcut: process-wide; several rmail instances on one database would need a SQL check-and-charge.
+static LIMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Check, publish and charge as one step under `lock`. Nothing is charged
+/// when the check or the publish fails; the charge itself cannot refuse an
+/// already durable message.
+fn reserve_and_publish(
+    lock: &std::sync::Mutex<()>,
+    check: impl FnOnce() -> Option<Failure>,
+    publish: impl FnOnce() -> Result<(), Failure>,
+    charge: impl FnOnce(),
+) -> Result<(), Failure> {
+    let _held = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(failure) = check() {
+        return Err(failure);
+    }
+    publish()?;
+    charge();
+    Ok(())
+}
+
 struct Account {
     grant: Arc<SmtpAuthGrant>,
     address: String,
     any_sender: bool,
-    /// The imported sender policy is enabled: the `From:` header must also
-    /// belong to the account (Legacy strict-from).
-    check_header: bool,
 }
 
 pub struct SubmitSink {
@@ -170,12 +247,9 @@ impl SubmitSink {
         {
             Ok(Some(policy)) if policy.account().disabled() != Some(true) => {
                 let context = policy.account();
-                let any_sender = context.strict_from_disabled() == Some(true);
                 self.account = Some(Account {
                     address: context.address().to_owned(),
-                    check_header: !any_sender
-                        && policy.settings().is_some_and(|settings| settings.enabled()),
-                    any_sender,
+                    any_sender: context.strict_from_disabled() == Some(true),
                     grant,
                 });
                 AuthResult::Accepted
@@ -194,6 +268,50 @@ impl SubmitSink {
             .may_send_as(sender, &account.address)
             .map_err(|_| ())
     }
+
+    /// Box/domain day-limit verdict for `recipients` (no charge).
+    fn limit_failure(&self, recipients: usize) -> Option<Failure> {
+        use crate::smtp_auth::SubmissionLimitDecision as Decision;
+        let account = self.account.as_ref()?;
+        let verdict = self.runtime.block_on(
+            self.services
+                .auth
+                .submission_limit(&account.grant, recipients),
+        );
+        // the legacy server's wording for the box/domain day limits.
+        match verdict {
+            Ok(None | Some(Decision::Allowed)) => None,
+            Ok(Some(Decision::DeniedBox)) => Some(Failure::new(
+                554,
+                "5.7.1",
+                "Please contact your system administrator. This email account sent too many emails.",
+            )),
+            Ok(Some(Decision::DeniedDomain)) => Some(Failure::new(
+                554,
+                "5.7.1",
+                "Please contact your system administrator. This domain sent too many emails.",
+            )),
+            Err(_) => Some(Failure::new(
+                451,
+                "4.3.2",
+                "Sending limits service unavailable",
+            )),
+        }
+    }
+
+    /// Charge the day counters once the message is durably queued; the mail
+    /// is already accepted, so a failed charge is logged, not refused.
+    fn charge(&self, recipients: usize) {
+        if let Some(account) = self.account.as_ref()
+            && let Err(error) = self.runtime.block_on(
+                self.services
+                    .auth
+                    .charge_submission(&account.grant, recipients),
+            )
+        {
+            eprintln!("submission counter charge failed: {error:?}");
+        }
+    }
 }
 
 impl RecipientSink for SubmitSink {
@@ -207,25 +325,15 @@ impl RecipientSink for SubmitSink {
 
     fn authenticate(&mut self, login: &str, password: &[u8]) -> AuthResult {
         let throttle = self.services.throttle.clone();
-        let login_key = format!("login:{}", login.to_ascii_lowercase());
-        let ip_key = self.peer.map(|ip| format!("ip:{ip}"));
+        // Per (client, login), per client, and a higher per-account cap, so a
+        // stranger cannot lock the owner out.
+        let keys = crate::failure_throttle::LoginKeys::new(self.peer, login);
         let now = crate::failure_throttle::now_ms();
         // Throttled attempts get 454 without touching the password backend.
-        if throttle.reserve(&login_key, now).is_err() {
+        if throttle.reserve_login(&keys, now).is_err() {
             return AuthResult::Unavailable;
         }
-        if let Some(ip_key) = &ip_key
-            && throttle.reserve(ip_key, now).is_err()
-        {
-            throttle.release(&login_key);
-            return AuthResult::Unavailable;
-        }
-        let release = || {
-            throttle.release(&login_key);
-            if let Some(ip_key) = &ip_key {
-                throttle.release(ip_key);
-            }
-        };
+        let release = || throttle.release_login(&keys);
         let auth = &self.services.auth;
         let grant = match self
             .runtime
@@ -245,11 +353,7 @@ impl RecipientSink for SubmitSink {
                 return AuthResult::Unavailable;
             }
         };
-        // Success clears the account counter; the IP keeps earlier failures.
-        throttle.clear(&login_key);
-        if let Some(ip_key) = &ip_key {
-            throttle.release(ip_key);
-        }
+        throttle.succeed_login(&keys);
         self.bind(Arc::new(grant))
     }
 
@@ -296,32 +400,7 @@ impl RecipientSink for SubmitSink {
     }
 
     fn check_data(&mut self, recipients: &[String]) -> Option<Failure> {
-        use crate::smtp_auth::SubmissionLimitDecision as Decision;
-        let account = self.account.as_ref()?;
-        let verdict = self.runtime.block_on(
-            self.services
-                .auth
-                .submission_limit(&account.grant, recipients.len()),
-        );
-        // the legacy server's wording for the box/domain day limits.
-        match verdict {
-            Ok(None | Some(Decision::Allowed)) => None,
-            Ok(Some(Decision::DeniedBox)) => Some(Failure::new(
-                554,
-                "5.7.1",
-                "Please contact your system administrator. This email account sent too many emails.",
-            )),
-            Ok(Some(Decision::DeniedDomain)) => Some(Failure::new(
-                554,
-                "5.7.1",
-                "Please contact your system administrator. This domain sent too many emails.",
-            )),
-            Err(_) => Some(Failure::new(
-                451,
-                "4.3.2",
-                "Sending limits service unavailable",
-            )),
-        }
+        self.limit_failure(recipients.len())
     }
 
     fn rcpt(&mut self, _address: &str) -> RcptResult {
@@ -367,32 +446,18 @@ impl SubmitSink {
         // A user must not be able to route a colleague's copy into Junk.
         let stripped = crate::spam_policy::strip_spam_headers(message);
         let message = stripped.as_slice();
-        if let Some(account) = self.account.as_ref().filter(|account| account.check_header) {
-            // Only one From may exist: clients may show the first while the
-            // check below and DKIM look at the last.
-            if crate::dkim::from_count(message) > 1 {
-                return DeliveryResult::Failed(Failure::new(550, "5.7.1", "Multiple From headers"));
-            }
-            let Some(from) = crate::dkim::from_address(message) else {
-                return DeliveryResult::Failed(Failure::new(550, "5.7.1", "Missing From header"));
-            };
-            match self.sender_allowed(account, &from) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return DeliveryResult::Failed(Failure::new(
-                        550,
-                        "5.7.1",
-                        "From header not owned by the authenticated user",
-                    ));
-                }
-                Err(()) => {
-                    return DeliveryResult::Failed(Failure::temporary(
-                        "4.3.0",
-                        "Sender lookup unavailable",
-                    ));
-                }
-            }
-        }
+        let Some(account) = self.account.as_ref() else {
+            return DeliveryResult::Failed(Failure::new(530, "5.7.0", "Authentication required"));
+        };
+        let may_sign = match check_from(&account.address, account.any_sender, message, |from| {
+            self.services
+                .directory
+                .may_send_as(from, &account.address)
+                .map_err(|_| ())
+        }) {
+            Ok(may_sign) => may_sign,
+            Err(failure) => return DeliveryResult::Failed(failure),
+        };
         let mut targets: Vec<String> = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             let recipient = recipient.to_ascii_lowercase();
@@ -451,6 +516,7 @@ impl SubmitSink {
             .services
             .dkim
             .as_ref()
+            .filter(|_| may_sign)
             .map(|dkim| dkim.sign(message, now))
         {
             Some(Ok(Some(signed))) => Some(signed),
@@ -461,27 +527,24 @@ impl SubmitSink {
             _ => None,
         };
         let message = signed.as_deref().unwrap_or(message);
-        if self
-            .services
-            .queue
-            .publish(self.sender.as_deref(), &targets, message)
-            .is_err()
-        {
-            return DeliveryResult::Failed(Failure::temporary("4.3.0", "Queue unavailable"));
+        // The final limit check and the charge bracket the publish under one
+        // lock, so parallel sessions cannot overrun a day limit together.
+        let published = reserve_and_publish(
+            &LIMIT_LOCK,
+            || self.limit_failure(recipients.len()),
+            || {
+                self.services
+                    .queue
+                    .publish(self.sender.as_deref(), &targets, message)
+                    .map_err(|_| Failure::temporary("4.3.0", "Queue unavailable"))
+            },
+            || self.charge(recipients.len()),
+        );
+        if let Err(failure) = published {
+            return DeliveryResult::Failed(failure);
         }
         self.services.wake.notify_one();
         self.copy_to_sent(message);
-        // Charge only after the durable publish; the mail is already accepted,
-        // so a failed charge is logged instead of refusing it.
-        if let Some(account) = self.account.as_ref()
-            && let Err(error) = self.runtime.block_on(
-                self.services
-                    .auth
-                    .charge_submission(&account.grant, recipients.len()),
-            )
-        {
-            eprintln!("submission counter charge failed: {error:?}");
-        }
         DeliveryResult::Delivered
     }
 }
@@ -603,5 +666,145 @@ mod tests {
             b64(b"admin\0user@example.test\0secret")
         );
         assert!(text(s.feed(other.as_bytes())).starts_with("535 "));
+    }
+
+    #[test]
+    fn strict_from_needs_one_owned_from_and_dkim_only_for_owned_domains() {
+        use super::check_from;
+        let alias = |from: &str| Ok(from == "sales@example.test");
+        let status = |result: Result<bool, Failure>| result.unwrap_err().text;
+        // Own address and a send-as alias are signed.
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                false,
+                b"From: Alice <Alice@Example.TEST>\r\n\r\nx",
+                alias
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                false,
+                b"From: sales@example.test\r\n\r\nx",
+                alias
+            ),
+            Ok(true)
+        );
+        // Strict From always applies, policy row or not.
+        assert_eq!(
+            status(check_from(
+                "alice@example.test",
+                false,
+                b"From: ceo@bank.example\r\n\r\nx",
+                alias
+            )),
+            "From header not owned by the authenticated user"
+        );
+        assert_eq!(
+            status(check_from(
+                "alice@example.test",
+                true,
+                b"Subject: s\r\n\r\nx",
+                alias
+            )),
+            "Missing From header"
+        );
+        assert_eq!(
+            status(check_from(
+                "alice@example.test",
+                true,
+                b"From: alice@example.test\r\nFrom: ceo@bank.example\r\n\r\nx",
+                alias
+            )),
+            "Multiple From headers"
+        );
+        // Strict-from disabled: any From is accepted, but only the account's
+        // own domain gets our signature; a foreign domain goes out unsigned.
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                true,
+                b"From: ceo@bank.example\r\n\r\nx",
+                alias
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                true,
+                b"From: team@example.test\r\n\r\nx",
+                alias
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                false,
+                b"From: x@y.example\r\n\r\nx",
+                |_| Err(())
+            ),
+            Err(Failure::temporary("4.3.0", "Sender lookup unavailable"))
+        );
+    }
+
+    #[test]
+    fn webmail_and_activesync_get_the_smtp_session_limits() {
+        let limits = crate::lmtp::Limits::default();
+        assert_eq!(
+            super::size_failure(limits.max_recipients, limits.max_message_bytes),
+            None
+        );
+        assert_eq!(
+            super::size_failure(limits.max_recipients + 1, 10).map(|f| f.status),
+            Some("5.5.3".to_owned())
+        );
+        assert_eq!(
+            super::size_failure(1, limits.max_message_bytes + 1).map(|f| f.code),
+            Some(552)
+        );
+    }
+
+    #[test]
+    fn parallel_submissions_cannot_overrun_the_day_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let lock = std::sync::Mutex::new(());
+        let charged = AtomicUsize::new(0);
+        let published = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let _ = super::reserve_and_publish(
+                        &lock,
+                        || {
+                            (charged.load(Ordering::SeqCst) >= 3)
+                                .then(|| Failure::new(554, "5.7.1", "limit"))
+                        },
+                        || {
+                            // Widen the race window between check and charge.
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            published.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                        || {
+                            charged.fetch_add(1, Ordering::SeqCst);
+                        },
+                    );
+                });
+            }
+        });
+        assert_eq!(published.load(Ordering::SeqCst), 3);
+        assert_eq!(charged.load(Ordering::SeqCst), 3);
+        // A failed publish charges nothing.
+        let failed = super::reserve_and_publish(
+            &lock,
+            || None,
+            || Err(Failure::temporary("4.3.0", "Queue unavailable")),
+            || panic!("charged without a queued message"),
+        );
+        assert!(failed.is_err());
     }
 }

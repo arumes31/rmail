@@ -481,6 +481,12 @@ async fn serve() -> Result<(), String> {
             .map_err(|_| "cannot open the quarantine store")?,
         );
         services.spawn(trace_writer.run(stop.subscribe()));
+        // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
+        rmail::secret_box::configured().map_err(|_| "RMAIL_SECRET_KEY_FILE is unusable")?;
+        services.spawn(rmail::mailbox_admin::purge_deleted_mail_loop(
+            layout.mail.clone(),
+            stop.subscribe(),
+        ));
         services.spawn(rmail::quarantine_store::expire_loop(
             quarantine_store.clone(),
             stop.subscribe(),
@@ -522,7 +528,7 @@ async fn serve() -> Result<(), String> {
             rmail::http_guard::GuardState::new(
                 config.http_trusted_proxies.clone(),
                 8,
-                rmail::http_rate_limit::RateLimitPolicy::default(),
+                rmail::http_rate_limit::RateLimitPolicy::interactive(),
                 "user",
             )
             .map_err(|_| "invalid user rate limit configuration")?,
@@ -569,7 +575,6 @@ async fn serve() -> Result<(), String> {
             users.authenticator().clone(),
             auth_throttle.clone(),
         ));
-        router = router.merge(dav.router());
         // ActiveSync for phones (mail), with the mailbox password.
         let activesync = std::sync::Arc::new(
             rmail::activesync::ActiveSync::new(
@@ -581,15 +586,33 @@ async fn serve() -> Result<(), String> {
             )
             .with_dav_root(layout.root.join("dav")),
         );
-        router = router.merge(activesync.clone().router());
+        // DAV and ActiveSync take Basic credentials on every request: rate-limit
+        // them per client IP, and the guard's client address feeds the
+        // per-client login throttle.
+        let dav_guard = std::sync::Arc::new(
+            rmail::http_guard::GuardState::new(
+                config.http_trusted_proxies.clone(),
+                8,
+                rmail::http_rate_limit::RateLimitPolicy::interactive(),
+                "dav",
+            )
+            .map_err(|_| "invalid DAV rate limit configuration")?,
+        );
+        router = router.merge(rmail::admin_api::with_guard(
+            dav.router().merge(activesync.clone().router()),
+            dav_guard,
+        ));
         let pim = std::sync::Arc::new(rmail::pim::PimState::new(
             users.clone(),
             layout.root.join("dav"),
         ));
         let user_router = users
+            .clone()
             .router()
             .merge(webmail.clone().router())
             .merge(pim.router());
+        // Sessions of disabled, deleted or re-keyed mailboxes end within a minute.
+        let user_router = users.clone().with_session_check(user_router);
         router = router.merge(rmail::admin_api::with_guard(user_router, user_guard));
         let acme = match config.acme.clone() {
             Some(acme) => {
@@ -691,9 +714,11 @@ async fn serve() -> Result<(), String> {
                 authorizers.push(authorizer);
             }
             // API tokens created in the admin center (permissions -> API tokens).
-            let api_tokens = rmail::admin_users::ApiTokens::new(pool.clone());
+            // Creating/deleting tokens and admins needs an admin session.
+            let api_tokens = rmail::admin_users::ApiTokens::new(pool.clone(), store.clone());
             services.spawn(api_tokens.clone().refresh_loop(stop.subscribe()));
             authorizers.push(api_tokens.clone());
+            let admin_sessions = store.clone();
             let session_router = std::sync::Arc::new(rmail::admin_session::SessionWebState::new(
                 store,
                 admin_lookup,
@@ -817,15 +842,24 @@ async fn serve() -> Result<(), String> {
                 .router(),
             );
             let admin_router = admin_router.merge(
-                std::sync::Arc::new(rmail::mailbox_admin::MailboxAdminState::new(
-                    pool.clone(),
-                    dkim_authorizer.clone(),
-                    layout.mail.clone(),
-                    home_delivery
-                        .as_ref()
-                        .map(|home| home.roots.clone())
-                        .unwrap_or_default(),
-                ))
+                std::sync::Arc::new(
+                    rmail::mailbox_admin::MailboxAdminState::new(
+                        pool.clone(),
+                        dkim_authorizer.clone(),
+                        layout.mail.clone(),
+                        home_delivery
+                            .as_ref()
+                            .map(|home| home.roots.clone())
+                            .unwrap_or_default(),
+                    )
+                    // Deleting a mailbox also removes its calendars, contacts, shares,
+                    // filters and quarantine entries.
+                    .with_cleanup(
+                        Some(layout.root.join("dav")),
+                        std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from),
+                        Some(quarantine_store.clone()),
+                    ),
+                )
                 .router(),
             );
             let admin_router = match std::env::var_os("DKIM_KEY_DIR") {
@@ -843,7 +877,7 @@ async fn serve() -> Result<(), String> {
                 rmail::http_guard::GuardState::new(
                     config.http_trusted_proxies.clone(),
                     8,
-                    rmail::http_rate_limit::RateLimitPolicy::default(),
+                    rmail::http_rate_limit::RateLimitPolicy::interactive(),
                     "admin",
                 )
                 .map_err(|_| "invalid admin rate limit configuration")?,
@@ -865,10 +899,13 @@ async fn serve() -> Result<(), String> {
                 .router(),
             );
             let admin_router = admin_router.merge(
-                std::sync::Arc::new(rmail::admin_users::AdminAccountsState::new(
-                    pool.clone(),
-                    gate_authorizer.clone(),
-                ))
+                std::sync::Arc::new(
+                    rmail::admin_users::AdminAccountsState::new(
+                        pool.clone(),
+                        gate_authorizer.clone(),
+                    )
+                    .with_session_gate(admin_sessions, api_tokens.clone()),
+                )
                 .router(),
             );
             let admin_router = admin_router.merge(
@@ -925,12 +962,19 @@ async fn serve() -> Result<(), String> {
                     ))
                     .router(),
                 );
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::admin_audit::AuditAdminState::new(
+                    pool.clone(),
+                    gate_authorizer.clone(),
+                ))
+                .router(),
+            );
             let admin_router = rmail::admin_api::with_auth(admin_router, gate_authorizer);
             router = router.merge(rmail::admin_api::with_guard(admin_router, guard));
         }
         services.spawn(rmail::tls_server::serve_tls_source_published(
             listener,
-            router,
+            rmail::rmail_http::with_security_headers(router, true),
             source,
             reload_interval,
             initial,
@@ -1022,6 +1066,9 @@ async fn serve() -> Result<(), String> {
                 std::env::var_os("SIEVE_STORE_DIR").and_then(|dir| {
                     rmail::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
                 }),
+                // Same per-IP blocking as IMAP/POP3, same account throttle as SMTP AUTH.
+                Some(login_audit.clone()),
+                Some(auth_throttle.clone()),
             ));
         }
         let quota_store = std::env::var_os("QUOTA_STORE_DIR").map(std::path::PathBuf::from);
@@ -1112,7 +1159,11 @@ async fn serve() -> Result<(), String> {
                         sieve_store.clone(),
                         home.clone(),
                     )?
-                    .with_sender_lists(sender_lists.clone()),
+                    .with_sender_lists(sender_lists.clone())
+                    .with_srs(rmail::mx::SrsRewriter::from_lookup(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    )?),
                 ),
             })
         } else {
@@ -1291,8 +1342,11 @@ async fn serve() -> Result<(), String> {
         );
         axum::serve(
             listener,
-            rmail::http_router(pool.clone(), http_settings.clone())
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            rmail::rmail_http::with_security_headers(
+                rmail::http_router(pool.clone(), http_settings.clone()),
+                false,
+            )
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .with_graceful_shutdown(shutdown_signal())
         .await

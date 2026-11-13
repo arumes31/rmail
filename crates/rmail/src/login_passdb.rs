@@ -172,20 +172,25 @@ pub fn evaluate_row(
     if password.len() > max_password_bytes {
         return Ok(LoginCheck::Rejected);
     }
+    // Every miss below still pays one full verify (no timing oracle).
+    let miss = || {
+        crate::admin_session::verify_dummy(password);
+        Ok(LoginCheck::Rejected)
+    };
     if row.oversized || row.username.is_empty() {
-        return Ok(LoginCheck::Rejected);
+        return miss();
     }
     let Some(hash) = row.password.as_deref().filter(|hash| !hash.is_empty()) else {
-        return Ok(LoginCheck::Rejected);
+        return miss();
     };
     if hash.len() > MAX_HASH_BYTES {
-        return Ok(LoginCheck::Rejected);
+        return miss();
     }
     let prepared = match prepare_sha512(hash, max_rounds_total) {
         Ok(prepared) => prepared,
         // Unsupported or malformed schemes are rejected, never guessed at.
         Err(PasswordError::Unsupported | PasswordError::Malformed) => {
-            return Ok(LoginCheck::Rejected);
+            return miss();
         }
         Err(PasswordError::CostExceeded) => return Err(PassdbError::LimitExceeded),
     };
@@ -266,6 +271,12 @@ pub async fn authenticate(
     .map_err(|_| PassdbError::Timeout)?
     .map_err(|_| PassdbError::Unavailable)?;
     let Some(row) = row else {
+        // Unknown and disabled users (absent from the view) cost a full
+        // verify, like a wrong password.
+        let password = Zeroizing::new(password.to_vec());
+        tokio::task::spawn_blocking(move || crate::admin_session::verify_dummy(&password))
+            .await
+            .map_err(|_| PassdbError::Unavailable)?;
         return Ok(LoginCheck::Rejected);
     };
     let observed = PassdbRow {

@@ -184,6 +184,8 @@ pub struct SmtpClient {
     pool_policy: PoolPolicy,
     /// Relay routes ("smarthosts"), shared with the admin API.
     routes: Arc<std::sync::RwLock<crate::smtp_routes::SmtpRoutes>>,
+    /// MTA-STS policies of recipient domains (RFC 8461); `None` disables it.
+    mta_sts: Option<Arc<crate::mta_sts::MtaSts>>,
 }
 
 impl std::fmt::Debug for SmtpClient {
@@ -194,6 +196,7 @@ impl std::fmt::Debug for SmtpClient {
             .field("tls", &self.tls.is_some())
             .field("limits", &self.limits)
             .field("pooled", &self.pool.is_some())
+            .field("mta_sts", &self.mta_sts.is_some())
             .finish()
     }
 }
@@ -221,7 +224,14 @@ impl SmtpClient {
             pool: None,
             pool_policy: PoolPolicy::default(),
             routes: Arc::default(),
+            mta_sts: None,
         })
+    }
+
+    /// Apply recipient domains' MTA-STS policies to direct (non-relay) delivery.
+    pub fn with_mta_sts(mut self, mta_sts: Arc<crate::mta_sts::MtaSts>) -> Self {
+        self.mta_sts = Some(mta_sts);
+        self
     }
 
     /// Use `routes` (edited by the admin API) to pick relay hosts.
@@ -855,12 +865,59 @@ pub async fn deliver_job(
             ),
             None => None,
         };
-        let (target, port, auth) = match (&route, &relay) {
+        let (mut target, port, auth) = match (&route, &relay) {
             (Some(route), Some(relay)) => (relay, route.port(), route.auth()),
             _ => (domain, client.limits.port, None),
         };
-        // Credentials only ever travel encrypted.
-        let tls = if auth.is_some() {
+        // MTA-STS applies to the recipient domain's own MX hosts, not relays.
+        let sts = match (&route, &client.mta_sts) {
+            (None, Some(mta_sts)) => mta_sts.policy(&domain.domain).await,
+            _ => None,
+        };
+        let enforced;
+        let mut enforce = false;
+        if let Some(policy) = &sts {
+            let allowed: Vec<_> = domain
+                .targets
+                .iter()
+                .filter(|candidate| policy.allows(&candidate.host))
+                .cloned()
+                .collect();
+            match policy.mode {
+                crate::mta_sts::Mode::Enforce => {
+                    enforce = true;
+                    if domain.failure.is_none() && allowed.is_empty() {
+                        let recipients: Vec<String> = job
+                            .recipients
+                            .iter()
+                            .filter(|recipient| domain_of(&recipient.address) == domain.domain)
+                            .map(|recipient| recipient.address.clone())
+                            .collect();
+                        statuses.extend(self::statuses(
+                            &recipients,
+                            RecipientOutcome::Deferred,
+                            "4.7.5 no MX host matches the MTA-STS policy",
+                        ));
+                        continue;
+                    }
+                    enforced = DomainPlan {
+                        targets: allowed,
+                        ..domain.clone()
+                    };
+                    target = &enforced;
+                }
+                crate::mta_sts::Mode::Testing if allowed.len() != domain.targets.len() => {
+                    eprintln!(
+                        "mta-sts: {} (testing mode) has MX hosts outside its policy",
+                        domain.domain
+                    );
+                }
+                _ => {}
+            }
+        }
+        // Credentials only ever travel encrypted; an enforced MTA-STS policy
+        // needs certificate-verified TLS and never falls back to cleartext.
+        let tls = if auth.is_some() || enforce {
             TlsPolicy::Required
         } else {
             plan.tls
@@ -873,7 +930,7 @@ pub async fn deliver_job(
                 .iter()
                 .filter(|recipient| {
                     domain_of(&recipient.address) == domain.domain
-                        && recipient.cleartext_fallback_allowed() == fallback
+                        && (recipient.cleartext_fallback_allowed() && !enforce) == fallback
                 })
                 .map(|recipient| recipient.address.clone())
                 .collect();
@@ -1487,6 +1544,99 @@ mod tests {
             )
             .await;
         assert_eq!(no_targets.statuses[0].outcome, RecipientOutcome::Deferred);
+    }
+
+    #[tokio::test]
+    async fn mta_sts_enforce_requires_tls_to_a_policy_mx_and_testing_only_logs() {
+        use crate::mta_sts::{MtaSts, tests::FakeSource};
+        let resolver = FakeResolver::default()
+            .mx("example.test", &[(10, "mx.example.test")])
+            .a("mx.example.test", &["127.0.0.1"]);
+        let job = QueueJob::new(
+            "job",
+            "sender@example.org",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            b"Subject: x
+
+body
+"
+            .to_vec(),
+            0,
+            QueuePolicy::default(),
+        )
+        .unwrap();
+        let limits = OutboundLimits {
+            allow_local_targets: true,
+            ..OutboundLimits::default()
+        };
+        let with_policy = |port: u16, mode: &str, mx: &str| {
+            let body = format!(
+                "version: STSv1
+mode: {mode}
+mx: {mx}
+max_age: 600
+"
+            );
+            client(port).with_mta_sts(Arc::new(MtaSts::new(FakeSource::new(
+                Some("1"),
+                Some(body.as_str()),
+            ))))
+        };
+
+        // Enforce, matching MX, but no STARTTLS offered: deferred, never cleartext.
+        let server = spawn_server(vec!["alice@example.test".into()], 250, false, 1);
+        let client_ = with_policy(server.address.port(), "enforce", "*.example.test");
+        let statuses =
+            deliver_job(&client_, &resolver, &job, limits, TlsPolicy::Opportunistic).await;
+        assert_eq!(
+            statuses[0].outcome,
+            RecipientOutcome::Deferred,
+            "{statuses:?}"
+        );
+
+        // Even a recipient whose TLS retries are used up gets no cleartext fallback.
+        let mut exhausted = job.clone();
+        exhausted.recipients[0].tls_failures =
+            crate::queue_spool::TLS_RETRY_DELAYS_SECS.len() as u32;
+        let server = spawn_server(vec!["alice@example.test".into()], 250, false, 1);
+        let client_ = with_policy(server.address.port(), "enforce", "mx.example.test");
+        let statuses = deliver_job(
+            &client_,
+            &resolver,
+            &exhausted,
+            limits,
+            TlsPolicy::Opportunistic,
+        )
+        .await;
+        assert_eq!(
+            statuses[0].outcome,
+            RecipientOutcome::Deferred,
+            "{statuses:?}"
+        );
+
+        // Enforce with no matching MX: deferred without connecting anywhere.
+        let client_ = with_policy(1, "enforce", "mx.other.test");
+        let statuses =
+            deliver_job(&client_, &resolver, &job, limits, TlsPolicy::Opportunistic).await;
+        assert_eq!(statuses[0].outcome, RecipientOutcome::Deferred);
+        assert!(
+            statuses[0]
+                .status
+                .as_deref()
+                .is_some_and(|status| status.contains("MTA-STS")),
+            "{statuses:?}"
+        );
+
+        // Testing mode only logs: the configured (opportunistic) delivery goes on.
+        let server = spawn_server(vec!["alice@example.test".into()], 250, false, 1);
+        let client_ = with_policy(server.address.port(), "testing", "mx.other.test");
+        let statuses =
+            deliver_job(&client_, &resolver, &job, limits, TlsPolicy::Opportunistic).await;
+        assert_eq!(
+            statuses[0].outcome,
+            RecipientOutcome::Delivered,
+            "{statuses:?}"
+        );
     }
 
     #[tokio::test]

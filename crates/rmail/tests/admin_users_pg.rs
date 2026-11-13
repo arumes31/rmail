@@ -6,7 +6,8 @@
 use std::time::Duration;
 
 use rmail::admin_session::{
-    AdminUserLookup, SessionError, SessionLimits, SessionStore, verify_admin,
+    AdminUserLookup, Role, SessionAuthorizer, SessionError, SessionLimits, SessionStore,
+    verify_admin,
 };
 use rmail::admin_users::{PgAdminUsers, hash_password};
 use rmail::login_passdb::{LoginCheck, PassdbPolicy, authenticate};
@@ -245,12 +246,42 @@ async fn admin_users_postgres_contract() {
 
     // Admin accounts from the admin center (migration 32).
     let app = pool("RMAIL_TEST_APP_URL").await;
-    let router = std::sync::Arc::new(rmail::admin_users::AdminAccountsState::new(
+    // Managing admins needs a real admin session (not a machine token).
+    let sessions = std::sync::Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
+    let (token, _, _) = sessions
+        .login(
+            &lookup,
+            "mbox",
+            b"separate admin secret",
+            rmail::failure_throttle::now_ms(),
+            None,
+        )
+        .await
+        .expect("an enabled admin signs in");
+    let tokens = rmail::admin_users::ApiTokens::new(app.clone(), sessions.clone());
+    let router = std::sync::Arc::new(
+        rmail::admin_users::AdminAccountsState::new(
+            app.clone(),
+            std::sync::Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin)),
+        )
+        .with_session_gate(sessions.clone(), tokens),
+    )
+    .router();
+    let machine = std::sync::Arc::new(rmail::admin_users::AdminAccountsState::new(
         app.clone(),
         std::sync::Arc::new(rmail::admin_auth::StaticToken::new(API_TOKEN).unwrap()),
     ))
     .router();
-    let (status, list) = api(&router, "GET", "/api/v1/admin/admins", None).await;
+    let (status, _) = api(
+        &machine,
+        API_TOKEN,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"token-made","password":"token made password"}"#),
+    )
+    .await;
+    assert_eq!(status, 403, "a machine token cannot create admins");
+    let (status, list) = api(&router, &token, "GET", "/api/v1/admin/admins", None).await;
     assert_eq!(status, 200);
     assert!(
         list["admins"]
@@ -261,6 +292,7 @@ async fn admin_users_postgres_contract() {
     );
     let (status, _) = api(
         &router,
+        &token,
         "POST",
         "/api/v1/admin/admins",
         Some(r#"{"username":"Second-Admin","password":"second admin password"}"#),
@@ -269,6 +301,7 @@ async fn admin_users_postgres_contract() {
     assert_eq!(status, 201);
     let (status, _) = api(
         &router,
+        &token,
         "POST",
         "/api/v1/admin/admins",
         Some(r#"{"username":"short","password":"short"}"#),
@@ -282,20 +315,28 @@ async fn admin_users_postgres_contract() {
     // Disable everyone but one; the last enabled admin stays.
     for user in [ADMIN, "mbox"] {
         let body = format!(r#"{{"username":"{user}","disabled":true}}"#);
-        let (status, _) = api(&router, "POST", "/api/v1/admin/admins", Some(&body)).await;
+        let (status, _) = api(&router, &token, "POST", "/api/v1/admin/admins", Some(&body)).await;
         assert_eq!(status, 200);
     }
     let (status, _) = api(
         &router,
+        &token,
         "POST",
         "/api/v1/admin/admins",
         Some(r#"{"username":"second-admin","disabled":true}"#),
     )
     .await;
     assert_eq!(status, 409);
-    let (status, _) = api(&router, "DELETE", "/api/v1/admin/admins/second-admin", None).await;
+    let (status, _) = api(
+        &router,
+        &token,
+        "DELETE",
+        "/api/v1/admin/admins/second-admin",
+        None,
+    )
+    .await;
     assert_eq!(status, 409);
-    let (status, _) = api(&router, "DELETE", "/api/v1/admin/admins/mbox", None).await;
+    let (status, _) = api(&router, &token, "DELETE", "/api/v1/admin/admins/mbox", None).await;
     assert_eq!(status, 204);
 }
 
@@ -303,6 +344,7 @@ const API_TOKEN: &str = "admin-accounts-contract-token-0123456789";
 
 async fn api(
     router: &axum::Router,
+    token: &str,
     method: &str,
     uri: &str,
     body: Option<&str>,
@@ -311,7 +353,7 @@ async fn api(
     let request = axum::http::Request::builder()
         .method(method)
         .uri(uri)
-        .header("authorization", format!("Bearer {API_TOKEN}"))
+        .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(body.map_or_else(axum::body::Body::empty, |b| {
             axum::body::Body::from(b.to_owned())

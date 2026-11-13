@@ -10,7 +10,8 @@
 //! An empty `domain` is the default route for every other domain; without
 //! one, the first route is the default (the legacy server behavior). A route with a
 //! username signs in after STARTTLS. Leaving the password out on PUT keeps
-//! the stored one for the same host and username.
+//! the stored one for the same host and username. Passwords are stored
+//! sealed with [`crate::secret_box`] when `RMAIL_SECRET_KEY_FILE` is set.
 
 use std::sync::{Arc, RwLock};
 
@@ -27,6 +28,8 @@ use crate::admin_auth::AdminAuthorizer;
 use crate::smtp_routes::{SmtpAuth, SmtpRoute, SmtpRoutes};
 
 const KEY: &str = "smtp-routes";
+/// Associated data for sealed relay passwords.
+const SECRET_CONTEXT: &str = "relay-password";
 
 pub type SharedRoutes = Arc<RwLock<SmtpRoutes>>;
 
@@ -63,10 +66,12 @@ fn build(stored: &[StoredRoute]) -> Result<SmtpRoutes, String> {
             .and_then(|route| route.with_port(entry.port))
             .map_err(|error| error.to_string())?;
         if !entry.username.is_empty() {
-            route.auth = Some(SmtpAuth::new(
-                entry.username.clone(),
-                entry.password.clone().unwrap_or_default(),
-            ));
+            let password = crate::secret_box::open(
+                SECRET_CONTEXT,
+                entry.password.as_deref().unwrap_or_default(),
+            )
+            .map_err(|_| "a stored relay password cannot be decrypted".to_owned())?;
+            route.auth = Some(SmtpAuth::new(entry.username.clone(), password));
         }
         route.set_disabled(entry.disabled);
         routes.add_route(route).map_err(|error| error.to_string())?;
@@ -156,6 +161,7 @@ async fn show(State(state): State<Arc<RelayAdmin>>, headers: HeaderMap) -> Respo
 async fn update(
     State(state): State<Arc<RelayAdmin>>,
     headers: HeaderMap,
+    client: Option<axum::Extension<crate::http_guard::ClientAddr>>,
     Json(mut request): Json<Stored>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -172,11 +178,31 @@ async fn update(
         if route.username.is_empty() {
             route.password = None;
         } else if route.password.as_deref().is_none_or(str::is_empty) {
-            route.password = old
+            // Kept password: re-seal so legacy plaintext gets encrypted too.
+            let kept = old
                 .routes
                 .iter()
                 .find(|o| o.host.eq_ignore_ascii_case(&route.host) && o.username == route.username)
-                .and_then(|o| o.password.clone());
+                .and_then(|o| o.password.as_deref())
+                .map(|stored| crate::secret_box::open(SECRET_CONTEXT, stored));
+            route.password = match kept {
+                Some(Ok(plain)) => Some(plain),
+                Some(Err(_)) => {
+                    return reply(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "a stored relay password cannot be decrypted",
+                    );
+                }
+                None => None,
+            };
+        }
+        if let Some(plain) = route.password.take() {
+            match crate::secret_box::seal(SECRET_CONTEXT, &plain) {
+                Ok(sealed) => route.password = Some(sealed),
+                Err(_) => {
+                    return reply(StatusCode::SERVICE_UNAVAILABLE, "secret key unavailable");
+                }
+            }
         }
     }
     let routes = match build(&request.routes) {
@@ -202,6 +228,16 @@ async fn update(
     if let Ok(mut current) = state.shared.write() {
         *current = routes;
     }
+    let hosts: Vec<&str> = request.routes.iter().map(|r| r.host.as_str()).collect();
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip),
+        "relay.update",
+        "",
+        json!({ "routes": request.routes.len(), "hosts": hosts }),
+    )
+    .await;
     StatusCode::NO_CONTENT.into_response()
 }
 

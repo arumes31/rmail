@@ -169,22 +169,20 @@ async fn retry(
         return unauthorized();
     }
     let now = unix_now();
-    let mut job = match state.spool.load(&id) {
-        Ok(job) => job,
-        Err(QueueError::Io) => return error_response(QueueWebError::NotFound),
-        Err(error) => return error_response(error.into()),
-    };
-    if !matches!(
-        job.state(now, state.policy),
-        QueueState::Pending | QueueState::Deferred
-    ) {
-        return error_response(QueueWebError::Terminal);
+    let policy = state.policy;
+    // Only `next_attempt_at` changes, on a fresh copy under the spool's write
+    // lock, so outcomes the worker saved meanwhile are kept.
+    match state.spool.reschedule(&id, now, |job| {
+        matches!(
+            job.state(now, policy),
+            QueueState::Pending | QueueState::Deferred
+        )
+    }) {
+        Ok(Some(job)) => Json(job_json(&job, now, policy)).into_response(),
+        Ok(None) => error_response(QueueWebError::Terminal),
+        Err(QueueError::Io) => error_response(QueueWebError::NotFound),
+        Err(error) => error_response(error.into()),
     }
-    job.next_attempt_at = now;
-    if let Err(error) = state.spool.save(&job) {
-        return error_response(error.into());
-    }
-    Json(job_json(&job, now, state.policy)).into_response()
 }
 
 /// Make every waiting (pending or deferred) job due now.
@@ -206,10 +204,15 @@ async fn retry_all(State(state): State<Arc<QueueWebState>>, headers: HeaderMap) 
         Err(error) => return error_response(error.into()),
     };
     let mut retried = 0usize;
-    for (_, mut job) in listing.jobs {
-        job.next_attempt_at = now;
-        // A job delivered or removed meanwhile is simply skipped.
-        if state.spool.save(&job).is_ok() {
+    for (_, job) in listing.jobs {
+        // A job delivered, removed or already due meanwhile is simply skipped.
+        let rescheduled = state.spool.reschedule(&job.id, now, |fresh| {
+            matches!(
+                fresh.state(now, policy),
+                QueueState::Pending | QueueState::Deferred
+            ) && fresh.next_attempt_at > now
+        });
+        if matches!(rescheduled, Ok(Some(_))) {
             retried += 1;
         }
     }

@@ -32,9 +32,17 @@ use crate::smtp_auth::{SmtpAuthGrant, SmtpAuthenticator};
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 const MAX_SESSIONS: usize = 4096;
 
+/// How long a successful re-check of a session's grant is trusted.
+const REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Signed-in user: mailbox address, the grant that proved it (webmail sends
-/// with it; it is re-validated on every use), and expiry.
-type UserSession = (String, Option<Arc<SmtpAuthGrant>>, Instant);
+/// with it; [`session_check`] re-validates it), expiry and last check.
+struct UserSession {
+    address: String,
+    grant: Option<Arc<SmtpAuthGrant>>,
+    expiry: Instant,
+    checked: Instant,
+}
 
 /// Bounded in-memory sessions: token hash -> session.
 #[derive(Default)]
@@ -52,18 +60,63 @@ impl Sessions {
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let mut map = self.map.lock().ok()?;
         let now = Instant::now();
-        map.retain(|_, (_, _, expiry)| *expiry > now);
+        map.retain(|_, session| session.expiry > now);
         if map.len() >= MAX_SESSIONS {
             return None;
         }
-        map.insert(hash(&token), (address.to_owned(), grant, now + SESSION_TTL));
+        map.insert(
+            hash(&token),
+            UserSession {
+                address: address.to_owned(),
+                grant,
+                expiry: now + SESSION_TTL,
+                checked: now,
+            },
+        );
         Some(token)
     }
 
     fn get(&self, token: &str) -> Option<(String, Option<Arc<SmtpAuthGrant>>)> {
         let map = self.map.lock().ok()?;
-        let (address, grant, expiry) = map.get(&hash(token))?;
-        (*expiry > Instant::now()).then(|| (address.clone(), grant.clone()))
+        let session = map.get(&hash(token))?;
+        (session.expiry > Instant::now()).then(|| (session.address.clone(), session.grant.clone()))
+    }
+
+    /// The grant of a live session whose last check is older than
+    /// [`REVALIDATE_INTERVAL`].
+    fn due(&self, token: &str, now: Instant) -> Option<Arc<SmtpAuthGrant>> {
+        let map = self.map.lock().ok()?;
+        let session = map.get(&hash(token))?;
+        if session.expiry <= now || now.duration_since(session.checked) < REVALIDATE_INTERVAL {
+            return None;
+        }
+        session.grant.clone()
+    }
+
+    fn mark_checked(&self, token: &str, now: Instant) {
+        if let Ok(mut map) = self.map.lock()
+            && let Some(session) = map.get_mut(&hash(token))
+        {
+            session.checked = now;
+        }
+    }
+
+    /// Give `token`'s session a fresh grant (after a password change).
+    fn replace_grant(&self, token: &str, grant: Arc<SmtpAuthGrant>) {
+        if let Ok(mut map) = self.map.lock()
+            && let Some(session) = map.get_mut(&hash(token))
+        {
+            session.grant = Some(grant);
+            session.checked = Instant::now();
+        }
+    }
+
+    /// End every session of `address` except `keep`'s.
+    fn revoke_others(&self, address: &str, keep: Option<&str>) {
+        let keep = keep.map(hash);
+        if let Ok(mut map) = self.map.lock() {
+            map.retain(|key, session| Some(*key) == keep || session.address != address);
+        }
     }
 
     fn revoke(&self, token: &str) {
@@ -134,6 +187,53 @@ impl UserQuarantineState {
     pub fn authenticator(&self) -> &SmtpAuthenticator {
         &self.auth
     }
+
+    /// The login-failure throttle shared with SMTP AUTH.
+    pub(crate) fn throttle(&self) -> &crate::failure_throttle::FailureThrottle {
+        &self.throttle
+    }
+
+    /// After the signed-in user changed its password: every other session of
+    /// the address ends, and this one keeps working with `grant` (the proof
+    /// for the new password) when there is one.
+    pub(crate) fn password_changed(&self, headers: &HeaderMap, grant: Option<SmtpAuthGrant>) {
+        let Some(token) = bearer(headers) else {
+            return;
+        };
+        let Some((address, _)) = self.sessions.get(token) else {
+            return;
+        };
+        self.sessions.revoke_others(&address, Some(token));
+        if let Some(grant) = grant {
+            self.sessions.replace_grant(token, Arc::new(grant));
+        }
+    }
+
+    /// Wrap every router that reads these sessions (quarantine, webmail,
+    /// PIM) so disabled, deleted or re-keyed mailboxes lose their sessions.
+    pub fn with_session_check(self: Arc<Self>, router: Router) -> Router {
+        router.layer(axum::middleware::from_fn_with_state(self, session_check))
+    }
+}
+
+/// Re-check a session's grant against the auth store at most every
+/// [`REVALIDATE_INTERVAL`]; an invalid grant ends the session before the
+/// handler sees it. An unavailable store keeps it (retried next request).
+async fn session_check(
+    State(state): State<Arc<UserQuarantineState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(token) = bearer(request.headers()).map(str::to_owned)
+        && let Some(grant) = state.sessions.due(&token, Instant::now())
+    {
+        match state.auth.revalidate(&grant).await {
+            Ok(true) => state.sessions.mark_checked(&token, Instant::now()),
+            Ok(false) => state.sessions.revoke(&token),
+            Err(_) => {}
+        }
+    }
+    next.run(request).await
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -160,31 +260,20 @@ async fn login(
     client: Option<Extension<crate::http_guard::ClientAddr>>,
     Json(body): Json<Login>,
 ) -> Response {
-    // Same keys as SMTP AUTH: one failure budget per login and per client IP.
-    let key = format!("login:{}", body.login.trim().to_ascii_lowercase());
-    let ip_key = client.map(|Extension(addr)| format!("ip:{}", addr.0));
-    let now = crate::failure_throttle::now_ms();
-    let too_many = || {
-        reply(
+    // Same keys as SMTP AUTH: per client and login, per client, per account.
+    let keys =
+        crate::failure_throttle::LoginKeys::new(client.map(|Extension(addr)| addr.0), &body.login);
+    if state
+        .throttle
+        .reserve_login(&keys, crate::failure_throttle::now_ms())
+        .is_err()
+    {
+        return reply(
             StatusCode::TOO_MANY_REQUESTS,
             "too many attempts, try again later",
-        )
-    };
-    if state.throttle.reserve(&key, now).is_err() {
-        return too_many();
+        );
     }
-    if let Some(ip_key) = &ip_key
-        && state.throttle.reserve(ip_key, now).is_err()
-    {
-        state.throttle.release(&key);
-        return too_many();
-    }
-    let release = || {
-        state.throttle.release(&key);
-        if let Some(ip_key) = &ip_key {
-            state.throttle.release(ip_key);
-        }
-    };
+    let release = || state.throttle.release_login(&keys);
     let password = zeroize::Zeroizing::new(body.password.into_bytes());
     let grant = match state
         .auth
@@ -210,10 +299,7 @@ async fn login(
             return reply(StatusCode::SERVICE_UNAVAILABLE, "sign-in unavailable");
         }
     };
-    state.throttle.clear(&key);
-    if let Some(ip_key) = &ip_key {
-        state.throttle.release(ip_key);
-    }
+    state.throttle.succeed_login(&keys);
     match state.sessions.issue(&address, Some(Arc::new(grant))) {
         Some(token) => Json(json!({ "token": token, "address": address })).into_response(),
         None => reply(StatusCode::SERVICE_UNAVAILABLE, "too many sessions"),
@@ -504,5 +590,20 @@ mod tests {
         );
         assert_eq!(digest_interval(|_| Some("0".into())).unwrap(), None);
         assert!(digest_interval(|_| Some("999".into())).is_err());
+    }
+
+    #[test]
+    fn a_password_change_ends_the_other_sessions_of_the_address() {
+        let sessions = Sessions::default();
+        let current = sessions.issue("ann@example.test", None).unwrap();
+        let other = sessions.issue("ann@example.test", None).unwrap();
+        let bob = sessions.issue("bob@example.test", None).unwrap();
+        sessions.revoke_others("ann@example.test", Some(&current));
+        assert!(sessions.get(&current).is_some());
+        assert!(sessions.get(&other).is_none());
+        assert!(sessions.get(&bob).is_some());
+        // Grantless sessions (tests) have nothing to re-check.
+        let later = Instant::now() + REVALIDATE_INTERVAL + Duration::from_secs(1);
+        assert!(sessions.due(&current, later).is_none());
     }
 }

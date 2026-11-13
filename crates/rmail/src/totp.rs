@@ -68,20 +68,22 @@ fn code_at(secret: &[u8], counter: u64) -> u32 {
 
 /// Whether `code` is valid for `secret` at `now` (one step of clock skew either way).
 pub fn verify(secret_b32: &str, code: &str, now_unix: u64) -> bool {
+    verify_step(secret_b32, code, now_unix).is_some()
+}
+
+/// The time step `code` matches at `now` (one step of skew either way), so
+/// callers can refuse a step that already signed in (replay).
+pub fn verify_step(secret_b32: &str, code: &str, now_unix: u64) -> Option<u64> {
     let code = code.trim();
     if code.len() != DIGITS as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Ok(wanted) = code.parse::<u32>() else {
-        return false;
-    };
-    let Some(secret) = base32_decode(secret_b32).filter(|s| s.len() >= 10) else {
-        return false;
-    };
+    let wanted = code.parse::<u32>().ok()?;
+    let secret = base32_decode(secret_b32).filter(|s| s.len() >= 10)?;
     let step = now_unix / STEP_SECS;
     [step.saturating_sub(1), step, step + 1]
         .into_iter()
-        .any(|counter| code_at(&secret, counter) == wanted)
+        .find(|counter| code_at(&secret, *counter) == wanted)
 }
 
 /// `otpauth://` URI for authenticator apps (shown as text / QR elsewhere).
@@ -126,6 +128,10 @@ mod tests {
         assert!(!verify(&b32, "287082", 59 + 120));
         assert!(!verify(&b32, "28708", 59));
         assert!(!verify(&b32, "abcdef", 59));
+        // The matched step is reported for replay protection.
+        assert_eq!(verify_step(&b32, "287082", 59), Some(1));
+        assert_eq!(verify_step(&b32, "287082", 59 + 30), Some(1));
+        assert_eq!(verify_step(&b32, "000000", 59), None);
         let generated = generate_secret().unwrap();
         assert_eq!(base32_decode(&generated).unwrap().len(), 20);
         assert!(

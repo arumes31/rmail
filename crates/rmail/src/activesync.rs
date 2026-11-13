@@ -281,10 +281,12 @@ async fn endpoint(
     method: Method,
     uri: axum::http::Uri,
     headers: HeaderMap,
+    client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
     body: Bytes,
 ) -> Response {
+    let client = client.map(|axum::extract::Extension(addr)| addr.0);
     let Some((address, grant)) =
-        crate::dav_server::basic_sign_in(&state.auth, &state.throttle, &headers).await
+        crate::dav_server::basic_sign_in(&state.auth, &state.throttle, &headers, client).await
     else {
         return unauthorized();
     };

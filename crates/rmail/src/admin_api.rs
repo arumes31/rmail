@@ -275,7 +275,7 @@ mod tests {
             );
         }
         // Untouched live routes still work next to the admin facade.
-        assert_eq!(status(&app, "/version", None).await, StatusCode::OK);
+        assert_eq!(status(&app, "/livez", None).await, StatusCode::OK);
         // The legacy inline console and quota page are gone.
         for uri in ["/adm/console/", "/adm/console/index.html", "/adm/quota"] {
             assert_eq!(

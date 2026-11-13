@@ -6,6 +6,7 @@
 //! rmail admin disable <username>
 //! rmail admin enable <username>
 //! rmail admin delete <username>
+//! rmail admin totp-reset <username>   # turn two-factor sign-in off
 //! rmail admin list
 //! ```
 //!
@@ -25,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::admin_session::{AdminRecord, AdminUserLookup, LookupFuture, RecordFuture};
 
-pub const USAGE: &str = "usage: rmail admin add <username> | passwd <username> | disable <username> | enable <username> | delete <username> | list";
+pub const USAGE: &str = "usage: rmail admin add <username> | passwd <username> | disable <username> | enable <username> | delete <username> | totp-reset <username> | list";
 /// SHA512-CRYPT rounds for new admin hashes; also the verification cap.
 pub const HASH_ROUNDS: u32 = 100_000;
 pub const MAX_USERNAME_BYTES: usize = 64;
@@ -116,6 +117,10 @@ impl AdminUserLookup for PgAdminUsers {
             )
             .await
             .map_err(|_| ())?
+            .map_err(|_| ())?
+            // Sealed with RMAIL_SECRET_KEY_FILE when configured; legacy plain seeds pass through.
+            .map(|stored| crate::secret_box::open("admin-totp", &stored))
+            .transpose()
             .map_err(|_| ())
         })
     }
@@ -127,11 +132,32 @@ impl AdminUserLookup for PgAdminUsers {
     ) -> crate::admin_session::SetTotpFuture<'_> {
         let username = username.to_owned();
         Box::pin(async move {
+            let secret = secret
+                .map(|plain| crate::secret_box::seal("admin-totp", &plain))
+                .transpose()
+                .map_err(|_| ())?;
             tokio::time::timeout(
                 DB_TIMEOUT,
                 sqlx::query_scalar::<_, bool>("SELECT rmail.admin_user_set_totp($1,$2)")
                     .bind(&username)
                     .bind(secret)
+                    .fetch_one(&self.pool),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+        })
+    }
+
+    fn totp_accept(&self, username: &str, step: u64) -> crate::admin_session::SetTotpFuture<'_> {
+        let username = username.to_owned();
+        Box::pin(async move {
+            let step = i64::try_from(step).map_err(|_| ())?;
+            tokio::time::timeout(
+                DB_TIMEOUT,
+                sqlx::query_scalar::<_, bool>("SELECT rmail.admin_user_totp_accept($1,$2)")
+                    .bind(&username)
+                    .bind(step)
                     .fetch_one(&self.pool),
             )
             .await
@@ -161,6 +187,8 @@ pub enum AdminCommand {
     Disable(String),
     Enable(String),
     Delete(String),
+    /// Clear the account's two-factor secret (lost authenticator).
+    TotpReset(String),
     List,
 }
 
@@ -182,6 +210,7 @@ pub fn parse(args: &[OsString]) -> Result<AdminCommand, String> {
         ["admin", "disable", user] => AdminCommand::Disable(name(user)?),
         ["admin", "enable", user] => AdminCommand::Enable(name(user)?),
         ["admin", "delete", user] => AdminCommand::Delete(name(user)?),
+        ["admin", "totp-reset", user] => AdminCommand::TotpReset(name(user)?),
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -271,6 +300,10 @@ pub async fn run(args: &[OsString]) -> Result<(), String> {
             }
             writeln!(out, "deleted admin user {user}")
         }
+        AdminCommand::TotpReset(user) => {
+            update(&mut db, "UPDATE rmail.admin_users SET totp_secret=NULL,totp_last_step=NULL,updated_at=clock_timestamp() WHERE username=$1", user, None).await?;
+            writeln!(out, "turned two-factor sign-in off for admin user {user}")
+        }
     };
     changed.map_err(|_| "write failed".to_owned())
 }
@@ -344,6 +377,12 @@ fn stty(mode: &str) -> bool {
 pub struct AdminAccountsState {
     pool: PgPool,
     authorizer: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
+    /// Creating, changing and deleting admins needs a signed-in admin
+    /// session (never a machine token); without it those calls are refused.
+    gate: Option<(
+        std::sync::Arc<crate::admin_session::SessionStore>,
+        std::sync::Arc<ApiTokens>,
+    )>,
 }
 
 impl AdminAccountsState {
@@ -351,7 +390,34 @@ impl AdminAccountsState {
         pool: PgPool,
         authorizer: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync>,
     ) -> Self {
-        Self { pool, authorizer }
+        Self {
+            pool,
+            authorizer,
+            gate: None,
+        }
+    }
+
+    /// Allow admin changes from admin sessions in `sessions`; `tokens` is
+    /// reloaded after a change so a disabled or deleted owner's API tokens
+    /// stop working at once.
+    pub fn with_session_gate(
+        mut self,
+        sessions: std::sync::Arc<crate::admin_session::SessionStore>,
+        tokens: std::sync::Arc<ApiTokens>,
+    ) -> Self {
+        self.gate = Some((sessions, tokens));
+        self
+    }
+
+    fn session_admin(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+        let (sessions, _) = self.gate.as_ref()?;
+        sessions.session_admin(headers, crate::failure_throttle::now_ms())
+    }
+
+    async fn reload_tokens(&self) {
+        if let Some((_, tokens)) = &self.gate {
+            tokens.reload().await;
+        }
     }
 
     pub fn router(self: std::sync::Arc<Self>) -> axum::Router {
@@ -370,6 +436,7 @@ impl AdminAccountsState {
 }
 
 type Web = axum::response::Response;
+const SESSION_REQUIRED: &str = "sign in as an admin; API tokens cannot manage admins or tokens";
 /// username, disabled, created, last sign-in.
 type AdminRow = (String, bool, String, Option<String>);
 
@@ -445,6 +512,9 @@ async fn save_admin(
     if !state.authorizer.authorize(&headers) {
         return web_reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if state.session_admin(&headers).is_none() {
+        return web_reply(StatusCode::FORBIDDEN, SESSION_REQUIRED);
+    }
     let Some(username) = normalize_username(&request.username) else {
         return web_reply(StatusCode::BAD_REQUEST, "invalid admin username");
     };
@@ -467,15 +537,18 @@ async fn save_admin(
         .fetch_one(&state.pool)
         .await
     {
-        Ok(created) => (
-            if created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            },
-            axum::Json(serde_json::json!({ "username": username })),
-        )
-            .into_response(),
+        Ok(created) => {
+            state.reload_tokens().await;
+            (
+                if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                axum::Json(serde_json::json!({ "username": username })),
+            )
+                .into_response()
+        }
         Err(error) => web_db_error(error),
     }
 }
@@ -490,12 +563,18 @@ async fn delete_admin(
     if !state.authorizer.authorize(&headers) {
         return web_reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if state.session_admin(&headers).is_none() {
+        return web_reply(StatusCode::FORBIDDEN, SESSION_REQUIRED);
+    }
     match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_users_delete($1)")
         .bind(username.to_ascii_lowercase())
         .fetch_one(&state.pool)
         .await
     {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            state.reload_tokens().await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => web_reply(StatusCode::NOT_FOUND, "no such admin"),
         Err(error) => web_db_error(error),
     }
@@ -508,13 +587,23 @@ async fn delete_admin(
 ///
 /// ```text
 /// GET    /api/v1/admin/tokens
-/// POST   /api/v1/admin/tokens          {"name"} -> {"token"} (shown once)
+/// POST   /api/v1/admin/tokens          {"name","days"?} -> {"token"} (shown once)
 /// DELETE /api/v1/admin/tokens/{id}
 /// ```
+///
+/// Each token belongs to the admin who created it (migration 37) and expires
+/// (default [`TOKEN_DEFAULT_DAYS`] days). The reload keeps only unexpired
+/// tokens of enabled owners; deleting an owner deletes its tokens. Creating
+/// and deleting tokens needs an admin session, never a token.
 pub struct ApiTokens {
     pool: PgPool,
-    hashes: std::sync::RwLock<std::collections::HashSet<String>>,
+    sessions: std::sync::Arc<crate::admin_session::SessionStore>,
+    /// Token hash -> expiry (Unix seconds).
+    hashes: std::sync::RwLock<std::collections::HashMap<String, i64>>,
 }
+
+pub const TOKEN_DEFAULT_DAYS: i32 = 90;
+pub const TOKEN_MAX_DAYS: i32 = 366;
 
 const TOKEN_PREFIX: &str = "rmail_";
 
@@ -527,22 +616,51 @@ fn token_hash(token: &str) -> String {
 }
 
 impl ApiTokens {
-    pub fn new(pool: PgPool) -> std::sync::Arc<Self> {
+    /// `sessions` identifies the admin who creates or deletes a token.
+    pub fn new(
+        pool: PgPool,
+        sessions: std::sync::Arc<crate::admin_session::SessionStore>,
+    ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             pool,
+            sessions,
             hashes: Default::default(),
         })
     }
 
     pub async fn reload(&self) {
-        if let Ok(hashes) =
-            sqlx::query_scalar::<_, String>("SELECT token_hash FROM rmail.admin_api_tokens")
-                .fetch_all(&self.pool)
-                .await
+        if let Ok(rows) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT token_hash, expires_unix FROM rmail.admin_api_tokens_valid()",
+        )
+        .fetch_all(&self.pool)
+        .await
             && let Ok(mut set) = self.hashes.write()
         {
-            *set = hashes.into_iter().collect();
+            *set = rows.into_iter().collect();
         }
+    }
+
+    /// Forget one token at once (the database row is already gone).
+    fn forget(&self, hash: &str) {
+        if let Ok(mut set) = self.hashes.write() {
+            set.remove(hash);
+        }
+    }
+
+    fn authorize_at(&self, headers: &axum::http::HeaderMap, now_unix: i64) -> bool {
+        let Some(token) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .filter(|t| t.starts_with(TOKEN_PREFIX) && t.len() <= 100)
+        else {
+            return false;
+        };
+        self.hashes
+            .read()
+            .ok()
+            .and_then(|set| set.get(&token_hash(token)).copied())
+            .is_some_and(|expires| expires > now_unix)
     }
 
     /// Keep the token set fresh until `stop`.
@@ -583,18 +701,7 @@ impl ApiTokens {
 
 impl crate::admin_auth::AdminAuthorizer for ApiTokens {
     fn authorize(&self, headers: &axum::http::HeaderMap) -> bool {
-        let Some(token) = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .filter(|t| t.starts_with(TOKEN_PREFIX) && t.len() <= 100)
-        else {
-            return false;
-        };
-        self.hashes
-            .read()
-            .map(|set| set.contains(&token_hash(token)))
-            .unwrap_or(false)
+        self.authorize_at(headers, (crate::failure_throttle::now_ms() / 1000) as i64)
     }
 }
 
@@ -611,8 +718,10 @@ async fn list_tokens(
     if !authorizer.authorize(&headers) {
         return web_reply(axum::http::StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let rows: Result<Vec<(i64, String, String)>, _> = sqlx::query_as(
-        "SELECT id, name, to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+    type TokenRow = (i64, String, String, Option<String>, String);
+    let rows: Result<Vec<TokenRow>, _> = sqlx::query_as(
+        "SELECT id, name, to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+            owner, to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
          FROM rmail.admin_api_tokens ORDER BY id",
     )
     .fetch_all(&tokens.pool)
@@ -621,7 +730,15 @@ async fn list_tokens(
         Ok(rows) => {
             let list: Vec<serde_json::Value> = rows
                 .into_iter()
-                .map(|(id, name, created)| serde_json::json!({ "id": id, "name": name, "created_at": created }))
+                .map(|(id, name, created, owner, expires)| {
+                    serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "created_at": created,
+                        "owner": owner,
+                        "expires_at": expires,
+                    })
+                })
                 .collect();
             axum::Json(serde_json::json!({ "tokens": list })).into_response()
         }
@@ -632,6 +749,29 @@ async fn list_tokens(
 #[derive(serde::Deserialize)]
 struct NewToken {
     name: String,
+    /// Lifetime in days (1 to [`TOKEN_MAX_DAYS`], default [`TOKEN_DEFAULT_DAYS`]).
+    #[serde(default)]
+    days: Option<i32>,
+}
+
+/// The signed-in admin session's username, or the response refusing the call.
+// The error is the finished HTTP reply, as in webmail.rs.
+#[allow(clippy::result_large_err)]
+fn require_session(
+    tokens: &ApiTokens,
+    authorizer: &(dyn crate::admin_auth::AdminAuthorizer + Send + Sync),
+    headers: &axum::http::HeaderMap,
+) -> Result<String, Web> {
+    if !authorizer.authorize(headers) {
+        return Err(web_reply(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        ));
+    }
+    tokens
+        .sessions
+        .session_admin(headers, crate::failure_throttle::now_ms())
+        .ok_or_else(|| web_reply(axum::http::StatusCode::FORBIDDEN, SESSION_REQUIRED))
 }
 
 async fn create_token(
@@ -640,12 +780,20 @@ async fn create_token(
     axum::Json(request): axum::Json<NewToken>,
 ) -> Web {
     use axum::response::IntoResponse;
-    if !authorizer.authorize(&headers) {
-        return web_reply(axum::http::StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+    let owner = match require_session(&tokens, authorizer.as_ref(), &headers) {
+        Ok(owner) => owner,
+        Err(refused) => return refused,
+    };
     let name = request.name.trim();
     if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
         return web_reply(axum::http::StatusCode::BAD_REQUEST, "give the token a name");
+    }
+    let days = request.days.unwrap_or(TOKEN_DEFAULT_DAYS);
+    if !(1..=TOKEN_MAX_DAYS).contains(&days) {
+        return web_reply(
+            axum::http::StatusCode::BAD_REQUEST,
+            "a token lives 1 to 366 days",
+        );
     }
     let mut raw = [0u8; 24];
     if rustls::crypto::ring::default_provider()
@@ -661,11 +809,16 @@ async fn create_token(
     let token: String = std::iter::once(TOKEN_PREFIX.to_owned())
         .chain(raw.iter().map(|b| format!("{b:02x}")))
         .collect();
-    match sqlx::query("INSERT INTO rmail.admin_api_tokens(name, token_hash) VALUES($1, $2)")
-        .bind(name)
-        .bind(token_hash(&token))
-        .execute(&tokens.pool)
-        .await
+    match sqlx::query(
+        "INSERT INTO rmail.admin_api_tokens(name, token_hash, owner, expires_at)
+         VALUES($1, $2, $3, clock_timestamp() + make_interval(days => $4))",
+    )
+    .bind(name)
+    .bind(token_hash(&token))
+    .bind(&owner)
+    .bind(days)
+    .execute(&tokens.pool)
+    .await
     {
         Ok(_) => {
             tokens.reload().await;
@@ -685,19 +838,23 @@ async fn delete_token(
     headers: axum::http::HeaderMap,
 ) -> Web {
     use axum::response::IntoResponse;
-    if !authorizer.authorize(&headers) {
-        return web_reply(axum::http::StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(refused) = require_session(&tokens, authorizer.as_ref(), &headers) {
+        return refused;
     }
-    match sqlx::query("DELETE FROM rmail.admin_api_tokens WHERE id = $1")
-        .bind(id)
-        .execute(&tokens.pool)
-        .await
+    match sqlx::query_scalar::<_, String>(
+        "DELETE FROM rmail.admin_api_tokens WHERE id = $1 RETURNING token_hash",
+    )
+    .bind(id)
+    .fetch_optional(&tokens.pool)
+    .await
     {
-        Ok(done) if done.rows_affected() > 0 => {
+        Ok(Some(hash)) => {
+            // Effective now, even if the reload below fails.
+            tokens.forget(&hash);
             tokens.reload().await;
             axum::http::StatusCode::NO_CONTENT.into_response()
         }
-        Ok(_) => web_reply(axum::http::StatusCode::NOT_FOUND, "no such token"),
+        Ok(None) => web_reply(axum::http::StatusCode::NOT_FOUND, "no such token"),
         Err(error) => web_db_error(error),
     }
 }
@@ -712,9 +869,16 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://nobody@127.0.0.1:1/none")
             .unwrap();
-        let tokens = ApiTokens::new(pool);
+        let sessions = std::sync::Arc::new(
+            crate::admin_session::SessionStore::new(Default::default()).unwrap(),
+        );
+        let tokens = ApiTokens::new(pool, sessions);
         let good = "rmail_00112233445566778899aabbccddeeff0011223344556677";
-        tokens.hashes.write().unwrap().insert(token_hash(good));
+        tokens
+            .hashes
+            .write()
+            .unwrap()
+            .insert(token_hash(good), i64::MAX);
         let bearer = |value: &str| {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(
@@ -727,6 +891,73 @@ mod tests {
         assert!(!tokens.authorize(&bearer("rmail_0000")));
         assert!(!tokens.authorize(&bearer(&good[6..])), "prefix required");
         assert!(!tokens.authorize(&axum::http::HeaderMap::new()));
+
+        // Expired tokens are refused; a deleted one is forgotten at once.
+        let old = "rmail_ffeeddccbbaa99887766554433221100ffeeddccbbaa9988";
+        tokens
+            .hashes
+            .write()
+            .unwrap()
+            .insert(token_hash(old), 1_000);
+        assert!(tokens.authorize_at(&bearer(old), 999));
+        assert!(!tokens.authorize_at(&bearer(old), 1_000));
+        tokens.forget(&token_hash(good));
+        assert!(!tokens.authorize(&bearer(good)));
+    }
+
+    #[tokio::test]
+    async fn only_admin_sessions_create_or_delete_tokens_and_admins() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let sessions = std::sync::Arc::new(
+            crate::admin_session::SessionStore::new(Default::default()).unwrap(),
+        );
+        let tokens = ApiTokens::new(pool.clone(), sessions.clone());
+        let machine = "rmail_00112233445566778899aabbccddeeff0011223344556677";
+        tokens
+            .hashes
+            .write()
+            .unwrap()
+            .insert(token_hash(machine), i64::MAX);
+        // The authorizer accepts the machine token, like the live gate does.
+        let gate: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync> =
+            tokens.clone();
+        let app = tokens.clone().router(gate.clone()).merge(
+            std::sync::Arc::new(
+                AdminAccountsState::new(pool, gate).with_session_gate(sessions, tokens),
+            )
+            .router(),
+        );
+        for (method, uri, body) in [
+            ("POST", "/api/v1/admin/tokens", r#"{"name":"ci"}"#),
+            ("DELETE", "/api/v1/admin/tokens/1", ""),
+            (
+                "POST",
+                "/api/v1/admin/admins",
+                r#"{"username":"evil","password":"long enough password"}"#,
+            ),
+            ("DELETE", "/api/v1/admin/admins/ops", ""),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {machine}"),
+                )
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "{method} {uri}"
+            );
+        }
     }
 
     #[test]
@@ -789,6 +1020,11 @@ mod tests {
             parse(&args(&["admin", "delete", "ops"])),
             Ok(AdminCommand::Delete("ops".into()))
         );
+        assert_eq!(
+            parse(&args(&["admin", "totp-reset", "Ops"])),
+            Ok(AdminCommand::TotpReset("ops".into()))
+        );
+        assert!(parse(&args(&["admin", "totp-reset"])).is_err());
         assert!(parse(&args(&["admin", "add", "root@example.test"])).is_err());
         assert!(parse(&args(&["admin", "add", "root", "password"])).is_err());
         assert!(parse(&args(&["admin"])).is_err());

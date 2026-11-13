@@ -151,6 +151,9 @@ impl DkimSigner {
 
     /// Key and selector for `domain`; `None` when it has no key.
     fn load(&self, domain: &str) -> Result<Option<(DkimKey, String)>, DkimError> {
+        if !valid_hostname(domain) {
+            return Ok(None);
+        }
         let dir = self.dir.join(domain);
         let Ok(meta) = std::fs::metadata(dir.join("private")) else {
             return Ok(None);
@@ -312,16 +315,27 @@ pub(crate) fn relaxed_body(body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Lower-case domain of the (last) `From:` header address.
-fn from_domain(message: &[u8]) -> Option<String> {
+/// Lower-case domain of the (last) `From:` header address, only when it is a
+/// valid hostname (it becomes a key directory name).
+pub(crate) fn from_domain(message: &[u8]) -> Option<String> {
     let address = from_address(message)?;
-    let domain = address.rsplit_once('@')?.1.trim_end_matches('.').to_owned();
-    (!domain.is_empty()
-        && domain.len() <= 253
-        && domain
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
-    .then_some(domain)
+    let domain = address.rsplit_once('@')?.1;
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    valid_hostname(domain).then(|| domain.to_owned())
+}
+
+/// LDH hostname: 1..=253 octets, dot-separated labels of 1..=63 octets that
+/// neither start nor end with `-`. Rejects `..`, `/`, backslashes and empty labels.
+fn valid_hostname(domain: &str) -> bool {
+    domain.len() <= 253
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Number of `From:` header fields (RFC 5322 allows exactly one).
@@ -527,6 +541,32 @@ mod tests {
         );
         std::fs::write(domain.join("selector"), "bad selector").unwrap();
         assert_eq!(signer.sign(message, 5), Err(DkimError::InvalidSelector));
+    }
+
+    #[test]
+    fn traversal_from_domains_never_name_a_key_directory() {
+        for from in [
+            "a@..",
+            "a@../x",
+            "a@x/../y",
+            "a@..x",
+            "a@x..y",
+            "a@-x.test",
+            "a@x\\y",
+            "a@.",
+        ] {
+            let message = format!("From: {from}\r\n\r\nx\r\n");
+            assert_eq!(from_domain(message.as_bytes()), None, "{from}");
+        }
+        assert_eq!(
+            from_domain(b"From: a@Mail.Example.TEST.\r\n\r\nx\r\n").as_deref(),
+            Some("mail.example.test")
+        );
+        // A key directory named `..` next to the key root is never read.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keys");
+        std::fs::create_dir(&root).unwrap();
+        assert!(matches!(DkimSigner::new(root.clone()).load(".."), Ok(None)));
     }
 
     #[test]

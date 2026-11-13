@@ -45,6 +45,8 @@ pub const MAX_SESSIONS: usize = 1024;
 pub const MIN_TTL: Duration = Duration::from_secs(300);
 pub const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
+/// A session unused this long ends, independent of its absolute TTL.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// One admin account as returned by `rmail.admin_user_lookup`.
 #[derive(Clone, PartialEq, Eq)]
@@ -81,6 +83,11 @@ pub trait AdminUserLookup: Send + Sync {
     }
     /// Store (`Some`) or clear (`None`) the two-factor secret.
     fn set_totp(&self, _username: &str, _secret: Option<String>) -> SetTotpFuture<'_> {
+        Box::pin(async { Err(()) })
+    }
+    /// Atomically record `step` as the last accepted TOTP time step;
+    /// `Ok(false)` when it is not newer than the last one (a replayed code).
+    fn totp_accept(&self, _username: &str, _step: u64) -> SetTotpFuture<'_> {
         Box::pin(async { Err(()) })
     }
 }
@@ -178,6 +185,15 @@ struct Session {
     expires_at: u64,
     user: Option<AdminIdentity>,
     checked_at: u64,
+    /// Last authorized request; [`IDLE_TIMEOUT`] after it the session ends.
+    last_seen: u64,
+}
+
+impl Session {
+    fn live(&self, now_ms: u64) -> bool {
+        self.expires_at > now_ms
+            && now_ms.saturating_sub(self.last_seen) < IDLE_TIMEOUT.as_millis() as u64
+    }
 }
 
 struct StoreState {
@@ -236,42 +252,42 @@ impl SessionStore {
             return Err(SessionError::InvalidPassword);
         }
         // Failures count per client and username (a stranger cannot lock the
-        // real admin out) and per client (guessing across usernames burns
-        // hashing CPU). Check and count under one lock before the await, so
-        // concurrent guesses cannot all pass.
-        let user_key = match client {
-            Some(ip) => format!("{ip}|{username}"),
-            None => username.clone(),
-        };
-        let ip_key = client.map(|ip| format!("ip:{ip}"));
-        self.reserve_attempt(&user_key, now_ms)?;
-        if let Some(ip_key) = &ip_key
-            && let Err(error) = self.reserve_attempt(ip_key, now_ms)
-        {
-            self.release_attempt(&user_key);
-            return Err(error);
-        }
-        let release = || {
-            self.release_attempt(&user_key);
-            if let Some(ip_key) = &ip_key {
-                self.release_attempt(ip_key);
-            }
-        };
+        // real admin out), per client (guessing across usernames burns
+        // hashing CPU) and per username at a higher cap (guessing spread over
+        // many clients stays bounded). Check and count under one lock before
+        // the await, so concurrent guesses cannot all pass.
+        let keys = crate::failure_throttle::LoginKeys::new(client, &username);
+        self.failures
+            .reserve_login(&keys, now_ms)
+            .map_err(throttle_error)?;
+        let release = || self.failures.release_login(&keys);
         match verify_admin(lookup, &username, password).await {
             Ok(Some(identity)) => {
                 match lookup.totp(&username).await {
                     Ok(None) => {}
                     Ok(Some(secret)) => {
                         let now = now_ms / 1000;
-                        match code {
+                        let step = match code {
                             // The password was right: asking for the code is
                             // not a failed attempt.
                             None => {
                                 release();
                                 return Err(SessionError::CodeRequired);
                             }
-                            Some(code) if crate::totp::verify(&secret, code, now) => {}
-                            Some(_) => return Err(SessionError::InvalidCredentials),
+                            Some(code) => crate::totp::verify_step(&secret, code, now),
+                        };
+                        let Some(step) = step else {
+                            return Err(SessionError::InvalidCredentials);
+                        };
+                        // Each time step signs in at most once: a code seen
+                        // on the wire cannot be replayed.
+                        match lookup.totp_accept(&username, step).await {
+                            Ok(true) => {}
+                            Ok(false) => return Err(SessionError::InvalidCredentials),
+                            Err(()) => {
+                                release();
+                                return Err(SessionError::Verifier);
+                            }
                         }
                     }
                     Err(()) => {
@@ -279,10 +295,7 @@ impl SessionStore {
                         return Err(SessionError::Verifier);
                     }
                 }
-                self.clear_failures(&user_key);
-                if let Some(ip_key) = &ip_key {
-                    self.release_attempt(ip_key);
-                }
+                self.failures.succeed_login(&keys);
                 lookup.record_login(identity.id).await;
                 self.grant(Role::Admin, Some(identity), now_ms)
             }
@@ -302,9 +315,7 @@ impl SessionStore {
         now_ms: u64,
     ) -> Result<(String, Role, u64), SessionError> {
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
-        state
-            .sessions
-            .retain(|_, session| session.expires_at > now_ms);
+        state.sessions.retain(|_, session| session.live(now_ms));
         if state.sessions.len() >= self.limits.max_sessions {
             return Err(SessionError::StoreFull);
         }
@@ -325,11 +336,14 @@ impl SessionStore {
                 expires_at,
                 user,
                 checked_at: now_ms,
+                last_seen: now_ms,
             },
         );
         Ok((encoded, role, expires_at))
     }
 
+    /// Check the bearer session; an authorized request refreshes its idle
+    /// timer, an expired or idle session is dropped.
     pub fn authorize(
         &self,
         headers: &HeaderMap,
@@ -338,17 +352,32 @@ impl SessionStore {
     ) -> Result<Role, SessionError> {
         let token = bearer(headers).ok_or(SessionError::Unauthorized)?;
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
-        let Some(session) = state.sessions.get(&hash(token)) else {
+        let key = hash(token);
+        let Some(session) = state.sessions.get_mut(&key) else {
             return Err(SessionError::Unauthorized);
         };
-        if session.expires_at <= now_ms {
-            state.sessions.remove(&hash(token));
+        if !session.live(now_ms) {
+            state.sessions.remove(&key);
             return Err(SessionError::Unauthorized);
         }
         if session.role < minimum {
             return Err(SessionError::Unauthorized);
         }
+        session.last_seen = session.last_seen.max(now_ms);
         Ok(session.role)
+    }
+
+    /// The account username of a live admin *session* (never a machine
+    /// token): required to create or delete admins and API tokens.
+    pub fn session_admin(&self, headers: &HeaderMap, now_ms: u64) -> Option<String> {
+        self.authorize(headers, Role::Admin, now_ms).ok()?;
+        let key = hash(bearer(headers)?);
+        let state = self.state.lock().ok()?;
+        state
+            .sessions
+            .get(&key)
+            .and_then(|session| session.user.as_ref())
+            .map(|user| user.username.clone())
     }
 
     /// Authorize and look the session's account up again right now. Returns
@@ -387,9 +416,7 @@ impl SessionStore {
         let interval = REVALIDATE_INTERVAL.as_millis() as u64;
         let mut due: Vec<AdminIdentity> = match self.state.lock() {
             Ok(mut state) => {
-                state
-                    .sessions
-                    .retain(|_, session| session.expires_at > now_ms);
+                state.sessions.retain(|_, session| session.live(now_ms));
                 state
                     .sessions
                     .values()
@@ -454,13 +481,9 @@ impl SessionStore {
     /// Refuse when throttled, otherwise count this attempt as a failure until
     /// it is proven successful.
     fn reserve_attempt(&self, username: &str, now_ms: u64) -> Result<(), SessionError> {
-        use crate::failure_throttle::ThrottleError;
         self.failures
             .reserve(username, now_ms)
-            .map_err(|error| match error {
-                ThrottleError::Throttled => SessionError::Throttled,
-                ThrottleError::Unavailable => SessionError::Verifier,
-            })
+            .map_err(throttle_error)
     }
 
     fn release_attempt(&self, username: &str) {
@@ -469,6 +492,13 @@ impl SessionStore {
 
     fn clear_failures(&self, username: &str) {
         self.failures.clear(username);
+    }
+}
+
+fn throttle_error(error: crate::failure_throttle::ThrottleError) -> SessionError {
+    match error {
+        crate::failure_throttle::ThrottleError::Throttled => SessionError::Throttled,
+        crate::failure_throttle::ThrottleError::Unavailable => SessionError::Verifier,
     }
 }
 
@@ -688,6 +718,34 @@ struct TotpRequest {
     secret: Option<String>,
     #[serde(default)]
     code: Option<String>,
+    /// The account's password; needed to turn two-factor on or off.
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// Re-prove the signed-in account's password (a stolen session alone must
+/// not change two-factor sign-in). Failures are throttled per username.
+async fn confirm_password(
+    state: &SessionWebState,
+    username: &str,
+    password: Option<&[u8]>,
+) -> Result<(), SessionError> {
+    let password = password
+        .filter(|password| !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES)
+        .ok_or(SessionError::InvalidPassword)?;
+    let key = format!("confirm:{username}");
+    state.store.reserve_attempt(&key, unix_ms())?;
+    match verify_admin(state.lookup.as_ref(), username, password).await {
+        Ok(Some(_)) => {
+            state.store.clear_failures(&key);
+            Ok(())
+        }
+        Ok(None) => Err(SessionError::InvalidCredentials),
+        Err(error) => {
+            state.store.release_attempt(&key);
+            Err(error)
+        }
+    }
 }
 
 /// Without a body secret: a new secret to scan. With secret + code: turn
@@ -708,6 +766,12 @@ async fn totp_enable(
         let uri = crate::totp::otpauth_uri("Rmail", &username, &secret);
         return Json(json!({ "secret": secret, "uri": uri })).into_response();
     };
+    let password = request.password.map(zeroize::Zeroizing::new);
+    if let Err(error) =
+        confirm_password(&state, &username, password.as_ref().map(|p| p.as_bytes())).await
+    {
+        return error_response(error);
+    }
     let code = request.code.unwrap_or_default();
     if !crate::totp::verify(&secret, &code, unix_ms() / 1000) {
         return (
@@ -722,7 +786,7 @@ async fn totp_enable(
     }
 }
 
-/// Turn two-factor sign-in off; needs a current code.
+/// Turn two-factor sign-in off; needs the password and a current code.
 async fn totp_disable(
     State(state): State<Arc<SessionWebState>>,
     headers: HeaderMap,
@@ -732,17 +796,28 @@ async fn totp_disable(
         Ok(username) => username,
         Err(error) => return error_response(error),
     };
+    let password = request.password.map(zeroize::Zeroizing::new);
+    if let Err(error) =
+        confirm_password(&state, &username, password.as_ref().map(|p| p.as_bytes())).await
+    {
+        return error_response(error);
+    }
     let secret = match state.lookup.totp(&username).await {
         Ok(Some(secret)) => secret,
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
         Err(()) => return error_response(SessionError::Verifier),
     };
-    if !crate::totp::verify(
+    let Some(step) = crate::totp::verify_step(
         &secret,
         request.code.as_deref().unwrap_or(""),
         unix_ms() / 1000,
-    ) {
+    ) else {
         return error_response(SessionError::InvalidCredentials);
+    };
+    match state.lookup.totp_accept(&username, step).await {
+        Ok(true) => {}
+        Ok(false) => return error_response(SessionError::InvalidCredentials),
+        Err(()) => return error_response(SessionError::Verifier),
     }
     match state.lookup.set_totp(&username, None).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -789,6 +864,16 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// hashes. Its password is `rmail-admin-dummy`; it never matches a login
 /// because missing/disabled accounts are refused regardless of the result.
 const DUMMY_HASH: &str = "$6$rounds=100000$RmailAdminDummy$d/yD5V2FtT.qbXjSBViCJQrDUmNB3oxGQRCbzbnviVkGNqtUkpRCmM9.TRQUliOmAfqsRDPpgrDZlCEbOrwk21";
+
+/// Spend one verification at [`HASH_ROUNDS`] (the cost of a newly created
+/// hash) on a login that has no usable hash, so a miss (unknown, disabled,
+/// hashless account) takes as long as a wrong password. Blocking: call from
+/// a blocking worker.
+pub(crate) fn verify_dummy(password: &[u8]) {
+    if let Ok(prepared) = crate::password_verify::prepare_sha512(DUMMY_HASH, HASH_ROUNDS) {
+        let _ = std::hint::black_box(prepared.verify(password));
+    }
+}
 
 fn fingerprint(password_hash: &str) -> [u8; 32] {
     Sha256::digest(password_hash.as_bytes()).into()
@@ -849,6 +934,7 @@ mod tests {
         logins: Mutex<Vec<i64>>,
         fail: std::sync::atomic::AtomicBool,
         totp: Mutex<Option<String>>,
+        totp_step: Mutex<Option<u64>>,
     }
 
     impl Fake {
@@ -859,6 +945,7 @@ mod tests {
                 logins: Mutex::new(Vec::new()),
                 fail: std::sync::atomic::AtomicBool::new(false),
                 totp: Mutex::new(None),
+                totp_step: Mutex::new(None),
             });
             fake.put(ADMIN, 1, PASSWORD, false);
             fake
@@ -896,6 +983,15 @@ mod tests {
         fn totp(&self, _username: &str) -> TotpFuture<'_> {
             let secret = self.totp.lock().unwrap().clone();
             Box::pin(async move { Ok(secret) })
+        }
+
+        fn totp_accept(&self, _username: &str, step: u64) -> SetTotpFuture<'_> {
+            let mut last = self.totp_step.lock().unwrap();
+            let fresh = last.is_none_or(|last| step > last);
+            if fresh {
+                *last = Some(step);
+            }
+            Box::pin(async move { Ok(fresh) })
         }
     }
 
@@ -945,6 +1041,78 @@ mod tests {
                 .await
                 .unwrap_err(),
             SessionError::InvalidCredentials
+        );
+        // The same code (same time step) cannot sign in twice.
+        assert_eq!(
+            store
+                .login_with_code(
+                    lookup.as_ref(),
+                    ADMIN,
+                    PASSWORD,
+                    Some("287082"),
+                    60_000,
+                    None
+                )
+                .await
+                .unwrap_err(),
+            SessionError::InvalidCredentials
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_sessions_end_and_requests_keep_them_alive() {
+        let (store, lookup) = store(SessionLimits::default());
+        let (token, _, _) = store
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+            .await
+            .unwrap();
+        let headers = bearer_headers(&token);
+        let idle = IDLE_TIMEOUT.as_millis() as u64;
+        // Activity just before the idle limit refreshes the timer.
+        assert!(store.authorize(&headers, Role::Admin, idle - 1).is_ok());
+        assert!(store.authorize(&headers, Role::Admin, 2 * idle - 2).is_ok());
+        assert_eq!(
+            store.session_admin(&headers, 2 * idle - 1).as_deref(),
+            Some(ADMIN)
+        );
+        // A full idle period without requests ends it.
+        assert_eq!(
+            store
+                .authorize(&headers, Role::Admin, 3 * idle)
+                .unwrap_err(),
+            SessionError::Unauthorized
+        );
+        assert!(store.is_empty());
+        // Sessions without an account (none in production) are no admin session.
+        let (bare, _, _) = store.grant(Role::Admin, None, 0).unwrap();
+        assert_eq!(store.session_admin(&bearer_headers(&bare), 1), None);
+    }
+
+    #[tokio::test]
+    async fn guessing_one_username_from_many_clients_hits_the_username_cap() {
+        let (store, lookup) = store(SessionLimits::default());
+        // Default: 5 per client, 5 * 10 = 50 per username.
+        for n in 0..50u8 {
+            let client = std::net::IpAddr::from([203, 0, 113, n]);
+            let _ = store
+                .login(lookup.as_ref(), ADMIN, b"wrong", 10, Some(client))
+                .await;
+        }
+        let fresh = std::net::IpAddr::from([198, 51, 100, 9]);
+        assert_eq!(
+            store
+                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(fresh))
+                .await
+                .unwrap_err(),
+            SessionError::Throttled
+        );
+        // Other usernames are unaffected.
+        lookup.put("ops2", 2, PASSWORD, false);
+        assert!(
+            store
+                .login(lookup.as_ref(), "ops2", PASSWORD, 20, Some(fresh))
+                .await
+                .is_ok()
         );
     }
 

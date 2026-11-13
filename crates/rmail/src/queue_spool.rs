@@ -379,6 +379,10 @@ impl fmt::Display for QueueError {
 
 impl std::error::Error for QueueError {}
 
+/// Serializes job rewrites in this process, so [`QueueSpool::reschedule`]'s
+/// read-modify-write cannot interleave with a worker's [`QueueSpool::save`].
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug)]
 pub struct QueueSpool {
     root: PathBuf,
@@ -427,6 +431,35 @@ impl QueueSpool {
 
     /// Replace an existing job atomically (metadata rewrite, no partial file).
     pub fn save(&self, job: &QueueJob) -> Result<(), QueueError> {
+        let _guard = WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.save_locked(job)
+    }
+
+    /// Re-read job `id` and change only its `next_attempt_at`, under the same
+    /// lock as [`Self::save`], so recipient outcomes a worker saved meanwhile
+    /// are never reverted. `eligible` decides on the fresh copy; `Ok(None)`
+    /// means it declined and nothing was written.
+    pub fn reschedule(
+        &self,
+        id: &str,
+        at: u64,
+        eligible: impl FnOnce(&QueueJob) -> bool,
+    ) -> Result<Option<QueueJob>, QueueError> {
+        let _guard = WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut job = self.load(id)?;
+        if !eligible(&job) {
+            return Ok(None);
+        }
+        job.next_attempt_at = at;
+        self.save_locked(&job)?;
+        Ok(Some(job))
+    }
+
+    fn save_locked(&self, job: &QueueJob) -> Result<(), QueueError> {
         validate_id(&job.id)?;
         let bytes = serialize(job)?;
         let target = self.job_path(&job.id);
@@ -1270,6 +1303,46 @@ mod tests {
             .unwrap();
         assert_eq!(listing.jobs.len(), 1);
         assert_eq!(listing.jobs[0].1.id, "c-live");
+    }
+
+    #[test]
+    fn reschedule_never_reverts_a_concurrent_delivery_save() {
+        let (_root, spool) = spool();
+        let job = make_job("race", b"x");
+        spool.publish(&job).unwrap();
+        // The worker holds its own copy and records a delivery meanwhile.
+        let mut delivered = job.clone();
+        delivered
+            .record_outcome(0, RecipientOutcome::Delivered, None)
+            .unwrap();
+        let admin = {
+            let spool = spool.clone();
+            std::thread::spawn(move || {
+                for at in 0..200 {
+                    spool.reschedule("race", at, |_| true).unwrap();
+                }
+            })
+        };
+        for _ in 0..50 {
+            spool.save(&delivered).unwrap();
+        }
+        admin.join().unwrap();
+        let stored = spool.load("race").unwrap();
+        assert_eq!(stored.recipients[0].outcome, RecipientOutcome::Delivered);
+
+        // A declined reschedule writes nothing; a missing job is an I/O error.
+        assert_eq!(spool.reschedule("race", 7, |_| false), Ok(None));
+        assert_ne!(spool.load("race").unwrap().next_attempt_at, 7);
+        assert_eq!(
+            spool
+                .reschedule("race", 9, |_| true)
+                .unwrap()
+                .unwrap()
+                .next_attempt_at,
+            9
+        );
+        spool.remove("race").unwrap();
+        assert_eq!(spool.reschedule("race", 1, |_| true), Err(QueueError::Io));
     }
 
     #[test]

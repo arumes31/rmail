@@ -11,6 +11,8 @@
 //!
 //! PostgreSQL is not part of these backups; dump it with `pg_dump`. Restore
 //! writes a fresh directory only, with the services stopped (CLI).
+//! After each successful backup only the newest `BACKUP_KEEP` (default 7)
+//! complete `rmail-*` backups are kept.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,9 +47,13 @@ fn existing_includes(data: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+/// Complete backups kept when `BACKUP_KEEP` is unset or invalid.
+const DEFAULT_KEEP: usize = 7;
+
 pub struct BackupWeb {
     data: PathBuf,
     target: PathBuf,
+    keep: usize,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     running: AtomicBool,
     last_error: Mutex<Option<String>>,
@@ -63,9 +69,15 @@ impl BackupWeb {
         if !target.is_absolute() || target.starts_with(&data) || data.starts_with(&target) {
             return None;
         }
+        let keep = std::env::var("BACKUP_KEEP")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|&keep| keep >= 1)
+            .unwrap_or(DEFAULT_KEEP);
         Some(Self {
             data,
             target,
+            keep,
             authorizer,
             running: AtomicBool::new(false),
             last_error: Mutex::new(None),
@@ -170,6 +182,11 @@ async fn start(State(state): State<Arc<BackupWeb>>, headers: HeaderMap) -> Respo
                     BackupLimits::default(),
                 )
                 .map_err(|error| error.to_string())
+            })
+            .and_then(|_| {
+                prune(&worker.target, worker.keep)
+                    .map(|_| ())
+                    .map_err(|_| "backup done, but old backups could not be pruned".to_owned())
             });
         if let Ok(mut last) = worker.last_error.lock() {
             *last = result.err();
@@ -177,6 +194,24 @@ async fn start(State(state): State<Arc<BackupWeb>>, headers: HeaderMap) -> Respo
         worker.running.store(false, Ordering::Release);
     });
     (StatusCode::ACCEPTED, Json(json!({ "started": true }))).into_response()
+}
+
+/// Remove all but the newest `keep` complete backups (`rmail-<stamp>` with a
+/// manifest; names sort by time). Other entries are left alone.
+fn prune(target: &Path, keep: usize) -> std::io::Result<usize> {
+    let mut names: Vec<String> = std::fs::read_dir(target)?
+        .flatten()
+        .filter(|entry| entry.path().join("manifest").is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("rmail-"))
+        .collect();
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    let mut removed = 0;
+    for name in names.iter().skip(keep.max(1)) {
+        std::fs::remove_dir_all(target.join(name))?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 /// `rmail backup create|restore <from> <to>`.
@@ -204,6 +239,34 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_keeps_the_newest_complete_backups_only() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path();
+        for day in 1..=9 {
+            let dir = target.join(format!("rmail-202611{day:02}-000000"));
+            std::fs::create_dir_all(dir.join("objects")).unwrap();
+            std::fs::write(dir.join("manifest"), b"rmail-backup 1\n").unwrap();
+        }
+        // Incomplete runs, staging directories and DB dumps are not touched.
+        std::fs::create_dir_all(target.join("rmail-20250101-000000")).unwrap();
+        std::fs::create_dir_all(target.join("db")).unwrap();
+        assert_eq!(prune(target, 7).unwrap(), 2);
+        let mut left: Vec<String> = std::fs::read_dir(target)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 9);
+        assert_eq!(left[0], "db");
+        assert_eq!(left[1], "rmail-20250101-000000");
+        assert_eq!(left[2], "rmail-20261103-000000");
+        assert_eq!(left[8], "rmail-20261109-000000");
+        // keep 0 is treated as 1: the newest backup always stays.
+        assert_eq!(prune(target, 0).unwrap(), 6);
+        assert!(target.join("rmail-20261109-000000/manifest").is_file());
+    }
 
     #[test]
     fn backup_dir_must_be_outside_the_data_dir_and_cli_round_trips() {

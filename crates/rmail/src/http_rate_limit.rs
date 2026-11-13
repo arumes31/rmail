@@ -46,6 +46,16 @@ impl Default for RateLimitPolicy {
 }
 
 impl RateLimitPolicy {
+    /// Stricter policy for human-facing surfaces (user, admin, DAV): a page
+    /// load's burst of requests passes, sustained guessing is held to 5/s.
+    pub fn interactive() -> Self {
+        Self {
+            burst: 30,
+            refill_per_sec: 5,
+            ..Self::default()
+        }
+    }
+
     pub fn validate(self) -> Result<(), RateLimitError> {
         if !(1..=MAX_BURST).contains(&self.burst)
             || !(1..=MAX_REFILL_PER_SEC).contains(&self.refill_per_sec)
@@ -225,6 +235,32 @@ mod tests {
             max_keys: 2,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn interactive_policy_limits_sustained_requests() {
+        let mut limiter = RateLimiter::new(RateLimitPolicy::interactive()).unwrap();
+        for _ in 0..30 {
+            assert!(matches!(
+                limiter.check("ip", 0).unwrap(),
+                RateLimitDecision::Allow { .. }
+            ));
+        }
+        assert!(matches!(
+            limiter.check("ip", 0).unwrap(),
+            RateLimitDecision::Limited { .. }
+        ));
+        // One second refills five requests, not sixty.
+        for _ in 0..5 {
+            assert!(matches!(
+                limiter.check("ip", 1_000).unwrap(),
+                RateLimitDecision::Allow { .. }
+            ));
+        }
+        assert!(matches!(
+            limiter.check("ip", 1_000).unwrap(),
+            RateLimitDecision::Limited { .. }
+        ));
     }
 
     #[test]

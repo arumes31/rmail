@@ -152,8 +152,49 @@ async fn readiness(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn version(State(state): State<AppState>) -> Response {
+/// The exact build is fingerprinting data, so it needs the monitoring token.
+async fn version(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(denied) = monitoring_denied(&state.settings.monitoring, &headers) {
+        return denied;
+    }
     text_response(StatusCode::OK, &format!("{}\n", state.settings.version))
+}
+
+/// Add browser hardening headers to every response of `router` (apply it to
+/// the final router). `tls` adds HSTS, which is only meaningful over HTTPS;
+/// `/api/` and `/dav` responses are never cached. Existing headers win, except
+/// that sensitive responses always get `Cache-Control: no-store`.
+pub fn with_security_headers(router: Router, tls: bool) -> Router {
+    router.layer(axum::middleware::from_fn(
+        move |request: Request, next: axum::middleware::Next| async move {
+            let path = request.uri().path();
+            let sensitive =
+                path.starts_with("/api/") || path == "/dav" || path.starts_with("/dav/");
+            let mut response = next.run(request).await;
+            security_headers(response.headers_mut(), tls, sensitive);
+            response
+        },
+    ))
+}
+
+fn security_headers(headers: &mut HeaderMap, tls: bool, sensitive: bool) {
+    let defaults = [
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+    ];
+    for (name, value) in defaults {
+        headers
+            .entry(HeaderName::from_static(name))
+            .or_insert(HeaderValue::from_static(value));
+    }
+    if tls {
+        headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert(HeaderValue::from_static("max-age=31536000"));
+    }
+    if sensitive {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
 }
 
 async fn monitoring_health(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1045,4 +1086,40 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn headers_for(tls: bool, uri: &str) -> HeaderMap {
+        let router = Router::new()
+            .route("/", get(|| async { "page" }))
+            .route("/api/v1/x", get(|| async { "api" }))
+            .route("/dav/{*path}", get(|| async { "dav" }));
+        let response = with_security_headers(router, tls)
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        response.headers().clone()
+    }
+
+    #[tokio::test]
+    async fn security_headers_cover_every_response() {
+        let page = headers_for(false, "/").await;
+        assert_eq!(page["x-content-type-options"], "nosniff");
+        assert_eq!(page["referrer-policy"], "no-referrer");
+        assert!(page.get(header::STRICT_TRANSPORT_SECURITY).is_none());
+        assert!(page.get(header::CACHE_CONTROL).is_none());
+
+        let page = headers_for(true, "/").await;
+        assert_eq!(page[header::STRICT_TRANSPORT_SECURITY], "max-age=31536000");
+
+        for uri in ["/api/v1/x", "/dav/user/calendar/"] {
+            let sensitive = headers_for(true, uri).await;
+            assert_eq!(sensitive[header::CACHE_CONTROL], "no-store", "{uri}");
+            assert_eq!(sensitive["x-content-type-options"], "nosniff", "{uri}");
+        }
+    }
 }

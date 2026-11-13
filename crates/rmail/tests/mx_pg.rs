@@ -215,7 +215,9 @@ async fn mx_directory_postgres_contract() {
         replies.push(feed("MAIL FROM:<sales@example.test>\r\n".into()));
         replies.push(feed("RCPT TO:<Someone@Remote.example>\r\n".into()));
         replies.push(feed("DATA\r\n".into()));
-        replies.push(feed("Subject: x\r\n\r\nbody\r\n.\r\n".into()));
+        replies.push(feed(
+            "From: sales@example.test\r\nSubject: x\r\n\r\nbody\r\n.\r\n".into(),
+        ));
         replies
     })
     .await
@@ -284,7 +286,7 @@ async fn mx_directory_postgres_contract() {
             feed("RCPT TO:<x@remote.example>\r\n".into());
             let data = feed("DATA\r\n".into());
             if data.starts_with("354") {
-                replies.push(feed("x\r\n.\r\n".into()));
+                replies.push(feed("From: alice@example.test\r\n\r\nx\r\n.\r\n".into()));
             } else {
                 replies.push(data);
             }

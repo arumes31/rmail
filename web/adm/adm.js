@@ -1736,17 +1736,18 @@
     code.autocomplete = "one-time-code";
     if (status.enabled) {
       field(wrapper, "Current code", code, "Two-factor sign-in is on. Enter a code from your authenticator app to turn it off.");
+      const offPassword = field(wrapper, "Password", input("password", ""), "Your admin password, to confirm the change.");
       showDialog({
         title: "Two-factor sign-in",
         body: wrapper,
         confirmLabel: "Turn off",
         onConfirm: async () => {
           try {
-            await api("/session/totp", "DELETE", { code: code.value.trim() });
+            await api("/session/totp", "DELETE", { code: code.value.trim(), password: offPassword.value });
             toast("Two-factor sign-in is off.");
             return true;
           } catch (error) {
-            if (error.status === 401) toast("The code was not accepted.", "error");
+            if (error.status === 401) toast("The code or password was not accepted.", "error");
             else handleError(error);
             return false;
           }
@@ -1769,17 +1770,19 @@
     link.textContent = "otpauth link";
     wrapper.appendChild(link);
     field(wrapper, "Code from the app", code);
+    const onPassword = field(wrapper, "Password", input("password", ""), "Your admin password, to confirm the change.");
     showDialog({
       title: "Turn on two-factor sign-in",
       body: wrapper,
       confirmLabel: "Turn on",
       onConfirm: async () => {
         try {
-          await api("/session/totp", "POST", { secret: fresh.secret, code: code.value.trim() });
+          await api("/session/totp", "POST", { secret: fresh.secret, code: code.value.trim(), password: onPassword.value });
           toast("Two-factor sign-in is on.");
           return true;
         } catch (error) {
           if (error.status === 400) toast(error.message, "error");
+          else if (error.status === 401) toast("The code or password was not accepted.", "error");
           else handleError(error);
           return false;
         }
@@ -1801,13 +1804,14 @@
             run: () => {
               const wrapper = node("div", "adm-form adm-form--dialog");
               const name = field(wrapper, "Name", input("text", ""), "What the token is for, for example \"backup script\".");
+              const days = field(wrapper, "Valid for (days)", input("number", "90"), "1 to 366 days. The token stops working when it expires or when you are disabled.");
               showDialog({
                 title: "New API token",
                 body: wrapper,
                 confirmLabel: "Create",
                 onConfirm: async () => {
                   try {
-                    const result = await api("/tokens", "POST", { name: name.value.trim() });
+                    const result = await api("/tokens", "POST", { name: name.value.trim(), days: Number(days.value) || 90 });
                     showConfirm("Copy the token now", `${result.token}\n\nIt will not be shown again. Send it as: Authorization: Bearer <token>`, "Done", () => true);
                     render();
                     return true;

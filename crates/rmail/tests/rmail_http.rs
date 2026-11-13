@@ -128,13 +128,33 @@ async fn prometheus_metrics_use_the_rmail_names_and_bounded_labels() {
 }
 
 #[tokio::test]
-async fn version_is_public_plain_text() {
+async fn version_requires_the_monitoring_token() {
+    for uri in ["/version", "/VERSION"] {
+        let anonymous = request(
+            http_router(unavailable_database(), settings()),
+            "GET",
+            uri,
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        let disabled = request(
+            http_router(unavailable_database(), HttpSettings::default()),
+            "GET",
+            uri,
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
     let response = request(
         http_router(unavailable_database(), settings()),
         "GET",
         "/version",
         "",
-        None,
+        Some("0123456789abcdef0123456789abcdef"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);

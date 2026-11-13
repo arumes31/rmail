@@ -15,11 +15,13 @@
 //! OUTBOUND_POOL=on|off                 (default on)
 //! OUTBOUND_DSN=on|off                  (default on)
 //! OUTBOUND_POSTMASTER=postmaster@host
+//! OUTBOUND_MTA_STS=on|off              (default on; off when OUTBOUND_TLS=none)
 //! ```
 //!
 //! No vendor DNS or trust default is used: the service is disabled unless
 //! explicitly enabled and a DNS server is supplied. TLS uses the webpki root
-//! set when not `none`.
+//! set when not `none`. MTA-STS (RFC 8461, [`crate::mta_sts`]) makes domains
+//! with an `enforce` policy get certificate-verified TLS to a policy MX only.
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -265,6 +267,11 @@ impl QueueService {
             Some("off") => false,
             Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_POOL")),
         };
+        let mta_sts = match lookup("OUTBOUND_MTA_STS").as_deref() {
+            None | Some("on") => tls != TlsPolicy::None,
+            Some("off") => false,
+            Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_MTA_STS")),
+        };
         let dsn_enabled = match lookup("OUTBOUND_DSN").as_deref() {
             None | Some("on") => true,
             Some("off") => false,
@@ -315,17 +322,21 @@ impl QueueService {
         };
         config.validate()?;
         let spool = QueueSpool::create(queue_root).map_err(|_| ServiceConfigError::Queue)?;
-        let resolver = UdpTcpResolver::new(ResolverConfig {
-            server: dns_server,
-            ..ResolverConfig::default()
-        })
-        .map_err(|_| ServiceConfigError::Dns)?;
+        let resolver: Arc<dyn DnsResolver> = Arc::new(
+            UdpTcpResolver::new(ResolverConfig {
+                server: dns_server,
+                ..ResolverConfig::default()
+            })
+            .map_err(|_| ServiceConfigError::Dns)?,
+        );
+        if mta_sts {
+            let source = crate::mta_sts::HttpsPolicySource::new(resolver.clone())
+                .map_err(|_| ServiceConfigError::Client)?;
+            client = client.with_mta_sts(Arc::new(crate::mta_sts::MtaSts::new(Arc::new(source))));
+        }
         Ok(Some(Self {
             spool,
-            outbound: Some(Outbound {
-                resolver: Arc::new(resolver),
-                client,
-            }),
+            outbound: Some(Outbound { resolver, client }),
             local: None,
             wake: Arc::new(Notify::new()),
             stats: None,

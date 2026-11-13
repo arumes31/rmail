@@ -11,6 +11,10 @@
     fi
 
     password_names=(POSTGRES_PASSWORD RMAIL_LAB_MIGRATOR_PASSWORD RMAIL_LAB_APP_PASSWORD RMAIL_LAB_DOVECOT_PASSWORD)
+    # Optional read-only dump role (production pg-backup).
+    if [[ -n ${RMAIL_LAB_BACKUP_PASSWORD:-} ]]; then
+        password_names+=(RMAIL_LAB_BACKUP_PASSWORD)
+    fi
     for ((i = 0; i < ${#password_names[@]}; i++)); do
         name=${password_names[i]}
         if [[ -z ${!name:-} ]]; then
@@ -35,6 +39,7 @@
 \getenv migrator_password RMAIL_LAB_MIGRATOR_PASSWORD
 \getenv app_password RMAIL_LAB_APP_PASSWORD
 \getenv dovecot_password RMAIL_LAB_DOVECOT_PASSWORD
+\getenv backup_password RMAIL_LAB_BACKUP_PASSWORD
 BEGIN;
 SET LOCAL password_encryption = 'scram-sha-256';
 CREATE ROLE rmail_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD :'migrator_password';
@@ -51,6 +56,13 @@ ALTER ROLE rmail_app IN DATABASE rmail SET search_path = rmail, pg_catalog;
 ALTER ROLE rmail_dovecot IN DATABASE rmail SET search_path = rmail, pg_catalog;
 -- Future routine access must be granted explicitly by each migration too.
 ALTER DEFAULT PRIVILEGES FOR ROLE rmail_migrator REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+-- pg_dump role: reads everything, writes nothing. INHERIT so the
+-- pg_read_all_data membership applies without SET ROLE.
+\if :{?backup_password}
+CREATE ROLE rmail_backup LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS PASSWORD :'backup_password';
+GRANT pg_read_all_data TO rmail_backup;
+GRANT CONNECT ON DATABASE rmail TO rmail_backup;
+\endif
 COMMIT;
 SQL
     then

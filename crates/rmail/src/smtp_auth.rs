@@ -461,7 +461,7 @@ impl SmtpAuthenticator {
             // The credential view supplies current activation and session
             // expiry. No password column is selected. The domain cap applies
             // before transmission; oversize values are errors, not truncation.
-            let row = sqlx::query("SELECT a.address,a.disabled,a.strict_from_disabled,a.user_revision,CASE WHEN octet_length(a.domain_name)<=1024 THEN a.domain_name ELSE NULL END AS domain_name,coalesce(octet_length(a.domain_name)>1024,false) AS oversized FROM rmail.identity_smtp_credentials c JOIN rmail.identity_sender_accounts a ON a.address=c.address AND a.generation_id=c.generation_id AND a.account_auth_version=c.account_auth_version AND a.generation_auth_version=c.generation_auth_version AND a.activation_auth_version=c.activation_auth_version WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.credential_kind=$6 AND c.credential_id IS NOT DISTINCT FROM $7 AND c.credential_auth_version=$8 AND c.disabled IS FALSE AND a.disabled IS FALSE LIMIT 1")
+            let row = sqlx::query("SELECT a.address,a.disabled,a.strict_from_disabled,a.user_revision,CASE WHEN octet_length(a.domain_name)<=1024 THEN a.domain_name ELSE NULL END AS domain_name,coalesce(octet_length(a.domain_name)>1024,false) AS oversized FROM rmail.identity_smtp_credentials_for($1) c JOIN rmail.identity_sender_accounts a ON a.address=c.address AND a.generation_id=c.generation_id AND a.account_auth_version=c.account_auth_version AND a.generation_auth_version=c.generation_auth_version AND a.activation_auth_version=c.activation_auth_version WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.credential_kind=$6 AND c.credential_id IS NOT DISTINCT FROM $7 AND c.credential_auth_version=$8 AND c.disabled IS FALSE AND a.disabled IS FALSE LIMIT 1")
                 .bind(&grant.address)
                 .bind(grant.identity.generation_id)
                 .bind(grant.identity.account_version)
@@ -544,7 +544,7 @@ impl SmtpAuthenticator {
             // Both optional joins preserve a valid grant when no policy or alias
             // exists. Password material is not selected. Field caps are applied
             // before transfer so oversized data cannot become a truncated match.
-            let row = sqlx::query("SELECT a.address,a.disabled,a.strict_from_disabled,a.user_revision,CASE WHEN octet_length(a.domain_name)<=1024 THEN a.domain_name ELSE NULL END AS domain_name,coalesce(octet_length(a.domain_name)>1024,false) AS domain_oversized,p.enabled AS policy_enabled,p.alias_profile AS policy_alias_profile,p.address_profile AS policy_address_profile,p.source_key AS policy_source_key,p.policy_version,r.address AS alias_address,CASE WHEN octet_length(r.redirect_to_legacy)<=65536 THEN r.redirect_to_legacy ELSE NULL END AS alias_redirect,coalesce(octet_length(r.redirect_to_legacy)>65536,false) AS redirect_oversized FROM rmail.identity_smtp_credentials c JOIN rmail.identity_sender_accounts a ON a.address=c.address AND a.generation_id=c.generation_id AND a.account_auth_version=c.account_auth_version AND a.generation_auth_version=c.generation_auth_version AND a.activation_auth_version=c.activation_auth_version LEFT JOIN rmail.smtp_sender_policy_settings p ON true LEFT JOIN rmail.identity_sender_aliases r ON r.generation_id=c.generation_id AND r.address=$9 WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.credential_kind=$6 AND c.credential_id IS NOT DISTINCT FROM $7 AND c.credential_auth_version=$8 AND c.disabled IS FALSE AND a.disabled IS FALSE LIMIT 1")
+            let row = sqlx::query("SELECT a.address,a.disabled,a.strict_from_disabled,a.user_revision,CASE WHEN octet_length(a.domain_name)<=1024 THEN a.domain_name ELSE NULL END AS domain_name,coalesce(octet_length(a.domain_name)>1024,false) AS domain_oversized,p.enabled AS policy_enabled,p.alias_profile AS policy_alias_profile,p.address_profile AS policy_address_profile,p.source_key AS policy_source_key,p.policy_version,r.address AS alias_address,CASE WHEN octet_length(r.redirect_to_legacy)<=65536 THEN r.redirect_to_legacy ELSE NULL END AS alias_redirect,coalesce(octet_length(r.redirect_to_legacy)>65536,false) AS redirect_oversized FROM rmail.identity_smtp_credentials_for($1) c JOIN rmail.identity_sender_accounts a ON a.address=c.address AND a.generation_id=c.generation_id AND a.account_auth_version=c.account_auth_version AND a.generation_auth_version=c.generation_auth_version AND a.activation_auth_version=c.activation_auth_version LEFT JOIN rmail.smtp_sender_policy_settings p ON true LEFT JOIN rmail.identity_sender_aliases r ON r.generation_id=c.generation_id AND r.address=$9 WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.credential_kind=$6 AND c.credential_id IS NOT DISTINCT FROM $7 AND c.credential_auth_version=$8 AND c.disabled IS FALSE AND a.disabled IS FALSE LIMIT 1")
                 .bind(&grant.address)
                 .bind(grant.identity.generation_id)
                 .bind(grant.identity.account_version)
@@ -649,7 +649,7 @@ impl SmtpAuthenticator {
         let mut connection = PgConnection::connect_with(&self.options)
             .await
             .map_err(|_| SmtpAuthError::Unavailable)?;
-        let rows = sqlx::query("SELECT generation_id,account_auth_version,generation_auth_version,activation_auth_version,credential_kind,credential_id,credential_auth_version,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM rmail.identity_smtp_credentials WHERE address=$1 LIMIT $2")
+        let rows = sqlx::query("SELECT generation_id,account_auth_version,generation_auth_version,activation_auth_version,credential_kind,credential_id,credential_auth_version,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM rmail.identity_smtp_credentials_for($1) WHERE address=$1 LIMIT $2")
             .bind(address).bind((self.policy.max_candidates + 1) as i64)
             .fetch_all(&mut connection).await.map_err(|_| SmtpAuthError::Unavailable)?;
         if rows.len() > self.policy.max_candidates {
@@ -723,7 +723,7 @@ impl SmtpAuthenticator {
         let mut connection = PgConnection::connect_with(&self.options)
             .await
             .map_err(|_| SmtpAuthError::Unavailable)?;
-        let row = sqlx::query("SELECT c.credential_kind,c.credential_id,c.credential_auth_version FROM rmail.identity_smtp_credentials c JOIN unnest($6::text[],$7::bigint[],$8::bigint[]) AS proof(kind,id,version) ON c.credential_kind=proof.kind AND c.credential_id IS NOT DISTINCT FROM proof.id AND c.credential_auth_version=proof.version WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.disabled IS FALSE ORDER BY CASE c.credential_kind WHEN 'main' THEN 0 ELSE 1 END,c.credential_id ASC NULLS FIRST LIMIT 1")
+        let row = sqlx::query("SELECT c.credential_kind,c.credential_id,c.credential_auth_version FROM rmail.identity_smtp_credentials_for($1) c JOIN unnest($6::text[],$7::bigint[],$8::bigint[]) AS proof(kind,id,version) ON c.credential_kind=proof.kind AND c.credential_id IS NOT DISTINCT FROM proof.id AND c.credential_auth_version=proof.version WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.disabled IS FALSE ORDER BY CASE c.credential_kind WHEN 'main' THEN 0 ELSE 1 END,c.credential_id ASC NULLS FIRST LIMIT 1")
             .bind(address).bind(identity.generation_id).bind(identity.account_version)
             .bind(identity.generation_version).bind(identity.activation_version)
             .bind(kinds).bind(ids).bind(versions)
@@ -846,7 +846,7 @@ impl SmtpAuthenticator {
         let mut connection = PgConnection::connect_with(&self.options)
             .await
             .map_err(|_| SmtpAuthError::Unavailable)?;
-        let rows=sqlx::query("SELECT generation_id,user_revision,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM rmail.identity_smtp_candidates WHERE address=$1 LIMIT $2")
+        let rows=sqlx::query("SELECT generation_id,user_revision,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM rmail.identity_smtp_candidates_for($1) WHERE address=$1 LIMIT $2")
             .bind(address).bind((self.policy.max_candidates+1) as i64).fetch_all(&mut connection).await.map_err(|_|SmtpAuthError::Unavailable)?;
         if rows.len() > self.policy.max_candidates {
             return Err(SmtpAuthError::LimitExceeded);
@@ -912,13 +912,9 @@ fn password_error(error: PasswordError) -> SmtpAuthError {
         _ => SmtpAuthError::UnsupportedCredential,
     }
 }
-// Fixed 5000-round SHA512-crypt hash (upstream vector) so misses cost a real verify.
-const DUMMY_SHA512_HASH: &str = "$6$rounds=5000$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1";
-
+// Misses cost one verify at the rounds of newly created hashes (100 000).
 fn burn_dummy_hash(password: &[u8]) {
-    if let Ok(prepared) = prepare_sha512(DUMMY_SHA512_HASH, 5_000) {
-        let _ = std::hint::black_box(prepared.verify(password));
-    }
+    crate::admin_session::verify_dummy(password);
 }
 
 /// Unknown or disabled logins pay the same CPU cost and permit as a real verify.
@@ -1173,14 +1169,14 @@ mod tests {
         let (request, release) = paused_grant(&auth).await;
         race_sql(
             &mut owner,
-            "REVOKE SELECT ON rmail.identity_smtp_credentials FROM rmail_app",
+            "REVOKE EXECUTE ON FUNCTION rmail.identity_smtp_credentials_for(text) FROM rmail_app",
         )
         .await;
         release.send(()).unwrap();
         let result = request.await.unwrap();
         race_sql(
             &mut owner,
-            "GRANT SELECT ON rmail.identity_smtp_credentials TO rmail_app",
+            "GRANT EXECUTE ON FUNCTION rmail.identity_smtp_credentials_for(text) TO rmail_app",
         )
         .await;
         assert!(
@@ -1279,12 +1275,6 @@ mod tests {
             .clone()
             .try_acquire_owned()
             .expect("posthash timeout leaked capacity");
-    }
-    #[test]
-    fn dummy_hash_costs_a_full_default_round_verify() {
-        let prepared = prepare_sha512(DUMMY_SHA512_HASH, 5_000).unwrap();
-        assert_eq!(prepared.rounds(), 5_000);
-        assert_eq!(prepared.verify(RACE_PASSWORD), Ok(false));
     }
 
     #[tokio::test]

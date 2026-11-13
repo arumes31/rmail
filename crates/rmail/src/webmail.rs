@@ -1277,6 +1277,7 @@ struct PasswordChange {
 async fn change_password(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
+    client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
     Json(change): Json<PasswordChange>,
 ) -> Response {
     let Some(address) = state.users.signed_in(&headers) else {
@@ -1293,25 +1294,45 @@ async fn change_password(
     if let Err(problem) = crate::admin_users::check_new_password(&new) {
         return reply(StatusCode::BAD_REQUEST, problem);
     }
+    // A stolen session must not become a password-guessing oracle: the
+    // current-password check shares the sign-in failure budget.
+    let throttle = state.users.throttle();
+    let keys = crate::failure_throttle::LoginKeys::new(
+        client.map(|axum::extract::Extension(addr)| addr.0),
+        &address,
+    );
+    if throttle
+        .reserve_login(&keys, crate::failure_throttle::now_ms())
+        .is_err()
+    {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, try again later",
+        );
+    }
     match state
         .users
         .authenticator()
         .authenticate_grant(&address, &current)
         .await
     {
-        Ok(Some(_)) => {}
+        Ok(Some(_)) => throttle.succeed_login(&keys),
         Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => {
             return reply(StatusCode::FORBIDDEN, "the current password is wrong");
         }
         Err(_) => {
+            throttle.release_login(&keys);
             return reply(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "password check unavailable",
             );
         }
     }
+    let hash_input = new.clone();
     let hash =
-        match tokio::task::spawn_blocking(move || crate::admin_users::hash_password(&new)).await {
+        match tokio::task::spawn_blocking(move || crate::admin_users::hash_password(&hash_input))
+            .await
+        {
             Ok(Ok(hash)) => hash,
             _ => return reply(StatusCode::SERVICE_UNAVAILABLE, "password change failed"),
         };
@@ -1323,7 +1344,19 @@ async fn change_password(
         .execute(&pool)
         .await
     {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // Other sessions end now; this one continues with a grant for
+            // the new password (or ends at its next re-check without one).
+            let grant = state
+                .users
+                .authenticator()
+                .authenticate_grant(&address, &new)
+                .await
+                .ok()
+                .flatten();
+            state.users.password_changed(&headers, grant);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "password change failed"),
     }
 }

@@ -135,12 +135,13 @@ async fn change(
     let root = state.root.clone();
     let write = request.write;
     let result = tokio::task::spawn_blocking(move || {
-        let mut list = crate::dav_server::read_shares(&root, &owner, kind, &collection);
-        list.retain(|s| !s.address.eq_ignore_ascii_case(&address));
-        if add {
-            list.push(Share { address, write });
-        }
-        crate::dav_server::set_shares(&root, &owner, kind, &collection, &list)
+        // Locked read-modify-write: concurrent edits of one list keep each other.
+        crate::dav_server::update_shares(&root, &owner, kind, &collection, |list| {
+            list.retain(|s| !s.address.eq_ignore_ascii_case(&address));
+            if add {
+                list.push(Share { address, write });
+            }
+        })
     })
     .await;
     match result {
@@ -231,5 +232,37 @@ mod tests {
             call(&router, "PUT", Some(&own)).await.0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_admin_shares_are_all_kept() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("ann@example.com/calendars/default")).unwrap();
+        let router = Arc::new(SharingAdminState::new(
+            root.path().to_owned(),
+            Arc::new(Allow),
+        ))
+        .router();
+        let calls: Vec<_> = (0..16)
+            .map(|n| {
+                let router = router.clone();
+                tokio::spawn(async move {
+                    let body = format!(
+                        r#"{{"owner":"ann@example.com","kind":"calendar","collection":"default","address":"u{n}@example.com"}}"#
+                    );
+                    call(&router, "PUT", Some(&body)).await.0
+                })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.await.unwrap(), StatusCode::OK);
+        }
+        let kept = crate::dav_server::read_shares(
+            root.path(),
+            "ann@example.com",
+            Kind::Calendar,
+            "default",
+        );
+        assert_eq!(kept.len(), 16);
     }
 }

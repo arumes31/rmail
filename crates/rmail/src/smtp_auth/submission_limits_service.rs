@@ -393,7 +393,7 @@ async fn require_current(
         CredentialSource::Session(id) => ("session", Some(id)),
     };
     let current: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM rmail.identity_smtp_credentials c
+        "SELECT EXISTS(SELECT 1 FROM rmail.identity_smtp_credentials_for($1) c
          WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3
          AND c.generation_auth_version=$4 AND c.activation_auth_version=$5
          AND c.credential_kind=$6 AND c.credential_id IS NOT DISTINCT FROM $7

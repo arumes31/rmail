@@ -542,7 +542,7 @@ impl SrsRewriter {
         )
     }
 
-    fn forward(&self, sender: &str) -> Result<String, ()> {
+    pub(crate) fn forward(&self, sender: &str) -> Result<String, ()> {
         self.srs
             .forward(sender, &self.domain, Self::now())
             .map(|f| f.address)
@@ -776,6 +776,14 @@ impl RecipientSink for MxSink {
         // A bounce to one of our SRS addresses goes back to the original sender.
         let targets = if let Some(reversed) = self.srs.as_ref().and_then(|srs| srs.reverse(address))
         {
+            // Only bounces (null sender) may use the reverse path; anything
+            // else would make every valid SRS address an open relay.
+            if self.sender.is_some() {
+                return RcptResult::Rejected(Failure::permanent(
+                    "5.7.1",
+                    "Recipient address rejected",
+                ));
+            }
             let Ok(original) = reversed else {
                 return RcptResult::Rejected(Failure::permanent("5.1.1", "Invalid SRS address"));
             };
@@ -1150,6 +1158,54 @@ fn merge_classifier(verdict: &mut crate::spam_policy::Verdict, outcome: crate::a
 pub const ALLOW_SCORE_BONUS: f64 = 5.0;
 
 pub const MAX_CONNECTIONS: usize = 128;
+/// Concurrent MX (port 25) connections one client IP may hold, so a single
+/// host cannot take every [`MAX_CONNECTIONS`] slot.
+// shortcut: keyed by exact IP; an IPv6 client can rotate within its /64, key by prefix if that is abused.
+pub const MAX_CONNECTIONS_PER_IP: usize = 16;
+
+/// Open connections per client IP; a [`PeerSlot`] gives its slot back on drop.
+#[derive(Default)]
+struct PeerSlots(std::sync::Mutex<HashMap<std::net::IpAddr, usize>>);
+
+struct PeerSlot {
+    slots: Arc<PeerSlots>,
+    ip: std::net::IpAddr,
+}
+
+impl PeerSlots {
+    fn acquire(self: &Arc<Self>, ip: std::net::IpAddr, limit: usize) -> Option<PeerSlot> {
+        let mut open = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = open.entry(ip).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(PeerSlot {
+            slots: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut open = self
+            .slots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = open.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
+
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1178,6 +1234,8 @@ where
     Session::new(config.clone(), make_sink()).map_err(|_| "invalid SMTP session policy")?;
     let make_sink = Arc::new(make_sink);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let peer_slots = (service == crate::connection_diagnostics::Service::Smtp)
+        .then(|| Arc::new(PeerSlots::default()));
     let mut sessions = tokio::task::JoinSet::new();
     loop {
         if *stop.borrow() {
@@ -1206,6 +1264,21 @@ where
                     }
                     continue;
                 };
+                let peer_slot = match &peer_slots {
+                    Some(slots) => match slots.acquire(peer.ip(), MAX_CONNECTIONS_PER_IP) {
+                        Some(slot) => Some(slot),
+                        None => {
+                            if mode == TlsMode::StartTls {
+                                let mut stream = stream;
+                                let _ = stream
+                                    .write_all(b"421 4.7.0 Too many connections from your host\r\n")
+                                    .await;
+                            }
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 let config = config.clone();
                 let make_sink = make_sink.clone();
                 let tls = tls.borrow().clone();
@@ -1214,6 +1287,7 @@ where
                 let checks = checks.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
+                    let _peer_slot = peer_slot;
                     let tracked = registry
                         .as_ref()
                         .and_then(|registry| registry.open(service, peer.ip(), false));
@@ -1821,6 +1895,10 @@ mod tests {
             assert!(text(s.feed(rcpt.as_bytes())).starts_with("250 "));
             s.feed(b"DATA\r\n");
             assert!(text(s.feed(b"bounce\r\n.\r\n")).starts_with("250 "));
+            // A non-null sender cannot relay through a valid SRS address.
+            s.feed(b"MAIL FROM:<spammer@evil.example>\r\n");
+            assert!(text(s.feed(rcpt.as_bytes())).starts_with("550 5.7.1"));
+            s.feed(b"RSET\r\n");
         }
         let jobs = queue.0.lock().unwrap();
         assert_eq!(jobs[2].0, None);
@@ -1936,5 +2014,29 @@ mod tests {
             route_from("who@example.test", Some(&domain), None),
             Route::Rejected(f) if f.status == "5.1.1"
         ));
+    }
+
+    #[test]
+    fn per_ip_connection_slots_cap_and_release_on_drop() {
+        let slots = Arc::new(PeerSlots::default());
+        let ip: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let other: std::net::IpAddr = "192.0.2.8".parse().unwrap();
+        let held: Vec<_> = (0..3).map(|_| slots.acquire(ip, 3).unwrap()).collect();
+        assert!(slots.acquire(ip, 3).is_none());
+        // Another client is unaffected.
+        assert!(slots.acquire(other, 3).is_some());
+        drop(held);
+        assert!(slots.0.lock().unwrap().is_empty());
+        assert!(slots.acquire(ip, 3).is_some());
+    }
+
+    #[test]
+    fn send_as_aliases_are_enabled_forward_only_rows() {
+        // `may_send_as` reads this view: a mailbox that merely forwards, or a
+        // disabled alias, must not grant send-as.
+        let sql = include_str!("../migrations/0036_sender_alias_redirect_only.sql");
+        assert!(sql.contains("u.redirect_only IS TRUE"));
+        assert!(sql.contains("u.disabled IS NOT TRUE"));
+        assert!(sql.contains("GRANT SELECT ON rmail.identity_sender_aliases TO rmail_app"));
     }
 }

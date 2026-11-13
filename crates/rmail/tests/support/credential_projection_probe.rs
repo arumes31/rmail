@@ -30,13 +30,13 @@ async fn denied(db: &mut PgConnection, sql: &'static str) {
 pub async fn run(owner: &mut PgConnection, app: &mut PgConnection, dovecot: &mut PgConnection) {
     // A missing view is an intentional RED, not silently skipped coverage.
     check(
-        app,
+        owner,
         "SELECT count(*) > 0 FROM rmail.identity_smtp_credentials",
         "active credential rows required",
     )
     .await;
     check(owner, "SELECT coalesce(reloptions @> ARRAY['security_barrier=true'],false) FROM pg_class WHERE oid='rmail.identity_smtp_credentials'::regclass", "credential view security barrier required").await;
-    check(owner, "SELECT has_table_privilege('rmail_app','rmail.identity_smtp_credentials','SELECT') AND NOT has_table_privilege('rmail_app','rmail.identity_smtp_credentials','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')", "credential view must be read-only for app").await;
+    check(owner, "SELECT NOT has_table_privilege('rmail_app','rmail.identity_smtp_credentials','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND has_function_privilege('rmail_app','rmail.identity_smtp_credentials_for(text)','EXECUTE')", "app reads credentials only per address").await;
     denied(dovecot, "SELECT * FROM rmail.identity_smtp_credentials").await;
     denied(app, "SELECT * FROM rmail.identity_webauthn").await;
     denied(app, "SELECT * FROM rmail.identity_users").await;

@@ -158,7 +158,7 @@ impl Writer {
                     }
                 }
                 _ = purge.tick() => {
-                    let _ = sqlx::query("DELETE FROM rmail.message_trace WHERE at < clock_timestamp() - make_interval(days => $1)")
+                    let _ = sqlx::query("SELECT rmail.message_trace_purge($1)")
                         .bind(RETENTION_DAYS)
                         .execute(&self.pool)
                         .await;

@@ -70,6 +70,7 @@ pub struct LocalDelivery {
     sieve: Option<Arc<SieveLibrary>>,
     home: Option<HomeDelivery>,
     lists: Option<Arc<crate::sender_lists::SenderLists>>,
+    srs: Option<crate::mx::SrsRewriter>,
 }
 
 impl LocalDelivery {
@@ -119,6 +120,7 @@ impl LocalDelivery {
             sieve,
             home,
             lists: None,
+            srs: None,
         };
         delivery.sink()?;
         Ok(delivery)
@@ -127,6 +129,12 @@ impl LocalDelivery {
     /// Apply per-mailbox safe/blocked senders to every sink.
     pub fn with_sender_lists(mut self, lists: Arc<crate::sender_lists::SenderLists>) -> Self {
         self.lists = Some(lists);
+        self
+    }
+
+    /// SRS for Sieve redirects to outside addresses (same secret as the MX).
+    pub fn with_srs(mut self, srs: Option<crate::mx::SrsRewriter>) -> Self {
+        self.srs = srs;
         self
     }
 
@@ -156,7 +164,8 @@ impl LocalDelivery {
         let sink = match &self.lists {
             Some(lists) => sink.with_sender_lists(lists.clone()),
             None => sink,
-        };
+        }
+        .with_srs(self.srs.clone());
         Ok(match &self.home {
             Some(home) => sink
                 .with_home_overrides((*home.overrides).clone())

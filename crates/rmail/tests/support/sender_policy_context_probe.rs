@@ -170,8 +170,8 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
     let active: i64 = sqlx::query_scalar("SELECT count(*) FROM rmail.identity_sender_aliases WHERE generation_id=$1 AND address='z@example.invalid'")
         .bind(generation).fetch_one(&mut app).await.expect("active disabled alias candidate");
     assert_eq!(
-        active, 1,
-        "raw candidate projection must not introduce a disabled/redirect-only filter"
+        active, 0,
+        "send-as aliases are enabled forward-only rows; a disabled alias grants nothing"
     );
 
     execute(owner, "INSERT INTO rmail.smtp_sender_policy(singleton,enabled,alias_profile,address_profile,source_key,policy_version) VALUES(true,true,'LegacySqliteLikeV1','HarakaJavascriptV1','synthetic-policy',-1)").await;

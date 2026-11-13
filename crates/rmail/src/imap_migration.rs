@@ -34,6 +34,11 @@ const MAX_LINE: usize = 1024 * 1024;
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_JOBS: usize = 1000;
+/// Bytes one command's replies may total: one maximal message plus slack for
+/// the surrounding lines.
+const MAX_COMMAND_BYTES: usize = MAX_MESSAGE + 16 * 1024 * 1024;
+/// Untagged replies one command may collect.
+const MAX_REPLIES: usize = 100_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,6 +83,9 @@ pub struct MigrationState {
     jobs: Mutex<Vec<Job>>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     wake: tokio::sync::Notify,
+    /// Allow remote hosts on loopback/private/link-local addresses
+    /// (`MIGRATION_ALLOW_PRIVATE=true`); off by default against SSRF.
+    allow_private: bool,
 }
 
 fn now() -> u64 {
@@ -92,6 +100,18 @@ impl MigrationState {
         dir: PathBuf,
         mail_root: PathBuf,
         authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    ) -> std::io::Result<Arc<Self>> {
+        let allow_private = std::env::var("MIGRATION_ALLOW_PRIVATE")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
+        Self::open_with(dir, mail_root, authorizer, allow_private)
+    }
+
+    /// [`Self::open`] with an explicit private-address policy.
+    pub fn open_with(
+        dir: PathBuf,
+        mail_root: PathBuf,
+        authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+        allow_private: bool,
     ) -> std::io::Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("jobs.json");
@@ -115,6 +135,7 @@ impl MigrationState {
             jobs: Mutex::new(jobs),
             authorizer,
             wake: tokio::sync::Notify::new(),
+            allow_private,
         });
         state.save();
         Ok(state)
@@ -217,6 +238,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 /// One untagged or tagged response: the line text (literals replaced by
 /// `{n}`) and the literal payloads in order.
+#[derive(Debug)]
 struct Reply {
     line: String,
     literals: Vec<Vec<u8>>,
@@ -225,25 +247,40 @@ struct Reply {
 struct Client {
     io: BufReader<Box<dyn Stream>>,
     tag: u32,
+    /// Byte budget for the replies to one command.
+    max_bytes: usize,
+    /// Untagged replies one command may collect.
+    max_replies: usize,
 }
 
 impl Client {
-    async fn read_reply(&mut self) -> Result<Reply, String> {
+    fn new(stream: Box<dyn Stream>) -> Self {
+        Self {
+            io: BufReader::new(stream),
+            tag: 0,
+            max_bytes: MAX_COMMAND_BYTES,
+            max_replies: MAX_REPLIES,
+        }
+    }
+
+    /// Read one reply, charging every byte to `budget` so a hostile server
+    /// cannot make one command buffer more than the budget.
+    async fn read_reply(&mut self, budget: &mut usize) -> Result<Reply, String> {
         let mut line = String::new();
         let mut literals = Vec::new();
         loop {
             let mut part = Vec::new();
+            let limit = MAX_LINE.min(*budget) as u64;
             let read = tokio::time::timeout(
                 IO_TIMEOUT,
-                (&mut self.io)
-                    .take(MAX_LINE as u64)
-                    .read_until(b'\n', &mut part),
+                (&mut self.io).take(limit).read_until(b'\n', &mut part),
             )
             .await
             .map_err(|_| "remote server timed out".to_string())?
             .map_err(|e| format!("connection error: {e}"))?;
+            *budget -= read;
             if read == 0 || !part.ends_with(b"\n") {
-                return Err("connection closed or line too long".into());
+                return Err("connection closed, line too long or reply too large".into());
             }
             let text = String::from_utf8_lossy(&part);
             let text = text.trim_end_matches(['\r', '\n']);
@@ -259,11 +296,22 @@ impl Client {
             if size > MAX_MESSAGE {
                 return Err(format!("message larger than {MAX_MESSAGE} bytes"));
             }
-            let mut literal = vec![0; size];
-            tokio::time::timeout(IO_TIMEOUT, self.io.read_exact(&mut literal))
-                .await
-                .map_err(|_| "remote server timed out".to_string())?
-                .map_err(|e| format!("connection error: {e}"))?;
+            if size > *budget {
+                return Err("remote reply too large".into());
+            }
+            // Grow with the data actually received, never by the announced size.
+            let mut literal = Vec::new();
+            let got = tokio::time::timeout(
+                IO_TIMEOUT,
+                (&mut self.io).take(size as u64).read_to_end(&mut literal),
+            )
+            .await
+            .map_err(|_| "remote server timed out".to_string())?
+            .map_err(|e| format!("connection error: {e}"))?;
+            if got != size {
+                return Err("connection closed inside a literal".into());
+            }
+            *budget -= size;
             literals.push(literal);
         }
     }
@@ -278,8 +326,9 @@ impl Client {
             .await
             .map_err(|e| format!("connection error: {e}"))?;
         let mut replies = Vec::new();
+        let mut budget = self.max_bytes;
         loop {
-            let reply = self.read_reply().await?;
+            let reply = self.read_reply(&mut budget).await?;
             if let Some(status) = reply.line.strip_prefix(&format!("{tag} ")) {
                 return if status.starts_with("OK") {
                     Ok(replies)
@@ -288,8 +337,24 @@ impl Client {
                     Err(format!("{verb}: {status}"))
                 };
             }
+            if replies.len() >= self.max_replies {
+                return Err("too many replies from the remote server".into());
+            }
             replies.push(reply);
         }
+    }
+
+    /// Read the server greeting; its text is never echoed back (no banner grabbing).
+    async fn greeting(&mut self) -> Result<(), String> {
+        let mut budget = MAX_LINE;
+        let greeting = self
+            .read_reply(&mut budget)
+            .await
+            .map_err(|_| "unexpected greeting".to_string())?;
+        if !greeting.line.starts_with("* OK") && !greeting.line.starts_with("* PREAUTH") {
+            return Err("unexpected greeting".into());
+        }
+        Ok(())
     }
 }
 
@@ -297,11 +362,67 @@ fn quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-async fn connect(job: &Job) -> Result<Client, String> {
-    let address = (job.host.as_str(), job.port);
+/// Addresses a migration may not reach unless private targets are allowed:
+/// loopback, RFC 1918, link-local, CGNAT, ULA, unspecified, multicast,
+/// broadcast and `0.0.0.0/8` (IPv4-mapped IPv6 is judged as IPv4).
+fn forbidden_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    let v4 = |v4: std::net::Ipv4Addr| {
+        let [a, b, ..] = v4.octets();
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || v4.is_broadcast()
+            || a == 0
+            || (a == 100 && (b & 0xc0) == 64)
+    };
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(mapped) => v4(mapped),
+            None => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
+        },
+    }
+}
+
+/// Resolve once and keep only permitted addresses; the caller connects to
+/// these exact addresses, so a second lookup cannot swap in another target.
+async fn vetted_addresses(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    let resolved: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "host name lookup timed out".to_string())?
+    .map_err(|_| format!("cannot resolve {host}"))?
+    .collect();
+    let allowed: Vec<_> = resolved
+        .into_iter()
+        .filter(|address| allow_private || !forbidden_ip(address.ip()))
+        .collect();
+    if allowed.is_empty() {
+        return Err("the remote host resolves to a private or local address".into());
+    }
+    Ok(allowed)
+}
+
+async fn connect(job: &Job, allow_private: bool) -> Result<Client, String> {
+    let addresses = vetted_addresses(&job.host, job.port, allow_private).await?;
     let tcp = tokio::time::timeout(
         Duration::from_secs(20),
-        tokio::net::TcpStream::connect(address),
+        tokio::net::TcpStream::connect(addresses.as_slice()),
     )
     .await
     .map_err(|_| "connection timed out".to_string())?
@@ -334,11 +455,8 @@ async fn connect(job: &Job) -> Result<Client, String> {
         ),
         Security::None => Box::new(tcp),
         Security::Starttls => {
-            let mut plain = Client {
-                io: BufReader::new(Box::new(tcp)),
-                tag: 0,
-            };
-            plain.read_reply().await?;
+            let mut plain = Client::new(Box::new(tcp));
+            plain.greeting().await?;
             plain.command("STARTTLS").await?;
             // Nothing may follow the tagged OK before the handshake.
             if !plain.io.buffer().is_empty() {
@@ -353,15 +471,9 @@ async fn connect(job: &Job) -> Result<Client, String> {
             )
         }
     };
-    let mut client = Client {
-        io: BufReader::new(stream),
-        tag: 0,
-    };
+    let mut client = Client::new(stream);
     if job.security != Security::Starttls {
-        let greeting = client.read_reply().await?;
-        if !greeting.line.starts_with("* OK") && !greeting.line.starts_with("* PREAUTH") {
-            return Err(format!("unexpected greeting: {}", greeting.line));
-        }
+        client.greeting().await?;
     }
     Ok(client)
 }
@@ -441,6 +553,10 @@ fn parse_list(reply: &Reply) -> Option<(String, Option<char>, bool)> {
     } else {
         name.to_owned()
     };
+    // A hostile server could smuggle CR/LF into later commands via the name.
+    if name.chars().any(char::is_control) {
+        return None;
+    }
     Some((name, delimiter, selectable))
 }
 
@@ -491,7 +607,7 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
         .map_err(|_| format!("local mailbox {} is not available", job.mailbox))?;
     let local = Arc::new(Mutex::new(local));
 
-    let mut client = connect(job).await?;
+    let mut client = connect(job, state.allow_private).await?;
     client
         .command(&format!(
             "LOGIN {} {}",
@@ -834,6 +950,111 @@ mod tests {
         assert_eq!(local_name("Work/2026", Some('/')), "Work.2026");
         assert_eq!(local_name("A/B.C", Some('.')), "A_B.C");
         assert_eq!(local_name("inbox", Some('.')), "INBOX");
+        // Control characters in a remote name are skipped, not passed on.
+        assert_eq!(list(r#"* LIST () "." {6}"#, Some("a\r\nb x")), None);
+        assert_eq!(list("* LIST () \".\" \"a\tb\"", None), None);
+    }
+
+    #[test]
+    fn private_and_local_addresses_are_forbidden() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.255",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(forbidden_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["93.184.216.34", "100.128.0.1", "8.8.8.8", "2001:db8::1"] {
+            assert!(!forbidden_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_hosts_are_refused_unless_allowed() {
+        let error = vetted_addresses("127.0.0.1", 143, false).await.unwrap_err();
+        assert!(error.contains("private"), "{error}");
+        assert_eq!(
+            vetted_addresses("127.0.0.1", 143, true).await.unwrap(),
+            vec!["127.0.0.1:143".parse::<std::net::SocketAddr>().unwrap()]
+        );
+    }
+
+    /// A client over an in-memory pipe whose far end sends `script`.
+    fn scripted_client(script: Vec<u8>) -> Client {
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let _ = far.write_all(&script).await;
+            // Keep the pipe open until the client is done with it.
+            let mut sink = Vec::new();
+            let _ = far.read_to_end(&mut sink).await;
+        });
+        Client::new(Box::new(near))
+    }
+
+    #[tokio::test]
+    async fn hostile_literals_and_floods_fail_without_buffering() {
+        // Announced literal over the per-command budget: refused before reading.
+        let mut client = scripted_client(b"* 1 FETCH (BODY[] {5000}\r\nxx".to_vec());
+        client.max_bytes = 1024;
+        let error = client.command("NOOP").await.unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+
+        // Maximal announced literal, then a truncated body and EOF: an error,
+        // and the buffer only ever held what actually arrived.
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let head = format!("* 1 FETCH (BODY[] {{{MAX_MESSAGE}}}\r\nshort");
+            let _ = far.write_all(head.as_bytes()).await;
+            drop(far);
+        });
+        let mut client = Client::new(Box::new(near));
+        let error = client.command("NOOP").await.unwrap_err();
+        assert!(!error.is_empty());
+
+        // Larger than any message: refused outright.
+        let oversized = format!("* 1 FETCH {{{}}}\r\n", MAX_MESSAGE + 1);
+        let mut client = scripted_client(oversized.into_bytes());
+        let error = client.command("NOOP").await.unwrap_err();
+        assert!(error.contains("larger than"), "{error}");
+
+        // Many small literals add up against the budget.
+        let mut script = Vec::new();
+        for _ in 0..20 {
+            script.extend_from_slice(b"* 1 FETCH {100}\r\n");
+            script.extend_from_slice(&[b'a'; 100]);
+            script.extend_from_slice(b")\r\n");
+        }
+        let mut client = scripted_client(script);
+        client.max_bytes = 1000;
+        assert!(client.command("NOOP").await.is_err());
+
+        // An endless stream of untagged replies is capped.
+        let mut client = scripted_client(b"* OK\r\n".repeat(50));
+        client.max_replies = 10;
+        let error = client.command("NOOP").await.unwrap_err();
+        assert!(error.contains("too many replies"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn greeting_text_is_not_echoed() {
+        let mut client = scripted_client(b"-ERR internal banner 10.0.0.5\r\n".to_vec());
+        let error = client.greeting().await.unwrap_err();
+        assert_eq!(error, "unexpected greeting");
     }
 
     /// A tiny scripted IMAP server: two folders, three messages, one new one
@@ -915,9 +1136,13 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mail = data.path().join("mail");
         std::fs::create_dir_all(mail.join("example.com/ann/Maildir")).unwrap();
-        let state =
-            MigrationState::open(data.path().join("migration"), mail.clone(), Arc::new(Allow))
-                .unwrap();
+        let state = MigrationState::open_with(
+            data.path().join("migration"),
+            mail.clone(),
+            Arc::new(Allow),
+            true,
+        )
+        .unwrap();
         let mut runs = 0;
         for extra in [false, true] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -996,7 +1221,8 @@ mod tests {
         let mail = data.path().join("mail");
         std::fs::create_dir_all(mail.join("example.com/ann/Maildir")).unwrap();
         let state =
-            MigrationState::open(data.path().join("migration"), mail, Arc::new(Allow)).unwrap();
+            MigrationState::open_with(data.path().join("migration"), mail, Arc::new(Allow), true)
+                .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(fake_server(listener, false));

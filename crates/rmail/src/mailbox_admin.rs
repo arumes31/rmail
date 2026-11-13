@@ -85,7 +85,19 @@ pub struct MailboxAdminState {
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     mail_root: std::path::PathBuf,
     home_roots: Vec<std::path::PathBuf>,
+    cleanup: Cleanup,
 }
+
+/// Per-address data outside the Maildir that a mailbox delete removes.
+#[derive(Clone, Default)]
+struct Cleanup {
+    dav_root: Option<std::path::PathBuf>,
+    sieve_dir: Option<std::path::PathBuf>,
+    quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+}
+
+/// Archived mailboxes under `deleted-mail/` are removed after this long.
+pub const DELETED_MAIL_RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
 impl MailboxAdminState {
     /// `mail_root` is the Maildir root (`/data/mail`); deleted mailboxes are
@@ -102,7 +114,25 @@ impl MailboxAdminState {
             authorizer,
             mail_root,
             home_roots,
+            cleanup: Cleanup::default(),
         }
+    }
+
+    /// Also remove the address's DAV data (`<dav_root>/<address>` and its
+    /// entries in other users' share lists), its Sieve script
+    /// (`<sieve_dir>/<address>.sieve`) and quarantine entries held for it.
+    pub fn with_cleanup(
+        mut self,
+        dav_root: Option<std::path::PathBuf>,
+        sieve_dir: Option<std::path::PathBuf>,
+        quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    ) -> Self {
+        self.cleanup = Cleanup {
+            dav_root,
+            sieve_dir,
+            quarantine,
+        };
+        self
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -152,6 +182,12 @@ fn db_error(error: sqlx::Error) -> Response {
     )
 }
 
+type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
+
+fn client_ip(client: Client) -> Option<std::net::IpAddr> {
+    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
+}
+
 macro_rules! authorize {
     ($state:expr, $headers:expr) => {
         if !$state.authorizer.authorize(&$headers) {
@@ -185,6 +221,7 @@ async fn list_domains(State(state): State<Arc<MailboxAdminState>>, headers: Head
 async fn upsert_domain(
     State(state): State<Arc<MailboxAdminState>>,
     headers: HeaderMap,
+    client: Client,
     Json(request): Json<DomainRequest>,
 ) -> Response {
     authorize!(state, headers);
@@ -199,7 +236,18 @@ async fn upsert_domain(
         .execute(&state.pool)
         .await
     {
-        Ok(_) => Json(json!({ "name": name, "disabled": request.disabled })).into_response(),
+        Ok(_) => {
+            crate::admin_audit::record(
+                &state.pool,
+                &headers,
+                client_ip(client),
+                "domain.upsert",
+                &name,
+                json!({ "disabled": request.disabled }),
+            )
+            .await;
+            Json(json!({ "name": name, "disabled": request.disabled })).into_response()
+        }
         Err(error) => db_error(error),
     }
 }
@@ -208,6 +256,7 @@ async fn update_domain(
     State(state): State<Arc<MailboxAdminState>>,
     Path(name): Path<String>,
     headers: HeaderMap,
+    client: Client,
     Json(request): Json<DomainSettings>,
 ) -> Response {
     authorize!(state, headers);
@@ -218,7 +267,18 @@ async fn update_domain(
         .fetch_one(&state.pool)
         .await
     {
-        Ok(true) => Json(json!({ "name": name, "catch_all": catch_all.trim() })).into_response(),
+        Ok(true) => {
+            crate::admin_audit::record(
+                &state.pool,
+                &headers,
+                client_ip(client),
+                "domain.catch_all",
+                &name.to_ascii_lowercase(),
+                json!({ "catch_all": catch_all.trim() }),
+            )
+            .await;
+            Json(json!({ "name": name, "catch_all": catch_all.trim() })).into_response()
+        }
         Ok(false) => reply(StatusCode::NOT_FOUND, "no such domain"),
         Err(error) => db_error(error),
     }
@@ -228,6 +288,7 @@ async fn delete_domain(
     State(state): State<Arc<MailboxAdminState>>,
     Path(name): Path<String>,
     headers: HeaderMap,
+    client: Client,
 ) -> Response {
     authorize!(state, headers);
     match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_domain_delete($1)")
@@ -235,7 +296,18 @@ async fn delete_domain(
         .fetch_one(&state.pool)
         .await
     {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            crate::admin_audit::record(
+                &state.pool,
+                &headers,
+                client_ip(client),
+                "domain.delete",
+                &name.to_ascii_lowercase(),
+                json!({}),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => reply(StatusCode::NOT_FOUND, "no such domain"),
         Err(error) => db_error(error),
     }
@@ -278,6 +350,7 @@ async fn list_mailboxes(
 async fn upsert_mailbox(
     State(state): State<Arc<MailboxAdminState>>,
     headers: HeaderMap,
+    client: Client,
     Json(request): Json<MailboxRequest>,
 ) -> Response {
     authorize!(state, headers);
@@ -300,6 +373,7 @@ async fn upsert_mailbox(
         }
         None => None,
     };
+    let password_changed = hash.is_some();
     let redirect = request.redirect_to.as_deref().map(|list| {
         list.split([',', '\n', ' '])
             .map(str::trim)
@@ -319,15 +393,36 @@ async fn upsert_mailbox(
         .fetch_one(&state.pool)
         .await
     {
-        Ok(created) => (
-            if created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            },
-            Json(json!({ "address": address, "created": created })),
-        )
-            .into_response(),
+        Ok(created) => {
+            crate::admin_audit::record(
+                &state.pool,
+                &headers,
+                client_ip(client),
+                if created {
+                    "mailbox.create"
+                } else {
+                    "mailbox.update"
+                },
+                &address,
+                json!({
+                    "password_changed": password_changed,
+                    "disabled": request.disabled,
+                    "redirect_only": request.redirect_only,
+                    "domain_admin": request.domain_admin,
+                    "redirect_changed": request.redirect_to.is_some(),
+                }),
+            )
+            .await;
+            (
+                if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                Json(json!({ "address": address, "created": created })),
+            )
+                .into_response()
+        }
         Err(error) => db_error(error),
     }
 }
@@ -354,6 +449,7 @@ fn import_row(line: &str) -> Option<(String, String, String, Option<String>)> {
 async fn import_mailboxes(
     State(state): State<Arc<MailboxAdminState>>,
     headers: HeaderMap,
+    client: Client,
     body: String,
 ) -> Response {
     authorize!(state, headers);
@@ -410,6 +506,16 @@ async fn import_mailboxes(
             }
         });
     }
+    let ok = results.iter().filter(|r| r["ok"] == true).count();
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "mailbox.import",
+        "",
+        json!({ "rows": results.len(), "ok": ok }),
+    )
+    .await;
     Json(json!({ "results": results })).into_response()
 }
 
@@ -417,6 +523,7 @@ async fn delete_mailbox(
     State(state): State<Arc<MailboxAdminState>>,
     Path(address): Path<String>,
     headers: HeaderMap,
+    client: Client,
 ) -> Response {
     authorize!(state, headers);
     let address = address.to_ascii_lowercase();
@@ -430,20 +537,31 @@ async fn delete_mailbox(
             Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
             Err(error) => return db_error(error),
         };
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "mailbox.delete",
+        &address,
+        json!({}),
+    )
+    .await;
     // The row is gone, so nothing delivers here any more; move the stored
     // mail away so a later mailbox with the same address starts empty.
     let root = state.mail_root.clone();
     let home_roots = state.home_roots.clone();
+    let cleanup = state.cleanup.clone();
     let archived = tokio::task::spawn_blocking(move || {
         archive_maildir(&root, &address)?;
-        archive_home_override(&root, &home_roots, &address, &home)
+        archive_home_override(&root, &home_roots, &address, &home)?;
+        remove_address_data(&cleanup, &address)
     })
     .await;
     match archived {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         _ => reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "mailbox deleted, but its stored mail could not be archived; move it before reusing the address",
+            "mailbox deleted, but its stored mail, DAV data, Sieve script or quarantine share could not be removed; clean up before reusing the address",
         ),
     }
 }
@@ -517,6 +635,115 @@ fn archive_home_override(
     )
 }
 
+/// DAV collections, share grants to the address, its Sieve script and its
+/// share of held quarantine messages.
+fn remove_address_data(cleanup: &Cleanup, address: &str) -> std::io::Result<()> {
+    if !crate::dav_server::valid_segment(address) || !address.contains('@') {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    if let Some(dav_root) = &cleanup.dav_root {
+        let own = dav_root.join(address);
+        if own.exists() {
+            std::fs::remove_dir_all(own)?;
+        }
+        for (owner, kind, collection, shares) in crate::dav_server::all_shares(dav_root) {
+            if shares
+                .iter()
+                .any(|share| share.address.eq_ignore_ascii_case(address))
+            {
+                // Re-read under the share lock so a concurrent grant is kept.
+                crate::dav_server::update_shares(dav_root, &owner, kind, &collection, |list| {
+                    list.retain(|share| !share.address.eq_ignore_ascii_case(address));
+                })?;
+            }
+        }
+    }
+    if let Some(sieve_dir) = &cleanup.sieve_dir {
+        match std::fs::remove_file(sieve_dir.join(format!("{address}.sieve"))) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    if let Some(store) = &cleanup.quarantine {
+        let held = store
+            .list(Some(address))
+            .map_err(|_| std::io::Error::other("quarantine unavailable"))?;
+        // Drops only this address's share; a message held for others stays.
+        for message in held {
+            store
+                .delete(&message.id, Some(address))
+                .map_err(|_| std::io::Error::other("quarantine unavailable"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove archives under `archive_root` (`deleted-mail/<domain>/<entry>`)
+/// older than `max_age`, by the archive time in the entry name
+/// (`<user>-<unix>` or `<user>-<unix>-home`). Returns how many went.
+pub fn purge_deleted_mail(
+    archive_root: &std::path::Path,
+    max_age: std::time::Duration,
+    now: u64,
+) -> std::io::Result<usize> {
+    let cutoff = now.saturating_sub(max_age.as_secs());
+    let mut removed = 0;
+    let domains = match std::fs::read_dir(archive_root) {
+        Ok(domains) => domains,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    for domain in domains.flatten() {
+        if !domain.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        for entry in std::fs::read_dir(domain.path())?.flatten() {
+            let Some(at) = entry.file_name().to_str().and_then(archived_at) else {
+                continue;
+            };
+            if at < cutoff && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                std::fs::remove_dir_all(entry.path())?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn archived_at(name: &str) -> Option<u64> {
+    let name = name.strip_suffix("-home").unwrap_or(name);
+    name.rsplit_once('-')?.1.parse().ok()
+}
+
+/// Daily sweep of `deleted-mail/` beside `mail_root` (see [`purge_deleted_mail`]).
+pub async fn purge_deleted_mail_loop(
+    mail_root: std::path::PathBuf,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    let archive_root = mail_root
+        .parent()
+        .ok_or("mail root has no parent directory")?
+        .join("deleted-mail");
+    loop {
+        let root = archive_root.clone();
+        let swept = tokio::task::spawn_blocking(move || {
+            purge_deleted_mail(&root, DELETED_MAIL_RETENTION, unix_now())
+        })
+        .await;
+        if !matches!(swept, Ok(Ok(_))) {
+            eprintln!("rmail: deleted-mail purge failed");
+        }
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(86_400)) => {}
+        }
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -525,6 +752,76 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deleted_mail_older_than_the_retention_is_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("deleted-mail");
+        let day = 86_400;
+        let now = 100 * day;
+        let fresh = format!("new-{}", now - 2 * day);
+        for name in [
+            format!("old-{}", now - 31 * day),
+            format!("oldhome-{}-home", now - 40 * day),
+            fresh.clone(),
+            "unparsable".to_owned(),
+        ] {
+            std::fs::create_dir_all(root.join("example.test").join(name).join("cur")).unwrap();
+        }
+        let removed = super::purge_deleted_mail(&root, super::DELETED_MAIL_RETENTION, now).unwrap();
+        assert_eq!(removed, 2);
+        let mut left: Vec<String> = std::fs::read_dir(root.join("example.test"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [fresh, "unparsable".to_owned()]);
+        let missing = dir.path().join("none");
+        assert_eq!(
+            super::purge_deleted_mail(&missing, super::DELETED_MAIL_RETENTION, now).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn delete_removes_dav_sieve_and_share_grants() {
+        use crate::dav_server::{Kind, Share, read_shares};
+        let dir = tempfile::tempdir().unwrap();
+        let dav = dir.path().join("dav");
+        let sieve = dir.path().join("sieve");
+        std::fs::create_dir_all(dav.join("bob@example.test/calendars/default")).unwrap();
+        std::fs::create_dir_all(dav.join("ann@example.test/calendars/team")).unwrap();
+        std::fs::create_dir_all(&sieve).unwrap();
+        std::fs::write(sieve.join("bob@example.test.sieve"), "keep;").unwrap();
+        std::fs::write(sieve.join("ann@example.test.sieve"), "keep;").unwrap();
+        let grants = [
+            Share {
+                address: "bob@example.test".into(),
+                write: true,
+            },
+            Share {
+                address: "cat@example.test".into(),
+                write: false,
+            },
+        ];
+        crate::dav_server::set_shares(&dav, "ann@example.test", Kind::Calendar, "team", &grants)
+            .unwrap();
+        let cleanup = super::Cleanup {
+            dav_root: Some(dav.clone()),
+            sieve_dir: Some(sieve.clone()),
+            quarantine: None,
+        };
+        super::remove_address_data(&cleanup, "bob@example.test").unwrap();
+        assert!(!dav.join("bob@example.test").exists());
+        assert!(!sieve.join("bob@example.test.sieve").exists());
+        assert!(sieve.join("ann@example.test.sieve").exists());
+        let left = read_shares(&dav, "ann@example.test", Kind::Calendar, "team");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].address, "cat@example.test");
+        // Missing data is fine; path tricks are refused.
+        super::remove_address_data(&cleanup, "bob@example.test").unwrap();
+        assert!(super::remove_address_data(&cleanup, "../x@example.test").is_err());
+    }
+
     #[test]
     fn archive_moves_the_user_folder_out_of_the_mail_root() {
         let dir = tempfile::tempdir().unwrap();

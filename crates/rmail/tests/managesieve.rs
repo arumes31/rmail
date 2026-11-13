@@ -588,7 +588,7 @@ async fn live_managesieve_server_greets_and_responds() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(test_tls_config());
 
     let server_handle = tokio::spawn(rmail::managesieve::serve(
-        listener, tls_rx, stop_rx, false, None, None, None,
+        listener, tls_rx, stop_rx, false, None, None, None, None, None,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -708,7 +708,7 @@ async fn live_managesieve_starttls_upgrades_and_reports_sasl() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(server_config);
 
     let server_handle = tokio::spawn(rmail::managesieve::serve(
-        listener, tls_rx, stop_rx, true, None, None, None,
+        listener, tls_rx, stop_rx, true, None, None, None, None, None,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();

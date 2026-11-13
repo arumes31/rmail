@@ -258,6 +258,41 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0035_recipient_copy_to_sent.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            36,
+            "send-as aliases are enabled forward-only rows".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0036_sender_alias_redirect_only.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            37,
+            "admin token owner totp step".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0037_admin_token_owner_totp_step.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            38,
+            "smtp credential lookup".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0038_smtp_credential_lookup.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            39,
+            "trace purge and mailbox paths".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0039_trace_purge_and_mailbox_paths.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            40,
+            "admin audit".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0040_admin_audit.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
@@ -357,6 +392,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=35).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=40).collect::<Vec<_>>());
     }
 }
