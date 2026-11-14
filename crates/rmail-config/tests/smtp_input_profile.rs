@@ -162,7 +162,7 @@ fn bool_and_address_modes_are_exact_and_report_their_own_fields() {
         assert_eq!(parse(&values).unwrap_err().field, "SMTP_RFC1869_STRICT");
     }
     for invalid in [
-        "", "Strict", "LEGACYL", "true", "false", "strict ", " postel", "postel\n", "unknown",
+        "", "Strict", "POSTEL", "true", "false", "strict ", " postel", "postel\n", "unknown",
     ] {
         let mut values = valid_values();
         replace(&mut values, "SMTP_ADDRESS_PROFILE", invalid);
