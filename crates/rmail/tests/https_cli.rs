@@ -30,6 +30,8 @@ fn command() -> Command {
         "MIGRATION_DATABASE_URL",
         "HTTP_BIND",
         "HEALTH_BIND",
+        "RMAIL_DATA_DIR",
+        "DATA_DIR",
         "TLS_CERT_FILE",
         "TLS_KEY_FILE",
         "TLS_CHAIN_FILE",
@@ -152,6 +154,8 @@ async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
         let mut server = command();
         server
             .arg("serve")
+            // Unprivileged test users cannot create the default /data.
+            .env("RMAIL_DATA_DIR", directory.path().join("data"))
             .env("DATABASE_URL", "postgresql://lab:synthetic@127.0.0.1:9/lab")
             .env("HTTP_BIND", addresses[0].to_string())
             .env("HEALTH_BIND", addresses[1].to_string())
@@ -252,6 +256,8 @@ async fn serve_command_uses_tls_rotates_files_and_keeps_health_local() {
     let mut server = command();
     server
         .arg("serve")
+        // Unprivileged test users cannot create the default /data.
+        .env("RMAIL_DATA_DIR", directory.path().join("data"))
         .env("DATABASE_URL", "postgresql://lab:synthetic@127.0.0.1:1/lab")
         .env("HTTP_BIND", address.to_string())
         .env("HEALTH_BIND", health.to_string())

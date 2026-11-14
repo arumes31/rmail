@@ -35,6 +35,8 @@ jobs:
 
   postgres:
     name: PostgreSQL contracts (x64)
+    # After the check job: running both at once on one host starves the database.
+    needs: check
     runs-on: [self-hosted, docker-x64]
     timeout-minutes: 90
     steps:
