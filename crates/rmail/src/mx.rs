@@ -416,10 +416,24 @@ impl ContentFilter {
                     rcpt_count: recipients.len(),
                 },
             );
-            // A configuration error is logged and treated like an unavailable scanner.
+            // Like rspamd and ClamAV: no verdict, no acceptance. The sender retries.
             match crate::antispam::evaluate_parts(config, parts).await {
-                Ok(outcome) => merge_classifier(&mut verdict, outcome.verdict),
-                Err(_) => eprintln!("antispam pipeline misconfigured"),
+                Ok(outcome) => match outcome.verdict {
+                    crate::antispam::Verdict::Unavailable { tier, reason }
+                        if reason != crate::antispam::UnavailableReason::Disabled =>
+                    {
+                        eprintln!(
+                            "antispam unavailable: {tier:?} {reason:?} after {} ms",
+                            outcome.evidence.elapsed_ms
+                        );
+                        return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
+                    }
+                    other => merge_classifier(&mut verdict, other),
+                },
+                Err(_) => {
+                    eprintln!("antispam pipeline misconfigured");
+                    return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
+                }
             }
         }
         Ok(verdict)
@@ -1780,6 +1794,32 @@ mod tests {
             ),
             None,
         )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unreachable_classifier_defers_instead_of_delivering_unscanned() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/systemone", closed.local_addr().unwrap());
+        drop(closed);
+        let mut filter = ContentFilter::new(None, None);
+        filter.antispam = crate::antispam::config_from_lookup(|key| {
+            (key == "ANTISPAM_CLASSIFIER_URL").then(|| url.clone())
+        })
+        .unwrap();
+        let result = filter
+            .check(
+                b"Subject: hi\r\n\r\nhi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(failure) if failure.code == 451 && failure.status == "4.3.0"),
+            "no classifier verdict must defer the message"
+        );
     }
 
     #[test]
