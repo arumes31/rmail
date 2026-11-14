@@ -9,7 +9,7 @@
 //! ```text
 //! POST /api/v1/admin/redis/flush
 //! {"confirm": true, "scope": "all"}
-//! {"confirm": true, "scope": "prefix", "prefix": "legacy:"}
+//! {"confirm": true, "scope": "prefix", "prefix": "rmail:"}
 //! ```
 
 use std::future::Future;
@@ -565,16 +565,16 @@ mod tests {
         let (status, value) = call(
             &router,
             request(
-                Some(r#"{"confirm":true,"scope":"prefix","prefix":"legacy:"}"#),
+                Some(r#"{"confirm":true,"scope":"prefix","prefix":"rmail:"}"#),
                 Some(TOKEN),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(value["scope"], "prefix:legacy:");
+        assert_eq!(value["scope"], "prefix:rmail:");
         assert_eq!(
             *admin.calls.lock().unwrap(),
-            vec![FlushScope::All, FlushScope::Prefix("legacy:".into())]
+            vec![FlushScope::All, FlushScope::Prefix("rmail:".into())]
         );
     }
 
@@ -682,15 +682,15 @@ mod tests {
         .await;
         let client = connect_client(address, Duration::from_secs(1)).await;
         assert_eq!(
-            client.flush(FlushScope::Prefix("legacy:".into())).await,
+            client.flush(FlushScope::Prefix("rmail:".into())).await,
             Ok(3)
         );
         assert_eq!(
             server.await.unwrap(),
             vec![
-                "SCAN 0 MATCH legacy:* COUNT 500",
+                "SCAN 0 MATCH rmail:* COUNT 500",
                 "DEL a b",
-                "SCAN 1 MATCH legacy:* COUNT 500",
+                "SCAN 1 MATCH rmail:* COUNT 500",
                 "DEL c",
             ]
         );

@@ -1,6 +1,6 @@
-//! the legacy server SMTP routing configuration module.
+//! SMTP routing configuration.
 //!
-//! Provides typed, reversible parsing, validation, lookup, and export of the legacy server
+//! Provides typed, reversible parsing, validation, lookup, and export of
 //! SMTP routing definitions.
 //!
 //! # Format
@@ -148,7 +148,7 @@ impl fmt::Display for SmtpAuth {
     }
 }
 
-/// A typed the legacy server SMTP route entry.
+/// A typed SMTP route entry.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SmtpRoute {
     /// Domain selector for this route. `None` or `Some("")` represents the default route.
@@ -395,7 +395,7 @@ impl fmt::Display for SmtpRoute {
     }
 }
 
-/// An ordered collection of typed the legacy server SMTP routes.
+/// An ordered collection of typed SMTP routes.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SmtpRoutes {
     routes: Vec<SmtpRoute>,
@@ -459,7 +459,7 @@ impl SmtpRoutes {
 
     /// Retrieve the default route.
     ///
-    /// the legacy server convention:
+    /// Convention:
     /// - An explicit route with an empty domain selector is the default route.
     /// - If no route has an empty domain selector, the first route in the list is the default.
     /// - Returns `None` if the list is empty.
@@ -575,7 +575,7 @@ fn is_control_char(c: char) -> bool {
     u <= 0x1f || u == 0x7f
 }
 
-/// Parse a multi-line the legacy server SMTP routing configuration string into typed `SmtpRoutes`.
+/// Parse a multi-line SMTP routing configuration string into typed `SmtpRoutes`.
 ///
 /// Ignores empty or whitespace-only lines while preserving 1-based line numbering for error reporting.
 pub fn parse_definition(input: &str) -> Result<SmtpRoutes, SmtpRouteError> {
@@ -706,7 +706,7 @@ fn parse_route_line(line: &str, line_num: usize) -> Result<SmtpRoute, SmtpRouteE
     Ok(route)
 }
 
-/// Export typed `SmtpRoutes` to the canonical the legacy server text format.
+/// Export typed `SmtpRoutes` to the canonical text format.
 ///
 /// - Disabled routes are omitted.
 /// - Order of routes is preserved.

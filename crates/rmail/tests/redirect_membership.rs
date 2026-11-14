@@ -1,6 +1,6 @@
-//! Synthetic oracle for the installed legacy.get_redirects_to SQL predicate.
+//! Synthetic oracle for the redirect membership SQL predicate.
 //!
-//! This runs bundled SQLite in memory, not the legacy server or a production database.
+//! This runs bundled SQLite in memory, not a production database.
 //! Literal comma membership is an explicit comparison, not an implementation of
 //! the legacy SQL. Inputs are deliberately not trimmed or case-normalized.
 use rusqlite::{Connection, params};

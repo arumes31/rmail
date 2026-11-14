@@ -70,7 +70,7 @@ async fn serve() -> Result<(), String> {
         eprintln!("rmail: log capture unavailable; the admin log viewer stays empty");
     }
     let config = Config::from_env().map_err(|e| e.to_string())?;
-    // These configured the removed Haraka-parity submission parser; refuse
+    // These configured the removed legacy submission parser; refuse
     // them instead of silently ignoring a setting the operator relies on.
     if std::env::var_os("QUARANTINE_MAINTENANCE_URL").is_some() {
         return Err(
@@ -90,7 +90,7 @@ async fn serve() -> Result<(), String> {
         .or_else(|_| std::env::var("DATA_DIR"))
         .unwrap_or_else(|_| "/data".into());
     let mut layout = rmail::data_layout::DataLayout::new(&data_root);
-    // the legacy server keeps mailboxes at /data/domains/<domain>/<user>/Maildir.
+    // Imported mailboxes live at /data/domains/<domain>/<user>/Maildir.
     if let Some(dir) = std::env::var_os("RMAIL_MAIL_DIR") {
         layout.mail = std::path::PathBuf::from(dir);
     }

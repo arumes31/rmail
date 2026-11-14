@@ -1,4 +1,4 @@
-//! Pure decisions from the captured Legacy limits hook. These functions consume
+//! Pure decisions for submission sending limits. These functions consume
 //! observations; none authenticates a caller or authorizes DATA/publication.
 
 const MAX_COUNTER_BYTES: usize = 65_536;

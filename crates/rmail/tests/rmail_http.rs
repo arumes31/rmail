@@ -73,7 +73,7 @@ async fn monitoring_requires_the_exact_bearer_token() {
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "Bearer realm=\"the legacy server monitoring\""
+            "Bearer realm=\"rmail monitoring\""
         );
     }
 }
@@ -193,8 +193,8 @@ async fn autoconfig_requires_a_configured_submission_listener() {
 }
 
 #[tokio::test]
-async fn autodiscover_returns_outlook_settings_and_rejects_unimplemented_mobilesync() {
-    let outlook = r#"<?xml version="1.0" encoding="utf-8"?>
+async fn autodiscover_returns_desktop_settings_and_rejects_unimplemented_mobilesync() {
+    let desktop = r#"<?xml version="1.0" encoding="utf-8"?>
 <Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/request/2006">
   <Request>
     <EMailAddress>user@example.test</EMailAddress>
@@ -205,7 +205,7 @@ async fn autodiscover_returns_outlook_settings_and_rejects_unimplemented_mobiles
         http_router(unavailable_database(), settings()),
         "POST",
         "/autodiscover/autodiscover.xml",
-        outlook,
+        desktop,
         None,
     )
     .await;
@@ -217,7 +217,7 @@ async fn autodiscover_returns_outlook_settings_and_rejects_unimplemented_mobiles
     assert!(text.contains("<Type>SMTP</Type>"));
     assert!(text.contains("<LoginName>user@example.test</LoginName>"));
 
-    let mobile = outlook.replace(
+    let mobile = desktop.replace(
         "http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a",
         "http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006",
     );
@@ -326,7 +326,7 @@ async fn discovery_advertises_the_actual_plaintext_ports_and_schemes() {
     assert!(!text.contains("<port>465</port>"), "{text}");
     assert!(text.contains("<socketType>STARTTLS</socketType>"), "{text}");
 
-    let outlook = r#"<?xml version="1.0" encoding="utf-8"?>
+    let desktop = r#"<?xml version="1.0" encoding="utf-8"?>
 <Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/request/2006">
   <Request>
     <EMailAddress>user@example.test</EMailAddress>
@@ -337,7 +337,7 @@ async fn discovery_advertises_the_actual_plaintext_ports_and_schemes() {
         http_router(unavailable_database(), settings),
         "POST",
         "/autodiscover/autodiscover.xml",
-        outlook,
+        desktop,
         None,
     )
     .await;

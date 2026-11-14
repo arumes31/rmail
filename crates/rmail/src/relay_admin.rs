@@ -8,7 +8,7 @@
 //! ```
 //!
 //! An empty `domain` is the default route for every other domain; without
-//! one, the first route is the default (the legacy server behavior). A route with a
+//! one, the first route is the default. A route with a
 //! username signs in after STARTTLS. Leaving the password out on PUT keeps
 //! the stored one for the same host and username. Passwords are stored
 //! sealed with [`crate::secret_box`] when `RMAIL_SECRET_KEY_FILE` is set.

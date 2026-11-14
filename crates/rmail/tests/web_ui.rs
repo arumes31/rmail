@@ -163,11 +163,11 @@ async fn assets_are_a_closed_whitelist_with_local_fonts() {
     );
     assert!(body_string(response).await.contains("--mt-blue"));
 
-    let response = get("/assets/fonts/icons.woff").await;
+    let response = get("/assets/fonts/lucide.woff2").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE).unwrap(),
-        "font/woff"
+        "font/woff2"
     );
     assert_eq!(
         response.headers().get(header::CACHE_CONTROL).unwrap(),

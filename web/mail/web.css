@@ -1,5 +1,4 @@
-/* Rmail web mail surface. Layout values follow the design baseline recorded
- * in web/README.md. */
+/* Rmail web mail surface. */
 
 .web {
   background: #f2f2f2;
@@ -103,7 +102,7 @@
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
 }
 
-.web-search .ms-Icon {
+.web-search .icon {
   flex: 0 0 auto;
   font-size: 15px;
   color: #666;
@@ -264,7 +263,7 @@
   white-space: nowrap;
 }
 
-.web-cmd .ms-Icon {
+.web-cmd .icon {
   font-size: 15px;
   color: #555;
 }
@@ -278,7 +277,7 @@
   cursor: default;
 }
 
-.web-cmd:disabled .ms-Icon {
+.web-cmd:disabled .icon {
   color: #c8c8c8;
 }
 
@@ -294,7 +293,7 @@
   font-size: 13px;
 }
 
-.web-cmd--primary .ms-Icon {
+.web-cmd--primary .icon {
   color: #fff;
 }
 
@@ -392,7 +391,7 @@
   cursor: pointer;
 }
 
-.web-nav__item .ms-Icon {
+.web-nav__item .icon {
   flex: 0 0 16px;
   width: 16px;
   color: #666;
@@ -411,7 +410,7 @@
   font-weight: 600;
 }
 
-.web-nav__item.is-selected .ms-Icon {
+.web-nav__item.is-selected .icon {
   color: #0067b0;
 }
 
@@ -466,7 +465,7 @@
   color: #333;
 }
 
-.web-nav__new .ms-Icon {
+.web-nav__new .icon {
   font-size: 14px;
 }
 
@@ -876,7 +875,7 @@
   background: #f2f2f2;
 }
 
-.web-attachment > .ms-Icon {
+.web-attachment > .icon {
   flex: 0 0 auto;
   font-size: 26px;
   color: #0072c6;
@@ -976,7 +975,7 @@
   color: #666;
 }
 
-.web-settings__search .ms-Icon {
+.web-settings__search .icon {
   font-size: 15px;
 }
 
@@ -1202,7 +1201,7 @@
   border-color: #005a9e;
 }
 
-.web-send .ms-Icon {
+.web-send .icon {
   font-size: 10px;
   opacity: 0.9;
 }
@@ -1314,7 +1313,7 @@
     border-left-width: 0;
   }
 
-  .web-nav__item .ms-Icon {
+  .web-nav__item .icon {
     flex-basis: auto;
   }
 
@@ -1366,7 +1365,7 @@
     width: 100%;
   }
 
-  .web-me .ms-Icon--ChevronDownSmall {
+  .web-me .icon--ChevronDownSmall {
     display: none;
   }
 
@@ -1383,11 +1382,11 @@
     overflow-x: auto;
   }
 
-  .web-cmd span:not(.ms-Icon) {
+  .web-cmd span:not(.icon) {
     display: none;
   }
 
-  .web-cmd--primary span:not(.ms-Icon) {
+  .web-cmd--primary span:not(.icon) {
     display: inline;
   }
 
@@ -1489,7 +1488,7 @@
   color: #666;
 }
 
-/* Dark theme: invert the whole surface, then flip media and
+/* Dark theme: invert the whole mail surface, then flip media and
    mail content back so photos and HTML mail keep their real colours. */
 body.web.is-dark {
   background: #111;

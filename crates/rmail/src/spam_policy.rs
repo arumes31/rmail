@@ -39,7 +39,7 @@ pub struct Verdict {
 }
 
 impl Default for SpamThresholds {
-    /// Close to the legacy server: tag early, Junk at rspamd's usual "add header"
+    /// Tag early, Junk at rspamd's usual "add header"
     /// level, reject only clear spam.
     fn default() -> Self {
         Self {

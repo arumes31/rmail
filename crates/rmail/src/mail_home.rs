@@ -1,6 +1,6 @@
 //! Bounded Maildir home overrides.
 //!
-//! `identity_userdb.home` may point at a legacy home outside the Legacy
+//! `identity_userdb.home` may point at a legacy home outside the legacy
 //! `<mail-root>/<domain>/<user>` layout. This module validates such home paths
 //! and resolves the user's Maildir as `<home>/Maildir`, while requiring the
 //! result to stay inside an operator-approved root. The override map is bounded,

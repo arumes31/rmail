@@ -18,7 +18,7 @@
 
   function icon(name) {
     const span = document.createElement("span");
-    span.className = `ms-Icon ms-Icon--${name}`;
+    span.className = `icon icon--${name}`;
     span.setAttribute("aria-hidden", "true");
     return span;
   }
@@ -3227,7 +3227,7 @@
       scope.appendChild(option);
     }
     field(part, "Scope", scope);
-    const prefix = field(part, "Prefix", input("text", ""), "Required for the prefix scope, for example legacy:");
+    const prefix = field(part, "Prefix", input("text", ""), "Required for the prefix scope, for example rmail:");
     form.appendChild(part);
     const actions = node("div", "adm-form__actions");
     actions.appendChild(
@@ -3299,7 +3299,7 @@
     const close = button("", "mt-icon-btn", () => (host.textContent = ""));
     close.setAttribute("aria-label", "Close dialog");
     close.title = "Close dialog";
-    close.appendChild(icon("ChromeClose"));
+    close.appendChild(icon("Close"));
     head.appendChild(close);
     dialog.appendChild(head);
     const content = node("div", "mt-dialog__body");

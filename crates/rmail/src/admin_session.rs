@@ -879,7 +879,7 @@ fn verification_floor() -> std::time::Duration {
 
 /// Wait until a password check started at `started` has taken as long as a
 /// full-cost verification, so hits, misses and cheaper imported hashes (e.g.
-/// 5 000-round the legacy server hashes) all answer after the same time. Async and
+/// 5 000-round SHA512-CRYPT hashes) all answer after the same time. Async and
 /// called after the CPU permit is released, so waiting never holds hashing
 /// capacity.
 pub async fn pad_verification(started: std::time::Instant) {

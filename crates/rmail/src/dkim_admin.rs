@@ -1,4 +1,4 @@
-//! Admin API for DKIM keys in the Haraka/Legacy layout read by [`crate::dkim`]:
+//! Admin API for DKIM keys in the Haraka/legacy layout read by [`crate::dkim`]:
 //! list keys with their DNS record, generate (or rotate) an RSA key, delete.
 //!
 //! ```text

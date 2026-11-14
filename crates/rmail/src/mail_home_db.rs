@@ -4,7 +4,7 @@
 //! loads at most `max_rows` homes, validates them with
 //! [`crate::mail_home::resolve_user_maildir`] against operator-approved roots,
 //! and never invents a home. Invalid or out-of-root rows fail the load so a
-//! startup cannot silently deliver to the Legacy default instead.
+//! startup cannot silently deliver to the legacy default instead.
 
 use std::fmt;
 use std::path::{Path, PathBuf};

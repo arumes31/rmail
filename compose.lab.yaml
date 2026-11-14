@@ -1,4 +1,4 @@
-# Local, synthetic test data only. Never mount the the legacy server production volume.
+# Local, synthetic test data only. Never mount a production mail volume.
 name: rmail-lab
 
 services:

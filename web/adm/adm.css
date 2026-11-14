@@ -1,5 +1,4 @@
-/* Rmail administration surface. Layout values follow the design baseline
- * recorded in web/README.md. */
+/* Rmail administration surface. */
 
 .adm {
   background: #f2f2f2;
@@ -188,7 +187,7 @@
   text-align: left;
 }
 
-.adm-prinav__item .ms-Icon {
+.adm-prinav__item .icon {
   flex: 0 0 16px;
   color: #767676;
   font-size: 15px;
@@ -206,7 +205,7 @@
   font-weight: 400;
 }
 
-.adm-prinav__item.is-selected .ms-Icon {
+.adm-prinav__item.is-selected .icon {
   color: #0067b0;
 }
 
@@ -343,7 +342,7 @@
   font-size: 12px;
 }
 
-.adm-toolbar__action .ms-Icon {
+.adm-toolbar__action .icon {
   color: #496f84;
   font-size: 15px;
 }
@@ -358,7 +357,7 @@
   font-weight: 600;
 }
 
-.adm-toolbar__action.is-primary .ms-Icon {
+.adm-toolbar__action.is-primary .icon {
   color: #0072c6;
 }
 
@@ -384,7 +383,7 @@
   box-shadow: 0 0 0 1px #0072c6;
 }
 
-.adm-search .ms-Icon {
+.adm-search .icon {
   flex: 0 0 auto;
   padding: 0 6px;
   color: #666;
@@ -885,7 +884,7 @@
     font-size: 0;
   }
 
-  .adm-prinav__item .ms-Icon {
+  .adm-prinav__item .icon {
     flex-basis: auto;
     font-size: 17px;
   }
@@ -958,7 +957,7 @@
   text-align: left;
 }
 
-.adm-login__panel > .ms-Icon,
+.adm-login__panel > .icon,
 .adm-login__panel > h1,
 .adm-login__panel > p {
   align-self: center;

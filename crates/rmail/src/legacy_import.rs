@@ -1,5 +1,5 @@
-//! Import user data from a copy of a the legacy server data directory into rmail:
-//! calendars, address books and their shares (Sabre `dav.db`), Roundcube
+//! Import user data from a copy of a legacy server data directory into rmail:
+//! calendars, address books and their shares (`dav.db`), webmail
 //! contacts (`roundcube/roundcube.db`) and each mailbox's active Sieve script
 //! (`domains/<domain>/<user>/.dovecot.sieve`).
 //!
@@ -9,7 +9,7 @@
 //!
 //! Read-only on the source (opened with SQLITE_OPEN_READ_ONLY); existing
 //! rmail files with the same names are kept, so a re-run is safe. Run it on
-//! a copy, never on the live the legacy server volume.
+//! a copy, never on a live volume.
 
 use std::path::Path;
 
@@ -24,7 +24,7 @@ pub struct ImportSummary {
     pub address_books: usize,
     pub cards: usize,
     pub shares: usize,
-    pub roundcube_contacts: usize,
+    pub webmail_contacts: usize,
     pub sieve_scripts: usize,
     pub quarantined: usize,
     pub skipped: usize,
@@ -201,7 +201,7 @@ fn import_dav(
     Ok(())
 }
 
-fn import_roundcube(
+fn import_webmail_contacts(
     db: &Connection,
     dav_root: &Path,
     summary: &mut ImportSummary,
@@ -235,7 +235,7 @@ fn import_roundcube(
                 continue;
             }
             format!(
-                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:roundcube-{id}\r\nFN:{}\r\nEMAIL;TYPE=INTERNET:{}\r\nEND:VCARD\r\n",
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-{id}\r\nFN:{}\r\nEMAIL;TYPE=INTERNET:{}\r\nEND:VCARD\r\n",
                 crate::pim::escape(name.trim()),
                 crate::pim::escape(&email)
             )
@@ -244,9 +244,9 @@ fn import_roundcube(
             .join(&owner)
             .join("addressbooks")
             .join("default")
-            .join(format!("roundcube-{id}.vcf"));
+            .join(format!("contact-{id}.vcf"));
         match write_new(&path, card.as_bytes()) {
-            Ok(true) => summary.roundcube_contacts += 1,
+            Ok(true) => summary.webmail_contacts += 1,
             _ => summary.skipped += 1,
         }
     }
@@ -271,7 +271,7 @@ fn import_sieve(mail_root: &Path, sieve_dir: &Path, summary: &mut ImportSummary)
             if !valid_address(&address) || sieve_dir.join(format!("{address}.sieve")).exists() {
                 continue;
             }
-            // the legacy server keeps the active script as a symlink to sieve/<name>.sieve.
+            // The legacy server keeps the active script as a symlink to sieve/<name>.sieve.
             let Ok(script) = std::fs::read_to_string(user.path().join(".dovecot.sieve")) else {
                 continue;
             };
@@ -301,7 +301,8 @@ pub fn import(
         import_dav(&db, dav_root, &mut summary).map_err(|e| format!("dav.db: {e}"))?;
     }
     if let Some(db) = open(&legacy_data.join("roundcube").join("roundcube.db")) {
-        import_roundcube(&db, dav_root, &mut summary).map_err(|e| format!("roundcube.db: {e}"))?;
+        import_webmail_contacts(&db, dav_root, &mut summary)
+            .map_err(|e| format!("roundcube.db: {e}"))?;
     }
     import_sieve(&legacy_data.join("domains"), sieve_dir, &mut summary);
     let legacy_quarantine = legacy_data.join("quarantine");
@@ -331,13 +332,13 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         Path::new(quarantine),
     )?;
     println!(
-        "calendars {} (events {}, shares {}), address books {} (cards {}), Roundcube contacts {}, Sieve scripts {}, quarantined messages {}, skipped {}",
+        "calendars {} (events {}, shares {}), address books {} (cards {}), webmail contacts {}, Sieve scripts {}, quarantined messages {}, skipped {}",
         summary.calendars,
         summary.events,
         summary.shares,
         summary.address_books,
         summary.cards,
-        summary.roundcube_contacts,
+        summary.webmail_contacts,
         summary.sieve_scripts,
         summary.quarantined,
         summary.skipped
@@ -347,7 +348,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
 
 // ---- accounts (users.db) -------------------------------------------------
 
-/// One `users` row of a the legacy server `users.db`.
+/// One `users` row of a legacy server `users.db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyUser {
     pub address: String,
@@ -699,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_dav_shares_roundcube_and_sieve_from_a_legacy_copy() {
+    fn imports_dav_shares_contacts_and_sieve_from_a_legacy_copy() {
         let legacy = tempfile::tempdir().unwrap();
         let rmail = tempfile::tempdir().unwrap();
         let dav = Connection::open(legacy.path().join("dav.db")).unwrap();
@@ -755,7 +756,7 @@ mod tests {
         );
         assert_eq!(
             (
-                summary.roundcube_contacts,
+                summary.webmail_contacts,
                 summary.sieve_scripts,
                 summary.skipped
             ),
@@ -779,7 +780,7 @@ mod tests {
             "{shares}"
         );
         let carol = std::fs::read_to_string(
-            dav_root.join("ann@example.com/addressbooks/default/roundcube-5.vcf"),
+            dav_root.join("ann@example.com/addressbooks/default/contact-5.vcf"),
         )
         .unwrap();
         assert!(carol.contains("FN:Carol") && carol.contains("carol@example.org"));
@@ -796,7 +797,7 @@ mod tests {
             (
                 again.cards,
                 again.events,
-                again.roundcube_contacts,
+                again.webmail_contacts,
                 again.sieve_scripts
             ),
             (0, 0, 0, 0)

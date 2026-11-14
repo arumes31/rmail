@@ -1,4 +1,4 @@
--- Catch-all per domain (Legacy's "domain bin"): unknown recipients of the
+-- Catch-all per domain ("domain bin"): unknown recipients of the
 -- domain go to one address. MX routing already reads domain_bin/_address.
 DROP FUNCTION rmail.admin_domain_list();
 CREATE FUNCTION rmail.admin_domain_list()

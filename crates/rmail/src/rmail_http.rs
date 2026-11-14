@@ -1,7 +1,6 @@
-//! the legacy server-compatible read-only HTTP surface.
+//! Read-only HTTP surface for monitoring and client discovery.
 //!
-//! The endpoints here intentionally mirror the paths shipped in the the legacy server
-//! image. They expose only aggregate state: no mailbox, domain, message or
+//! The endpoints expose only aggregate state: no mailbox, domain, message or
 //! credential data is ever rendered.
 
 use axum::{
@@ -453,7 +452,7 @@ fn monitoring_denied(settings: &MonitoringConfig, headers: &HeaderMap) -> Option
         let mut response = text_response(StatusCode::UNAUTHORIZED, "Unauthorized");
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer realm=\"the legacy server monitoring\""),
+            HeaderValue::from_static("Bearer realm=\"rmail monitoring\""),
         );
         return Some(response);
     }
@@ -701,7 +700,7 @@ fn valid_instance_id(value: &str) -> bool {
 }
 
 // No `unsafe` statvfs: the shared safe probe reads the data filesystem. If the
-// path is unavailable, keep the Legacy schema and leave storage unknown rather
+// path is unavailable, keep the legacy schema and leave storage unknown rather
 // than fabricating numbers.
 fn storage_report(path: &Path) -> Value {
     match crate::ops_checks::free_space(path) {
@@ -763,7 +762,7 @@ fn prometheus(report: &Value) -> String {
     gauge(
         &mut out,
         "rmail_up",
-        "Whether the legacy server is healthy (0 when overall status is critical).",
+        "Whether rmail is healthy (0 when overall status is critical).",
         Some(if status == "critical" { 0.0 } else { 1.0 }),
     );
     gauge(

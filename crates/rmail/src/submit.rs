@@ -130,7 +130,7 @@ fn size_failure(recipients: usize, message_bytes: usize) -> Option<Failure> {
     None
 }
 
-/// Strict From (the legacy server default, independent of any policy row): exactly one
+/// Strict From (the default, independent of any policy row): exactly one
 /// `From:` that the account owns (its address or a send-as alias, `owns`),
 /// unless strict-from is disabled for it. `Ok(true)` when the message may get
 /// this server's DKIM signature for the From domain: an owned address, or a
@@ -209,7 +209,7 @@ pub struct SubmitSink {
 }
 
 impl SubmitSink {
-    /// Best effort (as in the legacy server): a failed Sent copy never fails the send.
+    /// Best effort: a failed Sent copy never fails the send.
     fn copy_to_sent(&self, message: &[u8]) {
         let (Some(account), Some(root)) = (self.account.as_ref(), self.services.mail_root.as_ref())
         else {
@@ -281,7 +281,7 @@ impl SubmitSink {
                 .auth
                 .submission_limit(&account.grant, recipients),
         );
-        // the legacy server's wording for the box/domain day limits.
+        // Wording for the box/domain day limits.
         match verdict {
             Ok(None | Some(Decision::Allowed)) => None,
             Ok(Some(Decision::DeniedBox)) => Some(Failure::new(

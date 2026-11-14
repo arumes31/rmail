@@ -1,34 +1,70 @@
+# Build output
 /target/
 **/target/
+*.rs.bk
+*.pdb
+
+# Site-specific deployment files, rehearsal data and notes (kept locally)
+/local/
+/docs/
+/tasks/
+/artifacts/
+/.lab/
+/.swarm/
+/.rehearsal/
+/.claude/
+graphify-out/
+
+# Secrets and environment files (templates end in .example)
 .env
 .env.*
 !.env.example
-/.lab/
-/.swarm/
-/artifacts/
-/lab/antispam/secrets/
-/lab/antispam/models/
-/docs/
-/tasks/
+*.env
+!*.env.example
+.device.env
+.rehearsal.env
+rmail.compose.env
+rmail.prod.env
 *.pem
 *.key
+*.crt
+*.csr
+*.srl
+*.p12
 *.pfx
 *.clixml
+/lab/antispam/secrets/
+/lab/antispam/models/
+
+# Copied mail and databases
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
 *.rdb
 *.eml
-/lab/antispam/tls/*.crt
-/lab/antispam/tls/*.csr
-/lab/antispam/tls/*.srl
+*.mbox
+*.tar.gz
+*.tgz
+*.dump
+
+# Logs and coverage
+*.log
+*.profraw
+lcov.info
+/coverage/
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Sync tools
 .stfolder/
 .stignore
-
-# generated knowledge graph
-graphify-out/
-.device.env
-rmail.prod.env
-.rehearsal.env
-.rehearsal/
-rmail.compose.env
+*.sync-conflict-*

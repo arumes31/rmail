@@ -4,7 +4,7 @@
 //! store); this adapter's `authenticate` therefore returns `false` and the
 //! listener activates it after a successful deferred login. UIDLs follow
 //! Dovecot's default `%08Xu%08Xv` (uidlist UID + UIDVALIDITY), so clients that
-//! leave mail on the server keep their state across a the legacy server migration.
+//! leave mail on the server keep their state across a legacy server migration.
 //! Listing keeps only paths and sizes; bodies are read and canonicalised to
 //! CRLF on RETR/TOP. Messages are deleted only on a successful `QUIT`.
 

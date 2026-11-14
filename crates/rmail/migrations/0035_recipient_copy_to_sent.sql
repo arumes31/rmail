@@ -1,4 +1,4 @@
--- Submission reads the imported copyToSent flag (the legacy server: file a copy of
+-- Submission reads the imported copyToSent flag (file a copy of
 -- mail sent over SMTP into the sender's Sent folder). Appended column only.
 CREATE OR REPLACE VIEW rmail.identity_recipient_users WITH (security_barrier = true) AS
     SELECT u.generation_id, u.address, u.username, u.domain_name, u.disabled,

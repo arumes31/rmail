@@ -1,4 +1,4 @@
-//! Remote domains (Exchange-style): per external domain, whether automatic
+//! Remote domains: per external domain, whether automatic
 //! replies (Sieve vacation) and automatic forwarding (Sieve redirect) may go
 //! there. `*` is the default for every other domain; the most specific
 //! listed domain (a subdomain matches its parent) wins. Without settings

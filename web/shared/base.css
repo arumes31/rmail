@@ -21,9 +21,9 @@
   --mt-danger: #a10404;
   --mt-warning-bg: #ffefb2;
   --mt-warning-border: #fdd981;
-  --mt-font: "Segoe UI", "Segoe UI Local", "Segoe UI Web (West European)",
+  --mt-font: "Segoe UI", "Selawik Local",
     -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
-  --mt-font-light: "Segoe UI Light", "Segoe UI", "Segoe UI Local",
+  --mt-font-light: "Segoe UI Light", "Segoe UI", "Selawik Local",
     -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
   --mt-shadow-flyout: 0 2px 8px rgba(0, 0, 0, 0.24);
   --mt-shadow-panel: 0 8px 24px rgba(0, 0, 0, 0.22);
@@ -98,7 +98,7 @@ img {
   border: 0;
 }
 
-/* Scrollbars mirror the Office shell treatment. */
+/* Thin, quiet scrollbars across the shell. */
 * {
   scrollbar-width: thin;
   scrollbar-color: #c8c8c8 transparent;
@@ -357,7 +357,7 @@ img {
   color: var(--mt-text);
 }
 
-.mt-flyout__item .ms-Icon {
+.mt-flyout__item .icon {
   width: 16px;
   color: var(--mt-blue);
 }
@@ -465,7 +465,7 @@ img {
   text-align: center;
 }
 
-.mt-signedout__panel .ms-Icon {
+.mt-signedout__panel .icon {
   font-size: 42px;
   color: var(--mt-blue);
 }
@@ -493,12 +493,12 @@ img {
   border-left-color: #edbf0e;
 }
 
-.mt-toast .ms-Icon {
+.mt-toast .icon {
   color: var(--mt-blue);
   font-size: 16px;
 }
 
-.mt-toast--error .ms-Icon {
+.mt-toast--error .icon {
   color: var(--mt-danger);
 }
 
@@ -571,7 +571,7 @@ img {
   text-align: center;
 }
 
-.mt-empty .ms-Icon {
+.mt-empty .icon {
   font-size: 44px;
   color: #c8c8c8;
 }

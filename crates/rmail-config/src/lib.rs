@@ -39,7 +39,7 @@ pub struct Config {
     pub auth_default_domain: Option<String>,
     /// Hostname advertised by client-discovery and monitoring endpoints.
     pub mail_hostname: String,
-    /// the legacy server edition marker. Rmail never gates functionality by it.
+    /// Edition marker kept for imported configurations. Rmail never gates functionality by it.
     pub mode: String,
     pub monitoring: MonitoringConfig,
     /// Optional operator-configured heartbeat. Disabled unless `HEARTBEAT_URL`
@@ -53,7 +53,7 @@ pub struct Config {
     /// Reverse proxies whose `X-Forwarded-For` the admin HTTP guard trusts
     /// (`HTTP_TRUSTED_PROXIES`); separate from SMTP relay permission.
     pub http_trusted_proxies: RelayAcl,
-    /// Parsed the legacy server image environment. Most switches are recorded for the
+    /// Parsed container environment. Most switches are recorded for the
     /// compatibility layer; they do not silently change rmail defaults.
     pub rmail: RmailEnvironment,
     /// ACME certificate automation; `None` unless `ACME_ENABLED=true`.
@@ -62,8 +62,7 @@ pub struct Config {
 
 /// Read-only monitoring API settings.
 ///
-/// the legacy server keeps the token in `server.ini`; rmail takes it from the
-/// environment so the value never enters the configuration database.
+/// Rmail takes the token from the environment so the value never enters the configuration database.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MonitoringConfig {
     pub enabled: bool,
@@ -79,7 +78,7 @@ impl MonitoringConfig {
     }
 }
 
-/// Environment switches shipped by the the legacy server container.
+/// Container environment switches.
 ///
 /// Presence-based flags follow an explicit truth table rather than the shell
 /// `[ ! -z "$FLAG" ]` shortcut: unset, empty, `0`, `false`, `no` and `off`
@@ -94,7 +93,7 @@ pub struct RmailEnvironment {
     pub timezone: Option<String>,
     pub disable_clamav: bool,
     pub disable_rspamd: bool,
-    pub disable_roundcube: bool,
+    pub disable_webmail: bool,
     pub disable_webmail_admin_links: bool,
     pub download_clamav_bootstrap: bool,
     pub debug: bool,
@@ -113,7 +112,7 @@ impl Default for RmailEnvironment {
             timezone: None,
             disable_clamav: false,
             disable_rspamd: false,
-            disable_roundcube: false,
+            disable_webmail: false,
             disable_webmail_admin_links: false,
             download_clamav_bootstrap: false,
             debug: false,
@@ -278,7 +277,7 @@ impl fmt::Debug for Config {
                 &(
                     self.rmail.disable_clamav,
                     self.rmail.disable_rspamd,
-                    self.rmail.disable_roundcube,
+                    self.rmail.disable_webmail,
                     self.rmail.disable_webmail_admin_links,
                     self.rmail.download_clamav_bootstrap,
                     self.rmail.debug,
@@ -797,7 +796,7 @@ fn rmail_environment(
         timezone: optional_text(lookup, "TZ", 64)?,
         disable_clamav: rmail_flag(lookup, "DISABLE_CLAMAV"),
         disable_rspamd: rmail_flag(lookup, "DISABLE_RSPAMD"),
-        disable_roundcube: rmail_flag(lookup, "DISABLE_ROUNDCUBE"),
+        disable_webmail: rmail_flag(lookup, "DISABLE_WEBMAIL"),
         disable_webmail_admin_links: rmail_flag(lookup, "DISABLE_WEBMAIL_ADMIN_LINKS"),
         download_clamav_bootstrap: rmail_flag(lookup, "DOWNLOAD_CLAMAV_BOOTSTRAP"),
         debug: rmail_flag(lookup, "DEBUG"),

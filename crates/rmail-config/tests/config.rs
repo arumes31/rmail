@@ -510,7 +510,7 @@ fn rmail_image_environment_defaults_and_overrides_are_typed() {
         ("TZ", "Europe/Vienna"),
         ("DISABLE_CLAMAV", "1"),
         ("DISABLE_RSPAMD", "true"),
-        ("DISABLE_ROUNDCUBE", "0"),
+        ("DISABLE_WEBMAIL", "0"),
         ("DISABLE_WEBMAIL_ADMIN_LINKS", "yes"),
         ("DOWNLOAD_CLAMAV_BOOTSTRAP", "1"),
         ("DEBUG", "1"),
@@ -526,7 +526,7 @@ fn rmail_image_environment_defaults_and_overrides_are_typed() {
     assert_eq!(config.rmail.timezone.as_deref(), Some("Europe/Vienna"));
     assert!(config.rmail.disable_clamav);
     assert!(config.rmail.disable_rspamd);
-    assert!(!config.rmail.disable_roundcube);
+    assert!(!config.rmail.disable_webmail);
     assert!(config.rmail.disable_webmail_admin_links);
     assert!(config.rmail.download_clamav_bootstrap);
     assert!(config.rmail.debug);

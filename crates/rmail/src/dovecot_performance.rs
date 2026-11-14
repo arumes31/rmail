@@ -1,8 +1,7 @@
 //! Dovecot high-performance mode configuration.
 //!
-//! The exact file is shipped in the the legacy server 2.5.22 image as
-//! `etc/dovecot/opt/99-performance.conf`; the image templates
-//! `%{system:cpu_count}` with the host CPU count. This module renders the same
+//! The drop-in is `etc/dovecot/opt/99-performance.conf`, with
+//! `%{system:cpu_count}` set to the host CPU count. This module renders the
 //! document with an explicit operator-supplied count and installs/removes it
 //! atomically at a caller-supplied path.
 //!
@@ -397,7 +396,7 @@ impl LiveSettings {
 }
 
 /// Verify that `dovecot_conf` includes the drop-in (exact or a matching
-/// `dir/*` / `dir/*.conf` line). The Legacy image uses
+/// `dir/*` / `dir/*.conf` line), for example
 /// `!include_try conf.d/*.conf`.
 pub fn check_include(dovecot_conf: &Path, drop_in: &Path) -> Result<(), SettingsError> {
     let metadata = fs::symlink_metadata(dovecot_conf).map_err(|_| SettingsError::InvalidPath)?;

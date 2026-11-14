@@ -51,7 +51,7 @@ impl std::error::Error for LookupError {}
 pub trait RecipientDirectory: Send + Sync {
     fn route(&self, address: &str) -> Result<Route, LookupError>;
     /// Whether mail `address` submits gets a copy in its Sent folder
-    /// (imported the legacy server `copyToSent`).
+    /// (imported `copyToSent`).
     fn copy_to_sent(&self, _address: &str) -> Result<bool, LookupError> {
         Ok(false)
     }
@@ -211,7 +211,7 @@ impl RecipientDirectory for PgDirectory {
             )
         };
         let mut user = lookup(address)?;
-        // Plus-addressing (the legacy server): `box+tag@domain` delivers to `box@domain`.
+        // Plus-addressing: `box+tag@domain` delivers to `box@domain`.
         if user.is_none()
             && let Some(base) = without_plus_tag(address)
         {
@@ -1065,7 +1065,7 @@ fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8
 }
 
 /// `Authentication-Results` (RFC 8601) from rspamd's SPF, DKIM and DMARC
-/// symbols, as the legacy server's Haraka wrote it. It goes on top, where clients and
+/// symbols. It goes on top, where clients and
 /// Sieve rules look first.
 fn authentication_results(authserv_id: &str, symbols: &[crate::rspamd::RspamdSymbol]) -> String {
     const METHODS: &[(&str, &[(&str, &str)])] = &[
@@ -1331,7 +1331,7 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
             return Ok(());
         }
         // Early talker: a client that sends before our greeting is not a
-        // patient RFC 5321 client (Haraka/Legacy early_talker).
+        // patient RFC 5321 client (Haraka/legacy early_talker).
         if !checks.early_talker().is_zero() {
             let mut probe = [0u8; 1];
             if let Ok(Ok(read)) =

@@ -41,7 +41,7 @@
 
   function icon(name) {
     const span = document.createElement("span");
-    span.className = `ms-Icon ms-Icon--${name}`;
+    span.className = `icon icon--${name}`;
     span.setAttribute("aria-hidden", "true");
     return span;
   }
@@ -180,7 +180,7 @@
       item.dataset.folder = folder.name;
       if (folder.name === state.folder) item.classList.add("is-selected");
       if (folder.unread > 0) item.classList.add("is-unread");
-      item.appendChild(icon(FOLDER_ICONS[folder.name.toLowerCase()] || "FabricFolder"));
+      item.appendChild(icon(FOLDER_ICONS[folder.name.toLowerCase()] || "Folder"));
       item.appendChild(node("span", "web-nav__name", folderLabel(folder.name)));
       if (folder.unread > 0) item.appendChild(node("span", "web-nav__count", String(folder.unread)));
       item.addEventListener("click", () => openFolder(folder.name));
@@ -269,7 +269,7 @@
       line1.appendChild(node("span", "web-row__sender", senderName(message.from)));
       const side = node("span", "web-row__side");
       const flags = node("span", "web-row__flags");
-      if (message.attachments) flags.appendChild(Object.assign(icon("Attach"), { className: "ms-Icon ms-Icon--Attach is-attachment" }));
+      if (message.attachments) flags.appendChild(Object.assign(icon("Attach"), { className: "icon icon--Attach is-attachment" }));
       if (message.flagged) flags.appendChild(icon("FlagSolid"));
       side.appendChild(flags);
       side.appendChild(node("span", "web-row__date", shortDate(message.date || message.internal_date)));
@@ -360,7 +360,7 @@
     reading.appendChild(header);
     const SECURITY = {
       "pgp-signed": ["Lock", "Signed with PGP. The signature is not checked here; open the message in a PGP-capable app to verify it."],
-      "smime-signed": ["Certificate", "Signed with S/MIME. The signature is not checked here; Outlook, Apple Mail or Thunderbird verify it."],
+      "smime-signed": ["Certificate", "Signed with S/MIME. The signature is not checked here; your desktop mail app verifies it."],
       "pgp-encrypted": ["Lock", "Encrypted with PGP. Open it in a mail app that has your private key (for example Thunderbird)."],
       "smime-encrypted": ["Lock", "Encrypted with S/MIME. Open it in a mail app that has your certificate."],
     };
@@ -648,7 +648,7 @@
     close.type = "button";
     close.title = "Discard";
     close.setAttribute("aria-label", "Discard");
-    close.appendChild(icon("ChromeClose"));
+    close.appendChild(icon("Close"));
     close.addEventListener("click", closeCompose);
     headActions.appendChild(close);
     head.appendChild(headActions);
@@ -810,7 +810,7 @@ ${state.signature}${draft.text}` : draft.text;
     close.type = "button";
     close.title = "Close settings";
     close.setAttribute("aria-label", "Close settings");
-    close.appendChild(icon("ChromeClose"));
+    close.appendChild(icon("Close"));
     close.addEventListener("click", closeSettings);
     head.appendChild(close);
     panel.appendChild(head);

@@ -1,5 +1,5 @@
 # Device test lab: synthetic data only, reachable from phones and mail
-# clients on the LAN. Never mount or point at the the legacy server production data.
+# clients on the LAN. Never mount or point at production mail data.
 # Outbound delivery stays off (OUTBOUND_QUEUE_ENABLED unset) and no port 25
 # is published, so nothing leaves or enters from the internet.
 #

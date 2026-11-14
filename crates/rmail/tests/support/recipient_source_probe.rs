@@ -1,4 +1,4 @@
-//! Actual PG observations against every explicitly accounted Source case.
+//! PostgreSQL observations against every accounted reference case.
 //! Source-only hooks and declared bounded deviations are not parity passes.
 use rmail::{
     envelope_address::{EnvelopeProfile, parse_envelope},
@@ -13,7 +13,7 @@ use sqlx::PgConnection;
 use std::collections::BTreeSet;
 
 const FIXTURE: &[u8] = include_bytes!("../fixtures/rmail-recipient-reference.json");
-const FIXTURE_SHA: &str = "ea575ab7d67413ba86d015a4623b92d772ce483616f72289b29db17972e14ad4";
+const FIXTURE_SHA: &str = "06a1d3ac8cd941492eb71875315615f61ed65690ae3aab2e26bfe4037ca30f2b";
 const PRINCIPAL: &str = "principal@auth.recipient-source.invalid";
 const AUTH_DOMAIN: &str = "auth.recipient-source.invalid";
 const HASH: &str = "$6$RmailTest$A0HFsx5HTY7xieXJ0p3aMY31hsWNK5ERSne/qOtV49iqc6XNG/omJ1r85z8gh/S5wltC15YoffoBdMMv3Ne5N.";
@@ -293,7 +293,7 @@ fn assert_parity(case: &Value, actual: RecipientResolution) {
             };
             let expected: Vec<&str> = targets
                 .iter()
-                .map(|target| target["$address"].as_str().expect("actual Source address"))
+                .map(|target| target["$address"].as_str().expect("reference address"))
                 .collect();
             let observed: Vec<&str> = plan
                 .targets()
@@ -302,7 +302,7 @@ fn assert_parity(case: &Value, actual: RecipientResolution) {
                 .collect();
             assert_eq!(
                 observed, expected,
-                "actual Source ordered targets/duplicates differ: {name}"
+                "reference ordered targets/duplicates differ: {name}"
             );
             assert!(plan.policy_version() > 0 && plan.routing_version() > 0);
             assert_eq!(plan.execution_profile(), "RmailRecipientBoundedV1");
@@ -484,11 +484,9 @@ pub async fn run(owner: &mut PgConnection) {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    assert_eq!(sha, FIXTURE_SHA, "actual Source fixture changed");
+    assert_eq!(sha, FIXTURE_SHA, "reference fixture changed");
     let fixture: Value = serde_json::from_slice(FIXTURE).expect("actual recipient Source fixture");
-    let cases = fixture["cases"]
-        .as_array()
-        .expect("all actual Source cases");
+    let cases = fixture["cases"].as_array().expect("all reference cases");
     assert_eq!(cases.len(), 85);
     assert_eq!(fixture["case_count"], 85);
     assert_eq!(
@@ -499,7 +497,7 @@ pub async fn run(owner: &mut PgConnection) {
     let mut counts = [0; 6];
     // Account for every name before any database mutation or partial success.
     for case in cases {
-        let name = case["name"].as_str().expect("actual Source case name");
+        let name = case["name"].as_str().expect("reference case name");
         assert!(seen.insert(name), "duplicate Source case name: {name}");
         counts[class_index(classify(name))] += 1;
     }
@@ -513,12 +511,12 @@ pub async fn run(owner: &mut PgConnection) {
         &std::env::var("RMAIL_TEST_APP_URL").expect("isolated Source PG URL"),
         SmtpAuthPolicy::default(),
     )
-    .expect("actual Source PG authenticator");
+    .expect("reference PG authenticator");
     let grant = auth
         .authenticate_grant(PRINCIPAL, b"Rmail-synthetic-login-42")
         .await
-        .expect("actual Source PG password verification")
-        .expect("actual Source PG grant");
+        .expect("reference PG password verification")
+        .expect("reference PG grant");
     let mut completed = [0; 6];
     for case in cases {
         let name = case["name"].as_str().expect("Source name");
@@ -531,7 +529,7 @@ pub async fn run(owner: &mut PgConnection) {
                 text(&case["input"], "recipient").expect("typed resolver input must be string");
             let envelope =
                 parse_envelope(recipient, EnvelopeProfile::Strict).unwrap_or_else(|error| {
-                    panic!("actual Source input parse mismatch for {name}: {error:?}")
+                    panic!("reference input parse mismatch for {name}: {error:?}")
                 });
             // PostgreSQL has no SQLite callback(error,row) result. Deliberate
             // ACL failure is a real, differently positioned backend error; it

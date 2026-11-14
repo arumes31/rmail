@@ -1,5 +1,5 @@
 //! Synthetic differential contract for the copied @haraka/email-address 3.1.6.
-//! The fixture was captured offline on copied Node 24; no live mail is involved.
+//! The fixture was recorded offline with Node 24; no live mail is involved.
 use rmail::envelope_address::{EnvelopeErrorKind, EnvelopeProfile, parse_envelope};
 use serde::Deserialize;
 

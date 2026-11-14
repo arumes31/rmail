@@ -29,7 +29,7 @@ const ADM_JS: &str = include_str!("../../../web/adm/adm.js");
 const SELAWIK_REGULAR: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-regular.ttf");
 const SELAWIK_LIGHT: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-light.ttf");
 const SELAWIK_BOLD: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-bold.ttf");
-const ICON_FONT: &[u8] = include_bytes!("../../../web/shared/fonts/icons.woff");
+const LUCIDE_ICONS: &[u8] = include_bytes!("../../../web/shared/fonts/lucide.woff2");
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data:; \
 style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; \
@@ -128,9 +128,9 @@ async fn asset(Path(path): Path<String>) -> Response {
             "font/ttf",
             "public, max-age=31536000, immutable",
         ),
-        "fonts/icons.woff" => static_body(
-            ICON_FONT,
-            "font/woff",
+        "fonts/lucide.woff2" => static_body(
+            LUCIDE_ICONS,
+            "font/woff2",
             "public, max-age=31536000, immutable",
         ),
         _ => not_found(),

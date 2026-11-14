@@ -19,7 +19,7 @@ CMD ["/bin/false"]
 
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS runtime-base
 LABEL org.opencontainers.image.title="Rmail" \
-      org.opencontainers.image.description="Rust mail server foundation; incomplete the legacy server replacement"
+      org.opencontainers.image.description="Self-hosted mail server written in Rust"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /build/target/release/rmail /usr/local/bin/rmail
 COPY LICENSES/ /usr/share/doc/rmail/licenses/
@@ -30,8 +30,7 @@ RUN groupadd --gid 10001 rmail \
 USER 10001:10001
 WORKDIR /data
 ENV HTTP_BIND=0.0.0.0:8080
-# The the legacy server surface is reserved here even while the corresponding listeners
-# are not implemented yet. Only 8080/8081 bind in the current foundation.
+# Mail, web and admin ports.
 EXPOSE 8080 8081 25 80 110 143 443 465 587 993 995 4190
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/rmail", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/rmail"]

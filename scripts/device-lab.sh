@@ -2,8 +2,8 @@
 # Device test lab (compose.device.yaml): rmail for phones and mail clients on
 # the LAN, with synthetic data only and outbound delivery off.
 #
-#   RMAIL_DEVICE_HOST=devhost \
-#   RMAIL_DEVICE_SANS="DNS:devhost,IP:192.0.2.10" \
+#   RMAIL_DEVICE_HOST=mail-lab.local \
+#   RMAIL_DEVICE_SANS="DNS:mail-lab.local,IP:192.0.2.10" \
 #   scripts/device-lab.sh up      # prints the test account
 #   scripts/device-lab.sh down    # stops the lab and deletes its volumes
 set -eu

@@ -1,16 +1,9 @@
 {
-  "scope": "Actual unchanged installed rcpt_database and legacy helper, real Address/constants/ipaddr/punycode; synthetic SQLite interface and declared recording Haraka roles only. No actual Connection dispatcher, effective routes, SMTP, queue or delivery claim.",
-  "runtime": {
-    "version": "v24.22.1",
-    "modules": "137",
-    "napi": "10",
-    "executable_sha256": "02bcda52c1a5dfc236f94d9e5255b4a0e26347d8a372a5223b650e31f291ce3c"
-  },
-  "manifest_sha256": "59d9c5c74ad9c13efa2077369265b5d75c5f316ca6d06db77b879cfc6995ca2f",
+  "scope": "Synthetic recipient-resolution reference cases over a synthetic SQLite interface. No SMTP, queue or delivery claim.",
   "cases": [
     {
       "name": "local-mailbox",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "local-mailbox",
         "recipient": "alice@local.invalid",
@@ -357,7 +350,7 @@
     },
     {
       "name": "external-relay-false",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "external-relay-false",
         "recipient": "x@outside.invalid",
@@ -535,7 +528,7 @@
     },
     {
       "name": "external-relay-true",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "external-relay-true",
         "recipient": "x@outside.invalid",
@@ -729,7 +722,7 @@
     },
     {
       "name": "external-relay-1",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "external-relay-1",
         "recipient": "x@outside.invalid",
@@ -907,7 +900,7 @@
     },
     {
       "name": "external-relay-\"true\"",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "external-relay-\"true\"",
         "recipient": "x@outside.invalid",
@@ -1085,7 +1078,7 @@
     },
     {
       "name": "unknown-user",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "unknown-user",
         "recipient": "missing@local.invalid",
@@ -1316,7 +1309,7 @@
     },
     {
       "name": "disabled-domain",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "disabled-domain",
         "recipient": "alice@local.invalid",
@@ -1520,7 +1513,7 @@
     },
     {
       "name": "disabled-user",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "disabled-user",
         "recipient": "alice@local.invalid",
@@ -1757,7 +1750,7 @@
     },
     {
       "name": "internal-only-false",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "internal-only-false",
         "recipient": "alice@local.invalid",
@@ -2003,7 +1996,7 @@
     },
     {
       "name": "internal-only-true",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "internal-only-true",
         "recipient": "alice@local.invalid",
@@ -2350,7 +2343,7 @@
     },
     {
       "name": "discard",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "discard",
         "recipient": "alice@local.invalid",
@@ -2621,7 +2614,7 @@
     },
     {
       "name": "plus-strip",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "plus-strip",
         "recipient": "alice+tag@local.invalid",
@@ -2977,7 +2970,7 @@
     },
     {
       "name": "plus-before-force-route",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "plus-before-force-route",
         "recipient": "missing+tag@local.invalid",
@@ -3187,7 +3180,7 @@
     },
     {
       "name": "dmarc-before-forward",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "dmarc-before-forward",
         "recipient": "DMARC-REPORTS@local.invalid",
@@ -3387,7 +3380,7 @@
     },
     {
       "name": "dmarc-disabled-domain",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "dmarc-disabled-domain",
         "recipient": "dmarc-reports@local.invalid",
@@ -3581,7 +3574,7 @@
     },
     {
       "name": "forward-external-before-existing-user",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "forward-external-before-existing-user",
         "recipient": "alice@local.invalid",
@@ -3880,7 +3873,7 @@
     },
     {
       "name": "forward-local-before-existing-user",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "forward-local-before-existing-user",
         "recipient": "alice@local.invalid",
@@ -4311,7 +4304,7 @@
     },
     {
       "name": "forward-local-disabled-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "forward-local-disabled-target",
         "recipient": "alice@local.invalid",
@@ -4733,7 +4726,7 @@
     },
     {
       "name": "self-forward-existing-user",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "self-forward-existing-user",
         "recipient": "alice@local.invalid",
@@ -5036,7 +5029,7 @@
     },
     {
       "name": "catchall-missing",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "catchall-missing",
         "recipient": "missing@local.invalid",
@@ -5460,7 +5453,7 @@
     },
     {
       "name": "catchall-disabled-user",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "catchall-disabled-user",
         "recipient": "alice@local.invalid",
@@ -5858,7 +5851,7 @@
     },
     {
       "name": "non-redirect-mailbox-with-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "non-redirect-mailbox-with-target",
         "recipient": "alice@local.invalid",
@@ -6205,7 +6198,7 @@
     },
     {
       "name": "alias-external",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "alias-external",
         "recipient": "alice@local.invalid",
@@ -6616,7 +6609,7 @@
     },
     {
       "name": "alias-duplicates",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "alias-duplicates",
         "recipient": "alice@local.invalid",
@@ -7094,7 +7087,7 @@
     },
     {
       "name": "alias-ordered",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "alias-ordered",
         "recipient": "alice@local.invalid",
@@ -7572,7 +7565,7 @@
     },
     {
       "name": "alias-bad-and-valid",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "alias-bad-and-valid",
         "recipient": "alice@local.invalid",
@@ -7992,7 +7985,7 @@
     },
     {
       "name": "alias-empty",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "alias-empty",
         "recipient": "alice@local.invalid",
@@ -8400,7 +8393,7 @@
     },
     {
       "name": "alias-null",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "alias-null",
         "recipient": "alice@local.invalid",
@@ -8736,7 +8729,7 @@
     },
     {
       "name": "alias-whitespace",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "alias-whitespace",
         "recipient": "alice@local.invalid",
@@ -9084,7 +9077,7 @@
     },
     {
       "name": "recursive-disabled-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "recursive-disabled-target",
         "recipient": "alice@local.invalid",
@@ -9542,7 +9535,7 @@
     },
     {
       "name": "recursive-internal-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "recursive-internal-target",
         "recipient": "alice@local.invalid",
@@ -10000,7 +9993,7 @@
     },
     {
       "name": "recursive-discard-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "recursive-discard-target",
         "recipient": "alice@local.invalid",
@@ -10458,7 +10451,7 @@
     },
     {
       "name": "recursive-no-plus-strip",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "recursive-no-plus-strip",
         "recipient": "alice@local.invalid",
@@ -10910,7 +10903,7 @@
     },
     {
       "name": "wildcard-includes-status-flags",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "wildcard-includes-status-flags",
         "recipient": "alice@local.invalid",
@@ -11767,7 +11760,7 @@
     },
     {
       "name": "wildcard-empty",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "wildcard-empty",
         "recipient": "alice@local.invalid",
@@ -12213,7 +12206,7 @@
     },
     {
       "name": "wildcard-lookup-error",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "wildcard-lookup-error",
         "recipient": "alice@local.invalid",
@@ -12595,7 +12588,7 @@
     },
     {
       "name": "db-error-domain-no-row",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "db-error-domain-no-row",
         "recipient": "alice@local.invalid",
@@ -12780,7 +12773,7 @@
     },
     {
       "name": "db-error-domain-with-row",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "db-error-domain-with-row",
         "recipient": "alice@local.invalid",
@@ -13137,7 +13130,7 @@
     },
     {
       "name": "db-error-user-no-row",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "db-error-user-no-row",
         "recipient": "alice@local.invalid",
@@ -13375,7 +13368,7 @@
     },
     {
       "name": "db-error-user-with-row",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "db-error-user-with-row",
         "recipient": "alice@local.invalid",
@@ -13732,7 +13725,7 @@
     },
     {
       "name": "deferred-db",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "deferred-db",
         "recipient": "alice@local.invalid",
@@ -14080,7 +14073,7 @@
     },
     {
       "name": "idn-ace-domain-fallback",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "idn-ace-domain-fallback",
         "recipient": "alice@bücher.invalid",
@@ -14431,7 +14424,7 @@
     },
     {
       "name": "srs-address-selection",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "srs-address-selection",
         "recipient": "unknown@outside.invalid",
@@ -14790,7 +14783,7 @@
     },
     {
       "name": "mixed-discard-local-remote",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mixed-discard-local-remote",
         "recipient": "alice@local.invalid",
@@ -15460,7 +15453,7 @@
     },
     {
       "name": "valid-then-rejected-then-data",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "valid-then-rejected-then-data",
         "recipient": "alice@local.invalid",
@@ -24973,7 +24966,7 @@
     },
     {
       "name": "mx-discard",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-discard",
         "recipient": "alice@local.invalid",
@@ -25068,7 +25061,7 @@
     },
     {
       "name": "mx-local-lmtp",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-local-lmtp",
         "recipient": "alice@local.invalid",
@@ -25229,7 +25222,7 @@
     },
     {
       "name": "mx-force",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-force",
         "recipient": "alice@local.invalid",
@@ -25381,7 +25374,7 @@
     },
     {
       "name": "mx-force-default-port",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-force-default-port",
         "recipient": "alice@local.invalid",
@@ -25533,7 +25526,7 @@
     },
     {
       "name": "mx-remote",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-remote",
         "recipient": "alice@local.invalid",
@@ -25660,7 +25653,7 @@
     },
     {
       "name": "mx-specific-route",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-specific-route",
         "recipient": "alice@local.invalid",
@@ -25792,7 +25785,7 @@
     },
     {
       "name": "mx-wildcard-route",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-wildcard-route",
         "recipient": "alice@local.invalid",
@@ -25928,7 +25921,7 @@
     },
     {
       "name": "mx-route-default-port",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-route-default-port",
         "recipient": "alice@local.invalid",
@@ -26064,7 +26057,7 @@
     },
     {
       "name": "mx-quoted-route",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-quoted-route",
         "recipient": "alice@local.invalid",
@@ -26200,7 +26193,7 @@
     },
     {
       "name": "mx-blank-stops-following",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mx-blank-stops-following",
         "recipient": "alice@local.invalid",
@@ -26339,7 +26332,7 @@
     },
     {
       "name": "relay-config-reload",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "relay-config-reload",
         "recipient": "alice@local.invalid",
@@ -26585,7 +26578,7 @@
     },
     {
       "name": "mail-local-source",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mail-local-source",
         "recipient": "alice@local.invalid",
@@ -26714,7 +26707,7 @@
     },
     {
       "name": "mail-remote-source",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "mail-remote-source",
         "recipient": "alice@local.invalid",
@@ -26836,7 +26829,7 @@
     },
     {
       "name": "recursive-disabled-domain-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "recursive-disabled-domain-target",
         "recipient": "alice@local.invalid",
@@ -27304,7 +27297,7 @@
     },
     {
       "name": "recursive-force-route-still-expands-alias",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "recursive-force-route-still-expands-alias",
         "recipient": "alice@local.invalid",
@@ -27845,7 +27838,7 @@
     },
     {
       "name": "direct-force-route-skips-alias",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "direct-force-route-skips-alias",
         "recipient": "alice@local.invalid",
@@ -28055,7 +28048,7 @@
     },
     {
       "name": "domain-flags-null",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "domain-flags-null",
         "recipient": "alice@local.invalid",
@@ -28402,7 +28395,7 @@
     },
     {
       "name": "domain-flags-absent",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "domain-flags-absent",
         "recipient": "alice@local.invalid",
@@ -28728,7 +28721,7 @@
     },
     {
       "name": "user-flags-null",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "user-flags-null",
         "recipient": "alice@local.invalid",
@@ -29075,7 +29068,7 @@
     },
     {
       "name": "user-flags-absent",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "user-flags-absent",
         "recipient": "alice@local.invalid",
@@ -29407,7 +29400,7 @@
     },
     {
       "name": "wildcard-null-and-absent-redirect-only",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "wildcard-null-and-absent-redirect-only",
         "recipient": "alice@local.invalid",
@@ -29920,7 +29913,7 @@
     },
     {
       "name": "backend-raw-null-domain-row",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "backend-raw-null-domain-row",
         "recipient": "alice@local.invalid",
@@ -30099,7 +30092,7 @@
     },
     {
       "name": "backend-raw-null-user-row",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "backend-raw-null-user-row",
         "recipient": "alice@local.invalid",
@@ -30331,7 +30324,7 @@
     },
     {
       "name": "forward-raw-uppercase-domain",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "forward-raw-uppercase-domain",
         "recipient": "alice@local.invalid",
@@ -30682,7 +30675,7 @@
     },
     {
       "name": "forward-unicode-domain-ace-fallback",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "forward-unicode-domain-ace-fallback",
         "recipient": "alice@local.invalid",
@@ -31145,7 +31138,7 @@
     },
     {
       "name": "direct-input-null",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "direct-input-null",
         "recipient": null,
@@ -31221,7 +31214,7 @@
     },
     {
       "name": "direct-input-null-path",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "direct-input-null-path",
         "recipient": "<>",
@@ -31397,7 +31390,7 @@
     },
     {
       "name": "direct-input-bare-postmaster",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "direct-input-bare-postmaster",
         "recipient": "postmaster",
@@ -31573,7 +31566,7 @@
     },
     {
       "name": "direct-input-quoted-plus",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "direct-input-quoted-plus",
         "recipient": "\"a+b\"@local.invalid",
@@ -31775,7 +31768,7 @@
     },
     {
       "name": "quoted-plus-existing-user",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "quoted-plus-existing-user",
         "recipient": "\"a+b\"@local.invalid",
@@ -31977,7 +31970,7 @@
     },
     {
       "name": "routes-malformed-no-hostport",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "routes-malformed-no-hostport",
         "recipient": "alice@local.invalid",
@@ -32026,7 +32019,7 @@
     },
     {
       "name": "routes-malformed-null-entry",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "routes-malformed-null-entry",
         "recipient": "alice@local.invalid",
@@ -32075,7 +32068,7 @@
     },
     {
       "name": "bounce-without-discard-note",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "bounce-without-discard-note",
         "recipient": "alice@local.invalid",
@@ -32157,7 +32150,7 @@
     },
     {
       "name": "bounce-with-discard-note",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "bounce-with-discard-note",
         "recipient": "alice@local.invalid",
@@ -32252,7 +32245,7 @@
     },
     {
       "name": "catchall-source-route",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "catchall-source-route",
         "recipient": "missing@local.invalid",
@@ -32638,7 +32631,7 @@
     },
     {
       "name": "catchall-254-byte-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "catchall-254-byte-target",
         "recipient": "missing@local.invalid",
@@ -33024,7 +33017,7 @@
     },
     {
       "name": "catchall-255-byte-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "catchall-255-byte-target",
         "recipient": "missing@local.invalid",
@@ -33335,7 +33328,7 @@
     },
     {
       "name": "catchall-prebracketed-target",
-      "scope": "actual-source-synthetic-sqlite-role",
+      "scope": "synthetic-sqlite-role",
       "input": {
         "name": "catchall-prebracketed-target",
         "recipient": "missing@local.invalid",
@@ -33646,52 +33639,6 @@
     }
   ],
   "case_count": 85,
-  "loaded_files": [
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/index.cjs",
-      "sha256": "11ed4a0ba82763a999a55b8e50d47cd342181cf005348533417943c624ef6eec"
-    },
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/lib/address.cjs",
-      "sha256": "6d1e8b8656d722feaef250921dc5686fe6ddaa97ff3b6d36b8ac1de4d85487b7"
-    },
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/lib/cursor.cjs",
-      "sha256": "09a716dee33a881ac4c10365dbe83a27ba3fcbff2bc8d04ab2f9c27fe98229c6"
-    },
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/lib/literals.cjs",
-      "sha256": "b1cc874646d5b75af6f9cb84beafe116edcd2abbb154d7b8e7d90b8a29ed3266"
-    },
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/lib/envelope.cjs",
-      "sha256": "3d9e1e210a092dfccb2f4afff83d23d5960fe141a5411a90e9f009f7a623d661"
-    },
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/lib/name-utils.cjs",
-      "sha256": "3d241548082ffba7a2c8626dff3d315f9b556a5a93a208a5f6c0f89f2f68bad5"
-    },
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/lib/legacy.cjs",
-      "sha256": "28e3475fc9e05b15d9759001ad7312d33356561c5c57b098f61ed11eb676f48f"
-    },
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/lib/header.cjs",
-      "sha256": "8bf878c1b05544d89f64c52b02765f8457a491a01792e9442f18c888f8ac6e85"
-    },
-    {
-      "file": "haraka/node_modules/@haraka/email-address/dist/cjs/lib/validator.cjs",
-      "sha256": "4bd4e5ce7b2e6643519125f06670574e70b0658c3379205ac1959a1cb55cf2ff"
-    },
-    {
-      "file": "haraka/node_modules/haraka-constants/index.js",
-      "sha256": "59f177e629a7987c137edac0b398e96e0dd1472616c657c054347fda0bf9df50"
-    },
-    {
-      "file": "haraka/node_modules/ipaddr.js/lib/ipaddr.js",
-      "sha256": "52bcb70a2b313469c52a511ab405a4bd73599e36581d6075bbefdb2cfc4b80d8"
-    }
-  ],
   "counts": {
     "completed": 80,
     "source_exception": 3,

@@ -2,7 +2,7 @@
 //!
 //! The IMAP session is created before authentication, so the backend starts
 //! inactive. On a successful login the session calls [`Mailbox::activate`] with
-//! the verified address; this backend then opens (or creates) the Legacy-style
+//! the verified address; this backend then opens (or creates) the legacy-style
 //! `<mail-root>/<domain>/<user>/Maildir` and delegates every mailbox operation
 //! to it.
 //!
@@ -30,7 +30,7 @@ pub struct UserMailbox {
 }
 
 impl UserMailbox {
-    /// Backend bound to the Legacy mail root (`/data/mail`).
+    /// Backend bound to the legacy mail root (`/data/mail`).
     pub fn new(
         mail_root: impl Into<PathBuf>,
         limits: MaildirMailboxLimits,
@@ -67,7 +67,7 @@ impl UserMailbox {
     }
 
     /// Additional roots an override may point into (for example a legacy
-    /// `/var/mail` tree). The Legacy mail root is always allowed.
+    /// `/var/mail` tree). The legacy mail root is always allowed.
     pub fn with_allowed_home_roots(mut self, roots: Vec<PathBuf>) -> Self {
         for root in roots {
             if !self.allowed_home_roots.contains(&root) {
@@ -95,7 +95,7 @@ impl UserMailbox {
     }
 }
 
-/// Validate a verified identity and return the Legacy Maildir path below `root`.
+/// Validate a verified identity and return the legacy Maildir path below `root`.
 pub(crate) fn user_maildir_path(
     root: &Path,
     user: &AuthenticatedUser,

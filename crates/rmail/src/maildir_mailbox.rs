@@ -3,7 +3,7 @@
 //! `INBOX` maps to the user's Maildir root and other names to Maildir++
 //! `.Name` folders (with `/` as the hierarchy delimiter). UIDs and
 //! UIDVALIDITY come from Dovecot's `dovecot-uidlist` in each folder
-//! ([`crate::uidlist`]), so they only grow and survive a the legacy server migration.
+//! ([`crate::uidlist`]), so they only grow and survive a legacy server migration.
 //! Snapshots list files without reading them; bodies are read on demand and
 //! bounded by the adapter limits. Every read/flag/delete goes through the
 //! symlink-safe Maildir helpers.
@@ -224,7 +224,7 @@ fn summary(uid: u32, entry: &MaildirEntry) -> Message {
 }
 
 impl Mailbox for MaildirMailbox {
-    /// Maildir++ keeps subfolders as `.Parent.Child`, like the legacy server's Dovecot,
+    /// Maildir++ keeps subfolders as `.Parent.Child`, as Dovecot does,
     /// so clients see the same hierarchy (and `A/B` was never storable).
     fn delimiter(&self) -> char {
         '.'

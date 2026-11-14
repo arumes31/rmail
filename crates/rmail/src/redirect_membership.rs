@@ -1,7 +1,7 @@
 //! Explicit redirect-list comparison profiles, not send-as authorization.
 //!
 //! Doctrine's simple_array stores comma-separated values without quoting,
-//! trimming or escaping. Legacy's direct-alias lookup additionally uses SQLite
+//! trimming or escaping. The direct-alias lookup additionally uses SQLite
 //! LIKE patterns. These profiles intentionally preserve that distinction.
 //! A caller must validate identity, the exact alias address, current policy and
 //! all other acceptance gates. No profile is implicitly selected here.

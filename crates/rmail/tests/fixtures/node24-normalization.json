@@ -1,6 +1,6 @@
 {
   "generated_at": "2026-11-01T01:56:25.243Z",
-  "scope": "Synthetic string oracle; runtime binding is recorded separately, not effective Legacy/Haraka hook behavior",
+  "scope": "Synthetic string oracle",
   "runtime": {
     "node": "v24.22.1",
     "unicode": "17.0",

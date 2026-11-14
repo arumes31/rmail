@@ -1,7 +1,7 @@
 //! DKIM signing for submitted mail (RFC 6376 relaxed/relaxed canonicalization,
 //! RSA-SHA256, and Ed25519-SHA256 from RFC 8463).
 //!
-//! Keys use the Haraka `dkim_sign` layout the legacy server also uses, so imported keys
+//! Keys use the Haraka `dkim_sign` layout, so imported keys
 //! sign unchanged: `<DKIM_KEY_DIR>/<domain>/private` (PEM, PKCS#1 or PKCS#8)
 //! and `<DKIM_KEY_DIR>/<domain>/selector`. The signing domain is the domain of
 //! the `From:` header so the signature aligns for DMARC.

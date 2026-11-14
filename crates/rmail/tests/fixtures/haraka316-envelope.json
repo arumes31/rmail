@@ -1,12 +1,11 @@
 {
-  "scope": "Synthetic envelope-only oracle; copied @haraka/email-address 3.1.6 on copied Node, offline; no live mail or configuration I/O",
+  "scope": "Synthetic envelope-only oracle (@haraka/email-address 3.1.6, MIT), recorded offline; no live mail or configuration I/O",
   "provenance": {
     "oracle_sha256": "3b079e688347aa1bc4ec30a638fe8e22a610470febfa5521070631bcba6282d6",
     "generator": "scripts/capture-haraka-address-reference.cjs",
     "generator_sha256": "b06e34d3c82d73f77fde68f70e57560e5f0de805d9aa74c284e28015fc1aa21a",
     "package": "@haraka/email-address",
     "package_version": "3.1.6",
-    "source_reference": "docs/plans/2026-11-01-haraka-address-reference.md",
     "excluded_non_string_cases": [
       "null-value",
       "undefined-value"

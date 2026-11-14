@@ -61,7 +61,7 @@ fn append_fetch_structure_idle_and_folder_roles() {
     );
     let ns = reply(&mut session, "n1 NAMESPACE\r\n");
     assert!(ns.contains("* NAMESPACE ((\"\" \".\")) NIL NIL"), "{ns}");
-    // Subfolders use the Maildir++ separator, as on the legacy server's Dovecot.
+    // Subfolders use the Maildir++ separator, as Dovecot does.
     assert!(reply(&mut session, "h1 CREATE Work.2026\r\n").contains("h1 OK"));
     let nested = reply(&mut session, "h2 LIST \"\" \"Work.%\"\r\n");
     assert!(

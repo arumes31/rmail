@@ -1,6 +1,6 @@
 //! Dovecot's `dovecot-uidlist` (format 3): the per-folder map from Maildir
 //! file name to IMAP UID. Sharing Dovecot's file keeps the UIDs of mailboxes
-//! migrated from the legacy server, so clients do not re-download every folder.
+//! migrated from another server, so clients do not re-download every folder.
 //!
 //! ```text
 //! 3 V1275660208 N25022 G3085f01b7f11094c501100008c4a11c1

@@ -3,7 +3,7 @@ param([string]$DockerContext = 'desktop-linux')
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-# Always use an explicitly selected local daemon, never DOCKER_HOST or prodhost.
+# Always use an explicitly selected local daemon, never DOCKER_HOST or a remote host.
 function Invoke-LabDocker([string[]]$DockerArguments) {
     $result = & docker --context $DockerContext @DockerArguments
     if ($LASTEXITCODE -ne 0) { throw "Local Docker operation failed (exit $LASTEXITCODE)." }

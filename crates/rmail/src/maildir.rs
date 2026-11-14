@@ -1,4 +1,4 @@
-//! Bounded Maildir storage compatible with the the legacy server layout.
+//! Bounded Maildir storage (Maildir++ layout).
 //!
 //! Standard `cur/{new,tmp}` delivery: a message is written to a unique file in
 //! `tmp`, fsynced, then renamed into `new`. No partial message is ever visible

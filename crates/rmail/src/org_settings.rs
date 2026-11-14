@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn validation_rejects_control_and_odd_values() {
         let mut org = Organization {
-            name: "Example".into(),
+            name: "Exämple Örg".into(),
             support: "help@example.com".into(),
             language: "de-AT".into(),
             timezone: "Europe/Vienna".into(),

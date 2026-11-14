@@ -1,13 +1,13 @@
-//! Layout and initialization of the the legacy server-compatible `/data` directory.
+//! Layout and initialization of the `/data` directory.
 //!
-//! the legacy server expects `/data` to host persistent storage organized as:
+//! `/data` holds persistent storage organized as:
 //! - `mail`: user Maildirs (`/data/mail/{domain}/{user}/Maildir`)
 //! - `log`: service and audit logs, including `/data/log/dmarc` for aggregate reports
 //! - `ssl`: TLS certificates and keys (`server.crt`, `server.key`, `ca.crt`)
 //! - `queue`: durable mail queue spool directories
 //! - `quarantine`: quarantined messages and virus holds
 //! - `redis`: Redis persistent dumps (`dump.rdb`)
-//! - `roundcube`: Roundcube database, session files, and temporary attachments
+//! - `webmail`: webmail session files and temporary attachments
 //! - `var/rspamd`: Rspamd custom maps, Bayes filter state, and fuzzy hashes
 //! - `instance-id`: persistent anonymous instance UUID
 //! - `server.ini`: legacy and import configuration file
@@ -56,7 +56,7 @@ impl std::error::Error for DataLayoutError {
     }
 }
 
-/// Paths of the the legacy server-compatible `/data` directory layout.
+/// Paths of the `/data` directory layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataLayout {
     pub root: PathBuf,
@@ -67,7 +67,7 @@ pub struct DataLayout {
     pub queue: PathBuf,
     pub quarantine: PathBuf,
     pub redis: PathBuf,
-    pub roundcube: PathBuf,
+    pub webmail: PathBuf,
     pub rspamd: PathBuf,
     pub rspamd_maps: PathBuf,
     pub instance_id: PathBuf,
@@ -94,7 +94,7 @@ impl DataLayout {
             queue: root.join("queue"),
             quarantine: root.join("quarantine"),
             redis: root.join("redis"),
-            roundcube: root.join("roundcube"),
+            webmail: root.join("webmail"),
             rspamd: root.join("var").join("rspamd"),
             rspamd_maps: root.join("var").join("rspamd").join("maps"),
             instance_id: root.join("instance-id"),
@@ -114,7 +114,7 @@ impl DataLayout {
             &self.queue,
             &self.quarantine,
             &self.redis,
-            &self.roundcube,
+            &self.webmail,
         ]
     }
 
@@ -362,7 +362,7 @@ mod tests {
         assert!(layout.queue.is_dir());
         assert!(layout.quarantine.is_dir());
         assert!(layout.redis.is_dir());
-        assert!(layout.roundcube.is_dir());
+        assert!(layout.webmail.is_dir());
         assert!(layout.rspamd.is_dir());
         assert!(layout.rspamd_maps.is_dir());
         assert!(layout.instance_id.is_file());

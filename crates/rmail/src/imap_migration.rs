@@ -1,4 +1,4 @@
-//! IMAP migration ("sync jobs" in Mailcow): copy a remote IMAP account into a
+//! IMAP migration ("sync jobs"): copy a remote IMAP account into a
 //! local mailbox, folder by folder, keeping flags. A job resumes from the last
 //! copied UID per folder, so running it again only fetches new mail. The remote
 //! password is kept only until the run ends.

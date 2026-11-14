@@ -1,10 +1,11 @@
-/* icon font MDL2 icon subset used by the Rmail web surfaces.
- * Font: Fabric MDL2 Icons 3.70, MIT licensed (see fonts/MIT-FluentUI.txt).
- * Codepoints are taken from office-ui-fabric-core 11.1.0's Icons map.
+/* Icon set used by the Rmail web surfaces.
+ * Font: Lucide 1.63.0 (lucide-static), ISC licensed (see fonts/LICENSE-lucide.txt).
+ * Codepoints come from that release's font/lucide.css; the comment after each
+ * rule names the Lucide glyph.
  */
 
 @font-face {
-  font-family: "Segoe UI Local";
+  font-family: "Selawik Local";
   src: url("/assets/fonts/selawik-regular.ttf") format("truetype");
   font-weight: 400;
   font-style: normal;
@@ -12,7 +13,7 @@
 }
 
 @font-face {
-  font-family: "Segoe UI Local";
+  font-family: "Selawik Local";
   src: url("/assets/fonts/selawik-light.ttf") format("truetype");
   font-weight: 300;
   font-style: normal;
@@ -20,24 +21,25 @@
 }
 
 @font-face {
-  font-family: "Segoe UI Local";
+  font-family: "Selawik Local";
   src: url("/assets/fonts/selawik-bold.ttf") format("truetype");
   font-weight: 600 700;
   font-style: normal;
   font-display: swap;
 }
 
+
 @font-face {
-  font-family: "MDL2 Icons";
-  src: url("/assets/fonts/icons.woff") format("woff");
+  font-family: "Rmail Icons";
+  src: url("/assets/fonts/lucide.woff2") format("woff2");
   font-weight: normal;
   font-style: normal;
   font-display: block;
 }
 
-.ms-Icon {
+.icon {
   display: inline-block;
-  font-family: "MDL2 Icons";
+  font-family: "Rmail Icons";
   font-style: normal;
   font-weight: normal;
   line-height: 1;
@@ -47,112 +49,117 @@
   text-rendering: auto;
 }
 
-.ms-Icon--GlobalNavButton::before { content: "\E700"; }
-.ms-Icon--Search::before { content: "\E721"; }
-.ms-Icon--Settings::before { content: "\E713"; }
-.ms-Icon--Help::before { content: "\EA51"; }
-.ms-Icon--Ringer::before { content: "\EA8F"; }
-.ms-Icon--Contact::before { content: "\E77B"; }
-.ms-Icon--Mail::before { content: "\E715"; }
-.ms-Icon--MailFill::before { content: "\E8A8"; }
-.ms-Icon--Calendar::before { content: "\ED28"; }
-.ms-Icon--People::before { content: "\E716"; }
-.ms-Icon--Inbox::before { content: "\F41C"; }
-.ms-Icon--Send::before { content: "\EA63"; }
-.ms-Icon--Edit::before { content: "\EB7E"; }
-.ms-Icon--Delete::before { content: "\E74D"; }
-.ms-Icon--Archive::before { content: "\F03F"; }
-.ms-Icon--Blocked::before { content: "\E733"; }
-.ms-Icon--EditNote::before { content: "\ED9D"; }
-.ms-Icon--Chat::before { content: "\E901"; }
-.ms-Icon--Folder::before { content: "\E8B7"; }
-.ms-Icon--FolderFill::before { content: "\E8D5"; }
-.ms-Icon--NewFolder::before { content: "\E8F4"; }
-.ms-Icon--Group::before { content: "\E902"; }
-.ms-Icon--Reply::before { content: "\EE35"; }
-.ms-Icon--ReplyAll::before { content: "\EE36"; }
-.ms-Icon--Forward::before { content: "\E72A"; }
-.ms-Icon--More::before { content: "\E712"; }
-.ms-Icon--Attach::before { content: "\E723"; }
-.ms-Icon--Flag::before { content: "\E7C1"; }
-.ms-Icon--Filter::before { content: "\E71C"; }
-.ms-Icon--Sort::before { content: "\E8CB"; }
-.ms-Icon--ClearFilter::before { content: "\EF8F"; }
-.ms-Icon--Sync::before { content: "\E895"; }
-.ms-Icon--Refresh::before { content: "\E72C"; }
-.ms-Icon--Add::before { content: "\E710"; }
-.ms-Icon--Cancel::before { content: "\E711"; }
-.ms-Icon--ChromeClose::before { content: "\E8BB"; }
-.ms-Icon--CheckMark::before { content: "\E73E"; }
-.ms-Icon--Save::before { content: "\E74E"; }
-.ms-Icon--Download::before { content: "\E896"; }
-.ms-Icon--Upload::before { content: "\E898"; }
-.ms-Icon--Print::before { content: "\E749"; }
-.ms-Icon--Link::before { content: "\E71B"; }
-.ms-Icon--Copy::before { content: "\E8C8"; }
-.ms-Icon--Cut::before { content: "\E8C6"; }
-.ms-Icon--Paste::before { content: "\E77F"; }
-.ms-Icon--OpenFile::before { content: "\E8E5"; }
-.ms-Icon--FileImage::before { content: "\F311"; }
-.ms-Icon--PDF::before { content: "\EA90"; }
-.ms-Icon--ZipFolder::before { content: "\F012"; }
-.ms-Icon--TextDocument::before { content: "\F029"; }
-.ms-Icon--ExcelDocument::before { content: "\EF73"; }
-.ms-Icon--WordDocument::before { content: "\EF71"; }
-.ms-Icon--PowerPointDocument::before { content: "\EF72"; }
-.ms-Icon--Photo::before { content: "\E91B"; }
-.ms-Icon--Info::before { content: "\E946"; }
-.ms-Icon--Warning::before { content: "\E7BA"; }
-.ms-Icon--Error::before { content: "\E783"; }
-.ms-Icon--Lock::before { content: "\E72E"; }
-.ms-Icon--Permissions::before { content: "\E8D7"; }
-.ms-Icon--Server::before { content: "\F201"; }
-.ms-Icon--Database::before { content: "\EFC7"; }
-.ms-Icon--Certificate::before { content: "\EB95"; }
-.ms-Icon--Shield::before { content: "\EA18"; }
-.ms-Icon--BarChartVertical::before { content: "\E9EC"; }
-.ms-Icon--ReportDocument::before { content: "\E9F9"; }
-.ms-Icon--ColumnOptions::before { content: "\F317"; }
-.ms-Icon--Cloud::before { content: "\E753"; }
-.ms-Icon--CellPhone::before { content: "\E8EA"; }
-.ms-Icon--PublicFolder::before { content: "\EF70"; }
-.ms-Icon--ComplianceAudit::before { content: "\E369"; }
-.ms-Icon--Home::before { content: "\E80F"; }
-.ms-Icon--Org::before { content: "\ECA6"; }
-.ms-Icon--Work::before { content: "\E821"; }
-.ms-Icon--WorkFlow::before { content: "\EA01"; }
-.ms-Icon--MailForward::before { content: "\EA56"; }
-.ms-Icon--MailReply::before { content: "\EA57"; }
-.ms-Icon--MailReplyAll::before { content: "\EA58"; }
-.ms-Icon--ChevronDown::before { content: "\E70D"; }
-.ms-Icon--ChevronUp::before { content: "\E70E"; }
-.ms-Icon--ChevronLeft::before { content: "\E76B"; }
-.ms-Icon--ChevronRight::before { content: "\E76C"; }
-.ms-Icon--ChevronDownSmall::before { content: "\E96E"; }
-.ms-Icon--ChevronRightSmall::before { content: "\E970"; }
-.ms-Icon--CaretDown8::before { content: "\EDD8"; }
-.ms-Icon--CaretRight8::before { content: "\EDD6"; }
-.ms-Icon--FavoriteStar::before { content: "\E734"; }
-.ms-Icon--FavoriteStarFill::before { content: "\E735"; }
-.ms-Icon--Pinned::before { content: "\E840"; }
-.ms-Icon--Clock::before { content: "\E917"; }
-.ms-Icon--Globe::before { content: "\E774"; }
-.ms-Icon--World::before { content: "\E909"; }
-.ms-Icon--Phone::before { content: "\E717"; }
-.ms-Icon--DateTime::before { content: "\EE93"; }
-.ms-Icon--View::before { content: "\E890"; }
-.ms-Icon--ViewAll::before { content: "\E8A9"; }
-.ms-Icon--Unknown::before { content: "\E9CE"; }
-.ms-Icon--LightningBolt::before { content: "\E945"; }
-.ms-Icon--Tag::before { content: "\E8EC"; }
-.ms-Icon--TaskManager::before { content: "\EDB8"; }
-.ms-Icon--CheckList::before { content: "\E9D5"; }
-.ms-Icon--SortUp::before { content: "\EE68"; }
-.ms-Icon--SortDown::before { content: "\EE69"; }
-.ms-Icon--Airplane::before { content: "\E709"; }
-.ms-Icon--Bookmarks::before { content: "\E8A4"; }
-.ms-Icon--Health::before { content: "\E95E"; }
-.ms-Icon--Manufacturing::before { content: "\E99C"; }
-.ms-Icon--Tools::before { content: "\E90F"; }
-.ms-Icon--Processing::before { content: "\E9F5"; }
-.ms-Icon--SearchData::before { content: "\F3F1"; }
+.icon--GlobalNavButton::before { content: "\e115"; } /* menu */
+.icon--Search::before { content: "\e151"; } /* search */
+.icon--Settings::before { content: "\e154"; } /* settings */
+.icon--Help::before { content: "\e082"; } /* circle-help */
+.icon--Ringer::before { content: "\e059"; } /* bell */
+.icon--Contact::before { content: "\e19f"; } /* user */
+.icon--Mail::before { content: "\e10f"; } /* mail */
+.icon--MailFill::before { content: "\e10f"; } /* mail */
+.icon--Calendar::before { content: "\e063"; } /* calendar */
+.icon--People::before { content: "\e1a4"; } /* users */
+.icon--Inbox::before { content: "\e0f7"; } /* inbox */
+.icon--Send::before { content: "\e152"; } /* send */
+.icon--SendMirrored::before { content: "\e4f2"; } /* send-horizontal */
+.icon--Edit::before { content: "\e1f9"; } /* pencil */
+.icon--Delete::before { content: "\e18e"; } /* trash-2 */
+.icon--Archive::before { content: "\e041"; } /* archive */
+.icon--Blocked::before { content: "\e051"; } /* ban */
+.icon--EditNote::before { content: "\e596"; } /* notebook-pen */
+.icon--Chat::before { content: "\e117"; } /* message-square */
+.icon--Folder::before { content: "\e0d7"; } /* folder */
+.icon--FolderFill::before { content: "\e330"; } /* folder-closed */
+.icon--NewFolder::before { content: "\e0d9"; } /* folder-plus */
+.icon--SharedFolder::before { content: "\e33f"; } /* folders */
+.icon--Group::before { content: "\e46e"; } /* users-round */
+.icon--Reply::before { content: "\e22a"; } /* reply */
+.icon--ReplyAll::before { content: "\e22b"; } /* reply-all */
+.icon--Forward::before { content: "\e229"; } /* forward */
+.icon--More::before { content: "\e0b6"; } /* ellipsis */
+.icon--Attach::before { content: "\e12d"; } /* paperclip */
+.icon--Flag::before { content: "\e0d1"; } /* flag */
+.icon--FlagSolid::before { content: "\e0d1"; } /* flag */
+.icon--Filter::before { content: "\e0dc"; } /* funnel */
+.icon--Sort::before { content: "\e37d"; } /* arrow-up-down */
+.icon--ClearFilter::before { content: "\e3b5"; } /* funnel-x */
+.icon--Sync::before { content: "\e144"; } /* refresh-ccw */
+.icon--Refresh::before { content: "\e145"; } /* refresh-cw */
+.icon--Add::before { content: "\e13d"; } /* plus */
+.icon--Cancel::before { content: "\e1b2"; } /* x */
+.icon--Close::before { content: "\e1b2"; } /* x */
+.icon--CheckMark::before { content: "\e06c"; } /* check */
+.icon--Save::before { content: "\e14d"; } /* save */
+.icon--Download::before { content: "\e0b2"; } /* download */
+.icon--Upload::before { content: "\e19e"; } /* upload */
+.icon--Print::before { content: "\e141"; } /* printer */
+.icon--Link::before { content: "\e102"; } /* link */
+.icon--Copy::before { content: "\e09e"; } /* copy */
+.icon--Cut::before { content: "\e14e"; } /* scissors */
+.icon--Paste::before { content: "\e3e8"; } /* clipboard-paste */
+.icon--OpenFile::before { content: "\e247"; } /* folder-open */
+.icon--FileImage::before { content: "\e31c"; } /* file-image */
+.icon--PDF::before { content: "\e36d"; } /* file-type-2 */
+.icon--ZipFolder::before { content: "\e30d"; } /* file-archive */
+.icon--TextDocument::before { content: "\e0cc"; } /* file-text */
+.icon--Spreadsheet::before { content: "\e326"; } /* file-spreadsheet */
+.icon--Document::before { content: "\e329"; } /* file-type */
+.icon--Presentation::before { content: "\e4ae"; } /* presentation */
+.icon--Photo::before { content: "\e0f6"; } /* image */
+.icon--Info::before { content: "\e0f9"; } /* info */
+.icon--Warning::before { content: "\e193"; } /* triangle-alert */
+.icon--Error::before { content: "\e084"; } /* circle-x */
+.icon--Lock::before { content: "\e10b"; } /* lock */
+.icon--Permissions::before { content: "\e4a3"; } /* key-round */
+.icon--Server::before { content: "\e153"; } /* server */
+.icon--Database::before { content: "\e0ad"; } /* database */
+.icon--Certificate::before { content: "\e30f"; } /* file-badge */
+.icon--Shield::before { content: "\e158"; } /* shield */
+.icon--BarChartVertical::before { content: "\e2a3"; } /* chart-column */
+.icon--ReportDocument::before { content: "\e311"; } /* file-chart-column */
+.icon--ColumnOptions::before { content: "\e4db"; } /* table-properties */
+.icon--Cloud::before { content: "\e088"; } /* cloud */
+.icon--CellPhone::before { content: "\e163"; } /* smartphone */
+.icon--ComplianceAudit::before { content: "\e219"; } /* clipboard-check */
+.icon--Home::before { content: "\e0f5"; } /* house */
+.icon--Org::before { content: "\e125"; } /* network */
+.icon--Work::before { content: "\e062"; } /* briefcase */
+.icon--WorkFlow::before { content: "\e425"; } /* workflow */
+.icon--MailForward::before { content: "\e229"; } /* forward */
+.icon--MailReply::before { content: "\e22a"; } /* reply */
+.icon--MailReplyAll::before { content: "\e22b"; } /* reply-all */
+.icon--ChevronDown::before { content: "\e06d"; } /* chevron-down */
+.icon--ChevronUp::before { content: "\e070"; } /* chevron-up */
+.icon--ChevronLeft::before { content: "\e06e"; } /* chevron-left */
+.icon--ChevronRight::before { content: "\e06f"; } /* chevron-right */
+.icon--ChevronDownSmall::before { content: "\e06d"; } /* chevron-down */
+.icon--ChevronRightSmall::before { content: "\e06f"; } /* chevron-right */
+.icon--CaretDown8::before { content: "\e06d"; } /* chevron-down */
+.icon--CaretRight8::before { content: "\e06f"; } /* chevron-right */
+.icon--FavoriteStar::before { content: "\e176"; } /* star */
+.icon--FavoriteStarFill::before { content: "\e176"; } /* star */
+.icon--Pinned::before { content: "\e259"; } /* pin */
+.icon--Clock::before { content: "\e087"; } /* clock */
+.icon--Globe::before { content: "\e0e8"; } /* globe */
+.icon--World::before { content: "\e1f3"; } /* earth */
+.icon--Phone::before { content: "\e133"; } /* phone */
+.icon--DateTime::before { content: "\e304"; } /* calendar-clock */
+.icon--View::before { content: "\e0ba"; } /* eye */
+.icon--ViewAll::before { content: "\e0ff"; } /* layout-grid */
+.icon--Unknown::before { content: "\e082"; } /* circle-question-mark */
+.icon--LightningBolt::before { content: "\e1b4"; } /* zap */
+.icon--Tag::before { content: "\e17f"; } /* tag */
+.icon--TaskManager::before { content: "\e4c3"; } /* list-todo */
+.icon--CheckList::before { content: "\e1d0"; } /* list-checks */
+.icon--SortUp::before { content: "\e04c"; } /* arrow-up-narrow-wide */
+.icon--SortDown::before { content: "\e047"; } /* arrow-down-wide-narrow */
+.icon--Airplane::before { content: "\e1de"; } /* plane */
+.icon--Bookmarks::before { content: "\e060"; } /* bookmark */
+.icon--Health::before { content: "\e36e"; } /* heart-pulse */
+.icon--Manufacturing::before { content: "\e29f"; } /* factory */
+.icon--Tools::before { content: "\e1b1"; } /* wrench */
+.icon--Processing::before { content: "\e109"; } /* loader */
+.icon--SearchData::before { content: "\e0cb"; } /* file-search */
+.icon--Construction::before { content: "\e3b4"; } /* construction */
+.icon--Plug::before { content: "\e37f"; } /* plug */
+.icon--SignOut::before { content: "\e10e"; } /* log-out */
