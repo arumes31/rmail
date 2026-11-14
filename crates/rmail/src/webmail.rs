@@ -131,7 +131,7 @@ impl WebmailState {
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/password", post(change_password))
             // Base64 attachments: 25 MiB of files is about 34 MiB of JSON.
-            .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024))
+            .layer(axum::extract::DefaultBodyLimit::max(52 * 1024 * 1024))
             .with_state(self)
     }
 
@@ -765,7 +765,8 @@ struct SendRequest {
 }
 
 const MAX_RECIPIENTS: usize = 100;
-const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+// Base64 grows attachments by ~37 %, so 35 MiB stays inside the 50 MiB message limit.
+const MAX_ATTACHMENT_BYTES: usize = 35 * 1024 * 1024;
 
 fn valid_address(address: &str) -> bool {
     let address = address.trim();
@@ -901,7 +902,7 @@ fn compose(
             .map_err(|_| "an attachment could not be read")?;
         total = total.saturating_add(bytes.len());
         if total > MAX_ATTACHMENT_BYTES {
-            return Err("attachments are larger than 25 MB");
+            return Err("attachments are larger than 35 MB");
         }
         let name: String = clean_header(&upload.name)
             .chars()

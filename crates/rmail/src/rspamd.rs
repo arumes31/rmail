@@ -96,7 +96,8 @@ impl Default for RspamdConfig {
             path: "/checkv2".to_owned(),
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
-            max_request_bytes: 16 * 1024 * 1024,
+            // A 50 MiB message plus headers must fit, or the check fails closed.
+            max_request_bytes: 60 * 1024 * 1024,
             max_response_bytes: 1024 * 1024,
             max_header_bytes: 32 * 1024,
             max_headers: 64,

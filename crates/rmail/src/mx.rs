@@ -1538,7 +1538,7 @@ mod tests {
         let mut s = session(queue.clone(), true);
         assert_eq!(text(s.greeting()), "220 mx.test ESMTP ready\r\n");
         let ehlo = text(s.feed(b"EHLO client.example\r\n"));
-        assert!(ehlo.contains("250-STARTTLS\r\n") && ehlo.ends_with("250 SIZE 10485760\r\n"));
+        assert!(ehlo.contains("250-STARTTLS\r\n") && ehlo.ends_with("250 SIZE 52428800\r\n"));
         assert!(text(s.feed(b"MAIL FROM:<x@sender.example>\r\n")).starts_with("250 "));
         assert!(text(s.feed(b"RCPT TO:<list@example.test>\r\n")).starts_with("250 "));
         assert!(text(s.feed(b"RCPT TO:<Alice@example.test>\r\n")).starts_with("250 "));

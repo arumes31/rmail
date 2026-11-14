@@ -35,7 +35,7 @@ impl Default for MaildirMailboxLimits {
         Self {
             max_mailboxes: 64,
             max_messages: 100_000,
-            max_message_bytes: 50 * 1024 * 1024,
+            max_message_bytes: 64 * 1024 * 1024, // 50 MiB SMTP plus added headers
             max_total_bytes: 200 * 1024 * 1024,
         }
     }

@@ -865,6 +865,33 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// because missing/disabled accounts are refused regardless of the result.
 const DUMMY_HASH: &str = "$6$rounds=100000$RmailAdminDummy$d/yD5V2FtT.qbXjSBViCJQrDUmNB3oxGQRCbzbnviVkGNqtUkpRCmM9.TRQUliOmAfqsRDPpgrDZlCEbOrwk21";
 
+static VERIFICATION_FLOOR: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+
+/// How long one full-cost verification (100 000 rounds) takes on this host,
+/// measured once (blocking: it runs one verification).
+fn verification_floor() -> std::time::Duration {
+    *VERIFICATION_FLOOR.get_or_init(|| {
+        let started = std::time::Instant::now();
+        verify_dummy(b"timing calibration");
+        started.elapsed()
+    })
+}
+
+/// Wait until a password check started at `started` has taken as long as a
+/// full-cost verification, so hits, misses and cheaper imported hashes (e.g.
+/// 5 000-round the legacy server hashes) all answer after the same time. Async and
+/// called after the CPU permit is released, so waiting never holds hashing
+/// capacity.
+pub async fn pad_verification(started: std::time::Instant) {
+    let floor = match VERIFICATION_FLOOR.get() {
+        Some(floor) => *floor,
+        None => tokio::task::spawn_blocking(verification_floor)
+            .await
+            .unwrap_or_default(),
+    };
+    tokio::time::sleep_until((started + floor).into()).await;
+}
+
 /// Spend one verification at [`HASH_ROUNDS`] (the cost of a newly created
 /// hash) on a login that has no usable hash, so a miss (unknown, disabled,
 /// hashless account) takes as long as a wrong password. Blocking: call from
@@ -893,6 +920,20 @@ fn unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn padded_checks_take_at_least_a_full_verification() {
+        let floor = tokio::task::spawn_blocking(super::verification_floor)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        super::pad_verification(started).await; // an instant "check" still waits for the floor
+        assert!(started.elapsed() >= floor);
+        let late = std::time::Instant::now() - floor * 2;
+        let before = std::time::Instant::now();
+        super::pad_verification(late).await; // already slower than the floor: no extra wait
+        assert!(before.elapsed() < floor / 2 + std::time::Duration::from_millis(20));
+    }
+
     #[tokio::test]
     async fn failures_from_one_client_do_not_lock_out_another() {
         let (store, lookup) = store(SessionLimits::default());

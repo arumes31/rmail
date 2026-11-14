@@ -229,7 +229,11 @@ impl PassdbAuth {
         password: &[u8],
         tls: bool,
     ) -> Result<LoginCheck, PassdbError> {
-        authenticate(&self.pool, &self.policy, login, password, tls).await
+        let started = std::time::Instant::now();
+        let result = authenticate(&self.pool, &self.policy, login, password, tls).await;
+        // Same answer time for hits, misses and cheap imported hashes.
+        crate::admin_session::pad_verification(started).await;
+        result
     }
 }
 

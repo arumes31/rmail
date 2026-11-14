@@ -719,6 +719,8 @@ async fn serve() -> Result<(), String> {
             services.spawn(api_tokens.clone().refresh_loop(stop.subscribe()));
             authorizers.push(api_tokens.clone());
             let admin_sessions = store.clone();
+            // Audit entries name the signed-in admin; also used by modules without a pool.
+            rmail::admin_audit::init(pool.clone(), store.clone());
             let session_router = std::sync::Arc::new(rmail::admin_session::SessionWebState::new(
                 store,
                 admin_lookup,

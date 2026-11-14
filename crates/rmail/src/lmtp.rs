@@ -16,7 +16,7 @@
 use std::fmt;
 
 pub const DEFAULT_MAX_COMMAND_LINE_BYTES: usize = 510;
-pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 10_485_760;
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 52_428_800; // 50 MiB, SMTP SIZE
 pub const DEFAULT_MAX_LINE_BYTES: usize = 998;
 pub const DEFAULT_MAX_RECIPIENTS: usize = 100;
 

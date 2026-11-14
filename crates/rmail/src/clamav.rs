@@ -33,7 +33,7 @@ const MIN_RESPONSE_BYTES: usize = 4;
 /// Validated connection and size limits for one scan.
 ///
 /// The daemon's own `StreamMaxLength` (25 MB by default in ClamAV) is a
-/// separate limit: keep `max_message_bytes` below it, or raise it in clamd.
+/// separate limit: the compose files raise it to 64M to match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClamAvConfig {
     /// DNS host name or IP literal, without brackets for IPv6.
@@ -58,9 +58,10 @@ impl Default for ClamAvConfig {
             host: "127.0.0.1".into(),
             port: 3310,
             timeout: Duration::from_secs(30),
-            max_message_bytes: 32 * 1024 * 1024,
+            // Above the 50 MiB SMTP limit plus added headers; larger would fail closed.
+            max_message_bytes: 64 * 1024 * 1024,
             max_chunk_bytes: 64 * 1024,
-            max_wire_bytes: 32 * 1024 * 1024 + 64 * 1024,
+            max_wire_bytes: 64 * 1024 * 1024 + 64 * 1024,
             max_response_bytes: 4096,
         }
     }

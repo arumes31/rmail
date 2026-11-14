@@ -134,6 +134,7 @@ async fn change(
     };
     let root = state.root.clone();
     let write = request.write;
+    let audit_target = format!("{owner} {} {collection} -> {address}", kind_name(kind));
     let result = tokio::task::spawn_blocking(move || {
         // Locked read-modify-write: concurrent edits of one list keep each other.
         crate::dav_server::update_shares(&root, &owner, kind, &collection, |list| {
@@ -145,7 +146,17 @@ async fn change(
     })
     .await;
     match result {
-        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Ok(())) => {
+            crate::admin_audit::record_global(
+                &headers,
+                None,
+                if add { "share.set" } else { "share.revoke" },
+                &audit_target,
+                json!({ "write": write }),
+            )
+            .await;
+            Json(json!({ "ok": true })).into_response()
+        }
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             reply(StatusCode::NOT_FOUND, "no such calendar or address book")
         }

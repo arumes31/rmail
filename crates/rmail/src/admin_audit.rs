@@ -7,7 +7,7 @@
 //! ```
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -20,12 +20,27 @@ use sqlx::{PgPool, Row};
 
 use crate::admin_auth::AdminAuthorizer;
 
-/// Who made the request. Bearer tokens (sessions, API tokens) are opaque
-/// here, so the actor is a short fingerprint of the token: stable per
-/// session, never the token itself.
-/// shortcut: fingerprint, not the username; upgrade when the session store
-/// exposes the username for a bearer token.
+/// Set once at startup: the database for [`record_global`] and the admin
+/// session store that turns a bearer token into the signed-in username.
+static GLOBAL: OnceLock<(PgPool, Arc<crate::admin_session::SessionStore>)> = OnceLock::new();
+
+/// Enable [`record_global`] and username actors (called once from main).
+pub fn init(pool: PgPool, sessions: Arc<crate::admin_session::SessionStore>) {
+    let _ = GLOBAL.set((pool, sessions));
+}
+
+/// Who made the request: `admin:<username>` for an admin session, otherwise a
+/// short fingerprint of the bearer token (API tokens), never the token itself.
 pub fn actor(headers: &HeaderMap) -> String {
+    if let Some(name) = GLOBAL.get().and_then(|(_, sessions)| {
+        sessions.session_admin(headers, crate::failure_throttle::now_ms())
+    }) {
+        return format!("admin:{name}");
+    }
+    token_actor(headers)
+}
+
+fn token_actor(headers: &HeaderMap) -> String {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -66,6 +81,20 @@ pub async fn record(
         .await;
     if result.is_err() {
         eprintln!("rmail: admin audit write failed for action {action}");
+    }
+}
+
+/// [`record`] through the pool given to [`init`]; a no-op before `init`
+/// (unit tests, tools without a database).
+pub async fn record_global(
+    headers: &HeaderMap,
+    client_ip: Option<IpAddr>,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) {
+    if let Some((pool, _)) = GLOBAL.get() {
+        record(pool, headers, client_ip, action, target, detail).await;
     }
 }
 

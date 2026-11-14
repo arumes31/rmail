@@ -58,7 +58,7 @@ const PATH: &str = "/Microsoft-Server-ActiveSync";
 const VERSIONS: &str = "2.5,12.0,12.1,14.0,14.1";
 const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,MoveItems,GetItemEstimate,Settings,Ping,ItemOperations,Provision,MeetingResponse";
 const WBXML: &str = "application/vnd.ms-sync.wbxml";
-const MAX_REQUEST: usize = 40 * 1024 * 1024;
+const MAX_REQUEST: usize = 60 * 1024 * 1024; // 50 MiB SendMail plus WBXML framing
 const MAX_WINDOW: usize = 200;
 const PING_CHECK: Duration = Duration::from_secs(20);
 

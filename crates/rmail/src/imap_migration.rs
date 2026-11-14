@@ -840,6 +840,14 @@ async fn create(
     }
     state.save();
     state.wake.notify_one();
+    crate::admin_audit::record_global(
+        &headers,
+        None,
+        "migration.create",
+        body["mailbox"].as_str().unwrap_or_default(),
+        json!({ "host": body["host"], "port": body["port"], "id": body["id"] }),
+    )
+    .await;
     (StatusCode::CREATED, Json(body)).into_response()
 }
 
@@ -914,6 +922,7 @@ async fn remove(
         return reply(StatusCode::NOT_FOUND, "no such job, or it is running");
     }
     state.save();
+    crate::admin_audit::record_global(&headers, None, "migration.delete", &id, json!({})).await;
     Json(json!({ "ok": true })).into_response()
 }
 

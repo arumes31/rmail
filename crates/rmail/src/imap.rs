@@ -80,7 +80,7 @@ impl Default for ImapLimits {
             max_literals_per_command: 8,
             max_mailboxes: 4_096,
             max_messages: 100_000,
-            max_message_bytes: 33_554_432,
+            max_message_bytes: 67_108_864, // APPEND of 50 MiB sent copies
             max_fetch_items: 32,
             max_sequence_ranges: 256,
             max_search_terms: 128,

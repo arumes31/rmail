@@ -72,7 +72,7 @@ fn greeting_lhlo_and_quit() {
             "250-PIPELINING\r\n",
             "250-ENHANCEDSTATUSCODES\r\n",
             "250-8BITMIME\r\n",
-            "250 SIZE 10485760\r\n",
+            "250 SIZE 52428800\r\n",
         )
     );
     assert_eq!(

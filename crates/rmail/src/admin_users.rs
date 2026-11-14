@@ -518,6 +518,7 @@ async fn save_admin(
     let Some(username) = normalize_username(&request.username) else {
         return web_reply(StatusCode::BAD_REQUEST, "invalid admin username");
     };
+    let password_changed = request.password.is_some();
     let hash = match request.password.map(|p| Zeroizing::new(p.into_bytes())) {
         Some(password) => {
             if let Err(problem) = check_new_password(&password) {
@@ -539,6 +540,14 @@ async fn save_admin(
     {
         Ok(created) => {
             state.reload_tokens().await;
+            crate::admin_audit::record_global(
+                &headers,
+                None,
+                if created { "admin.create" } else { "admin.update" },
+                &username,
+                serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed }),
+            )
+            .await;
             (
                 if created {
                     StatusCode::CREATED
@@ -573,6 +582,14 @@ async fn delete_admin(
     {
         Ok(true) => {
             state.reload_tokens().await;
+            crate::admin_audit::record_global(
+                &headers,
+                None,
+                "admin.delete",
+                &username.to_ascii_lowercase(),
+                serde_json::json!({}),
+            )
+            .await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => web_reply(StatusCode::NOT_FOUND, "no such admin"),
@@ -822,6 +839,14 @@ async fn create_token(
     {
         Ok(_) => {
             tokens.reload().await;
+            crate::admin_audit::record_global(
+                &headers,
+                None,
+                "token.create",
+                name,
+                serde_json::json!({ "owner": owner, "days": days }),
+            )
+            .await;
             (
                 axum::http::StatusCode::CREATED,
                 axum::Json(serde_json::json!({ "token": token })),
@@ -852,6 +877,14 @@ async fn delete_token(
             // Effective now, even if the reload below fails.
             tokens.forget(&hash);
             tokens.reload().await;
+            crate::admin_audit::record_global(
+                &headers,
+                None,
+                "token.delete",
+                &id.to_string(),
+                serde_json::json!({}),
+            )
+            .await;
             axum::http::StatusCode::NO_CONTENT.into_response()
         }
         Ok(None) => web_reply(axum::http::StatusCode::NOT_FOUND, "no such token"),

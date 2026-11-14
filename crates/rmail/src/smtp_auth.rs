@@ -266,8 +266,14 @@ impl SmtpAuthenticator {
         login: &str,
         password: &[u8],
     ) -> Result<Option<SmtpAuthGrant>, SmtpAuthError> {
-        self.authenticate_grant_inner(login, password, async {})
-            .await
+        let started = std::time::Instant::now();
+        let result = self
+            .authenticate_grant_inner(login, password, async {})
+            .await;
+        // Every check answers after the same time (no account/hash oracle);
+        // the CPU permit is already released here.
+        crate::admin_session::pad_verification(started).await;
+        result
     }
 
     // The private future also provides an exact post-hash barrier to unit tests.
@@ -731,6 +737,17 @@ impl SmtpAuthenticator {
         row.as_ref().map(origin_from_row).transpose()
     }
     pub async fn authenticate(
+        &self,
+        login: &str,
+        password: &[u8],
+    ) -> Result<SmtpPasswordCheck, SmtpAuthError> {
+        let started = std::time::Instant::now();
+        let result = self.authenticate_unpadded(login, password).await;
+        crate::admin_session::pad_verification(started).await;
+        result
+    }
+
+    async fn authenticate_unpadded(
         &self,
         login: &str,
         password: &[u8],
