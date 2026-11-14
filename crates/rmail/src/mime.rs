@@ -1,0 +1,421 @@
+//! Small, bounded MIME reader shared by webmail and the antispam snapshot:
+//! unfolded headers, RFC 2047 encoded words, RFC 2231 parameters, leaf parts
+//! with base64 / quoted-printable decoded, and text in common charsets.
+//! shortcut: charsets beyond UTF-8, US-ASCII, ISO-8859-1/15 and Windows-1252
+//! are read as lossy UTF-8; add encoding_rs if other charsets matter.
+
+use base64::Engine as _;
+
+const MAX_DEPTH: usize = 8;
+const MAX_PARTS: usize = 256;
+
+/// One leaf part with its body decoded from the transfer encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub media_type: String,
+    pub charset: Option<String>,
+    pub filename: Option<String>,
+    pub attachment: bool,
+    pub content_id: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl Part {
+    /// Body as text in its declared charset.
+    pub fn text(&self) -> String {
+        to_text(&self.body, self.charset.as_deref())
+    }
+}
+
+/// `(header block, body)`; tolerates LF-only messages.
+pub fn split(message: &[u8]) -> (&[u8], &[u8]) {
+    match message.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(at) => (&message[..at], &message[at + 4..]),
+        None => match message.windows(2).position(|w| w == b"\n\n") {
+            Some(at) => (&message[..at], &message[at + 2..]),
+            None => (message, &[]),
+        },
+    }
+}
+
+/// Unfolded header fields, names lowercased, values raw (not word-decoded).
+pub fn header_fields(head: &[u8]) -> Vec<(String, String)> {
+    let head = String::from_utf8_lossy(head);
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for line in head.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(last) = fields.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            fields.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    fields
+}
+
+/// First value of `name` (lowercase) in `fields`.
+pub fn header<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+/// A header parameter (`name=value`, quoted, or RFC 2231 `name*=charset''pct`).
+pub fn parameter(value: &str, name: &str) -> Option<String> {
+    let mut extended = None;
+    for piece in value.split(';').skip(1) {
+        let Some((key, raw)) = piece.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let raw = raw.trim();
+        let unquoted = raw
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .unwrap_or(raw);
+        if key.eq_ignore_ascii_case(name) {
+            return Some(decode_words(unquoted)).filter(|v| !v.is_empty());
+        }
+        if key.eq_ignore_ascii_case(&format!("{name}*")) && extended.is_none() {
+            extended = decode_rfc2231(unquoted);
+        }
+    }
+    extended
+}
+
+fn decode_rfc2231(value: &str) -> Option<String> {
+    let mut pieces = value.splitn(3, '\'');
+    let charset = pieces.next()?;
+    let _language = pieces.next()?;
+    let encoded = pieces.next()?;
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let raw = encoded.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && let Some(byte) = raw.get(i + 1..i + 3).and_then(hex_byte)
+        {
+            bytes.push(byte);
+            i += 3;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    Some(to_text(&bytes, Some(charset))).filter(|v| !v.is_empty())
+}
+
+fn hex_byte(pair: &[u8]) -> Option<u8> {
+    u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()
+}
+
+/// Decode RFC 2047 encoded words (`=?charset?B|Q?text?=`); whitespace
+/// between two encoded words is dropped, as the RFC requires.
+pub fn decode_words(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    let mut last_was_word = false;
+    while let Some(start) = rest.find("=?") {
+        let (before, candidate) = rest.split_at(start);
+        let decoded = parse_word(candidate);
+        match decoded {
+            Some((text, used)) => {
+                if !(last_was_word && before.trim().is_empty()) {
+                    out.push_str(before);
+                }
+                out.push_str(&text);
+                rest = &candidate[used..];
+                last_was_word = true;
+            }
+            None => {
+                out.push_str(before);
+                out.push_str("=?");
+                rest = &candidate[2..];
+                last_was_word = false;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `=?charset?enc?text?=` at the start of `input`: (decoded, bytes used).
+fn parse_word(input: &str) -> Option<(String, usize)> {
+    let inner = input.strip_prefix("=?")?;
+    let (charset, rest) = inner.split_once('?')?;
+    let (encoding, rest) = rest.split_once('?')?;
+    let end = rest.find("?=")?;
+    let text = &rest[..end];
+    if text.contains(' ') || charset.is_empty() {
+        return None;
+    }
+    let bytes = match encoding {
+        "B" | "b" => base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .or_else(|_| {
+                base64::engine::general_purpose::STANDARD_NO_PAD.decode(text.trim_end_matches('='))
+            })
+            .ok()?,
+        "Q" | "q" => {
+            let mut out = Vec::with_capacity(text.len());
+            let raw = text.as_bytes();
+            let mut i = 0;
+            while i < raw.len() {
+                match raw[i] {
+                    b'_' => {
+                        out.push(b' ');
+                        i += 1;
+                    }
+                    b'=' => match raw.get(i + 1..i + 3).and_then(hex_byte) {
+                        Some(byte) => {
+                            out.push(byte);
+                            i += 3;
+                        }
+                        None => {
+                            out.push(b'=');
+                            i += 1;
+                        }
+                    },
+                    byte => {
+                        out.push(byte);
+                        i += 1;
+                    }
+                }
+            }
+            out
+        }
+        _ => return None,
+    };
+    let used = 2 + charset.len() + 1 + encoding.len() + 1 + end + 2;
+    // RFC 2231 allows `charset*language`; the language is not needed.
+    let charset = charset.split('*').next().unwrap_or(charset);
+    Some((to_text(&bytes, Some(charset)), used))
+}
+
+/// Bytes in `charset` as text.
+pub fn to_text(bytes: &[u8], charset: Option<&str>) -> String {
+    let charset = charset.unwrap_or("us-ascii").trim().to_ascii_lowercase();
+    match charset.as_str() {
+        "iso-8859-1" | "latin1" | "iso_8859-1" => bytes.iter().map(|&b| char::from(b)).collect(),
+        "windows-1252" | "cp1252" => bytes.iter().map(|&b| cp1252(b)).collect(),
+        "iso-8859-15" | "latin9" => bytes.iter().map(|&b| latin9(b)).collect(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn cp1252(byte: u8) -> char {
+    const HIGH: [u16; 32] = [
+        0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
+        0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+    ];
+    match byte {
+        0x80..=0x9F => {
+            char::from_u32(u32::from(HIGH[usize::from(byte - 0x80)])).unwrap_or('\u{FFFD}')
+        }
+        _ => char::from(byte),
+    }
+}
+
+fn latin9(byte: u8) -> char {
+    match byte {
+        0xA4 => '\u{20AC}',
+        0xA6 => '\u{0160}',
+        0xA8 => '\u{0161}',
+        0xB4 => '\u{017D}',
+        0xB8 => '\u{017E}',
+        0xBC => '\u{0152}',
+        0xBD => '\u{0153}',
+        0xBE => '\u{0178}',
+        _ => char::from(byte),
+    }
+}
+
+/// Leaf parts of a message, bounded in depth and count.
+pub fn parts(message: &[u8]) -> Vec<Part> {
+    let (head, body) = split(message);
+    let mut out = Vec::new();
+    walk(&header_fields(head), body, 0, &mut out);
+    out
+}
+
+fn walk(headers: &[(String, String)], body: &[u8], depth: usize, out: &mut Vec<Part>) {
+    if out.len() >= MAX_PARTS {
+        return;
+    }
+    let content_type = header(headers, "content-type").unwrap_or("");
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type.starts_with("multipart/") {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let Some(boundary) = parameter(content_type, "boundary") else {
+            return;
+        };
+        for child in split_multipart(body, &boundary) {
+            let (child_head, child_body) = split(child);
+            walk(&header_fields(child_head), child_body, depth + 1, out);
+        }
+        return;
+    }
+    let disposition = header(headers, "content-disposition").unwrap_or("");
+    let filename = parameter(disposition, "filename").or_else(|| parameter(content_type, "name"));
+    let attachment = disposition.to_ascii_lowercase().starts_with("attachment")
+        || (filename.is_some() && !disposition.to_ascii_lowercase().starts_with("inline"))
+        || media_type == "message/rfc822";
+    out.push(Part {
+        media_type: if media_type.is_empty() {
+            "text/plain".into()
+        } else {
+            media_type
+        },
+        charset: parameter(content_type, "charset"),
+        filename,
+        attachment,
+        content_id: header(headers, "content-id")
+            .map(|id| id.trim_matches(['<', '>', ' ']).to_owned()),
+        body: decode(
+            body,
+            header(headers, "content-transfer-encoding").unwrap_or(""),
+        ),
+    });
+}
+
+fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    let delimiter = format!("--{boundary}");
+    let delimiter = delimiter.as_bytes();
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while let Some(found) = body[at..]
+        .windows(delimiter.len())
+        .position(|w| w == delimiter)
+    {
+        let start = at + found;
+        if start == 0 || body[start - 1] == b'\n' {
+            starts.push(start);
+        }
+        at = start + delimiter.len();
+    }
+    let mut parts = Vec::new();
+    for pair in starts.windows(2) {
+        let part = &body[pair[0] + delimiter.len()..pair[1]];
+        if part.starts_with(b"--") {
+            break;
+        }
+        let part = part
+            .strip_prefix(b"\r\n")
+            .or_else(|| part.strip_prefix(b"\n"))
+            .unwrap_or(part);
+        // Drop the line break that belongs to the next delimiter.
+        let part = part
+            .strip_suffix(b"\r\n")
+            .or_else(|| part.strip_suffix(b"\n"))
+            .unwrap_or(part);
+        parts.push(part);
+    }
+    parts
+}
+
+/// Decode a transfer encoding (base64, quoted-printable; others verbatim).
+pub fn decode(body: &[u8], encoding: &str) -> Vec<u8> {
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "base64" => {
+            let compact: Vec<u8> = body
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(&compact)
+                .unwrap_or_default()
+        }
+        "quoted-printable" => decode_qp(body),
+        _ => body.to_vec(),
+    }
+}
+
+fn decode_qp(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] == b'=' {
+            let rest = &body[i + 1..];
+            if rest.starts_with(b"\r\n") {
+                i += 3;
+                continue;
+            }
+            if rest.starts_with(b"\n") {
+                i += 2;
+                continue;
+            }
+            if let Some(byte) = rest.get(..2).and_then(hex_byte) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(body[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_words_and_charsets() {
+        assert_eq!(
+            decode_words("=?UTF-8?B?R3LDvMOfZQ==?= aus Wien"),
+            "Grüße aus Wien"
+        );
+        assert_eq!(
+            decode_words("=?iso-8859-1?Q?M=FCnchen_ist?= =?utf-8?q?_sch=C3=B6n?="),
+            "München ist schön"
+        );
+        assert_eq!(decode_words("plain =? not a word"), "plain =? not a word");
+        assert_eq!(to_text(&[0x80, b'5'], Some("windows-1252")), "€5");
+        assert_eq!(to_text(&[0xA4], Some("ISO-8859-15")), "€");
+    }
+
+    #[test]
+    fn parameters_including_rfc2231() {
+        assert_eq!(
+            parameter("attachment; filename=\"a b.pdf\"", "filename").as_deref(),
+            Some("a b.pdf")
+        );
+        assert_eq!(
+            parameter(
+                "attachment; filename*=UTF-8''Rechnung%20M%C3%A4rz.pdf",
+                "filename"
+            )
+            .as_deref(),
+            Some("Rechnung März.pdf")
+        );
+    }
+
+    #[test]
+    fn leaf_parts_are_decoded() {
+        let message = b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\r\nGr=FC=DFe\r\n\
+--b\r\nContent-Type: application/pdf; name=\"x.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n";
+        let parts = parts(message);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].text(), "Grüße");
+        assert!(!parts[0].attachment);
+        assert!(parts[1].attachment);
+        assert_eq!(parts[1].filename.as_deref(), Some("x.pdf"));
+        assert_eq!(parts[1].body, b"hello");
+    }
+}

@@ -1,0 +1,1057 @@
+//! CalDAV / CardDAV server (RFC 4791, RFC 6352) for calendars and contacts,
+//! signed in with the mailbox address and password (HTTP Basic).
+//!
+//! ```text
+//! /.well-known/caldav, /.well-known/carddav    -> /dav/
+//! /dav/principals/<address>/                   current-user-principal
+//! /dav/calendars/<address>/<collection>/<item>.ics
+//! /dav/addressbooks/<address>/<collection>/<item>.vcf
+//! ```
+//!
+//! Items are files under `<root>/<address>/{calendars,addressbooks}/<collection>/`;
+//! the ETag is a hash of the content, the collection tag a hash of its
+//! listing. A shared calendar (see `shares.json` in a collection) appears in
+//! the grantee's calendar home with read or read-write access.
+//! REPORT bodies go through the bounded parser in [`crate::dav`]
+//! (multiget hrefs, calendar/address-book query filters, sync-collection).
+//! shortcut: PROPFIND always answers the standard property set instead of
+//! honouring `<prop>` filters (clients ignore extra properties); add
+//! selection with `crate::dav::PropfindRequest` if a client needs it.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
+
+use crate::smtp_auth::SmtpAuthenticator;
+
+const MAX_ITEM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ITEMS: usize = 20_000;
+const MAX_COLLECTIONS: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Calendar,
+    Contacts,
+}
+
+impl Kind {
+    fn dir(self) -> &'static str {
+        match self {
+            Self::Calendar => "calendars",
+            Self::Contacts => "addressbooks",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Calendar => "ics",
+            Self::Contacts => "vcf",
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Calendar => "text/calendar; charset=utf-8",
+            Self::Contacts => "text/vcard; charset=utf-8",
+        }
+    }
+
+    fn from_segment(segment: &str) -> Option<Self> {
+        match segment {
+            "calendars" => Some(Self::Calendar),
+            "addressbooks" => Some(Self::Contacts),
+            _ => None,
+        }
+    }
+}
+
+/// Who may use a shared calendar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Share {
+    pub address: String,
+    #[serde(default)]
+    pub write: bool,
+}
+
+pub struct DavState {
+    root: PathBuf,
+    auth: SmtpAuthenticator,
+    throttle: Arc<crate::failure_throttle::FailureThrottle>,
+}
+
+impl DavState {
+    pub fn new(
+        root: PathBuf,
+        auth: SmtpAuthenticator,
+        throttle: Arc<crate::failure_throttle::FailureThrottle>,
+    ) -> Self {
+        Self {
+            root,
+            auth,
+            throttle,
+        }
+    }
+
+    pub fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/.well-known/caldav", any(well_known))
+            .route("/.well-known/carddav", any(well_known))
+            .route("/dav", any(handle))
+            .route("/dav/", any(handle))
+            .route("/dav/{*path}", any(handle))
+            .with_state(self)
+    }
+
+    fn collection_dir(&self, owner: &str, kind: Kind, collection: &str) -> PathBuf {
+        self.root.join(owner).join(kind.dir()).join(collection)
+    }
+}
+
+async fn well_known() -> Response {
+    let mut response = StatusCode::MOVED_PERMANENTLY.into_response();
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/dav/"));
+    response
+}
+
+/// Safe path segment (address, collection or item name).
+fn segment_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && value != "."
+        && value != ".."
+        && !value.starts_with('.')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@._+-%".contains(c))
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn etag_of(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("\"{hex}\"")
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn dav_response(status: StatusCode, body: String) -> Response {
+    let mut response = (status, body).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    response
+}
+
+fn multistatus(responses: &[String]) -> Response {
+    let mut body = String::from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:multistatus xmlns:d=\"DAV:\" \
+xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:card=\"urn:ietf:params:xml:ns:carddav\" \
+xmlns:cs=\"http://calendarserver.org/ns/\">\n",
+    );
+    for response in responses {
+        body.push_str(response);
+    }
+    body.push_str("</d:multistatus>\n");
+    dav_response(StatusCode::MULTI_STATUS, body)
+}
+
+fn prop_response(href: &str, props: &str) -> String {
+    format!(
+        "<d:response><d:href>{}</d:href><d:propstat><d:prop>{props}</d:prop>\
+<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\n",
+        xml_escape(href)
+    )
+}
+
+fn unauthorized() -> Response {
+    let mut response = StatusCode::UNAUTHORIZED.into_response();
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"Rmail calendars and contacts\", charset=\"UTF-8\""),
+    );
+    response
+}
+
+/// HTTP Basic with the mailbox credentials; returns the canonical address.
+async fn sign_in(
+    state: &DavState,
+    headers: &HeaderMap,
+    client: Option<std::net::IpAddr>,
+) -> Option<String> {
+    basic_sign_in(&state.auth, &state.throttle, headers, client)
+        .await
+        .map(|(address, _)| address)
+}
+
+/// HTTP Basic sign-in with mailbox credentials (DAV, ActiveSync): the
+/// canonical address and the grant for sending. Failures are throttled per
+/// client and login ([`crate::failure_throttle::LoginKeys`]); disabled
+/// mailboxes are refused. `client` is the guard's resolved client address.
+pub(crate) async fn basic_sign_in(
+    auth: &SmtpAuthenticator,
+    throttle: &crate::failure_throttle::FailureThrottle,
+    headers: &HeaderMap,
+    client: Option<std::net::IpAddr>,
+) -> Option<(String, crate::smtp_auth::SmtpAuthGrant)> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let encoded = value.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let decoded = zeroize::Zeroizing::new(decoded);
+    let colon = decoded.iter().position(|b| *b == b':')?;
+    let login = std::str::from_utf8(&decoded[..colon])
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    let password = &decoded[colon + 1..];
+    let keys = crate::failure_throttle::LoginKeys::new(client, &login);
+    throttle
+        .reserve_login(&keys, crate::failure_throttle::now_ms())
+        .ok()?;
+    let grant = match auth.authenticate_grant(&login, password).await {
+        Ok(Some(grant)) => grant,
+        Ok(None)
+        | Err(
+            crate::smtp_auth::SmtpAuthError::InvalidInput
+            | crate::smtp_auth::SmtpAuthError::LimitExceeded
+            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
+        ) => return None,
+        // No verdict (backend down or busy): do not count it as a failure.
+        Err(_) => {
+            throttle.release_login(&keys);
+            return None;
+        }
+    };
+    let context = match auth.read_sender_context(&grant).await {
+        Ok(Some(context)) => context,
+        Ok(None) => return None,
+        Err(_) => {
+            throttle.release_login(&keys);
+            return None;
+        }
+    };
+    if context.disabled() == Some(true) {
+        return None;
+    }
+    throttle.succeed_login(&keys);
+    Some((context.address().to_ascii_lowercase(), grant))
+}
+
+/// Parsed `/dav/...` path.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Root,
+    Principal(String),
+    Home(Kind, String),
+    Collection(Kind, String, String),
+    Item(Kind, String, String, String),
+}
+
+fn parse_target(path: &str) -> Option<Target> {
+    let rest = path.strip_prefix("/dav")?.trim_start_matches('/');
+    let parts: Vec<String> = rest
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .map(percent_decode)
+        .collect();
+    if !parts.iter().all(|p| segment_ok(p)) {
+        return None;
+    }
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        [] => Some(Target::Root),
+        ["principals", owner] => Some(Target::Principal((*owner).to_ascii_lowercase())),
+        [kind, owner] => Some(Target::Home(
+            Kind::from_segment(kind)?,
+            (*owner).to_ascii_lowercase(),
+        )),
+        [kind, owner, collection] => Some(Target::Collection(
+            Kind::from_segment(kind)?,
+            (*owner).to_ascii_lowercase(),
+            (*collection).to_owned(),
+        )),
+        [kind, owner, collection, item] => Some(Target::Item(
+            Kind::from_segment(kind)?,
+            (*owner).to_ascii_lowercase(),
+            (*collection).to_owned(),
+            (*item).to_owned(),
+        )),
+        _ => None,
+    }
+}
+
+/// Access of `user` to `owner`'s collection: Some(true) = write.
+fn access(state: &DavState, user: &str, owner: &str, kind: Kind, collection: &str) -> Option<bool> {
+    if user == owner {
+        return Some(true);
+    }
+    shares(state, owner, kind, collection)
+        .into_iter()
+        .find(|share| share.address.eq_ignore_ascii_case(user))
+        .map(|share| share.write)
+}
+
+fn shares(state: &DavState, owner: &str, kind: Kind, collection: &str) -> Vec<Share> {
+    read_shares(&state.root, owner, kind, collection)
+}
+
+/// The share list of `owner`'s collection (empty when there is none).
+pub fn read_shares(root: &Path, owner: &str, kind: Kind, collection: &str) -> Vec<Share> {
+    std::fs::read(
+        root.join(owner)
+            .join(kind.dir())
+            .join(collection)
+            .join(".shares.json"),
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    .unwrap_or_default()
+}
+
+/// Every shared calendar and address book under `root`:
+/// (owner, kind, collection, shares), sorted by owner and collection.
+pub fn all_shares(root: &Path) -> Vec<(String, Kind, String, Vec<Share>)> {
+    let mut found = Vec::new();
+    for owner in std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(10_000)
+    {
+        let Ok(owner_name) = owner.file_name().into_string() else {
+            continue;
+        };
+        if !segment_ok(&owner_name) {
+            continue;
+        }
+        for kind in [Kind::Calendar, Kind::Contacts] {
+            for collection in std::fs::read_dir(owner.path().join(kind.dir()))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .take(MAX_COLLECTIONS)
+            {
+                let Ok(name) = collection.file_name().into_string() else {
+                    continue;
+                };
+                let list = read_shares(root, &owner_name, kind, &name);
+                if segment_ok(&name) && !list.is_empty() {
+                    found.push((owner_name.clone(), kind, name, list));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| (&a.0, &a.2).cmp(&(&b.0, &b.2)));
+    found
+}
+
+/// A user or collection name that is safe as one path segment.
+pub fn valid_segment(value: &str) -> bool {
+    segment_ok(value)
+}
+
+/// Serializes every share-list write in this process, so a read-modify-write
+/// ([`update_shares`]) never loses a concurrent change.
+static SHARES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn shares_guard() -> std::sync::MutexGuard<'static, ()> {
+    SHARES_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Write the share list of `owner`'s collection (the owner only).
+pub fn set_shares(
+    root: &Path,
+    owner: &str,
+    kind: Kind,
+    collection: &str,
+    list: &[Share],
+) -> std::io::Result<()> {
+    let _guard = shares_guard();
+    write_shares(root, owner, kind, collection, list)
+}
+
+/// Change the share list of `owner`'s collection atomically with respect to
+/// every other share write: read, `change`, write, all under one lock.
+pub fn update_shares(
+    root: &Path,
+    owner: &str,
+    kind: Kind,
+    collection: &str,
+    change: impl FnOnce(&mut Vec<Share>),
+) -> std::io::Result<()> {
+    let _guard = shares_guard();
+    let mut list = read_shares(root, owner, kind, collection);
+    change(&mut list);
+    write_shares(root, owner, kind, collection, &list)
+}
+
+fn write_shares(
+    root: &Path,
+    owner: &str,
+    kind: Kind,
+    collection: &str,
+    list: &[Share],
+) -> std::io::Result<()> {
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = root.join(owner).join(kind.dir()).join(collection);
+    if !dir.is_dir() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let bytes = serde_json::to_vec(list).map_err(|_| std::io::ErrorKind::InvalidData)?;
+    // Unique per writer, so two processes never share (and tear) one temp file.
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".shares.json.{}.{seq}.tmp", std::process::id()));
+    let written = std::fs::write(&temp, bytes)
+        .and_then(|()| std::fs::rename(&temp, dir.join(".shares.json")));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// Collections of `owner` (creating the default one on first use).
+fn collections(state: &DavState, owner: &str, kind: Kind) -> Vec<String> {
+    let home = state.root.join(owner).join(kind.dir());
+    let default = home.join("default");
+    if !default.exists() {
+        let _ = std::fs::create_dir_all(&default);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&home)
+        .map(|read| {
+            read.filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().is_dir())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| segment_ok(name))
+                .take(MAX_COLLECTIONS)
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Calendars other users shared with `user`: (owner, collection, write).
+fn shared_with(state: &DavState, user: &str) -> Vec<(String, String, bool)> {
+    let mut found = Vec::new();
+    let Ok(owners) = std::fs::read_dir(&state.root) else {
+        return found;
+    };
+    for owner in owners.filter_map(|e| e.ok()).take(10_000) {
+        let Ok(owner_name) = owner.file_name().into_string() else {
+            continue;
+        };
+        if owner_name == user || !segment_ok(&owner_name) {
+            continue;
+        }
+        let home = owner.path().join(Kind::Calendar.dir());
+        let Ok(read) = std::fs::read_dir(home) else {
+            continue;
+        };
+        for collection in read.filter_map(|e| e.ok()) {
+            let Ok(name) = collection.file_name().into_string() else {
+                continue;
+            };
+            if let Some(share) = shares(state, &owner_name, Kind::Calendar, &name)
+                .into_iter()
+                .find(|s| s.address.eq_ignore_ascii_case(user))
+            {
+                found.push((owner_name.clone(), name, share.write));
+            }
+        }
+    }
+    found
+}
+
+struct Item {
+    name: String,
+    etag: String,
+    bytes: Vec<u8>,
+}
+
+fn items(dir: &Path, kind: Kind) -> Vec<Item> {
+    let mut items: Vec<Item> = std::fs::read_dir(dir)
+        .map(|read| {
+            read.filter_map(|entry| entry.ok())
+                .filter_map(|entry| {
+                    entry
+                        .file_name()
+                        .into_string()
+                        .ok()
+                        .map(|n| (n, entry.path()))
+                })
+                .filter(|(name, _)| segment_ok(name) && name.ends_with(kind.extension()))
+                .take(MAX_ITEMS)
+                .filter_map(|(name, path)| {
+                    let bytes = std::fs::read(path).ok()?;
+                    Some(Item {
+                        name,
+                        etag: etag_of(&bytes),
+                        bytes,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+/// Collection tag / sync token: changes whenever any item changes.
+fn ctag(items: &[Item]) -> String {
+    let mut hasher = Sha256::new();
+    for item in items {
+        hasher.update(item.name.as_bytes());
+        hasher.update(item.etag.as_bytes());
+    }
+    let digest = hasher.finalize();
+    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+fn collection_props(kind: Kind, href_name: &str, items: &[Item], write: bool) -> String {
+    let tag = ctag(items);
+    let resource = match kind {
+        Kind::Calendar => {
+            "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>\
+<c:supported-calendar-component-set><c:comp name=\"VEVENT\"/><c:comp name=\"VTODO\"/></c:supported-calendar-component-set>"
+        }
+        Kind::Contacts => "<d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>",
+    };
+    let privileges = if write {
+        "<d:current-user-privilege-set><d:privilege><d:read/></d:privilege><d:privilege><d:write/></d:privilege></d:current-user-privilege-set>"
+    } else {
+        "<d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>"
+    };
+    format!(
+        "{resource}<d:displayname>{}</d:displayname><cs:getctag>{tag}</cs:getctag>\
+<d:sync-token>http://rmail/sync/{tag}</d:sync-token>{privileges}",
+        xml_escape(href_name)
+    )
+}
+
+fn item_props(kind: Kind, item: &Item, with_data: bool) -> String {
+    let data = if with_data {
+        let text = xml_escape(&String::from_utf8_lossy(&item.bytes));
+        match kind {
+            Kind::Calendar => format!("<c:calendar-data>{text}</c:calendar-data>"),
+            Kind::Contacts => format!("<card:address-data>{text}</card:address-data>"),
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "<d:getetag>{}</d:getetag><d:getcontenttype>{}</d:getcontenttype>{data}",
+        xml_escape(&item.etag),
+        kind.content_type()
+    )
+}
+
+async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let headers = request.headers().clone();
+    if method == Method::OPTIONS {
+        let mut response = StatusCode::OK.into_response();
+        let h = response.headers_mut();
+        h.insert(
+            "DAV",
+            HeaderValue::from_static("1, 3, calendar-access, addressbook"),
+        );
+        h.insert(
+            header::ALLOW,
+            HeaderValue::from_static(
+                "OPTIONS, GET, PUT, DELETE, PROPFIND, REPORT, MKCOL, MKCALENDAR",
+            ),
+        );
+        return response;
+    }
+    let client = request
+        .extensions()
+        .get::<crate::http_guard::ClientAddr>()
+        .map(|addr| addr.0);
+    let Some(user) = sign_in(&state, &headers, client).await else {
+        return unauthorized();
+    };
+    let Some(target) = parse_target(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let body = match axum::body::to_bytes(request.into_body(), MAX_ITEM_BYTES).await {
+        Ok(body) => body,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        dispatch(&state2, &user, &method, &target, &headers, &body)
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn dispatch(
+    state: &DavState,
+    user: &str,
+    method: &Method,
+    target: &Target,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Response {
+    let method = method.as_str();
+    let depth_one = headers
+        .get("depth")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1");
+    match (method, target) {
+        ("PROPFIND", Target::Root | Target::Principal(_)) => {
+            let principal = format!("/dav/principals/{user}/");
+            let props = format!(
+                "<d:resourcetype><d:collection/><d:principal/></d:resourcetype>\
+<d:current-user-principal><d:href>{p}</d:href></d:current-user-principal>\
+<d:principal-URL><d:href>{p}</d:href></d:principal-URL>\
+<d:displayname>{u}</d:displayname>\
+<c:calendar-home-set><d:href>/dav/calendars/{u}/</d:href></c:calendar-home-set>\
+<card:addressbook-home-set><d:href>/dav/addressbooks/{u}/</d:href></card:addressbook-home-set>\
+<c:calendar-user-address-set><d:href>mailto:{u}</d:href></c:calendar-user-address-set>",
+                p = xml_escape(&principal),
+                u = xml_escape(user)
+            );
+            let href = match target {
+                Target::Root => "/dav/".to_owned(),
+                _ => principal,
+            };
+            multistatus(&[prop_response(&href, &props)])
+        }
+        ("PROPFIND", Target::Home(kind, owner)) => {
+            if owner != user {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let home = format!("/dav/{}/{user}/", kind.dir());
+            let mut responses = vec![prop_response(
+                &home,
+                "<d:resourcetype><d:collection/></d:resourcetype>",
+            )];
+            if depth_one {
+                for name in collections(state, user, *kind) {
+                    let dir = state.collection_dir(user, *kind, &name);
+                    responses.push(prop_response(
+                        &format!("{home}{name}/"),
+                        &collection_props(*kind, &name, &items(&dir, *kind), true),
+                    ));
+                }
+                if *kind == Kind::Calendar {
+                    for (owner, name, write) in shared_with(state, user) {
+                        let dir = state.collection_dir(&owner, Kind::Calendar, &name);
+                        responses.push(prop_response(
+                            &format!("/dav/calendars/{owner}/{name}/"),
+                            &collection_props(
+                                Kind::Calendar,
+                                &format!("{name} ({owner})"),
+                                &items(&dir, Kind::Calendar),
+                                write,
+                            ),
+                        ));
+                    }
+                }
+            }
+            multistatus(&responses)
+        }
+        ("PROPFIND", Target::Collection(kind, owner, name)) => {
+            let Some(write) = access(state, user, owner, *kind, name) else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let dir = state.collection_dir(owner, *kind, name);
+            if !dir.is_dir() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let list = items(&dir, *kind);
+            let href = format!("/dav/{}/{owner}/{name}/", kind.dir());
+            let mut responses = vec![prop_response(
+                &href,
+                &collection_props(*kind, name, &list, write),
+            )];
+            if depth_one {
+                for item in &list {
+                    responses.push(prop_response(
+                        &format!("{href}{}", item.name),
+                        &item_props(*kind, item, false),
+                    ));
+                }
+            }
+            multistatus(&responses)
+        }
+        ("REPORT", Target::Collection(kind, owner, name)) => {
+            if access(state, user, owner, *kind, name).is_none() {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let text = String::from_utf8_lossy(body);
+            let Ok(query) = crate::dav::DavReportQuery::parse_xml(&text) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let dir = state.collection_dir(owner, *kind, name);
+            let list = items(&dir, *kind);
+            let base = format!("/dav/{}/{owner}/{name}/", kind.dir());
+            let names_of = |hrefs: &[String]| -> Vec<String> {
+                hrefs
+                    .iter()
+                    .filter_map(|h| percent_decode(h).rsplit('/').next().map(str::to_owned))
+                    .collect()
+            };
+            let all = || list.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+            let matching = |keep: &dyn Fn(&str) -> bool| {
+                list.iter()
+                    .filter(|i| keep(&String::from_utf8_lossy(&i.bytes)))
+                    .map(|i| i.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            let (wanted, with_data, sync) = match &query {
+                crate::dav::DavReportQuery::CalendarMultiget(q) => {
+                    (names_of(&q.hrefs), true, false)
+                }
+                crate::dav::DavReportQuery::AddressbookMultiget(q) => {
+                    (names_of(&q.hrefs), true, false)
+                }
+                crate::dav::DavReportQuery::CalendarQuery(q) => match &q.comp_filter {
+                    Some(filter) => (matching(&|ics| filter.matches(ics)), true, false),
+                    None => (all(), true, false),
+                },
+                crate::dav::DavReportQuery::AddressbookQuery(q) => {
+                    (matching(&|vcf| q.matches(vcf)), true, false)
+                }
+                crate::dav::DavReportQuery::SyncCollection(_) => (all(), false, true),
+            };
+            let mut responses: Vec<String> = Vec::new();
+            for name in wanted {
+                match list.iter().find(|i| i.name == name) {
+                    Some(item) => responses.push(prop_response(&format!("{base}{}", item.name), &item_props(*kind, item, with_data))),
+                    None => responses.push(format!(
+                        "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>\n",
+                        xml_escape(&format!("{base}{name}"))
+                    )),
+                }
+            }
+            if sync {
+                let mut response = multistatus(&responses);
+                // The token goes inside multistatus; rebuild with it appended.
+                let body = format!(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:multistatus xmlns:d=\"DAV:\" \
+xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:card=\"urn:ietf:params:xml:ns:carddav\" \
+xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>http://rmail/sync/{}</d:sync-token>\n</d:multistatus>\n",
+                    responses.concat(),
+                    ctag(&list)
+                );
+                *response.body_mut() = axum::body::Body::from(body);
+                return response;
+            }
+            multistatus(&responses)
+        }
+        ("GET" | "HEAD", Target::Item(kind, owner, name, item)) => {
+            if access(state, user, owner, *kind, name).is_none() {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            match std::fs::read(state.collection_dir(owner, *kind, name).join(item)) {
+                Ok(bytes) => {
+                    let etag = etag_of(&bytes);
+                    let mut response = bytes.into_response();
+                    let h = response.headers_mut();
+                    h.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static(kind.content_type()),
+                    );
+                    if let Ok(value) = HeaderValue::from_str(&etag) {
+                        h.insert(header::ETAG, value);
+                    }
+                    response
+                }
+                Err(_) => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        ("PUT", Target::Item(kind, owner, name, item)) => {
+            if access(state, user, owner, *kind, name) != Some(true) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            if !item.ends_with(kind.extension()) {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            }
+            let marker = match kind {
+                Kind::Calendar => "BEGIN:VCALENDAR",
+                Kind::Contacts => "BEGIN:VCARD",
+            };
+            if !String::from_utf8_lossy(body)
+                .trim_start()
+                .starts_with(marker)
+            {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            }
+            let dir = state.collection_dir(owner, *kind, name);
+            if !dir.is_dir() {
+                return StatusCode::CONFLICT.into_response();
+            }
+            let path = dir.join(item);
+            let current = std::fs::read(&path).ok().map(|b| etag_of(&b));
+            let header_value = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+            };
+            if header_value("if-none-match") == Some("*") && current.is_some() {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            if let Some(expected) = header_value("if-match")
+                && current.as_deref() != Some(expected)
+            {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            if current.is_none() && items(&dir, *kind).len() >= MAX_ITEMS {
+                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            }
+            let temp = dir.join(format!(".{item}.tmp"));
+            if std::fs::write(&temp, body).is_err() || std::fs::rename(&temp, &path).is_err() {
+                let _ = std::fs::remove_file(&temp);
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            let mut response = if current.is_some() {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::CREATED
+            }
+            .into_response();
+            if let Ok(value) = HeaderValue::from_str(&etag_of(body)) {
+                response.headers_mut().insert(header::ETAG, value);
+            }
+            response
+        }
+        ("DELETE", Target::Item(kind, owner, name, item)) => {
+            if access(state, user, owner, *kind, name) != Some(true) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let path = state.collection_dir(owner, *kind, name).join(item);
+            if let Some(expected) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
+                let current = std::fs::read(&path).ok().map(|b| etag_of(&b));
+                if current.as_deref() != Some(expected.trim()) {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(_) => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        ("MKCALENDAR" | "MKCOL", Target::Collection(kind, owner, name)) => {
+            if owner != user {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            if collections(state, user, *kind).len() >= MAX_COLLECTIONS {
+                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            }
+            let dir = state.collection_dir(owner, *kind, name);
+            if dir.exists() {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            match std::fs::create_dir_all(dir) {
+                Ok(()) => StatusCode::CREATED.into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        ("DELETE", Target::Collection(kind, owner, name)) => {
+            if owner != user || name == "default" {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            match std::fs::remove_dir_all(state.collection_dir(owner, *kind, name)) {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(_) => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_parse_and_reject_traversal() {
+        assert_eq!(parse_target("/dav/"), Some(Target::Root));
+        assert_eq!(
+            parse_target("/dav/calendars/Ann@Example.test/default/e1.ics"),
+            Some(Target::Item(
+                Kind::Calendar,
+                "ann@example.test".into(),
+                "default".into(),
+                "e1.ics".into()
+            ))
+        );
+        assert_eq!(parse_target("/dav/calendars/ann@x.test/../../etc"), None);
+        assert_eq!(parse_target("/dav/calendars/ann@x.test/%2e%2e/x.ics"), None);
+        assert_eq!(parse_target("/dav/other/ann@x.test"), None);
+    }
+
+    fn state(dir: &Path) -> DavState {
+        DavState::new(
+            dir.to_path_buf(),
+            SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+            crate::submit::default_throttle(),
+        )
+    }
+
+    #[test]
+    fn put_get_etag_and_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let headers = HeaderMap::new();
+        let event = Bytes::from_static(
+            b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        let item = Target::Item(
+            Kind::Calendar,
+            "ann@x.test".into(),
+            "default".into(),
+            "1.ics".into(),
+        );
+        // The default collection appears on first listing.
+        let home = Target::Home(Kind::Calendar, "ann@x.test".into());
+        let mut depth = HeaderMap::new();
+        depth.insert("depth", HeaderValue::from_static("1"));
+        assert_eq!(
+            dispatch(
+                &state,
+                "ann@x.test",
+                &Method::from_bytes(b"PROPFIND").unwrap(),
+                &home,
+                &depth,
+                &Bytes::new()
+            )
+            .status(),
+            StatusCode::MULTI_STATUS
+        );
+        assert_eq!(
+            dispatch(&state, "ann@x.test", &Method::PUT, &item, &headers, &event).status(),
+            StatusCode::CREATED
+        );
+        let mut if_none = HeaderMap::new();
+        if_none.insert("if-none-match", HeaderValue::from_static("*"));
+        assert_eq!(
+            dispatch(&state, "ann@x.test", &Method::PUT, &item, &if_none, &event).status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        let got = dispatch(
+            &state,
+            "ann@x.test",
+            &Method::GET,
+            &item,
+            &headers,
+            &Bytes::new(),
+        );
+        assert_eq!(got.status(), StatusCode::OK);
+        assert_eq!(got.headers()[header::ETAG], etag_of(&event).as_str());
+        // Bob cannot read Ann's calendar until it is shared read-only.
+        assert_eq!(
+            dispatch(
+                &state,
+                "bob@x.test",
+                &Method::GET,
+                &item,
+                &headers,
+                &Bytes::new()
+            )
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        set_shares(
+            dir.path(),
+            "ann@x.test",
+            Kind::Calendar,
+            "default",
+            &[Share {
+                address: "bob@x.test".into(),
+                write: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch(
+                &state,
+                "bob@x.test",
+                &Method::GET,
+                &item,
+                &headers,
+                &Bytes::new()
+            )
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            dispatch(&state, "bob@x.test", &Method::PUT, &item, &headers, &event).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            shared_with(&state, "bob@x.test"),
+            vec![("ann@x.test".to_owned(), "default".to_owned(), false)]
+        );
+        let bad = Bytes::from_static(b"not a calendar");
+        let other = Target::Item(
+            Kind::Calendar,
+            "ann@x.test".into(),
+            "default".into(),
+            "2.ics".into(),
+        );
+        assert_eq!(
+            dispatch(&state, "ann@x.test", &Method::PUT, &other, &headers, &bad).status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(
+            dispatch(
+                &state,
+                "ann@x.test",
+                &Method::DELETE,
+                &item,
+                &headers,
+                &Bytes::new()
+            )
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+}

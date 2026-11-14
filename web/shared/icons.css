@@ -1,0 +1,165 @@
+/* Icon set used by the Rmail web surfaces.
+ * Font: Lucide 1.63.0 (lucide-static), ISC licensed (see fonts/LICENSE-lucide.txt).
+ * Codepoints come from that release's font/lucide.css; the comment after each
+ * rule names the Lucide glyph.
+ */
+
+@font-face {
+  font-family: "Selawik Local";
+  src: url("/assets/fonts/selawik-regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Selawik Local";
+  src: url("/assets/fonts/selawik-light.ttf") format("truetype");
+  font-weight: 300;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Selawik Local";
+  src: url("/assets/fonts/selawik-bold.ttf") format("truetype");
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+
+@font-face {
+  font-family: "Rmail Icons";
+  src: url("/assets/fonts/lucide.woff2") format("woff2");
+  font-weight: normal;
+  font-style: normal;
+  font-display: block;
+}
+
+.icon {
+  display: inline-block;
+  font-family: "Rmail Icons";
+  font-style: normal;
+  font-weight: normal;
+  line-height: 1;
+  speak: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: auto;
+}
+
+.icon--GlobalNavButton::before { content: "\e115"; } /* menu */
+.icon--Search::before { content: "\e151"; } /* search */
+.icon--Settings::before { content: "\e154"; } /* settings */
+.icon--Help::before { content: "\e082"; } /* circle-help */
+.icon--Ringer::before { content: "\e059"; } /* bell */
+.icon--Contact::before { content: "\e19f"; } /* user */
+.icon--Mail::before { content: "\e10f"; } /* mail */
+.icon--MailFill::before { content: "\e10f"; } /* mail */
+.icon--Calendar::before { content: "\e063"; } /* calendar */
+.icon--People::before { content: "\e1a4"; } /* users */
+.icon--Inbox::before { content: "\e0f7"; } /* inbox */
+.icon--Send::before { content: "\e152"; } /* send */
+.icon--SendMirrored::before { content: "\e4f2"; } /* send-horizontal */
+.icon--Edit::before { content: "\e1f9"; } /* pencil */
+.icon--Delete::before { content: "\e18e"; } /* trash-2 */
+.icon--Archive::before { content: "\e041"; } /* archive */
+.icon--Blocked::before { content: "\e051"; } /* ban */
+.icon--EditNote::before { content: "\e596"; } /* notebook-pen */
+.icon--Chat::before { content: "\e117"; } /* message-square */
+.icon--Folder::before { content: "\e0d7"; } /* folder */
+.icon--FolderFill::before { content: "\e330"; } /* folder-closed */
+.icon--NewFolder::before { content: "\e0d9"; } /* folder-plus */
+.icon--SharedFolder::before { content: "\e33f"; } /* folders */
+.icon--Group::before { content: "\e46e"; } /* users-round */
+.icon--Reply::before { content: "\e22a"; } /* reply */
+.icon--ReplyAll::before { content: "\e22b"; } /* reply-all */
+.icon--Forward::before { content: "\e229"; } /* forward */
+.icon--More::before { content: "\e0b6"; } /* ellipsis */
+.icon--Attach::before { content: "\e12d"; } /* paperclip */
+.icon--Flag::before { content: "\e0d1"; } /* flag */
+.icon--FlagSolid::before { content: "\e0d1"; } /* flag */
+.icon--Filter::before { content: "\e0dc"; } /* funnel */
+.icon--Sort::before { content: "\e37d"; } /* arrow-up-down */
+.icon--ClearFilter::before { content: "\e3b5"; } /* funnel-x */
+.icon--Sync::before { content: "\e144"; } /* refresh-ccw */
+.icon--Refresh::before { content: "\e145"; } /* refresh-cw */
+.icon--Add::before { content: "\e13d"; } /* plus */
+.icon--Cancel::before { content: "\e1b2"; } /* x */
+.icon--Close::before { content: "\e1b2"; } /* x */
+.icon--CheckMark::before { content: "\e06c"; } /* check */
+.icon--Save::before { content: "\e14d"; } /* save */
+.icon--Download::before { content: "\e0b2"; } /* download */
+.icon--Upload::before { content: "\e19e"; } /* upload */
+.icon--Print::before { content: "\e141"; } /* printer */
+.icon--Link::before { content: "\e102"; } /* link */
+.icon--Copy::before { content: "\e09e"; } /* copy */
+.icon--Cut::before { content: "\e14e"; } /* scissors */
+.icon--Paste::before { content: "\e3e8"; } /* clipboard-paste */
+.icon--OpenFile::before { content: "\e247"; } /* folder-open */
+.icon--FileImage::before { content: "\e31c"; } /* file-image */
+.icon--PDF::before { content: "\e36d"; } /* file-type-2 */
+.icon--ZipFolder::before { content: "\e30d"; } /* file-archive */
+.icon--TextDocument::before { content: "\e0cc"; } /* file-text */
+.icon--Spreadsheet::before { content: "\e326"; } /* file-spreadsheet */
+.icon--Document::before { content: "\e329"; } /* file-type */
+.icon--Presentation::before { content: "\e4ae"; } /* presentation */
+.icon--Photo::before { content: "\e0f6"; } /* image */
+.icon--Info::before { content: "\e0f9"; } /* info */
+.icon--Warning::before { content: "\e193"; } /* triangle-alert */
+.icon--Error::before { content: "\e084"; } /* circle-x */
+.icon--Lock::before { content: "\e10b"; } /* lock */
+.icon--Permissions::before { content: "\e4a3"; } /* key-round */
+.icon--Server::before { content: "\e153"; } /* server */
+.icon--Database::before { content: "\e0ad"; } /* database */
+.icon--Certificate::before { content: "\e30f"; } /* file-badge */
+.icon--Shield::before { content: "\e158"; } /* shield */
+.icon--BarChartVertical::before { content: "\e2a3"; } /* chart-column */
+.icon--ReportDocument::before { content: "\e311"; } /* file-chart-column */
+.icon--ColumnOptions::before { content: "\e4db"; } /* table-properties */
+.icon--Cloud::before { content: "\e088"; } /* cloud */
+.icon--CellPhone::before { content: "\e163"; } /* smartphone */
+.icon--ComplianceAudit::before { content: "\e219"; } /* clipboard-check */
+.icon--Home::before { content: "\e0f5"; } /* house */
+.icon--Org::before { content: "\e125"; } /* network */
+.icon--Work::before { content: "\e062"; } /* briefcase */
+.icon--WorkFlow::before { content: "\e425"; } /* workflow */
+.icon--MailForward::before { content: "\e229"; } /* forward */
+.icon--MailReply::before { content: "\e22a"; } /* reply */
+.icon--MailReplyAll::before { content: "\e22b"; } /* reply-all */
+.icon--ChevronDown::before { content: "\e06d"; } /* chevron-down */
+.icon--ChevronUp::before { content: "\e070"; } /* chevron-up */
+.icon--ChevronLeft::before { content: "\e06e"; } /* chevron-left */
+.icon--ChevronRight::before { content: "\e06f"; } /* chevron-right */
+.icon--ChevronDownSmall::before { content: "\e06d"; } /* chevron-down */
+.icon--ChevronRightSmall::before { content: "\e06f"; } /* chevron-right */
+.icon--CaretDown8::before { content: "\e06d"; } /* chevron-down */
+.icon--CaretRight8::before { content: "\e06f"; } /* chevron-right */
+.icon--FavoriteStar::before { content: "\e176"; } /* star */
+.icon--FavoriteStarFill::before { content: "\e176"; } /* star */
+.icon--Pinned::before { content: "\e259"; } /* pin */
+.icon--Clock::before { content: "\e087"; } /* clock */
+.icon--Globe::before { content: "\e0e8"; } /* globe */
+.icon--World::before { content: "\e1f3"; } /* earth */
+.icon--Phone::before { content: "\e133"; } /* phone */
+.icon--DateTime::before { content: "\e304"; } /* calendar-clock */
+.icon--View::before { content: "\e0ba"; } /* eye */
+.icon--ViewAll::before { content: "\e0ff"; } /* layout-grid */
+.icon--Unknown::before { content: "\e082"; } /* circle-question-mark */
+.icon--LightningBolt::before { content: "\e1b4"; } /* zap */
+.icon--Tag::before { content: "\e17f"; } /* tag */
+.icon--TaskManager::before { content: "\e4c3"; } /* list-todo */
+.icon--CheckList::before { content: "\e1d0"; } /* list-checks */
+.icon--SortUp::before { content: "\e04c"; } /* arrow-up-narrow-wide */
+.icon--SortDown::before { content: "\e047"; } /* arrow-down-wide-narrow */
+.icon--Airplane::before { content: "\e1de"; } /* plane */
+.icon--Bookmarks::before { content: "\e060"; } /* bookmark */
+.icon--Health::before { content: "\e36e"; } /* heart-pulse */
+.icon--Manufacturing::before { content: "\e29f"; } /* factory */
+.icon--Tools::before { content: "\e1b1"; } /* wrench */
+.icon--Processing::before { content: "\e109"; } /* loader */
+.icon--SearchData::before { content: "\e0cb"; } /* file-search */
+.icon--Construction::before { content: "\e3b4"; } /* construction */
+.icon--Plug::before { content: "\e37f"; } /* plug */
+.icon--SignOut::before { content: "\e10e"; } /* log-out */

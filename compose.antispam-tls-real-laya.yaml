@@ -1,0 +1,95 @@
+# Real Laya classifier behind the nginx mTLS proxy; mock llama upstream.
+# Build rmail-laya:lab first (lab/antispam/laya.Dockerfile).
+name: rmail-antispam-real-laya
+
+services:
+  laya:
+    image: rmail-laya:lab
+    environment:
+      LAYA_DEVICE: cpu
+      LAYA_PRELOAD: "1"
+      LAYA_MODELS: multilingual
+      LAYA_THREADS: "4"
+      LAYA_JEV_STRICT: "1"
+      LAYA_API_KEY_FILE: /run/secrets/laya_api_key
+      HF_HUB_OFFLINE: "1"
+      HF_HOME: /models/hf
+      HOME: /tmp
+      TMPDIR: /tmp
+    secrets:
+      - laya_api_key
+    networks: [antispam]
+    mem_limit: 4g
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    pids_limit: 128
+    stop_grace_period: 30s
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 300s
+      retries: 12
+
+  llama:
+    image: python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+    entrypoint: ["python", "/app/mock_llama.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./lab/antispam/mock_llama.py:/app/mock_llama.py:ro
+    networks: [antispam]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 128m
+    pids_limit: 32
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  antispam-tls:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    volumes:
+      - ./lab/antispam/tls/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./lab/antispam/tls/ca.crt:/etc/nginx/certs/ca.crt:ro
+      - ./lab/antispam/tls/server.crt:/etc/nginx/certs/server.crt:ro
+      - ./lab/antispam/tls/server.key:/etc/nginx/certs/server.key:ro
+    networks: [antispam]
+    depends_on:
+      laya:
+        condition: service_healthy
+      llama:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /var/cache/nginx:rw,noexec,nosuid,size=64m
+      - /var/run:rw,noexec,nosuid,size=8m
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+secrets:
+  laya_api_key:
+    file: ./lab/antispam/secrets/laya_api_key.txt
+
+networks:
+  antispam:
+    internal: true

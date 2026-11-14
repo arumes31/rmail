@@ -1,0 +1,511 @@
+//! Raw MIME structure for IMAP: the part tree with byte ranges (for
+//! `BODY[1.2]`, `BODY[1.MIME]`), `BODYSTRUCTURE` and `ENVELOPE` (RFC 3501
+//! 7.4.2). Content stays undecoded, as IMAP requires.
+
+const MAX_DEPTH: usize = 16;
+const MAX_PARTS: usize = 512;
+
+/// One MIME entity: its own header, its raw body, and its children
+/// (multipart) or the encapsulated message (`message/rfc822`).
+#[derive(Debug)]
+pub struct Node<'a> {
+    pub header: &'a [u8],
+    pub body: &'a [u8],
+    pub media_type: String,
+    pub subtype: String,
+    pub params: Vec<(String, String)>,
+    pub children: Vec<Node<'a>>,
+    pub message: Option<Box<Node<'a>>>,
+}
+
+/// `(header, body)`: the header without the blank separator line.
+pub fn split(raw: &[u8]) -> (&[u8], &[u8]) {
+    for (index, window) in raw.windows(2).enumerate() {
+        if window == b"\n\n" {
+            return (&raw[..=index], &raw[index + 2..]);
+        }
+        if index + 3 < raw.len() && &raw[index..index + 4] == b"\r\n\r\n" {
+            return (&raw[..index + 2], &raw[index + 4..]);
+        }
+    }
+    (raw, &[])
+}
+
+/// Parse a whole message.
+pub fn parse(raw: &[u8]) -> Node<'_> {
+    let mut budget = MAX_PARTS;
+    parse_entity(raw, 0, &mut budget, ("text", "plain"))
+}
+
+fn parse_entity<'a>(
+    raw: &'a [u8],
+    depth: usize,
+    budget: &mut usize,
+    default: (&str, &str),
+) -> Node<'a> {
+    *budget = budget.saturating_sub(1);
+    let (header, body) = split(raw);
+    let fields = crate::mime::header_fields(header);
+    let content_type = crate::mime::header(&fields, "content-type").unwrap_or("");
+    let (media_type, subtype, params) = parse_content_type(content_type, default);
+    let mut node = Node {
+        header,
+        body,
+        media_type,
+        subtype,
+        params,
+        children: Vec::new(),
+        message: None,
+    };
+    if depth >= MAX_DEPTH || *budget == 0 {
+        return node;
+    }
+    if node.media_type == "multipart" {
+        let boundary = node
+            .params
+            .iter()
+            .find(|(k, _)| k == "boundary")
+            .map(|(_, v)| v.clone());
+        if let Some(boundary) = boundary.filter(|b| !b.is_empty() && b.len() <= 200) {
+            let child_default = if node.subtype == "digest" {
+                ("message", "rfc822")
+            } else {
+                ("text", "plain")
+            };
+            for part in multipart_bodies(body, &boundary) {
+                if *budget == 0 {
+                    break;
+                }
+                node.children
+                    .push(parse_entity(part, depth + 1, budget, child_default));
+            }
+        }
+        if node.children.is_empty() {
+            // A multipart without parts is shown as plain text.
+            node.media_type = "text".into();
+            node.subtype = "plain".into();
+        }
+    } else if node.media_type == "message" && node.subtype == "rfc822" {
+        node.message = Some(Box::new(parse_entity(
+            body,
+            depth + 1,
+            budget,
+            ("text", "plain"),
+        )));
+    }
+    node
+}
+
+/// Raw bodies between `--boundary` lines (preamble and epilogue dropped).
+fn multipart_bodies<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    let delimiter = format!("--{boundary}");
+    let mut parts = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut offset = 0;
+    for line in body.split_inclusive(|b| *b == b'\n') {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let trimmed = trim_end_spaces(text);
+        let is_close = trimmed == format!("{delimiter}--").as_bytes();
+        if trimmed == delimiter.as_bytes() || is_close {
+            if let Some(begin) = start {
+                // The line break before the delimiter belongs to it.
+                let mut end = offset;
+                if end > begin && body[end - 1] == b'\n' {
+                    end -= 1;
+                    if end > begin && body[end - 1] == b'\r' {
+                        end -= 1;
+                    }
+                }
+                parts.push(&body[begin..end.max(begin)]);
+            }
+            if is_close {
+                return parts;
+            }
+            start = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    // Missing close delimiter: keep the last part.
+    if let Some(begin) = start
+        && begin <= body.len()
+    {
+        parts.push(&body[begin..]);
+    }
+    parts
+}
+
+fn trim_end_spaces(text: &[u8]) -> &[u8] {
+    let mut end = text.len();
+    while end > 0 && (text[end - 1] == b' ' || text[end - 1] == b'\t') {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn parse_content_type(
+    value: &str,
+    default: (&str, &str),
+) -> (String, String, Vec<(String, String)>) {
+    let mut pieces = split_params(value);
+    let main = pieces.remove(0);
+    let (media_type, subtype) = match main.split_once('/') {
+        Some((t, s)) if !t.trim().is_empty() && !s.trim().is_empty() => {
+            (t.trim().to_ascii_lowercase(), s.trim().to_ascii_lowercase())
+        }
+        _ => (default.0.to_owned(), default.1.to_owned()),
+    };
+    let mut params = Vec::new();
+    for piece in pieces {
+        if let Some((key, value)) = piece.split_once('=') {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .map(|v| v.replace("\\\"", "\"").replace("\\\\", "\\"))
+                .unwrap_or_else(|| value.to_owned());
+            params.push((key.trim().to_ascii_lowercase(), value));
+        }
+    }
+    if media_type == "text" && !params.iter().any(|(k, _)| k == "charset") {
+        params.push(("charset".into(), "us-ascii".into()));
+    }
+    (media_type, subtype, params)
+}
+
+/// Split a header value at `;` outside quotes; the first item is the value.
+fn split_params(value: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in value.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quoted {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c == ';' && !quoted {
+            out.push(String::new());
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            last.push(c);
+        }
+    }
+    out
+}
+
+/// The node at an IMAP part path (`[2, 1]` = `BODY[2.1]`). Part 1 of a
+/// non-multipart entity is the entity itself; inside `message/rfc822` the
+/// path continues in the encapsulated message.
+pub fn find<'n, 'a>(root: &'n Node<'a>, path: &[u32]) -> Option<&'n Node<'a>> {
+    let mut node = root;
+    for &number in path {
+        let index = usize::try_from(number).ok()?.checked_sub(1)?;
+        // Descend into an encapsulated message first.
+        let container = match &node.message {
+            Some(message) if node.children.is_empty() && !std::ptr::eq(node, root) => {
+                message.as_ref()
+            }
+            _ => node,
+        };
+        node = if container.children.is_empty() {
+            if index != 0 {
+                return None;
+            }
+            container
+        } else {
+            container.children.get(index)?
+        };
+    }
+    Some(node)
+}
+
+/// IMAP string: NIL, a quoted string, or a literal for 8-bit/CR/LF data.
+pub fn nstring(value: Option<&[u8]>) -> String {
+    let Some(value) = value else {
+        return "NIL".into();
+    };
+    let plain = value.len() <= 1024
+        && value
+            .iter()
+            .all(|b| b.is_ascii() && *b != b'\r' && *b != b'\n' && *b != 0);
+    if plain {
+        let text = String::from_utf8_lossy(value);
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        format!("{{{}}}\r\n{}", value.len(), String::from_utf8_lossy(value))
+    }
+}
+
+fn nstr(value: Option<&str>) -> String {
+    nstring(value.map(str::as_bytes))
+}
+
+fn field<'f>(fields: &'f [(String, String)], name: &str) -> Option<&'f str> {
+    crate::mime::header(fields, name)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+/// RFC 3501 `ENVELOPE` of a message header.
+pub fn envelope(header: &[u8]) -> String {
+    let fields = crate::mime::header_fields(header);
+    let from = field(&fields, "from");
+    let addresses =
+        |name: &str, fallback: Option<&str>| address_list(field(&fields, name).or(fallback));
+    format!(
+        "({} {} {} {} {} {} {} {} {} {})",
+        nstr(field(&fields, "date")),
+        nstr(field(&fields, "subject")),
+        address_list(from),
+        addresses("sender", from),
+        addresses("reply-to", from),
+        addresses("to", None),
+        addresses("cc", None),
+        addresses("bcc", None),
+        nstr(field(&fields, "in-reply-to")),
+        nstr(field(&fields, "message-id")),
+    )
+}
+
+/// `((name adl mailbox host) ...)` or NIL. Groups are flattened.
+fn address_list(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return "NIL".into();
+    };
+    let mut items = Vec::new();
+    for item in split_addresses(value) {
+        let item = item.trim();
+        // "Group: a@b, c@d;" -> the members.
+        let item = match item.split_once(':') {
+            Some((_, rest)) if !item.contains('<') || item.find(':') < item.find('<') => {
+                rest.trim_end_matches(';').trim()
+            }
+            _ => item,
+        };
+        if item.is_empty() {
+            continue;
+        }
+        let (name, address) = match (item.rfind('<'), item.rfind('>')) {
+            (Some(open), Some(close)) if open < close => {
+                let name = item[..open].trim().trim_matches('"').trim();
+                (Some(name).filter(|n| !n.is_empty()), &item[open + 1..close])
+            }
+            _ => (None, item),
+        };
+        let address = address.trim();
+        let (mailbox, host) = address.rsplit_once('@').unwrap_or((address, ""));
+        items.push(format!(
+            "({} NIL {} {})",
+            nstr(name),
+            nstr(Some(mailbox).filter(|m| !m.is_empty())),
+            nstr(Some(host).filter(|h| !h.is_empty())),
+        ));
+        if items.len() >= 256 {
+            break;
+        }
+    }
+    if items.is_empty() {
+        "NIL".into()
+    } else {
+        format!("({})", items.concat())
+    }
+}
+
+/// Split at commas outside quotes, angle brackets and comments.
+fn split_addresses(value: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let (mut quoted, mut angle, mut comment) = (false, false, 0u32);
+    for c in value.chars() {
+        match c {
+            '"' if comment == 0 => quoted = !quoted,
+            '<' if !quoted && comment == 0 => angle = true,
+            '>' if !quoted && comment == 0 => angle = false,
+            '(' if !quoted => comment += 1,
+            ')' if !quoted && comment > 0 => comment -= 1,
+            ',' if !quoted && !angle && comment == 0 => {
+                out.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if comment == 0
+            && c != ')'
+            && let Some(last) = out.last_mut()
+        {
+            last.push(c);
+        }
+    }
+    out
+}
+
+fn params_list(params: &[(String, String)]) -> String {
+    if params.is_empty() {
+        return "NIL".into();
+    }
+    let items: Vec<String> = params
+        .iter()
+        .take(64)
+        .map(|(k, v)| format!("{} {}", nstr(Some(&k.to_ascii_uppercase())), nstr(Some(v))))
+        .collect();
+    format!("({})", items.join(" "))
+}
+
+fn disposition(fields: &[(String, String)]) -> String {
+    let Some(value) = field(fields, "content-disposition") else {
+        return "NIL".into();
+    };
+    let mut pieces = split_params(value);
+    let kind = pieces.remove(0).trim().to_ascii_uppercase();
+    let params: Vec<(String, String)> = pieces
+        .iter()
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .unwrap_or(v);
+            Some((k.trim().to_ascii_lowercase(), v.to_owned()))
+        })
+        .collect();
+    format!("({} {})", nstr(Some(&kind)), params_list(&params))
+}
+
+fn line_count(body: &[u8]) -> usize {
+    body.iter().filter(|b| **b == b'\n').count()
+}
+
+/// `BODYSTRUCTURE` (with extension data) or `BODY` (without).
+pub fn bodystructure(node: &Node<'_>, extensible: bool) -> String {
+    let fields = crate::mime::header_fields(node.header);
+    if !node.children.is_empty() {
+        let children: String = node
+            .children
+            .iter()
+            .map(|child| bodystructure(child, extensible))
+            .collect();
+        let mut out = format!(
+            "({children} {}",
+            nstr(Some(&node.subtype.to_ascii_uppercase()))
+        );
+        if extensible {
+            let params: Vec<(String, String)> = node
+                .params
+                .iter()
+                .filter(|(k, _)| k != "charset")
+                .cloned()
+                .collect();
+            out.push_str(&format!(
+                " {} {} NIL NIL",
+                params_list(&params),
+                disposition(&fields)
+            ));
+        }
+        out.push(')');
+        return out;
+    }
+    let encoding = field(&fields, "content-transfer-encoding")
+        .map(|e| e.to_ascii_uppercase())
+        .unwrap_or_else(|| "7BIT".into());
+    let mut out = format!(
+        "({} {} {} {} {} {} {}",
+        nstr(Some(&node.media_type.to_ascii_uppercase())),
+        nstr(Some(&node.subtype.to_ascii_uppercase())),
+        params_list(&node.params),
+        nstr(field(&fields, "content-id")),
+        nstr(field(&fields, "content-description")),
+        nstr(Some(&encoding)),
+        node.body.len(),
+    );
+    if let Some(message) = &node.message {
+        out.push_str(&format!(
+            " {} {} {}",
+            envelope(message.header),
+            bodystructure(message, extensible),
+            line_count(node.body)
+        ));
+    } else if node.media_type == "text" {
+        out.push_str(&format!(" {}", line_count(node.body)));
+    }
+    if extensible {
+        out.push_str(&format!(
+            " {} {} {} NIL",
+            nstr(field(&fields, "content-md5")),
+            disposition(&fields),
+            nstr(field(&fields, "content-language")),
+        ));
+    }
+    out.push(')');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIXED: &[u8] = b"From: \"Ann B\" <ann@example.com>\r\nTo: bob@example.org, \"C, D\" <cd@example.net>\r\nSubject: Hi\r\nMessage-ID: <m1@example.com>\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\npreamble\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\nthere\r\n--b1\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nUERG\r\n--b1\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nContent-Type: text/plain\r\n\r\ninner body\r\n--b1--\r\nepilogue\r\n";
+
+    #[test]
+    fn tree_sections_and_structure() {
+        let root = parse(MIXED);
+        assert_eq!(root.children.len(), 3);
+        assert_eq!(find(&root, &[1]).unwrap().body, b"Hello\r\nthere");
+        assert_eq!(find(&root, &[2]).unwrap().body, b"UERG");
+        let embedded = find(&root, &[3]).unwrap();
+        assert!(embedded.message.is_some());
+        assert_eq!(find(&root, &[3, 1]).unwrap().body, b"inner body");
+        assert!(find(&root, &[4]).is_none());
+
+        let structure = bodystructure(&root, true);
+        assert!(
+            structure
+                .starts_with("((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"7BIT\" 12 1"),
+            "{structure}"
+        );
+        assert!(structure.contains("(\"APPLICATION\" \"PDF\" (\"NAME\" \"a.pdf\") NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL NIL)"), "{structure}");
+        assert!(structure.contains("\"MESSAGE\" \"RFC822\""), "{structure}");
+        assert!(
+            structure.contains(" \"MIXED\" (\"BOUNDARY\" \"b1\") NIL NIL NIL)"),
+            "{structure}"
+        );
+        assert!(!bodystructure(&root, false).contains("BOUNDARY"));
+
+        let env = envelope(root.header);
+        assert!(
+            env.starts_with("(NIL \"Hi\" ((\"Ann B\" NIL \"ann\" \"example.com\"))"),
+            "{env}"
+        );
+        assert!(
+            env.contains(
+                "((NIL NIL \"bob\" \"example.org\")(\"C, D\" NIL \"cd\" \"example.net\"))"
+            ),
+            "{env}"
+        );
+        assert!(env.ends_with("NIL \"<m1@example.com>\")"), "{env}");
+    }
+
+    #[test]
+    fn simple_messages_and_strings() {
+        let root = parse(b"Subject: x\r\n\r\nbody\r\n");
+        assert_eq!(root.media_type, "text");
+        assert!(root.children.is_empty());
+        assert_eq!(find(&root, &[1]).unwrap().body, b"body\r\n");
+        assert!(find(&root, &[2]).is_none());
+        assert_eq!(
+            bodystructure(&root, false),
+            "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"us-ascii\") NIL NIL \"7BIT\" 6 1)"
+        );
+        assert_eq!(nstring(Some(b"a\"b")), "\"a\\\"b\"");
+        assert_eq!(nstring(Some("Jürgen".as_bytes())), "{7}\r\nJürgen");
+        assert_eq!(nstring(None), "NIL");
+        // A multipart without its boundary falls back to text.
+        let broken = parse(b"Content-Type: multipart/mixed\r\n\r\nx");
+        assert_eq!(
+            (broken.media_type.as_str(), broken.children.len()),
+            ("text", 0)
+        );
+    }
+}

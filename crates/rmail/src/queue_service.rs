@@ -1,0 +1,899 @@
+//! Live outbound queue service.
+//!
+//! Runs the bounded queue cycle against a real `UdpTcpResolver` and
+//! `SmtpClient`, with explicit environment configuration:
+//!
+//! ```text
+//! OUTBOUND_QUEUE_ENABLED=true          (default false)
+//! OUTBOUND_DNS_SERVER=1.1.1.1          (required; bare IP uses port 53)
+//! OUTBOUND_TLS=none|opportunistic|required   (default opportunistic)
+//! OUTBOUND_SMTP_PORT=25
+//! QUEUE_POLL_SECS=30
+//! OUTBOUND_MAX_JOBS=32
+//! OUTBOUND_CONNECT_TIMEOUT_SECS=10
+//! OUTBOUND_IO_TIMEOUT_SECS=30
+//! OUTBOUND_POOL=on|off                 (default on)
+//! OUTBOUND_DSN=on|off                  (default on)
+//! OUTBOUND_POSTMASTER=postmaster@host
+//! OUTBOUND_MTA_STS=on|off              (default on; off when OUTBOUND_TLS=none)
+//! ```
+//!
+//! No vendor DNS or trust default is used: the service is disabled unless
+//! explicitly enabled and a DNS server is supplied. TLS uses the webpki root
+//! set when not `none`. MTA-STS (RFC 8461, [`crate::mta_sts`]) makes domains
+//! with an `enforce` policy get certificate-verified TLS to a policy MX only.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{Notify, watch};
+
+use crate::dns::{DnsResolver, ResolverConfig, UdpTcpResolver};
+use crate::lmtp::{DeliveryResult, RecipientSink};
+use crate::lmtp_server::LocalDelivery;
+use crate::mx::RecipientDirectory;
+use crate::outbound::{OutboundLimits, TlsPolicy};
+use crate::outbound_smtp::{PoolPolicy, SmtpClient, SmtpClientLimits};
+use crate::queue_dsn::DsnPolicy;
+use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientOutcome};
+use crate::queue_worker::{
+    CycleSummary, RecipientResult, WorkerError, WorkerLimits, deliver_via_smtp, run_cycle,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueServiceConfig {
+    pub poll_interval: Duration,
+    pub queue_policy: QueuePolicy,
+    pub worker_limits: WorkerLimits,
+    pub outbound_limits: OutboundLimits,
+    pub tls: TlsPolicy,
+    pub dsn: Option<DsnPolicy>,
+}
+
+impl QueueServiceConfig {
+    /// Defaults for a local-delivery-only queue (no outbound SMTP settings).
+    pub fn local(hostname: &str) -> Self {
+        Self {
+            poll_interval: Duration::from_secs(30),
+            queue_policy: QueuePolicy::default(),
+            worker_limits: WorkerLimits {
+                max_jobs_per_cycle: 32,
+            },
+            outbound_limits: OutboundLimits::default(),
+            tls: TlsPolicy::Opportunistic,
+            dsn: Some(DsnPolicy::new(hostname, format!("postmaster@{hostname}"))),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ServiceConfigError> {
+        if self.poll_interval < Duration::from_secs(1)
+            || self.poll_interval > Duration::from_secs(3_600)
+        {
+            return Err(ServiceConfigError::Invalid("QUEUE_POLL_SECS"));
+        }
+        self.queue_policy
+            .validate()
+            .map_err(|_| ServiceConfigError::Invalid("QUEUE_POLICY"))?;
+        self.worker_limits
+            .validate()
+            .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_MAX_JOBS"))?;
+        self.outbound_limits
+            .validate()
+            .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_LIMITS"))?;
+        if let Some(dsn) = &self.dsn {
+            dsn.validate()
+                .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_DSN"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Recipients in a local domain go to the Maildir instead of outbound SMTP.
+#[derive(Clone)]
+pub struct LocalRoute {
+    pub directory: Arc<dyn RecipientDirectory>,
+    pub delivery: Arc<LocalDelivery>,
+}
+
+impl LocalRoute {
+    /// Blocking: deliver the local recipients among `pending`; returns their
+    /// results and the indexes that must go out over SMTP.
+    fn deliver(&self, job: &QueueJob, pending: &[usize]) -> (Vec<RecipientResult>, Vec<usize>) {
+        let mut results = Vec::new();
+        let mut remote = Vec::new();
+        let mut sink = self.delivery.sink().ok();
+        if let Some(sink) = sink.as_mut() {
+            sink.set_sender(Some(job.sender.as_str()).filter(|sender| *sender != "<>"));
+        }
+        for &index in pending {
+            let address = &job.recipients[index].address;
+            let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
+            let deferred = |status: &str| RecipientResult {
+                index,
+                outcome: RecipientOutcome::Deferred,
+                status: Some(status.to_owned()),
+            };
+            match self.directory.is_local_domain(domain) {
+                Ok(false) => remote.push(index),
+                Err(_) => results.push(deferred("4.3.0 recipient directory unavailable")),
+                Ok(true) => match sink.as_mut() {
+                    None => results.push(deferred("4.3.0 local delivery unavailable")),
+                    Some(sink) => results.push(match sink.deliver(address, &job.payload) {
+                        DeliveryResult::Delivered => RecipientResult {
+                            index,
+                            outcome: RecipientOutcome::Delivered,
+                            status: Some("2.0.0 delivered".to_owned()),
+                        },
+                        DeliveryResult::Failed(failure) => RecipientResult {
+                            index,
+                            outcome: if failure.code / 100 == 4 {
+                                RecipientOutcome::Deferred
+                            } else {
+                                RecipientOutcome::Failed
+                            },
+                            status: Some(format!("{} {}", failure.status, failure.text)),
+                        },
+                    }),
+                },
+            }
+        }
+        (results, remote)
+    }
+}
+
+#[derive(Clone)]
+struct Outbound {
+    resolver: Arc<dyn DnsResolver>,
+    client: SmtpClient,
+}
+
+pub struct QueueService {
+    spool: QueueSpool,
+    outbound: Option<Outbound>,
+    local: Option<LocalRoute>,
+    wake: Arc<Notify>,
+    stats: Option<crate::stats::StatsRecorder>,
+    trace: Option<crate::message_trace::Tracer>,
+    config: QueueServiceConfig,
+}
+
+impl QueueService {
+    pub fn new(
+        spool: QueueSpool,
+        resolver: Arc<dyn DnsResolver>,
+        client: SmtpClient,
+        config: QueueServiceConfig,
+    ) -> Result<Self, ServiceConfigError> {
+        config.validate()?;
+        Ok(Self {
+            spool,
+            outbound: Some(Outbound { resolver, client }),
+            local: None,
+            wake: Arc::new(Notify::new()),
+            stats: None,
+            trace: None,
+            config,
+        })
+    }
+
+    /// Local delivery only: remote recipients stay deferred until outbound
+    /// SMTP is configured (and expire through the normal queue policy).
+    pub fn local_only(
+        spool: QueueSpool,
+        config: QueueServiceConfig,
+        local: LocalRoute,
+    ) -> Result<Self, ServiceConfigError> {
+        config.validate()?;
+        Ok(Self {
+            spool,
+            outbound: None,
+            local: Some(local),
+            wake: Arc::new(Notify::new()),
+            stats: None,
+            trace: None,
+            config,
+        })
+    }
+
+    /// Count delivered, deferred and bounced jobs per cycle.
+    pub fn with_stats(mut self, stats: crate::stats::StatsRecorder) -> Self {
+        self.stats = Some(stats);
+        self
+    }
+
+    /// Record each delivery attempt's per-recipient result in the trace.
+    pub fn with_trace(mut self, trace: Option<crate::message_trace::Tracer>) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    pub fn with_local(mut self, local: LocalRoute) -> Self {
+        self.local = Some(local);
+        self
+    }
+
+    /// Notify to run a cycle now instead of waiting for the poll interval.
+    pub fn wake(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
+    /// Build from the environment; returns `None` unless
+    /// `OUTBOUND_QUEUE_ENABLED=true`.
+    pub fn from_env(
+        queue_root: &Path,
+        ehlo_name: &str,
+    ) -> Result<Option<Self>, ServiceConfigError> {
+        Self::from_lookup(queue_root, ehlo_name, |key| std::env::var(key).ok())
+    }
+
+    fn from_lookup<F>(
+        queue_root: &Path,
+        ehlo_name: &str,
+        lookup: F,
+    ) -> Result<Option<Self>, ServiceConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let enabled = match lookup("OUTBOUND_QUEUE_ENABLED").as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_QUEUE_ENABLED")),
+        };
+        if !enabled {
+            return Ok(None);
+        }
+        let dns_value = lookup("OUTBOUND_DNS_SERVER")
+            .ok_or(ServiceConfigError::Missing("OUTBOUND_DNS_SERVER"))?;
+        let dns_server = parse_dns_server(&dns_value)
+            .ok_or(ServiceConfigError::Invalid("OUTBOUND_DNS_SERVER"))?;
+        let tls = match lookup("OUTBOUND_TLS").as_deref() {
+            None | Some("opportunistic") => TlsPolicy::Opportunistic,
+            Some("none") => TlsPolicy::None,
+            Some("required") => TlsPolicy::Required,
+            Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_TLS")),
+        };
+        let smtp_port = number(&lookup, "OUTBOUND_SMTP_PORT", 25, 1, 65_535)? as u16;
+        let poll_interval = Duration::from_secs(number(&lookup, "QUEUE_POLL_SECS", 30, 1, 3_600)?);
+        let max_jobs = number(&lookup, "OUTBOUND_MAX_JOBS", 32, 1, 10_000)? as usize;
+        let connect_timeout =
+            Duration::from_secs(number(&lookup, "OUTBOUND_CONNECT_TIMEOUT_SECS", 10, 1, 60)?);
+        let io_timeout =
+            Duration::from_secs(number(&lookup, "OUTBOUND_IO_TIMEOUT_SECS", 30, 1, 300)?);
+        let pool = match lookup("OUTBOUND_POOL").as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_POOL")),
+        };
+        let mta_sts = match lookup("OUTBOUND_MTA_STS").as_deref() {
+            None | Some("on") => tls != TlsPolicy::None,
+            Some("off") => false,
+            Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_MTA_STS")),
+        };
+        let dsn_enabled = match lookup("OUTBOUND_DSN").as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_DSN")),
+        };
+
+        let client_limits = SmtpClientLimits {
+            port: smtp_port,
+            connect_timeout,
+            io_timeout,
+            ..SmtpClientLimits::default()
+        };
+        client_limits
+            .validate()
+            .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_SMTP_PORT"))?;
+        let tls_config = if tls == TlsPolicy::None {
+            None
+        } else {
+            Some(SmtpClient::webpki_tls().map_err(|_| ServiceConfigError::Client)?)
+        };
+        let mut client = SmtpClient::new(ehlo_name, tls_config, client_limits)
+            .map_err(|_| ServiceConfigError::Invalid("MAIL_HOSTNAME"))?;
+        if pool {
+            client = client
+                .with_pool(PoolPolicy::default())
+                .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_POOL"))?;
+        }
+        let dsn = if dsn_enabled {
+            let postmaster =
+                lookup("OUTBOUND_POSTMASTER").unwrap_or_else(|| format!("postmaster@{ehlo_name}"));
+            let policy = DsnPolicy::new(ehlo_name, postmaster);
+            policy
+                .validate()
+                .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_POSTMASTER"))?;
+            Some(policy)
+        } else {
+            None
+        };
+        let config = QueueServiceConfig {
+            poll_interval,
+            queue_policy: QueuePolicy::default(),
+            worker_limits: WorkerLimits {
+                max_jobs_per_cycle: max_jobs,
+            },
+            outbound_limits: OutboundLimits::default(),
+            tls,
+            dsn,
+        };
+        config.validate()?;
+        let spool = QueueSpool::create(queue_root).map_err(|_| ServiceConfigError::Queue)?;
+        let resolver: Arc<dyn DnsResolver> = Arc::new(
+            UdpTcpResolver::new(ResolverConfig {
+                server: dns_server,
+                ..ResolverConfig::default()
+            })
+            .map_err(|_| ServiceConfigError::Dns)?,
+        );
+        if mta_sts {
+            let source = crate::mta_sts::HttpsPolicySource::new(resolver.clone())
+                .map_err(|_| ServiceConfigError::Client)?;
+            client = client.with_mta_sts(Arc::new(crate::mta_sts::MtaSts::new(Arc::new(source))));
+        }
+        Ok(Some(Self {
+            spool,
+            outbound: Some(Outbound { resolver, client }),
+            local: None,
+            wake: Arc::new(Notify::new()),
+            stats: None,
+            trace: None,
+            config,
+        }))
+    }
+
+    /// Relay routes for outbound delivery (no effect without outbound).
+    pub fn with_smtp_routes(
+        mut self,
+        routes: Arc<std::sync::RwLock<crate::smtp_routes::SmtpRoutes>>,
+    ) -> Self {
+        if let Some(outbound) = &mut self.outbound {
+            outbound.client.set_routes(routes);
+        }
+        self
+    }
+
+    pub fn config(&self) -> &QueueServiceConfig {
+        &self.config
+    }
+
+    pub fn spool(&self) -> &QueueSpool {
+        &self.spool
+    }
+
+    pub async fn idle_connections(&self) -> usize {
+        match &self.outbound {
+            Some(outbound) => outbound.client.idle_connections().await,
+            None => 0,
+        }
+    }
+
+    /// One worker cycle with an explicit timestamp (deterministic for tests).
+    pub async fn run_once(&self, now: u64) -> Result<CycleSummary, WorkerError> {
+        let trace = self.trace.clone();
+        let outbound = self.outbound.clone();
+        let local = self.local.clone();
+        let outbound_limits = self.config.outbound_limits;
+        let tls = self.config.tls;
+        run_cycle(
+            &self.spool,
+            self.config.queue_policy,
+            self.config.worker_limits,
+            now,
+            self.config.dsn.as_ref(),
+            move |job| {
+                let job = job.clone();
+                let outbound = outbound.clone();
+                let local = local.clone();
+                let trace = trace.clone();
+                async move {
+                    let results =
+                        deliver_split(job.clone(), local, outbound, outbound_limits, tls).await;
+                    if let Some(trace) = &trace {
+                        trace_results(trace, &job, &results);
+                    }
+                    Ok(results)
+                }
+            },
+        )
+        .await
+    }
+
+    /// Poll until `stop` fires. Cycle failures are logged and retried on the
+    /// next interval; configuration errors were rejected at construction.
+    pub async fn serve(self, mut stop: watch::Receiver<bool>) -> Result<(), &'static str> {
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            let now = unix_now();
+            match self.run_once(now).await {
+                Ok(summary) => {
+                    if let Some(stats) = &self.stats {
+                        use crate::stats::Counter;
+                        stats.add(Counter::Delivered, summary.delivered as u64);
+                        stats.add(Counter::Deferred, summary.deferred as u64);
+                        stats.add(Counter::Bounced, summary.failed as u64);
+                    }
+                    if summary.attempted > 0 || summary.dsns_enqueued > 0 {
+                        eprintln!(
+                            "queue cycle: listed={} attempted={} delivered={} deferred={} failed={} skipped={} dsns={} duplicates={}",
+                            summary.listed,
+                            summary.attempted,
+                            summary.delivered,
+                            summary.deferred,
+                            summary.failed,
+                            summary.skipped,
+                            summary.dsns_enqueued,
+                            summary.dsn_duplicates,
+                        );
+                    }
+                }
+                Err(error) => eprintln!("queue cycle failed: {error}"),
+            }
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(self.config.poll_interval) => {}
+                _ = self.wake.notified() => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Deliver only the still-pending recipients (a retry never re-sends to one
+/// already delivered): local domains to the Maildir, the rest over SMTP.
+async fn deliver_split(
+    job: QueueJob,
+    local: Option<LocalRoute>,
+    outbound: Option<Outbound>,
+    limits: OutboundLimits,
+    tls: TlsPolicy,
+) -> Vec<RecipientResult> {
+    let pending: Vec<usize> = job
+        .recipients
+        .iter()
+        .enumerate()
+        .filter(|(_, recipient)| recipient.outcome.is_open())
+        .map(|(index, _)| index)
+        .collect();
+    let deferred = |index: usize, status: &str| RecipientResult {
+        index,
+        outcome: RecipientOutcome::Deferred,
+        status: Some(status.to_owned()),
+    };
+    let job = Arc::new(job);
+    let (mut results, remote) = match local {
+        Some(route) => {
+            let (blocking_job, indexes) = (job.clone(), pending.clone());
+            match tokio::task::spawn_blocking(move || route.deliver(&blocking_job, &indexes)).await
+            {
+                Ok(split) => split,
+                Err(_) => (
+                    pending
+                        .iter()
+                        .map(|&index| deferred(index, "4.3.0 local delivery failed"))
+                        .collect(),
+                    Vec::new(),
+                ),
+            }
+        }
+        None => (Vec::new(), pending),
+    };
+    if remote.is_empty() {
+        return results;
+    }
+    let Some(outbound) = outbound else {
+        results.extend(
+            remote
+                .iter()
+                .map(|&index| deferred(index, "4.4.1 outbound delivery is disabled")),
+        );
+        return results;
+    };
+    let mut subset = (*job).clone();
+    subset.recipients = remote
+        .iter()
+        .map(|&index| job.recipients[index].clone())
+        .collect();
+    for result in deliver_via_smtp(
+        &outbound.client,
+        outbound.resolver.as_ref(),
+        &subset,
+        limits,
+        tls,
+    )
+    .await
+    {
+        results.push(RecipientResult {
+            index: remote[result.index],
+            ..result
+        });
+    }
+    results
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceConfigError {
+    Missing(&'static str),
+    Invalid(&'static str),
+    Dns,
+    Client,
+    Queue,
+}
+
+impl fmt::Display for ServiceConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(field) => write!(formatter, "{field} is required"),
+            Self::Invalid(field) => write!(formatter, "{field} is invalid"),
+            Self::Dns => formatter.write_str("invalid DNS resolver configuration"),
+            Self::Client => formatter.write_str("invalid outbound SMTP client configuration"),
+            Self::Queue => formatter.write_str("cannot open the queue spool"),
+        }
+    }
+}
+
+impl std::error::Error for ServiceConfigError {}
+
+fn parse_dns_server(value: &str) -> Option<SocketAddr> {
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        return (address.port() != 0).then_some(address);
+    }
+    value
+        .parse::<IpAddr>()
+        .ok()
+        .map(|address| SocketAddr::new(address, 53))
+}
+
+fn number<F>(
+    lookup: &F,
+    field: &'static str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, ServiceConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(value) = lookup(field) else {
+        return Ok(default);
+    };
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| ServiceConfigError::Invalid(field))?;
+    if !(min..=max).contains(&parsed) {
+        return Err(ServiceConfigError::Invalid(field));
+    }
+    Ok(parsed)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// One trace event per outcome group of a delivery attempt.
+fn trace_results(
+    trace: &crate::message_trace::Tracer,
+    job: &QueueJob,
+    results: &[RecipientResult],
+) {
+    for (outcome, event) in [
+        (RecipientOutcome::Delivered, "delivered"),
+        (RecipientOutcome::Deferred, "deferred"),
+        (RecipientOutcome::Failed, "bounced"),
+    ] {
+        let group: Vec<&RecipientResult> =
+            results.iter().filter(|r| r.outcome == outcome).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let recipients: Vec<String> = group
+            .iter()
+            .filter_map(|r| {
+                job.recipients
+                    .get(r.index)
+                    .map(|state| state.address.clone())
+            })
+            .collect();
+        let detail = group
+            .iter()
+            .find_map(|r| r.status.clone())
+            .unwrap_or_default();
+        trace.record(crate::message_trace::Event::about(
+            crate::message_trace::Direction::Delivery,
+            event,
+            Some(job.sender.as_str()),
+            &recipients,
+            &job.payload,
+            &detail,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{MemoryResolver, Record, RecordType};
+    use crate::queue_spool::{QueueJob, RecipientState};
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    fn spawn_smtp(accepted: &[&str]) -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted: Vec<String> = accepted.iter().map(|value| (*value).to_owned()).collect();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                write.write_all(b"220 fake.test ESMTP\r\n").await.unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let line = line.trim_end();
+                    if line.starts_with("EHLO ") {
+                        write
+                            .write_all(b"250-fake.test\r\n250-8BITMIME\r\n250 SIZE 10485760\r\n")
+                            .await
+                            .unwrap();
+                    } else if line.starts_with("MAIL FROM:") {
+                        write.write_all(b"250 2.1.0 Ok\r\n").await.unwrap();
+                    } else if let Some(rest) = line.strip_prefix("RCPT TO:<") {
+                        let recipient = rest.trim_end_matches('>');
+                        let reply = if accepted.iter().any(|known| known == recipient) {
+                            "250 2.1.5 Ok\r\n"
+                        } else {
+                            "550 5.1.1 unknown\r\n"
+                        };
+                        write.write_all(reply.as_bytes()).await.unwrap();
+                    } else if line == "DATA" {
+                        write.write_all(b"354 go ahead\r\n").await.unwrap();
+                        loop {
+                            let mut body = String::new();
+                            reader.read_line(&mut body).await.unwrap();
+                            if body == ".\r\n" {
+                                break;
+                            }
+                        }
+                        write.write_all(b"250 2.0.0 done\r\n").await.unwrap();
+                    } else if line == "QUIT" {
+                        write.write_all(b"221 bye\r\n").await.unwrap();
+                        break;
+                    } else {
+                        write.write_all(b"500 unknown\r\n").await.unwrap();
+                    }
+                }
+            });
+        });
+        address
+    }
+
+    fn client(port: u16) -> SmtpClient {
+        SmtpClient::new(
+            "mail.example.test",
+            None,
+            SmtpClientLimits {
+                port,
+                connect_timeout: Duration::from_secs(2),
+                io_timeout: Duration::from_secs(2),
+                ..SmtpClientLimits::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn resolver() -> MemoryResolver {
+        let mut resolver = MemoryResolver::new();
+        resolver
+            .insert(
+                "example.test",
+                RecordType::Mx,
+                vec![Record::Mx {
+                    preference: 10,
+                    exchange: "mx.example.test".into(),
+                }],
+            )
+            .unwrap();
+        resolver
+            .insert(
+                "mx.example.test",
+                RecordType::A,
+                vec![Record::A("127.0.0.1".parse().unwrap())],
+            )
+            .unwrap();
+        resolver
+    }
+
+    fn config() -> QueueServiceConfig {
+        QueueServiceConfig {
+            poll_interval: Duration::from_secs(1),
+            queue_policy: QueuePolicy::default(),
+            worker_limits: WorkerLimits::default(),
+            outbound_limits: OutboundLimits {
+                allow_local_targets: true,
+                ..OutboundLimits::default()
+            },
+            tls: TlsPolicy::None,
+            dsn: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn publishes_delivers_through_smtp_and_persists_the_outcome() {
+        let root = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        let job = QueueJob::new(
+            "job-1",
+            "sender@example.org",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            b"Subject: x\r\n\r\nbody\r\n".to_vec(),
+            0,
+            QueuePolicy::default(),
+        )
+        .unwrap();
+        spool.publish(&job).unwrap();
+        let server = spawn_smtp(&["alice@example.test"]);
+        let service =
+            QueueService::new(spool, Arc::new(resolver()), client(server.port()), config())
+                .unwrap();
+        let summary = service.run_once(0).await.unwrap();
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(summary.delivered, 1);
+        assert_eq!(summary.failed, 0);
+        // Delivered jobs are removed from the spool.
+        assert!(service.spool().load("job-1").is_err());
+
+        let summary = service.run_once(1).await.unwrap();
+        assert_eq!(summary.attempted, 0);
+        assert_eq!(summary.delivered, 0);
+    }
+
+    struct LocalDomain;
+    impl RecipientDirectory for LocalDomain {
+        fn route(&self, _address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
+            Err(crate::mx::LookupError)
+        }
+        fn is_local_domain(&self, domain: &str) -> Result<bool, crate::mx::LookupError> {
+            Ok(domain == "local.test")
+        }
+    }
+
+    fn delivered_files(root: &Path) -> usize {
+        let mut count = 0;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.parent().is_some_and(|p| p.ends_with("new")) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn local_route_delivers_to_maildir_and_never_resends_delivered_recipients() {
+        let root = tempfile::tempdir().unwrap();
+        let mail = root.path().join("mail");
+        std::fs::create_dir(&mail).unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        let mut job = QueueJob::new(
+            "job-local",
+            "sender@example.org",
+            vec![
+                RecipientState::new("bob@local.test").unwrap(),
+                RecipientState::new("alice@example.test").unwrap(),
+                RecipientState::new("done@example.test").unwrap(),
+            ],
+            b"Subject: x
+
+body
+"
+            .to_vec(),
+            0,
+            QueuePolicy::default(),
+        )
+        .unwrap();
+        // Delivered in an earlier attempt; the fake server would now reject it.
+        job.record_outcome(2, RecipientOutcome::Delivered, None)
+            .unwrap();
+        spool.publish(&job).unwrap();
+        let server = spawn_smtp(&["alice@example.test"]);
+        let local = LocalRoute {
+            directory: Arc::new(LocalDomain),
+            delivery: Arc::new(
+                LocalDelivery::open(mail.clone(), None, None, None, None, None).unwrap(),
+            ),
+        };
+        let service =
+            QueueService::new(spool, Arc::new(resolver()), client(server.port()), config())
+                .unwrap()
+                .with_local(local.clone());
+        let summary = service.run_once(0).await.unwrap();
+        assert_eq!((summary.attempted, summary.delivered), (1, 1));
+        assert!(service.spool().load("job-local").is_err());
+        assert_eq!(delivered_files(&mail), 1);
+
+        // Without outbound SMTP, remote recipients wait instead of failing.
+        let spool = QueueSpool::create(root.path().join("queue2")).unwrap();
+        let mut remote = job.clone();
+        remote.id = "job-remote".into();
+        remote.recipients.truncate(2);
+        remote.recipients[0].outcome = RecipientOutcome::Pending;
+        spool.publish(&remote).unwrap();
+        let service = QueueService::local_only(spool, config(), local).unwrap();
+        let summary = service.run_once(0).await.unwrap();
+        assert_eq!((summary.delivered, summary.deferred), (0, 1));
+        let saved = service.spool().load("job-remote").unwrap();
+        assert_eq!(saved.recipients[0].outcome, RecipientOutcome::Delivered);
+        assert_eq!(saved.recipients[1].outcome, RecipientOutcome::Deferred);
+        assert_eq!(delivered_files(&mail), 2);
+    }
+
+    #[tokio::test]
+    async fn environment_parsing_is_explicit_and_disabled_by_default() {
+        let root = tempfile::tempdir().unwrap();
+        let disabled =
+            QueueService::from_lookup(root.path(), "mail.example.test", |_| None).unwrap();
+        assert!(disabled.is_none());
+
+        let values = BTreeMap::from([
+            ("OUTBOUND_QUEUE_ENABLED", "true"),
+            ("OUTBOUND_DNS_SERVER", "127.0.0.1:5353"),
+            ("OUTBOUND_TLS", "none"),
+            ("OUTBOUND_POOL", "off"),
+            ("OUTBOUND_DSN", "off"),
+        ]);
+        let service = QueueService::from_lookup(root.path(), "mail.example.test", |key| {
+            values.get(key).map(|value| (*value).to_owned())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(service.config().tls, TlsPolicy::None);
+        assert!(service.config().dsn.is_none());
+        assert_eq!(service.idle_connections().await, 0);
+
+        for (field, value) in [
+            ("OUTBOUND_QUEUE_ENABLED", "yes"),
+            ("OUTBOUND_DNS_SERVER", "not-an-ip"),
+            ("OUTBOUND_TLS", "sometimes"),
+            ("OUTBOUND_MAX_JOBS", "0"),
+            ("OUTBOUND_POOL", "maybe"),
+            ("OUTBOUND_DSN", "perhaps"),
+        ] {
+            let mut values = values.clone();
+            values.insert(field, value);
+            assert!(
+                QueueService::from_lookup(root.path(), "mail.example.test", |key| {
+                    values.get(key).map(|value| (*value).to_owned())
+                })
+                .is_err(),
+                "{field}={value}"
+            );
+        }
+    }
+}

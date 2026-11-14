@@ -1,0 +1,506 @@
+//! Bounded operational checks for the `healthcheck` CLI.
+//!
+//! No vendor service is contacted. DNSBL zones are operator-supplied; the
+//! free-space threshold and per-user quota are operator-supplied. All
+//! filesystem walks are bounded and never follow symlinks.
+
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckStatus {
+    Ok,
+    Warning,
+    Critical,
+    Unknown,
+}
+
+impl CheckStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpsError {
+    Io,
+    Unsupported,
+    InvalidLimits,
+}
+
+impl std::fmt::Display for OpsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Io => "operation failed",
+            Self::Unsupported => "unsupported on this platform",
+            Self::InvalidLimits => "invalid usage limits",
+        })
+    }
+}
+
+impl std::error::Error for OpsError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Read filesystem capacity without `unsafe` (rustix statvfs on Unix).
+#[cfg(unix)]
+pub fn free_space(path: &Path) -> Result<FreeSpace, OpsError> {
+    let stat = rustix::fs::statvfs(path).map_err(|_| OpsError::Io)?;
+    let total = u128::from(stat.f_blocks).saturating_mul(u128::from(stat.f_frsize));
+    let available = u128::from(stat.f_bavail).saturating_mul(u128::from(stat.f_frsize));
+    Ok(FreeSpace {
+        total_bytes: u64::try_from(total).unwrap_or(u64::MAX),
+        available_bytes: u64::try_from(available).unwrap_or(u64::MAX),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn free_space(_path: &Path) -> Result<FreeSpace, OpsError> {
+    Err(OpsError::Unsupported)
+}
+
+pub fn evaluate_free_space(free: FreeSpace, minimum_available: u64) -> CheckStatus {
+    if free.total_bytes == 0 {
+        return CheckStatus::Unknown;
+    }
+    if free.available_bytes < minimum_available {
+        CheckStatus::Critical
+    } else if free.available_bytes < minimum_available.saturating_mul(2) {
+        CheckStatus::Warning
+    } else {
+        CheckStatus::Ok
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageLimits {
+    pub max_entries: u64,
+    pub max_depth: u32,
+}
+
+impl Default for UsageLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 100_000,
+            max_depth: 16,
+        }
+    }
+}
+
+impl UsageLimits {
+    pub fn validate(self) -> Result<(), OpsError> {
+        if !(1..=1_000_000).contains(&self.max_entries) || !(1..=64).contains(&self.max_depth) {
+            return Err(OpsError::InvalidLimits);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsageSummary {
+    pub bytes: u64,
+    pub files: u64,
+    pub entries: u64,
+    pub symlinks_skipped: u64,
+    pub truncated: bool,
+}
+
+/// Sum regular-file sizes under `root` with entry/depth bounds. Symlinks are
+/// skipped entirely and never followed.
+pub fn directory_usage(root: &Path, limits: UsageLimits) -> Result<UsageSummary, OpsError> {
+    limits.validate()?;
+    if !root.is_dir() {
+        return Err(OpsError::Io);
+    }
+    let mut summary = UsageSummary::default();
+    walk(root, limits, &mut summary, 0);
+    Ok(summary)
+}
+
+fn walk(path: &Path, limits: UsageLimits, summary: &mut UsageSummary, depth: u32) {
+    if summary.truncated {
+        return;
+    }
+    if depth >= limits.max_depth {
+        summary.truncated = true;
+        return;
+    }
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries {
+        if summary.entries >= limits.max_entries {
+            summary.truncated = true;
+            return;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        summary.entries = summary.entries.saturating_add(1);
+        if metadata.file_type().is_symlink() {
+            summary.symlinks_skipped = summary.symlinks_skipped.saturating_add(1);
+            continue;
+        }
+        if metadata.is_dir() {
+            walk(&path, limits, summary, depth.saturating_add(1));
+            continue;
+        }
+        if metadata.is_file() {
+            summary.files = summary.files.saturating_add(1);
+            summary.bytes = summary.bytes.saturating_add(metadata.len());
+        }
+    }
+}
+
+/// Quota classification: over 100% critical, at/over 90% warning.
+pub fn evaluate_quota(used_bytes: u64, limit_bytes: u64) -> CheckStatus {
+    if limit_bytes == 0 {
+        return CheckStatus::Unknown;
+    }
+    if used_bytes > limit_bytes {
+        CheckStatus::Critical
+    } else if used_bytes.saturating_mul(10) >= limit_bytes.saturating_mul(9) {
+        CheckStatus::Warning
+    } else {
+        CheckStatus::Ok
+    }
+}
+
+/// Return one usage record for every `mail/<domain>/<user>` directory.
+pub fn user_usages(
+    mail_root: &Path,
+    limits: UsageLimits,
+    max_users: u64,
+) -> Result<Vec<(PathBuf, UsageSummary)>, OpsError> {
+    limits.validate()?;
+    if !mail_root.is_dir() {
+        return Err(OpsError::Io);
+    }
+    let mut users = Vec::new();
+    let domains = std::fs::read_dir(mail_root).map_err(|_| OpsError::Io)?;
+    for domain in domains {
+        if users.len() as u64 >= max_users {
+            break;
+        }
+        let Ok(domain) = domain else { continue };
+        let domain_path = domain.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&domain_path) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&domain_path) else {
+            continue;
+        };
+        for user in children {
+            if users.len() as u64 >= max_users {
+                break;
+            }
+            let Ok(user) = user else { continue };
+            let user_path = user.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&user_path) else {
+                continue;
+            };
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(summary) = directory_usage(&user_path, limits) {
+                users.push((user_path, summary));
+            }
+        }
+    }
+    Ok(users)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsblResult {
+    Listed,
+    NotListed,
+    LookupError,
+}
+
+/// Build the reversed-octet query name used by DNSBLs.
+pub fn reverse_name(address: IpAddr) -> String {
+    match address {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            format!("{}.{}.{}.{}", octets[3], octets[2], octets[1], octets[0])
+        }
+        IpAddr::V6(v6) => v6
+            .octets()
+            .iter()
+            .rev()
+            .flat_map(|byte| {
+                let byte = *byte;
+                [format!("{:x}", byte & 0x0f), format!("{:x}", byte >> 4)]
+            })
+            .collect::<Vec<_>>()
+            .join("."),
+    }
+}
+
+/// Interpret DNSBL answer addresses. Any loopback address lists the client;
+/// the conventional 127.255.255.0/24 error range is an error. Non-loopback
+/// answers are rejected as untrusted.
+pub fn evaluate_dnsbl(addresses: &[IpAddr]) -> DnsblResult {
+    if addresses.is_empty() {
+        return DnsblResult::NotListed;
+    }
+    let mut listed = false;
+    for address in addresses {
+        let IpAddr::V4(v4) = address else {
+            return DnsblResult::LookupError;
+        };
+        let octets = v4.octets();
+        if octets[0] != 127 {
+            return DnsblResult::LookupError;
+        }
+        if octets[1] == 255 && octets[2] == 255 {
+            return DnsblResult::LookupError;
+        }
+        listed = true;
+    }
+    if listed {
+        DnsblResult::Listed
+    } else {
+        DnsblResult::NotListed
+    }
+}
+
+/// Query each operator-supplied zone via the system resolver. The caller owns
+/// the total time budget; one lookup failure is reported, not hidden.
+pub async fn check_dnsbl(
+    address: IpAddr,
+    zones: &[String],
+    timeout: Duration,
+) -> Vec<(String, DnsblResult)> {
+    let reversed = reverse_name(address);
+    let mut results = Vec::with_capacity(zones.len());
+    for zone in zones {
+        let host = format!("{reversed}.{zone}");
+        let lookup =
+            tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), 0))).await;
+        let result = match lookup {
+            Ok(Ok(addresses)) => {
+                let addresses: Vec<IpAddr> = addresses.map(|socket| socket.ip()).collect();
+                evaluate_dnsbl(&addresses)
+            }
+            _ => DnsblResult::LookupError,
+        };
+        results.push((zone.clone(), result));
+    }
+    results
+}
+
+/// `rmail healthcheck dnsbl`. Requires DNSBL_CHECK_IP and DNSBL_ZONES.
+pub async fn healthcheck_dnsbl() -> Result<(), String> {
+    let address: IpAddr = std::env::var("DNSBL_CHECK_IP")
+        .map_err(|_| "DNSBL_CHECK_IP is required")?
+        .parse()
+        .map_err(|_| "DNSBL_CHECK_IP must be an IP address")?;
+    let zones: Vec<String> = std::env::var("DNSBL_ZONES")
+        .map_err(|_| "DNSBL_ZONES is required (comma-separated, no vendor default)")?
+        .split(',')
+        .map(str::trim)
+        .filter(|zone| !zone.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if zones.is_empty() {
+        return Err("DNSBL_ZONES must contain at least one zone".into());
+    }
+    let results = check_dnsbl(address, &zones, Duration::from_secs(5)).await;
+    let mut failed = false;
+    for (zone, result) in results {
+        println!("dnsbl {zone}: {:?}", result);
+        if result != DnsblResult::NotListed {
+            failed = true;
+        }
+    }
+    if failed {
+        Err("DNSBL check reported listed or failed zones".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// `rmail healthcheck disk`. Uses RMAIL_DATA_DIR and MIN_FREE_BYTES.
+pub fn healthcheck_disk() -> Result<(), String> {
+    let root = std::env::var("RMAIL_DATA_DIR").unwrap_or_else(|_| "/data".into());
+    let minimum: u64 = std::env::var("MIN_FREE_BYTES")
+        .unwrap_or_else(|_| (1024_u64 * 1024 * 1024).to_string())
+        .parse()
+        .map_err(|_| "MIN_FREE_BYTES must be an integer")?;
+    let free = free_space(Path::new(&root)).map_err(|error| error.to_string())?;
+    let status = evaluate_free_space(free, minimum);
+    println!(
+        "disk {root}: total={} available={} minimum={} status={}",
+        free.total_bytes,
+        free.available_bytes,
+        minimum,
+        status.as_str()
+    );
+    if status == CheckStatus::Critical {
+        Err("free space below the configured minimum".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// `rmail healthcheck quota`. Scans mail/<domain>/<user> against
+/// USER_QUOTA_BYTES; a missing quota is an explicit error, not a default.
+pub fn healthcheck_quota() -> Result<(), String> {
+    let root = std::env::var("RMAIL_DATA_DIR").unwrap_or_else(|_| "/data".into());
+    let quota: u64 = std::env::var("USER_QUOTA_BYTES")
+        .map_err(|_| "USER_QUOTA_BYTES is required")?
+        .parse()
+        .map_err(|_| "USER_QUOTA_BYTES must be an integer")?;
+    if quota == 0 {
+        return Err("USER_QUOTA_BYTES must be positive".into());
+    }
+    let mail_root = Path::new(&root).join("mail");
+    let users = user_usages(&mail_root, UsageLimits::default(), 10_000)
+        .map_err(|error| error.to_string())?;
+    let mut worst = CheckStatus::Ok;
+    for (path, usage) in &users {
+        let status = evaluate_quota(usage.bytes, quota);
+        if status == CheckStatus::Critical {
+            println!("quota {}: {} bytes over limit", path.display(), usage.bytes);
+            worst = CheckStatus::Critical;
+        } else if status == CheckStatus::Warning && worst == CheckStatus::Ok {
+            worst = CheckStatus::Warning;
+        }
+    }
+    println!(
+        "quota {mail_root:?}: users={} limit={} status={}",
+        users.len(),
+        quota,
+        worst.as_str()
+    );
+    if worst == CheckStatus::Critical {
+        Err("one or more users exceed their quota".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_space_and_thresholds_are_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let free = free_space(temp.path()).unwrap();
+        assert!(free.total_bytes > 0);
+        assert!(free.available_bytes <= free.total_bytes);
+        assert_eq!(
+            evaluate_free_space(
+                FreeSpace {
+                    total_bytes: 0,
+                    available_bytes: 0
+                },
+                1
+            ),
+            CheckStatus::Unknown
+        );
+        assert_eq!(
+            evaluate_free_space(
+                FreeSpace {
+                    total_bytes: 100,
+                    available_bytes: 0
+                },
+                1
+            ),
+            CheckStatus::Critical
+        );
+        assert_eq!(
+            evaluate_free_space(
+                FreeSpace {
+                    total_bytes: 100,
+                    available_bytes: 10
+                },
+                10
+            ),
+            CheckStatus::Warning
+        );
+        assert_eq!(
+            evaluate_free_space(
+                FreeSpace {
+                    total_bytes: 100,
+                    available_bytes: 30
+                },
+                10
+            ),
+            CheckStatus::Ok
+        );
+    }
+
+    #[test]
+    fn usage_walk_sums_regular_files_and_skips_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), vec![0u8; 10]).unwrap();
+        std::fs::create_dir(temp.path().join("nested")).unwrap();
+        std::fs::write(temp.path().join("nested").join("b"), vec![0u8; 20]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path().join("a"), temp.path().join("link")).unwrap();
+        let usage = directory_usage(temp.path(), UsageLimits::default()).unwrap();
+        assert_eq!(usage.bytes, 30);
+        assert_eq!(usage.files, 2);
+        assert!(!usage.truncated);
+        #[cfg(unix)]
+        assert_eq!(usage.symlinks_skipped, 1);
+    }
+
+    #[test]
+    fn quota_thresholds_are_explicit() {
+        assert_eq!(evaluate_quota(0, 0), CheckStatus::Unknown);
+        assert_eq!(evaluate_quota(50, 100), CheckStatus::Ok);
+        assert_eq!(evaluate_quota(90, 100), CheckStatus::Warning);
+        assert_eq!(evaluate_quota(101, 100), CheckStatus::Critical);
+    }
+
+    #[test]
+    fn dnsbl_names_and_answers_are_interpreted_strictly() {
+        assert_eq!(reverse_name("192.0.2.1".parse().unwrap()), "1.2.0.192");
+        assert_eq!(
+            evaluate_dnsbl(&["127.0.0.2".parse().unwrap()]),
+            DnsblResult::Listed
+        );
+        assert_eq!(
+            evaluate_dnsbl(&["127.255.255.254".parse().unwrap()]),
+            DnsblResult::LookupError
+        );
+        assert_eq!(evaluate_dnsbl(&[]), DnsblResult::NotListed);
+        assert_eq!(
+            evaluate_dnsbl(&["192.0.2.1".parse().unwrap()]),
+            DnsblResult::LookupError
+        );
+    }
+
+    #[test]
+    fn user_usages_cover_domain_user_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let user = temp.path().join("example.test").join("alice");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("message"), vec![0u8; 7]).unwrap();
+        let users = user_usages(temp.path(), UsageLimits::default(), 10).unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1.bytes, 7);
+    }
+}

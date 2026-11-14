@@ -1,22 +1,28 @@
-# Local, synthetic test data only. Never mount the the legacy server production volume.
-name: mailtron-lab
+# Local, synthetic test data only. Never mount a production mail volume.
+name: rmail-lab
 
 services:
-  mailtron:
-    image: mailtron:lab
+  rmail:
+    image: rmail:lab
     build:
       context: .
       dockerfile: Dockerfile
     command: ["serve"]
     environment:
       # Use a generated hex password: URI reserved characters need percent encoding.
-      DATABASE_URL: "postgresql://mailtron_app:${MAILTRON_LAB_APP_PASSWORD:?Set a new URL-safe lab-only app password}@postgres:5432/mailtron"
+      DATABASE_URL: "postgresql://rmail_app:${RMAIL_LAB_APP_PASSWORD:?Set a new URL-safe lab-only app password}@postgres:5432/rmail"
       HTTP_BIND: "0.0.0.0:8080"
+      RSPAMD_HOST: rspamd
+      CLAMAV_HOST: clamav
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      rspamd:
+        condition: service_started
+      clamav:
+        condition: service_healthy
     networks: [lab]
     read_only: true
     cap_drop: [ALL]
@@ -24,16 +30,16 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
     volumes:
-      - mailtron-data:/data
+      - rmail-data:/data
     pids_limit: 128
     stop_grace_period: 30s
     restart: "no"
 
   migrate:
-    image: mailtron:lab
+    image: rmail:lab
     command: ["migrate"]
     environment:
-      MIGRATION_DATABASE_URL: "postgresql://mailtron_migrator:${MAILTRON_LAB_MIGRATOR_PASSWORD:?Set a new URL-safe lab-only migrator password}@postgres:5432/mailtron"
+      MIGRATION_DATABASE_URL: "postgresql://rmail_migrator:${RMAIL_LAB_MIGRATOR_PASSWORD:?Set a new URL-safe lab-only migrator password}@postgres:5432/rmail"
     depends_on:
       postgres:
         condition: service_healthy
@@ -52,15 +58,15 @@ services:
   postgres:
     image: postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
     environment:
-      POSTGRES_DB: mailtron
-      POSTGRES_USER: mailtron_bootstrap
-      POSTGRES_PASSWORD: "${MAILTRON_LAB_DB_PASSWORD:?Set a new URL-safe lab-only database password}"
-      MAILTRON_LAB_MIGRATOR_PASSWORD: "${MAILTRON_LAB_MIGRATOR_PASSWORD:?Set a new URL-safe lab-only migrator password}"
-      MAILTRON_LAB_APP_PASSWORD: "${MAILTRON_LAB_APP_PASSWORD:?Set a new URL-safe lab-only app password}"
-      MAILTRON_LAB_DOVECOT_PASSWORD: "${MAILTRON_LAB_DOVECOT_PASSWORD:?Set a new URL-safe lab-only Dovecot password}"
+      POSTGRES_DB: rmail
+      POSTGRES_USER: rmail_bootstrap
+      POSTGRES_PASSWORD: "${RMAIL_LAB_DB_PASSWORD:?Set a new URL-safe lab-only database password}"
+      RMAIL_LAB_MIGRATOR_PASSWORD: "${RMAIL_LAB_MIGRATOR_PASSWORD:?Set a new URL-safe lab-only migrator password}"
+      RMAIL_LAB_APP_PASSWORD: "${RMAIL_LAB_APP_PASSWORD:?Set a new URL-safe lab-only app password}"
+      RMAIL_LAB_DOVECOT_PASSWORD: "${RMAIL_LAB_DOVECOT_PASSWORD:?Set a new URL-safe lab-only Dovecot password}"
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U mailtron_bootstrap -d mailtron"]
+      test: ["CMD-SHELL", "pg_isready -U rmail_bootstrap -d rmail"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -71,13 +77,63 @@ services:
       - postgres-data:/var/lib/postgresql
       - type: bind
         source: ./lab/postgres-init.sh
-        target: /docker-entrypoint-initdb.d/10-mailtron-roles.sh
+        target: /docker-entrypoint-initdb.d/10-rmail-roles.sh
         read_only: true
         bind:
           create_host_path: false
     security_opt: ["no-new-privileges:true"]
     shm_size: 128mb
     stop_grace_period: 30s
+    restart: "no"
+
+  # Spam scoring (scan :11333, controller/learning :11334) with Bayes in Redis.
+  # The lab network is internal, so DNS blocklists and URL lists cannot
+  # resolve here; the integration test proves the wiring, not real filtering.
+  rspamd:
+    image: rspamd/rspamd:3.13@sha256:f20e9228ea498c258afb61d7260f6e0a5f7c7068c676daee0d6572267ce2d96c
+    depends_on:
+      redis:
+        condition: service_started
+    networks: [lab]
+    volumes:
+      - type: bind
+        source: ./lab/rspamd/local.d
+        target: /etc/rspamd/local.d
+        read_only: true
+        bind:
+          create_host_path: false
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 10s
+    restart: "no"
+
+  redis:
+    image: redis:8-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks: [lab]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /data:rw,noexec,nosuid,size=64m
+    stop_grace_period: 10s
+    restart: "no"
+
+  # Virus scanning (INSTREAM :3310). The image ships a signature database, so
+  # it scans offline; freshclam cannot update on the internal network.
+  clamav:
+    image: clamav/clamav:1.4@sha256:cbc30de94b6e9b33ac14136ff45306cee02a1f9ae522394a3cc5b9215d1affe9
+    environment:
+      CLAMAV_NO_FRESHCLAMD: "true"
+      CLAMAV_NO_MILTERD: "true"
+    networks: [lab]
+    healthcheck:
+      test: ["CMD-SHELL", "clamdcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 10s
     restart: "no"
 
   # Lab tooling only: Docker 29 does not publish ports on internal networks.
@@ -88,10 +144,10 @@ services:
     entrypoint: ["nginx"]
     command: ["-g", "daemon off;"]
     depends_on:
-      mailtron:
+      rmail:
         condition: service_healthy
     ports:
-      - "127.0.0.1:${MAILTRON_LAB_HTTP_PORT:-18080}:8080"
+      - "127.0.0.1:${RMAIL_LAB_HTTP_PORT:-18080}:8080"
     networks:
       front:
         ipv4_address: 10.253.249.2
@@ -120,7 +176,7 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: "${MAILTRON_LAB_SUBNET:-10.253.248.0/24}"
+        - subnet: "${RMAIL_LAB_SUBNET:-10.253.248.0/24}"
   front:
     driver: bridge
     ipam:
@@ -128,5 +184,5 @@ networks:
         - subnet: 10.253.249.0/24
 
 volumes:
-  mailtron-data:
+  rmail-data:
   postgres-data:

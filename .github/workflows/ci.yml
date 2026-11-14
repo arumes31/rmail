@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: fmt, clippy, tests (x64)
+    runs-on: [self-hosted, docker-x64]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        # Fixtures expect the container default umask; runner users have 002.
+        run: umask 022 && cargo test --workspace --locked --no-fail-fast
+
+  postgres:
+    name: PostgreSQL contracts (x64)
+    # After the check job: running both at once on one host starves the database.
+    needs: check
+    runs-on: [self-hosted, docker-x64]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Contract tests, fresh database per test
+        run: umask 022 && sh scripts/test-pg-contracts.sh
+
+  arm64:
+    name: build and unit tests (arm64)
+    runs-on: [self-hosted, docker-arm64]
+    timeout-minutes: 240
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release build
+        run: cargo build --workspace --locked --release
+      - name: Library tests
+        run: umask 022 && cargo test --workspace --locked --lib

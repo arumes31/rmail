@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Rmail admin center</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230072c6'/%3E%3Cpath d='M3 5h10v6H3z' fill='white'/%3E%3Cpath d='M3 5l5 4 5-4' fill='none' stroke='%230072c6'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/assets/base.css" />
+    <link rel="stylesheet" href="/assets/icons.css" />
+    <link rel="stylesheet" href="/assets/adm.css" />
+  </head>
+  <body class="adm">
+    <div class="adm-app">
+      <header class="adm-topbar" role="banner">
+        <div class="adm-topbar__left">
+          <span class="adm-topbar__product">Rmail admin center</span>
+          <span class="adm-topbar__tenant" id="adm-tenant"></span>
+        </div>
+        <div class="adm-topbar__right">
+          <button class="adm-topbar__button" type="button" aria-label="Notifications" title="Notifications" data-action="notifications">
+            <span class="icon icon--Ringer" aria-hidden="true"></span>
+            <span class="adm-topbar__badge" id="adm-alert-badge" hidden></span>
+          </button>
+          <button class="adm-topbar__button" type="button" aria-label="Help" title="Help" data-action="help">
+            <span class="icon icon--Help" aria-hidden="true"></span>
+          </button>
+          <button class="adm-topbar__button" type="button" aria-label="Settings" title="Settings" data-action="settings">
+            <span class="icon icon--Settings" aria-hidden="true"></span>
+          </button>
+          <button class="adm-me" type="button" data-action="me" aria-label="Account">
+            <span class="mt-avatar" id="adm-me-avatar"></span>
+            <span class="adm-me__name" id="adm-me-name"></span>
+            <span class="icon icon--ChevronDownSmall" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
+
+      <div class="adm-titlebar">
+        <h1 id="adm-title">dashboard</h1>
+        <div class="adm-titlebar__org" id="adm-title-org"></div>
+      </div>
+
+      <div class="adm-body">
+        <nav class="adm-prinav" id="adm-prinav" aria-label="Admin sections"></nav>
+
+        <div class="adm-content">
+          <nav class="adm-secnav" id="adm-secnav" aria-label="Section pages"></nav>
+          <main class="adm-main" id="adm-main" tabindex="-1"></main>
+        </div>
+      </div>
+
+      <footer class="adm-footer">
+        <span id="adm-footer-product">Rmail admin center</span>
+        <span class="adm-footer__sep" aria-hidden="true">|</span>
+        <span id="adm-footer-org"></span>
+        <span class="adm-footer__spacer"></span>
+        <a href="/web/" class="adm-footer__link">Open mail</a>
+        <span class="adm-footer__sep" aria-hidden="true">|</span>
+        <span id="adm-footer-version"></span>
+      </footer>
+    </div>
+
+    <div class="mt-signedout adm-login" id="adm-login" hidden>
+      <form class="mt-signedout__panel adm-login__panel" id="adm-login-form" novalidate>
+        <span class="icon icon--Lock" aria-hidden="true"></span>
+        <h1>Rmail admin center</h1>
+        <p>Sign in with an administrator account.</p>
+        <div id="adm-login-account">
+          <label class="adm-login__label" for="adm-login-username">Admin user</label>
+          <input class="mt-input" id="adm-login-username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" />
+          <label class="adm-login__label" for="adm-login-password">Password</label>
+          <input class="mt-input" id="adm-login-password" type="password" autocomplete="current-password" />
+        </div>
+        <div id="adm-login-code-box" hidden>
+          <label class="adm-login__label" for="adm-login-code">Authenticator code</label>
+          <input class="mt-input" id="adm-login-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" />
+        </div>
+        <div class="adm-login__error" id="adm-login-error" role="alert"></div>
+        <button class="mt-btn mt-btn--primary adm-login__submit" id="adm-login-submit" type="submit">Sign in</button>
+      </form>
+    </div>
+    <div id="adm-dialog-host"></div>
+    <div class="mt-toast-host" id="adm-toast-host" aria-live="polite"></div>
+
+    <script src="/assets/adm.js" defer></script>
+  </body>
+</html>

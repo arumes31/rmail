@@ -1,0 +1,859 @@
+//! Bounded outbound MX target planning.
+//!
+//! Resolves recipient domains through an injected [`DnsResolver`], orders MX
+//! targets by preference, gathers IPv4/IPv6 addresses, falls back to the
+//! implicit MX (the domain itself) when no MX exists, and records per-domain
+//! failures instead of failing the whole job. [`apply_attempts`] turns caller
+//! delivery attempts plus plan failures into per-recipient queue outcomes.
+//!
+//! No TCP connection, SMTP dialogue or TLS handshake happens here; a real
+//! outbound client consumes the plan and reports attempts.
+
+use std::net::IpAddr;
+
+use crate::dns::{DnsError, DnsResolver, MxRecord};
+use crate::queue_spool::{QueueJob, RecipientOutcome};
+
+pub const MAX_DOMAINS: usize = 4_096;
+pub const MAX_TARGETS_PER_DOMAIN: usize = 64;
+pub const MAX_ADDRESSES_PER_TARGET: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboundLimits {
+    pub max_domains: usize,
+    pub max_targets_per_domain: usize,
+    pub max_addresses_per_target: usize,
+    /// Keep loopback/unspecified/link-local target addresses. Off in
+    /// production (RFC 5321 §5.1 loop detection); test harnesses with fake
+    /// servers on 127.0.0.1 turn it on.
+    pub allow_local_targets: bool,
+}
+
+impl Default for OutboundLimits {
+    fn default() -> Self {
+        Self {
+            max_domains: 256,
+            max_targets_per_domain: 16,
+            max_addresses_per_target: 4,
+            allow_local_targets: false,
+        }
+    }
+}
+
+impl OutboundLimits {
+    pub fn validate(self) -> Result<(), OutboundError> {
+        if !(1..=MAX_DOMAINS).contains(&self.max_domains)
+            || !(1..=MAX_TARGETS_PER_DOMAIN).contains(&self.max_targets_per_domain)
+            || !(1..=MAX_ADDRESSES_PER_TARGET).contains(&self.max_addresses_per_target)
+        {
+            return Err(OutboundError::InvalidLimits);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsPolicy {
+    /// Plaintext only; never start TLS.
+    None,
+    /// Use STARTTLS when advertised, but do not require it.
+    Opportunistic,
+    /// Refuse delivery unless TLS is established.
+    Required,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomainFailure {
+    /// DNS lookup failed (temporary).
+    Resolver,
+    /// The domain publishes a null MX (RFC 7505).
+    NullMx,
+    /// MX/implicit hosts exist but none has an address.
+    NoTargets,
+    /// The recipient domain does not exist (NXDOMAIN; permanent).
+    NxDomain,
+    /// Every target address points back to this host (loopback, unspecified
+    /// or link-local); permanent per RFC 5321 §5.1.
+    LoopsBack,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundTarget {
+    pub host: String,
+    pub preference: u16,
+    /// True when the target came from the implicit MX fallback.
+    pub implicit: bool,
+    /// IPv4 addresses first, then IPv6, each unique and bounded.
+    pub addresses: Vec<IpAddr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainPlan {
+    pub domain: String,
+    pub targets: Vec<OutboundTarget>,
+    pub failure: Option<DomainFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryPlan {
+    pub tls: TlsPolicy,
+    pub domains: Vec<DomainPlan>,
+}
+
+impl DeliveryPlan {
+    pub fn domain(&self, domain: &str) -> Option<&DomainPlan> {
+        self.domains
+            .iter()
+            .find(|plan| plan.domain.eq_ignore_ascii_case(domain))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboundError {
+    InvalidLimits,
+    InvalidAddress,
+    TooManyDomains,
+}
+
+impl std::fmt::Display for OutboundError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidLimits => "invalid outbound limits",
+            Self::InvalidAddress => "invalid outbound recipient address",
+            Self::TooManyDomains => "too many outbound recipient domains",
+        })
+    }
+}
+
+impl std::error::Error for OutboundError {}
+
+/// Build the ordered target plan for every unique recipient domain.
+pub async fn plan_deliveries(
+    job: &QueueJob,
+    resolver: &dyn DnsResolver,
+    limits: OutboundLimits,
+    tls: TlsPolicy,
+) -> Result<DeliveryPlan, OutboundError> {
+    limits.validate()?;
+    let mut domains: Vec<String> = Vec::new();
+    for recipient in &job.recipients {
+        let domain = recipient
+            .address
+            .rsplit_once('@')
+            .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty())
+            .ok_or(OutboundError::InvalidAddress)?;
+        if !domains.iter().any(|known| known == &domain) {
+            if domains.len() >= limits.max_domains {
+                return Err(OutboundError::TooManyDomains);
+            }
+            domains.push(domain);
+        }
+    }
+    let mut planned = Vec::with_capacity(domains.len());
+    for domain in domains {
+        planned.push(plan_domain(&domain, resolver, limits).await);
+    }
+    Ok(DeliveryPlan {
+        tls,
+        domains: planned,
+    })
+}
+
+async fn plan_domain(
+    domain: &str,
+    resolver: &dyn DnsResolver,
+    limits: OutboundLimits,
+) -> DomainPlan {
+    match resolver.mx(domain).await {
+        Ok(records) if !records.is_empty() => {
+            if records.iter().any(|record| record.exchange.trim() == ".") {
+                return DomainPlan {
+                    domain: domain.to_owned(),
+                    targets: Vec::new(),
+                    failure: Some(DomainFailure::NullMx),
+                };
+            }
+            let (targets, looped) = mx_targets(records, resolver, limits).await;
+            DomainPlan {
+                domain: domain.to_owned(),
+                failure: empty_failure(targets.is_empty(), looped),
+                targets,
+            }
+        }
+        Ok(_) | Err(DnsError::NoData) => implicit_target(domain, resolver, limits).await,
+        // A name that can never resolve bounces now instead of after 5 days.
+        Err(DnsError::NxDomain | DnsError::InvalidName) => DomainPlan {
+            domain: domain.to_owned(),
+            targets: Vec::new(),
+            failure: Some(DomainFailure::NxDomain),
+        },
+        Err(_) => DomainPlan {
+            domain: domain.to_owned(),
+            targets: Vec::new(),
+            failure: Some(DomainFailure::Resolver),
+        },
+    }
+}
+
+async fn mx_targets(
+    mut records: Vec<MxRecord>,
+    resolver: &dyn DnsResolver,
+    limits: OutboundLimits,
+) -> (Vec<OutboundTarget>, bool) {
+    records.sort_by_key(|record| record.preference);
+    let mut targets: Vec<OutboundTarget> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut looped = false;
+    for record in records {
+        if targets.len() >= limits.max_targets_per_domain {
+            break;
+        }
+        let host = record
+            .exchange
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host.is_empty() || host == "." || seen.iter().any(|known| known == &host) {
+            continue;
+        }
+        seen.push(host.clone());
+        let (addresses, local) = resolve_addresses(resolver, &host, limits).await;
+        looped |= local;
+        if addresses.is_empty() {
+            continue;
+        }
+        targets.push(OutboundTarget {
+            host,
+            preference: record.preference,
+            implicit: false,
+            addresses,
+        });
+    }
+    (targets, looped)
+}
+
+fn empty_failure(empty: bool, looped: bool) -> Option<DomainFailure> {
+    match (empty, looped) {
+        (false, _) => None,
+        (true, true) => Some(DomainFailure::LoopsBack),
+        (true, false) => Some(DomainFailure::NoTargets),
+    }
+}
+
+async fn implicit_target(
+    domain: &str,
+    resolver: &dyn DnsResolver,
+    limits: OutboundLimits,
+) -> DomainPlan {
+    let (addresses, looped) = resolve_addresses(resolver, domain, limits).await;
+    DomainPlan {
+        domain: domain.to_owned(),
+        failure: empty_failure(addresses.is_empty(), looped),
+        targets: if addresses.is_empty() {
+            Vec::new()
+        } else {
+            vec![OutboundTarget {
+                host: domain.to_owned(),
+                preference: 0,
+                implicit: true,
+                addresses,
+            }]
+        },
+    }
+}
+
+/// Resolve A then AAAA. Returns the bounded usable addresses and whether any
+/// address was dropped because it points back to this host.
+/// Plan for a relay route ("smarthost"): the relay host replaces the
+/// domain's MX targets. An IP literal is used as given; an unresolvable relay
+/// leaves no targets, so delivery defers instead of failing.
+pub async fn relay_plan(
+    domain: &str,
+    relay_host: &str,
+    resolver: &dyn DnsResolver,
+    limits: OutboundLimits,
+) -> DomainPlan {
+    let host = relay_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let addresses = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => resolve_addresses(resolver, &host, limits).await.0,
+    };
+    DomainPlan {
+        domain: domain.to_owned(),
+        targets: if addresses.is_empty() {
+            Vec::new()
+        } else {
+            vec![OutboundTarget {
+                host,
+                preference: 0,
+                implicit: false,
+                addresses,
+            }]
+        },
+        failure: None,
+    }
+}
+
+async fn resolve_addresses(
+    resolver: &dyn DnsResolver,
+    host: &str,
+    limits: OutboundLimits,
+) -> (Vec<IpAddr>, bool) {
+    let mut found = Vec::new();
+    if let Ok(records) = resolver.a(host).await {
+        found.extend(records.into_iter().map(IpAddr::V4));
+    }
+    if let Ok(records) = resolver.aaaa(host).await {
+        found.extend(records.into_iter().map(IpAddr::V6));
+    }
+    let mut addresses = Vec::new();
+    let mut looped = false;
+    for address in found {
+        if !limits.allow_local_targets && is_local_address(address) {
+            looped = true;
+        } else if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    addresses.truncate(limits.max_addresses_per_target);
+    (addresses, looped)
+}
+
+/// Addresses that can only reach this host (or its link): delivering there
+/// would loop. shortcut: this host's own public IPs are not known here; the
+/// SMTP client additionally refuses an MX naming its own EHLO host.
+fn is_local_address(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    Delivered,
+    Temporary(String),
+    Permanent(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainAttempt {
+    pub domain: String,
+    pub outcome: AttemptOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipientStatus {
+    pub address: String,
+    pub outcome: RecipientOutcome,
+    pub status: Option<String>,
+}
+
+/// Combine delivery attempts with plan failures into one result per recipient.
+/// Attempts are matched case-insensitively by domain; missing attempts fall
+/// back to the domain failure (or a temporary status when none is known).
+pub fn apply_attempts(
+    job: &QueueJob,
+    plan: &DeliveryPlan,
+    attempts: &[DomainAttempt],
+) -> Vec<RecipientStatus> {
+    job.recipients
+        .iter()
+        .map(|recipient| {
+            let domain = recipient
+                .address
+                .rsplit_once('@')
+                .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())
+                .unwrap_or_default();
+            let attempt = attempts
+                .iter()
+                .find(|attempt| attempt.domain.eq_ignore_ascii_case(&domain));
+            let (outcome, status) = match attempt {
+                Some(attempt) => match &attempt.outcome {
+                    AttemptOutcome::Delivered => {
+                        (RecipientOutcome::Delivered, Some("2.0.0 ok".to_owned()))
+                    }
+                    AttemptOutcome::Temporary(status) => (
+                        RecipientOutcome::Deferred,
+                        Some(sanitize_status(status, "4.4.1 delivery deferred")),
+                    ),
+                    AttemptOutcome::Permanent(status) => (
+                        RecipientOutcome::Failed,
+                        Some(sanitize_status(status, "5.0.0 delivery failed")),
+                    ),
+                },
+                None => match plan.domain(&domain).and_then(|plan| plan.failure) {
+                    Some(DomainFailure::NullMx) => {
+                        (RecipientOutcome::Failed, Some("5.1.10 null MX".to_owned()))
+                    }
+                    Some(DomainFailure::NxDomain) => (
+                        RecipientOutcome::Failed,
+                        Some("5.1.2 recipient domain does not exist".to_owned()),
+                    ),
+                    Some(DomainFailure::LoopsBack) => (
+                        RecipientOutcome::Failed,
+                        Some("5.4.6 MX loops back to this host".to_owned()),
+                    ),
+                    Some(DomainFailure::NoTargets) => (
+                        RecipientOutcome::Deferred,
+                        Some("4.4.1 no reachable MX".to_owned()),
+                    ),
+                    Some(DomainFailure::Resolver) => (
+                        RecipientOutcome::Deferred,
+                        Some("4.4.1 DNS lookup failed".to_owned()),
+                    ),
+                    None => (
+                        RecipientOutcome::Deferred,
+                        Some("4.4.1 delivery not attempted".to_owned()),
+                    ),
+                },
+            };
+            RecipientStatus {
+                address: recipient.address.clone(),
+                outcome,
+                status,
+            }
+        })
+        .collect()
+}
+
+fn sanitize_status(value: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for character in value.chars() {
+        if out.len() >= 128 {
+            break;
+        }
+        let character = if character.is_ascii_graphic() || character == ' ' {
+            character
+        } else {
+            ' '
+        };
+        out.push(character);
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        fallback.to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{Answer, DnsError, DnsFuture, Record, RecordType};
+    use crate::queue_spool::{QueuePolicy, RecipientState};
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[derive(Default)]
+    struct FakeResolver {
+        answers: BTreeMap<(String, RecordType), Answer>,
+        failures: BTreeMap<(String, RecordType), DnsError>,
+    }
+
+    impl FakeResolver {
+        fn mx(mut self, domain: &str, records: &[(u16, &str)]) -> Self {
+            self.answers.insert(
+                (domain.to_owned(), RecordType::Mx),
+                Answer {
+                    records: records
+                        .iter()
+                        .map(|(preference, exchange)| Record::Mx {
+                            preference: *preference,
+                            exchange: (*exchange).to_owned(),
+                        })
+                        .collect(),
+                    authoritative: true,
+                    truncated: false,
+                },
+            );
+            self
+        }
+
+        fn a(mut self, host: &str, addresses: &[&str]) -> Self {
+            self.answers.insert(
+                (host.to_owned(), RecordType::A),
+                Answer {
+                    records: addresses
+                        .iter()
+                        .map(|address| Record::A(address.parse().unwrap()))
+                        .collect(),
+                    authoritative: true,
+                    truncated: false,
+                },
+            );
+            self
+        }
+
+        fn aaaa(mut self, host: &str, addresses: &[&str]) -> Self {
+            self.answers.insert(
+                (host.to_owned(), RecordType::Aaaa),
+                Answer {
+                    records: addresses
+                        .iter()
+                        .map(|address| Record::Aaaa(address.parse().unwrap()))
+                        .collect(),
+                    authoritative: true,
+                    truncated: false,
+                },
+            );
+            self
+        }
+
+        fn fail(mut self, host: &str, record_type: RecordType, error: DnsError) -> Self {
+            self.failures.insert((host.to_owned(), record_type), error);
+            self
+        }
+    }
+
+    impl DnsResolver for FakeResolver {
+        fn query<'a>(&'a self, name: &'a str, record_type: RecordType) -> DnsFuture<'a, Answer> {
+            Box::pin(async move {
+                let key = (name.trim_end_matches('.').to_ascii_lowercase(), record_type);
+                if let Some(error) = self.failures.get(&key) {
+                    return Err(*error);
+                }
+                match self.answers.get(&key) {
+                    Some(answer) => Ok(answer.clone()),
+                    None => Err(DnsError::NoData),
+                }
+            })
+        }
+    }
+
+    fn policy() -> QueuePolicy {
+        QueuePolicy::default()
+    }
+
+    fn make_job(recipients: &[&str]) -> QueueJob {
+        QueueJob::new(
+            "job",
+            "sender@example.org",
+            recipients
+                .iter()
+                .map(|address| RecipientState::new(*address).unwrap())
+                .collect(),
+            b"Subject: x\r\n\r\nbody\r\n".to_vec(),
+            0,
+            policy(),
+        )
+        .unwrap()
+    }
+
+    fn limits() -> OutboundLimits {
+        OutboundLimits {
+            max_domains: 8,
+            max_targets_per_domain: 4,
+            max_addresses_per_target: 4,
+            allow_local_targets: false,
+        }
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn mx_preference_and_ip_family_order_are_respected() {
+        let resolver = FakeResolver::default()
+            .mx(
+                "example.test",
+                &[(20, "mx2.example.test"), (10, "mx1.example.test")],
+            )
+            .a("mx1.example.test", &["192.0.2.1"])
+            .aaaa("mx1.example.test", &["2001:db8::1"])
+            .a("mx2.example.test", &["192.0.2.2"]);
+        let plan = block_on(plan_deliveries(
+            &make_job(&["alice@example.test", "bob@Example.TEST."]),
+            &resolver,
+            limits(),
+            TlsPolicy::Required,
+        ))
+        .unwrap();
+        assert_eq!(plan.tls, TlsPolicy::Required);
+        assert_eq!(plan.domains.len(), 1);
+        let domain = &plan.domains[0];
+        assert_eq!(domain.domain, "example.test");
+        assert!(domain.failure.is_none());
+        assert_eq!(domain.targets.len(), 2);
+        assert_eq!(domain.targets[0].host, "mx1.example.test");
+        assert_eq!(domain.targets[0].preference, 10);
+        assert_eq!(
+            domain.targets[0].addresses,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
+            ]
+        );
+        assert_eq!(domain.targets[1].host, "mx2.example.test");
+        assert_eq!(domain.targets[1].preference, 20);
+        assert!(!domain.targets[1].implicit);
+    }
+
+    #[test]
+    fn implicit_mx_and_null_mx_and_failures_are_distinct() {
+        let implicit = FakeResolver::default().a("implicit.test", &["192.0.2.10"]);
+        let plan = block_on(plan_deliveries(
+            &make_job(&["a@implicit.test"]),
+            &implicit,
+            limits(),
+            TlsPolicy::Opportunistic,
+        ))
+        .unwrap();
+        let domain = &plan.domains[0];
+        assert!(domain.failure.is_none());
+        assert!(domain.targets[0].implicit);
+        assert_eq!(domain.targets[0].host, "implicit.test");
+
+        let null = FakeResolver::default().mx("null.test", &[(0, ".")]);
+        let plan = block_on(plan_deliveries(
+            &make_job(&["a@null.test"]),
+            &null,
+            limits(),
+            TlsPolicy::None,
+        ))
+        .unwrap();
+        assert_eq!(plan.domains[0].failure, Some(DomainFailure::NullMx));
+        assert!(plan.domains[0].targets.is_empty());
+
+        let dead = FakeResolver::default().fail("dead.test", RecordType::Mx, DnsError::ServFail);
+        let plan = block_on(plan_deliveries(
+            &make_job(&["a@dead.test"]),
+            &dead,
+            limits(),
+            TlsPolicy::None,
+        ))
+        .unwrap();
+        assert_eq!(plan.domains[0].failure, Some(DomainFailure::Resolver));
+
+        let no_addresses = FakeResolver::default().mx("empty.test", &[(10, "mx.empty.test")]);
+        let plan = block_on(plan_deliveries(
+            &make_job(&["a@empty.test"]),
+            &no_addresses,
+            limits(),
+            TlsPolicy::None,
+        ))
+        .unwrap();
+        assert_eq!(plan.domains[0].failure, Some(DomainFailure::NoTargets));
+    }
+
+    #[test]
+    fn nxdomain_is_permanent_but_servfail_stays_temporary() {
+        let resolver = FakeResolver::default()
+            .fail("gone.test", RecordType::Mx, DnsError::NxDomain)
+            .fail("flaky.test", RecordType::Mx, DnsError::ServFail);
+        let job = make_job(&["a@gone.test", "b@flaky.test"]);
+        let plan = block_on(plan_deliveries(&job, &resolver, limits(), TlsPolicy::None)).unwrap();
+        assert_eq!(plan.domains[0].failure, Some(DomainFailure::NxDomain));
+        assert_eq!(plan.domains[1].failure, Some(DomainFailure::Resolver));
+        let results = apply_attempts(&job, &plan, &[]);
+        assert_eq!(results[0].outcome, RecipientOutcome::Failed);
+        assert_eq!(
+            results[0].status.as_deref(),
+            Some("5.1.2 recipient domain does not exist")
+        );
+        assert_eq!(results[1].outcome, RecipientOutcome::Deferred);
+    }
+
+    #[test]
+    fn mx_pointing_back_to_this_host_is_a_permanent_loop() {
+        let resolver = FakeResolver::default()
+            .mx("loop.test", &[(10, "mx.loop.test")])
+            .a("mx.loop.test", &["127.0.0.1", "0.0.0.0", "169.254.1.1"])
+            .aaaa("mx.loop.test", &["::1", "::ffff:127.0.0.2", "fe80::1"])
+            .a("implicit-loop.test", &["127.0.0.1"])
+            .mx("mixed.test", &[(10, "mx.mixed.test")])
+            .a("mx.mixed.test", &["127.0.0.1", "192.0.2.1"]);
+        let job = make_job(&["a@loop.test", "b@implicit-loop.test", "c@mixed.test"]);
+        let plan = block_on(plan_deliveries(&job, &resolver, limits(), TlsPolicy::None)).unwrap();
+        assert_eq!(plan.domains[0].failure, Some(DomainFailure::LoopsBack));
+        assert_eq!(plan.domains[1].failure, Some(DomainFailure::LoopsBack));
+        assert!(plan.domains[2].failure.is_none());
+        assert_eq!(
+            plan.domains[2].targets[0].addresses,
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
+        );
+        let results = apply_attempts(&job, &plan, &[]);
+        assert_eq!(results[0].outcome, RecipientOutcome::Failed);
+        assert_eq!(
+            results[0].status.as_deref(),
+            Some("5.4.6 MX loops back to this host")
+        );
+
+        // Test harnesses with fake servers on loopback opt out explicitly.
+        let allowed = OutboundLimits {
+            allow_local_targets: true,
+            ..limits()
+        };
+        let plan = block_on(plan_deliveries(&job, &resolver, allowed, TlsPolicy::None)).unwrap();
+        assert!(plan.domains[0].failure.is_none());
+        assert!(plan.domains[1].failure.is_none());
+    }
+
+    #[test]
+    fn targets_and_addresses_are_bounded_and_deduplicated() {
+        let resolver = FakeResolver::default()
+            .mx(
+                "example.test",
+                &[
+                    (10, "mx1.example.test"),
+                    (10, "MX1.example.test."),
+                    (20, "mx2.example.test"),
+                    (30, "mx3.example.test"),
+                ],
+            )
+            .a(
+                "mx1.example.test",
+                &[
+                    "192.0.2.1",
+                    "192.0.2.1",
+                    "192.0.2.2",
+                    "192.0.2.3",
+                    "192.0.2.4",
+                ],
+            );
+        let plan = block_on(plan_deliveries(
+            &make_job(&["a@example.test"]),
+            &resolver,
+            OutboundLimits {
+                max_domains: 2,
+                max_targets_per_domain: 2,
+                max_addresses_per_target: 2,
+                allow_local_targets: false,
+            },
+            TlsPolicy::None,
+        ))
+        .unwrap();
+        assert_eq!(plan.domains[0].targets.len(), 1);
+        assert_eq!(plan.domains[0].targets[0].addresses.len(), 2);
+    }
+
+    #[test]
+    fn domain_limits_and_invalid_addresses_fail_closed() {
+        for bad in [
+            OutboundLimits {
+                max_domains: 0,
+                ..limits()
+            },
+            OutboundLimits {
+                max_targets_per_domain: 0,
+                ..limits()
+            },
+            OutboundLimits {
+                max_addresses_per_target: 0,
+                ..limits()
+            },
+            OutboundLimits {
+                max_domains: MAX_DOMAINS + 1,
+                ..limits()
+            },
+        ] {
+            assert_eq!(bad.validate(), Err(OutboundError::InvalidLimits));
+        }
+        let resolver = FakeResolver::default();
+        let many: Vec<String> = (0..=8)
+            .map(|index| format!("u{index}@d{index}.test"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(
+            block_on(plan_deliveries(
+                &make_job(&many),
+                &resolver,
+                limits(),
+                TlsPolicy::None
+            )),
+            Err(OutboundError::TooManyDomains)
+        );
+        let mut invalid = make_job(&["a@example.test"]);
+        invalid.recipients[0].address = "no-at".into();
+        assert_eq!(
+            block_on(plan_deliveries(
+                &invalid,
+                &resolver,
+                limits(),
+                TlsPolicy::None
+            )),
+            Err(OutboundError::InvalidAddress)
+        );
+    }
+
+    #[test]
+    fn attempts_and_plan_failures_map_to_recipient_outcomes() {
+        let resolver = FakeResolver::default().a("mixed.test", &["192.0.2.20"]);
+        let job = make_job(&[
+            "delivered@mixed.test",
+            "temp@mixed.test",
+            "perm@mixed.test",
+            "untried@mixed.test",
+        ]);
+        let plan = block_on(plan_deliveries(&job, &resolver, limits(), TlsPolicy::None)).unwrap();
+        let results = apply_attempts(
+            &job,
+            &plan,
+            &[DomainAttempt {
+                domain: "MIXED.TEST".into(),
+                outcome: AttemptOutcome::Delivered,
+            }],
+        );
+        assert_eq!(results[0].outcome, RecipientOutcome::Delivered);
+        assert_eq!(results[1].outcome, RecipientOutcome::Delivered);
+        assert_eq!(results[2].outcome, RecipientOutcome::Delivered);
+        assert_eq!(results[3].outcome, RecipientOutcome::Delivered);
+
+        let results = apply_attempts(
+            &job,
+            &plan,
+            &[DomainAttempt {
+                domain: "mixed.test".into(),
+                outcome: AttemptOutcome::Temporary("4.4.1 try later".into()),
+            }],
+        );
+        assert!(
+            results
+                .iter()
+                .all(|result| result.outcome == RecipientOutcome::Deferred)
+        );
+        assert_eq!(results[0].status.as_deref(), Some("4.4.1 try later"));
+
+        let results = apply_attempts(
+            &job,
+            &plan,
+            &[DomainAttempt {
+                domain: "mixed.test".into(),
+                outcome: AttemptOutcome::Permanent("550 5.1.1 unknown".into()),
+            }],
+        );
+        assert!(
+            results
+                .iter()
+                .all(|result| result.outcome == RecipientOutcome::Failed)
+        );
+        assert_eq!(results[0].status.as_deref(), Some("550 5.1.1 unknown"));
+
+        let null = FakeResolver::default().mx("null.test", &[(0, ".")]);
+        let null_job = make_job(&["a@null.test"]);
+        let null_plan =
+            block_on(plan_deliveries(&null_job, &null, limits(), TlsPolicy::None)).unwrap();
+        let results = apply_attempts(&null_job, &null_plan, &[]);
+        assert_eq!(results[0].outcome, RecipientOutcome::Failed);
+        assert_eq!(results[0].status.as_deref(), Some("5.1.10 null MX"));
+
+        let dead = FakeResolver::default().fail("dead.test", RecordType::Mx, DnsError::ServFail);
+        let dead_job = make_job(&["a@dead.test"]);
+        let dead_plan =
+            block_on(plan_deliveries(&dead_job, &dead, limits(), TlsPolicy::None)).unwrap();
+        let results = apply_attempts(&dead_job, &dead_plan, &[]);
+        assert_eq!(results[0].outcome, RecipientOutcome::Deferred);
+        assert_eq!(
+            results[0].status.as_deref(),
+            Some("4.4.1 DNS lookup failed")
+        );
+    }
+}

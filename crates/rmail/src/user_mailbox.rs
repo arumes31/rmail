@@ -1,0 +1,438 @@
+//! Per-user Maildir mailbox selection for the served IMAP listener.
+//!
+//! The IMAP session is created before authentication, so the backend starts
+//! inactive. On a successful login the session calls [`Mailbox::activate`] with
+//! the verified address; this backend then opens (or creates) the legacy-style
+//! `<mail-root>/<domain>/<user>/Maildir` and delegates every mailbox operation
+//! to it.
+//!
+//! Address components are validated before touching the filesystem (`no /, \\,
+//! .., control characters or empty labels`), so a hostile login cannot escape
+//! the mail root. An optional [`HomeOverrides`] map applies validated
+//! `identity_userdb.home` overrides inside an operator-approved root; the map
+//! is populated by the caller, not read from a database here.
+
+use std::path::{Path, PathBuf};
+
+use crate::imap::{
+    AuthenticatedUser, FlagUpdate, Mailbox, MailboxEntry, MailboxError, MailboxSnapshot, Message,
+};
+use crate::mail_home::HomeOverrides;
+use crate::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
+
+#[derive(Debug)]
+pub struct UserMailbox {
+    mail_root: Option<PathBuf>,
+    limits: MaildirMailboxLimits,
+    active: Option<MaildirMailbox>,
+    overrides: HomeOverrides,
+    allowed_home_roots: Vec<PathBuf>,
+}
+
+impl UserMailbox {
+    /// Backend bound to the legacy mail root (`/data/mail`).
+    pub fn new(
+        mail_root: impl Into<PathBuf>,
+        limits: MaildirMailboxLimits,
+    ) -> Result<Self, MailboxError> {
+        limits.validate()?;
+        let mail_root = mail_root.into();
+        if !mail_root.is_dir() {
+            return Err(MailboxError::Unavailable);
+        }
+        Ok(Self {
+            mail_root: Some(mail_root.clone()),
+            limits,
+            active: None,
+            overrides: HomeOverrides::new(),
+            allowed_home_roots: vec![mail_root],
+        })
+    }
+
+    /// Backend that never activates; used by listeners without Maildir wiring.
+    pub fn disabled() -> Self {
+        Self {
+            mail_root: None,
+            limits: MaildirMailboxLimits::default(),
+            active: None,
+            overrides: HomeOverrides::new(),
+            allowed_home_roots: Vec::new(),
+        }
+    }
+
+    /// Apply caller-supplied `identity_userdb.home` overrides.
+    pub fn with_home_overrides(mut self, overrides: HomeOverrides) -> Self {
+        self.overrides = overrides;
+        self
+    }
+
+    /// Additional roots an override may point into (for example a legacy
+    /// `/var/mail` tree). The legacy mail root is always allowed.
+    pub fn with_allowed_home_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        for root in roots {
+            if !self.allowed_home_roots.contains(&root) {
+                self.allowed_home_roots.push(root);
+            }
+        }
+        self
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn mailbox_path(&self, user: &AuthenticatedUser) -> Result<PathBuf, MailboxError> {
+        let Some(root) = &self.mail_root else {
+            return Err(MailboxError::Unavailable);
+        };
+        crate::mail_home::resolve_user_maildir(
+            root,
+            user,
+            self.overrides.get_for(user),
+            &self.allowed_home_roots,
+        )
+        .map_err(|_| MailboxError::Unavailable)
+    }
+}
+
+/// Validate a verified identity and return the legacy Maildir path below `root`.
+pub(crate) fn user_maildir_path(
+    root: &Path,
+    user: &AuthenticatedUser,
+) -> Result<PathBuf, MailboxError> {
+    let Some(domain) = user.domain.as_deref() else {
+        return Err(MailboxError::NotFound);
+    };
+    if !valid_domain(domain) || !valid_user(&user.username) {
+        return Err(MailboxError::NotFound);
+    }
+    // Same canonical form valid_domain() checked, so `example.test.` cannot
+    // select a separate (quota-free) directory.
+    Ok(root
+        .join(domain.trim().trim_end_matches('.').to_ascii_lowercase())
+        .join(&user.username)
+        .join("Maildir"))
+}
+
+impl Mailbox for UserMailbox {
+    fn activate(&mut self, user: &AuthenticatedUser) -> Result<(), MailboxError> {
+        let path = self.mailbox_path(user)?;
+        // Creates a missing Maildir and fills in missing cur/new/tmp of an
+        // incomplete one (import, crash); symlinks are still refused.
+        crate::maildir::Maildir::create(&path).map_err(|_| MailboxError::Unavailable)?;
+        let maildir = MaildirMailbox::open(&path, self.limits)?;
+        self.active = Some(maildir);
+        Ok(())
+    }
+
+    fn set_home_override(
+        &mut self,
+        user: &AuthenticatedUser,
+        home: Option<&std::path::Path>,
+    ) -> Result<(), MailboxError> {
+        let Some(home) = home else {
+            return Ok(());
+        };
+        let domain = user.domain.as_deref().ok_or(MailboxError::Unavailable)?;
+        let address = format!("{}@{}", user.username, domain);
+        self.overrides
+            .insert(&address, home)
+            .map_err(|_| MailboxError::Unavailable)
+    }
+
+    fn delimiter(&self) -> char {
+        '.'
+    }
+
+    fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.entries(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn subscriptions(&self) -> Result<Vec<String>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.subscriptions(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.snapshot(mailbox),
+            None => Ok(None),
+        }
+    }
+
+    fn load_body(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.load_body(mailbox, message),
+            None => Err(MailboxError::Unavailable),
+        }
+    }
+
+    fn store_flags(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        update: &FlagUpdate,
+    ) -> Result<Option<Vec<String>>, MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.store_flags(mailbox, uid, update),
+            None => Ok(None),
+        }
+    }
+
+    fn store_flags_at(
+        &mut self,
+        mailbox: &str,
+        message: &Message,
+        update: &FlagUpdate,
+    ) -> Result<Option<Vec<String>>, MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.store_flags_at(mailbox, message, update),
+            None => Ok(None),
+        }
+    }
+
+    fn change_token(&self, mailbox: &str) -> Option<Vec<std::time::SystemTime>> {
+        self.active.as_ref()?.change_token(mailbox)
+    }
+
+    fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.expunge(mailbox, uids),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn create_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        self.active
+            .as_mut()
+            .ok_or(MailboxError::Unavailable)?
+            .create_mailbox(name)
+    }
+
+    fn delete_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        self.active
+            .as_mut()
+            .ok_or(MailboxError::Unavailable)?
+            .delete_mailbox(name)
+    }
+
+    fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<(), MailboxError> {
+        self.active
+            .as_mut()
+            .ok_or(MailboxError::Unavailable)?
+            .rename_mailbox(from, to)
+    }
+
+    fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
+        self.active
+            .as_mut()
+            .ok_or(MailboxError::Unavailable)?
+            .set_subscribed(name, subscribed)
+    }
+
+    fn copy(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<Vec<u32>, MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.copy(from, uids, to, remove),
+            None => Err(MailboxError::NotFound),
+        }
+    }
+
+    fn append(
+        &mut self,
+        mailbox: &str,
+        message: &[u8],
+        flags: &[String],
+    ) -> Result<u32, MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.append(mailbox, message, flags),
+            None => Err(MailboxError::NotFound),
+        }
+    }
+
+    fn set_internal_date(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        date: std::time::SystemTime,
+    ) -> Result<(), MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.set_internal_date(mailbox, uid, date),
+            None => Err(MailboxError::NotFound),
+        }
+    }
+}
+
+pub(crate) fn valid_user(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub(crate) fn valid_domain(value: &str) -> bool {
+    crate::smtp_checks::valid_hostname(value.trim())
+}
+
+/// The mail root must remain inside the configured directory.
+pub fn path_is_inside(root: &Path, candidate: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maildir::{Maildir, MaildirLimits};
+
+    fn root() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("mail")).unwrap();
+        directory
+    }
+
+    fn user(domain: Option<&str>, name: &str) -> AuthenticatedUser {
+        AuthenticatedUser {
+            username: name.into(),
+            domain: domain.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn activation_creates_the_rmail_layout_and_exposes_it() {
+        let directory = root();
+        let mail_root = directory.path().join("mail");
+        let mut mailbox = UserMailbox::new(&mail_root, MaildirMailboxLimits::default()).unwrap();
+        assert!(!mailbox.is_active());
+        assert!(mailbox.entries().unwrap().is_empty());
+
+        mailbox
+            .activate(&user(Some("Example.TEST"), "alice"))
+            .unwrap();
+        assert!(mailbox.is_active());
+        let maildir_path = mail_root.join("example.test").join("alice").join("Maildir");
+        assert!(maildir_path.join("cur").is_dir());
+
+        let maildir = Maildir::open(&maildir_path).unwrap();
+        maildir
+            .deliver(b"Subject: hi\r\n\r\nbody\r\n", MaildirLimits::default())
+            .unwrap();
+        let entries = mailbox.entries().unwrap();
+        assert_eq!(entries[0].name, "INBOX");
+        let snapshot = mailbox.snapshot("INBOX").unwrap().expect("INBOX");
+        assert_eq!(snapshot.messages.len(), 1);
+        let mut message = snapshot.messages[0].clone();
+        mailbox.load_body("INBOX", &mut message).unwrap();
+        assert!(message.raw.starts_with(b"Subject: hi"));
+    }
+
+    #[test]
+    fn activation_rejects_unsafe_or_domainless_identities() {
+        let directory = root();
+        let mail_root = directory.path().join("mail");
+        let mut mailbox = UserMailbox::new(&mail_root, MaildirMailboxLimits::default()).unwrap();
+        for identity in [
+            user(Some("example.test"), "../escape"),
+            user(Some("example.test"), "a/b"),
+            user(Some("example.test"), ".hidden"),
+            user(Some("example.test"), ".."),
+            user(Some("example.test"), ""),
+            user(Some("../example.test"), "alice"),
+            user(Some("example test"), "alice"),
+            user(None, "alice"),
+        ] {
+            assert!(mailbox.activate(&identity).is_err(), "{identity:?}");
+            assert!(!mailbox.is_active());
+        }
+        assert!(path_is_inside(
+            &mail_root,
+            &mail_root.join("example.test").join("alice")
+        ));
+        assert!(!path_is_inside(&mail_root, Path::new("/tmp/elsewhere")));
+    }
+
+    #[test]
+    fn a_disabled_backend_never_activates() {
+        let mut mailbox = UserMailbox::disabled();
+        assert_eq!(
+            mailbox.activate(&user(Some("example.test"), "alice")),
+            Err(MailboxError::Unavailable)
+        );
+        assert!(mailbox.snapshot("INBOX").unwrap().is_none());
+        assert!(mailbox.expunge("INBOX", &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_mail_root_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(
+            UserMailbox::new(
+                directory.path().join("missing"),
+                MaildirMailboxLimits::default()
+            )
+            .unwrap_err(),
+            MailboxError::Unavailable
+        );
+        assert_eq!(
+            MaildirMailboxLimits {
+                max_mailboxes: 0,
+                ..MaildirMailboxLimits::default()
+            }
+            .validate(),
+            Err(MailboxError::Limit)
+        );
+    }
+
+    #[test]
+    fn home_overrides_apply_only_inside_allowed_roots() {
+        let directory = root();
+        let mail_root = directory.path().join("mail");
+        let legacy = directory.path().join("legacy");
+        std::fs::create_dir_all(legacy.join("alice")).unwrap();
+
+        let mut overrides = crate::mail_home::HomeOverrides::default();
+        overrides
+            .insert("alice@example.test", &legacy.join("alice"))
+            .unwrap();
+        let mut mailbox = UserMailbox::new(&mail_root, MaildirMailboxLimits::default())
+            .unwrap()
+            .with_home_overrides(overrides)
+            .with_allowed_home_roots(vec![legacy.clone()]);
+        mailbox
+            .activate(&user(Some("example.test"), "alice"))
+            .unwrap();
+        let maildir = legacy.join("alice").join("Maildir");
+        assert!(maildir.join("cur").is_dir());
+        assert!(mailbox.snapshot("INBOX").unwrap().is_some());
+        assert!(!mail_root.join("example.test").join("alice").exists());
+
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(outside.join("bob")).unwrap();
+        let mut outside_overrides = crate::mail_home::HomeOverrides::default();
+        outside_overrides
+            .insert("bob@example.test", &outside.join("bob"))
+            .unwrap();
+        let mut rejected = UserMailbox::new(&mail_root, MaildirMailboxLimits::default())
+            .unwrap()
+            .with_home_overrides(outside_overrides)
+            .with_allowed_home_roots(vec![legacy]);
+        assert_eq!(
+            rejected.activate(&user(Some("example.test"), "bob")),
+            Err(MailboxError::Unavailable)
+        );
+        assert!(!rejected.is_active());
+    }
+}

@@ -1,0 +1,439 @@
+//! Fresh-PostgreSQL contract for dedicated admin accounts.
+//!
+//! Runs only with the isolated lab roles:
+//! `RMAIL_TEST_MIGRATOR_URL`, `RMAIL_TEST_APP_URL`, `RMAIL_TEST_DOVECOT_URL`.
+
+use std::time::Duration;
+
+use rmail::admin_session::{
+    AdminUserLookup, Role, SessionAuthorizer, SessionError, SessionLimits, SessionStore,
+    verify_admin,
+};
+use rmail::admin_users::{PgAdminUsers, hash_password};
+use rmail::login_passdb::{LoginCheck, PassdbPolicy, authenticate};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection, PgConnection};
+use tokio::time::timeout;
+
+const ADMIN: &str = "contract-admin";
+const ADMIN_PASSWORD: &[u8] = b"contract admin password";
+// Public synthetic mailbox fixture, also exercised against Dovecot.
+const MAILBOX_PASSWORD: &[u8] = b"Rmail-synthetic-login-42";
+const MAILBOX_HASH: &str = "$6$RmailTest$A0HFsx5HTY7xieXJ0p3aMY31hsWNK5ERSne/qOtV49iqc6XNG/omJ1r85z8gh/S5wltC15YoffoBdMMv3Ne5N.";
+
+async fn connect(name: &str) -> PgConnection {
+    let url = std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .expect("isolated fixture URL syntax")
+        .options([("statement_timeout", "30000"), ("lock_timeout", "3000")]);
+    timeout(Duration::from_secs(5), PgConnection::connect_with(&options))
+        .await
+        .expect("isolated connection timeout")
+        .expect("isolated connection failed")
+}
+
+async fn pool(name: &str) -> sqlx::PgPool {
+    let url = std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
+    PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&url)
+        .await
+        .expect("isolated pool")
+}
+
+fn code(error: sqlx::Error) -> String {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .map(|code| code.into_owned())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+#[ignore = "requires fresh isolated PostgreSQL and service-role env"]
+async fn admin_users_postgres_contract() {
+    let migrator_url = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("migrator URL");
+    rmail::migration::run(&migrator_url)
+        .await
+        .expect("migrations");
+    let mut owner = connect("RMAIL_TEST_MIGRATOR_URL").await;
+    let mut app = connect("RMAIL_TEST_APP_URL").await;
+    let mut dovecot = connect("RMAIL_TEST_DOVECOT_URL").await;
+
+    sqlx::query("DELETE FROM rmail.admin_users WHERE username IN ($1,'mbox')")
+        .bind(ADMIN)
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    let hash = hash_password(ADMIN_PASSWORD).unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO rmail.admin_users(username,password_hash) VALUES($1,$2) RETURNING id",
+    )
+    .bind(ADMIN)
+    .bind(&hash)
+    .fetch_one(&mut owner)
+    .await
+    .expect("owner manages admin users");
+
+    // Neither service role has any table privilege.
+    for role in ["rmail_app", "rmail_dovecot"] {
+        for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+            let allowed: bool =
+                sqlx::query_scalar("SELECT has_table_privilege($1,'rmail.admin_users',$2)")
+                    .bind(role)
+                    .bind(privilege)
+                    .fetch_one(&mut owner)
+                    .await
+                    .unwrap();
+            assert!(!allowed, "{role} {privilege}");
+        }
+    }
+    let error = sqlx::query("SELECT * FROM rmail.admin_users")
+        .execute(&mut app)
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), "42501");
+    let error =
+        sqlx::query("INSERT INTO rmail.admin_users(username,password_hash) VALUES('x','$6$x')")
+            .execute(&mut app)
+            .await
+            .unwrap_err();
+    assert_eq!(code(error), "42501");
+
+    // The app looks up exactly one account; dovecot and the owner cannot.
+    let row: (i64, String, bool) =
+        sqlx::query_as("SELECT id,password_hash,disabled FROM rmail.admin_user_lookup($1)")
+            .bind(ADMIN)
+            .fetch_one(&mut app)
+            .await
+            .expect("app lookup");
+    assert_eq!(row, (id, hash.clone(), false));
+    let error = sqlx::query("SELECT * FROM rmail.admin_user_lookup($1)")
+        .bind(ADMIN)
+        .execute(&mut dovecot)
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), "42501");
+    let error = sqlx::query("SELECT rmail.admin_user_record_login($1)")
+        .bind(id)
+        .execute(&mut dovecot)
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), "42501");
+    let error = sqlx::query("SELECT * FROM rmail.admin_user_lookup('x@example.test')")
+        .execute(&mut app)
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), "22023");
+
+    // CHECK keeps mailbox-style and non-normalized names out of the table.
+    for username in ["admin@example.test", "Admin", "", "a b"] {
+        let error =
+            sqlx::query("INSERT INTO rmail.admin_users(username,password_hash) VALUES($1,$2)")
+                .bind(username)
+                .bind(&hash)
+                .execute(&mut owner)
+                .await
+                .unwrap_err();
+        assert_eq!(code(error), "23514", "{username:?}");
+    }
+    let error = sqlx::query(
+        "INSERT INTO rmail.admin_users(username,password_hash) VALUES('plain','{PLAIN}x')",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap_err();
+    assert_eq!(code(error), "23514");
+
+    // The production lookup verifies and records the login.
+    let app_pool = pool("RMAIL_TEST_APP_URL").await;
+    let lookup = PgAdminUsers::new(app_pool.clone());
+    let identity = verify_admin(&lookup, ADMIN, ADMIN_PASSWORD)
+        .await
+        .unwrap()
+        .expect("admin verified");
+    assert_eq!(identity.id, id);
+    assert_eq!(
+        verify_admin(&lookup, ADMIN, b"wrong password").await,
+        Ok(None)
+    );
+    let store = SessionStore::new(SessionLimits::default()).unwrap();
+    store
+        .login(&lookup, ADMIN, ADMIN_PASSWORD, 1_000, None)
+        .await
+        .expect("session login");
+    let recorded: bool =
+        sqlx::query_scalar("SELECT last_login_at IS NOT NULL FROM rmail.admin_users WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut owner)
+            .await
+            .unwrap();
+    assert!(recorded);
+    sqlx::query("UPDATE rmail.admin_users SET disabled=true WHERE id=$1")
+        .bind(id)
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .login(&lookup, ADMIN, ADMIN_PASSWORD, 2_000, None)
+            .await
+            .unwrap_err(),
+        SessionError::InvalidCredentials
+    );
+    assert!(lookup.lookup(ADMIN).await.unwrap().unwrap().disabled);
+
+    // A real passdb mailbox credential never authenticates as an admin.
+    install_mailbox(&mut owner).await;
+    let dovecot_pool = pool("RMAIL_TEST_DOVECOT_URL").await;
+    let policy = PassdbPolicy {
+        default_domain: Some("example.test".into()),
+        require_tls: false,
+        ..PassdbPolicy::default()
+    };
+    assert_eq!(
+        authenticate(
+            &dovecot_pool,
+            &policy,
+            "mbox@example.test",
+            MAILBOX_PASSWORD,
+            true
+        )
+        .await
+        .unwrap(),
+        LoginCheck::Verified {
+            username: "mbox".into(),
+            domain: Some("example.test".into())
+        },
+        "the mailbox credential itself is valid"
+    );
+    let store = SessionStore::new(SessionLimits::default()).unwrap();
+    assert_eq!(
+        store
+            .login(&lookup, "mbox@example.test", MAILBOX_PASSWORD, 0, None)
+            .await
+            .unwrap_err(),
+        SessionError::InvalidUsername
+    );
+    assert_eq!(
+        store
+            .login(&lookup, "mbox", MAILBOX_PASSWORD, 0, None)
+            .await
+            .unwrap_err(),
+        SessionError::InvalidCredentials
+    );
+    // Even an admin account with the mailbox's local part keeps its own password.
+    sqlx::query("INSERT INTO rmail.admin_users(username,password_hash) VALUES('mbox',$1)")
+        .bind(hash_password(b"separate admin secret").unwrap())
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .login(&lookup, "mbox", MAILBOX_PASSWORD, 0, None)
+            .await
+            .unwrap_err(),
+        SessionError::InvalidCredentials
+    );
+    store
+        .login(&lookup, "mbox", b"separate admin secret", 0, None)
+        .await
+        .expect("admin password works");
+    // Leave the identity tables as found for the other passdb contracts.
+    remove_mailbox(&mut owner).await;
+
+    // Admin accounts from the admin center (migration 32).
+    let app = pool("RMAIL_TEST_APP_URL").await;
+    // Managing admins needs a real admin session (not a machine token).
+    let sessions = std::sync::Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
+    let (token, _, _) = sessions
+        .login(
+            &lookup,
+            "mbox",
+            b"separate admin secret",
+            rmail::failure_throttle::now_ms(),
+            None,
+        )
+        .await
+        .expect("an enabled admin signs in");
+    let tokens = rmail::admin_users::ApiTokens::new(app.clone(), sessions.clone());
+    let router = std::sync::Arc::new(
+        rmail::admin_users::AdminAccountsState::new(
+            app.clone(),
+            std::sync::Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin)),
+        )
+        .with_session_gate(sessions.clone(), tokens),
+    )
+    .router();
+    let machine = std::sync::Arc::new(rmail::admin_users::AdminAccountsState::new(
+        app.clone(),
+        std::sync::Arc::new(rmail::admin_auth::StaticToken::new(API_TOKEN).unwrap()),
+    ))
+    .router();
+    let (status, _) = api(
+        &machine,
+        API_TOKEN,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"token-made","password":"token made password"}"#),
+    )
+    .await;
+    assert_eq!(status, 403, "a machine token cannot create admins");
+    let (status, list) = api(&router, &token, "GET", "/api/v1/admin/admins", None).await;
+    assert_eq!(status, 200);
+    assert!(
+        list["admins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["username"] == ADMIN)
+    );
+    let (status, _) = api(
+        &router,
+        &token,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"Second-Admin","password":"second admin password"}"#),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, _) = api(
+        &router,
+        &token,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"short","password":"short"}"#),
+    )
+    .await;
+    assert_eq!(status, 400);
+    store
+        .login(&lookup, "second-admin", b"second admin password", 0, None)
+        .await
+        .expect("new admin can sign in");
+    // Disable everyone but one; the last enabled admin stays.
+    for user in [ADMIN, "mbox"] {
+        let body = format!(r#"{{"username":"{user}","disabled":true}}"#);
+        let (status, _) = api(&router, &token, "POST", "/api/v1/admin/admins", Some(&body)).await;
+        assert_eq!(status, 200);
+    }
+    let (status, _) = api(
+        &router,
+        &token,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"second-admin","disabled":true}"#),
+    )
+    .await;
+    assert_eq!(status, 409);
+    let (status, _) = api(
+        &router,
+        &token,
+        "DELETE",
+        "/api/v1/admin/admins/second-admin",
+        None,
+    )
+    .await;
+    assert_eq!(status, 409);
+    let (status, _) = api(&router, &token, "DELETE", "/api/v1/admin/admins/mbox", None).await;
+    assert_eq!(status, 204);
+}
+
+const API_TOKEN: &str = "admin-accounts-contract-token-0123456789";
+
+async fn api(
+    router: &axum::Router,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(body.map_or_else(axum::body::Body::empty, |b| {
+            axum::body::Body::from(b.to_owned())
+        }))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Undo [`install_mailbox`]; other contracts insert users for every generation.
+async fn remove_mailbox(owner: &mut PgConnection) {
+    for statement in [
+        "UPDATE rmail.identity_activation SET generation_id=NULL",
+        "DELETE FROM rmail.identity_users WHERE import_id IN
+            (SELECT id FROM rmail.identity_imports WHERE source_key='admin-users-contract')",
+        "DELETE FROM rmail.identity_generations WHERE import_id IN
+            (SELECT id FROM rmail.identity_imports WHERE source_key='admin-users-contract')",
+        "DELETE FROM rmail.identity_import_rows WHERE import_id IN
+            (SELECT id FROM rmail.identity_imports WHERE source_key='admin-users-contract')",
+        "DELETE FROM rmail.identity_imports WHERE source_key='admin-users-contract'",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *owner)
+            .await
+            .expect("mailbox fixture cleanup");
+    }
+}
+
+/// One active passdb mailbox `mbox@example.test` (same fixture shape as
+/// `login_passdb_pg.rs`, under its own source key).
+async fn install_mailbox(owner: &mut PgConnection) {
+    remove_mailbox(owner).await;
+    {
+        for statement in [
+            "INSERT INTO rmail.identity_imports
+                (source_key,codec_version,descriptor,fingerprint,table_count,row_count)
+             VALUES('admin-users-contract',1,decode('00','hex'),decode(repeat('00',32),'hex'),1,1)",
+            "INSERT INTO rmail.identity_import_rows(import_id,table_ordinal,ordinal,payload)
+             SELECT i.id,0,n,decode('00','hex')
+                FROM rmail.identity_imports i CROSS JOIN generate_series(0,10) n
+                WHERE i.source_key='admin-users-contract'",
+            "INSERT INTO rmail.identity_generations
+                (import_id,mapping,projection_version,domain_count,user_count,status)
+             SELECT id,decode('00','hex'),1,1,1,'active'
+                FROM rmail.identity_imports WHERE source_key='admin-users-contract'",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut *owner)
+                .await
+                .expect("mailbox fixture");
+        }
+        sqlx::query(
+            "INSERT INTO rmail.identity_users
+                (generation_id,import_id,source_table_ordinal,source_row_ordinal,address,
+                 username,password,home,uid,domain_name,disabled)
+             SELECT g.id,g.import_id,0,0,'mbox@example.test','mbox',$1,'/synthetic',10001,
+                    'example.test',false
+                FROM rmail.identity_generations g
+                JOIN rmail.identity_imports i ON i.id=g.import_id
+                WHERE i.source_key='admin-users-contract'",
+        )
+        .bind(MAILBOX_HASH)
+        .execute(&mut *owner)
+        .await
+        .expect("mailbox user");
+    }
+    sqlx::query(
+        "UPDATE rmail.identity_activation
+            SET generation_id=(SELECT id FROM rmail.identity_generations
+                WHERE import_id=(SELECT id FROM rmail.identity_imports
+                    WHERE source_key='admin-users-contract'))",
+    )
+    .execute(&mut *owner)
+    .await
+    .expect("mailbox activation");
+}

@@ -1,0 +1,384 @@
+//! Opt-in admin facade: merges the authenticated admin routers behind one
+//! authorizer so the live HTTP server can expose them as a unit.
+//!
+//! Composition only. Each router keeps its own bounds, error mapping and
+//! authorization checks; this module does not add routes beyond merging the
+//! existing quota, queue, status and quarantine routers.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+
+use crate::admin_auth::AdminAuthorizer;
+use crate::connection_registry::ConnectionRegistry;
+use crate::diagnostics_web::{DiagnosticsLimits, DiagnosticsWebState};
+use crate::dovecot_stats::DovecotStats;
+use crate::http_guard::GuardState;
+use crate::monitoring_snapshot::SnapshotLimits;
+use crate::monitoring_thresholds::{Thresholds, ThresholdsWebState};
+use crate::queue_spool::{QueuePolicy, QueueSpool};
+use crate::queue_web::{QueueViewLimits, QueueWebState};
+use crate::quota_store::QuotaStore;
+use crate::quota_web::QuotaWebState;
+use crate::redis_admin::{RedisAdmin, RedisAdminState};
+use crate::stats::DailyStats;
+use crate::status_web::StatusWebState;
+use crate::tls_admin::TlsAdminState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminApiError {
+    InvalidQueue,
+    InvalidStatus,
+    InvalidQuarantine,
+}
+
+impl std::fmt::Display for AdminApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidQueue => "invalid admin queue configuration",
+            Self::InvalidStatus => "invalid admin status configuration",
+            Self::InvalidQuarantine => "invalid admin quarantine configuration",
+        })
+    }
+}
+
+impl std::error::Error for AdminApiError {}
+
+pub struct AdminApiParts {
+    pub authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    /// Held spam (`/data/quarantine`). `None` keeps the routes absent.
+    pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    /// Present only when `QUOTA_STORE_DIR` is configured.
+    pub quota_store: Option<QuotaStore>,
+    pub mail_root: PathBuf,
+    pub spool: QueueSpool,
+    pub daily: Arc<DailyStats>,
+    pub dovecot: Arc<DovecotStats>,
+    pub policy: QueuePolicy,
+    /// Redis command seam. `None` keeps the flush route absent.
+    pub redis: Option<Arc<dyn RedisAdmin>>,
+    /// Live connection registry. `None` keeps the diagnostics route absent.
+    pub connections: Option<Arc<ConnectionRegistry>>,
+    /// TLS material upload. `None` keeps the upload route absent.
+    pub tls: Option<Arc<TlsAdminState>>,
+    /// Monitoring thresholds. `None` keeps the thresholds route absent.
+    pub thresholds: Option<Thresholds>,
+}
+
+/// Build the merged router. Every endpoint still checks `authorizer` first.
+pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
+    let authorizer = parts.authorizer;
+    let queue = Arc::new(
+        QueueWebState::new(
+            parts.spool.clone(),
+            parts.policy,
+            authorizer.clone(),
+            QueueViewLimits::default(),
+        )
+        .map_err(|_| AdminApiError::InvalidQueue)?,
+    );
+    let status = Arc::new(
+        StatusWebState::new(
+            parts.spool.clone(),
+            parts.daily.clone(),
+            Some(parts.dovecot),
+            parts.policy,
+            authorizer.clone(),
+            SnapshotLimits::default(),
+        )
+        .map_err(|_| AdminApiError::InvalidStatus)?,
+    );
+    let mut router = queue.router().merge(status.router());
+    if let Some(store) = parts.quota_store {
+        let quota = Arc::new(QuotaWebState::new(
+            store,
+            parts.mail_root,
+            authorizer.clone(),
+        ));
+        router = router.merge(quota.router());
+    }
+    if let Some(store) = parts.quarantine {
+        let quarantine = Arc::new(crate::quarantine_store::QuarantineAdminState::new(
+            store,
+            authorizer.clone(),
+        ));
+        router = router.merge(quarantine.router());
+    }
+    if let Some(thresholds) = parts.thresholds {
+        let state = Arc::new(
+            ThresholdsWebState::new(
+                parts.spool.clone(),
+                parts.daily.clone(),
+                parts.policy,
+                SnapshotLimits::default(),
+                thresholds,
+                authorizer.clone(),
+            )
+            .map_err(|_| AdminApiError::InvalidStatus)?,
+        );
+        router = router.merge(state.router());
+    }
+    if let Some(tls) = parts.tls {
+        router = router.merge(tls.router());
+    }
+    if let Some(connections) = parts.connections {
+        let diagnostics = Arc::new(
+            DiagnosticsWebState::new(
+                connections,
+                authorizer.clone(),
+                DiagnosticsLimits::default(),
+            )
+            .map_err(|_| AdminApiError::InvalidStatus)?,
+        );
+        router = router.merge(diagnostics.router());
+    }
+    if let Some(redis) = parts.redis {
+        let state = Arc::new(
+            RedisAdminState::new(redis, authorizer, std::time::Duration::from_secs(5))
+                .map_err(|_| AdminApiError::InvalidQueue)?,
+        );
+        router = router.merge(state.router());
+    }
+    Ok(router)
+}
+
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Refuse an unauthenticated admin call before its body is read or parsed (a
+/// handler's own check only runs after JSON extraction). The session endpoint
+/// stays open because it is the login itself.
+pub fn with_auth(router: Router, authorizer: Arc<dyn AdminAuthorizer + Send + Sync>) -> Router {
+    router.layer(middleware::from_fn(
+        move |request: axum::extract::Request, next: middleware::Next| {
+            let allowed = request.uri().path() == "/api/v1/admin/session"
+                || authorizer.authorize(request.headers());
+            async move {
+                if !allowed {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({ "error": "unauthorized" })),
+                    )
+                        .into_response();
+                }
+                next.run(request).await
+            }
+        },
+    ))
+}
+
+/// Apply the shared HTTP guard (trusted-proxy client IP + token bucket) to the
+/// admin surface. The server must provide `ConnectInfo<SocketAddr>`.
+/// Admin JSON (session login included) carries mail metadata, so every
+/// response is also marked `no-store` for browser and proxy caches.
+pub fn with_guard(router: Router, guard: Arc<GuardState>) -> Router {
+    router
+        .layer(middleware::map_response(no_store))
+        .layer(middleware::from_fn_with_state(
+            guard,
+            crate::http_guard::guard,
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin_auth::StaticToken;
+    use crate::http_rate_limit::RateLimitPolicy;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode, header};
+    use rmail_config::RelayAcl;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "rmail-admin-token-0123456789";
+
+    fn parts(root: &std::path::Path) -> AdminApiParts {
+        let spool = QueueSpool::create(root.join("queue")).unwrap();
+        let store = QuotaStore::create(root.join("quota")).unwrap();
+        AdminApiParts {
+            authorizer: Arc::new(StaticToken::new(TOKEN).unwrap()),
+            quarantine: None,
+            quota_store: Some(store),
+            mail_root: root.join("mail"),
+            spool,
+            daily: Arc::new(DailyStats::new(2).unwrap()),
+            dovecot: Arc::new(DovecotStats::new()),
+            policy: QueuePolicy::default(),
+            redis: None,
+            connections: None,
+            tls: None,
+            thresholds: None,
+        }
+    }
+
+    fn app(parts: AdminApiParts) -> Router {
+        crate::http_router(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://rmail_app:unused@127.0.0.1:1/rmail")
+                .unwrap(),
+            crate::HttpSettings::default(),
+        )
+        .merge(router(parts).unwrap())
+    }
+
+    fn request(uri: &str, token: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    async fn status(app: &Router, uri: &str, token: Option<&str>) -> StatusCode {
+        app.clone()
+            .oneshot(request(uri, token))
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn merged_admin_routes_require_the_token_and_do_not_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(parts(root.path()));
+        for uri in [
+            "/api/v1/admin/quota",
+            "/api/v1/admin/queue",
+            "/api/v1/admin/status",
+        ] {
+            assert_eq!(
+                status(&app, uri, None).await,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+            assert_eq!(
+                status(&app, uri, Some(TOKEN)).await,
+                StatusCode::OK,
+                "{uri}"
+            );
+        }
+        // Untouched live routes still work next to the admin facade.
+        assert_eq!(status(&app, "/livez", None).await, StatusCode::OK);
+        // The legacy inline console and quota page are gone.
+        for uri in ["/adm/console/", "/adm/console/index.html", "/adm/quota"] {
+            assert_eq!(
+                status(&app, uri, None).await,
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
+    }
+
+    struct FakeRedis;
+
+    impl RedisAdmin for FakeRedis {
+        fn flush(
+            &self,
+            _scope: crate::redis_admin::FlushScope,
+        ) -> crate::redis_admin::RedisFuture<'_, u64> {
+            Box::pin(async { Ok(1) })
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_flush_is_composed_and_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let mut parts = parts(root.path());
+        parts.redis = Some(Arc::new(FakeRedis));
+        let app = app(parts);
+        let post = |token: Option<&str>| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/redis/flush")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(token) = token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            builder
+                .body(Body::from(r#"{"confirm":true,"scope":"all"}"#))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(post(None)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post(Some(TOKEN)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_surface_is_rate_limited_with_connect_info() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = Arc::new(
+            GuardState::new(
+                RelayAcl::loopback_only(),
+                8,
+                RateLimitPolicy {
+                    burst: 1,
+                    refill_per_sec: 1,
+                    ..RateLimitPolicy::default()
+                },
+                "admin",
+            )
+            .unwrap(),
+        );
+        let app = with_guard(router(parts(root.path())).unwrap(), guard);
+        let peer: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+        let request = || {
+            let mut request = Request::builder()
+                .uri("/api/v1/admin/queue")
+                .body(Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+            request
+        };
+        let first = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(first.headers()[header::CACHE_CONTROL], "no-store");
+        let second = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(second.headers().contains_key(header::RETRY_AFTER));
+
+        // Without a peer the guard fails closed instead of trusting headers.
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/queue")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn quarantine_is_absent_without_a_store_and_limits_are_validated() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(parts(root.path()));
+        assert_eq!(
+            status(&app, "/api/v1/admin/quarantine", Some(TOKEN)).await,
+            StatusCode::NOT_FOUND
+        );
+
+        let mut invalid = parts(root.path());
+        invalid.policy.base_retry_secs = 0;
+        assert!(matches!(router(invalid), Err(AdminApiError::InvalidQueue)));
+    }
+}

@@ -1,0 +1,635 @@
+//! Quarantine for inbound spam held instead of delivered.
+//!
+//! Held messages reuse the durable queue job format in their own spool
+//! (`/data/quarantine/held`): sender, recipients and payload are written
+//! atomically, so a release can hand the message (or one recipient's share)
+//! back to the delivery queue. Entries expire after the retention period.
+//!
+//! ```text
+//! GET    /api/v1/admin/quarantine[?recipient=]        newest first
+//! GET    /api/v1/admin/quarantine/{id}
+//! POST   /api/v1/admin/quarantine/{id}/release[?recipient=]
+//! DELETE /api/v1/admin/quarantine/{id}[?recipient=]
+//! ```
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::admin_auth::AdminAuthorizer;
+use crate::alias_forward::AliasForwarder;
+use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientState};
+
+/// Held messages are kept for 30 days unless released or deleted.
+pub const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+// Small under test so the newest-first bound can be exercised quickly.
+const MAX_LIST: usize = if cfg!(test) { 20 } else { 10_000 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuarantineError {
+    NotFound,
+    Invalid,
+    Unavailable,
+}
+
+/// What an admin or user sees: never the full message.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HeldMessage {
+    pub id: String,
+    pub sender: String,
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub score: Option<f64>,
+    pub held_at: u64,
+    pub expires_at: u64,
+}
+
+pub struct QuarantineStore {
+    spool: QueueSpool,
+    queue: Arc<dyn AliasForwarder + Send + Sync>,
+    policy: QueuePolicy,
+    /// Release/delete read, change and rewrite one job; serialize them.
+    lock: Mutex<()>,
+}
+
+impl QuarantineStore {
+    pub fn open(
+        root: &Path,
+        queue: Arc<dyn AliasForwarder + Send + Sync>,
+    ) -> Result<Self, QuarantineError> {
+        let spool =
+            QueueSpool::create(root.join("held")).map_err(|_| QuarantineError::Unavailable)?;
+        Ok(Self {
+            spool,
+            queue,
+            policy: QueuePolicy {
+                expiry_secs: RETENTION_SECS,
+                ..QueuePolicy::default()
+            },
+            lock: Mutex::new(()),
+        })
+    }
+
+    pub fn hold(
+        &self,
+        sender: Option<&str>,
+        recipients: &[String],
+        message: &[u8],
+    ) -> Result<String, QuarantineError> {
+        let recipients = recipients
+            .iter()
+            .map(|r| RecipientState::new(r.as_str()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| QuarantineError::Invalid)?;
+        let id = crate::queue_publish::generate_job_id(SystemTime::now());
+        let job = QueueJob::new(
+            &id,
+            sender.filter(|s| !s.is_empty()).unwrap_or("<>"),
+            recipients,
+            message.to_vec(),
+            now(),
+            self.policy,
+        )
+        .map_err(|_| QuarantineError::Invalid)?;
+        self.spool
+            .publish(&job)
+            .map_err(|_| QuarantineError::Unavailable)?;
+        Ok(id)
+    }
+
+    /// Newest first, at most `MAX_LIST`; `recipient` limits to messages held
+    /// for that address.
+    pub fn list(&self, recipient: Option<&str>) -> Result<Vec<HeldMessage>, QuarantineError> {
+        let newest_first = |a: &HeldMessage, b: &HeldMessage| {
+            b.held_at.cmp(&a.held_at).then_with(|| b.id.cmp(&a.id))
+        };
+        // Summarise each job's head while scanning and keep no job, so
+        // payloads are never read whole; sort before the bound so the newest
+        // entries win, not the lowest ids.
+        let held = std::cell::RefCell::new(Vec::new());
+        self.spool
+            .list_heads(MAX_LIST, |job| {
+                if recipient.is_none_or(|wanted| holds_for(job, wanted)) {
+                    let mut held = held.borrow_mut();
+                    held.push(summary(job));
+                    if held.len() >= 2 * MAX_LIST {
+                        held.sort_by(newest_first);
+                        held.truncate(MAX_LIST);
+                    }
+                }
+                false
+            })
+            .map_err(|_| QuarantineError::Unavailable)?;
+        let mut held = held.into_inner();
+        held.sort_by(newest_first);
+        held.truncate(MAX_LIST);
+        Ok(held)
+    }
+
+    pub fn get(&self, id: &str) -> Result<HeldMessage, QuarantineError> {
+        self.load(id).map(|job| summary(&job))
+    }
+
+    /// Deliver to all recipients, or only `recipient`; the delivered share
+    /// leaves the quarantine.
+    pub fn release(&self, id: &str, recipient: Option<&str>) -> Result<(), QuarantineError> {
+        self.take(id, recipient, true)
+    }
+
+    pub fn delete(&self, id: &str, recipient: Option<&str>) -> Result<(), QuarantineError> {
+        self.take(id, recipient, false)
+    }
+
+    /// Remove expired entries; returns how many were dropped.
+    pub fn expire(&self, at: u64) -> Result<usize, QuarantineError> {
+        let _guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
+        let listing = self
+            .spool
+            .list_heads(MAX_LIST, |job| job.expires_at <= at)
+            .map_err(|_| QuarantineError::Unavailable)?;
+        for (_, job) in &listing.jobs {
+            self.spool
+                .remove(&job.id)
+                .map_err(|_| QuarantineError::Unavailable)?;
+        }
+        Ok(listing.jobs.len())
+    }
+
+    fn load(&self, id: &str) -> Result<QueueJob, QuarantineError> {
+        if !self.spool.contains(id) {
+            return Err(QuarantineError::NotFound);
+        }
+        self.spool.load(id).map_err(|_| QuarantineError::NotFound)
+    }
+
+    fn take(
+        &self,
+        id: &str,
+        recipient: Option<&str>,
+        deliver: bool,
+    ) -> Result<(), QuarantineError> {
+        let _guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
+        let mut job = self.load(id)?;
+        let (taken, kept): (Vec<RecipientState>, Vec<RecipientState>) = job
+            .recipients
+            .drain(..)
+            .partition(|r| recipient.is_none_or(|wanted| r.address.eq_ignore_ascii_case(wanted)));
+        if taken.is_empty() {
+            return Err(QuarantineError::NotFound);
+        }
+        if deliver {
+            let targets: Vec<String> = taken.iter().map(|r| r.address.clone()).collect();
+            let sender = Some(job.sender.as_str()).filter(|s| *s != "<>");
+            self.queue
+                .publish(sender, &targets, &job.payload)
+                .map_err(|_| QuarantineError::Unavailable)?;
+        }
+        if kept.is_empty() {
+            self.spool
+                .remove(id)
+                .map_err(|_| QuarantineError::Unavailable)
+        } else {
+            job.recipients = kept;
+            self.spool
+                .save(&job)
+                .map_err(|_| QuarantineError::Unavailable)
+        }
+    }
+}
+
+/// Copy the legacy server's quarantine (`<legacy>/<YYYYMMDD>/<id>.1` holds the raw
+/// message, `<id>.1.meta` the JSON envelope) into rmail's held spool under
+/// `rmail_root`. The hold time is the file's modification time, so the
+/// 30-day retention continues; entries already past it are skipped. Imported
+/// ids are listed in `<rmail_root>/legacy-imported`, so a rerun skips them even
+/// after they were released or deleted.
+/// Returns (imported, skipped).
+pub fn import_legacy(legacy: &Path, rmail_root: &Path, now: u64) -> Result<(usize, usize), String> {
+    #[derive(Deserialize)]
+    struct Meta {
+        from: Option<String>,
+        #[serde(default)]
+        to: Vec<String>,
+    }
+    let spool = QueueSpool::create(rmail_root.join("held"))
+        .map_err(|_| format!("cannot open {}/held", rmail_root.display()))?;
+    let policy = QueuePolicy {
+        expiry_secs: RETENTION_SECS,
+        ..QueuePolicy::default()
+    };
+    let ledger_path = rmail_root.join("legacy-imported");
+    let mut done: std::collections::HashSet<String> = std::fs::read_to_string(&ledger_path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut ledger = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ledger_path)
+        .map_err(|e| format!("cannot write {}: {e}", ledger_path.display()))?;
+    let (mut imported, mut skipped) = (0, 0);
+    for day in std::fs::read_dir(legacy)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let name = day.file_name().to_string_lossy().into_owned();
+        if name.len() != 8 || !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue; // tmp/, held/ and anything else
+        }
+        for entry in std::fs::read_dir(day.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let Some(meta_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(txn) = meta_name.strip_suffix(".meta") else {
+                continue;
+            };
+            let id = format!("legacy-{}", txn.to_ascii_lowercase());
+            if done.contains(&id) {
+                skipped += 1;
+                continue;
+            }
+            let read = || -> Option<(Meta, Vec<u8>, u64)> {
+                let meta: Meta = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+                let message_path = path.with_file_name(txn);
+                let held_at = std::fs::metadata(&message_path)
+                    .ok()?
+                    .modified()
+                    .ok()?
+                    .duration_since(UNIX_EPOCH)
+                    .ok()?
+                    .as_secs();
+                Some((meta, std::fs::read(&message_path).ok()?, held_at))
+            };
+            let Some((meta, message, held_at)) = read() else {
+                skipped += 1;
+                continue;
+            };
+            if spool.contains(&id) || held_at.saturating_add(RETENTION_SECS) <= now {
+                skipped += 1;
+                continue;
+            }
+            let job = meta
+                .to
+                .iter()
+                .map(|r| RecipientState::new(r.as_str()))
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+                .and_then(|recipients| {
+                    QueueJob::new(
+                        &id,
+                        meta.from
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("<>"),
+                        recipients,
+                        crlf(&message),
+                        held_at,
+                        policy,
+                    )
+                    .ok()
+                });
+            match job.map(|job| spool.publish(&job)) {
+                Some(Ok(_)) => {
+                    use std::io::Write as _;
+                    writeln!(ledger, "{id}").map_err(|e| e.to_string())?;
+                    done.insert(id);
+                    imported += 1;
+                }
+                _ => skipped += 1,
+            }
+        }
+    }
+    Ok((imported, skipped))
+}
+
+/// Bare LF line ends to CRLF (the queue and the summary expect CRLF).
+fn crlf(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(message.len() + message.len() / 32);
+    for (i, &b) in message.iter().enumerate() {
+        if b == b'\n' && (i == 0 || message[i - 1] != b'\r') {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
+}
+
+fn holds_for(job: &QueueJob, recipient: &str) -> bool {
+    job.recipients
+        .iter()
+        .any(|r| r.address.eq_ignore_ascii_case(recipient))
+}
+
+/// Works on a full job or a head-only one from `list_heads`.
+fn summary(job: &QueueJob) -> HeldMessage {
+    let fields = crate::mime::header_fields(crate::mime::split(&job.payload).0);
+    let header = |name: &str| crate::mime::header(&fields, name).unwrap_or_default();
+    let subject: String = crate::mime::decode_words(header("subject"))
+        .chars()
+        .take(200)
+        .collect();
+    let score = header("x-spam-score")
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse().ok());
+    HeldMessage {
+        id: job.id.clone(),
+        sender: job.sender.clone(),
+        recipients: job.recipients.iter().map(|r| r.address.clone()).collect(),
+        subject,
+        score,
+        held_at: job.created_at,
+        expires_at: job.expires_at,
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Hourly retention sweep until `stop` fires.
+pub async fn expire_loop(
+    store: Arc<QuarantineStore>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    loop {
+        let sweep = store.clone();
+        if let Ok(Err(_)) = tokio::task::spawn_blocking(move || sweep.expire(now())).await {
+            eprintln!("quarantine expiry sweep failed");
+        }
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {}
+        }
+    }
+}
+
+pub struct QuarantineAdminState {
+    store: Arc<QuarantineStore>,
+    authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+}
+
+impl QuarantineAdminState {
+    pub fn new(
+        store: Arc<QuarantineStore>,
+        authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    ) -> Self {
+        Self { store, authorizer }
+    }
+
+    pub fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/api/v1/admin/quarantine", get(list))
+            .route("/api/v1/admin/quarantine/{id}", get(show).delete(remove))
+            .route("/api/v1/admin/quarantine/{id}/release", post(release))
+            .with_state(self)
+    }
+}
+
+#[derive(Deserialize)]
+struct RecipientQuery {
+    recipient: Option<String>,
+}
+
+fn error_response(error: QuarantineError) -> Response {
+    let (status, message) = match error {
+        QuarantineError::NotFound => (StatusCode::NOT_FOUND, "no such held message"),
+        QuarantineError::Invalid => (StatusCode::BAD_REQUEST, "invalid request"),
+        QuarantineError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "quarantine unavailable"),
+    };
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+async fn run<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, QuarantineError> + Send + 'static,
+) -> Result<T, QuarantineError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or(Err(QuarantineError::Unavailable))
+}
+
+macro_rules! authorize {
+    ($state:expr, $headers:expr) => {
+        if !$state.authorizer.authorize(&$headers) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+        }
+    };
+}
+
+async fn list(
+    State(state): State<Arc<QuarantineAdminState>>,
+    headers: HeaderMap,
+    Query(query): Query<RecipientQuery>,
+) -> Response {
+    authorize!(state, headers);
+    let store = state.store.clone();
+    match run(move || store.list(query.recipient.as_deref())).await {
+        Ok(held) => Json(json!({ "messages": held })).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn show(
+    State(state): State<Arc<QuarantineAdminState>>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    authorize!(state, headers);
+    let store = state.store.clone();
+    match run(move || store.get(&id)).await {
+        Ok(held) => Json(held).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn release(
+    State(state): State<Arc<QuarantineAdminState>>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<RecipientQuery>,
+) -> Response {
+    authorize!(state, headers);
+    let store = state.store.clone();
+    match run(move || store.release(&id, query.recipient.as_deref())).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn remove(
+    State(state): State<Arc<QuarantineAdminState>>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<RecipientQuery>,
+) -> Response {
+    authorize!(state, headers);
+    let store = state.store.clone();
+    match run(move || store.delete(&id, query.recipient.as_deref())).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Queue(Mutex<Vec<(Option<String>, Vec<String>)>>);
+    impl AliasForwarder for Queue {
+        fn publish(
+            &self,
+            sender: Option<&str>,
+            recipients: &[String],
+            _message: &[u8],
+        ) -> Result<(), crate::alias_forward::ForwardError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((sender.map(str::to_owned), recipients.to_vec()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn imports_legacy_quarantine_keeping_hold_time_and_skipping_reruns() {
+        let legacy = tempfile::tempdir().unwrap();
+        let rmail = tempfile::tempdir().unwrap();
+        let day = legacy.path().join("20261110");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(legacy.path().join("tmp")).unwrap();
+        std::fs::write(
+            day.join("35AA-C836.1"),
+            "Subject: =?UTF-8?Q?Cheap_pills?=\nX-Spam-Score: 12.1\n\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            day.join("35AA-C836.1.meta"),
+            r#"{"transaction":"35AA-C836.1","from":"spam@bad.example","to":["ann@example.com"],"ip":"192.0.2.9"}"#,
+        )
+        .unwrap();
+        std::fs::write(day.join("broken.1.meta"), "not json").unwrap();
+        let held_at = std::fs::metadata(day.join("35AA-C836.1"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = held_at + 60;
+        assert_eq!(
+            import_legacy(legacy.path(), rmail.path(), now).unwrap(),
+            (1, 1)
+        );
+        let store = QuarantineStore::open(rmail.path(), Arc::new(Queue::default())).unwrap();
+        let held = store.list(Some("ann@example.com")).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, "legacy-35aa-c836.1");
+        assert_eq!(held[0].subject, "Cheap pills");
+        assert_eq!(held[0].sender, "spam@bad.example");
+        assert_eq!(held[0].score, Some(12.1));
+        assert_eq!(held[0].held_at, held_at);
+        // A rerun imports nothing new, even after a release removed the entry.
+        store.release("legacy-35aa-c836.1", None).unwrap();
+        assert_eq!(
+            import_legacy(legacy.path(), rmail.path(), now).unwrap(),
+            (0, 2)
+        );
+        assert!(store.list(None).unwrap().is_empty());
+        // Entries past retention are skipped.
+        let later = tempfile::tempdir().unwrap();
+        let expired = held_at + RETENTION_SECS;
+        assert_eq!(
+            import_legacy(legacy.path(), later.path(), expired).unwrap(),
+            (0, 2)
+        );
+    }
+
+    #[test]
+    fn hold_list_release_per_recipient_delete_and_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let store = QuarantineStore::open(dir.path(), queue.clone()).unwrap();
+        let message = b"X-Spam-Score: 9.50 / 15.00\r\nSubject: Win now\r\n\r\nbody\r\n";
+        let id = store
+            .hold(
+                Some("spam@bad.example"),
+                &["a@example.test".into(), "b@example.test".into()],
+                message,
+            )
+            .unwrap();
+        let held = store.list(Some("A@example.test")).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].subject, "Win now");
+        assert_eq!(held[0].score, Some(9.5));
+        assert!(store.list(Some("c@example.test")).unwrap().is_empty());
+
+        // One recipient releases their copy; the other copy stays held.
+        store.release(&id, Some("a@example.test")).unwrap();
+        assert_eq!(
+            queue.0.lock().unwrap()[0],
+            (
+                Some("spam@bad.example".to_owned()),
+                vec!["a@example.test".to_owned()]
+            )
+        );
+        assert_eq!(store.get(&id).unwrap().recipients, ["b@example.test"]);
+        assert_eq!(
+            store.release(&id, Some("a@example.test")),
+            Err(QuarantineError::NotFound)
+        );
+        store.delete(&id, None).unwrap();
+        assert_eq!(store.get(&id), Err(QuarantineError::NotFound));
+
+        let old = store
+            .hold(None, &["a@example.test".into()], message)
+            .unwrap();
+        assert_eq!(store.expire(now()).unwrap(), 0);
+        assert_eq!(store.expire(now() + RETENTION_SECS + 1).unwrap(), 1);
+        assert_eq!(store.get(&old), Err(QuarantineError::NotFound));
+    }
+
+    #[test]
+    fn list_returns_the_newest_entries_when_over_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::open(dir.path(), Arc::new(Queue::default())).unwrap();
+        // Ids sort opposite to hold time, so an id-order bound would keep the oldest.
+        for i in 0..=MAX_LIST as u64 {
+            let job = QueueJob::new(
+                format!("job-{:05}", 99_999 - i),
+                "<>",
+                vec![RecipientState::new("a@example.test").unwrap()],
+                format!("Subject: n{i}\r\n\r\nbody\r\n").into_bytes(),
+                1_000 + i,
+                store.policy,
+            )
+            .unwrap();
+            store.spool.publish(&job).unwrap();
+        }
+        let held = store.list(None).unwrap();
+        assert_eq!(held.len(), MAX_LIST);
+        assert_eq!(held[0].held_at, 1_000 + MAX_LIST as u64);
+        assert_eq!(held[0].subject, format!("n{MAX_LIST}"));
+        assert_eq!(held[MAX_LIST - 1].held_at, 1_001);
+    }
+}

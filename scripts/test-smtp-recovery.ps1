@@ -1,6 +1,6 @@
 #requires -Version 7.0
 param(
-    [string]$TestImage = 'mailtron:smtp-recovery-test'
+    [string]$TestImage = 'rmail:smtp-recovery-test'
 )
 
 # Runs the compiled Linux contract test against a fresh, isolated PostgreSQL.
@@ -8,18 +8,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $dockerContext = 'desktop-linux'
 $projectRoot = Split-Path $PSScriptRoot -Parent
-$runName = 'mailtron-smtp-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+$runName = 'rmail-smtp-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $networkName = "$runName-net"
 $databaseName = "$runName-pg"
 $volumeName = "$runName-pgdata"
 $testStarted = $false
 $testName = "$runName-tests"
 $artifactName = "$runName-artifact"
-$ownerLabel = 'io.mailtron.smtp-test'
+$ownerLabel = 'io.rmail.smtp-test'
 $postgresImage = 'postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc'
 $dockerExecutable = @(Get-Command docker -CommandType Application)[0].Source
-$credentialNames = @('POSTGRES_PASSWORD', 'MAILTRON_LAB_MIGRATOR_PASSWORD', 'MAILTRON_LAB_APP_PASSWORD', 'MAILTRON_LAB_DOVECOT_PASSWORD')
-$urlNames = @('MAILTRON_TEST_BOOTSTRAP_URL', 'MAILTRON_TEST_MIGRATOR_URL', 'MAILTRON_TEST_APP_URL', 'MAILTRON_TEST_DOVECOT_URL')
+$credentialNames = @('POSTGRES_PASSWORD', 'RMAIL_LAB_MIGRATOR_PASSWORD', 'RMAIL_LAB_APP_PASSWORD', 'RMAIL_LAB_DOVECOT_PASSWORD')
+$urlNames = @('RMAIL_TEST_BOOTSTRAP_URL', 'RMAIL_TEST_MIGRATOR_URL', 'RMAIL_TEST_APP_URL', 'RMAIL_TEST_DOVECOT_URL')
 $oldEnvironment = @{}
 $cleanupFailed = $false
 $localContextVerified = $false
@@ -72,7 +72,7 @@ function Invoke-BoundedDocker([string[]]$DockerArguments, [int]$TimeoutSeconds =
 }
 
 function Remove-OwnedContainer([string]$Name) {
-    if ($Name -notmatch '^mailtron-smtp-test-[a-f0-9]{12}-(pg|tests|artifact)$') { throw 'Invalid cleanup container identity.' }
+    if ($Name -notmatch '^rmail-smtp-test-[a-f0-9]{12}-(pg|tests|artifact)$') { throw 'Invalid cleanup container identity.' }
     $inspection = Invoke-BoundedDocker @('container', 'inspect', $Name) -AllowFailure
     if ($inspection.ExitCode -ne 0) { return }
     $item = @($inspection.Output | ConvertFrom-Json)[0]
@@ -92,7 +92,7 @@ function Wait-Marker([string]$Marker, [int]$Seconds) {
     while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
         $item = Assert-Owned $testName
         if (-not $item.State.Running) { throw 'SMTP test exited before coordination marker.' }
-        $probe = Invoke-BoundedDocker @('exec', $testName, '/bin/cat', "/tmp/mailtron-smtp-recovery/$Marker") -TimeoutSeconds 3 -AllowFailure
+        $probe = Invoke-BoundedDocker @('exec', $testName, '/bin/cat', "/tmp/rmail-smtp-recovery/$Marker") -TimeoutSeconds 3 -AllowFailure
         if ($probe.ExitCode -eq 0) {
             if ($probe.Output -cne "$Marker`n") { throw 'Invalid coordination marker.' }
             return
@@ -103,9 +103,9 @@ function Wait-Marker([string]$Marker, [int]$Seconds) {
 }
 function Write-Marker([string]$Marker) {
     $command = switch ($Marker) {
-        'stopped' { "printf 'stopped\n' > /tmp/mailtron-smtp-recovery/stopped.tmp && mv /tmp/mailtron-smtp-recovery/stopped.tmp /tmp/mailtron-smtp-recovery/stopped" }
-        'recovered' { "printf 'recovered\n' > /tmp/mailtron-smtp-recovery/recovered.tmp && mv /tmp/mailtron-smtp-recovery/recovered.tmp /tmp/mailtron-smtp-recovery/recovered" }
-        'acknowledged' { "printf 'acknowledged\n' > /tmp/mailtron-smtp-recovery/acknowledged.tmp && mv /tmp/mailtron-smtp-recovery/acknowledged.tmp /tmp/mailtron-smtp-recovery/acknowledged" }
+        'stopped' { "printf 'stopped\n' > /tmp/rmail-smtp-recovery/stopped.tmp && mv /tmp/rmail-smtp-recovery/stopped.tmp /tmp/rmail-smtp-recovery/stopped" }
+        'recovered' { "printf 'recovered\n' > /tmp/rmail-smtp-recovery/recovered.tmp && mv /tmp/rmail-smtp-recovery/recovered.tmp /tmp/rmail-smtp-recovery/recovered" }
+        'acknowledged' { "printf 'acknowledged\n' > /tmp/rmail-smtp-recovery/acknowledged.tmp && mv /tmp/rmail-smtp-recovery/acknowledged.tmp /tmp/rmail-smtp-recovery/acknowledged" }
         default { throw 'Unknown write marker.' }
     }
     $item = Assert-Owned $testName
@@ -115,7 +115,7 @@ function Write-Marker([string]$Marker) {
 function Wait-Database {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($clock.Elapsed.TotalSeconds -lt 59) {
-        $probe = Invoke-BoundedDocker @('exec', $databaseName, 'pg_isready', '-h', '127.0.0.1', '-U', 'mailtron_bootstrap', '-d', 'mailtron', '-t', '1') -TimeoutSeconds 3 -AllowFailure
+        $probe = Invoke-BoundedDocker @('exec', $databaseName, 'pg_isready', '-h', '127.0.0.1', '-U', 'rmail_bootstrap', '-d', 'rmail', '-t', '1') -TimeoutSeconds 3 -AllowFailure
         if ($probe.ExitCode -eq 0) { return }
         Start-Sleep -Milliseconds 100
     }
@@ -159,9 +159,9 @@ try {
     }
     $image = @((Invoke-BoundedDocker @('image', 'inspect', $TestImage)).Output | ConvertFrom-Json)[0]
     if ($image.Id -notmatch '^sha256:[a-f0-9]{64}$' -or $image.Os -ne 'linux' -or
-        $image.Config.User -ne '10001:10001' -or $image.Config.Labels.'io.mailtron.local-test' -ne 'workspace' -or
+        $image.Config.User -ne '10001:10001' -or $image.Config.Labels.'io.rmail.local-test' -ne 'workspace' -or
         ($image.Config.Volumes -and @($image.Config.Volumes.PSObject.Properties).Count -ne 0)) {
-        throw 'Expected the immutable, non-root Mailtron workspace test image without volumes.'
+        throw 'Expected the immutable, non-root Rmail workspace test image without volumes.'
     }
     $restrictedRun = @('run', '--pull', 'never', '--read-only', '--user', '10001:10001',
         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true', '--no-healthcheck',
@@ -175,11 +175,11 @@ try {
     $tests = @($artifacts | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.profile.test -eq $true -and
         $_.target.name -eq $testTarget -and 'test' -in $_.target.kind -and
-        $_.manifest_path -eq '/build/crates/mailtron/Cargo.toml' -and $_.executable
+        $_.manifest_path -eq '/build/crates/rmail/Cargo.toml' -and $_.executable
     })
     $executablePattern = '^/build/target/debug/deps/' + [regex]::Escape($testTarget) + '-[A-Za-z0-9_-]+$'
     if ($tests.Count -ne 1 -or $tests[0].executable -notmatch $executablePattern) {
-        throw 'Exactly one compiled mailtron integration executable for the selected contract is required.'
+        throw 'Exactly one compiled rmail integration executable for the selected contract is required.'
     }
 
     foreach ($name in ($credentialNames + $urlNames)) { $oldEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -202,8 +202,8 @@ try {
         '--mount', "type=volume,source=$volumeName,target=/var/lib/postgresql",
         '--tmpfs', '/var/run/postgresql:rw,nosuid,nodev,size=16m,mode=1777',
         '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777',
-        '--mount', "type=bind,source=$initPath,target=/docker-entrypoint-initdb.d/10-mailtron-roles.sh,readonly",
-        '--env', 'POSTGRES_USER=mailtron_bootstrap', '--env', 'POSTGRES_DB=mailtron',
+        '--mount', "type=bind,source=$initPath,target=/docker-entrypoint-initdb.d/10-rmail-roles.sh,readonly",
+        '--env', 'POSTGRES_USER=rmail_bootstrap', '--env', 'POSTGRES_DB=rmail',
         '--env', 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256')
     foreach ($name in $credentialNames) { $pgArguments += @('--env', $name) }
     # A deployment may inherit a non-default isolation level. The importer must
@@ -213,19 +213,19 @@ try {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($watch.Elapsed.TotalSeconds -lt 59) {
         $remaining = [Math]::Max(1, [Math]::Min(3, [Math]::Floor(60 - $watch.Elapsed.TotalSeconds)))
-        $probe = Invoke-BoundedDocker @('exec', $databaseName, 'pg_isready', '-h', '127.0.0.1', '-U', 'mailtron_bootstrap', '-d', 'mailtron', '-t', '1') -TimeoutSeconds $remaining -AllowFailure
+        $probe = Invoke-BoundedDocker @('exec', $databaseName, 'pg_isready', '-h', '127.0.0.1', '-U', 'rmail_bootstrap', '-d', 'rmail', '-t', '1') -TimeoutSeconds $remaining -AllowFailure
         if ($probe.ExitCode -eq 0) { $ready = $true; break }
         Start-Sleep -Milliseconds 250
     }
     if (-not $ready) { throw 'Disposable PostgreSQL did not become ready within 60 seconds; logs withheld.' }
-    $roles = @('mailtron_bootstrap', 'mailtron_migrator', 'mailtron_app', 'mailtron_dovecot')
+    $roles = @('rmail_bootstrap', 'rmail_migrator', 'rmail_app', 'rmail_dovecot')
     for ($index = 0; $index -lt $roles.Count; $index++) {
         $password = [Environment]::GetEnvironmentVariable($credentialNames[$index], 'Process')
-        [Environment]::SetEnvironmentVariable($urlNames[$index], "postgresql://$($roles[$index]):$password@${databaseName}:5432/mailtron", 'Process')
+        [Environment]::SetEnvironmentVariable($urlNames[$index], "postgresql://$($roles[$index]):$password@${databaseName}:5432/rmail", 'Process')
     }
-    $testArguments = $restrictedRun + @('--name', $testName, '--network', $networkName, '--workdir', '/build/crates/mailtron')
+    $testArguments = $restrictedRun + @('--name', $testName, '--network', $networkName, '--workdir', '/build/crates/rmail')
     foreach ($name in $urlNames) { $testArguments += @('--env', $name) }
-    $testArguments += @('--detach', '--env', 'MAILTRON_TEST_SMTP_RECOVERY=1')
+    $testArguments += @('--detach', '--env', 'RMAIL_TEST_SMTP_RECOVERY=1')
     $null = Invoke-BoundedDocker ($testArguments + @('--entrypoint', '/usr/bin/timeout', $image.Id,
         '--signal=TERM', '--kill-after=5s', '300s', $tests[0].executable,
         '--ignored', '--exact', $requiredTest, '--test-threads=1'))
@@ -286,7 +286,7 @@ try {
             try { Remove-OwnedContainer $name } catch { $cleanupFailed = $true }
         }
         try {
-            if ($volumeName -notmatch '^mailtron-smtp-test-[a-f0-9]{12}-pgdata$') { throw 'Invalid cleanup volume identity.' }
+            if ($volumeName -notmatch '^rmail-smtp-test-[a-f0-9]{12}-pgdata$') { throw 'Invalid cleanup volume identity.' }
             $inspection = Invoke-BoundedDocker @('volume', 'inspect', $volumeName) -AllowFailure
             if ($inspection.ExitCode -eq 0) {
                 $volume = @($inspection.Output | ConvertFrom-Json)[0]
@@ -295,7 +295,7 @@ try {
             }
         } catch { $cleanupFailed = $true }
         try {
-            if ($networkName -notmatch '^mailtron-smtp-test-[a-f0-9]{12}-net$') { throw 'Invalid cleanup network identity.' }
+            if ($networkName -notmatch '^rmail-smtp-test-[a-f0-9]{12}-net$') { throw 'Invalid cleanup network identity.' }
             $inspection = Invoke-BoundedDocker @('network', 'inspect', $networkName) -AllowFailure
             if ($inspection.ExitCode -eq 0) {
                 $network = @($inspection.Output | ConvertFrom-Json)[0]

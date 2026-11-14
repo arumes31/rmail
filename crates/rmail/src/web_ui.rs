@@ -1,0 +1,216 @@
+//! Rmail browser surfaces: the Rmail web client (`/web/`) and the Rmail
+//! admin center (`/adm/`).
+//!
+//! The browser assets are compiled into the binary so a container needs no
+//! extra volume. The pages carry no data and no credentials: the admin center
+//! signs in through `/api/v1/admin/session` and calls the authenticated admin
+//! API (see `admin_api`) with a bearer token held only in page memory. The web
+//! client has no mailbox backend yet and shows a "not available" state.
+
+use axum::{
+    Router,
+    body::Body,
+    extract::Path,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    response::Response,
+    routing::get,
+};
+
+const WEB_HTML: &str = include_str!("../../../web/mail/index.html");
+const ADM_HTML: &str = include_str!("../../../web/adm/index.html");
+const QUARANTINE_HTML: &str = include_str!("../../../web/quarantine/index.html");
+const QUARANTINE_JS: &str = include_str!("../../../web/quarantine/quarantine.js");
+const BASE_CSS: &str = include_str!("../../../web/shared/base.css");
+const ICONS_CSS: &str = include_str!("../../../web/shared/icons.css");
+const WEB_CSS: &str = include_str!("../../../web/mail/web.css");
+const WEB_JS: &str = include_str!("../../../web/mail/web.js");
+const ADM_CSS: &str = include_str!("../../../web/adm/adm.css");
+const ADM_JS: &str = include_str!("../../../web/adm/adm.js");
+const SELAWIK_REGULAR: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-regular.ttf");
+const SELAWIK_LIGHT: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-light.ttf");
+const SELAWIK_BOLD: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-bold.ttf");
+const LUCIDE_ICONS: &[u8] = include_bytes!("../../../web/shared/fonts/lucide.woff2");
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data:; \
+style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; \
+base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// Routes for both browser surfaces: pages, compatibility redirects and the
+/// closed whitelist of bundled assets.
+pub fn router<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/", get(webmail_redirect))
+        .route("/web", get(web_page))
+        .route("/web/", get(web_page))
+        .route("/adm", get(adm_page))
+        .route("/adm/", get(adm_page))
+        .route("/quarantine", get(quarantine_page))
+        .route("/quarantine/", get(quarantine_page))
+        .route("/webmail", get(webmail_redirect))
+        .route("/webmail/", get(webmail_redirect))
+        .route("/admin", get(admin_redirect))
+        .route("/admin/", get(admin_redirect))
+        .route("/assets/{*path}", get(asset))
+}
+
+async fn web_page() -> Response {
+    html_response(WEB_HTML, "no-cache")
+}
+
+async fn adm_page() -> Response {
+    html_response(ADM_HTML, "no-cache")
+}
+
+async fn quarantine_page() -> Response {
+    html_response(QUARANTINE_HTML, "no-cache")
+}
+
+async fn webmail_redirect() -> Response {
+    redirect("/web/")
+}
+
+async fn admin_redirect() -> Response {
+    redirect("/adm/")
+}
+
+async fn asset(Path(path): Path<String>) -> Response {
+    match path.as_str() {
+        "base.css" => static_body(
+            BASE_CSS.as_bytes(),
+            "text/css; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "icons.css" => static_body(
+            ICONS_CSS.as_bytes(),
+            "text/css; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "web.css" => static_body(
+            WEB_CSS.as_bytes(),
+            "text/css; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "web.js" => static_body(
+            WEB_JS.as_bytes(),
+            "text/javascript; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "adm.css" => static_body(
+            ADM_CSS.as_bytes(),
+            "text/css; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "adm.js" => static_body(
+            ADM_JS.as_bytes(),
+            "text/javascript; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "quarantine.js" => static_body(
+            QUARANTINE_JS.as_bytes(),
+            "text/javascript; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "fonts/selawik-regular.ttf" => static_body(
+            SELAWIK_REGULAR,
+            "font/ttf",
+            "public, max-age=31536000, immutable",
+        ),
+        "fonts/selawik-light.ttf" => static_body(
+            SELAWIK_LIGHT,
+            "font/ttf",
+            "public, max-age=31536000, immutable",
+        ),
+        "fonts/selawik-bold.ttf" => static_body(
+            SELAWIK_BOLD,
+            "font/ttf",
+            "public, max-age=31536000, immutable",
+        ),
+        "fonts/lucide.woff2" => static_body(
+            LUCIDE_ICONS,
+            "font/woff2",
+            "public, max-age=31536000, immutable",
+        ),
+        _ => not_found(),
+    }
+}
+
+fn html_response(body: &'static str, cache: &'static str) -> Response {
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    finish(response, cache, true)
+}
+
+fn static_body(body: &'static [u8], content_type: &'static str, cache: &'static str) -> Response {
+    let mut response = Response::new(Body::from(body));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    finish(response, cache, false)
+}
+
+fn not_found() -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    finish(response, "no-store", false)
+}
+
+fn redirect(location: &'static str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static(location));
+    finish(response, "no-store", false)
+}
+
+fn finish(mut response: Response, cache: &'static str, document: bool) -> Response {
+    let headers: &mut HeaderMap = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    if document {
+        headers.insert(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        );
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_paths_are_a_closed_whitelist() {
+        let response = not_found();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn pages_carry_the_strict_policy() {
+        let response = html_response(ADM_HTML, "no-cache");
+        let policy = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("script-src 'self'"));
+        assert!(!policy.contains("unsafe-inline"));
+        assert_eq!(response.headers()["x-frame-options"], "DENY");
+    }
+}

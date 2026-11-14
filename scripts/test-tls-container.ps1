@@ -1,10 +1,10 @@
 #requires -Version 7.0
-param([switch]$SkipBuild, [string]$CodecRuntimeContext)
+param([switch]$SkipBuild)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $dockerContext = 'desktop-linux'
-$testImage = 'mailtron:tls-test'
+$testImage = 'rmail:tls-test'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 
 function Invoke-TestDocker([string[]]$DockerArguments) {
@@ -23,27 +23,20 @@ $osType = ((Invoke-TestDocker @('info', '--format', '{{.OSType}}')) -join "`n").
 if ($osType -ne 'linux') { throw 'TLS tests require the local Linux Docker engine.' }
 
 if (-not $SkipBuild) {
-    if (-not $CodecRuntimeContext) {
-        throw 'Pass -CodecRuntimeContext with the explicitly reviewed local codec bundle; this runner never downloads a codec bundle automatically.'
-    }
-    $codecContextPath = (Resolve-Path -LiteralPath $CodecRuntimeContext -ErrorAction Stop).Path
-    if (-not (Test-Path -LiteralPath (Join-Path $codecContextPath 'components.json') -PathType Leaf)) {
-        throw 'Codec input context is missing its component manifest.'
-    }
     # Pin this context's daemon-bound builder, overriding BUILDX_BUILDER as well.
-    Invoke-TestDocker @('build', '--builder', $dockerContext, '--pull=false', '--build-context', "codec-runtime=$codecContextPath", '--target', 'test', '--tag', $testImage, '--file', (Join-Path $projectRoot 'Dockerfile'), $projectRoot)
+    Invoke-TestDocker @('build', '--builder', $dockerContext, '--pull=false', '--target', 'test', '--tag', $testImage, '--file', (Join-Path $projectRoot 'Dockerfile'), $projectRoot)
 }
 
 # Resolve the tag once; inspection and both runs use this same immutable image.
 $image = ((Invoke-TestDocker @('image', 'inspect', $testImage)) -join "`n" | ConvertFrom-Json)[0]
-if ($image.Config.Labels.'io.mailtron.local-test' -ne 'workspace' -or $image.Config.User -ne '10001:10001') {
-    throw 'Expected the local, non-root Mailtron workspace test image.'
+if ($image.Config.Labels.'io.rmail.local-test' -ne 'workspace' -or $image.Config.User -ne '10001:10001') {
+    throw 'Expected the local, non-root Rmail workspace test image.'
 }
 if ($image.Config.Volumes -and @($image.Config.Volumes.PSObject.Properties).Count -ne 0) {
     throw 'Test image must not declare volumes.'
 }
 if ($image.Os -ne 'linux' -or $image.Architecture -ne 'amd64') {
-    throw 'Workspace codec tests require a Linux AMD64 image with the verified native bundle.'
+    throw 'Workspace tests require a Linux AMD64 image.'
 }
 $runArguments = @(
     'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only',
@@ -80,19 +73,10 @@ foreach ($artifact in $testArtifacts) {
     $packageDirectory = $artifact.manifest_path.Substring(0, $artifact.manifest_path.LastIndexOf('/'))
     $commands.Add("cd '$packageDirectory'")
     $commands.Add("printf '%s\n' 'Running $($artifact.executable)'")
-    if ($artifact.target.name -eq 'mailtron' -and $artifact.target.kind -contains 'lib') {
-        # Every library test still runs once. Isolate the native Body groups
-        # so their independent operation deadlines do not share one180s cap.
+    if ($artifact.target.name -eq 'rmail' -and $artifact.target.kind -contains 'lib') {
+        # Every library test runs exactly once in one group.
         $libraryGroups = [Collections.Generic.List[object]]::new()
-        $libraryGroups.Add([pscustomobject]@{ Name = 'baseline'; Filter = $null; Skip = @('header_decode::body_codec::', 'mime_body::tests::', 'message_stream::body_buffer_tests::'); Exact = $false; Seconds = 180 })
-        $libraryGroups.Add([pscustomobject]@{ Name = 'body-codec-small'; Filter = 'header_decode::body_codec::'; Skip = @('full_sixty_four_mib'); Exact = $false; Seconds = 180 })
-        $libraryGroups.Add([pscustomobject]@{ Name = 'mime-body'; Filter = 'mime_body::tests::'; Skip = @(); Exact = $false; Seconds = 180 })
-        $libraryGroups.Add([pscustomobject]@{ Name = 'body-buffer'; Filter = 'message_stream::body_buffer_tests::'; Skip = @(); Exact = $false; Seconds = 180 })
-        foreach ($operation in @('decode', 'encode', 'base64')) {
-            # Preserve each actual180s codec deadline and allow factory startup.
-            $case = "header_decode::body_codec::native_tests::full_sixty_four_mib_$($operation)_uses_actual_whole_codec_without_header_caps"
-            $libraryGroups.Add([pscustomobject]@{ Name = "body-codec-64m-$operation"; Filter = $case; Skip = @(); Exact = $true; Seconds = 190 })
-        }
+        $libraryGroups.Add([pscustomobject]@{ Name = 'baseline'; Filter = $null; Skip = @(); Exact = $false; Seconds = 180 })
 
         # Cargo --no-run metadata proves that the harness was built, not that a
         # filter still matches. Ask this same immutable executable exactly once.

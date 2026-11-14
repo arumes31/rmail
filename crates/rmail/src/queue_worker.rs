@@ -1,0 +1,808 @@
+//! Bounded durable-queue retry worker cycle.
+//!
+//! One cycle lists the spool, runs every due job through an injected async
+//! delivery callback, records per-recipient outcomes, reschedules temporary
+//! failures and persists each job atomically. It owns no SMTP client and no
+//! outbound MX logic; the caller supplies delivery.
+//!
+//! Delivery is at-least-once: the callback runs before the updated job is
+//! saved, so a crash in between can redeliver. Duplicate suppression belongs to
+//! the downstream delivery layer.
+
+use std::future::Future;
+
+use crate::queue_dsn::{DsnError, DsnPolicy, enqueue_dsns};
+use crate::queue_spool::{
+    QueueError, QueueJob, QueuePolicy, QueueSpool, QueueState, RecipientOutcome,
+};
+
+pub const MAX_JOBS_PER_CYCLE: usize = 10_000;
+/// Hop limit (Postfix `hopcount_limit` default): a message carrying more
+/// `Received:` fields is looping and bounces with 5.4.6.
+pub const MAX_RECEIVED_HOPS: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerLimits {
+    pub max_jobs_per_cycle: usize,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            max_jobs_per_cycle: 32,
+        }
+    }
+}
+
+impl WorkerLimits {
+    pub fn validate(self) -> Result<(), QueueError> {
+        if !(1..=MAX_JOBS_PER_CYCLE).contains(&self.max_jobs_per_cycle) {
+            return Err(QueueError::InvalidJob);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipientResult {
+    pub index: usize,
+    pub outcome: RecipientOutcome,
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CycleSummary {
+    pub listed: usize,
+    /// Jobs that were due and handed to the delivery callback.
+    pub attempted: usize,
+    pub delivered: usize,
+    pub deferred: usize,
+    pub failed: usize,
+    /// Jobs whose next attempt is still in the future or that are terminal.
+    pub skipped: usize,
+    /// More jobs existed than the per-cycle bound.
+    pub truncated: bool,
+    pub dsns_enqueued: usize,
+    pub dsn_duplicates: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerError {
+    Queue(QueueError),
+    Dsn(DsnError),
+}
+
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Queue(error) => write!(formatter, "queue worker: {error}"),
+            Self::Dsn(error) => write!(formatter, "queue worker: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for WorkerError {}
+
+impl From<QueueError> for WorkerError {
+    fn from(error: QueueError) -> Self {
+        Self::Queue(error)
+    }
+}
+
+impl From<DsnError> for WorkerError {
+    fn from(error: DsnError) -> Self {
+        Self::Dsn(error)
+    }
+}
+
+/// Run one due-job cycle. The callback returns one [`RecipientResult`] per
+/// recipient it resolved; an `Err` is treated as a temporary failure and the
+/// job is rescheduled. With `dsn`, terminal failures also enqueue one DSN per
+/// undelivered recipient (idempotent through the spool).
+pub async fn run_cycle<F, Fut>(
+    spool: &QueueSpool,
+    policy: QueuePolicy,
+    limits: WorkerLimits,
+    now: u64,
+    dsn: Option<&DsnPolicy>,
+    mut deliver: F,
+) -> Result<CycleSummary, WorkerError>
+where
+    F: FnMut(&QueueJob) -> Fut,
+    Fut: Future<Output = Result<Vec<RecipientResult>, ()>>,
+{
+    policy.validate()?;
+    limits.validate()?;
+    // Without DSNs, failed jobs stay in the spool for the admin view until
+    // FAILED_RETENTION_SECS after expiry; keep them out of the bounded window
+    // (except when due for removal) so they cannot starve pending jobs.
+    // Deferred jobs that are not due yet stay out of the window too, or a few
+    // dozen deferrals to one dead domain would starve every newer job.
+    // Listing reads the spool directory and job files; keep it off the
+    // async workers.
+    let listing = {
+        let spool = spool.clone();
+        let with_dsn = dsn.is_some();
+        tokio::task::spawn_blocking(move || {
+            spool.list_filtered(limits.max_jobs_per_cycle, |job| {
+                match job.state(now, policy) {
+                    QueueState::Pending | QueueState::Deferred => job.next_attempt_at <= now,
+                    QueueState::Delivered => true,
+                    QueueState::Failed => with_dsn || failed_retention_over(job, now),
+                }
+            })
+        })
+        .await
+        .map_err(|_| QueueError::Io)??
+    };
+    let mut summary = CycleSummary {
+        listed: listing.jobs.len(),
+        truncated: listing.truncated,
+        ..CycleSummary::default()
+    };
+    let mut due = Vec::new();
+    for (_, job) in listing.jobs {
+        let state = job.state(now, policy);
+        if !matches!(state, QueueState::Pending | QueueState::Deferred) || job.next_attempt_at > now
+        {
+            summary.skipped += 1;
+            if state == QueueState::Delivered {
+                // Leftover from a crash between save and remove.
+                spool.remove(&job.id)?;
+            } else if state == QueueState::Failed
+                && let Some(dsn) = dsn
+            {
+                let generated = enqueue_dsns(spool, &job, now, policy, dsn)?;
+                summary.dsns_enqueued += generated.enqueued;
+                summary.dsn_duplicates += generated.duplicates;
+                spool.remove(&job.id)?;
+            } else if state == QueueState::Failed && failed_retention_over(&job, now) {
+                spool.remove(&job.id)?;
+            }
+            continue;
+        }
+        due.push(job);
+    }
+    // A few deliveries at once, so one slow or blackholed domain does not hold
+    // up every other job in the cycle.
+    let mut due = due.into_iter().peekable();
+    while due.peek().is_some() {
+        let batch: Vec<QueueJob> = due.by_ref().take(DELIVERY_CONCURRENCY).collect();
+        let results = futures_util::future::join_all(batch.iter().map(|job| {
+            let attempt = (received_hops(&job.payload) <= MAX_RECEIVED_HOPS).then(|| deliver(job));
+            async move {
+                match attempt {
+                    Some(attempt) => attempt.await,
+                    None => Ok(loop_results(job)),
+                }
+            }
+        }))
+        .await;
+        for (mut job, result) in batch.into_iter().zip(results) {
+            summary.attempted += 1;
+            match result {
+                Ok(results) => {
+                    apply_results(&mut job, &results)?;
+                    if job.all_delivered() {
+                        // Terminal jobs leave the spool: the listing is bounded, so
+                        // retained jobs would eventually starve new ones.
+                        if save_unless_deleted(spool, &job)? {
+                            spool.remove(&job.id)?;
+                        }
+                        summary.delivered += 1;
+                        continue;
+                    }
+                }
+                Err(()) => {
+                    // Temporary failure: keep recorded outcomes and reschedule.
+                }
+            }
+            let scheduled = job.schedule_next(now, policy)?;
+            if !save_unless_deleted(spool, &job)? {
+                summary.skipped += 1;
+                continue;
+            }
+            if job.all_delivered() {
+                spool.remove(&job.id)?;
+                summary.delivered += 1;
+            } else if scheduled {
+                summary.deferred += 1;
+            } else {
+                summary.failed += 1;
+                if let Some(dsn) = dsn {
+                    let generated = enqueue_dsns(spool, &job, now, policy, dsn)?;
+                    summary.dsns_enqueued += generated.enqueued;
+                    summary.dsn_duplicates += generated.duplicates;
+                    spool.remove(&job.id)?;
+                }
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Deliveries run concurrently within one cycle.
+const DELIVERY_CONCURRENCY: usize = 4;
+
+/// Save a job unless an admin deleted it while it was being delivered: that
+/// save is refused on purpose and must not abort the rest of the cycle.
+fn save_unless_deleted(spool: &QueueSpool, job: &QueueJob) -> Result<bool, QueueError> {
+    match spool.save(job) {
+        Ok(()) => Ok(true),
+        Err(_) if !spool.contains(&job.id) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// How long a failed job stays visible (without DSNs) after its expiry.
+pub const FAILED_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+
+fn failed_retention_over(job: &QueueJob, now: u64) -> bool {
+    now >= job.expires_at.saturating_add(FAILED_RETENTION_SECS)
+}
+
+/// Count top-level `Received:` header fields (folded continuations and the
+/// body, including embedded messages, are not counted).
+pub fn received_hops(message: &[u8]) -> usize {
+    message
+        .split(|&byte| byte == b'\n')
+        .take_while(|line| !line.is_empty() && *line != b"\r")
+        .filter(|line| {
+            line.get(..9)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"received:"))
+                || line
+                    .get(..13)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"delivered-to:"))
+        })
+        .count()
+}
+
+/// Permanently fail every still-open recipient of a looping message.
+fn loop_results(job: &QueueJob) -> Vec<RecipientResult> {
+    job.recipients
+        .iter()
+        .enumerate()
+        .filter(|(_, recipient)| recipient.outcome.is_open())
+        .map(|(index, _)| RecipientResult {
+            index,
+            outcome: RecipientOutcome::Failed,
+            status: Some("5.4.6 routing loop detected".to_owned()),
+        })
+        .collect()
+}
+
+fn apply_results(job: &mut QueueJob, results: &[RecipientResult]) -> Result<(), QueueError> {
+    let mut seen = vec![false; job.recipients.len()];
+    for result in results {
+        if result.index >= job.recipients.len() || seen[result.index] {
+            return Err(QueueError::InvalidJob);
+        }
+        seen[result.index] = true;
+        job.record_outcome(result.index, result.outcome, result.status.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Map outbound SMTP statuses back onto job recipient indexes, preserving the
+/// job's recipient order. A missing status is a temporary failure.
+pub fn recipient_results_from_statuses(
+    job: &QueueJob,
+    statuses: &[crate::outbound::RecipientStatus],
+) -> Vec<RecipientResult> {
+    job.recipients
+        .iter()
+        .enumerate()
+        .map(|(index, recipient)| {
+            let status = statuses
+                .iter()
+                .find(|status| status.address.eq_ignore_ascii_case(&recipient.address));
+            RecipientResult {
+                index,
+                outcome: status
+                    .map(|status| status.outcome)
+                    .unwrap_or(RecipientOutcome::Deferred),
+                status: Some(
+                    status
+                        .and_then(|status| status.status.clone())
+                        .unwrap_or_else(|| "4.4.1 delivery not attempted".to_owned()),
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Delivery adapter for [`run_cycle`]: plan the job's domains and hand each to
+/// the outbound SMTP client. The caller owns the client/resolver; a worker
+/// closure can clone the job and wrap this in an async block.
+pub async fn deliver_via_smtp(
+    client: &crate::outbound_smtp::SmtpClient,
+    resolver: &dyn crate::dns::DnsResolver,
+    job: &QueueJob,
+    limits: crate::outbound::OutboundLimits,
+    tls: crate::outbound::TlsPolicy,
+) -> Vec<RecipientResult> {
+    let statuses = crate::outbound_smtp::deliver_job(client, resolver, job, limits, tls).await;
+    recipient_results_from_statuses(job, &statuses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue_spool::{QueuePolicy, QueueSpool, RecipientState};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn policy() -> QueuePolicy {
+        QueuePolicy {
+            base_retry_secs: 10,
+            max_retry_secs: 40,
+            max_attempts: 3,
+            expiry_secs: 100,
+        }
+    }
+
+    fn make_spool() -> (tempfile::TempDir, QueueSpool) {
+        let root = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        (root, spool)
+    }
+
+    fn job(id: &str) -> QueueJob {
+        QueueJob::new(
+            id,
+            "sender@example.org",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            format!("Subject: {id}\r\n\r\nbody\r\n").into_bytes(),
+            0,
+            policy(),
+        )
+        .unwrap()
+    }
+
+    fn limits() -> WorkerLimits {
+        WorkerLimits {
+            max_jobs_per_cycle: 10,
+        }
+    }
+
+    #[test]
+    fn delivered_to_lines_count_as_hops() {
+        let message = b"Delivered-To: a@x.test\r\nReceived: from x\r\nDELIVERED-TO: b@x.test\r\n\r\nDelivered-To: body\r\n";
+        assert_eq!(received_hops(message), 3);
+    }
+
+    #[tokio::test]
+    async fn deferred_jobs_not_due_never_fill_the_window() {
+        let (_root, spool) = make_spool();
+        for n in 0..10 {
+            let mut deferred = job(&format!("a-deferred-{n:02}"));
+            deferred.next_attempt_at = 1_000;
+            spool.publish(&deferred).unwrap();
+        }
+        spool.publish(&job("z-new")).unwrap();
+        let attempted = Rc::new(RefCell::new(Vec::new()));
+        let seen = attempted.clone();
+        run_cycle(&spool, policy(), limits(), 0, None, move |job| {
+            seen.borrow_mut().push(job.id.clone());
+            async { Err(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*attempted.borrow(), vec!["z-new".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn delivers_due_jobs_and_reschedules_or_fails_others() {
+        let (_root, spool) = make_spool();
+        let delivered = job("a-delivered");
+        spool.publish(&delivered).unwrap();
+        let retryable = job("b-retryable");
+        spool.publish(&retryable).unwrap();
+        let hard_failure = job("c-hard");
+        spool.publish(&hard_failure).unwrap();
+        let not_due = {
+            let mut job = job("d-not-due");
+            job.next_attempt_at = 1_000;
+            job
+        };
+        spool.publish(&not_due).unwrap();
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let seen_calls = calls.clone();
+        let summary = run_cycle(&spool, policy(), limits(), 0, None, move |job| {
+            let id = job.id.clone();
+            let calls = seen_calls.clone();
+            async move {
+                calls.borrow_mut().push(id.clone());
+                Ok(match id.as_str() {
+                    "a-delivered" => vec![RecipientResult {
+                        index: 0,
+                        outcome: RecipientOutcome::Delivered,
+                        status: Some("2.0.0 ok".to_owned()),
+                    }],
+                    "b-retryable" => vec![RecipientResult {
+                        index: 0,
+                        outcome: RecipientOutcome::Deferred,
+                        status: Some("4.2.0 mailbox full".to_owned()),
+                    }],
+                    _ => vec![RecipientResult {
+                        index: 0,
+                        outcome: RecipientOutcome::Failed,
+                        status: Some("5.1.1 unknown".to_owned()),
+                    }],
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        // The not-due job stays out of the window entirely.
+        assert_eq!(summary.listed, 3);
+        assert_eq!(summary.attempted, 3);
+        assert_eq!(summary.delivered, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.deferred, 1);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(&*calls.borrow(), &["a-delivered", "b-retryable", "c-hard"]);
+
+        // Delivered jobs leave the spool so they cannot starve the bounded listing.
+        assert_eq!(spool.load("a-delivered"), Err(QueueError::Io));
+
+        let retryable = spool.load("b-retryable").unwrap();
+        assert_eq!(retryable.state(0, policy()), QueueState::Deferred);
+        assert_eq!(retryable.attempts, 1);
+        assert_eq!(retryable.next_attempt_at, 10);
+
+        let failed = spool.load("c-hard").unwrap();
+        assert_eq!(failed.state(0, policy()), QueueState::Failed);
+        assert_eq!(failed.attempts, 0);
+
+        let not_due = spool.load("d-not-due").unwrap();
+        assert_eq!(not_due.attempts, 0);
+        assert!(not_due.recipients[0].status.is_none());
+    }
+
+    #[tokio::test]
+    async fn callback_errors_are_temporary_and_invalid_reports_abort() {
+        let (_root, spool) = make_spool();
+        spool.publish(&job("err")).unwrap();
+        let summary = run_cycle(&spool, policy(), limits(), 0, None, |_| async { Err(()) })
+            .await
+            .unwrap();
+        assert_eq!(summary.deferred, 1);
+        let loaded = spool.load("err").unwrap();
+        assert_eq!(loaded.attempts, 1);
+        assert_eq!(loaded.next_attempt_at, 10);
+        assert_eq!(loaded.state(0, policy()), QueueState::Deferred);
+
+        let mut bad = job("bad");
+        bad.recipients
+            .push(RecipientState::new("bob@example.test").unwrap());
+        spool.publish(&bad).unwrap();
+        let error = run_cycle(&spool, policy(), limits(), 10, None, |_| async {
+            Ok(vec![
+                RecipientResult {
+                    index: 0,
+                    outcome: RecipientOutcome::Delivered,
+                    status: None,
+                },
+                RecipientResult {
+                    index: 0,
+                    outcome: RecipientOutcome::Delivered,
+                    status: None,
+                },
+            ])
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, WorkerError::Queue(QueueError::InvalidJob));
+        assert_eq!(spool.load("bad").unwrap().attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn cycle_bounds_and_expired_jobs_are_respected() {
+        let (_root, spool) = make_spool();
+        for id in ["a", "b", "c"] {
+            spool.publish(&job(id)).unwrap();
+        }
+        let summary = run_cycle(
+            &spool,
+            policy(),
+            WorkerLimits {
+                max_jobs_per_cycle: 2,
+            },
+            0,
+            None,
+            |_| async {
+                Ok(vec![RecipientResult {
+                    index: 0,
+                    outcome: RecipientOutcome::Delivered,
+                    status: None,
+                }])
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.listed, 2);
+        assert!(summary.truncated);
+        assert_eq!(summary.delivered, 2);
+
+        let (_root2, spool2) = make_spool();
+        let mut expired = job("expired");
+        expired.expires_at = 0;
+        spool2.publish(&expired).unwrap();
+        let summary = run_cycle(&spool2, policy(), limits(), 0, None, |_| async {
+            panic!("expired job must not be delivered")
+        })
+        .await
+        .unwrap();
+        // Without DSNs a failed job is retained but kept out of the window.
+        assert_eq!(summary.attempted, 0);
+        assert_eq!(summary.listed, 0);
+        assert_eq!(spool2.load("expired").unwrap().attempts, 0);
+
+        assert_eq!(
+            WorkerLimits {
+                max_jobs_per_cycle: 0
+            }
+            .validate(),
+            Err(QueueError::InvalidJob)
+        );
+        assert_eq!(
+            run_cycle(
+                &spool,
+                policy(),
+                WorkerLimits {
+                    max_jobs_per_cycle: 0
+                },
+                0,
+                None,
+                |_| async { Ok(Vec::new()) }
+            )
+            .await,
+            Err(WorkerError::Queue(QueueError::InvalidJob))
+        );
+    }
+    #[tokio::test]
+    async fn retained_failed_jobs_do_not_starve_pending_ones() {
+        let (_root, spool) = make_spool();
+        for id in ["a-failed", "b-failed", "c-failed"] {
+            let mut failed = job(id);
+            failed.expires_at = 0;
+            spool.publish(&failed).unwrap();
+        }
+        spool.publish(&job("z-pending")).unwrap();
+        let summary = run_cycle(
+            &spool,
+            policy(),
+            WorkerLimits {
+                max_jobs_per_cycle: 1,
+            },
+            1,
+            None,
+            |_| async {
+                Ok(vec![RecipientResult {
+                    index: 0,
+                    outcome: RecipientOutcome::Delivered,
+                    status: None,
+                }])
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(summary.delivered, 1);
+        assert!(spool.load("z-pending").is_err());
+        // Failed jobs stay visible to the admin listing.
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 3);
+
+        // After the retention window they are removed, without DSNs too.
+        let summary = run_cycle(
+            &spool,
+            policy(),
+            WorkerLimits {
+                max_jobs_per_cycle: 1,
+            },
+            FAILED_RETENTION_SECS,
+            None,
+            |_| async { Err(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.attempted, 0);
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn messages_over_the_hop_limit_fail_as_routing_loops() {
+        let (_root, spool) = make_spool();
+        let payload = |hops: usize| {
+            let mut payload = Vec::new();
+            for hop in 0..hops {
+                payload
+                    .extend_from_slice(format!("RECEIVED: from h{hop}\r\n\tby x\r\n").as_bytes());
+            }
+            // Body lines (e.g. an embedded message) are not hops.
+            payload.extend_from_slice(b"Subject: x\r\n\r\nReceived: body line\r\n");
+            payload
+        };
+        let mut looping = job("loop");
+        looping.payload = payload(MAX_RECEIVED_HOPS + 1);
+        assert_eq!(received_hops(&looping.payload), MAX_RECEIVED_HOPS + 1);
+        spool.publish(&looping).unwrap();
+        let mut at_limit = job("at-limit");
+        at_limit.payload = payload(MAX_RECEIVED_HOPS);
+        assert_eq!(received_hops(&at_limit.payload), MAX_RECEIVED_HOPS);
+        spool.publish(&at_limit).unwrap();
+
+        let summary = run_cycle(&spool, policy(), limits(), 0, None, |job| {
+            assert_eq!(job.id, "at-limit", "looping job must not be delivered");
+            async {
+                Ok(vec![RecipientResult {
+                    index: 0,
+                    outcome: RecipientOutcome::Delivered,
+                    status: None,
+                }])
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary.delivered, 1);
+        assert_eq!(summary.failed, 1);
+        let failed = spool.load("loop").unwrap();
+        assert_eq!(failed.recipients[0].outcome, RecipientOutcome::Failed);
+        assert_eq!(
+            failed.recipients[0].status.as_deref(),
+            Some("5.4.6 routing loop detected")
+        );
+    }
+
+    #[test]
+    fn smtp_statuses_map_to_recipient_results() {
+        use crate::outbound::RecipientStatus;
+        let job = QueueJob::new(
+            "map",
+            "sender@example.org",
+            vec![
+                RecipientState::new("alice@example.test").unwrap(),
+                RecipientState::new("bob@example.test").unwrap(),
+            ],
+            b"x".to_vec(),
+            0,
+            policy(),
+        )
+        .unwrap();
+        let statuses = vec![
+            RecipientStatus {
+                address: "bob@example.test".into(),
+                outcome: RecipientOutcome::Failed,
+                status: Some("550 5.1.1 unknown".into()),
+            },
+            RecipientStatus {
+                address: "alice@example.test".into(),
+                outcome: RecipientOutcome::Delivered,
+                status: Some("2.0.0 ok".into()),
+            },
+        ];
+        let results = recipient_results_from_statuses(&job, &statuses);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].index, 0);
+        assert_eq!(results[0].outcome, RecipientOutcome::Delivered);
+        assert_eq!(results[0].status.as_deref(), Some("2.0.0 ok"));
+        assert_eq!(results[1].index, 1);
+        assert_eq!(results[1].outcome, RecipientOutcome::Failed);
+        assert_eq!(results[1].status.as_deref(), Some("550 5.1.1 unknown"));
+
+        let missing = recipient_results_from_statuses(&job, &[]);
+        assert!(
+            missing
+                .iter()
+                .all(|result| result.outcome == RecipientOutcome::Deferred)
+        );
+    }
+}
+
+#[cfg(test)]
+mod dsn_tests {
+    use super::*;
+    use crate::queue_dsn::DsnPolicy;
+    use crate::queue_spool::{QueuePolicy, QueueSpool, RecipientState};
+
+    fn policy() -> QueuePolicy {
+        QueuePolicy {
+            base_retry_secs: 10,
+            max_retry_secs: 40,
+            max_attempts: 3,
+            expiry_secs: 100,
+        }
+    }
+
+    fn make_spool() -> (tempfile::TempDir, QueueSpool) {
+        let root = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        (root, spool)
+    }
+
+    fn job(id: &str) -> QueueJob {
+        QueueJob::new(
+            id,
+            "sender@example.org",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            format!("Subject: {id}\r\n\r\nbody\r\n").into_bytes(),
+            0,
+            policy(),
+        )
+        .unwrap()
+    }
+
+    fn limits() -> WorkerLimits {
+        WorkerLimits {
+            max_jobs_per_cycle: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_failures_enqueue_dsns_and_expired_jobs_still_bounce() {
+        let (_root, spool) = make_spool();
+        spool.publish(&job("failed")).unwrap();
+        let dsn = DsnPolicy::new("mail.example.test", "postmaster@example.org");
+        let summary = run_cycle(&spool, policy(), limits(), 0, Some(&dsn), |_| async {
+            Ok(vec![RecipientResult {
+                index: 0,
+                outcome: RecipientOutcome::Failed,
+                status: Some("550 5.1.1 unknown".to_owned()),
+            }])
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.dsns_enqueued, 1);
+        assert_eq!(summary.dsn_duplicates, 0);
+        let listing = spool.list(10).unwrap();
+        // The bounced original is removed once its DSN is queued.
+        assert_eq!(listing.jobs.len(), 1);
+        let dsn_job = listing
+            .jobs
+            .iter()
+            .find(|(_, job)| job.id.starts_with("dsn-failed-"))
+            .map(|(_, job)| job)
+            .unwrap();
+        assert_eq!(dsn_job.sender, "<>");
+        assert_eq!(dsn_job.recipients[0].address, "sender@example.org");
+        assert!(
+            String::from_utf8(dsn_job.payload.clone())
+                .unwrap()
+                .contains("Final-Recipient: rfc822; alice@example.test\r\n")
+        );
+
+        // The next cycle only sees the due DSN job, which the callback defers.
+        let summary = run_cycle(&spool, policy(), limits(), 1, Some(&dsn), |_| async {
+            Ok(vec![RecipientResult {
+                index: 0,
+                outcome: RecipientOutcome::Deferred,
+                status: Some("4.4.1".to_owned()),
+            }])
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary.dsns_enqueued, 0);
+        assert_eq!(summary.dsn_duplicates, 0);
+        assert_eq!(summary.deferred, 1);
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+
+        // Expiry without a delivery attempt still produces a bounce.
+        let (_root2, spool2) = make_spool();
+        let mut expired = job("expired");
+        expired.expires_at = 0;
+        spool2.publish(&expired).unwrap();
+        let summary = run_cycle(&spool2, policy(), limits(), 10, Some(&dsn), |_| async {
+            panic!("expired job must not be delivered")
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary.attempted, 0);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.dsns_enqueued, 1);
+        assert_eq!(spool2.list(10).unwrap().jobs.len(), 1);
+    }
+}

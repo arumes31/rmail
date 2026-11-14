@@ -1,0 +1,16 @@
+# Build context: lab/antispam (both lab Dockerfiles use this directory).
+#
+# `models/` is intentionally NOT excluded: llama.Dockerfile copies the GGUF from
+# `models/${MODEL_FILE}` and verifies its SHA-256 in the image. The COPY selects
+# one file; Laya downloads its checkpoint in the model-fetch stage instead of
+# taking it from the context.
+#
+# `secrets/` is never part of a build context. The Laya bearer token is mounted
+# by Compose at run time (compose.antispam.yaml); the optional Hugging Face token
+# is a BuildKit build secret, not a file here. Keys and certificates must not be
+# baked into an image either.
+secrets/
+*.pem
+*.key
+**/__pycache__/
+tls/

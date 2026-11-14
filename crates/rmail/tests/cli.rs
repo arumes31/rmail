@@ -1,0 +1,204 @@
+use std::process::{Command, Output};
+
+fn command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rmail"));
+    for key in [
+        "DATABASE_URL",
+        "MIGRATION_DATABASE_URL",
+        "HTTP_BIND",
+        "HEALTH_BIND",
+        "TLS_CERT_FILE",
+        "TLS_KEY_FILE",
+        "TLS_CHAIN_FILE",
+        "TLS_RELOAD_INTERVAL",
+        "NPM_CERT_SYNC_ENABLED",
+        "NPM_CERT_SOURCE_DIR",
+        "NPM_CERT_SYNC_INTERVAL",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+fn output_text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn check_config_reports_missing_database_without_starting_a_service() {
+    let output = command().arg("check-config").output().unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("DATABASE_URL"));
+}
+
+#[test]
+fn migrate_requires_separate_credentials_without_falling_back_to_app_url() {
+    let output = command()
+        .arg("migrate")
+        .env(
+            "DATABASE_URL",
+            "postgresql://app:secret-sentinel@127.0.0.1:1/lab",
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("MIGRATION_DATABASE_URL is required"));
+    assert!(!output_text(&output).contains("secret-sentinel"));
+}
+
+#[test]
+fn migrate_rejects_invalid_url_without_disclosing_input() {
+    let output = command()
+        .arg("migrate")
+        .env("MIGRATION_DATABASE_URL", "invalid-secret-sentinel")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("invalid migration database configuration"));
+    assert!(!output_text(&output).contains("secret-sentinel"));
+}
+
+#[test]
+fn migrate_reports_connection_failure_without_runtime_configuration_or_secrets() {
+    let output = command()
+        .arg("migrate")
+        .env(
+            "MIGRATION_DATABASE_URL",
+            "postgresql://migrator:secret-sentinel@127.0.0.1:1/lab",
+        )
+        .env("TLS_CERT_FILE", "unused.pem")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("migration database connection failed"));
+    assert!(!output_text(&output).contains("secret-sentinel"));
+}
+
+#[test]
+fn check_config_succeeds_without_contacting_database_or_disclosing_credentials() {
+    let output = command()
+        .arg("check-config")
+        .env(
+            "DATABASE_URL",
+            "postgresql://lab:secret-sentinel@127.0.0.1:1/lab",
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output_text(&output).contains("configuration valid"));
+    assert!(!output_text(&output).contains("secret-sentinel"));
+}
+
+#[test]
+fn configured_tls_cannot_silently_start_a_plaintext_listener() {
+    let output = command()
+        .arg("serve")
+        .env(
+            "DATABASE_URL",
+            "postgresql://lab:secret-sentinel@127.0.0.1:1/lab",
+        )
+        .env("TLS_CERT_FILE", "missing-certificate.pem")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("TLS"));
+    assert!(!output_text(&output).contains("secret-sentinel"));
+}
+
+#[test]
+fn unknown_arguments_fail_without_echoing_potential_secrets() {
+    let output = command()
+        .arg("accidentally-pasted-secret")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("usage:"));
+    assert!(!output_text(&output).contains("accidentally-pasted-secret"));
+}
+
+fn healthcheck_response(response: &'static [u8], tls: bool) -> Output {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < until {
+            if let Ok((mut socket, _)) = listener.accept() {
+                // Windows accepted sockets inherit the listener's nonblocking mode.
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut chunk = [0; 64];
+                    let count = socket.read(&mut chunk).unwrap();
+                    assert!(count > 0 && request.len() + count <= 512);
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                assert!(request.starts_with(b"GET /readyz HTTP/1.1\r\n"));
+                let _ = socket.write_all(response);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let mut probe = command();
+    probe.arg("healthcheck");
+    if tls {
+        probe
+            .env("TLS_CERT_FILE", "operator-managed.pem")
+            .env("HTTP_BIND", "127.0.0.1:1")
+            .env("HEALTH_BIND", addr.to_string());
+    } else {
+        probe.env("HTTP_BIND", addr.to_string());
+    }
+    let output = probe.output().unwrap();
+    server.join().unwrap();
+    output
+}
+
+#[test]
+fn healthcheck_requires_exact_success_status_from_readiness_endpoint() {
+    let good = healthcheck_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", false);
+    assert!(good.status.success());
+    let down = healthcheck_response(
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+        false,
+    );
+    assert!(!down.status.success());
+    let malformed = healthcheck_response(b"HTTP/1.1 2000 invalid\r\n\r\n", false);
+    assert!(!malformed.status.success());
+}
+
+#[test]
+fn tls_healthcheck_uses_separate_loopback_probe_without_reading_certificates() {
+    let good = healthcheck_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true);
+    assert!(good.status.success(), "{}", output_text(&good));
+    let down = healthcheck_response(
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+        true,
+    );
+    assert!(!down.status.success());
+}
+
+#[test]
+fn tls_healthcheck_rejects_public_health_bind_before_contacting_it() {
+    let output = command()
+        .arg("healthcheck")
+        .env("TLS_CERT_FILE", "operator-managed.pem")
+        .env("HEALTH_BIND", "192.0.2.1:8081")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("HEALTH_BIND"));
+}

@@ -1,0 +1,611 @@
+//! Fresh-PostgreSQL contract for native domain/mailbox admin edits through the
+//! HTTP API, including the native-generation bootstrap. Runs only with the
+//! isolated lab roles `RMAIL_TEST_MIGRATOR_URL` and `RMAIL_TEST_APP_URL`.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use rmail::admin_auth::StaticToken;
+use rmail::mailbox_admin::MailboxAdminState;
+use rmail::mx::{PgDirectory, RecipientDirectory, Route};
+use sqlx::Connection;
+use tower::ServiceExt;
+
+const TOKEN: &str = "rmail-admin-token-0123456789";
+
+async fn call(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires fresh isolated PostgreSQL and app role env"]
+async fn mailbox_admin_postgres_contract() {
+    let migrator = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("migrator URL");
+    rmail::migration::run(&migrator).await.expect("migrations");
+    let mut owner = sqlx::PgConnection::connect(&migrator).await.expect("owner");
+    // Start like a fresh install: no active generation.
+    sqlx::query("UPDATE rmail.identity_activation SET generation_id=NULL")
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    let app_url = std::env::var("RMAIL_TEST_APP_URL").expect("app URL");
+    let app = sqlx::PgPool::connect(&app_url).await.expect("app pool");
+    // The app role still cannot write identity tables directly.
+    assert!(
+        sqlx::query("DELETE FROM rmail.identity_users")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+
+    let data = tempfile::tempdir().unwrap();
+    let mail_root = data.path().join("mail");
+    std::fs::create_dir_all(mail_root.join("native.test/ann/Maildir/cur")).unwrap();
+    let router = Arc::new(MailboxAdminState::new(
+        app.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+        mail_root.clone(),
+        Vec::new(),
+    ))
+    .router();
+
+    let unauthorized = router
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/admin/domains")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/domains",
+        Some(r#"{"name":"Native.TEST"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/domains",
+        Some(r#"{"name":"bad..domain"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, domains) = call(&router, "GET", "/api/v1/admin/domains", None).await;
+    assert_eq!(domains["domains"][0]["name"], "native.test");
+
+    // Mailbox without password is refused; with one it is created.
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"ann@native.test"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"ann@native.test","password":"short"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, created) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"Ann@native.test","name":"Ann","password":"correct horse battery","redirect_to":"copy@remote.example"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"x@unknown.test","password":"correct horse battery"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, boxes) = call(
+        &router,
+        "GET",
+        "/api/v1/admin/mailboxes?domain=native.test",
+        None,
+    )
+    .await;
+    let ann = &boxes["mailboxes"][0];
+    assert_eq!(ann["address"], "ann@native.test");
+    assert_eq!(ann["has_password"], true);
+    assert!(ann.get("password").is_none());
+
+    // The new mailbox receives mail (MX directory) and can log in (SMTP AUTH).
+    let directory = Arc::new(PgDirectory::new(app.clone()));
+    let route = tokio::task::spawn_blocking({
+        let directory = directory.clone();
+        move || directory.route("ann@native.test").unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        route,
+        Route::Deliver(vec!["ann@native.test".into(), "copy@remote.example".into()])
+    );
+    // Plus-addressing delivers to the base mailbox; copyToSent defaults off.
+    let (plus, copy) = tokio::task::spawn_blocking({
+        let directory = directory.clone();
+        move || {
+            (
+                directory.route("Ann+news@native.test").unwrap(),
+                directory.copy_to_sent("ann@native.test").unwrap(),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(plus, route);
+    assert!(!copy);
+    let auth = rmail::smtp_auth::SmtpAuthenticator::new(&app_url, Default::default()).unwrap();
+    assert!(
+        auth.authenticate_grant("ann@native.test", b"correct horse battery")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        auth.authenticate_grant("ann@native.test", b"wrong password!!")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // ActiveSync over HTTP with the real mailbox sign-in.
+    {
+        use base64::Engine as _;
+        use rmail::wbxml::{Element, decode, encode};
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let eas = Arc::new(
+            rmail::activesync::ActiveSync::new(
+                mail_root.clone(),
+                data.path().join("activesync"),
+                auth.clone(),
+                rmail::submit::default_throttle(),
+                stop,
+            )
+            .with_dav_root(data.path().join("dav")),
+        )
+        .router();
+        let basic = |password: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(format!("ann@native.test:{password}"))
+            )
+        };
+        let options = eas
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/Microsoft-Server-ActiveSync")
+                    .header(header::AUTHORIZATION, basic("correct horse battery"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(options.status(), StatusCode::OK);
+        assert!(
+            options.headers()["MS-ASProtocolVersions"]
+                .to_str()
+                .unwrap()
+                .contains("14.1")
+        );
+        let refused = eas
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/Microsoft-Server-ActiveSync")
+                    .header(header::AUTHORIZATION, basic("wrong password!!"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let folder_sync = encode(
+            &Element::new("FolderHierarchy:FolderSync")
+                .with(Element::text("FolderHierarchy:SyncKey", "0")),
+        );
+        let synced = eas
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/Microsoft-Server-ActiveSync?Cmd=FolderSync&User=ann&DeviceId=Test1&DeviceType=iPhone")
+                    .header(header::AUTHORIZATION, basic("correct horse battery"))
+                    .header(header::CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
+                    .body(Body::from(folder_sync))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(synced.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(synced.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let doc = decode(&bytes).unwrap();
+        assert_eq!(doc.child_text("FolderHierarchy:Status"), Some("1"));
+        let ids: Vec<&str> = doc
+            .child("FolderHierarchy:Changes")
+            .unwrap()
+            .children_named("FolderHierarchy:Add")
+            .filter_map(|a| a.child_text("FolderHierarchy:ServerId"))
+            .collect();
+        assert!(
+            ids.contains(&"INBOX") && ids.contains(&"@contacts") && ids.contains(&"@calendar"),
+            "{ids:?}"
+        );
+    }
+
+    // CSV import: one good row, one short password, one unknown domain.
+    let import = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/admin/mailboxes/import")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "text/csv")
+                .body(Body::from(
+                    "address,name,password,forward
+bea@native.test,Bea,correct horse battery,
+cid@native.test,Cid,short,
+x@unknown.test,X,correct horse battery,
+",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(import.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let results: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let oks: Vec<bool> = results["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(oks, vec![true, false, false], "{results}");
+    let (status, _) = call(
+        &router,
+        "DELETE",
+        "/api/v1/admin/mailboxes/bea@native.test",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Catch-all: unknown recipients of the domain go to one address.
+    let (status, _) = call(
+        &router,
+        "PUT",
+        "/api/v1/admin/domains/native.test",
+        Some(r#"{"catch_all":"Ann@native.test"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, domains) = call(&router, "GET", "/api/v1/admin/domains", None).await;
+    assert_eq!(domains["domains"][0]["catch_all"], "ann@native.test");
+    let caught = tokio::task::spawn_blocking({
+        let directory = directory.clone();
+        move || directory.route("nobody@native.test").unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(caught, Route::Deliver(vec!["ann@native.test".into()]));
+    let (status, _) = call(
+        &router,
+        "PUT",
+        "/api/v1/admin/domains/native.test",
+        Some(r#"{"catch_all":"not an address"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &router,
+        "PUT",
+        "/api/v1/admin/domains/native.test",
+        Some(r#"{"catch_all":""}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A password change ends imported WebAuthn session passwords (0029).
+    sqlx::query(
+        "INSERT INTO rmail.identity_webauthn_projections(generation_id,mapping,credential_count)
+         SELECT generation_id,decode('00','hex'),1 FROM rmail.identity_users
+         WHERE address='ann@native.test' ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rmail.identity_webauthn(generation_id,import_id,source_table_ordinal,
+            source_row_ordinal,id,box_address,credential_id,public_key,sign_count,
+            session_password,session_password_expires_legacy,created_legacy)
+         SELECT generation_id,import_id,1000002,rmail.admin_identity_row(import_id,1000002),1,
+            address,'cred','pk',0,
+            'session-secret','2999-01-01 00:00:00','2020-01-01 00:00:00'
+         FROM rmail.identity_users WHERE address='ann@native.test'",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"ann@native.test","password":"another horse battery"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session: Option<String> = sqlx::query_scalar(
+        "SELECT session_password FROM rmail.identity_webauthn WHERE box_address='ann@native.test'",
+    )
+    .fetch_one(&mut owner)
+    .await
+    .unwrap();
+    assert_eq!(session, None);
+
+    // Disable, then the domain cannot be removed while mailboxes exist.
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"ann@native.test","disabled":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The partial update kept Ann's name and forwarding.
+    let (_, boxes) = call(
+        &router,
+        "GET",
+        "/api/v1/admin/mailboxes?domain=native.test",
+        None,
+    )
+    .await;
+    assert_eq!(boxes["mailboxes"][0]["name"], "Ann");
+    assert_eq!(boxes["mailboxes"][0]["redirect_to"], "copy@remote.example");
+    assert_eq!(boxes["mailboxes"][0]["disabled"], true);
+    let disabled = tokio::task::spawn_blocking({
+        let directory = directory.clone();
+        move || directory.route("ann@native.test").unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(matches!(disabled, Route::Rejected(f) if f.status == "5.2.1"));
+    let (status, _) = call(&router, "DELETE", "/api/v1/admin/domains/native.test", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &router,
+        "DELETE",
+        "/api/v1/admin/mailboxes/ann@native.test",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        !mail_root.join("native.test/ann").exists(),
+        "stored mail archived"
+    );
+    assert!(data.path().join("deleted-mail/native.test").is_dir());
+    let (status, _) = call(
+        &router,
+        "DELETE",
+        "/api/v1/admin/mailboxes/ann@native.test",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&router, "DELETE", "/api/v1/admin/domains/native.test", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Version and database status as the app role sees them.
+    let org = Arc::new(rmail::org_settings::OrgState::new(
+        app.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+    ))
+    .admin_router();
+    let (status, system) = call(&org, "GET", "/api/v1/admin/system", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(system["database"]["reachable"], true, "{system}");
+    assert!(system["database"]["schema_version"].as_i64().unwrap() >= 1);
+
+    // Spam score tiers: defaults, ordered updates only, app cannot insert rows.
+    let spam = Arc::new(rmail::spam_admin::SpamAdminState::new(
+        rmail::spam_policy::SpamSettings::new(app.clone()),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+    ))
+    .router();
+    let (status, tiers) = call(&spam, "GET", "/api/v1/admin/antispam", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tiers["junk_score"], 6.0);
+    let (status, _) = call(
+        &spam,
+        "PUT",
+        "/api/v1/admin/antispam",
+        Some(r#"{"tag_score":9,"junk_score":6,"reject_score":15}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &spam,
+        "PUT",
+        "/api/v1/admin/antispam",
+        Some(r#"{"tag_score":3,"junk_score":5.5,"reject_score":12}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, tiers) = call(&spam, "GET", "/api/v1/admin/antispam", None).await;
+    assert_eq!(tiers["reject_score"], 12.0);
+    assert!(
+        sqlx::query("UPDATE rmail.antispam_settings SET singleton=true")
+            .execute(&app)
+            .await
+            .is_err(),
+        "the app role may only update the score columns"
+    );
+
+    // Allow/block lists through the API, then the lookups MX and delivery use.
+    let lists = rmail::sender_lists::SenderLists::new(app.clone());
+    let lists_router = Arc::new(rmail::sender_lists::ListsAdminState::new(
+        lists.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+    ))
+    .router();
+    for (body, expected) in [
+        (
+            r#"{"kind":"block","pattern":"192.0.2.0/24"}"#,
+            StatusCode::CREATED,
+        ),
+        (
+            r#"{"kind":"allow","pattern":"@partner.example"}"#,
+            StatusCode::CREATED,
+        ),
+        (
+            r#"{"owner":"Ann@native.test","kind":"allow","pattern":"friend@x.example"}"#,
+            StatusCode::CREATED,
+        ),
+        (
+            r#"{"owner":"ann@native.test","kind":"block","pattern":"192.0.2.1"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"{"kind":"block","pattern":"not a pattern"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, reply) = call(&lists_router, "POST", "/api/v1/admin/lists", Some(body)).await;
+        assert_eq!(status, expected, "{body}: {reply}");
+    }
+    let (_, listed) = call(
+        &lists_router,
+        "GET",
+        "/api/v1/admin/lists?owner=ann@native.test",
+        None,
+    )
+    .await;
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    let verdicts = tokio::task::spawn_blocking({
+        let lists = lists.clone();
+        move || {
+            use rmail::sender_lists::ListKind;
+            let s = |v: &str| vec![v.to_owned()];
+            assert_eq!(
+                lists.global(Some("192.0.2.9".parse().unwrap()), &[]),
+                Some(ListKind::Block)
+            );
+            assert_eq!(
+                lists.global(None, &s("a@mail.partner.example")),
+                Some(ListKind::Allow)
+            );
+            assert_eq!(lists.global(None, &s("a@other.example")), None);
+            assert_eq!(
+                lists.for_mailbox("ANN@native.test", &s("friend@x.example")),
+                Some(ListKind::Allow)
+            );
+            assert_eq!(
+                lists.for_mailbox("bob@native.test", &s("friend@x.example")),
+                None
+            );
+        }
+    })
+    .await;
+    assert!(verdicts.is_ok());
+    let id = listed["entries"][0]["id"].as_i64().unwrap();
+    let (status, _) = call(
+        &lists_router,
+        "DELETE",
+        &format!("/api/v1/admin/lists/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Mail flow rules: CRUD through the API and the cached read the SMTP
+    // paths use.
+    let rules = rmail::mail_rules::MailRules::new(app.clone());
+    let rules_router = Arc::new(rmail::mail_rules::RulesAdminState::new(
+        rules.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+    ))
+    .router();
+    let rule = r#"{"name":"block exe","priority":1,"conditions":[{"type":"attachment_extension","extensions":["exe"]}],"actions":[{"type":"reject","message":"No executables"}]}"#;
+    let (status, created) = call(&rules_router, "POST", "/api/v1/admin/rules", Some(rule)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let (status, _) = call(
+        &rules_router,
+        "POST",
+        "/api/v1/admin/rules",
+        Some(r#"{"name":"bad","conditions":[],"actions":[{"type":"junk"}]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let outbound = r#"{"name":"block exe","priority":1,"applies_to":"outbound","conditions":[{"type":"attachment_extension","extensions":["exe"]}],"actions":[{"type":"reject","message":"No executables"}]}"#;
+    let (status, _) = call(
+        &rules_router,
+        "PUT",
+        &format!("/api/v1/admin/rules/{id}"),
+        Some(outbound),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (inbound, outbound) = tokio::task::spawn_blocking({
+        let rules = rules.clone();
+        move || {
+            (
+                rules.for_direction(true).len(),
+                rules.for_direction(false).len(),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((inbound, outbound), (0, 1));
+    let (status, _) = call(
+        &rules_router,
+        "DELETE",
+        &format!("/api/v1/admin/rules/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
