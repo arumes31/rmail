@@ -1,0 +1,299 @@
+# rmail
+
+[![CI](https://github.com/arumes31/rmail/actions/workflows/ci.yml/badge.svg)](https://github.com/arumes31/rmail/actions/workflows/ci.yml)
+
+rmail is a self-hosted mail server written in Rust. One process serves SMTP
+(MX, submission and implicit TLS), IMAP, POP3, ManageSieve, LMTP and an HTTP
+front end with webmail, an admin center, CalDAV/CardDAV, ActiveSync and client
+autoconfiguration. State lives in PostgreSQL, mail in Maildir on disk; rspamd
+and ClamAV provide spam and virus scanning. It ships as a Docker image and runs
+as an unprivileged user on a read-only root file system.
+
+## Technology stack
+
+| Area | Choice |
+| --- | --- |
+| Language | Rust, edition 2024, toolchain 1.99.1 (`rust-toolchain.toml`), MSRV 1.94 |
+| Async runtime | tokio 1.53 |
+| HTTP | axum 0.8, axum-server 0.8, hyper-util 0.1 |
+| Database | sqlx 0.9 (PostgreSQL, rustls), PostgreSQL 18 |
+| TLS | rustls 0.23 (ring), tokio-rustls 0.26, x509-parser 0.18, webpki-roots 1.0 |
+| Certificates | instant-acme 0.8 (ACME HTTP-01 / DNS-01), rcgen 0.14 |
+| Crypto | ring 0.17, rsa 0.9 (DKIM), sha-crypt 0.6 (SHA512-CRYPT), zeroize 1.9 |
+| Import | rusqlite 0.37 (bundled SQLite, read-only source access) |
+| Spam / virus | rspamd 3.13 (with Redis 8), ClamAV 1.4 |
+| Optional antispam sidecars | Laya classifier and llama.cpp (small instruct model) in `lab/antispam`, lab only |
+| Container | multi-stage `Dockerfile`: `rust:1.99.1-bookworm` build, `debian:bookworm-slim` runtime, UID 10001 |
+
+All base images are pinned by digest.
+
+## Project architecture
+
+```text
+                          Internet / clients
+  25 SMTP  587 submission  465 SMTPS  143/993 IMAP  110/995 POP3  4190 Sieve
+       \         |             |            |             |          /
+        +-------------------------------------------------------------+
+        |                        rmail serve                          |
+        |  SMTP (MX + submission) -> policy (SPF/DKIM/DMARC, rules,   |
+        |    greylist, rspamd, ClamAV) -> durable queue -> local      |
+        |    Maildir delivery, or queue worker (outbound SMTP, DSN)   |
+        |  IMAP / POP3 / ManageSieve / LMTP  <->  Maildir + Sieve     |
+        |  HTTP :8443   /web/ webmail   /adm/ admin   /dav/ DAV       |
+        |               ActiveSync   autodiscover / autoconfig        |
+        |  HEALTH :8081 /livez /readyz                                |
+        +-------------------------------------------------------------+
+               |                     |                     |
+         PostgreSQL 18        /data (Maildir,        rspamd + Redis,
+      (users, aliases,        Sieve, queue,              ClamAV
+       queue, quarantine,     quarantine, DAV)
+       settings, audit)
+```
+
+- **Listeners** are enabled per environment variable (`SMTP_BIND`,
+  `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`, `POP3_BIND`,
+  `POP3S_BIND`, `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
+  and checked for address collisions at start-up.
+- **HTTP** serves webmail (`/web/`), the admin center and its API (`/adm/`,
+  `/api/`), CalDAV/CardDAV (`/dav/`, `/.well-known/caldav|carddav`),
+  ActiveSync (`/Microsoft-Server-ActiveSync`) and autodiscover/autoconfig.
+  A reverse proxy is expected in front of it.
+- **PostgreSQL roles** are separated: `rmail_bootstrap` creates the database,
+  `rmail_migrator` owns the schema and runs `rmail migrate`, `rmail_app` is the
+  serving role, `rmail_dovecot` may read only the login views, and
+  `rmail_backup` is a read-only dump role. `serve` never migrates.
+- **Storage**: mailboxes under `/data/domains/<domain>/<user>/Maildir`, with
+  queue, quarantine, Sieve scripts and DAV data under `/data`.
+- **TLS** material is read from files and reloaded on change without a
+  restart; ACME and an optional certificate-copy helper are available.
+
+## Getting started
+
+### Prerequisites
+
+- Docker with Compose v2
+- A host name with MX and A records (for example `mail.example.com`)
+- A TLS certificate and key (or ACME, see the `ACME_*` settings)
+
+### Build the image
+
+```sh
+docker build -t rmail:latest .
+```
+
+### Run with Compose
+
+```sh
+cp rmail.compose.env.example rmail.compose.env   # fill in secrets, chmod 600
+mkdir -p data backups/files backups/db certs postgres
+sudo chown 10001:10001 data backups/files         # = RMAIL_UID:RMAIL_GID
+cp /path/to/fullchain.pem /path/to/privkey.pem certs/
+docker compose -f compose.example.yaml --env-file rmail.compose.env up -d --build
+```
+
+`compose.example.yaml` starts PostgreSQL, a one-shot `migrate` job, rmail,
+rspamd, Redis, ClamAV and a daily `pg_dump`. Database and Redis sit on an
+internal network. The web listener is published on `127.0.0.1:8443` for a
+reverse proxy (`RMAIL_HTTP_PUBLISH`). Every variable the compose file uses is
+documented in `rmail.compose.env.example`.
+
+### Run migrations
+
+Migrations run automatically through the `migrate` service before rmail
+starts. To run them by hand:
+
+```sh
+docker compose -f compose.example.yaml --env-file rmail.compose.env run --rm migrate
+```
+
+`rmail migrate` needs `MIGRATION_DATABASE_URL` (the migrator role) and never
+falls back to `DATABASE_URL`. SQL files live in `crates/rmail/migrations/`.
+
+### Create the first admin
+
+Admin accounts are separate from mailboxes. The password (12+ characters) is
+read from stdin, and the command connects as the schema owner:
+
+```sh
+docker compose -f compose.example.yaml --env-file rmail.compose.env run --rm -T \
+  -e MIGRATION_DATABASE_URL="postgresql://rmail_migrator:<password>@postgres:5432/rmail" \
+  rmail admin add admin < password.txt
+```
+
+Then sign in at `https://mail.example.com/adm/`. Other subcommands:
+`passwd`, `disable`, `enable`, `delete`, `totp-reset` and `list`.
+
+### Import from an existing server
+
+Two commands import from a **copy** of an existing mail server data directory
+(users.db SQLite + Maildir layout). The source is opened read-only, and both
+commands can be re-run safely.
+
+```sh
+# Domains, mailboxes (existing SHA512-CRYPT hashes), forwards, account flags.
+# Needs DATABASE_URL and MIGRATION_DATABASE_URL.
+rmail import-legacy-users /data/users.db
+
+# Calendars, address books, sharing, contacts, active Sieve scripts, quarantine.
+rmail import-legacy /data /data/dav /data/sieve /data/quarantine
+```
+
+Mail itself is used in place (same Maildir layout, UIDs from
+`dovecot-uidlist`). Set `RMAIL_UID`/`RMAIL_GID` to the owner of the imported
+mailbox directory.
+
+### Other commands
+
+| Command | Purpose |
+| --- | --- |
+| `rmail serve` | Run all configured listeners |
+| `rmail check-config` | Validate the configuration without network or file access |
+| `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
+| `rmail quota ...` | Show and set user and domain quotas |
+| `rmail backup create\|restore ...` | File backup and restore of the data directory |
+| `rmail reap-payloads` | Bounded cleanup of unreferenced queue payloads |
+| `rmail --version` | Print the version |
+
+## Project structure
+
+```text
+crates/rmail/          Server binary and library: protocols, queue, admin, webmail, DAV, ActiveSync
+  src/main.rs          CLI entry point and listener wiring
+  src/bin/             antispam-eval (offline classifier evaluation)
+  migrations/          PostgreSQL schema migrations (sqlx)
+  tests/               Integration tests and PostgreSQL contract tests
+crates/rmail-config/   Environment configuration parsing and validation
+crates/rmail-tls/      Certificate loading, TLS policy, live reload and certificate copy
+web/                   Embedded browser UIs: mail/ (webmail), adm/ (admin), quarantine/, shared/
+lab/                   PostgreSQL role init, rspamd config, nginx lab proxy, antispam sidecars
+scripts/               Docker lab test runners (PowerShell) and helper scripts
+LICENSES/              Third-party license notices
+dependency/            Dependency inventory and CVE audit
+```
+
+## Key features
+
+- **SMTP**: inbound MX on 25, authenticated submission on 587 (STARTTLS) and
+  465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits,
+  relay ACLs, connection checks, DNSBL and URIBL lookups.
+- **Sender authentication and policy**: SPF, DKIM signing and verification,
+  DMARC with aggregate reports, SRS for forwarded mail, MTA-STS, greylisting,
+  sender allow/block lists and mail flow rules.
+- **Spam and virus**: rspamd scoring with learning from Junk moves, ClamAV
+  scanning, quarantine with user and admin release.
+- **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
+  bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
+  filters.
+- **Mail access**: IMAP and POP3 over Maildir, ManageSieve, LMTP, per-user and
+  per-domain quotas.
+- **Web**: webmail at `/web/`; admin center at `/adm/` for domains, mailboxes,
+  aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP for
+  admins and API tokens.
+- **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
+  autodiscover and autoconfig for mail clients.
+- **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
+  DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
+- **Operations**: liveness/readiness endpoints, token-protected monitoring
+  API, syslog, log retention, heartbeat pings, message trace, login audit,
+  backup/restore and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
+
+## Development workflow
+
+- Work on a branch and open a pull request; never commit directly to `main`.
+- Before pushing, run:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+- The `test` stage of the `Dockerfile` runs the same clippy check and compiles
+  all tests, so the checks also work without a local Rust toolchain.
+- Update this README when a change is significant (new command, setting,
+  listener or migration).
+
+### PostgreSQL contract tests
+
+Tests in `crates/rmail/tests/*_pg.rs` are marked `#[ignore]`. They need a
+fresh, disposable PostgreSQL database with the rmail roles (see
+`lab/postgres-init.sh`) and these variables:
+
+| Variable | Role |
+| --- | --- |
+| `RMAIL_TEST_BOOTSTRAP_URL` | `rmail_bootstrap` |
+| `RMAIL_TEST_MIGRATOR_URL` | `rmail_migrator` (schema owner) |
+| `RMAIL_TEST_APP_URL` | `rmail_app` |
+| `RMAIL_TEST_DOVECOT_URL` | `rmail_dovecot` |
+
+```sh
+cargo test -p rmail --test admin_users_pg -- --ignored --test-threads=1
+```
+
+Scanner tests read `RMAIL_TEST_RSPAMD_HOST` and `RMAIL_TEST_CLAMAV_HOST`.
+Never point these variables at a database or scanner that holds real data.
+
+## Coding standards
+
+- `rustfmt` formatting and `clippy -D warnings` across all targets.
+- `unsafe_code = "forbid"` as a workspace lint.
+- Every network input is bounded: line lengths, message sizes, header and
+  MIME budgets, connection counts, and timeouts on reads, database calls and
+  outbound requests.
+- Secrets are never logged or echoed: database URLs, passwords and keys are
+  kept out of errors and `Debug` output, and password buffers are zeroized.
+- Logins are checked in constant time and failed attempts are throttled.
+- Service roles get only the privileges they need; migrations run under a
+  separate role.
+- Dependencies are locked in `Cargo.lock`; container images are pinned by
+  digest.
+
+## Testing
+
+- **Unit tests** live next to the code in `crates/*/src`.
+- **Integration tests** live in `crates/rmail/tests`,
+  `crates/rmail-config/tests` and `crates/rmail-tls/tests`.
+- **PostgreSQL contract tests** (`*_pg.rs`, `#[ignore]`) run against a
+  disposable database, see above.
+- **Docker lab**: `compose.lab.yaml` runs rmail, PostgreSQL 18, rspamd, Redis,
+  ClamAV and an nginx proxy on an internal network with synthetic data only.
+
+```powershell
+docker build -t rmail:lab .
+pwsh -File scripts/test-lab.ps1                       # readiness, DB outage/recovery, roles, SIGTERM
+pwsh -NoProfile -File scripts/test-tls-container.ps1  # workspace tests in the Linux test stage
+pwsh -NoProfile -File scripts/test-npm-mounts.ps1     # certificate copy and rotation
+pwsh -NoProfile -File scripts/test-smtp-recovery.ps1  # SMTP contract test on a fresh PostgreSQL
+```
+
+- **Device lab**: `compose.device.yaml` with `scripts/device-lab.sh up|down`
+  tests phones and mail clients against synthetic accounts; outbound delivery
+  stays off.
+- **Antispam lab**: `compose.antispam.yaml` builds the optional Laya and
+  llama.cpp sidecars on an internal network without egress, and
+  `compose.antispam-tls*.yaml` add an mTLS proxy. See `lab/antispam/README.md`.
+
+```sh
+docker compose -f compose.antispam.yaml build
+docker compose -f compose.antispam.yaml up
+```
+
+## Contributing
+
+1. Create a branch from `main`.
+2. Keep changes focused and add tests for new behaviour.
+3. Run fmt, clippy and the test suite (see above).
+4. Open a pull request and wait for CI to pass.
+
+## License
+
+All rights reserved — private repository.
+
+Third-party notices are in `LICENSES/` and are copied into the image under
+`/usr/share/doc/rmail/licenses/`:
+
+- Haraka, Haraka email-address and Haraka utils — MIT
+- Ada URL (IDNA tables) — MIT
+- Unicode data — Unicode License v3
+- Selawik font — SIL Open Font License 1.1
+- Lucide icons — ISC
