@@ -37,6 +37,8 @@ fn command(source: &Path, target: &Path, enabled: bool) -> (Command, SocketAddr)
         "MIGRATION_DATABASE_URL",
         "HTTP_BIND",
         "HEALTH_BIND",
+        "RMAIL_DATA_DIR",
+        "DATA_DIR",
         "TLS_CERT_FILE",
         "TLS_KEY_FILE",
         "TLS_CHAIN_FILE",
@@ -52,6 +54,8 @@ fn command(source: &Path, target: &Path, enabled: bool) -> (Command, SocketAddr)
     let address = listener.local_addr().unwrap();
     command
         .arg("serve")
+        // Unprivileged test users cannot create the default /data.
+        .env("RMAIL_DATA_DIR", target.with_file_name("data"))
         .env("DATABASE_URL", "postgresql://lab:synthetic@127.0.0.1:1/lab")
         .env("HTTP_BIND", address.to_string())
         .env("HEALTH_BIND", health.local_addr().unwrap().to_string())

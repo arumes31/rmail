@@ -31,7 +31,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
-        run: cargo test --workspace --locked --no-fail-fast
+        # Fixtures expect the container default umask; runner users have 002.
+        run: umask 022 && cargo test --workspace --locked --no-fail-fast
 
   postgres:
     name: PostgreSQL contracts (x64)
@@ -42,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Contract tests, fresh database per test
-        run: sh scripts/test-pg-contracts.sh
+        run: umask 022 && sh scripts/test-pg-contracts.sh
 
   arm64:
     name: build and unit tests (arm64)
@@ -55,4 +56,4 @@ jobs:
       - name: Release build
         run: cargo build --workspace --locked --release
       - name: Library tests
-        run: cargo test --workspace --locked --lib
+        run: umask 022 && cargo test --workspace --locked --lib
