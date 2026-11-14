@@ -20,7 +20,11 @@ mod linux {
     /// 0755 whatever the umask: target parents must not be group-writable.
     fn mkdir(path: &Path) {
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().recursive(true).mode(0o755).create(path).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(path)
+            .unwrap();
     }
     fn certificate(directory: &Path) {
         mkdir(directory);
