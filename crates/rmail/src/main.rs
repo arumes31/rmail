@@ -1157,6 +1157,29 @@ async fn serve() -> Result<(), String> {
                         .map_err(|_| "invalid SMTP queue policy".to_string())?,
                 );
             if let Some(listener) = mx_listener {
+                let mx_filter =
+                    rmail::mx::ContentFilter::from_lookup(|key| std::env::var(key).ok())?
+                        .with_settings(spam_settings.clone());
+                // Mail without a classifier verdict waits here; the scan is
+                // retried for up to 24 hours, then it goes to Junk.
+                let scan_hold = if mx_filter.has_classifier() {
+                    let store = std::sync::Arc::new(
+                        rmail::quarantine_store::QuarantineStore::open(
+                            &layout.quarantine.join("scan-pending"),
+                            forwarder.clone(),
+                        )
+                        .map_err(|_| "cannot open the antispam scan hold")?,
+                    );
+                    services.spawn(rmail::mx::scan_retry_loop(
+                        mx_filter.clone(),
+                        store.clone(),
+                        Some(quarantine_store.clone()),
+                        stop.subscribe(),
+                    ));
+                    Some(store)
+                } else {
+                    None
+                };
                 services.spawn(rmail::mx::serve(
                     listener,
                     rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true),
@@ -1165,11 +1188,9 @@ async fn serve() -> Result<(), String> {
                         directory: route.directory.clone(),
                         queue: forwarder.clone(),
                         wake: queue.wake(),
-                        filter: rmail::mx::ContentFilter::from_lookup(|key| {
-                            std::env::var(key).ok()
-                        })?
-                        .with_settings(spam_settings.clone()),
+                        filter: mx_filter,
                         quarantine: Some(quarantine_store.clone()),
+                        scan_hold,
                         lists: Some(sender_lists.clone()),
                         checks: Some(connection_checks.clone()),
                         rules: Some(mail_rules.clone()),
