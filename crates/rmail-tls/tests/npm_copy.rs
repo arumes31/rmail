@@ -17,8 +17,13 @@ mod linux {
         source: PathBuf,
         targets: TlsFiles,
     }
+    /// 0755 whatever the umask: target parents must not be group-writable.
+    fn mkdir(path: &Path) {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().recursive(true).mode(0o755).create(path).unwrap();
+    }
     fn certificate(directory: &Path) {
-        fs::create_dir_all(directory).unwrap();
+        mkdir(directory);
         let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         fs::write(directory.join("cert.pem"), cert.cert.pem()).unwrap();
         fs::write(directory.join("fullchain.pem"), cert.cert.pem()).unwrap();
@@ -34,8 +39,8 @@ mod linux {
         certificate(&source);
         let cert_dir = root.path().join("certificates");
         let key_dir = root.path().join("keys");
-        fs::create_dir(&cert_dir).unwrap();
-        fs::create_dir(&key_dir).unwrap();
+        mkdir(&cert_dir);
+        mkdir(&key_dir);
         let targets = TlsFiles {
             cert_file: cert_dir.join("server.crt"),
             key_file: key_dir.join("server.key"),

@@ -796,6 +796,12 @@ mod linux {
     mod recovery_tests {
         use super::*;
 
+        /// 0755 whatever the umask: target parents must not be group-writable.
+        fn mkdir(path: &Path) {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o755).create(path).unwrap();
+        }
+
         #[test]
         fn filesystem_resource_errors_keep_runtime_material_but_broken_paths_are_fatal() {
             for error in [
@@ -830,8 +836,8 @@ mod linux {
             let temp = tempfile::tempdir().unwrap();
             let source = temp.path().join("source");
             let target = temp.path().join("target");
-            fs::create_dir(&source).unwrap();
-            fs::create_dir(&target).unwrap();
+            mkdir(&source);
+            mkdir(&target);
             let write_source = || {
                 let generated =
                     rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -871,8 +877,8 @@ mod linux {
             let temp = tempfile::tempdir().unwrap();
             let source = temp.path().join("source");
             let target = temp.path().join("target");
-            fs::create_dir(&source).unwrap();
-            fs::create_dir(&target).unwrap();
+            mkdir(&source);
+            mkdir(&target);
             let write_source = || {
                 let generated =
                     rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -916,7 +922,7 @@ mod linux {
                 let temp = tempfile::tempdir().unwrap();
                 let source = temp.path().join("unavailable-source");
                 let target_dir = temp.path().join("target");
-                fs::create_dir(&target_dir).unwrap();
+                mkdir(&target_dir);
                 let generated =
                     rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
                 let cert = generated.cert.pem();
