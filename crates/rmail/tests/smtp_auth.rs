@@ -310,13 +310,12 @@ async fn verified(
 }
 
 async fn rejected(auth: &SmtpAuthenticator, login: &str, password: &[u8]) {
-    assert!(
-        matches!(
-            auth.authenticate(login, password).await,
-            Ok(SmtpPasswordCheck::Rejected)
-        ),
-        "invalid SMTP password proof was not rejected"
-    );
+    let shown = match auth.authenticate(login, password).await {
+        Ok(SmtpPasswordCheck::Rejected) => return,
+        Ok(SmtpPasswordCheck::PasswordVerified { .. }) => "verified".to_owned(),
+        Err(error) => format!("{error:?}"),
+    };
+    panic!("invalid SMTP password proof for {login:?} was not rejected: {shown}");
 }
 
 async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
