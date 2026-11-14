@@ -10,8 +10,9 @@
 //!
 //! A file is matched by its base name (before `:`). New files get the next
 //! UID, so UIDs only grow. Writers hold `dovecot-uidlist.lock`, write the new
-//! content into it and rename it over the list, as Dovecot does. Expunged
-//! entries are dropped lazily, on the next write.
+//! content into it and rename it over the list, as Dovecot does. A write keeps
+//! every listed entry, so a caller's stale folder listing can never drop or
+//! renumber a UID; entries are removed only by [`forget`] after an expunge.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -50,8 +51,8 @@ struct Parsed {
     next: u32,
     /// Header fields other than the version, V and N (kept on rewrite).
     extra_header: Vec<String>,
-    /// Base name -> (UID, fields between UID and `:`).
-    entries: HashMap<String, (u32, String)>,
+    /// Base name -> (UID, fields between UID and `:`, file name as listed).
+    entries: HashMap<String, (u32, String, String)>,
 }
 
 fn parse(text: &str) -> Option<Parsed> {
@@ -81,7 +82,7 @@ fn parse(text: &str) -> Option<Parsed> {
         } else {
             format!(" {fields}")
         };
-        entries.insert(base.to_owned(), (uid, fields));
+        entries.insert(base.to_owned(), (uid, fields, filename.to_owned()));
     }
     Some(Parsed {
         validity: validity?,
@@ -112,8 +113,9 @@ fn base(filename: &str) -> &str {
 /// Return UIDs for `files` (current file names in `directory`), assigning
 /// new UIDs (in the given order) to files not yet listed.
 pub fn sync(directory: &Path, files: &[&str]) -> Result<UidMap, UidListError> {
+    let all_listed = |parsed: &Parsed| files.iter().all(|f| parsed.entries.contains_key(base(f)));
     if let Some(parsed) = read(directory)?
-        && files.iter().all(|f| parsed.entries.contains_key(base(f)))
+        && all_listed(&parsed)
     {
         return Ok(map(&parsed, files));
     }
@@ -125,35 +127,64 @@ pub fn sync(directory: &Path, files: &[&str]) -> Result<UidMap, UidListError> {
         extra_header: Vec::new(),
         entries: HashMap::new(),
     });
+    if all_listed(&parsed) {
+        return Ok(map(&parsed, files));
+    }
     for file in files {
-        if !parsed.entries.contains_key(base(file)) {
+        if let Some(entry) = parsed.entries.get_mut(base(file)) {
+            entry.2 = (*file).to_owned();
+        } else {
             let uid = parsed.next;
             parsed.next = uid.checked_add(1).ok_or(UidListError::Exhausted)?;
-            parsed
-                .entries
-                .insert(base(file).to_owned(), (uid, String::new()));
+            parsed.entries.insert(
+                base(file).to_owned(),
+                (uid, String::new(), (*file).to_owned()),
+            );
         }
     }
+    write(lock, &parsed)?;
+    Ok(map(&parsed, files))
+}
+
+/// Drop the entries of expunged files (by base name or file name). Their UIDs
+/// are never reused: `N` keeps the next UID.
+pub fn forget(directory: &Path, files: &[&str]) -> Result<(), UidListError> {
+    if files.is_empty() || read(directory)?.is_none() {
+        return Ok(());
+    }
+    let lock = Lock::acquire(directory)?;
+    let Some(mut parsed) = read(directory)? else {
+        return Ok(());
+    };
+    let before = parsed.entries.len();
+    for file in files {
+        parsed.entries.remove(base(file));
+    }
+    if parsed.entries.len() == before {
+        return Ok(());
+    }
+    write(lock, &parsed)
+}
+
+/// Write every entry of `parsed`, in UID order, through the held lock.
+fn write(lock: Lock<'_>, parsed: &Parsed) -> Result<(), UidListError> {
     let mut text = format!("3 V{} N{}", parsed.validity, parsed.next);
     for field in &parsed.extra_header {
         text.push(' ');
         text.push_str(field);
     }
     text.push('\n');
-    let mut lines: Vec<(u32, &str, &str)> = files
-        .iter()
-        .map(|file| {
-            let (uid, fields) = &parsed.entries[base(file)];
-            (*uid, fields.as_str(), *file)
-        })
+    let mut lines: Vec<(u32, &str, &str)> = parsed
+        .entries
+        .values()
+        .map(|(uid, fields, file)| (*uid, fields.as_str(), file.as_str()))
         .collect();
     lines.sort_unstable();
     lines.dedup_by_key(|line| line.0);
     for (uid, fields, file) in lines {
         text.push_str(&format!("{uid}{fields} :{file}\n"));
     }
-    lock.commit(text.as_bytes())?;
-    Ok(map(&parsed, files))
+    lock.commit(text.as_bytes())
 }
 
 fn map(parsed: &Parsed, files: &[&str]) -> UidMap {
@@ -291,6 +322,40 @@ mod tests {
         fs::write(dir.path().join(FILE), "garbage").unwrap();
         let map = sync(dir.path(), &["a"]).unwrap();
         assert_eq!(map.uids["a"], 1);
+    }
+
+    #[test]
+    fn a_stale_listing_never_drops_or_renumbers_a_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = sync(dir.path(), &["a", "b:2,S"]).unwrap();
+        assert_eq!((map.uids["a"], map.uids["b"]), (1, 2));
+        // A listing taken before "b" existed, now with a new file "c".
+        let map = sync(dir.path(), &["a", "c"]).unwrap();
+        assert_eq!((map.uids["a"], map.uids["c"]), (1, 3));
+        let text = fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(text.contains("2 :b:2,S\n"), "{text}");
+        // Every file already has a UID: answered without a rewrite.
+        let before = fs::metadata(dir.path().join(FILE))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let map = sync(dir.path(), &["a", "b:2,S", "c"]).unwrap();
+        assert_eq!((map.uids["a"], map.uids["b"], map.uids["c"]), (1, 2, 3));
+        assert_eq!(
+            fs::metadata(dir.path().join(FILE))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
+
+        // An expunge forgets the entry; the UID is not handed out again.
+        forget(dir.path(), &["b:2,S"]).unwrap();
+        let text = fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(!text.contains(":b"), "{text}");
+        let map = sync(dir.path(), &["a", "b"]).unwrap();
+        assert_eq!((map.uids["a"], map.uids["b"], map.next), (1, 4, 5));
+        assert!(!dir.path().join(LOCK).exists());
     }
 
     #[test]

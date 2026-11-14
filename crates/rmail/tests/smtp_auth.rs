@@ -5,8 +5,6 @@ mod auth_upgrade_probe;
 mod auth_version_probe;
 #[path = "support/credential_projection_probe.rs"]
 mod credential_projection_probe;
-#[path = "support/projection_fixture.rs"]
-mod fixture;
 #[path = "support/recipient_context_probe.rs"]
 mod recipient_context_probe;
 #[path = "support/recipient_resolver_probe.rs"]
@@ -19,26 +17,58 @@ mod sender_context_probe;
 mod sender_policy_context_probe;
 #[path = "support/smtp_grant_probe.rs"]
 mod smtp_grant_probe;
-#[allow(dead_code)]
-#[path = "support/webauthn_fixture.rs"]
-mod webauthn_fixture;
-
-use rmail::{
-    identity_import::{ImportLimits, capture_identity_snapshot},
-    identity_projection::{
-        ActivationOutcome, ActivationPolicy, StageLimits,
-        activate_initial_identity_generation_with_credentials, stage_identity_projection,
-    },
-    smtp_auth::{SmtpAuthError, SmtpAuthPolicy, SmtpAuthenticator, SmtpPasswordCheck},
-    webauthn_projection::stage_webauthn_projection,
-};
-use rmail_legacy::{
-    descriptor::{DescriptorLimits, validate_descriptor},
-    identity_projection::{ProjectionLimits, RawOnlyTable, prepare_identity_projection},
-    webauthn_projection::{WebauthnProjectionLimits, prepare_webauthn_projection},
-};
+use rmail::smtp_auth::{SmtpAuthError, SmtpAuthPolicy, SmtpAuthenticator, SmtpPasswordCheck};
 use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 use std::time::Duration;
+
+/// Synthetic session password and its SHA512-CRYPT hash; never production data.
+const SESSION_PASSWORD: &str = "Rmail-session-login-42";
+const SESSION_HASH: &str = "$6$RmailSess$/Xj0SO8felA4OmR3vGUTNjfcIcDOT7dNvo4u1f8oZX2gHmayiN2DBR5D8E3hDh1ytfCCKRpzqJKEc6.KFv3HK1";
+
+/// Staged (not yet active) identity generation: 2 domains, 5 users and 6
+/// session credentials with NULL, orphan and noncanonical legacy values.
+/// Table ordinals: 0 domains, 1 other (raw only), 2 users, 3 webauthn.
+const STAGE_SQL: &str = "
+INSERT INTO rmail.identity_imports(source_key,codec_version,descriptor,fingerprint,table_count,row_count)
+    VALUES('smtp-fixture',1,decode('00','hex'),decode(repeat('00',32),'hex'),4,14);
+INSERT INTO rmail.identity_import_rows(import_id,table_ordinal,ordinal,payload)
+    SELECT i.id,s.t,n,decode('00','hex') FROM rmail.identity_imports i
+    CROSS JOIN (VALUES(0,2),(1,1),(2,5),(3,6)) s(t,total)
+    CROSS JOIN LATERAL generate_series(0,s.total-1) n WHERE i.source_key='smtp-fixture';
+INSERT INTO rmail.identity_generations(import_id,mapping,projection_version,domain_count,user_count)
+    SELECT id,decode('00','hex'),1,2,5 FROM rmail.identity_imports WHERE source_key='smtp-fixture';
+INSERT INTO rmail.identity_domains(generation_id,import_id,source_table_ordinal,source_row_ordinal,name,
+        created_legacy,updated_legacy,domain_bin,forward,force_route,disabled,domain_bin_address,
+        forward_domain,force_route_host,outbound_ip,outbound_ehlo,reference_id)
+    SELECT g.id,g.import_id,0,d.* FROM rmail.identity_generations g CROSS JOIN (VALUES
+        (0,'Other.invalid',NULL,'2026-01-02',true,false,true,NULL,'',NULL,'','',NULL,'same'),
+        (1,'ExAmPle.invalid','0000-00-00','',false,true,NULL,true,'bin@example.invalid','target.invalid','relay.invalid','192.0.2.1','ehlo.invalid','same')
+    ) d;
+INSERT INTO rmail.identity_users(generation_id,import_id,source_table_ordinal,source_row_ordinal,address,
+        username,home,domain_name,uid,gid,name,reference_id,disabled,domain_admin,super_admin,
+        strict_from_disabled,redirect_only,discard,internal_only,copy_to_sent,created_legacy,
+        updated_legacy,redirect_to_legacy,quota_legacy,password)
+    SELECT g.id,g.import_id,2,u.*,'$6$synthetic$'||repeat('a',85)||'.' FROM rmail.identity_generations g CROSS JOIN (VALUES
+        (0,'a@example.invalid','Active','/data/domains/example.invalid/active','ExAmPle.invalid',8,NULL,'','same',false,true,false,NULL,true,false,true,NULL,'0000-00-00','','a,,a','00042'),
+        (1,'m@example.invalid','Unknown','/data/domains/example.invalid/unknown','ExAmPle.invalid',1002,1002,'Unknown',NULL,NULL,NULL,NULL,false,NULL,NULL,NULL,false,'','',NULL,NULL),
+        (2,'n@null.invalid','NoDomain','/data/domains/null.invalid/nullable',NULL,1004,NULL,NULL,NULL,false,NULL,false,NULL,true,NULL,false,NULL,NULL,NULL,NULL,NULL),
+        (3,'o@missing.invalid','Orphan','/data/domains/missing.invalid/orphan','Missing.invalid',1003,999,'Orphan','same',false,false,false,false,false,false,false,false,NULL,NULL,'',NULL),
+        (4,'z@example.invalid','Disabled','/data/domains/example.invalid/disabled','ExAmPle.invalid',1001,1001,NULL,'',true,false,true,true,false,true,false,true,NULL,'2026-01-02',NULL,'0')
+    ) u;
+INSERT INTO rmail.identity_webauthn_projections(generation_id,mapping,credential_count)
+    SELECT id,decode('00','hex'),6 FROM rmail.identity_generations;
+INSERT INTO rmail.identity_webauthn(generation_id,import_id,source_table_ordinal,source_row_ordinal,id,
+        box_address,credential_id,public_key,sign_count,session_password_expires_legacy,aaguid,
+        created_legacy,updated_legacy,last_used_legacy)
+    SELECT g.id,g.import_id,3,w.n,w.id,w.box,'credential-'||w.id,'synthetic-public-key',-2,
+        '2099-01-01 00:00:00',NULL,'0000-00-00','','unchanged'
+    FROM rmail.identity_generations g CROSS JOIN (VALUES
+        (0,11,'a@example.invalid'),(1,12,'z@example.invalid'),(2,13,'m@example.invalid'),
+        (3,14,'o@missing.invalid'),(4,15,NULL),(5,16,'absent@example.invalid')
+    ) w(n,id,box)";
+
+/// Mirrors the initial activation: generation active, pointer set, revision bumped.
+const ACTIVATE_SQL: &str = "UPDATE rmail.identity_generations SET status='active'; UPDATE rmail.identity_activation SET generation_id=(SELECT id FROM rmail.identity_generations),revision=revision+1,activation_intent=decode('00','hex') WHERE singleton";
 
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("isolated SMTP fixture missing {name}"))
@@ -60,7 +90,7 @@ async fn execute(db: &mut PgConnection, sql: &'static str) {
     sqlx::raw_sql(sql)
         .execute(db)
         .await
-        .unwrap_or_else(|_| panic!("isolated SMTP fixture SQL failed"));
+        .unwrap_or_else(|error| panic!("isolated SMTP fixture SQL failed: {error}"));
 }
 
 async fn count(db: &mut PgConnection, address: &str) -> i64 {
@@ -73,6 +103,15 @@ async fn count(db: &mut PgConnection, address: &str) -> i64 {
     .unwrap_or_else(|_| panic!("SMTP candidate view unavailable"))
 }
 
+/// Owner-side count: the `_for(text)` lookup is reserved to `rmail_app`.
+async fn owner_count(db: &mut PgConnection, address: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM rmail.identity_smtp_candidates WHERE address=$1")
+        .bind(address)
+        .fetch_one(db)
+        .await
+        .unwrap_or_else(|_| panic!("SMTP candidate view unavailable"))
+}
+
 async fn denied(db: &mut PgConnection, sql: &'static str) {
     let result = sqlx::raw_sql(sql).execute(db).await;
     assert!(
@@ -82,7 +121,7 @@ async fn denied(db: &mut PgConnection, sql: &'static str) {
 }
 
 #[tokio::test]
-#[ignore = "requires scripts/test-identity-import.ps1 -Contract smtp-auth and disposable PostgreSQL"]
+#[ignore = "requires scripts/test-smtp-recovery.ps1 and disposable PostgreSQL"]
 async fn smtp_auth_postgres_contract() {
     let url = required("RMAIL_TEST_MIGRATOR_URL");
     rmail::migration::run(&url)
@@ -110,71 +149,22 @@ async fn smtp_auth_postgres_contract() {
         denied(&mut app, sql).await;
     }
 
-    let snapshot = webauthn_fixture::candidate();
-    let descriptor = webauthn_fixture::expected();
-    let validated =
-        validate_descriptor(&snapshot, &descriptor, DescriptorLimits::default()).unwrap();
-    let raw = [
-        RawOnlyTable {
-            name: "other",
-            reason: "unrelated synthetic source",
-        },
-        RawOnlyTable {
-            name: "webauthn",
-            reason: "separate credential projection",
-        },
-    ];
-    let mut mapping = fixture::mapping(&descriptor);
-    mapping.raw_only = &raw;
-    let identities =
-        prepare_identity_projection(&validated, &mapping, ProjectionLimits::default()).unwrap();
-    let web_mapping = webauthn_fixture::mapping(&descriptor);
-    let credentials = prepare_webauthn_projection(
-        &validated,
-        &web_mapping,
-        WebauthnProjectionLimits::default(),
-    )
-    .unwrap();
-    let limits = StageLimits {
-        batch_rows: 2,
-        ..StageLimits::default()
-    };
-    capture_identity_snapshot(&url, "smtp-fixture", &validated, ImportLimits::default())
+    execute(&mut owner, STAGE_SQL).await;
+    sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1")
+        .bind(SESSION_HASH)
+        .execute(&mut owner)
         .await
-        .expect("capture fixture");
-    stage_identity_projection(&url, "smtp-fixture", &identities, limits)
-        .await
-        .expect("stage identities");
-    stage_webauthn_projection(&url, "smtp-fixture", &credentials, limits)
-        .await
-        .expect("stage credentials");
+        .expect("install synthetic session verifier fixture");
     assert_eq!(
         count(&mut app, "a@example.invalid").await,
         0,
         "staged candidates became visible"
     );
-    let activated = activate_initial_identity_generation_with_credentials(
-        &url,
-        "smtp-fixture",
-        &identities,
-        &credentials,
-        1,
-        ActivationPolicy {
-            min_uid: 8,
-            max_uid: 1004,
-            min_gid: 8,
-            max_gid: 1004,
-            home_root: "/data/domains",
-            allow_empty: false,
-        },
-        limits,
-    )
-    .await
-    .expect("complete activation");
-    let generation = match activated {
-        ActivationOutcome::Activated { generation_id, .. } => generation_id,
-        _ => panic!("expected initial activation"),
-    };
+    execute(&mut owner, ACTIVATE_SQL).await;
+    let generation: i64 = sqlx::query_scalar("SELECT id FROM rmail.identity_generations")
+        .fetch_one(&mut owner)
+        .await
+        .expect("activated synthetic generation");
 
     // Address is authoritative; username/domain strings have different values/case.
     assert_eq!(count(&mut app, "a@example.invalid").await, 2);
@@ -268,13 +258,13 @@ async fn smtp_auth_postgres_contract() {
         "BEGIN; UPDATE rmail.identity_activation SET generation_id=NULL",
     )
     .await;
-    assert_eq!(count(&mut owner, "a@example.invalid").await, 0);
+    assert_eq!(owner_count(&mut owner, "a@example.invalid").await, 0);
     execute(
         &mut owner,
         "ROLLBACK; BEGIN; UPDATE rmail.identity_generations SET status='staged'",
     )
     .await;
-    assert_eq!(count(&mut owner, "a@example.invalid").await, 0);
+    assert_eq!(owner_count(&mut owner, "a@example.invalid").await, 0);
     execute(&mut owner, "ROLLBACK").await;
     recipient_context_probe::run(&mut owner, &mut app, &mut dovecot).await;
     recipient_resolver_probe::run(&mut owner, generation).await;
@@ -301,11 +291,21 @@ async fn verified(
     if let Err(error) = &result {
         panic!("SMTP proof backend returned {error:?}");
     }
+    let shown = match &result {
+        Ok(SmtpPasswordCheck::PasswordVerified {
+            disabled,
+            generation_id,
+            user_revision,
+            ..
+        }) => format!("disabled={disabled:?} generation={generation_id} revision={user_revision}"),
+        _ => "not verified".into(),
+    };
     assert!(
         matches!(result, Ok(SmtpPasswordCheck::PasswordVerified {
         address: ref actual, disabled: state, generation_id, user_revision
     }) if actual == address && state == disabled && generation_id == generation && user_revision == revision),
-        "SMTP password proof did not preserve the account snapshot"
+        "SMTP password proof did not preserve the account snapshot for {login} (password of {} bytes): {shown}",
+        password.len()
     );
 }
 
@@ -328,8 +328,9 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         .execute(&mut *owner)
         .await
         .expect("install synthetic main verifier fixture");
-    sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=11")
-        .bind(webauthn_fixture::HASH).execute(&mut *owner).await.expect("restore synthetic session verifier fixture");
+    // The main-password update above revoked these sessions (migration 29).
+    sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id IN (11,12,13)")
+        .bind(SESSION_HASH).execute(&mut *owner).await.expect("restore synthetic session verifier fixture");
     execute(
         owner,
         "UPDATE rmail.identity_webauthn SET box_address=NULL WHERE id IN (15,16)",
@@ -350,7 +351,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     verified(
         &auth,
         "a@example.invalid",
-        webauthn_fixture::PASSWORD.as_bytes(),
+        SESSION_PASSWORD.as_bytes(),
         "a@example.invalid",
         Some(false),
         generation,
@@ -365,7 +366,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         verified(
             &auth,
             address,
-            webauthn_fixture::PASSWORD.as_bytes(),
+            SESSION_PASSWORD.as_bytes(),
             address,
             state,
             generation,
@@ -469,13 +470,16 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
 
     // Two different valid session hashes remain independently usable when the
     // main password is empty; this proves all candidate rows are examined.
-    sqlx::query("UPDATE rmail.identity_webauthn SET box_address='a@example.invalid',session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=15")
-        .bind(MAIN_HASH).execute(&mut *owner).await.expect("install second synthetic session");
+    // Emptying main revokes the sessions (migration 29), so install them after.
     execute(
         owner,
         "UPDATE rmail.identity_users SET password='' WHERE address='a@example.invalid'",
     )
     .await;
+    sqlx::query("UPDATE rmail.identity_webauthn SET box_address='a@example.invalid',session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=15")
+        .bind(MAIN_HASH).execute(&mut *owner).await.expect("install second synthetic session");
+    sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=11")
+        .bind(SESSION_HASH).execute(&mut *owner).await.expect("reinstall first synthetic session");
     verified(
         &auth,
         "a@example.invalid",
@@ -489,7 +493,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     verified(
         &auth,
         "a@example.invalid",
-        webauthn_fixture::PASSWORD.as_bytes(),
+        SESSION_PASSWORD.as_bytes(),
         "a@example.invalid",
         Some(false),
         generation,
@@ -499,7 +503,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     execute(owner, "UPDATE rmail.identity_webauthn SET session_password_expires_legacy='2000-01-01 00:00:00' WHERE id=15").await;
     rejected(&auth, "a@example.invalid", MAIN_PASSWORD).await;
     execute(owner, "UPDATE rmail.identity_webauthn SET session_password=NULL WHERE id=11; UPDATE rmail.identity_webauthn SET session_password='',session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=15").await;
-    for password in [MAIN_PASSWORD, webauthn_fixture::PASSWORD.as_bytes(), b""] {
+    for password in [MAIN_PASSWORD, SESSION_PASSWORD.as_bytes(), b""] {
         rejected(&auth, "a@example.invalid", password).await;
     }
 
@@ -511,7 +515,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         .execute(&mut *owner)
         .await
         .expect("restore valid synthetic main candidate");
-    execute(owner, "UPDATE rmail.identity_webauthn SET session_password='invalid-synthetic-session-hash' WHERE id=11").await;
+    execute(owner, "UPDATE rmail.identity_webauthn SET session_password='invalid-synthetic-session-hash',session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=11").await;
     verified(
         &auth,
         "a@example.invalid",
@@ -523,15 +527,15 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     )
     .await;
     execute(owner, "UPDATE rmail.identity_users SET password='invalid-synthetic-main-hash' WHERE address='a@example.invalid'").await;
-    sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1 WHERE id=11")
-        .bind(webauthn_fixture::HASH)
+    sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=11")
+        .bind(SESSION_HASH)
         .execute(&mut *owner)
         .await
         .expect("restore valid synthetic session candidate");
     verified(
         &auth,
         "a@example.invalid",
-        webauthn_fixture::PASSWORD.as_bytes(),
+        SESSION_PASSWORD.as_bytes(),
         "a@example.invalid",
         Some(false),
         generation,
@@ -577,8 +581,8 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         .execute(&mut *owner)
         .await
         .expect("restore synthetic main hash");
-    sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1 WHERE id=11")
-        .bind(webauthn_fixture::HASH)
+    sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=11")
+        .bind(SESSION_HASH)
         .execute(&mut *owner)
         .await
         .expect("restore second cost candidate");

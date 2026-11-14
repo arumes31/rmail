@@ -298,9 +298,11 @@ impl MessageStore for MaildirMessageStore {
     }
 
     fn commit_deletions(&mut self, _username: &str, uids: &[String]) -> Result<(), Self::Error> {
-        let Some((_maildir, cache)) = &mut self.active else {
+        let Some((maildir, cache)) = &mut self.active else {
             return Err(MaildirStoreError::Unavailable);
         };
+        let mut removed = Vec::new();
+        let mut result = Ok(());
         for uid in uids {
             let Some(message) = cache.remove(uid) else {
                 continue;
@@ -310,11 +312,18 @@ impl MessageStore for MaildirMessageStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => {
                     cache.insert(uid.clone(), message);
-                    return Err(MaildirStoreError::Unavailable);
+                    result = Err(MaildirStoreError::Unavailable);
+                    break;
                 }
             }
+            if let Some(name) = message.path.file_name().and_then(|n| n.to_str()) {
+                removed.push(name.to_owned());
+            }
         }
-        Ok(())
+        // The UID list keeps entries until told; deleted files leave it here.
+        let names: Vec<&str> = removed.iter().map(String::as_str).collect();
+        let _ = crate::uidlist::forget(maildir.root(), &names);
+        result
     }
 }
 

@@ -1208,6 +1208,9 @@ impl Drop for PeerSlot {
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Whole-session cap: a client trickling one byte per idle period would
+/// otherwise hold a connection slot forever (IMAP has the same cap).
+const SESSION_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// Accept SMTP connections until `stop` fires; `make_sink` supplies one sink
 /// per connection (MX or authenticated submission).
@@ -1320,6 +1323,7 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
     peer: std::net::IpAddr,
 ) -> Result<(), &'static str> {
     let _ = stream.set_nodelay(true);
+    let deadline = tokio::time::Instant::now() + SESSION_DEADLINE;
     if let Some(checks) = checks {
         if let Some(failure) = checks.connect(peer) {
             let line = format!("{} {} {}\r\n", failure.code, failure.status, failure.text);
@@ -1356,14 +1360,14 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
             .write_all(&session.greeting())
             .await
             .map_err(|_| "SMTP greeting failed")?;
-        run(&mut stream, session).await?;
+        run(&mut stream, session, deadline).await?;
         return Ok(());
     }
     stream
         .write_all(&session.greeting())
         .await
         .map_err(|_| "SMTP greeting failed")?;
-    session = run(&mut stream, session).await?;
+    session = run(&mut stream, session, deadline).await?;
     if !session.starttls_requested() {
         return Ok(());
     }
@@ -1375,43 +1379,57 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
         tracked.set_tls(true);
     }
     session.tls_started();
-    run(&mut stream, session).await?;
+    run(&mut stream, session, deadline).await?;
     Ok(())
 }
 
-/// Drive the session until close, EOF, idle timeout or a STARTTLS request.
+/// Drive the session until close, EOF, idle timeout, a STARTTLS request or
+/// `deadline`, which closes the connection with a 421.
 async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'static>(
     stream: &mut T,
     mut session: Session<S>,
+    deadline: tokio::time::Instant,
 ) -> Result<Session<S>, &'static str> {
-    let mut buf = [0u8; 8192];
-    while !session.is_closed() && !session.starttls_requested() {
-        let read = match tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(read)) => read,
-        };
-        // Directory lookups, AUTH hashing and queue writes block; move the
-        // session to the blocking pool and back per read.
-        let chunk = buf[..read].to_vec();
-        let Ok((returned, replies)) = tokio::task::spawn_blocking(move || {
-            let replies = session.feed(&chunk);
-            (session, replies)
-        })
-        .await
-        else {
-            let _ = stream
-                .write_all(b"421 4.3.0 Internal error, closing connection\r\n")
-                .await;
-            return Err("SMTP session worker failed");
-        };
-        session = returned;
-        if (!replies.is_empty() && stream.write_all(&replies).await.is_err())
-            || stream.flush().await.is_err()
-        {
-            break;
+    let io = &mut *stream;
+    let driven = tokio::time::timeout_at(deadline, async move {
+        let mut buf = [0u8; 8192];
+        while !session.is_closed() && !session.starttls_requested() {
+            let read = match tokio::time::timeout(IDLE_TIMEOUT, io.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(read)) => read,
+            };
+            // Directory lookups, AUTH hashing and queue writes block; move the
+            // session to the blocking pool and back per read.
+            let chunk = buf[..read].to_vec();
+            let Ok((returned, replies)) = tokio::task::spawn_blocking(move || {
+                let replies = session.feed(&chunk);
+                (session, replies)
+            })
+            .await
+            else {
+                let _ = io
+                    .write_all(b"421 4.3.0 Internal error, closing connection\r\n")
+                    .await;
+                return Err("SMTP session worker failed");
+            };
+            session = returned;
+            if (!replies.is_empty() && io.write_all(&replies).await.is_err())
+                || io.flush().await.is_err()
+            {
+                break;
+            }
+        }
+        Ok(session)
+    })
+    .await;
+    match driven {
+        Ok(result) => result,
+        Err(_) => {
+            let reply = b"421 4.4.2 Session time limit exceeded, closing connection\r\n";
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply)).await;
+            Err("SMTP session deadline exceeded")
         }
     }
-    Ok(session)
 }
 
 #[cfg(test)]
@@ -1610,6 +1628,29 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn session_deadline_closes_a_trickling_client_with_421() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let session = session(Arc::new(Queue::default()), false);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        let driver = tokio::spawn(async move { run(&mut server, session, deadline).await.err() });
+        // Each byte arrives well inside the idle timeout; only the deadline ends it.
+        let trickle = async {
+            for byte in b"EHLO c.example".iter().cycle().take(100) {
+                if client.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (_, result) = tokio::join!(trickle, driver);
+        assert_eq!(result.unwrap(), Some("SMTP session deadline exceeded"));
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        let reply = text(reply);
+        assert!(reply.ends_with("421 4.4.2 Session time limit exceeded, closing connection\r\n"));
     }
 
     #[tokio::test]

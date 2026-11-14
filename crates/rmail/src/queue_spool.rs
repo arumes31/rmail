@@ -52,7 +52,10 @@ impl Default for QueuePolicy {
         Self {
             base_retry_secs: 300,
             max_retry_secs: 4 * 60 * 60,
-            max_attempts: 20,
+            // 300 s doubling to the 4 h cap needs ~35 attempts to span the
+            // 5-day expiry; 60 leaves room so the expiry, not the attempt
+            // count, ends a deferred job (20 bounced after ~57 h).
+            max_attempts: 60,
             expiry_secs: 5 * 24 * 60 * 60,
         }
     }
@@ -511,10 +514,34 @@ impl QueueSpool {
     /// Like [`Self::list`], but jobs rejected by `keep` are neither returned
     /// nor counted toward `max_jobs`, so retained terminal jobs cannot starve
     /// live ones out of the window.
+    ///
+    /// `keep` sees the job parsed from the file's head only (its payload is a
+    /// prefix); the full file is read just for jobs it keeps.
     pub fn list_filtered(
         &self,
         max_jobs: usize,
         keep: impl Fn(&QueueJob) -> bool,
+    ) -> Result<QueueListing, QueueError> {
+        self.list_with(max_jobs, keep, true)
+    }
+
+    /// Like [`Self::list_filtered`], but never reads whole payloads: each
+    /// job's `payload` holds only the first part of the message (enough for
+    /// its header), for summaries and id-only work. Never deliver or save
+    /// these jobs; [`Self::load`] the full one instead.
+    pub fn list_heads(
+        &self,
+        max_jobs: usize,
+        keep: impl Fn(&QueueJob) -> bool,
+    ) -> Result<QueueListing, QueueError> {
+        self.list_with(max_jobs, keep, false)
+    }
+
+    fn list_with(
+        &self,
+        max_jobs: usize,
+        keep: impl Fn(&QueueJob) -> bool,
+        full: bool,
     ) -> Result<QueueListing, QueueError> {
         if !(1..=MAX_JOBS).contains(&max_jobs) {
             return Err(QueueError::InvalidJob);
@@ -555,22 +582,30 @@ impl QueueSpool {
                 listing.skipped = listing.skipped.saturating_add(1);
                 continue;
             };
-            let Ok(bytes) = fs::read(&path) else {
-                listing.skipped = listing.skipped.saturating_add(1);
-                continue;
-            };
             // A damaged file is skipped, not fatal: it must not stall the
             // whole queue or quarantine; `load` still reports it as Corrupt.
-            let job = match parse(&bytes) {
-                Ok(job) if job.id == id => job,
+            let job = match read_head(&path).map(|head| parse_with(&head, false)) {
+                Ok(Ok(job)) if job.id == id => job,
                 _ => {
                     listing.skipped = listing.skipped.saturating_add(1);
                     continue;
                 }
             };
-            if keep(&job) {
-                listing.jobs.push((path, job));
+            if !keep(&job) {
+                continue;
             }
+            let job = if full {
+                match fs::read(&path).map(|bytes| parse(&bytes)) {
+                    Ok(Ok(job)) if job.id == id => job,
+                    _ => {
+                        listing.skipped = listing.skipped.saturating_add(1);
+                        continue;
+                    }
+                }
+            } else {
+                job
+            };
+            listing.jobs.push((path, job));
         }
         listing.jobs.sort_by(|a, b| a.1.id.cmp(&b.1.id));
         Ok(listing)
@@ -707,7 +742,31 @@ fn serialize(job: &QueueJob) -> Result<Vec<u8>, QueueError> {
     Ok(out)
 }
 
+/// Bytes of a job file read when listing: the queue header plus the start of
+/// the payload, so filters and summaries do not read whole messages.
+const LIST_HEAD_BYTES: u64 = 64 * 1024;
+
+/// The first [`LIST_HEAD_BYTES`] of a job file, or all of it when the queue
+/// header alone is longer (many recipients).
+fn read_head(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    File::open(path)?
+        .take(LIST_HEAD_BYTES)
+        .read_to_end(&mut head)?;
+    if head.len() as u64 == LIST_HEAD_BYTES && !head.windows(2).any(|w| w == b"\n\n") {
+        return fs::read(path);
+    }
+    Ok(head)
+}
+
 fn parse(bytes: &[u8]) -> Result<QueueJob, QueueError> {
+    parse_with(bytes, true)
+}
+
+/// With `whole == false`, `bytes` may be a prefix of the file: the payload is
+/// the part present and may be shorter than its recorded length.
+fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
     if bytes.len() > MAX_JOB_BYTES {
         return Err(QueueError::TooLarge);
     }
@@ -740,7 +799,8 @@ fn parse(bytes: &[u8]) -> Result<QueueJob, QueueError> {
         };
         if let Some(rest) = line.strip_prefix("payload ") {
             let expected = number(rest)?;
-            if expected as usize != payload.len() {
+            if (whole && expected as usize != payload.len()) || (expected as usize) < payload.len()
+            {
                 return Err(QueueError::Corrupt);
             }
             if lines.next().is_some() {
@@ -1119,6 +1179,30 @@ mod tests {
     }
 
     #[test]
+    fn default_policy_retries_until_expiry_not_attempt_count() {
+        let policy = QueuePolicy::default();
+        policy.validate().unwrap();
+        let mut job = QueueJob::new(
+            "job-1",
+            "sender@example.org",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            b"x".to_vec(),
+            0,
+            policy,
+        )
+        .unwrap();
+        let mut now = 0;
+        while job.schedule_next(now, policy).unwrap() {
+            assert!(now < job.expires_at, "retried at {now}");
+            now = job.next_attempt_at;
+        }
+        assert_eq!(now, job.expires_at);
+        assert!(job.attempts < policy.max_attempts, "{}", job.attempts);
+        assert_eq!(job.state(now - 1, policy), QueueState::Deferred);
+        assert_eq!(job.state(now, policy), QueueState::Failed);
+    }
+
+    #[test]
     fn state_machine_tracks_retry_expiry_and_delivery() {
         let mut job = make_job("job-1", b"x");
         assert_eq!(job.state(0, policy()), QueueState::Pending);
@@ -1290,6 +1374,27 @@ mod tests {
         assert!(!complete.truncated);
         assert_eq!(complete.skipped, 1);
         assert_eq!(spool.list(0), Err(QueueError::InvalidJob));
+    }
+
+    #[test]
+    fn head_listing_reads_only_the_start_of_large_payloads() {
+        let (_root, spool) = spool();
+        let mut payload = b"Subject: big\r\n\r\n".to_vec();
+        payload.resize(LIST_HEAD_BYTES as usize * 3, b'x');
+        spool.publish(&make_job("big", &payload)).unwrap();
+        let heads = spool.list_heads(10, |_| true).unwrap();
+        assert_eq!(heads.jobs.len(), 1);
+        let head = &heads.jobs[0].1;
+        assert!(head.payload.starts_with(b"Subject: big\r\n\r\n"));
+        assert!(head.payload.len() < LIST_HEAD_BYTES as usize);
+        assert_eq!(head.recipients.len(), 2);
+        // The delivery listing still returns the whole payload.
+        let full = spool.list_filtered(10, |job| job.id == "big").unwrap();
+        assert_eq!(full.jobs[0].1.payload, payload);
+        // A head claiming more payload than the file holds is still corrupt.
+        let truncated = &fs::read(spool.root().join("jobs").join("big.job")).unwrap()[..1000];
+        assert_eq!(parse(truncated), Err(QueueError::Corrupt));
+        assert!(parse_with(truncated, false).is_ok());
     }
 
     #[test]

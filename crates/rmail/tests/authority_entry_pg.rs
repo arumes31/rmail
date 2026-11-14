@@ -1,61 +1,12 @@
 //! Real PostgreSQL entry ordering; requires a disposable, quiesced lab database.
-//! Owner DDL/direct DML outside these public writers remains a deployment duty.
-#[path = "support/projection_fixture.rs"]
-mod fixture;
-#[allow(dead_code)]
-#[path = "support/webauthn_fixture.rs"]
-mod webauthn_fixture;
-
-use rmail::{
-    identity_import::{ImportError, ImportLimits, capture_identity_snapshot},
-    identity_projection::{
-        ActivationPolicy, ProjectionStoreError, StageLimits, activate_initial_identity_generation,
-        activate_initial_identity_generation_with_credentials, stage_identity_projection,
-    },
-    webauthn_projection::stage_webauthn_projection,
-};
-use rmail_legacy::{
-    descriptor::{DescriptorLimits, ValidatedSnapshot, validate_descriptor},
-    identity_projection::{
-        PreparedIdentityProjection, ProjectionLimits, RawOnlyTable, prepare_identity_projection,
-    },
-    webauthn_projection::{
-        PreparedWebauthnProjection, WebauthnProjectionLimits, prepare_webauthn_projection,
-    },
-};
+//! Covers the migrator entry; queue/submission writers share the same guard.
 use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 
 // Independent protocol value: the production helper stays private.
 const AUTHORITY: i64 = 0x4d54_524f_4e41_5554;
-const SOURCE: &str = "authority-entry-fixture";
 const WAIT: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy, Debug)]
-enum Entry {
-    Capture,
-    Identity,
-    Webauthn,
-    Activate,
-    ActivateComplete,
-    Migrate,
-}
-
-const ENTRIES: [Entry; 6] = [
-    Entry::Capture,
-    Entry::Identity,
-    Entry::Webauthn,
-    Entry::Activate,
-    Entry::ActivateComplete,
-    Entry::Migrate,
-];
-
-enum ResultKind {
-    Capture(Result<(), ImportError>),
-    Projection(Result<(), ProjectionStoreError>),
-    Migration(Result<(), &'static str>),
-}
 
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("isolated authority fixture missing {name}"))
@@ -91,66 +42,6 @@ fn tagged(url: &str, name: &str) -> String {
     parsed.into()
 }
 
-fn limits() -> StageLimits {
-    StageLimits {
-        batch_rows: 2,
-        ..StageLimits::default()
-    }
-}
-
-async fn invoke(
-    entry: Entry,
-    url: &str,
-    validated: &ValidatedSnapshot<'_>,
-    identities: &PreparedIdentityProjection<'_>,
-    credentials: &PreparedWebauthnProjection<'_>,
-) -> ResultKind {
-    let policy = ActivationPolicy {
-        min_uid: 8,
-        max_uid: 1004,
-        min_gid: 8,
-        max_gid: 1004,
-        home_root: "/data/domains",
-        allow_empty: false,
-    };
-    match entry {
-        Entry::Capture => ResultKind::Capture(
-            capture_identity_snapshot(url, SOURCE, validated, ImportLimits::default())
-                .await
-                .map(|_| ()),
-        ),
-        Entry::Identity => ResultKind::Projection(
-            stage_identity_projection(url, SOURCE, identities, limits())
-                .await
-                .map(|_| ()),
-        ),
-        Entry::Webauthn => ResultKind::Projection(
-            stage_webauthn_projection(url, SOURCE, credentials, limits())
-                .await
-                .map(|_| ()),
-        ),
-        Entry::Activate => ResultKind::Projection(
-            activate_initial_identity_generation(url, SOURCE, identities, 1, policy, limits())
-                .await
-                .map(|_| ()),
-        ),
-        Entry::ActivateComplete => ResultKind::Projection(
-            activate_initial_identity_generation_with_credentials(
-                url,
-                SOURCE,
-                identities,
-                credentials,
-                1,
-                policy,
-                limits(),
-            )
-            .await
-            .map(|_| ()),
-        ),
-        Entry::Migrate => ResultKind::Migration(rmail::migration::run(url).await),
-    }
-}
-
 async fn shared(db: &mut PgConnection, acquire: bool) {
     if acquire {
         sqlx::query("SELECT pg_catalog.pg_advisory_lock_shared($1)")
@@ -172,7 +63,6 @@ async fn wait_at_guard<F: Future>(
     future: &mut Pin<Box<F>>,
     observer: &mut PgConnection,
     name: &str,
-    entry: Entry,
 ) -> i32 {
     let observation = async {
         let deadline = Instant::now() + WAIT;
@@ -203,20 +93,20 @@ async fn wait_at_guard<F: Future>(
                 .expect("observe prior authority SQL");
                 assert!(
                     !touched,
-                    "{entry:?} accessed history/identity relations before entry guard"
+                    "migration accessed history/identity relations before entry guard"
                 );
                 return pid;
             }
             assert!(
                 Instant::now() < deadline,
-                "{entry:?} never waited at common authority entry guard"
+                "migration never waited at common authority entry guard"
             );
             sleep(Duration::from_millis(10)).await;
         }
     };
     tokio::select! {
         biased;
-        _ = future.as_mut() => panic!("{entry:?} completed while shared authority guard was held"),
+        _ = future.as_mut() => panic!("migration completed while shared authority guard was held"),
         pid = observation => pid,
     }
 }
@@ -256,15 +146,6 @@ async fn backend_gone(observer: &mut PgConnection, pid: i32) {
     assert!(released);
 }
 
-async fn history_success(db: &mut PgConnection, success: bool) {
-    let result = sqlx::query("UPDATE rmail._sqlx_migrations SET success=$1 WHERE version=10")
-        .bind(success)
-        .execute(db)
-        .await
-        .expect("controlled fixture history change");
-    assert_eq!(result.rows_affected(), 1);
-}
-
 // SQLx0.9 PostgreSQL migrate.rs: CRC_32_ISO_HDLC(database)*0x3d32ad9e.
 // Blocking that independent built-in lock gives a second public-call boundary,
 // after the common guard SELECT has completed and before schema/ledger work.
@@ -288,40 +169,6 @@ async fn authority_entry_postgres_contract() {
         .expect("isolated migrations");
     let mut holder = connect(&url).await;
     let mut observer = connect(&required("RMAIL_TEST_BOOTSTRAP_URL")).await;
-    let snapshot = webauthn_fixture::candidate();
-    let descriptor = webauthn_fixture::expected();
-    let validated =
-        validate_descriptor(&snapshot, &descriptor, DescriptorLimits::default()).unwrap();
-    let mut mapping = fixture::mapping(&descriptor);
-    mapping.raw_only = &[
-        RawOnlyTable {
-            name: "other",
-            reason: "synthetic unrelated payload",
-        },
-        RawOnlyTable {
-            name: "webauthn",
-            reason: "separate credential projection",
-        },
-    ];
-    let identities =
-        prepare_identity_projection(&validated, &mapping, ProjectionLimits::default()).unwrap();
-    let credential_mapping = webauthn_fixture::mapping(&descriptor);
-    let credentials = prepare_webauthn_projection(
-        &validated,
-        &credential_mapping,
-        WebauthnProjectionLimits::default(),
-    )
-    .unwrap();
-    capture_identity_snapshot(&url, SOURCE, &validated, ImportLimits::default())
-        .await
-        .unwrap();
-    stage_identity_projection(&url, SOURCE, &identities, limits())
-        .await
-        .unwrap();
-    stage_webauthn_projection(&url, SOURCE, &credentials, limits())
-        .await
-        .unwrap();
-
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -336,60 +183,15 @@ async fn authority_entry_postgres_contract() {
         .close()
         .await
         .expect("close default-isolation probe");
-    // All six public paths must first block at the *same* exclusive lock. No
-    // fake authority grant or helper-only invocation can satisfy this witness.
-    for (index, entry) in ENTRIES.into_iter().enumerate() {
-        shared(&mut holder, true).await;
-        let name = format!("authority-cancel-{nonce}-{index}");
-        let operation_url = tagged(&url, &name);
-        let mut future = Box::pin(invoke(
-            entry,
-            &operation_url,
-            &validated,
-            &identities,
-            &credentials,
-        ));
-        let pid = wait_at_guard(&mut future, &mut observer, &name, entry).await;
-        drop(future);
-        shared(&mut holder, false).await;
-        backend_gone(&mut observer, pid).await;
-    }
-
-    // A SERIALIZABLE default must not pin history to the snapshot used while
-    // acquiring the xact advisory guard. Each writer explicitly chooses READ
-    // COMMITTED, so it must observe the committed change made during its wait.
-    for (index, entry) in ENTRIES[..5].iter().copied().enumerate() {
-        shared(&mut holder, true).await;
-        let name = format!("authority-fresh-{nonce}-{index}");
-        let operation_url = tagged(&url, &name);
-        let mut future = Box::pin(invoke(
-            entry,
-            &operation_url,
-            &validated,
-            &identities,
-            &credentials,
-        ));
-        let pid = wait_at_guard(&mut future, &mut observer, &name, entry).await;
-        history_success(&mut observer, false).await;
-        shared(&mut holder, false).await;
-        let result = timeout(WAIT, future)
-            .await
-            .expect("writer did not resume after guard release");
-        history_success(&mut observer, true).await;
-        match result {
-            ResultKind::Capture(value) => {
-                assert_eq!(value, Err(ImportError::StorageContractMismatch))
-            }
-            ResultKind::Projection(value) => {
-                assert_eq!(value, Err(ProjectionStoreError::StorageContractMismatch))
-            }
-            ResultKind::Migration(value) => {
-                assert!(value.is_err(), "wrong entry unexpectedly migrated");
-                panic!("wrong freshness entry");
-            }
-        }
-        backend_gone(&mut observer, pid).await;
-    }
+    // The migrator must first block at the common exclusive authority guard.
+    shared(&mut holder, true).await;
+    let name = format!("authority-cancel-{nonce}");
+    let operation_url = tagged(&url, &name);
+    let mut future = Box::pin(rmail::migration::run(&operation_url));
+    let pid = wait_at_guard(&mut future, &mut observer, &name).await;
+    drop(future);
+    shared(&mut holder, false).await;
+    backend_gone(&mut observer, pid).await;
 
     // A migrator uses SQLx-owned internal transactions. Its common exclusive
     // guard must still exist while the independent SQLx session lock is pending.
@@ -406,13 +208,7 @@ async fn authority_entry_postgres_contract() {
         .unwrap();
     let name = format!("authority-migrate-{nonce}");
     let operation_url = tagged(&url, &name);
-    let mut future = Box::pin(invoke(
-        Entry::Migrate,
-        &operation_url,
-        &validated,
-        &identities,
-        &credentials,
-    ));
+    let mut future = Box::pin(rmail::migration::run(&operation_url));
     let observation = async {
         let deadline = Instant::now() + WAIT;
         loop {

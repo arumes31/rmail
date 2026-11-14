@@ -9,9 +9,11 @@
 //! Sieve, LMTP socket transport and durable queueing are not part of this
 //! module.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::alias_delivery::{DeliveryPlan, Forwarding, PlanError, PlanLimits, plan};
 use crate::alias_forward::AliasForwarder;
@@ -19,7 +21,7 @@ use crate::alias_resolver::AliasResolver;
 use crate::imap::AuthenticatedUser;
 use crate::lmtp::{DeliveryResult, Failure, RcptResult, RecipientSink};
 use crate::maildir::{Maildir, MaildirError, MaildirLimits};
-use crate::ops_checks::{UsageLimits, directory_usage};
+use crate::ops_checks::{OpsError, UsageLimits, UsageSummary, directory_usage};
 use crate::sieve_exec::{self, Action as SieveAction, MessageView};
 use crate::sieve_store::SieveScripts;
 use sha2::{Digest, Sha256};
@@ -138,12 +140,68 @@ impl MaildirDomainUsage {
 impl DomainUsageView for MaildirDomainUsage {
     fn used_bytes(&self, domain: &str) -> Result<u64, DomainUsageError> {
         let path = self.mail_root.join(domain);
-        match directory_usage(&path, self.limits) {
+        match USAGE_CACHE.usage(&path, self.limits, Instant::now()) {
             Ok(summary) if summary.truncated => Err(DomainUsageError),
             Ok(summary) => Ok(summary.bytes),
             Err(_) if !path.exists() => Ok(0),
             Err(_) => Err(DomainUsageError),
         }
+    }
+}
+
+/// Entry cap of a quota scan on delivery: large mailboxes and domains must
+/// not defer every message as "usage unavailable".
+const DELIVERY_SCAN_ENTRIES: u64 = 1_000_000;
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const USAGE_CACHE_MAX: usize = 4096;
+
+/// Recent usage totals per scanned root (mailbox or domain), so a quota check
+/// does not walk the whole tree for every message. Deliveries through this
+/// process add their size to a cached total; other changes (IMAP expunge,
+/// other writers) show up within [`USAGE_CACHE_TTL`].
+static USAGE_CACHE: LazyLock<UsageCache> = LazyLock::new(UsageCache::default);
+
+#[derive(Default)]
+struct UsageCache {
+    entries: Mutex<HashMap<PathBuf, (Instant, UsageSummary)>>,
+}
+
+impl UsageCache {
+    fn usage(
+        &self,
+        root: &Path,
+        limits: UsageLimits,
+        now: Instant,
+    ) -> Result<UsageSummary, OpsError> {
+        if let Some((at, summary)) = self.lock().get(root)
+            && now.saturating_duration_since(*at) < USAGE_CACHE_TTL
+        {
+            return Ok(*summary);
+        }
+        // Scan without the lock held; parallel scans of one root are harmless.
+        let summary = directory_usage(root, limits)?;
+        let mut entries = self.lock();
+        if entries.len() >= USAGE_CACHE_MAX {
+            entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < USAGE_CACHE_TTL);
+            if entries.len() >= USAGE_CACHE_MAX {
+                entries.clear();
+            }
+        }
+        entries.insert(root.to_path_buf(), (now, summary));
+        Ok(summary)
+    }
+
+    /// Add a delivered message to a cached total (no-op when not cached).
+    fn charge(&self, root: &Path, bytes: u64) {
+        if let Some((_, summary)) = self.lock().get_mut(root) {
+            summary.bytes = summary.bytes.saturating_add(bytes);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (Instant, UsageSummary)>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -169,7 +227,10 @@ impl MaildirSink {
             alias_forwarder: None,
             sieve: None,
             sender: None,
-            usage_limits: UsageLimits::default(),
+            usage_limits: UsageLimits {
+                max_entries: DELIVERY_SCAN_ENTRIES,
+                ..UsageLimits::default()
+            },
             overrides: crate::mail_home::HomeOverrides::new(),
             allowed_home_roots: vec![mail_root],
             marks: None,
@@ -843,9 +904,9 @@ impl MaildirSink {
         if message.len() as u64 > self.limits.max_message_bytes {
             return DeliveryResult::Failed(Failure::permanent("5.2.3", "Message too large"));
         }
+        let usage_root = usage_root.unwrap_or(maildir_path);
         if let Some(limit) = self.quota(address) {
-            let usage_root = usage_root.unwrap_or(maildir_path);
-            let used = match directory_usage(usage_root, self.usage_limits) {
+            let used = match USAGE_CACHE.usage(usage_root, self.usage_limits, Instant::now()) {
                 Ok(summary) if summary.truncated => {
                     return DeliveryResult::Failed(Failure::temporary(
                         "4.2.0",
@@ -901,7 +962,14 @@ impl MaildirSink {
             ));
         };
         match maildir.deliver(message, self.limits) {
-            Ok(_) => DeliveryResult::Delivered,
+            Ok(_) => {
+                let bytes = message.len() as u64;
+                USAGE_CACHE.charge(usage_root, bytes);
+                if let Some((_, domain)) = address.rsplit_once('@') {
+                    USAGE_CACHE.charge(&self.mail_root.join(domain), bytes);
+                }
+                DeliveryResult::Delivered
+            }
             Err(MaildirError::TooLarge) => {
                 DeliveryResult::Failed(Failure::permanent("5.2.3", "Message too large"))
             }
@@ -1109,6 +1177,28 @@ mod tests {
     use crate::lmtp::{DeliveryResult, RcptResult, Session};
     use crate::maildir::MaildirLimits;
     use std::path::Path;
+
+    #[test]
+    fn usage_cache_serves_the_cached_total_within_the_ttl() {
+        let (_root, mail_root) = root();
+        let cache = UsageCache::default();
+        let limits = UsageLimits::default();
+        let start = Instant::now();
+        std::fs::write(mail_root.join("a"), [0u8; 10]).unwrap();
+        assert_eq!(cache.usage(&mail_root, limits, start).unwrap().bytes, 10);
+        std::fs::write(mail_root.join("b"), [0u8; 5]).unwrap();
+        // Within the TTL: no rescan, only charged deliveries count.
+        let soon = start + USAGE_CACHE_TTL - Duration::from_secs(1);
+        assert_eq!(cache.usage(&mail_root, limits, soon).unwrap().bytes, 10);
+        cache.charge(&mail_root, 3);
+        assert_eq!(cache.usage(&mail_root, limits, soon).unwrap().bytes, 13);
+        // Expired: rescanned.
+        let later = start + USAGE_CACHE_TTL;
+        assert_eq!(cache.usage(&mail_root, limits, later).unwrap().bytes, 15);
+        // Charging an unknown root does not create an entry.
+        cache.charge(&mail_root.join("other"), 7);
+        assert!(cache.lock().get(&mail_root.join("other")).is_none());
+    }
 
     fn root() -> (tempfile::TempDir, PathBuf) {
         let directory = tempfile::tempdir().unwrap();

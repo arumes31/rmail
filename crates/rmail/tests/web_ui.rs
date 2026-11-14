@@ -82,7 +82,6 @@ async fn admin_script_uses_the_real_session_api_and_keeps_the_token_in_memory() 
         "/quota",
         "/status",
         "/status/thresholds",
-        "/status/haraka",
         "/diagnostics/connections",
         "/redis/flush",
     ] {

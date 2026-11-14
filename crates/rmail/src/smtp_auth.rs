@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires scripts/test-identity-import.ps1 -Contract smtp-grant-race and disposable PostgreSQL"]
+    #[ignore = "requires disposable PostgreSQL (RMAIL_TEST_*_URL)"]
     async fn grant_post_hash_postgres_contract() {
         let url =
             std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("isolated grant migrator required");

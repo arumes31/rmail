@@ -6,8 +6,6 @@ use sqlx::{
 use std::time::Duration;
 
 pub const RUNTIME_SCHEMA_CONTRACT_VERSION: i64 = 1;
-pub(crate) const IDENTITY_CAPTURE_STORAGE_VERSION: i64 = 2;
-pub(crate) const IDENTITY_PROJECTION_STORAGE_VERSION: i64 = 1;
 
 /// Embedded, immutable migrations. SQLx provides transactional application,
 /// checksum validation and PostgreSQL advisory locking; never disable locking.
@@ -319,33 +317,6 @@ pub(crate) async fn validate_history(connection: &mut PgConnection) -> Result<()
         if !matches {
             return Err(());
         }
-    }
-    Ok(())
-}
-
-/// The capture format remains version 2 after additive identity migrations.
-pub(crate) async fn validate_capture_history(connection: &mut PgConnection) -> Result<(), ()> {
-    validate_history(connection).await?;
-    let matches: bool = sqlx::query_scalar(
-        "SELECT count(*) = 1 AND coalesce(bool_and(version=$1), false) FROM rmail.identity_capture_schema"
-    ).bind(IDENTITY_CAPTURE_STORAGE_VERSION)
-        .fetch_one(&mut *connection).await.map_err(|_| ())?;
-    if !matches {
-        return Err(());
-    }
-    Ok(())
-}
-
-/// Projection relies on intact capture storage as well as its own marker.
-/// As above, this is a history check, not a live DDL/privilege attestation.
-pub(crate) async fn validate_projection_history(connection: &mut PgConnection) -> Result<(), ()> {
-    validate_capture_history(connection).await?;
-    let matches: bool = sqlx::query_scalar(
-        "SELECT count(*) = 1 AND coalesce(bool_and(version=$1), false) FROM rmail.identity_projection_schema"
-    ).bind(IDENTITY_PROJECTION_STORAGE_VERSION)
-        .fetch_one(&mut *connection).await.map_err(|_| ())?;
-    if !matches {
-        return Err(());
     }
     Ok(())
 }

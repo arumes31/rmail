@@ -144,10 +144,11 @@ impl fmt::Debug for SieveLibrary {
 type Registry =
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<SieveLibrary>>>;
 
+static LIBRARIES: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+
 impl SieveLibrary {
     /// The process-wide library for `root`, loaded on first use.
     pub fn shared(root: &Path) -> Result<std::sync::Arc<Self>, SieveStoreError> {
-        static LIBRARIES: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
         let registry = LIBRARIES.get_or_init(Default::default);
         let mut map = registry.lock().map_err(|_| SieveStoreError::Io)?;
         if let Some(library) = map.get(root) {
@@ -172,6 +173,15 @@ impl SieveLibrary {
             .read()
             .map(|scripts| scripts.clone())
             .unwrap_or_else(|_| std::sync::Arc::new(SieveScripts::empty()))
+    }
+
+    /// Reload the shared library of `root` if one is loaded; a no-op (and no
+    /// directory scan) otherwise. For writers that change files directly.
+    pub fn reload_shared(root: &Path) -> Result<(), SieveStoreError> {
+        let library = LIBRARIES
+            .get()
+            .and_then(|registry| registry.lock().ok()?.get(root).cloned());
+        library.map_or(Ok(()), |library| library.reload())
     }
 
     /// Re-read the directory; on failure the previous scripts stay active.

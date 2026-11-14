@@ -17,7 +17,6 @@ use crate::admin_auth::AdminAuthorizer;
 use crate::connection_registry::ConnectionRegistry;
 use crate::diagnostics_web::{DiagnosticsLimits, DiagnosticsWebState};
 use crate::dovecot_stats::DovecotStats;
-use crate::haraka_status_web::HarakaStatusWebState;
 use crate::http_guard::GuardState;
 use crate::monitoring_snapshot::SnapshotLimits;
 use crate::monitoring_thresholds::{Thresholds, ThresholdsWebState};
@@ -64,8 +63,6 @@ pub struct AdminApiParts {
     pub redis: Option<Arc<dyn RedisAdmin>>,
     /// Live connection registry. `None` keeps the diagnostics route absent.
     pub connections: Option<Arc<ConnectionRegistry>>,
-    /// Haraka status snapshot. `None` keeps the status route absent.
-    pub haraka_status: Option<Arc<HarakaStatusWebState>>,
     /// TLS material upload. `None` keeps the upload route absent.
     pub tls: Option<Arc<TlsAdminState>>,
     /// Monitoring thresholds. `None` keeps the thresholds route absent.
@@ -127,9 +124,6 @@ pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
     }
     if let Some(tls) = parts.tls {
         router = router.merge(tls.router());
-    }
-    if let Some(haraka_status) = parts.haraka_status {
-        router = router.merge(haraka_status.router());
     }
     if let Some(connections) = parts.connections {
         let diagnostics = Arc::new(
@@ -222,7 +216,6 @@ mod tests {
             policy: QueuePolicy::default(),
             redis: None,
             connections: None,
-            haraka_status: None,
             tls: None,
             thresholds: None,
         }

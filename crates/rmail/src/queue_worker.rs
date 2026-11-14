@@ -118,13 +118,23 @@ where
     // (except when due for removal) so they cannot starve pending jobs.
     // Deferred jobs that are not due yet stay out of the window too, or a few
     // dozen deferrals to one dead domain would starve every newer job.
-    let listing = spool.list_filtered(limits.max_jobs_per_cycle, |job| {
-        match job.state(now, policy) {
-            QueueState::Pending | QueueState::Deferred => job.next_attempt_at <= now,
-            QueueState::Delivered => true,
-            QueueState::Failed => dsn.is_some() || failed_retention_over(job, now),
-        }
-    })?;
+    // Listing reads the spool directory and job files; keep it off the
+    // async workers.
+    let listing = {
+        let spool = spool.clone();
+        let with_dsn = dsn.is_some();
+        tokio::task::spawn_blocking(move || {
+            spool.list_filtered(limits.max_jobs_per_cycle, |job| {
+                match job.state(now, policy) {
+                    QueueState::Pending | QueueState::Deferred => job.next_attempt_at <= now,
+                    QueueState::Delivered => true,
+                    QueueState::Failed => with_dsn || failed_retention_over(job, now),
+                }
+            })
+        })
+        .await
+        .map_err(|_| QueueError::Io)??
+    };
     let mut summary = CycleSummary {
         listed: listing.jobs.len(),
         truncated: listing.truncated,

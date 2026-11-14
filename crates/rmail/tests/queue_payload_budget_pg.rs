@@ -858,7 +858,8 @@ async fn queue_payload_budget_corrupt_upgrade_postgres_contract() {
     .fetch_all(&mut owner)
     .await
     .unwrap();
-    assert_eq!(versions, (1..=12).collect::<Vec<i64>>());
+    // Every embedded migration (the budget repair is migration 12 of them).
+    assert_eq!(versions, (1..=40).collect::<Vec<i64>>());
     let mut app = connect("RMAIL_TEST_APP_URL").await;
     assert_eq!(begin(&mut app, &cap).await.unwrap(), id);
     assert_eq!(append(&mut app, id, &cap, 0, body).await.unwrap(), chain);

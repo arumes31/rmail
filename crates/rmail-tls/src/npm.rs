@@ -742,7 +742,10 @@ mod linux {
         a.dev() == b.dev() && a.ino() == b.ino()
     }
     fn digest(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
     fn unique(prefix: &str) -> String {
         let nanos = SystemTime::now()

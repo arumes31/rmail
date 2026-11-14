@@ -659,9 +659,28 @@ fn remove_address_data(cleanup: &Cleanup, address: &str) -> std::io::Result<()> 
         }
     }
     if let Some(sieve_dir) = &cleanup.sieve_dir {
-        match std::fs::remove_file(sieve_dir.join(format!("{address}.sieve"))) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+        // Every case variant: the store treats names case-insensitively.
+        let wanted = format!("{address}.sieve").to_ascii_lowercase();
+        let entries = match std::fs::read_dir(sieve_dir) {
+            Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            if entry.file_name().to_string_lossy().to_ascii_lowercase() == wanted {
+                match std::fs::remove_file(entry.path()) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Delivery uses the shared, cached scripts: drop the deleted one now.
+        if crate::sieve_store::SieveLibrary::reload_shared(sieve_dir).is_err() {
+            eprintln!(
+                "sieve: reload after mailbox delete failed; the previous scripts stay active"
+            );
         }
     }
     if let Some(store) = &cleanup.quarantine {
@@ -819,6 +838,31 @@ mod tests {
         assert_eq!(left[0].address, "cat@example.test");
         // Missing data is fine; path tricks are refused.
         super::remove_address_data(&cleanup, "bob@example.test").unwrap();
+        assert!(super::remove_address_data(&cleanup, "../x@example.test").is_err());
+    }
+
+    #[test]
+    fn delete_removes_every_case_variant_and_reloads_the_shared_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let sieve = dir.path().join("sieve");
+        std::fs::create_dir_all(&sieve).unwrap();
+        std::fs::write(sieve.join("bob@example.test.sieve"), "keep;").unwrap();
+        std::fs::write(sieve.join("ann@example.test.sieve"), "keep;").unwrap();
+        let library = crate::sieve_store::SieveLibrary::shared(&sieve).unwrap();
+        assert!(library.current().get("bob@example.test").is_some());
+        // A differently cased copy written later (same file on a
+        // case-insensitive file system).
+        std::fs::write(sieve.join("Bob@Example.TEST.sieve"), "keep;").unwrap();
+        let cleanup = super::Cleanup {
+            sieve_dir: Some(sieve.clone()),
+            ..super::Cleanup::default()
+        };
+        super::remove_address_data(&cleanup, "bob@example.test").unwrap();
+        assert!(!sieve.join("bob@example.test.sieve").exists());
+        assert!(!sieve.join("Bob@Example.TEST.sieve").exists());
+        assert!(sieve.join("ann@example.test.sieve").exists());
+        assert!(library.current().get("bob@example.test").is_none());
+        assert!(library.current().get("ann@example.test").is_some());
         assert!(super::remove_address_data(&cleanup, "../x@example.test").is_err());
     }
 

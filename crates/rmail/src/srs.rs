@@ -109,8 +109,6 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 pub const TIMESTAMP_SLOTS: u16 = 1024;
 
 const TIMESTAMP_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Which SRS wire form was produced or consumed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -775,25 +773,8 @@ fn hash_token(secret: &[u8], parts: &[&str], hash_length: usize) -> String {
 }
 
 fn base64_encode(input: &[u8]) -> String {
-    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied().unwrap_or(0);
-        let third = chunk.get(2).copied().unwrap_or(0);
-        output.push(char::from(BASE64_ALPHABET[usize::from(first >> 2)]));
-        output.push(char::from(
-            BASE64_ALPHABET[usize::from((first & 0x03) << 4 | second >> 4)],
-        ));
-        if chunk.len() > 1 {
-            output.push(char::from(
-                BASE64_ALPHABET[usize::from((second & 0x0f) << 2 | third >> 6)],
-            ));
-        }
-        if chunk.len() > 2 {
-            output.push(char::from(BASE64_ALPHABET[usize::from(third & 0x3f)]));
-        }
-    }
-    output
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(input)
 }
 
 fn constant_time_eq_ignore_ascii_case(left: &[u8], right: &[u8]) -> bool {

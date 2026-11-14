@@ -277,16 +277,10 @@ pub fn strip_headers(message: &[u8], drop: impl Fn(&str, &str) -> bool) -> Vec<u
 
 /// True when MX marked this message for the Junk folder.
 pub fn is_junk(message: &[u8]) -> bool {
-    let head_end = message
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(message.len());
-    String::from_utf8_lossy(&message[..head_end])
-        .split("\r\n")
-        .any(|line| {
-            line.split_once(':').is_some_and(|(name, value)| {
-                name.eq_ignore_ascii_case(JUNK_HEADER) && value.trim().eq_ignore_ascii_case("junk")
-            })
+    crate::mime::header_fields(crate::mime::split(message).0)
+        .iter()
+        .any(|(name, value)| {
+            name.eq_ignore_ascii_case(JUNK_HEADER) && value.eq_ignore_ascii_case("junk")
         })
 }
 

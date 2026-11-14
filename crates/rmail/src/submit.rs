@@ -145,6 +145,9 @@ fn check_from(
     if crate::dkim::from_count(message) > 1 {
         return Err(Failure::new(550, "5.7.1", "Multiple From headers"));
     }
+    if crate::dkim::from_has_multiple_mailboxes(message) {
+        return Err(Failure::new(550, "5.7.1", "Multiple From addresses"));
+    }
     let Some(from) = crate::dkim::from_address(message) else {
         return Err(Failure::new(550, "5.7.1", "Missing From header"));
     };
@@ -719,6 +722,39 @@ mod tests {
                 alias
             )),
             "Multiple From headers"
+        );
+        // One From field naming several mailboxes (or a group) is refused:
+        // a client may show the first while only the last is checked.
+        for from in [
+            &b"From: ceo@victim.example, Alice <alice@example.test>\r\n\r\nx"[..],
+            b"From: ceo@victim.example,alice@example.test\r\n\r\nx",
+            b"From: undisclosed:;\r\n\r\nx",
+            b"From: team: alice@example.test;\r\n\r\nx",
+            b"From: \"unterminated <alice@example.test>\r\n\r\nx",
+        ] {
+            assert_eq!(
+                status(check_from("alice@example.test", false, from, alias)),
+                "Multiple From addresses"
+            );
+        }
+        // A comma inside a quoted display name or a comment is one mailbox.
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                false,
+                b"From: \"Doe, Alice\" <alice@example.test>\r\n\r\nx",
+                alias
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                false,
+                b"From: alice@example.test (Doe, Alice)\r\n\r\nx",
+                alias
+            ),
+            Ok(true)
         );
         // Strict-from disabled: any From is accepted, but only the account's
         // own domain gets our signature; a foreign domain goes out unsigned.

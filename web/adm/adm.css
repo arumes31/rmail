@@ -1016,20 +1016,6 @@
   font-weight: 300;
 }
 
-.adm-pre {
-  max-height: 360px;
-  margin: 0;
-  padding: 10px 12px;
-  overflow: auto;
-  border: 1px solid var(--mt-border);
-  background: #fff;
-  font-family: Consolas, "Courier New", monospace;
-  font-size: 12px;
-  line-height: 17px;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 .adm-pem {
   min-height: 110px;
   font-family: Consolas, "Courier New", monospace;

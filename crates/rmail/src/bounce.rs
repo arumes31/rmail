@@ -278,20 +278,8 @@ fn validate_address(value: &str) -> Result<(), BounceError> {
 }
 
 fn validate_hostname(value: &str) -> Result<(), BounceError> {
-    if value.is_empty()
-        || value.len() > 253
-        || value.starts_with('.')
-        || value.ends_with('.')
-        || !value.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-    {
+    // The shared check accepts one trailing dot; a DSN field must not carry it.
+    if value.ends_with('.') || !crate::smtp_checks::valid_hostname(value) {
         return Err(BounceError::InvalidContext);
     }
     Ok(())

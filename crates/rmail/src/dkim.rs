@@ -8,6 +8,8 @@
 
 use std::path::PathBuf;
 
+use crate::smtp_checks::valid_hostname;
+
 use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
@@ -151,7 +153,8 @@ impl DkimSigner {
 
     /// Key and selector for `domain`; `None` when it has no key.
     fn load(&self, domain: &str) -> Result<Option<(DkimKey, String)>, DkimError> {
-        if !valid_hostname(domain) {
+        // A trailing dot would name a different key directory.
+        if domain.ends_with('.') || !valid_hostname(domain) {
             return Ok(None);
         }
         let dir = self.dir.join(domain);
@@ -324,20 +327,6 @@ pub(crate) fn from_domain(message: &[u8]) -> Option<String> {
     valid_hostname(domain).then(|| domain.to_owned())
 }
 
-/// LDH hostname: 1..=253 octets, dot-separated labels of 1..=63 octets that
-/// neither start nor end with `-`. Rejects `..`, `/`, backslashes and empty labels.
-fn valid_hostname(domain: &str) -> bool {
-    domain.len() <= 253
-        && domain.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-}
-
 /// Number of `From:` header fields (RFC 5322 allows exactly one).
 pub(crate) fn from_count(message: &[u8]) -> usize {
     split_message(message).map_or(0, |(headers, _)| {
@@ -348,14 +337,52 @@ pub(crate) fn from_count(message: &[u8]) -> usize {
     })
 }
 
-/// Lower-case address of the (last) `From:` header, if it has one.
-pub(crate) fn from_address(message: &[u8]) -> Option<String> {
+/// Unfolded value of the (last) `From:` header.
+fn last_from_value(message: &[u8]) -> Option<String> {
     let (headers, _) = split_message(message)?;
     let field = headers
         .iter()
         .rev()
         .find(|field| field_name(field).eq_ignore_ascii_case("from"))?;
-    let value = field.split_once(':')?.1.replace("\r\n", "");
+    Some(field.split_once(':')?.1.replace("\r\n", ""))
+}
+
+/// True when the (last) `From:` names more than one mailbox or a group: a `,`
+/// or `:` outside quoted strings, comments and angle brackets, or an
+/// unterminated quote, comment or angle bracket. Such a From could show one
+/// address to the reader while another one is checked or signed.
+pub(crate) fn from_has_multiple_mailboxes(message: &[u8]) -> bool {
+    last_from_value(message).is_some_and(|value| !single_mailbox(&value))
+}
+
+fn single_mailbox(value: &str) -> bool {
+    let (mut quoted, mut escaped, mut comment, mut angle) = (false, false, 0usize, false);
+    for c in value.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted || comment > 0 => escaped = true,
+            '"' if comment == 0 => quoted = !quoted,
+            '(' if !quoted => comment += 1,
+            ')' if !quoted && comment > 0 => comment -= 1,
+            '<' if !quoted && comment == 0 => angle = true,
+            '>' if !quoted && comment == 0 => angle = false,
+            ',' | ':' if !quoted && comment == 0 && !angle => return false,
+            _ => {}
+        }
+    }
+    !quoted && comment == 0 && !angle
+}
+
+/// Lower-case address of the (last) `From:` header, if it names exactly one
+/// mailbox (see [`from_has_multiple_mailboxes`]).
+pub(crate) fn from_address(message: &[u8]) -> Option<String> {
+    let value = last_from_value(message)?;
+    if !single_mailbox(&value) {
+        return None;
+    }
     let address = match (value.rfind('<'), value.rfind('>')) {
         (Some(open), Some(close)) if open < close => value[open + 1..close].to_owned(),
         _ => value

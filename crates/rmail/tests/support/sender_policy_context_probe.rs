@@ -146,13 +146,13 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
         "no candidate means no alias lookup result"
     );
     assert_eq!(unset.account().address(), ADDRESS);
+    // ALIAS is a disabled forward-only row: since migration 36 a disabled
+    // alias grants no send-as, so the exact lookup finds nothing.
     let exact = context(&auth, &proof, Some(ALIAS)).await;
     assert!(exact.settings().is_none());
-    assert_eq!(exact.alias_address(), Some(ALIAS));
-    assert_eq!(
-        exact.alias_redirect(),
-        Some(" first@example.invalid,a@example.invalid,last@example.invalid "),
-        "raw whitespace and boundaries must remain unchanged"
+    assert!(
+        exact.alias_address().is_none() && exact.alias_redirect().is_none(),
+        "a disabled alias must not grant send-as"
     );
     let different_case = context(&auth, &proof, Some("Z@example.invalid")).await;
     assert!(
@@ -161,11 +161,12 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
     );
     let missing = context(&auth, &proof, Some("missing@example.invalid")).await;
     assert!(missing.alias_address().is_none() && missing.alias_redirect().is_none());
+    // m@ has redirect_only unknown (NULL): only rows marked forward-only grant
+    // send-as (migration 36), and no other alias row is substituted for it.
     let other = context(&auth, &proof, Some("m@example.invalid")).await;
-    assert_eq!(
-        other.alias_redirect(),
-        Some("other@example.invalid"),
-        "candidate selection must not substitute a different alias row"
+    assert!(
+        other.alias_address().is_none() && other.alias_redirect().is_none(),
+        "only enabled forward-only rows grant send-as; nothing is substituted"
     );
     let active: i64 = sqlx::query_scalar("SELECT count(*) FROM rmail.identity_sender_aliases WHERE generation_id=$1 AND address='z@example.invalid'")
         .bind(generation).fetch_one(&mut app).await.expect("active disabled alias candidate");
@@ -260,7 +261,7 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
         old
     );
 
-    execute(owner, "UPDATE rmail.identity_users SET strict_from_disabled=true,redirect_to_legacy=NULL WHERE address='a@example.invalid'; UPDATE rmail.identity_users SET redirect_to_legacy=NULL WHERE address='z@example.invalid'").await;
+    execute(owner, "UPDATE rmail.identity_users SET strict_from_disabled=true,redirect_to_legacy=NULL WHERE address='a@example.invalid'; UPDATE rmail.identity_users SET disabled=false,redirect_to_legacy=NULL WHERE address='z@example.invalid'").await;
     let changed = context(&auth, &proof, Some(ALIAS)).await;
     assert_eq!(changed.account().strict_from_disabled(), Some(true));
     assert_eq!(changed.alias_address(), Some(ALIAS));

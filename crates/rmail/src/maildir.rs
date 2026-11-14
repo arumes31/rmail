@@ -7,7 +7,7 @@
 //! Layout validation refuses symlinked roots and subdirectories. Listing skips
 //! symlinked entries, parses the `:2,` flag suffix, and stops at the configured
 //! entry bound instead of silently claiming a complete listing. This module
-//! owns no UID/GID logic (see the `rmail-ownership` tool) and no IMAP session.
+//! owns no UID/GID logic and no IMAP session.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -65,6 +65,8 @@ pub struct MaildirEntry {
     pub bytes: u64,
     /// Sorted, de-duplicated flag letters from the `:2,` suffix.
     pub flags: Vec<char>,
+    /// File modification time (IMAP INTERNALDATE), from the listing's stat.
+    pub modified: SystemTime,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,11 +177,14 @@ impl Maildir {
         }
         outcome?;
         Ok(MaildirEntry {
-            path: published,
+            path: published.clone(),
             unique,
             location: MaildirLocation::New,
             bytes: bytes.len() as u64,
             flags: Vec::new(),
+            modified: fs::metadata(&published)
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or_else(|_| SystemTime::now()),
         })
     }
 
@@ -229,6 +234,7 @@ impl Maildir {
                     location,
                     bytes: metadata.len(),
                     flags,
+                    modified: metadata.modified().unwrap_or(UNIX_EPOCH),
                 });
             }
             if listing.truncated {
@@ -299,6 +305,33 @@ impl Maildir {
             location: MaildirLocation::Cur,
             bytes: metadata.len(),
             flags: flags.to_vec(),
+            modified: entry.modified,
+        })
+    }
+
+    /// Re-describe a file previously listed from this Maildir (for example a
+    /// snapshot's path) without listing the folder again. `None` when the path
+    /// is not a regular file directly in `new/` or `cur/` (renamed or removed).
+    pub fn entry_at(&self, path: &Path, limits: MaildirLimits) -> Option<MaildirEntry> {
+        let location = if path.parent() == Some(self.root.join("new").as_path()) {
+            MaildirLocation::New
+        } else if path.parent() == Some(self.root.join("cur").as_path()) {
+            MaildirLocation::Cur
+        } else {
+            return None;
+        };
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+        let (unique, flags) = parse_name(path.file_name()?.to_str()?, limits.max_flags);
+        Some(MaildirEntry {
+            path: path.to_path_buf(),
+            unique,
+            location,
+            bytes: metadata.len(),
+            flags,
+            modified: metadata.modified().unwrap_or(UNIX_EPOCH),
         })
     }
 
@@ -635,6 +668,30 @@ mod tests {
                 }
             ),
             Err(MaildirError::InvalidLimits)
+        );
+    }
+
+    #[test]
+    fn entry_at_describes_a_listed_file_without_listing() {
+        let (_root, maildir) = maildir();
+        let limits = MaildirLimits::default();
+        let delivered = maildir.deliver(b"one", limits).unwrap();
+        assert_eq!(
+            maildir.entry_at(&delivered.path, limits),
+            Some(delivered.clone())
+        );
+        let flagged = maildir.set_flags(&delivered, &['S'], limits).unwrap();
+        // The old path is gone after the rename; the new one resolves.
+        assert_eq!(maildir.entry_at(&delivered.path, limits), None);
+        let found = maildir.entry_at(&flagged.path, limits).unwrap();
+        assert_eq!(
+            (found.location, found.flags),
+            (MaildirLocation::Cur, vec!['S'])
+        );
+        assert_eq!(found.modified, delivered.modified);
+        assert_eq!(
+            maildir.entry_at(&maildir.root().join("tmp").join("x"), limits),
+            None
         );
     }
 }

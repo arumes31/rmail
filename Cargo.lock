@@ -1688,7 +1688,6 @@ dependencies = [
  "rcgen",
  "ring",
  "rmail-config",
- "rmail-legacy",
  "rmail-tls",
  "rsa",
  "rusqlite",
@@ -1714,24 +1713,6 @@ name = "rmail-config"
 version = "0.1.0"
 
 [[package]]
-name = "rmail-legacy"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
-]
-
-[[package]]
-name = "rmail-ownership"
-version = "0.1.0"
-dependencies = [
- "rustix",
-]
-
-[[package]]
 name = "rmail-tls"
 version = "0.1.0"
 dependencies = [
@@ -1745,7 +1726,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "tempfile",
  "time",
  "x509-parser",

@@ -184,6 +184,22 @@ impl Mailbox for UserMailbox {
         }
     }
 
+    fn store_flags_at(
+        &mut self,
+        mailbox: &str,
+        message: &Message,
+        update: &FlagUpdate,
+    ) -> Result<Option<Vec<String>>, MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.store_flags_at(mailbox, message, update),
+            None => Ok(None),
+        }
+    }
+
+    fn change_token(&self, mailbox: &str) -> Option<Vec<std::time::SystemTime>> {
+        self.active.as_ref()?.change_token(mailbox)
+    }
+
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
         match &mut self.active {
             Some(maildir) => maildir.expunge(mailbox, uids),
@@ -269,18 +285,7 @@ pub(crate) fn valid_user(value: &str) -> bool {
 }
 
 pub(crate) fn valid_domain(value: &str) -> bool {
-    let value = value.trim().trim_end_matches('.');
-    !value.is_empty()
-        && value.len() <= 253
-        && value.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
+    crate::smtp_checks::valid_hostname(value.trim())
 }
 
 /// The mail root must remain inside the configured directory.

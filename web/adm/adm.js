@@ -186,7 +186,7 @@
     },
     {
       id: "servers", label: "servers", icon: "Server",
-      children: [["servers/haraka", "SMTP status"], ["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/logs", "logs"], ["servers/dns", "DNS health"]],
+      children: [["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/logs", "logs"], ["servers/dns", "DNS health"]],
     },
   ];
 
@@ -218,7 +218,6 @@
     "mailflow/accepteddomains": { title: "accepted domains", description: "Domains this server receives mail for.", load: loadDomains },
     "reporting/mailboxusage": { title: "mailbox usage", description: "Storage quotas per mailbox and domain.", load: loadQuota },
     "reporting/status": { title: "server status", description: "Queue, daily counters, service connections and monitoring thresholds.", load: loadStatus },
-    "servers/haraka": { title: "SMTP status", description: "Imported Haraka configuration and live SMTP counters.", load: loadHaraka },
     "servers/connections": { title: "connections", description: "Open client connections per service.", load: loadConnections },
     "servers/certificates": { title: "certificates", description: "Replace the TLS certificate used by the mail services.", load: loadCertificates },
     "protection/urls": { title: "URL block list", description: "Inbound mail with a link to one of these domains (or their subdomains) goes to Junk or is refused.", load: loadUrlPolicy },
@@ -536,7 +535,7 @@
     const grid = node("div", "adm-dashboard");
     const cards = [
       ["mail flow", [["mailflow/queue", "Mail queue"], ["protection/quarantine", "Quarantine"]]],
-      ["monitoring", [["reporting/status", "Server status"], ["servers/haraka", "SMTP status"], ["servers/connections", "Connections"]]],
+      ["monitoring", [["reporting/status", "Server status"], ["servers/connections", "Connections"]]],
       ["configuration", [["reporting/mailboxusage", "Mailbox quotas"], ["servers/certificates", "TLS certificate"], ["servers/redis", "Redis"]]],
     ];
     for (const [title, links] of cards) {
@@ -3072,24 +3071,6 @@
     serviceSection.appendChild(buildTable([{ key: "service", label: "Service", width: "15%" }, { key: "open", label: "Open", width: "10%" }, { key: "peak", label: "Peak", width: "10%" }, { key: "counters", label: "Counters" }], services));
     if (!services.length) serviceSection.appendChild(node("div", "adm-listempty", "No service counters available."));
     main.appendChild(serviceSection);
-  }
-
-  async function loadHaraka(main) {
-    const data = await api("/status/haraka");
-    main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }]));
-    const scalars = [];
-    const nested = [];
-    for (const [key, value] of Object.entries(data || {})) {
-      if (value !== null && typeof value === "object") nested.push([key, value]);
-      else scalars.push([key, value]);
-    }
-    if (scalars.length) main.appendChild(statusPanel("summary", scalars.map(([key, value]) => [key, value, ""])));
-    for (const [key, value] of nested) {
-      const block = section(key);
-      // textContent keeps the snapshot inert whatever it contains.
-      block.appendChild(node("pre", "adm-pre", JSON.stringify(value, null, 2)));
-      main.appendChild(block);
-    }
   }
 
   async function loadConnections(main) {

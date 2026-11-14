@@ -1,4 +1,3 @@
-mod identity_cli;
 mod payload_cli;
 use rmail::tls_server::TlsSource;
 use rmail_config::Config;
@@ -54,49 +53,13 @@ async fn run() -> Result<(), String> {
             println!("database migrations complete");
             Ok(())
         }
-        (Some("inspect-sqlite"), 2) => {
-            let inventory = rmail_legacy::inspect_sqlite(&args[1])
-                .map_err(|_| "SQLite inventory failed; use a valid isolated copy")?;
-            serde_json::to_writer_pretty(std::io::stdout().lock(), &inventory)
-                .map_err(|_| "could not write SQLite inventory".into())
-        }
-        (Some("capture-identities"), 4) => {
-            let url = std::env::var("MIGRATION_DATABASE_URL")
-                .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
-            let source_key = args[3].to_str().ok_or("invalid identity capture source key")?;
-            // Operator supplies an independently reviewed binary descriptor.
-            // Never derive or approve it from the candidate being imported.
-            let expected = identity_cli::read_descriptor(std::path::Path::new(&args[2]))
-                .map_err(|_| "identity descriptor is invalid or unavailable")?;
-            let snapshot = rmail_legacy::snapshot::read_snapshot(
-                &args[1], rmail_legacy::snapshot::SnapshotLimits::default(),
-            ).map_err(|_| "identity snapshot failed; use a valid isolated copy")?;
-            let validated = rmail_legacy::descriptor::validate_descriptor(
-                &snapshot, &expected, rmail_legacy::descriptor::DescriptorLimits::default(),
-            ).map_err(|_| "identity descriptor does not match isolated copy")?;
-            let outcome = rmail::identity_import::capture_identity_snapshot(
-                &url, source_key, &validated, rmail::identity_import::ImportLimits::default(),
-            ).await.map_err(|error| error.to_string())?;
-            match outcome {
-                rmail::identity_import::CaptureOutcome::Captured { import_id, tables, rows } => {
-                    println!("identity capture stored: id={import_id} tables={tables} rows={rows}");
-                }
-                rmail::identity_import::CaptureOutcome::AlreadyCaptured { import_id } => {
-                    println!("identity capture already stored: id={import_id}");
-                }
-            }
-            Ok(())
-        }
-        (Some("stage-identities"), 5) => identity_cli::run(&args, false).await,
-        (Some("stage-webauthn"), 5) => identity_cli::run_webauthn(&args).await,
-        (Some("activate-identities"), 7) => identity_cli::run(&args, true).await,
         (Some("healthcheck"), 1) => healthcheck(None).await,
         (Some("healthcheck"), 2) => healthcheck(args.get(1).and_then(|s| s.to_str())).await,
         (Some("--version"), 1) => {
             println!("rmail {} (development foundation)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: rmail serve | migrate | reap-payloads [max-parents max-chunks max-bytes] | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | inspect-sqlite <copy> | capture-identities <isolated-copy> <approved-descriptor> <source-key> | stage-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> | stage-webauthn <isolated-copy> <approved-descriptor> <approved-webauthn-mapping.json> <source-key> | activate-identities <isolated-copy> <approved-descriptor> <approved-mapping.json> <source-key> <activation-request-v2.json> <approved-webauthn-mapping.json> | healthcheck [target] | --version".into()),
+        _ => Err("usage: rmail serve | migrate | reap-payloads [max-parents max-chunks max-bytes] | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | healthcheck [target] | --version".into()),
     }
 }
 
@@ -771,25 +734,6 @@ async fn serve() -> Result<(), String> {
                 ))),
                 None => None,
             };
-            let haraka_status = match std::env::var_os("HARAKA_CONFIG_DIR") {
-                Some(dir) => {
-                    let import = rmail::haraka_import::load(
-                        std::path::Path::new(&dir),
-                        rmail::haraka_import::HarakaLimits::default(),
-                    )
-                    .map_err(|_| "invalid HARAKA_CONFIG_DIR overrides")?;
-                    Some(std::sync::Arc::new(
-                        rmail::haraka_status_web::HarakaStatusWebState::new(
-                            std::sync::Arc::new(import),
-                            stats_registry.clone(),
-                            authorizer.clone(),
-                            rmail::haraka_status::StatusLimits::default(),
-                        )
-                        .map_err(|_| "invalid Haraka status configuration")?,
-                    ))
-                }
-                None => None,
-            };
             let acme_admin = acme
                 .as_ref()
                 .map(|manager| manager.clone().admin_router(authorizer.clone()));
@@ -806,7 +750,6 @@ async fn serve() -> Result<(), String> {
                 policy: rmail::queue_spool::QueuePolicy::default(),
                 redis,
                 connections: Some(connections.clone()),
-                haraka_status,
                 tls,
                 thresholds: Some(rmail::monitoring_thresholds::Thresholds::default()),
             };

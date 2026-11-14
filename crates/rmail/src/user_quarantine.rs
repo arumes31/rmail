@@ -44,6 +44,13 @@ struct UserSession {
     checked: Instant,
 }
 
+impl UserSession {
+    /// Live, and its last check is older than [`REVALIDATE_INTERVAL`].
+    fn is_due(&self, now: Instant) -> bool {
+        self.expiry > now && now.duration_since(self.checked) >= REVALIDATE_INTERVAL
+    }
+}
+
 /// Bounded in-memory sessions: token hash -> session.
 #[derive(Default)]
 struct Sessions {
@@ -86,11 +93,17 @@ impl Sessions {
     /// [`REVALIDATE_INTERVAL`].
     fn due(&self, token: &str, now: Instant) -> Option<Arc<SmtpAuthGrant>> {
         let map = self.map.lock().ok()?;
-        let session = map.get(&hash(token))?;
-        if session.expiry <= now || now.duration_since(session.checked) < REVALIDATE_INTERVAL {
-            return None;
-        }
+        let session = map.get(&hash(token)).filter(|s| s.is_due(now))?;
         session.grant.clone()
+    }
+
+    /// A grantless (test) session that [`Self::due`] would re-check if it had a grant.
+    #[cfg(test)]
+    fn due_without_grant(&self, token: &str, now: Instant) -> bool {
+        self.map.lock().is_ok_and(|map| {
+            map.get(&hash(token))
+                .is_some_and(|s| s.grant.is_none() && s.is_due(now))
+        })
     }
 
     fn mark_checked(&self, token: &str, now: Instant) {
@@ -135,6 +148,9 @@ pub struct UserQuarantineState {
     auth: SmtpAuthenticator,
     throttle: Arc<crate::failure_throttle::FailureThrottle>,
     sessions: Sessions,
+    /// Test seam: the re-check verdict for grantless sessions (None = skip).
+    #[cfg(test)]
+    revalidate_for_test: Mutex<Option<Result<bool, crate::smtp_auth::SmtpAuthError>>>,
 }
 
 impl UserQuarantineState {
@@ -149,6 +165,8 @@ impl UserQuarantineState {
             auth,
             throttle,
             sessions: Sessions::default(),
+            #[cfg(test)]
+            revalidate_for_test: Mutex::new(None),
         }
     }
 
@@ -224,13 +242,20 @@ async fn session_check(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if let Some(token) = bearer(request.headers()).map(str::to_owned)
-        && let Some(grant) = state.sessions.due(&token, Instant::now())
-    {
-        match state.auth.revalidate(&grant).await {
-            Ok(true) => state.sessions.mark_checked(&token, Instant::now()),
-            Ok(false) => state.sessions.revoke(&token),
-            Err(_) => {}
+    if let Some(token) = bearer(request.headers()).map(str::to_owned) {
+        let now = Instant::now();
+        let verdict = match state.sessions.due(&token, now) {
+            Some(grant) => Some(state.auth.revalidate(&grant).await),
+            #[cfg(test)]
+            None if state.sessions.due_without_grant(&token, now) => {
+                state.revalidate_for_test.lock().ok().and_then(|v| *v)
+            }
+            None => None,
+        };
+        match verdict {
+            Some(Ok(true)) => state.sessions.mark_checked(&token, Instant::now()),
+            Some(Ok(false)) => state.sessions.revoke(&token),
+            Some(Err(_)) | None => {}
         }
     }
     next.run(request).await
@@ -605,5 +630,55 @@ mod tests {
         // Grantless sessions (tests) have nothing to re-check.
         let later = Instant::now() + REVALIDATE_INTERVAL + Duration::from_secs(1);
         assert!(sessions.due(&current, later).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_no_longer_valid_is_revoked_after_the_revalidate_interval() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(UserQuarantineState::new(
+            Arc::new(QuarantineStore::open(dir.path(), Arc::new(Queue::default())).unwrap()),
+            SmtpAuthenticator::new(
+                "postgres://u:p@127.0.0.1:1/x",
+                crate::smtp_auth::SmtpAuthPolicy::default(),
+            )
+            .unwrap(),
+            crate::submit::default_throttle(),
+        ));
+        // The auth store now says the credential is no longer valid.
+        *state.revalidate_for_test.lock().unwrap() = Some(Ok(false));
+        let token = state.session_for_test("ann@example.test");
+        let router = state.clone().with_session_check(state.clone().router());
+        let list = |router: Router| {
+            let token = token.clone();
+            async move {
+                let request = Request::get("/api/v1/user/quarantine")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                router.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        // Within the interval the last check is trusted.
+        assert_eq!(list(router.clone()).await, StatusCode::OK);
+
+        // Once the interval has passed, the next request re-checks and fails.
+        let past = Instant::now()
+            .checked_sub(REVALIDATE_INTERVAL + Duration::from_secs(1))
+            .unwrap();
+        state
+            .sessions
+            .map
+            .lock()
+            .unwrap()
+            .get_mut(&hash(&token))
+            .unwrap()
+            .checked = past;
+        assert_eq!(list(router.clone()).await, StatusCode::UNAUTHORIZED);
+        assert!(state.sessions.get(&token).is_none());
     }
 }

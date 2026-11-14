@@ -576,7 +576,8 @@ fn parse_flags(line: &str) -> Vec<String> {
 
 /// Local folder name for a remote one: INBOX stays INBOX, the remote
 /// hierarchy delimiter becomes `.` (the Maildir++ separator on disk), and
-/// `/` or `\` left in a name (not allowed locally) become `_`.
+/// `/` or `\` left in a name (not allowed locally) become `_`, as does a
+/// literal `.` when the remote delimiter is something else (it would nest).
 fn local_name(remote: &str, remote_delimiter: Option<char>) -> String {
     if remote.eq_ignore_ascii_case("INBOX") {
         return "INBOX".into();
@@ -585,7 +586,7 @@ fn local_name(remote: &str, remote_delimiter: Option<char>) -> String {
         .chars()
         .map(|c| match c {
             c if Some(c) == remote_delimiter => '.',
-            '/' | '\\' => '_',
+            '/' | '\\' | '.' => '_',
             c => c,
         })
         .collect()
@@ -645,7 +646,7 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             Some((v, last)) if *v == validity => *last,
             _ => 0,
         };
-        let uids: Vec<u32> = client
+        let mut uids: Vec<u32> = client
             .command(&format!("UID SEARCH UID {}:*", last + 1))
             .await?
             .iter()
@@ -657,6 +658,9 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             })
             .filter(|uid| *uid > last)
             .collect();
+        // SEARCH order is not guaranteed; progress keeps only the highest copied UID.
+        uids.sort_unstable();
+        uids.dedup();
         {
             let target = target.clone();
             let local = local.clone();
@@ -701,13 +705,12 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             copied += 1;
             highest = uid;
             progress.insert(remote.clone(), (validity, highest));
-            if copied.is_multiple_of(50) {
-                let (p, c) = (progress.clone(), copied);
-                state.update(&job.id, |j| {
-                    j.progress = p;
-                    j.copied = c;
-                });
-            }
+            // Saved after every message: a failure or restart must never copy it again.
+            let (p, c) = (progress.clone(), copied);
+            state.update(&job.id, |j| {
+                j.progress = p;
+                j.copied = c;
+            });
         }
         progress.insert(remote.clone(), (validity, highest));
         done_folders += 1;
@@ -959,6 +962,9 @@ mod tests {
         assert_eq!(local_name("Work/2026", Some('/')), "Work.2026");
         assert_eq!(local_name("A/B.C", Some('.')), "A_B.C");
         assert_eq!(local_name("inbox", Some('.')), "INBOX");
+        // A literal '.' under another delimiter must not create a nested folder.
+        assert_eq!(local_name("Projects/v1.2", Some('/')), "Projects.v1_2");
+        assert_eq!(local_name("Mr. Smith", Some('/')), "Mr_ Smith");
         // Control characters in a remote name are skipped, not passed on.
         assert_eq!(list(r#"* LIST () "." {6}"#, Some("a\r\nb x")), None);
         assert_eq!(list("* LIST () \".\" \"a\tb\"", None), None);
@@ -1260,5 +1266,150 @@ mod tests {
                 .unwrap()
                 .contains("wrong")
         );
+    }
+
+    /// One-folder IMAP server returning `uids` (in this order) for SEARCH;
+    /// with `fail_after`, it drops the connection instead of answering the
+    /// FETCH that follows that many served messages.
+    async fn inbox_server(
+        listener: tokio::net::TcpListener,
+        uids: &'static str,
+        fail_after: Option<usize>,
+    ) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write.write_all(b"* OK fake ready\r\n").await.unwrap();
+        let mut fetched = 0;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let (tag, command) = line.split_once(' ').unwrap();
+            let upper = command.to_ascii_uppercase();
+            let mut out = String::new();
+            if upper.starts_with("LIST") {
+                out.push_str("* LIST (\\HasNoChildren) \"/\" INBOX\r\n");
+            } else if upper.starts_with("EXAMINE") {
+                out.push_str("* OK [UIDVALIDITY 42] ok\r\n");
+            } else if upper.starts_with("UID SEARCH") {
+                let from: u32 = command
+                    .split_whitespace()
+                    .nth(3)
+                    .unwrap()
+                    .split(':')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let all: Vec<u32> = uids.split(' ').map(|u| u.parse().unwrap()).collect();
+                let mut shown: Vec<u32> = all.iter().copied().filter(|u| *u >= from).collect();
+                if shown.is_empty() {
+                    // Like real servers, n:* returns the highest UID even when it is below n.
+                    shown.push(*all.iter().max().unwrap());
+                }
+                let shown: Vec<String> = shown.iter().map(u32::to_string).collect();
+                out.push_str(&format!("* SEARCH {}\r\n", shown.join(" ")));
+            } else if upper.starts_with("UID FETCH") {
+                if Some(fetched) == fail_after {
+                    return; // connection lost mid-migration
+                }
+                fetched += 1;
+                let uid = command.split_whitespace().nth(2).unwrap();
+                let body = format!("Subject: {uid}\r\n\r\nbody {uid}\r\n");
+                out.push_str(&format!(
+                    "* 1 FETCH (UID {uid} FLAGS (\\Seen) BODY[] {{{}}}\r\n{body})\r\n",
+                    body.len()
+                ));
+            } else if upper.starts_with("LOGOUT") {
+                out.push_str("* BYE\r\n");
+            }
+            out.push_str(&format!("{tag} OK done\r\n"));
+            write.write_all(out.as_bytes()).await.unwrap();
+            if upper.starts_with("LOGOUT") {
+                return;
+            }
+        }
+    }
+
+    /// Runs the stored job "j" once against `inbox_server(uids, fail_after)`.
+    async fn run_once(
+        state: &Arc<MigrationState>,
+        uids: &'static str,
+        fail_after: Option<usize>,
+    ) -> Result<(), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(inbox_server(listener, uids, fail_after));
+        let mut job = state.jobs.lock().unwrap().first().cloned().unwrap_or(Job {
+            id: "j".into(),
+            mailbox: "ann@example.com".into(),
+            host: "localhost".into(),
+            port,
+            security: Security::None,
+            username: "old".into(),
+            password: None,
+            insecure: false,
+            state: "queued".into(),
+            copied: 0,
+            folders: 0,
+            error: None,
+            created_at: 0,
+            finished_at: None,
+            progress: BTreeMap::new(),
+        });
+        job.port = port;
+        job.password = Some("secret".into());
+        *state.jobs.lock().unwrap() = vec![job.clone()];
+        let result = migrate(state, &job).await;
+        server.await.unwrap();
+        result
+    }
+
+    fn migration_fixture() -> (tempfile::TempDir, PathBuf, Arc<MigrationState>) {
+        let data = tempfile::tempdir().unwrap();
+        let mail = data.path().join("mail");
+        std::fs::create_dir_all(mail.join("example.com/ann/Maildir")).unwrap();
+        let state = MigrationState::open_with(
+            data.path().join("migration"),
+            mail.clone(),
+            Arc::new(Allow),
+            true,
+        )
+        .unwrap();
+        (data, mail, state)
+    }
+
+    fn local_inbox_count(mail: &std::path::Path) -> usize {
+        let mut local = UserMailbox::new(mail, MaildirMailboxLimits::default()).unwrap();
+        local
+            .activate(&AuthenticatedUser {
+                username: "ann".into(),
+                domain: Some("example.com".into()),
+            })
+            .unwrap();
+        local.snapshot("INBOX").unwrap().unwrap().messages.len()
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_then_rerun_copies_every_message_once() {
+        let (_data, mail, state) = migration_fixture();
+        assert!(run_once(&state, "1 2 3 4 5", Some(3)).await.is_err());
+        let saved = state.jobs.lock().unwrap()[0].clone();
+        assert_eq!((saved.copied, saved.progress["INBOX"]), (3, (42, 3)));
+        assert_eq!(local_inbox_count(&mail), 3);
+
+        run_once(&state, "1 2 3 4 5", None).await.unwrap();
+        let saved = state.jobs.lock().unwrap()[0].clone();
+        assert_eq!((saved.copied, saved.progress["INBOX"]), (5, (42, 5)));
+        assert_eq!(local_inbox_count(&mail), 5);
+    }
+
+    #[tokio::test]
+    async fn unsorted_search_results_are_copied_once() {
+        let (_data, mail, state) = migration_fixture();
+        for _ in 0..2 {
+            run_once(&state, "5 3 1 4 2 3", None).await.unwrap();
+            let saved = state.jobs.lock().unwrap()[0].clone();
+            assert_eq!((saved.copied, saved.progress["INBOX"]), (5, (42, 5)));
+            assert_eq!(local_inbox_count(&mail), 5);
+        }
     }
 }

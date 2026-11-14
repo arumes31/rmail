@@ -347,6 +347,15 @@ fn delete_file(path: &Path, size: u64, limits: CleaningLimits, summary: &mut Cle
         Ok(()) => {
             summary.files_deleted = summary.files_deleted.saturating_add(1);
             summary.bytes_deleted = summary.bytes_deleted.saturating_add(size);
+            // Maildir message (<folder>/cur|new/<file>): drop its UID list entry.
+            if let (Some(name), Some(folder)) = (
+                path.file_name().and_then(|n| n.to_str()),
+                path.parent()
+                    .filter(|dir| dir.ends_with("cur") || dir.ends_with("new"))
+                    .and_then(Path::parent),
+            ) {
+                let _ = crate::uidlist::forget(folder, &[name]);
+            }
         }
         Err(_) => summary.errors = summary.errors.saturating_add(1),
     }

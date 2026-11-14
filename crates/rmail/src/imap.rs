@@ -79,7 +79,7 @@ impl Default for ImapLimits {
             max_literal_bytes: 35_651_584,
             max_literals_per_command: 8,
             max_mailboxes: 4_096,
-            max_messages: 100_000,
+            max_messages: 1_000_000,
             max_message_bytes: 67_108_864, // APPEND of 50 MiB sent copies
             max_fetch_items: 32,
             max_sequence_ranges: 256,
@@ -267,6 +267,21 @@ pub trait Mailbox {
         uid: u32,
         update: &FlagUpdate,
     ) -> Result<Option<Vec<String>>, MailboxError>;
+    /// [`Self::store_flags`] for a message of the current snapshot; a backend
+    /// may use `message.source` instead of looking the UID up again.
+    fn store_flags_at(
+        &mut self,
+        mailbox: &str,
+        message: &Message,
+        update: &FlagUpdate,
+    ) -> Result<Option<Vec<String>>, MailboxError> {
+        self.store_flags(mailbox, message.uid, update)
+    }
+    /// A cheap value that changes whenever `mailbox` may have changed, or
+    /// `None` when unknown; IDLE skips the rescan while it stays equal.
+    fn change_token(&self, _mailbox: &str) -> Option<Vec<std::time::SystemTime>> {
+        None
+    }
     /// Remove `uids` and return only the UIDs actually removed.
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError>;
     /// Copy (or with `remove`, move) `uids` from `from` into the existing
@@ -2045,7 +2060,14 @@ fn search_day(value: &str) -> Option<i64> {
     let month = parts.next()?.to_ascii_lowercase();
     let month = MONTHS.iter().position(|m| month.starts_with(m))? as i64 + 1;
     let year: i64 = parts.next()?.parse().ok()?;
-    if !(1..=31).contains(&day) || !(1..=9999).contains(&year) {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=month_days).contains(&day) || !(1..=9999).contains(&year) {
         return None;
     }
     // Days from civil date (Howard Hinnant's algorithm).
@@ -2343,25 +2365,6 @@ fn validate_header_field(field: &str) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn split_message(raw: &[u8]) -> (&[u8], &[u8]) {
-    if let Some(index) = find_subslice(raw, b"\r\n\r\n") {
-        (&raw[..index], &raw[index + 4..])
-    } else if let Some(index) = find_subslice(raw, b"\n\n") {
-        (&raw[..index], &raw[index + 2..])
-    } else {
-        (raw, &[])
-    }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 fn header_lines(header: &[u8]) -> impl Iterator<Item = &[u8]> {
     header
         .split(|byte| *byte == b'\n')
@@ -2440,6 +2443,8 @@ struct SelectedMailbox {
     read_only: bool,
     /// UIDs and flags the client last saw, in message-number order.
     known: Vec<(u32, Vec<String>)>,
+    /// [`Mailbox::change_token`] when `known` was last brought up to date.
+    change_token: Option<Vec<std::time::SystemTime>>,
 }
 
 struct PendingAuthentication {
@@ -3289,6 +3294,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if self.idling.is_none() {
             return Vec::new();
         }
+        if let Some(selected) = &self.selected
+            && selected.change_token.is_some()
+            && self.mailbox.change_token(&selected.name) == selected.change_token
+        {
+            return Vec::new();
+        }
         self.mailbox_updates()
     }
 
@@ -3298,6 +3309,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let Some(selected) = self.selected.as_ref() else {
             return Vec::new();
         };
+        // Taken before the snapshot, so a change during the scan is not missed.
+        let token = self.mailbox.change_token(&selected.name);
         let Ok(Some(snapshot)) = self.mailbox.snapshot(&selected.name) else {
             return Vec::new();
         };
@@ -3309,6 +3322,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let Some(selected) = self.selected.as_mut() else {
             return Vec::new();
         };
+        selected.change_token = token;
         let mut out = Vec::new();
         // Expunges from the highest number down, so numbers stay valid.
         for index in (0..selected.known.len()).rev() {
@@ -3344,6 +3358,82 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             out.push(untagged(&format!("{} EXISTS", selected.known.len())));
         }
         out
+    }
+
+    /// Messages of `snapshot` the client can address, numbered as it was told
+    /// (`selected.known`), so another session's expunge cannot shift them.
+    /// New messages are announced first with EXISTS (allowed during any
+    /// command); expunged ones keep their number until `mailbox_updates`.
+    fn addressable<'s>(
+        &mut self,
+        snapshot: &'s MailboxSnapshot,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Vec<(u32, &'s Message)> {
+        let Some(selected) = self.selected.as_mut() else {
+            return Vec::new();
+        };
+        let known: HashSet<u32> = selected.known.iter().map(|(uid, _)| *uid).collect();
+        let mut added: Vec<(u32, Vec<String>)> = snapshot
+            .messages
+            .iter()
+            .filter(|message| !known.contains(&message.uid))
+            .map(|message| (message.uid, message.flags.clone()))
+            .collect();
+        if !added.is_empty() {
+            added.sort_by_key(|(uid, _)| *uid);
+            selected.known.extend(added);
+            out.push(untagged(&format!("{} EXISTS", selected.known.len())));
+        }
+        let by_uid: std::collections::HashMap<u32, &Message> = snapshot
+            .messages
+            .iter()
+            .map(|message| (message.uid, message))
+            .collect();
+        selected
+            .known
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (uid, _))| {
+                Some((
+                    u32::try_from(index + 1).unwrap_or(u32::MAX),
+                    *by_uid.get(uid)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// `*` for a sequence set: the highest number the client was told, or
+    /// the highest UID of `view`.
+    fn star(&self, uid: bool, view: &[(u32, &Message)]) -> u32 {
+        if uid {
+            view.iter()
+                .map(|(_, message)| message.uid)
+                .max()
+                .unwrap_or(0)
+        } else {
+            self.selected.as_ref().map_or(0, |selected| {
+                u32::try_from(selected.known.len()).unwrap_or(u32::MAX)
+            })
+        }
+    }
+
+    /// Record flags the client was just sent, so NOOP does not repeat them.
+    fn note_flags(&mut self, sequence: u32, uid: u32, flags: &[String]) {
+        if let Some(entry) = self.selected.as_mut().and_then(|selected| {
+            selected
+                .known
+                .get_mut(usize::try_from(sequence).ok()?.checked_sub(1)?)
+        }) && entry.0 == uid
+        {
+            entry.1 = flags.to_vec();
+        }
+    }
+
+    /// Drop expunged UIDs the client was just sent EXPUNGE for.
+    fn forget_known(&mut self, uids: &HashSet<u32>) {
+        if let Some(selected) = self.selected.as_mut() {
+            selected.known.retain(|(uid, _)| !uids.contains(uid));
+        }
     }
 
     fn handle_append(
@@ -3448,6 +3538,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 .iter()
                 .map(|message| (message.uid, message.flags.clone()))
                 .collect(),
+            change_token: None,
         });
         self.state = SessionState::Selected;
         lines
@@ -3521,21 +3612,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if uid && !effective.iter().any(|item| matches!(item, FetchItem::Uid)) {
             effective.insert(0, FetchItem::Uid);
         }
-        let star = if uid {
-            snapshot
-                .messages
-                .iter()
-                .map(|message| message.uid)
-                .max()
-                .unwrap_or(0)
-        } else {
-            u32::try_from(snapshot.messages.len()).unwrap_or(u32::MAX)
-        };
         let mut out = Vec::new();
+        let view = self.addressable(&snapshot, &mut out);
+        let star = self.star(uid, &view);
         let mut used = 0usize;
         let mut limited = false;
-        for (index, message) in snapshot.messages.iter().enumerate() {
-            let sequence = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
             if !set.includes(key, star) {
                 continue;
@@ -3586,7 +3668,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 };
                 if let Ok(Some(updated)) =
                     self.mailbox
-                        .store_flags(&selected.name, message.uid, &update)
+                        .store_flags_at(&selected.name, message, &update)
                 {
                     flags = updated;
                 }
@@ -3628,29 +3710,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
-        let star = if uid {
-            snapshot
-                .messages
-                .iter()
-                .map(|message| message.uid)
-                .max()
-                .unwrap_or(0)
-        } else {
-            u32::try_from(snapshot.messages.len()).unwrap_or(u32::MAX)
-        };
         let mut out = Vec::new();
+        let view = self.addressable(&snapshot, &mut out);
+        let star = self.star(uid, &view);
         let mut used = 0usize;
-        for (index, message) in snapshot.messages.iter().enumerate() {
-            let sequence = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
             if !set.includes(key, star) {
                 continue;
             }
             match self
                 .mailbox
-                .store_flags(&selected.name, message.uid, &update)
+                .store_flags_at(&selected.name, message, &update)
             {
                 Ok(Some(flags)) => {
+                    self.note_flags(sequence, message.uid, &flags);
                     if !silent {
                         let line = if uid {
                             format!(
@@ -3691,26 +3765,22 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
-        let max_uid = snapshot
-            .messages
+        let mut out = Vec::new();
+        let view = self.addressable(&snapshot, &mut out);
+        let max_uid = self.star(true, &view);
+        let targets: Vec<(u32, u32)> = view
             .iter()
-            .map(|message| message.uid)
-            .max()
-            .unwrap_or(0);
-        let targets: Vec<(usize, u32)> = snapshot
-            .messages
-            .iter()
-            .enumerate()
             .filter(|(_, message)| has_flag(&message.flags, "\\Deleted"))
             .filter(|(_, message)| {
                 uid_set
                     .as_ref()
                     .is_none_or(|set| set.includes(message.uid, max_uid))
             })
-            .map(|(index, message)| (index + 1, message.uid))
+            .map(|(sequence, message)| (*sequence, message.uid))
             .collect();
         if targets.is_empty() {
-            return vec![tagged_ok(&tag, "EXPUNGE completed")];
+            out.push(tagged_ok(&tag, "EXPUNGE completed"));
+            return out;
         }
         let uids: Vec<u32> = targets.iter().map(|(_, uid)| *uid).collect();
         let removed = match self.mailbox.expunge(&selected.name, &uids) {
@@ -3718,9 +3788,22 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
         let removed: HashSet<u32> = removed.into_iter().collect();
-        let mut out = Vec::new();
+        self.report_expunges(&tag, targets, &removed, out, "EXPUNGE completed")
+    }
+
+    /// `* n EXPUNGE` for each removed target (ascending sequence numbers,
+    /// shifted as earlier ones go), then drop them from what the client knows.
+    fn report_expunges(
+        &mut self,
+        tag: &str,
+        targets: Vec<(u32, u32)>,
+        removed: &HashSet<u32>,
+        mut out: Vec<Vec<u8>>,
+        done: &str,
+    ) -> Vec<Vec<u8>> {
+        self.forget_known(removed);
         let mut used = 0usize;
-        let mut shifted = 0usize;
+        let mut shifted = 0u32;
         for (sequence, uid) in targets {
             if removed.contains(&uid) {
                 let reported = sequence.saturating_sub(shifted).max(1);
@@ -3730,13 +3813,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     self.limits.max_response_bytes,
                     untagged(&format!("{reported} EXPUNGE")),
                 ) {
-                    out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+                    out.push(tagged_no(tag, "[LIMIT] Response exceeds limit"));
                     return out;
                 }
                 shifted = shifted.saturating_add(1);
             }
         }
-        out.push(tagged_ok(&tag, "EXPUNGE completed"));
+        out.push(tagged_ok(tag, done));
         out
     }
 
@@ -3769,32 +3852,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
-        let star = if uid {
-            snapshot
-                .messages
-                .iter()
-                .map(|message| message.uid)
-                .max()
-                .unwrap_or(0)
-        } else {
-            u32::try_from(snapshot.messages.len()).unwrap_or(u32::MAX)
-        };
-        let targets: Vec<(usize, u32)> = snapshot
-            .messages
+        let mut out = Vec::new();
+        let view = self.addressable(&snapshot, &mut out);
+        let star = self.star(uid, &view);
+        let targets: Vec<(u32, u32)> = view
             .iter()
-            .enumerate()
-            .filter(|(index, message)| {
-                let key = if uid {
-                    message.uid
-                } else {
-                    u32::try_from(index + 1).unwrap_or(u32::MAX)
-                };
-                set.includes(key, star)
+            .filter(|(sequence, message)| {
+                set.includes(if uid { message.uid } else { *sequence }, star)
             })
-            .map(|(index, message)| (index + 1, message.uid))
+            .map(|(sequence, message)| (*sequence, message.uid))
             .collect();
         if targets.is_empty() {
-            return vec![tagged_ok(&tag, done)];
+            out.push(tagged_ok(&tag, done));
+            return out;
         }
         let uids: Vec<u32> = targets.iter().map(|(_, uid)| *uid).collect();
         let handled = match self
@@ -3819,25 +3889,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
             }
         }
-        let mut out = Vec::new();
         if remove {
-            let mut used = 0usize;
-            let mut shifted = 0usize;
-            for (sequence, uid) in targets {
-                if handled.contains(&uid) {
-                    let reported = sequence.saturating_sub(shifted).max(1);
-                    if !push_bounded(
-                        &mut out,
-                        &mut used,
-                        self.limits.max_response_bytes,
-                        untagged(&format!("{reported} EXPUNGE")),
-                    ) {
-                        out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
-                        return out;
-                    }
-                    shifted = shifted.saturating_add(1);
-                }
-            }
+            return self.report_expunges(&tag, targets, &handled, out, done);
         }
         out.push(tagged_ok(&tag, done));
         out
@@ -3877,17 +3930,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
-        let count = u32::try_from(snapshot.messages.len()).unwrap_or(u32::MAX);
-        let max_uid = snapshot
-            .messages
-            .iter()
-            .map(|message| message.uid)
-            .max()
-            .unwrap_or(0);
+        let mut out = Vec::new();
+        let view = self.addressable(&snapshot, &mut out);
+        let count = self.star(false, &view);
+        let max_uid = self.star(true, &view);
         let mut numbers = Vec::new();
         let needs_body = search_needs_body(criteria);
-        for (index, message) in snapshot.messages.iter().enumerate() {
-            let sequence = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        for (sequence, message) in view {
             let loaded;
             let message = if needs_body {
                 match self.with_body(&selected.name, message) {
@@ -3912,7 +3961,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if line.len() > self.limits.max_response_bytes {
             return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
         }
-        vec![line.into_bytes(), tagged_ok(&tag, "SEARCH completed")]
+        out.push(line.into_bytes());
+        out.push(tagged_ok(&tag, "SEARCH completed"));
+        out
     }
 }
 
@@ -3945,12 +3996,22 @@ fn search_matches(
         SearchKey::Sequence(set) => set.includes(sequence, count),
         SearchKey::Uid(set) => set.includes(message.uid, max_uid),
         SearchKey::Header { field, needle } => {
-            let (header, _) = split_message(&message.raw);
-            header_value(header, field).is_some_and(|value| contains_ci(value, needle))
+            // RFC 2047 words decoded, Unicode case folded: SUBJECT "Grüße"
+            // finds =?UTF-8?Q?Gr=C3=BC=C3=9Fe?=.
+            let (header, _) = crate::mime::split(&message.raw);
+            let needle = String::from_utf8_lossy(needle).to_lowercase();
+            crate::mime::header_fields(header)
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(field))
+                .any(|(_, value)| {
+                    crate::mime::decode_words(value)
+                        .to_lowercase()
+                        .contains(&needle)
+                })
         }
         SearchKey::Body { needle, whole } => {
             // shortcut: raw bytes, no MIME/transfer decoding; decode parts if clients need it.
-            let (_, body) = split_message(&message.raw);
+            let (_, body) = crate::mime::split(&message.raw);
             contains_ci(if *whole { &message.raw } else { body }, needle)
         }
         SearchKey::Date {
@@ -3960,7 +4021,7 @@ fn search_matches(
             inclusive,
         } => {
             let date = if *sent {
-                let (header, _) = split_message(&message.raw);
+                let (header, _) = crate::mime::split(&message.raw);
                 header_value(header, "DATE")
                     .and_then(|v| std::str::from_utf8(v).ok())
                     .and_then(search_day)
@@ -4018,9 +4079,9 @@ fn section_upper_bound(part: &[u32], section: &Section, message: &Message) -> us
     }
     match section {
         Section::Full => message.raw.len(),
-        Section::Header | Section::Mime => split_message(&message.raw).0.len() + 4,
-        Section::Text => split_message(&message.raw).1.len(),
-        Section::HeaderFields { .. } => split_message(&message.raw).0.len() + 4,
+        Section::Header | Section::Mime => crate::mime::split(&message.raw).0.len() + 4,
+        Section::Text => crate::mime::split(&message.raw).1.len(),
+        Section::HeaderFields { .. } => crate::mime::split(&message.raw).0.len() + 4,
     }
 }
 
@@ -4089,7 +4150,7 @@ fn section_data(
     section: &Section,
     partial: Option<Partial>,
 ) -> Vec<u8> {
-    let (header, body) = split_message(&message.raw);
+    let (header, body) = crate::mime::split(&message.raw);
     let mut data = match section {
         _ if !part.is_empty() => part_data(&message.raw, part, section),
         Section::Mime => Vec::new(),
@@ -4326,46 +4387,21 @@ fn push_bounded(
     true
 }
 
+/// SASL responses: whitespace ignored, padding optional, trailing bits allowed.
 fn decode_base64(input: &[u8]) -> Result<Vec<u8>, ()> {
-    let mut cleaned = Vec::with_capacity(input.len());
-    for byte in input {
-        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
-            continue;
-        }
-        cleaned.push(*byte);
-    }
-    let mut padding = 0usize;
-    while cleaned.last() == Some(&b'=') {
-        cleaned.pop();
-        padding += 1;
-        if padding > 2 {
-            return Err(());
-        }
-    }
-    if cleaned.len() % 4 == 1 {
-        return Err(());
-    }
-    let mut output = Vec::with_capacity(cleaned.len() * 3 / 4);
-    let mut accumulator = 0u32;
-    let mut bits = 0u32;
-    for byte in cleaned {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(()),
-        };
-        accumulator = (accumulator << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            output.push((accumulator >> bits) as u8);
-            accumulator &= (1 << bits) - 1;
-        }
-    }
-    Ok(output)
+    use base64::Engine as _;
+    const LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let cleaned: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        .collect();
+    LENIENT.decode(cleaned).map_err(|_| ())
 }
 
 fn plain_credentials(decoded: &[u8]) -> Option<(String, &[u8])> {
@@ -4771,4 +4807,62 @@ where
         }
     }
     Ok((session, ImapLoopEnd::Closed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_day_rejects_days_beyond_the_month() {
+        assert!(search_day("31-Feb-2024").is_none());
+        assert!(search_day("29-Feb-2024").is_some());
+        assert!(search_day("29-Feb-2023").is_none());
+        assert!(search_day("29-Feb-2000").is_some());
+        assert!(search_day("29-Feb-1900").is_none());
+        assert!(search_day("31-Apr-2024").is_none());
+        assert!(search_day("31-Dec-2024").is_some());
+        assert_eq!(
+            search_day("1-Mar-2024").unwrap() - search_day("29-Feb-2024").unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn decode_base64_is_lenient_about_whitespace_and_padding() {
+        let plain = b"\0alice\0secret";
+        assert_eq!(decode_base64(b"AGFsaWNlAHNlY3JldA==").unwrap(), plain);
+        assert_eq!(decode_base64(b"AGFsaWNl\r\nAHNlY3JldA").unwrap(), plain);
+        assert!(decode_base64(b"").unwrap().is_empty());
+        assert!(decode_base64(b"!!!").is_err());
+        assert!(decode_base64(b"QUJDR").is_err());
+    }
+
+    #[test]
+    fn header_search_decodes_encoded_words_and_folds_unicode_case() {
+        let message = Message {
+            uid: 1,
+            flags: Vec::new(),
+            internal_date: String::new(),
+            raw: b"Subject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?= aus Wien\r\n\r\nbody".to_vec(),
+            size: 0,
+            source: None,
+        };
+        let search = |needle: &str| {
+            search_matches(
+                &SearchKey::Header {
+                    field: "SUBJECT".into(),
+                    needle: needle.as_bytes().to_vec(),
+                },
+                &message,
+                1,
+                1,
+                1,
+            )
+        };
+        assert!(search("Grüße"));
+        assert!(search("GRÜßE"));
+        assert!(search("grüße aus"));
+        assert!(!search("Hallo"));
+    }
 }

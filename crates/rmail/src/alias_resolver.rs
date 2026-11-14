@@ -284,18 +284,9 @@ fn normalize_domain(domain: &str) -> Result<String, AliasError> {
     Ok(domain.to_ascii_lowercase())
 }
 
+/// Strict DNS name: unlike `valid_hostname`, a trailing root dot is rejected.
 fn valid_domain(domain: &str) -> bool {
-    !domain.is_empty()
-        && domain.len() <= 253
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
+    !domain.ends_with('.') && crate::smtp_checks::valid_hostname(domain)
 }
 
 #[cfg(test)]

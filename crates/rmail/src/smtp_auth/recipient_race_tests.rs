@@ -145,7 +145,7 @@ async fn recipient_busy_foreign_issuer_and_invalid_limits_precede_connection() {
 }
 
 #[tokio::test]
-#[ignore = "requires scripts/test-identity-import.ps1 -Contract smtp-recipient-race and disposable PostgreSQL"]
+#[ignore = "requires disposable PostgreSQL (RMAIL_TEST_*_URL)"]
 async fn recipient_snapshot_postgres_contract() {
     let owner_url = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("isolated recipient owner URL");
     crate::migration::run(&owner_url)

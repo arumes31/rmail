@@ -458,6 +458,31 @@ pub struct AccountImportSummary {
     pub failed: Vec<String>,
 }
 
+/// What a (re-)import writes for one account, so settings removed in the legacy server
+/// are cleared too: admin_mailbox_upsert keeps a NULL name/redirect but
+/// clears it for '', and the flags are written even when all are false.
+#[derive(Debug, PartialEq, Eq)]
+struct UserWrite<'a> {
+    name: &'a str,
+    redirect_to: &'a str,
+    /// strict_from_disabled, discard, internal_only, copy_to_sent, super_admin
+    flags: [bool; 5],
+}
+
+fn user_write(user: &LegacyUser) -> UserWrite<'_> {
+    UserWrite {
+        name: user.name.as_deref().unwrap_or(""),
+        redirect_to: user.redirect_to.as_deref().unwrap_or(""),
+        flags: [
+            user.strict_from_disabled,
+            user.discard,
+            user.internal_only,
+            user.copy_to_sent,
+            user.super_admin,
+        ],
+    }
+}
+
 /// Create domains, mailboxes (with their existing password hashes), aliases
 /// and IP allow/block entries in rmail, then copy the account flags the admin
 /// functions do not take. Re-running updates instead of duplicating.
@@ -489,12 +514,13 @@ pub async fn import_accounts(
         }
     }
     for user in &accounts.users {
+        let plan = user_write(user);
         let result = sqlx::query("SELECT rmail.admin_mailbox_upsert($1,$2,$3,$4,$5,$6,$7)")
             .bind(&user.address)
-            .bind(&user.name)
+            .bind(plan.name)
             .bind(&user.password_hash)
             .bind(user.disabled)
-            .bind(&user.redirect_to)
+            .bind(plan.redirect_to)
             .bind(user.redirect_only)
             .bind(user.domain_admin)
             .execute(&app)
@@ -507,33 +533,33 @@ pub async fn import_accounts(
                 continue;
             }
         }
-        if user.strict_from_disabled
-            || user.discard
-            || user.internal_only
-            || user.copy_to_sent
-            || user.super_admin
-        {
-            let updated = sqlx::query(
-                "UPDATE rmail.identity_users u SET strict_from_disabled=$2, discard=$3, \
-                 internal_only=$4, copy_to_sent=$5, super_admin=$6 \
-                 FROM rmail.identity_activation a \
-                 WHERE a.singleton AND u.generation_id=a.generation_id AND u.address=$1",
-            )
-            .bind(&user.address)
-            .bind(user.strict_from_disabled)
-            .bind(user.discard)
-            .bind(user.internal_only)
-            .bind(user.copy_to_sent)
-            .bind(user.super_admin)
-            .execute(&owner)
-            .await;
-            match updated {
-                Ok(done) if done.rows_affected() == 1 => summary.flags_set += 1,
-                Ok(_) => summary
-                    .failed
-                    .push(format!("{}: flags not stored", user.address)),
-                Err(e) => summary.failed.push(format!("{} flags: {e}", user.address)),
-            }
+        let [
+            strict_from_disabled,
+            discard,
+            internal_only,
+            copy_to_sent,
+            super_admin,
+        ] = plan.flags;
+        let updated = sqlx::query(
+            "UPDATE rmail.identity_users u SET strict_from_disabled=$2, discard=$3, \
+             internal_only=$4, copy_to_sent=$5, super_admin=$6 \
+             FROM rmail.identity_activation a \
+             WHERE a.singleton AND u.generation_id=a.generation_id AND u.address=$1",
+        )
+        .bind(&user.address)
+        .bind(strict_from_disabled)
+        .bind(discard)
+        .bind(internal_only)
+        .bind(copy_to_sent)
+        .bind(super_admin)
+        .execute(&owner)
+        .await;
+        match updated {
+            Ok(done) if done.rows_affected() == 1 => summary.flags_set += 1,
+            Ok(_) => summary
+                .failed
+                .push(format!("{}: flags not stored", user.address)),
+            Err(e) => summary.failed.push(format!("{} flags: {e}", user.address)),
         }
     }
     for (pattern, block) in &accounts.guard {
@@ -629,6 +655,47 @@ mod tests {
         );
         assert_eq!(accounts.guard, vec![("192.0.2.0/24".to_owned(), false)]);
         assert_eq!(accounts.not_imported, vec![("limits_box".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn re_import_plan_clears_removed_name_redirect_and_flags() {
+        let mut user = LegacyUser {
+            address: "ann@example.com".into(),
+            name: Some("Ann".into()),
+            password_hash: None,
+            disabled: false,
+            domain_admin: false,
+            super_admin: true,
+            strict_from_disabled: false,
+            redirect_only: false,
+            redirect_to: Some("bob@example.org".into()),
+            discard: false,
+            internal_only: true,
+            copy_to_sent: false,
+            quota: None,
+        };
+        assert_eq!(
+            user_write(&user),
+            UserWrite {
+                name: "Ann",
+                redirect_to: "bob@example.org",
+                flags: [false, false, true, false, true],
+            }
+        );
+        // Removed in the legacy server since the last import: '' (not NULL) clears the
+        // stored values, and all-false flags are still written.
+        user.name = None;
+        user.redirect_to = None;
+        user.super_admin = false;
+        user.internal_only = false;
+        assert_eq!(
+            user_write(&user),
+            UserWrite {
+                name: "",
+                redirect_to: "",
+                flags: [false; 5],
+            }
+        );
     }
 
     #[test]

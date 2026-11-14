@@ -6,7 +6,7 @@ use rmail::imap::{
     AuthenticatedUser, DeferredLoginResult, ImapLimits, ImapSession, InMemoryAuthenticator,
 };
 use rmail::maildir::{Maildir, MaildirLimits};
-use rmail::maildir_mailbox::MaildirMailboxLimits;
+use rmail::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
 use rmail::user_mailbox::UserMailbox;
 
 const MIXED: &str = "From: \"Ann B\" <ann@example.test>\r\nTo: bob@example.org\r\nSubject: Report\r\nMessage-ID: <r1@example.test>\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee attached.\r\n--b1\r\nContent-Type: application/pdf; name=r.pdf\r\nContent-Disposition: attachment; filename=\"r.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nUERG\r\n--b1--\r\n";
@@ -165,4 +165,106 @@ fn append_fetch_structure_idle_and_folder_roles() {
         whole.contains("RFC822 {") && whole.contains("new mail"),
         "{whole}"
     );
+}
+
+type MaildirSession = ImapSession<MaildirMailbox, InMemoryAuthenticator>;
+
+fn maildir_session(root: &std::path::Path) -> MaildirSession {
+    let mailbox = MaildirMailbox::open(root, MaildirMailboxLimits::default()).unwrap();
+    let mut authenticator = InMemoryAuthenticator::new();
+    assert!(authenticator.add_user("ann", b"secret".to_vec()));
+    let mut session = ImapSession::new(mailbox, authenticator, ImapLimits::default()).unwrap();
+    assert!(reply_to(&mut session, "a1 LOGIN ann secret\r\n").contains("a1 OK"));
+    session
+}
+
+fn reply_to(session: &mut MaildirSession, input: &str) -> String {
+    session
+        .receive(input.as_bytes())
+        .into_iter()
+        .map(|unit| String::from_utf8_lossy(&unit).into_owned())
+        .collect()
+}
+
+#[test]
+fn concurrent_expunge_is_reported_once_and_sequence_numbers_stay_stable() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for subject in ["one", "two", "three"] {
+        maildir
+            .deliver(
+                format!("Subject: {subject}\r\n\r\n{subject}\r\n").as_bytes(),
+                MaildirLimits::default(),
+            )
+            .unwrap();
+    }
+    let mut a = maildir_session(&path);
+    let mut b = maildir_session(&path);
+    assert!(reply_to(&mut a, "s1 SELECT INBOX\r\n").contains("* 3 EXISTS"));
+    assert!(reply_to(&mut b, "s1 SELECT INBOX\r\n").contains("* 3 EXISTS"));
+
+    // Session B removes message 2.
+    reply_to(&mut b, "b1 STORE 2 +FLAGS.SILENT (\\Deleted)\r\n");
+    let expunged = reply_to(&mut b, "b2 EXPUNGE\r\n");
+    assert!(expunged.contains("* 2 EXPUNGE\r\n"), "{expunged}");
+    // B already reported it: its NOOP must not repeat the EXPUNGE.
+    let noop = reply_to(&mut b, "b3 NOOP\r\n");
+    assert!(!noop.contains("EXPUNGE"), "{noop}");
+
+    // A was not told yet: its sequence 3 is still message "three".
+    let stored = reply_to(&mut a, "a2 STORE 3 +FLAGS (\\Flagged)\r\n");
+    assert!(
+        stored.contains("* 3 FETCH (FLAGS (\\Flagged))\r\n"),
+        "{stored}"
+    );
+    assert!(!stored.contains("EXPUNGE"), "{stored}");
+    let fetched = reply_to(
+        &mut b,
+        "b4 FETCH 2 (FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)])\r\n",
+    );
+    assert!(
+        fetched.contains("\\Flagged") && fetched.contains("Subject: three"),
+        "{fetched}"
+    );
+
+    // Exactly one EXPUNGE per removed message, then nothing more.
+    let noop = reply_to(&mut a, "a3 NOOP\r\n");
+    assert_eq!(noop.matches("EXPUNGE").count(), 1, "{noop}");
+    assert!(noop.contains("* 2 EXPUNGE\r\n"), "{noop}");
+    // The flag change A made itself is not echoed again.
+    assert!(!noop.contains("FETCH"), "{noop}");
+    let noop = reply_to(&mut a, "a4 NOOP\r\n");
+    assert!(!noop.contains("EXPUNGE"), "{noop}");
+    let fetched = reply_to(
+        &mut a,
+        "a5 FETCH 2 (BODY.PEEK[HEADER.FIELDS (SUBJECT)])\r\n",
+    );
+    assert!(fetched.contains("Subject: three"), "{fetched}");
+}
+
+#[test]
+fn search_subject_matches_encoded_words_case_insensitively() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for raw in [
+        "Subject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?= aus Wien\r\n\r\nx\r\n",
+        "Subject: Hello\r\n\r\ny\r\n",
+    ] {
+        maildir
+            .deliver(raw.as_bytes(), MaildirLimits::default())
+            .unwrap();
+    }
+    let mut session = maildir_session(&path);
+    assert!(reply_to(&mut session, "s1 SELECT INBOX\r\n").contains("* 2 EXISTS"));
+    // "grÜße" as a UTF-8 literal: 7 bytes.
+    let started = reply_to(&mut session, "q1 SEARCH CHARSET UTF-8 SUBJECT {7}\r\n");
+    assert!(started.starts_with("+ "), "{started}");
+    let found = reply_to(&mut session, "grÜße\r\n");
+    assert!(found.contains("* SEARCH 1\r\n"), "{found}");
+    let found = reply_to(&mut session, "q2 SEARCH SUBJECT WIEN\r\n");
+    assert!(found.contains("* SEARCH 1\r\n"), "{found}");
+    let found = reply_to(&mut session, "q3 SEARCH SUBJECT hello\r\n");
+    assert!(found.contains("* SEARCH 2\r\n"), "{found}");
 }

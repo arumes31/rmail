@@ -10,6 +10,12 @@
 //! login at a much higher soft cap ([`ACCOUNT_CAP_FACTOR`] times the limit).
 //! A stranger therefore cannot lock a user out from their own address, while
 //! guessing spread over many addresses stays bounded per account.
+//!
+//! The per-account cap does not refuse a client (IP or IPv6 /64) that signed
+//! in to that account successfully within [`KNOWN_CLIENT_MS`]: a distributed
+//! guessing run that fills the account cap blocks only new clients, not the
+//! owner's usual ones. Known clients sit in a fixed slot table as well, so
+//! memory stays bounded; an evicted entry only makes that client "new" again.
 
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -18,6 +24,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 const SLOTS: usize = 65_536;
+const KNOWN_SLOTS: usize = 65_536;
+/// How long a successful (client, login) pair stays exempt from the account cap.
+pub const KNOWN_CLIENT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// The per-account soft cap is this many times the per-client limit.
 pub const ACCOUNT_CAP_FACTOR: u32 = 10;
 
@@ -34,6 +43,8 @@ pub struct FailureThrottle {
     max_failures: u32,
     window_ms: u64,
     slots: Mutex<Vec<(u32, u64)>>,
+    /// (fingerprint of the client-login key, last success ms); 0 = empty.
+    known: Mutex<Vec<(u64, u64)>>,
 }
 
 impl FailureThrottle {
@@ -51,15 +62,35 @@ impl FailureThrottle {
             max_failures,
             window_ms: window.as_millis() as u64,
             slots: Mutex::new(vec![(0, 0); SLOTS]),
+            known: Mutex::new(vec![(0, 0); KNOWN_SLOTS]),
         })
     }
 
     fn slot(&self, key: &str) -> usize {
+        self.fingerprint(key) as usize % SLOTS
+    }
+
+    /// Keyed 64-bit hash of `key`, never 0 (0 marks an empty known slot).
+    fn fingerprint(&self, key: &str) -> u64 {
         let digest = Sha256::new()
             .chain_update(self.key)
             .chain_update(key.as_bytes())
             .finalize();
-        u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize % SLOTS
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        u64::from_le_bytes(bytes).max(1)
+    }
+
+    /// Whether this client signed in to this login within [`KNOWN_CLIENT_MS`].
+    fn known_client(&self, keys: &LoginKeys, now_ms: u64) -> bool {
+        if keys.client.is_none() {
+            return false;
+        }
+        let fingerprint = self.fingerprint(&keys.client_login);
+        self.known.lock().is_ok_and(|known| {
+            let (stored, at) = known[fingerprint as usize % KNOWN_SLOTS];
+            stored == fingerprint && now_ms.saturating_sub(at) < KNOWN_CLIENT_MS
+        })
     }
 
     /// Refuse when throttled, otherwise count this attempt as a failure until
@@ -100,7 +131,12 @@ impl FailureThrottle {
     /// Reserve one login attempt (see [`LoginKeys`]); undo it with
     /// [`Self::release_login`] (no verdict) or [`Self::succeed_login`].
     pub fn reserve_login(&self, keys: &LoginKeys, now_ms: u64) -> Result<(), ThrottleError> {
-        let cap = self.max_failures.saturating_mul(ACCOUNT_CAP_FACTOR);
+        // A known client still counts toward the account, but is not refused by it.
+        let cap = if self.known_client(keys, now_ms) {
+            u32::MAX
+        } else {
+            self.max_failures.saturating_mul(ACCOUNT_CAP_FACTOR)
+        };
         let mut all = vec![(keys.client_login.as_str(), self.max_failures)];
         if let Some(client) = &keys.client {
             all.push((client.as_str(), self.max_failures));
@@ -120,8 +156,20 @@ impl FailureThrottle {
 
     /// A successful login: the (client, login) counter resets; this attempt
     /// no longer counts against the client or the account, whose earlier
-    /// failures stay (a success cannot launder a guessing run).
+    /// failures stay (a success cannot launder a guessing run). The client
+    /// becomes known for this login (exempt from the account cap).
     pub fn succeed_login(&self, keys: &LoginKeys) {
+        self.succeed_login_at(keys, now_ms());
+    }
+
+    /// [`Self::succeed_login`] at an explicit time.
+    pub fn succeed_login_at(&self, keys: &LoginKeys, now_ms: u64) {
+        if keys.client.is_some() {
+            let fingerprint = self.fingerprint(&keys.client_login);
+            if let Ok(mut known) = self.known.lock() {
+                known[fingerprint as usize % KNOWN_SLOTS] = (fingerprint, now_ms);
+            }
+        }
         self.clear(&keys.client_login);
         if let Some(client) = &keys.client {
             self.release(client);
@@ -265,5 +313,38 @@ mod tests {
             "alice",
         ));
         assert!(throttle.reserve_login(&fresh, 12).is_ok());
+    }
+
+    #[test]
+    fn the_account_cap_spares_clients_that_signed_in_before() {
+        let throttle = FailureThrottle::new(10, Duration::from_secs(60)).unwrap();
+        let owner_ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let owner = LoginKeys::new(Some(owner_ip), "alice");
+        throttle.reserve_login(&owner, 0).unwrap();
+        throttle.succeed_login_at(&owner, 0);
+        // 10 strangers x 10 failures fill the account cap (10 * 10 = 100).
+        for n in 0..10u8 {
+            let keys = LoginKeys::new(Some(IpAddr::from([203, 0, 113, n])), "alice");
+            for _ in 0..10 {
+                throttle.reserve_login(&keys, 10).unwrap();
+            }
+        }
+        let new_ip = LoginKeys::new(Some("198.51.100.9".parse().unwrap()), "alice");
+        assert_eq!(
+            throttle.reserve_login(&new_ip, 11),
+            Err(ThrottleError::Throttled)
+        );
+        // The owner's known address (same /64 for IPv6) still gets in.
+        assert_eq!(throttle.reserve_login(&owner, 11), Ok(()));
+        throttle.succeed_login_at(&owner, 11);
+        // Known is per login: the owner's address is new for another account.
+        assert!(!throttle.known_client(&LoginKeys::new(Some(owner_ip), "bob"), 11));
+        // Without a client address nothing is ever known.
+        let no_client = LoginKeys::new(None, "alice");
+        throttle.succeed_login_at(&no_client, 11);
+        assert!(!throttle.known_client(&no_client, 12));
+        // Known expires after KNOWN_CLIENT_MS.
+        assert!(throttle.known_client(&owner, 11 + KNOWN_CLIENT_MS - 1));
+        assert!(!throttle.known_client(&owner, 11 + KNOWN_CLIENT_MS));
     }
 }

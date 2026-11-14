@@ -96,7 +96,8 @@ pub async fn run(owner: &mut PgConnection, app: &mut PgConnection, dovecot: &mut
         ),
         (
             "identity_recipient_users",
-            "generation_id,address,username,domain_name,disabled,redirect_only,redirect_to_legacy,discard,internal_only,source_table_ordinal,source_row_ordinal",
+            // copy_to_sent: migration 35.
+            "generation_id,address,username,domain_name,disabled,redirect_only,redirect_to_legacy,discard,internal_only,source_table_ordinal,source_row_ordinal,copy_to_sent",
         ),
     ] {
         let actual: String = sqlx::query_scalar("SELECT string_agg(attname::text,',' ORDER BY attnum) FROM pg_attribute WHERE attrelid=$1::regclass AND attnum>0 AND NOT attisdropped")

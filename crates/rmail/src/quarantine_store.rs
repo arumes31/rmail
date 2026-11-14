@@ -30,7 +30,8 @@ use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientState};
 
 /// Held messages are kept for 30 days unless released or deleted.
 pub const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
-const MAX_LIST: usize = 10_000;
+// Small under test so the newest-first bound can be exercised quickly.
+const MAX_LIST: usize = if cfg!(test) { 20 } else { 10_000 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuarantineError {
@@ -104,16 +105,32 @@ impl QuarantineStore {
         Ok(id)
     }
 
-    /// Newest first; `recipient` limits to messages held for that address.
+    /// Newest first, at most `MAX_LIST`; `recipient` limits to messages held
+    /// for that address.
     pub fn list(&self, recipient: Option<&str>) -> Result<Vec<HeldMessage>, QuarantineError> {
-        let listing = self
-            .spool
-            .list_filtered(MAX_LIST, |job| {
-                recipient.is_none_or(|wanted| holds_for(job, wanted))
+        let newest_first = |a: &HeldMessage, b: &HeldMessage| {
+            b.held_at.cmp(&a.held_at).then_with(|| b.id.cmp(&a.id))
+        };
+        // Summarise each job's head while scanning and keep no job, so
+        // payloads are never read whole; sort before the bound so the newest
+        // entries win, not the lowest ids.
+        let held = std::cell::RefCell::new(Vec::new());
+        self.spool
+            .list_heads(MAX_LIST, |job| {
+                if recipient.is_none_or(|wanted| holds_for(job, wanted)) {
+                    let mut held = held.borrow_mut();
+                    held.push(summary(job));
+                    if held.len() >= 2 * MAX_LIST {
+                        held.sort_by(newest_first);
+                        held.truncate(MAX_LIST);
+                    }
+                }
+                false
             })
             .map_err(|_| QuarantineError::Unavailable)?;
-        let mut held: Vec<HeldMessage> = listing.jobs.iter().map(|(_, job)| summary(job)).collect();
-        held.sort_by(|a, b| b.held_at.cmp(&a.held_at).then_with(|| b.id.cmp(&a.id)));
+        let mut held = held.into_inner();
+        held.sort_by(newest_first);
+        held.truncate(MAX_LIST);
         Ok(held)
     }
 
@@ -136,7 +153,7 @@ impl QuarantineStore {
         let _guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
         let listing = self
             .spool
-            .list_filtered(MAX_LIST, |job| job.expires_at <= at)
+            .list_heads(MAX_LIST, |job| job.expires_at <= at)
             .map_err(|_| QuarantineError::Unavailable)?;
         for (_, job) in &listing.jobs {
             self.spool
@@ -317,24 +334,11 @@ fn holds_for(job: &QueueJob, recipient: &str) -> bool {
         .any(|r| r.address.eq_ignore_ascii_case(recipient))
 }
 
+/// Works on a full job or a head-only one from `list_heads`.
 fn summary(job: &QueueJob) -> HeldMessage {
-    let head_end = job
-        .payload
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(job.payload.len());
-    let head = String::from_utf8_lossy(&job.payload[..head_end]);
-    let header = |name: &str| {
-        head.split("\r\n")
-            .find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.trim()
-                    .eq_ignore_ascii_case(name)
-                    .then(|| value.trim().to_owned())
-            })
-            .unwrap_or_default()
-    };
-    let subject: String = crate::mime::decode_words(&header("subject"))
+    let fields = crate::mime::header_fields(crate::mime::split(&job.payload).0);
+    let header = |name: &str| crate::mime::header(&fields, name).unwrap_or_default();
+    let subject: String = crate::mime::decode_words(header("subject"))
         .chars()
         .take(200)
         .collect();
@@ -603,5 +607,29 @@ mod tests {
         assert_eq!(store.expire(now()).unwrap(), 0);
         assert_eq!(store.expire(now() + RETENTION_SECS + 1).unwrap(), 1);
         assert_eq!(store.get(&old), Err(QuarantineError::NotFound));
+    }
+
+    #[test]
+    fn list_returns_the_newest_entries_when_over_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::open(dir.path(), Arc::new(Queue::default())).unwrap();
+        // Ids sort opposite to hold time, so an id-order bound would keep the oldest.
+        for i in 0..=MAX_LIST as u64 {
+            let job = QueueJob::new(
+                format!("job-{:05}", 99_999 - i),
+                "<>",
+                vec![RecipientState::new("a@example.test").unwrap()],
+                format!("Subject: n{i}\r\n\r\nbody\r\n").into_bytes(),
+                1_000 + i,
+                store.policy,
+            )
+            .unwrap();
+            store.spool.publish(&job).unwrap();
+        }
+        let held = store.list(None).unwrap();
+        assert_eq!(held.len(), MAX_LIST);
+        assert_eq!(held[0].held_at, 1_000 + MAX_LIST as u64);
+        assert_eq!(held[0].subject, format!("n{MAX_LIST}"));
+        assert_eq!(held[MAX_LIST - 1].held_at, 1_001);
     }
 }

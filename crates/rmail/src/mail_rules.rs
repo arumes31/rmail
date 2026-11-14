@@ -210,26 +210,6 @@ pub struct MessageFacts<'a> {
     pub message: &'a [u8],
 }
 
-fn header_fields(message: &[u8]) -> Vec<(String, String)> {
-    let end = message
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(message.len());
-    let head = String::from_utf8_lossy(&message[..end]);
-    let mut fields: Vec<(String, String)> = Vec::new();
-    for line in head.split("\r\n") {
-        if line.starts_with([' ', '\t']) {
-            if let Some(last) = fields.last_mut() {
-                last.1.push(' ');
-                last.1.push_str(line.trim());
-            }
-        } else if let Some((name, value)) = line.split_once(':') {
-            fields.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
-        }
-    }
-    fields
-}
-
 /// File names from `filename=` / `name=` parameters anywhere in the message
 /// (MIME part headers included); good enough for extension matching.
 fn attachment_names(message: &[u8]) -> Vec<String> {
@@ -316,7 +296,7 @@ fn condition_matches(
 
 /// Apply rules (already filtered by direction and sorted) to one message.
 pub fn evaluate(rules: &[Rule], facts: &MessageFacts<'_>) -> Outcome {
-    let fields = header_fields(facts.message);
+    let fields = crate::mime::header_fields(crate::mime::split(facts.message).0);
     let mut outcome = Outcome::default();
     for rule in rules.iter().filter(|r| r.enabled) {
         if !rule

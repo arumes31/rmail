@@ -70,11 +70,11 @@ pub async fn record(
     target: &str,
     detail: serde_json::Value,
 ) {
-    let target: String = target.chars().take(256).collect();
+    let target = truncate_target(target);
     let result = sqlx::query("SELECT rmail.admin_audit_record($1,$2,$3,$4::inet,$5)")
         .bind(actor(headers))
         .bind(action)
-        .bind(&target)
+        .bind(target)
         .bind(client_ip.map(|ip| ip.to_string()))
         .bind(detail)
         .execute(pool)
@@ -83,6 +83,18 @@ pub async fn record(
         eprintln!("rmail: admin audit write failed for action {action}");
     }
 }
+
+/// At most [`MAX_TARGET_BYTES`] bytes of `target`, cut at a char boundary.
+fn truncate_target(target: &str) -> &str {
+    let mut end = target.len().min(MAX_TARGET_BYTES);
+    while !target.is_char_boundary(end) {
+        end -= 1;
+    }
+    &target[..end]
+}
+
+/// Byte limit of a stored audit target.
+const MAX_TARGET_BYTES: usize = 512;
 
 /// [`record`] through the pool given to [`init`]; a no-op before `init`
 /// (unit tests, tools without a database).
@@ -195,5 +207,17 @@ mod tests {
         assert_eq!(actor(&headers), first);
         headers.insert(header::AUTHORIZATION, "Bearer other".parse().unwrap());
         assert_ne!(actor(&headers), first);
+    }
+
+    #[test]
+    fn target_is_cut_to_512_bytes_at_a_char_boundary() {
+        assert_eq!(truncate_target("alice@example.test"), "alice@example.test");
+        // 3-byte chars: 512 is not a boundary, so the cut falls back to 510.
+        let wide = "\u{20ac}".repeat(300);
+        let cut = truncate_target(&wide);
+        assert_eq!(cut.len(), 510);
+        assert!(cut.chars().all(|c| c == '\u{20ac}'));
+        let ascii = "a".repeat(600);
+        assert_eq!(truncate_target(&ascii).len(), MAX_TARGET_BYTES);
     }
 }
