@@ -138,6 +138,64 @@ impl ConnectionChecks {
         }
     }
 
+    /// Write the karma table to `path` (one `ip score updated` line each),
+    /// replacing the file atomically.
+    pub fn save_karma(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let entries = self.karma.lock().map(|k| k.entries()).unwrap_or_default();
+        let text: String = entries
+            .iter()
+            .map(|(ip, score, updated)| format!("{ip} {score} {updated}\n"))
+            .collect();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// Load a table written by [`Self::save_karma`]; a missing file is empty.
+    /// Returns how many lines were read.
+    pub fn load_karma(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let entries: Vec<(String, i64, u64)> = text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let ip = fields.next()?.parse::<IpAddr>().ok()?.to_string();
+                let score = fields.next()?.parse().ok()?;
+                let updated = fields.next()?.parse().ok()?;
+                Some((ip, score, updated))
+            })
+            .collect();
+        let count = entries.len();
+        if let Ok(mut karma) = self.karma.lock() {
+            karma.restore(entries, now());
+        }
+        Ok(count)
+    }
+
+    /// Save the karma table every five minutes and once more at shutdown.
+    pub async fn persist_karma_loop(
+        self: Arc<Self>,
+        path: std::path::PathBuf,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), &'static str> {
+        loop {
+            let stopping = tokio::select! {
+                changed = stop.changed() => changed.is_err() || *stop.borrow(),
+                _ = tokio::time::sleep(Duration::from_secs(300)) => false,
+            };
+            if self.save_karma(&path).is_err() {
+                eprintln!("karma state could not be saved");
+            }
+            if stopping {
+                return Ok(());
+            }
+        }
+    }
+
     /// Evaluate HELO, DNSBL and FCrDNS for one connection (async DNS).
     pub async fn evaluate(&self, ip: IpAddr, helo: &str) -> Result<(), Failure> {
         let dnsbl = if self.dnsbl_zones.is_empty() {
@@ -268,6 +326,27 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn karma_survives_a_restart_through_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("karma.state");
+        let ip: IpAddr = "192.0.2.20".parse().unwrap();
+        let before = ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3).unwrap();
+        before.record(ip, -5);
+        assert!(before.connect(ip).is_some());
+        before.save_karma(&path).unwrap();
+
+        let after = ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3).unwrap();
+        assert!(after.connect(ip).is_none());
+        assert_eq!(after.load_karma(&path).unwrap(), 1);
+        assert!(after.connect(ip).is_some(), "the deferral must survive");
+
+        // Garbage lines are skipped; a missing file is an empty table.
+        std::fs::write(&path, "not-an-ip 1 2\n192.0.2.21 x 3\n").unwrap();
+        assert_eq!(after.load_karma(&path).unwrap(), 0);
+        assert_eq!(after.load_karma(&dir.path().join("absent")).unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn bad_helo_lowers_karma_until_the_ip_is_deferred() {
