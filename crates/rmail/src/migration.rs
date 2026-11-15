@@ -297,30 +297,6 @@ fn migrations() -> Migrator {
     migrator
 }
 
-/// Reads the complete embedded migration history without migrating. This assumes
-/// a trusted schema owner: a ledger is not an attestation of all current DDL or
-/// privileges. It never fetches source values, SQL text or stored checksums.
-pub(crate) async fn validate_history(connection: &mut PgConnection) -> Result<(), ()> {
-    let migrator = migrations();
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rmail._sqlx_migrations")
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|_| ())?;
-    if count != i64::try_from(migrator.iter().count()).map_err(|_| ())? {
-        return Err(());
-    }
-    for migration in migrator.iter() {
-        let matches: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM rmail._sqlx_migrations WHERE version=$1 AND success AND checksum=$2)"
-        ).bind(migration.version).bind(migration.checksum.as_ref())
-            .fetch_one(&mut *connection).await.map_err(|_| ())?;
-        if !matches {
-            return Err(());
-        }
-    }
-    Ok(())
-}
-
 /// Explicit maintenance operation. Serving never invokes this function.
 /// Errors intentionally omit SQL/driver details and credential-bearing input.
 pub async fn run(url: &str) -> Result<(), &'static str> {

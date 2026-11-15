@@ -1,4 +1,3 @@
-mod payload_cli;
 use rmail::tls_server::TlsSource;
 use rmail_config::Config;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -40,7 +39,6 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         (Some("serve"), 1) => serve().await,
-        (Some("reap-payloads"), _) => payload_cli::run(&args).await,
         (Some("quota"), _) => rmail::quota_cli::run(&args).await,
         (Some("admin"), _) => rmail::admin_users::run(&args).await,
         (Some("backup"), _) => rmail::backup_web::run_cli(&args),
@@ -59,7 +57,7 @@ async fn run() -> Result<(), String> {
             println!("rmail {} (development foundation)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: rmail serve | migrate | reap-payloads [max-parents max-chunks max-bytes] | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | healthcheck [target] | --version".into()),
+        _ => Err("usage: rmail serve | migrate | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | healthcheck [target] | --version".into()),
     }
 }
 
@@ -1038,36 +1036,6 @@ async fn serve() -> Result<(), String> {
                 {
                     eprintln!("quota state refresh loop stopped: {error}");
                     Err("quota state refresh loop stopped")
-                } else {
-                    Ok(())
-                }
-            });
-        }
-        if let Some(raw) = std::env::var_os("PAYLOAD_REAP_INTERVAL_SECS") {
-            let url = std::env::var("MIGRATION_DATABASE_URL").map_err(|_| {
-                "PAYLOAD_REAP_INTERVAL_SECS requires MIGRATION_DATABASE_URL".to_string()
-            })?;
-            let raw = raw
-                .to_str()
-                .ok_or("PAYLOAD_REAP_INTERVAL_SECS must be valid Unicode")?;
-            let secs: u64 = raw
-                .parse()
-                .map_err(|_| "invalid PAYLOAD_REAP_INTERVAL_SECS".to_string())?;
-            let interval = Duration::from_secs(secs);
-            rmail::queue_payload::validate_reap_interval(interval)
-                .map_err(|_| "invalid PAYLOAD_REAP_INTERVAL_SECS".to_string())?;
-            let stop_rx = stop.subscribe();
-            services.spawn(async move {
-                if let Err(error) = rmail::queue_payload::reap_loop(
-                    url,
-                    rmail::queue_payload::ReapLimits::default(),
-                    interval,
-                    stop_rx,
-                )
-                .await
-                {
-                    eprintln!("payload reaper stopped: {error}");
-                    Err("payload reaper stopped")
                 } else {
                     Ok(())
                 }

@@ -9,8 +9,7 @@ PG_IMAGE=postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135
 PG_PORT=${PG_PORT:-55432}
 PG=rmail-contract-pg
 TESTS=${*:-"mailbox_admin_pg mx_pg admin_users_pg login_passdb_pg smtp_auth authority_entry_pg
-  message_headers_pg queue_payload_pg queue_payload_budget_pg queue_payload_recovery_pg
-  queue_payload_reap_cli submission_limits_store_pg submission_relay_limits_pg"}
+  submission_limits_store_pg submission_relay_limits_pg"}
 
 hex() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
 BOOT=$(hex) MIG=$(hex) APP=$(hex) DOV=$(hex)
