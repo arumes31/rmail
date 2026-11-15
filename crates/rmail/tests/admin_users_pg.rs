@@ -427,6 +427,33 @@ async fn admin_users_postgres_contract() {
             .await
             .unwrap_err();
         assert_eq!(code(error), "42501");
+        // The last enabled full admin cannot be demoted (no lockout): demote
+        // all full admins but one, inside a transaction that is undone.
+        sqlx::query("BEGIN").execute(&mut app_conn).await.unwrap();
+        let full: Vec<String> = sqlx::query_scalar(
+            "SELECT username FROM rmail.admin_users_list() WHERE role='admin' AND NOT disabled",
+        )
+        .fetch_all(&mut app_conn)
+        .await
+        .unwrap();
+        let (last, others) = full.split_last().expect("at least one full admin");
+        for other in others {
+            sqlx::query("SELECT rmail.admin_users_set_role($1,'viewer')")
+                .bind(other)
+                .execute(&mut app_conn)
+                .await
+                .unwrap();
+        }
+        let error = sqlx::query("SELECT rmail.admin_users_set_role($1,'viewer')")
+            .bind(last)
+            .execute(&mut app_conn)
+            .await
+            .unwrap_err();
+        assert_eq!(code(error), "23514");
+        sqlx::query("ROLLBACK")
+            .execute(&mut app_conn)
+            .await
+            .unwrap();
     }
     // The table CHECK holds for the owner too.
     for statement in [
