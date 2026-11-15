@@ -1082,44 +1082,29 @@ async fn serve() -> Result<(), String> {
         let sieve_store = std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from);
         // The MX path delivers through the queue worker's local route, using
         // the same Maildir layers (quota, aliases, Sieve, homes) as LMTP.
-        let local_route = if mx_listener.is_some() || !mail_listeners.is_empty() {
-            Some(rmail::queue_service::LocalRoute {
-                directory: std::sync::Arc::new(rmail::mx::PgDirectory::new(pool.clone())),
-                delivery: std::sync::Arc::new(
-                    rmail::lmtp_server::LocalDelivery::open(
-                        layout.mail.clone(),
-                        quota_store.clone(),
-                        alias_store.clone(),
-                        alias_forwarder.clone(),
-                        sieve_store.clone(),
-                        home.clone(),
-                    )?
-                    .with_sender_lists(sender_lists.clone())
-                    .with_srs(rmail::mx::SrsRewriter::from_lookup(
-                        |key| std::env::var(key).ok(),
-                        &config.mail_hostname,
-                    )?),
-                ),
-            })
-        } else {
-            None
-        };
-        if let Some(listener) = lmtp_listener {
-            services.spawn(rmail::lmtp_server::serve(
-                listener,
-                layout.mail.clone(),
-                rmail::lmtp::Config::new(config.mail_hostname.clone()),
-                rmail::lmtp_server::ListenerLimits::default(),
-                quota_store,
-                alias_store,
-                alias_forwarder,
-                sieve_store,
-                home,
-                Some(dovecot_stats.clone()),
-                Some(connections.clone()),
-                stop.subscribe(),
-            ));
-        }
+        let local_route =
+            if mx_listener.is_some() || !mail_listeners.is_empty() || lmtp_listener.is_some() {
+                Some(rmail::queue_service::LocalRoute {
+                    directory: std::sync::Arc::new(rmail::mx::PgDirectory::new(pool.clone())),
+                    delivery: std::sync::Arc::new(
+                        rmail::lmtp_server::LocalDelivery::open(
+                            layout.mail.clone(),
+                            quota_store.clone(),
+                            alias_store.clone(),
+                            alias_forwarder.clone(),
+                            sieve_store.clone(),
+                            home.clone(),
+                        )?
+                        .with_sender_lists(sender_lists.clone())
+                        .with_srs(rmail::mx::SrsRewriter::from_lookup(
+                            |key| std::env::var(key).ok(),
+                            &config.mail_hostname,
+                        )?),
+                    ),
+                })
+            } else {
+                None
+            };
         let outbound =
             rmail::queue_service::QueueService::from_env(&layout.queue, &config.mail_hostname)
                 .map_err(|_| "invalid outbound queue configuration".to_string())?;
@@ -1146,6 +1131,40 @@ async fn serve() -> Result<(), String> {
                     rmail::alias_forward::QueueForwarder::new(spool, queue.config().queue_policy)
                         .map_err(|_| "invalid SMTP queue policy".to_string())?,
                 );
+            if let Some(listener) = lmtp_listener {
+                // Accept-then-queue: the queue worker's local route delivers, so
+                // an unavailable Maildir cannot lose accepted mail.
+                let make_sink = rmail::mx::MxServices {
+                    directory: route.directory.clone(),
+                    queue: forwarder.clone(),
+                    wake: queue.wake(),
+                    filter: rmail::mx::ContentFilter::default(),
+                    quarantine: None,
+                    scan_hold: None,
+                    lists: None,
+                    checks: None,
+                    rules: None,
+                    srs: rmail::mx::SrsRewriter::from_lookup(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    )?,
+                    stats: Some(stats_recorder.clone()),
+                    trace: Some(tracer.clone()),
+                    greylist: None,
+                    known: None,
+                    urls: None,
+                }
+                .sink_factory(config.mail_hostname.clone());
+                services.spawn(rmail::lmtp_server::serve_with(
+                    listener,
+                    rmail::lmtp::Config::new(config.mail_hostname.clone()),
+                    rmail::lmtp_server::ListenerLimits::default(),
+                    move || Ok(make_sink()),
+                    Some(dovecot_stats.clone()),
+                    Some(connections.clone()),
+                    stop.subscribe(),
+                ));
+            }
             if let Some(listener) = mx_listener {
                 let mx_filter =
                     rmail::mx::ContentFilter::from_lookup(|key| std::env::var(key).ok())?
