@@ -242,6 +242,11 @@ async fn serve() -> Result<(), String> {
     // Early talker, HELO, DNSBL, FCrDNS and karma in front of rspamd (MX only).
     let connection_checks =
         rmail::connection_checks::ConnectionChecks::from_lookup(|key| std::env::var(key).ok())?;
+    // Karma survives restarts, so a restart is no way around a deferral.
+    let karma_state = layout.root.join("karma.state");
+    if connection_checks.load_karma(&karma_state).is_err() {
+        eprintln!("karma state could not be read; starting empty");
+    }
     let connections = std::sync::Arc::new(
         rmail::connection_registry::ConnectionRegistry::new(
             rmail::connection_registry::RegistryLimits::default(),
@@ -401,6 +406,11 @@ async fn serve() -> Result<(), String> {
         let (stop, _) = tokio::sync::watch::channel(false);
         let (published, certificates) = tokio::sync::watch::channel(initial.server_config.clone());
         let mut services = tokio::task::JoinSet::new();
+        services.spawn(
+            connection_checks
+                .clone()
+                .persist_karma_loop(karma_state.clone(), stop.subscribe()),
+        );
         if let Some(heartbeat) = config.heartbeat.clone() {
             services.spawn(rmail::heartbeat::run(
                 heartbeat.url,

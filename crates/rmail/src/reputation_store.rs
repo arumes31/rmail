@@ -138,6 +138,29 @@ impl KarmaStore {
         self.entries
             .retain(|_, entry| now.saturating_sub(entry.updated) < ttl);
     }
+
+    /// Every entry as `(key, raw score, last update)`, for a snapshot.
+    pub fn entries(&self) -> Vec<(String, i64, u64)> {
+        self.entries
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.score, entry.updated))
+            .collect()
+    }
+
+    /// Load snapshot entries. Invalid keys, expired entries and entries past
+    /// the size limit are skipped, so a damaged snapshot cannot grow the table.
+    pub fn restore(&mut self, entries: impl IntoIterator<Item = (String, i64, u64)>, now: u64) {
+        for (key, score, updated) in entries {
+            if validate_key(&key).is_err()
+                || now.saturating_sub(updated) >= self.limits.ttl_secs
+                || updated > now
+                || self.entries.len() >= self.limits.max_entries
+            {
+                continue;
+            }
+            self.entries.insert(key, KarmaEntry { score, updated });
+        }
+    }
 }
 
 fn decay(score: i64, age: u64, half_life: u64) -> i64 {
