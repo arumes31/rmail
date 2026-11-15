@@ -142,6 +142,26 @@ Mail itself is used in place (same Maildir layout, UIDs from
 `dovecot-uidlist`). Set `RMAIL_UID`/`RMAIL_GID` to the owner of the imported
 mailbox directory.
 
+Calendar and contact clients do not need a full resync after the import:
+
+- Each imported item keeps its ETag from the legacy DAV database until it is
+  changed in rmail (stored per collection in `.legacy.json`).
+- Each collection keeps its legacy sync token: a client that syncs with the
+  token it last got sees no changes, an older token gets the logged changes
+  (up to 10,000 per collection). Once a collection changes in rmail, a client
+  still holding a legacy token is asked to re-list it, which only downloads
+  items whose ETag differs.
+- Old client URLs under `/dav.php/` (`calendars/`, `addressbooks/`,
+  `principals/`) redirect to the same path under `/dav/` (301 for GET/HEAD,
+  308 for other methods).
+
+Phones using ActiveSync must sync again from scratch: the previous server kept
+device partnerships and sync keys as PHP-serialized state that maps its own
+folder and item IDs, which rmail's IDs do not match, so it is not imported.
+Most phones start over by themselves after rmail rejects the old sync key; if
+one keeps showing a sync error, remove the account on the phone and add it
+again once.
+
 ### Other commands
 
 | Command | Purpose |

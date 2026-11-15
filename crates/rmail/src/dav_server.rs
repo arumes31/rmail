@@ -10,7 +10,9 @@
 //!
 //! Items are files under `<root>/<address>/{calendars,addressbooks}/<collection>/`;
 //! the ETag is a hash of the content, the collection tag a hash of its
-//! listing. A shared calendar (see `shares.json` in a collection) appears in
+//! listing; imported items keep their legacy ETag (and the collection its
+//! legacy sync token) until they change, see [`LegacyState`]. Old client
+//! URLs under `/dav.php/` redirect to `/dav/`. A shared calendar (see `shares.json` in a collection) appears in
 //! the grantee's calendar home with read or read-write access.
 //! REPORT bodies go through the bounded parser in [`crate::dav`]
 //! (multiget hrefs, calendar/address-book query filters, sync-collection).
@@ -107,6 +109,8 @@ impl DavState {
             .route("/dav", any(handle))
             .route("/dav/", any(handle))
             .route("/dav/{*path}", any(handle))
+            .route("/dav.php", any(legacy_redirect))
+            .route("/dav.php/{*path}", any(legacy_redirect))
             .with_state(self)
     }
 
@@ -121,6 +125,34 @@ async fn well_known() -> Response {
         .headers_mut()
         .insert(header::LOCATION, HeaderValue::from_static("/dav/"));
     response
+}
+
+/// Client URLs of the previous server (`/dav.php/...`) move to `/dav/...`:
+/// 301 for GET/HEAD, 308 otherwise so PROPFIND/REPORT/PUT keep method and body.
+async fn legacy_redirect(method: Method, uri: axum::http::Uri) -> Response {
+    let rest = uri.path().strip_prefix("/dav.php").unwrap_or_default();
+    let first = rest.trim_start_matches('/').split('/').next().unwrap_or("");
+    if !["", "calendars", "addressbooks", "principals"].contains(&first) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut location = if rest.is_empty() {
+        "/dav/".to_owned()
+    } else {
+        format!("/dav{rest}")
+    };
+    if let Some(query) = uri.query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    let status = if method == Method::GET || method == Method::HEAD {
+        StatusCode::MOVED_PERMANENTLY
+    } else {
+        StatusCode::PERMANENT_REDIRECT
+    };
+    match HeaderValue::from_str(&location) {
+        Ok(value) => (status, [(header::LOCATION, value)]).into_response(),
+        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+    }
 }
 
 /// Safe path segment (address, collection or item name).
@@ -160,6 +192,112 @@ fn etag_of(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
     format!("\"{hex}\"")
+}
+
+/// Per-collection file `rmail import-legacy` writes, so clients of the
+/// previous server keep their ETags and sync token (no full resync).
+const LEGACY_STATE_FILE: &str = ".legacy.json";
+const MAX_LEGACY_STATE_BYTES: u64 = 16 * 1024 * 1024;
+const SYNC_PREFIX: &str = "http://rmail/sync/";
+
+/// What clients of the previous server know about an imported collection.
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct LegacyState {
+    /// The collection's legacy sync token (an integer counter).
+    pub sync_token: u64,
+    /// Oldest legacy token whose changes are all in `changes`.
+    pub floor: u64,
+    /// Item name -> ETag served while the content is unchanged since import.
+    pub items: std::collections::BTreeMap<String, LegacyItem>,
+    /// Legacy change log: (token at the change, item name).
+    pub changes: Vec<(u64, String)>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct LegacyItem {
+    /// [`content_etag`] of the content at import.
+    pub hash: String,
+    /// Quoted legacy ETag.
+    pub etag: String,
+}
+
+/// rmail's own ETag of item content.
+pub fn content_etag(bytes: &[u8]) -> String {
+    etag_of(bytes)
+}
+
+pub fn write_legacy_state(dir: &Path, state: &LegacyState) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(state).map_err(|_| std::io::ErrorKind::InvalidData)?;
+    write_atomic(dir, LEGACY_STATE_FILE, &bytes)
+}
+
+fn read_legacy_state(dir: &Path) -> Option<LegacyState> {
+    let path = dir.join(LEGACY_STATE_FILE);
+    if std::fs::metadata(&path).ok()?.len() > MAX_LEGACY_STATE_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// The ETag to serve for `name`: the legacy one while the content is still
+/// what was imported, else the content hash. Also says which one it is.
+fn served_etag(legacy: Option<&LegacyState>, name: &str, bytes: &[u8]) -> (String, bool) {
+    let etag = etag_of(bytes);
+    match legacy.and_then(|l| l.items.get(name)) {
+        Some(item) if item.hash == etag => (item.etag.clone(), true),
+        _ => (etag, false),
+    }
+}
+
+fn item_etag(dir: &Path, name: &str, bytes: &[u8]) -> String {
+    served_etag(read_legacy_state(dir).as_ref(), name, bytes).0
+}
+
+/// Items a sync-collection with `token` must report, or None for a token
+/// the client must drop (it then re-lists the collection, RFC 6578 3.2).
+/// shortcut: rmail keeps no change log, so only an empty token, the current
+/// token and a legacy token of an imported collection unchanged in rmail
+/// since are answered incrementally; an older rmail token makes the client
+/// re-list (unchanged ETags spare the downloads). Add a per-collection
+/// change log if clients with stale tokens become common.
+fn sync_changes(
+    token: Option<&str>,
+    current: &str,
+    legacy: Option<&LegacyState>,
+    list: &[Item],
+) -> Option<Vec<String>> {
+    let Some(token) = token else {
+        return Some(list.iter().map(|i| i.name.clone()).collect());
+    };
+    if token == current {
+        return Some(Vec::new());
+    }
+    if token.starts_with(SYNC_PREFIX) {
+        return None;
+    }
+    let legacy = legacy?;
+    // The previous server's tokens end in "/<counter>".
+    let known: u64 = token.rsplit('/').next()?.parse().ok()?;
+    let unchanged = list.len() == legacy.items.len() && list.iter().all(|i| i.imported);
+    if !unchanged || known > legacy.sync_token || known < legacy.floor {
+        return None;
+    }
+    let mut names: Vec<String> = legacy
+        .changes
+        .iter()
+        .filter(|(at, _)| *at >= known)
+        .map(|(_, name)| name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    Some(names)
+}
+
+fn invalid_sync_token() -> Response {
+    dav_response(
+        StatusCode::FORBIDDEN,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:error xmlns:d=\"DAV:\"><d:valid-sync-token/></d:error>\n".to_owned(),
+    )
 }
 
 fn xml_escape(value: &str) -> String {
@@ -432,17 +570,22 @@ fn write_shares(
     collection: &str,
     list: &[Share],
 ) -> std::io::Result<()> {
-    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = root.join(owner).join(kind.dir()).join(collection);
+    let bytes = serde_json::to_vec(list).map_err(|_| std::io::ErrorKind::InvalidData)?;
+    write_atomic(&dir, ".shares.json", &bytes)
+}
+
+/// Replace `dir/name` atomically (the directory must exist).
+fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !dir.is_dir() {
         return Err(std::io::ErrorKind::NotFound.into());
     }
-    let bytes = serde_json::to_vec(list).map_err(|_| std::io::ErrorKind::InvalidData)?;
     // Unique per writer, so two processes never share (and tear) one temp file.
     let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = dir.join(format!(".shares.json.{}.{seq}.tmp", std::process::id()));
-    let written = std::fs::write(&temp, bytes)
-        .and_then(|()| std::fs::rename(&temp, dir.join(".shares.json")));
+    let temp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let written =
+        std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, dir.join(name)));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -506,9 +649,12 @@ struct Item {
     name: String,
     etag: String,
     bytes: Vec<u8>,
+    /// Unchanged since the legacy import (serves the legacy ETag).
+    imported: bool,
 }
 
 fn items(dir: &Path, kind: Kind) -> Vec<Item> {
+    let legacy = read_legacy_state(dir);
     let mut items: Vec<Item> = std::fs::read_dir(dir)
         .map(|read| {
             read.filter_map(|entry| entry.ok())
@@ -523,10 +669,12 @@ fn items(dir: &Path, kind: Kind) -> Vec<Item> {
                 .take(MAX_ITEMS)
                 .filter_map(|(name, path)| {
                     let bytes = std::fs::read(path).ok()?;
+                    let (etag, imported) = served_etag(legacy.as_ref(), &name, &bytes);
                     Some(Item {
                         name,
-                        etag: etag_of(&bytes),
+                        etag,
                         bytes,
+                        imported,
                     })
                 })
                 .collect()
@@ -563,7 +711,7 @@ fn collection_props(kind: Kind, href_name: &str, items: &[Item], write: bool) ->
     };
     format!(
         "{resource}<d:displayname>{}</d:displayname><cs:getctag>{tag}</cs:getctag>\
-<d:sync-token>http://rmail/sync/{tag}</d:sync-token>{privileges}",
+<d:sync-token>{SYNC_PREFIX}{tag}</d:sync-token>{privileges}",
         xml_escape(href_name)
     )
 }
@@ -758,7 +906,14 @@ fn dispatch(
                 crate::dav::DavReportQuery::AddressbookQuery(q) => {
                     (matching(&|vcf| q.matches(vcf)), true, false)
                 }
-                crate::dav::DavReportQuery::SyncCollection(_) => (all(), false, true),
+                crate::dav::DavReportQuery::SyncCollection(q) => {
+                    let current = format!("{SYNC_PREFIX}{}", ctag(&list));
+                    let legacy = read_legacy_state(&dir);
+                    match sync_changes(q.sync_token.as_deref(), &current, legacy.as_ref(), &list) {
+                        Some(names) => (names, false, true),
+                        None => return invalid_sync_token(),
+                    }
+                }
             };
             let mut responses: Vec<String> = Vec::new();
             for name in wanted {
@@ -776,7 +931,7 @@ fn dispatch(
                 let body = format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:multistatus xmlns:d=\"DAV:\" \
 xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:card=\"urn:ietf:params:xml:ns:carddav\" \
-xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>http://rmail/sync/{}</d:sync-token>\n</d:multistatus>\n",
+xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:sync-token>\n</d:multistatus>\n",
                     responses.concat(),
                     ctag(&list)
                 );
@@ -789,9 +944,10 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>http://rmail/sync/{
             if access(state, user, owner, *kind, name).is_none() {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            match std::fs::read(state.collection_dir(owner, *kind, name).join(item)) {
+            let dir = state.collection_dir(owner, *kind, name);
+            match std::fs::read(dir.join(item)) {
                 Ok(bytes) => {
-                    let etag = etag_of(&bytes);
+                    let etag = item_etag(&dir, item, &bytes);
                     let mut response = bytes.into_response();
                     let h = response.headers_mut();
                     h.insert(
@@ -828,7 +984,7 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>http://rmail/sync/{
                 return StatusCode::CONFLICT.into_response();
             }
             let path = dir.join(item);
-            let current = std::fs::read(&path).ok().map(|b| etag_of(&b));
+            let current = std::fs::read(&path).ok().map(|b| item_etag(&dir, item, &b));
             let header_value = |name: &str| {
                 headers
                     .get(name)
@@ -857,7 +1013,7 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>http://rmail/sync/{
                 StatusCode::CREATED
             }
             .into_response();
-            if let Ok(value) = HeaderValue::from_str(&etag_of(body)) {
+            if let Ok(value) = HeaderValue::from_str(&item_etag(&dir, item, body)) {
                 response.headers_mut().insert(header::ETAG, value);
             }
             response
@@ -866,9 +1022,10 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>http://rmail/sync/{
             if access(state, user, owner, *kind, name) != Some(true) {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            let path = state.collection_dir(owner, *kind, name).join(item);
+            let dir = state.collection_dir(owner, *kind, name);
+            let path = dir.join(item);
             if let Some(expected) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
-                let current = std::fs::read(&path).ok().map(|b| etag_of(&b));
+                let current = std::fs::read(&path).ok().map(|b| item_etag(&dir, item, &b));
                 if current.as_deref() != Some(expected.trim()) {
                     return StatusCode::PRECONDITION_FAILED.into_response();
                 }
@@ -1053,5 +1210,165 @@ mod tests {
             .status(),
             StatusCode::NO_CONTENT
         );
+    }
+
+    fn body_text(response: Response) -> String {
+        let bytes = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn imported_collections_keep_legacy_etags_and_sync_token() {
+        let legacy = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(legacy.path().join("dav.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE addressbooks (id INTEGER PRIMARY KEY, principaluri TEXT, uri TEXT, synctoken INTEGER);
+             CREATE TABLE cards (id INTEGER PRIMARY KEY, addressbookid INTEGER, carddata BLOB, uri TEXT, etag TEXT);
+             CREATE TABLE calendars (id INTEGER PRIMARY KEY, synctoken INTEGER);
+             CREATE TABLE calendarinstances (id INTEGER PRIMARY KEY, calendarid INTEGER, principaluri TEXT, access INTEGER, uri TEXT);
+             CREATE TABLE calendarobjects (id INTEGER PRIMARY KEY, calendardata BLOB, uri TEXT, calendarid INTEGER, etag TEXT);
+             CREATE TABLE calendarchanges (id INTEGER PRIMARY KEY, uri TEXT, synctoken INTEGER, calendarid INTEGER, operation INTEGER);
+             INSERT INTO calendars VALUES (7, 5);
+             INSERT INTO calendarinstances VALUES (1, 7, 'principals/ann@x.test', 1, 'work');
+             INSERT INTO calendarobjects VALUES (1, CAST('BEGIN:VCALENDAR\r\nUID:1\r\nEND:VCALENDAR\r\n' AS BLOB), 'e1.ics', 7, 'abc123');
+             INSERT INTO calendarobjects VALUES (2, CAST('BEGIN:VCALENDAR\r\nUID:2\r\nEND:VCALENDAR\r\n' AS BLOB), 'e2.ics', 7, 'def456');
+             INSERT INTO calendarchanges VALUES (1, 'e1.ics', 3, 7, 2);
+             INSERT INTO calendarchanges VALUES (2, 'gone.ics', 4, 7, 3);",
+        )
+        .unwrap();
+        drop(db);
+        crate::legacy_import::import(
+            legacy.path(),
+            root.path(),
+            &root.path().join("sieve"),
+            &root.path().join("quarantine"),
+        )
+        .unwrap();
+        let state = state(root.path());
+        let user = "ann@x.test";
+        let none = HeaderMap::new();
+        let item = Target::Item(Kind::Calendar, user.into(), "work".into(), "e1.ics".into());
+        let collection = Target::Collection(Kind::Calendar, user.into(), "work".into());
+        let report = Method::from_bytes(b"REPORT").unwrap();
+        let sync = |token: &str| {
+            let body = format!(
+                "<?xml version=\"1.0\"?><d:sync-collection xmlns:d=\"DAV:\"><d:sync-token>{token}</d:sync-token>\
+<d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>"
+            );
+            dispatch(
+                &state,
+                user,
+                &report,
+                &collection,
+                &none,
+                &Bytes::from(body),
+            )
+        };
+
+        // The legacy ETag is served for unchanged items.
+        let got = dispatch(&state, user, &Method::GET, &item, &none, &Bytes::new());
+        assert_eq!(got.headers()[header::ETAG], "\"abc123\"");
+        let mut depth = HeaderMap::new();
+        depth.insert("depth", HeaderValue::from_static("1"));
+        let listing = body_text(dispatch(
+            &state,
+            user,
+            &Method::from_bytes(b"PROPFIND").unwrap(),
+            &collection,
+            &depth,
+            &Bytes::new(),
+        ));
+        assert!(listing.contains("&quot;def456&quot;"), "{listing}");
+
+        // The client's last legacy token: nothing to fetch, only a new token.
+        let current = body_text(sync("http://old.example/ns/sync/5"));
+        assert!(!current.contains("<d:response>"), "{current}");
+        assert!(current.contains(SYNC_PREFIX), "{current}");
+        // An older legacy token gets only the logged changes.
+        let older = body_text(sync("http://old.example/ns/sync/4"));
+        assert!(
+            older.contains("gone.ics</d:href><d:status>HTTP/1.1 404"),
+            "{older}"
+        );
+        assert!(
+            !older.contains("e1.ics") && !older.contains("e2.ics"),
+            "{older}"
+        );
+        assert!(body_text(sync("http://old.example/ns/sync/3")).contains("e1.ics"));
+        // rmail's current token is incremental too; unknown tokens are refused.
+        let token = format!(
+            "{SYNC_PREFIX}{}",
+            ctag(&items(
+                &state.collection_dir(user, Kind::Calendar, "work"),
+                Kind::Calendar
+            ))
+        );
+        assert!(!body_text(sync(&token)).contains("<d:response>"));
+        assert_eq!(sync("http://rmail/sync/0").status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            sync("http://old.example/ns/sync/6").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // A change in rmail switches that item to rmail's ETag.
+        let changed =
+            Bytes::from_static(b"BEGIN:VCALENDAR\r\nUID:1\r\nSUMMARY:new\r\nEND:VCALENDAR\r\n");
+        let mut if_match = HeaderMap::new();
+        if_match.insert("if-match", HeaderValue::from_static("\"abc123\""));
+        let put = dispatch(&state, user, &Method::PUT, &item, &if_match, &changed);
+        assert_eq!(put.status(), StatusCode::NO_CONTENT);
+        assert_eq!(put.headers()[header::ETAG], etag_of(&changed).as_str());
+        let got = dispatch(&state, user, &Method::GET, &item, &none, &Bytes::new());
+        assert_eq!(got.headers()[header::ETAG], etag_of(&changed).as_str());
+        // The legacy token no longer describes the collection.
+        assert_eq!(
+            sync("http://old.example/ns/sync/5").status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn old_client_urls_redirect_to_dav() {
+        let cases = [
+            ("GET", "/dav.php", 301, "/dav/"),
+            (
+                "GET",
+                "/dav.php/principals/ann@x.test/",
+                301,
+                "/dav/principals/ann@x.test/",
+            ),
+            (
+                "PROPFIND",
+                "/dav.php/calendars/ann@x.test/work/",
+                308,
+                "/dav/calendars/ann@x.test/work/",
+            ),
+            (
+                "PUT",
+                "/dav.php/addressbooks/ann@x.test/default/b.vcf?x=1",
+                308,
+                "/dav/addressbooks/ann@x.test/default/b.vcf?x=1",
+            ),
+        ];
+        for (method, uri, status, location) in cases {
+            let response = legacy_redirect(
+                Method::from_bytes(method.as_bytes()).unwrap(),
+                axum::http::Uri::from_static(uri),
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status, "{uri}");
+            assert_eq!(response.headers()[header::LOCATION], location, "{uri}");
+        }
+        let other = legacy_redirect(
+            Method::GET,
+            axum::http::Uri::from_static("/dav.php/other/x"),
+        )
+        .await;
+        assert_eq!(other.status(), StatusCode::NOT_FOUND);
     }
 }
