@@ -53,7 +53,9 @@ All base images are pinned by digest.
 - **Listeners** are enabled per environment variable (`SMTP_BIND`,
   `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`, `POP3_BIND`,
   `POP3S_BIND`, `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
-  and checked for address collisions at start-up.
+  and checked for address collisions at start-up. For authenticated senders the
+  `Received` header leaves out the client's name and IP
+  (`SUBMISSION_HIDE_CLIENT_IP=false` keeps them).
 - **HTTP** serves webmail (`/web/`), the admin center and its API (`/adm/`,
   `/api/`), CalDAV/CardDAV (`/dav/`, `/.well-known/caldav|carddav`),
   ActiveSync (`/Microsoft-Server-ActiveSync`) and autodiscover/autoconfig.
