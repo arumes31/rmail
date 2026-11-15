@@ -194,8 +194,9 @@ dependency/            Dependency inventory and CVE audit
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
-  API, syslog, log retention, heartbeat pings, message trace, login audit,
-  backup/restore and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
+  API, syslog, log retention, heartbeat pings, message trace (subjects can be
+  left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
+  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
 
 ## Development workflow
 

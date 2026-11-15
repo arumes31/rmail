@@ -102,13 +102,23 @@ impl Event {
 pub struct Tracer {
     tx: mpsc::Sender<Event>,
     dropped: Arc<AtomicU64>,
+    log_subjects: bool,
 }
 
 impl Tracer {
-    pub fn record(&self, event: Event) {
+    pub fn record(&self, mut event: Event) {
+        if !self.log_subjects {
+            event.subject.clear();
+        }
         if self.tx.try_send(event).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Store events without the message subject (privacy setting).
+    pub fn without_subjects(mut self) -> Self {
+        self.log_subjects = false;
+        self
     }
 }
 
@@ -132,6 +142,7 @@ pub fn channel(pool: PgPool) -> (Tracer, Writer) {
         Tracer {
             tx,
             dropped: dropped.clone(),
+            log_subjects: true,
         },
         Writer { pool, rx, dropped },
     )
@@ -378,6 +389,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subjects_are_dropped_when_the_privacy_setting_is_on() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let tracer = Tracer {
+            tx,
+            dropped: Arc::new(AtomicU64::new(0)),
+            log_subjects: true,
+        };
+        let event = || {
+            Event::about(
+                Direction::Inbound,
+                "delivered",
+                None,
+                &[],
+                b"Subject: private\r\n\r\nx\r\n",
+                "",
+            )
+        };
+        tracer.record(event());
+        assert_eq!(rx.try_recv().unwrap().subject, "private");
+        tracer.without_subjects().record(event());
+        let stored = rx.try_recv().unwrap();
+        assert_eq!(stored.subject, "");
+        assert_eq!(stored.event, "delivered");
+    }
+
+    #[test]
     fn events_take_metadata_only_and_are_bounded() {
         let message =
             b"Subject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?=\r\nMessage-ID: <a@b>\r\n\r\nsecret body\r\n";
@@ -402,6 +439,7 @@ mod tests {
         let tracer = Tracer {
             tx,
             dropped: Arc::new(AtomicU64::new(0)),
+            log_subjects: true,
         };
         let event = Event::about(Direction::Outbound, "sent", None, &[], b"\r\n", "");
         tracer.record(event.clone());
