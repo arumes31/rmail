@@ -55,6 +55,8 @@ pub struct AdminRecord {
     pub password_hash: String,
     pub disabled: bool,
     pub role: Role,
+    /// The domains a [`Role::Domain`] account manages (empty otherwise).
+    pub domains: Vec<String>,
 }
 
 impl std::fmt::Debug for AdminRecord {
@@ -99,12 +101,16 @@ pub struct AdminIdentity {
     pub id: i64,
     pub username: String,
     pub role: Role,
+    pub domains: Vec<String>,
     fingerprint: [u8; 32],
 }
 
+/// Ordered by reach: a `minimum` of `Admin` refuses viewers and domain admins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Viewer,
+    /// Manages mailboxes and aliases of its domains only (see [`crate::admin_scope`]).
+    Domain,
     Admin,
 }
 
@@ -112,16 +118,17 @@ impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Viewer => "viewer",
+            Self::Domain => "domain",
             Self::Admin => "admin",
         }
     }
 
     /// A stored role; anything unknown is the least privilege.
     pub fn from_stored(value: &str) -> Self {
-        if value == "admin" {
-            Self::Admin
-        } else {
-            Self::Viewer
+        match value {
+            "admin" => Self::Admin,
+            "domain" => Self::Domain,
+            _ => Self::Viewer,
         }
     }
 }
@@ -403,6 +410,33 @@ impl SessionStore {
             .map(|user| user.username.clone())
     }
 
+    /// Username and role of any live account session (for audit entries).
+    pub fn session_account(&self, headers: &HeaderMap, now_ms: u64) -> Option<(String, Role)> {
+        let role = self.authorize(headers, Role::Viewer, now_ms).ok()?;
+        let key = hash(bearer(headers)?);
+        let state = self.state.lock().ok()?;
+        let user = state.sessions.get(&key)?.user.as_ref()?;
+        Some((user.username.clone(), role))
+    }
+
+    /// The domains of a live domain-admin session; `None` for any other
+    /// bearer (admin, viewer, machine token, unknown or expired).
+    pub fn domain_scope(&self, headers: &HeaderMap, now_ms: u64) -> Option<Vec<String>> {
+        self.token_domains(bearer(headers)?, now_ms)
+    }
+
+    fn token_domains(&self, token: &str, now_ms: u64) -> Option<Vec<String>> {
+        let state = self.state.lock().ok()?;
+        let session = state.sessions.get(&hash(token))?;
+        (session.role == Role::Domain && session.live(now_ms)).then(|| {
+            session
+                .user
+                .as_ref()
+                .map(|user| user.domains.clone())
+                .unwrap_or_default()
+        })
+    }
+
     /// Authorize and look the session's account up again right now. Returns
     /// the role and username; a deleted, disabled or re-keyed account drops
     /// the session. A lookup error keeps it (it still expires at its TTL).
@@ -563,6 +597,7 @@ pub async fn verify_admin(
         id: record.id,
         username: username.to_owned(),
         role: record.role,
+        domains: record.domains.clone(),
         fingerprint: fingerprint(&record.password_hash),
     }))
 }
@@ -570,11 +605,13 @@ pub async fn verify_admin(
 /// `None` when the lookup failed; otherwise whether `user` is unchanged.
 async fn still_valid(lookup: &dyn AdminUserLookup, user: &AdminIdentity) -> Option<bool> {
     match lookup.lookup(&user.username).await {
-        // A changed role ends the session too: a demoted admin signs in again.
+        // A changed role or domain list ends the session too: a demoted
+        // admin signs in again.
         Ok(Some(record)) => Some(
             !record.disabled
                 && record.id == user.id
                 && record.role == user.role
+                && record.domains == user.domains
                 && fingerprint(&record.password_hash) == user.fingerprint,
         ),
         Ok(None) => Some(false),
@@ -627,6 +664,8 @@ impl SessionAuthorizer {
             Ok(Role::Admin) => true,
             // Read-only: only where the API layer marked the request as a read.
             Ok(Role::Viewer) => self.minimum == Role::Viewer || read_only_request(headers),
+            // Only where the API layer allowlisted the route for domain admins.
+            Ok(Role::Domain) => headers.contains_key(crate::admin_scope::DOMAIN_MARKER),
             Err(_) => false,
         }
     }
@@ -686,6 +725,7 @@ async fn login(
         .await
     {
         Ok((token, role, expires_at)) => Json(json!({
+            "domains": state.store.token_domains(&token, now).unwrap_or_default(),
             "token": token,
             "role": role.as_str(),
             "username": normalize_username(&request.username),
@@ -702,9 +742,12 @@ async fn whoami(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -
         .recheck(state.lookup.as_ref(), &headers, unix_ms())
         .await
     {
-        Ok((role, username)) => {
-            Json(json!({"role": role.as_str(), "username": username})).into_response()
-        }
+        Ok((role, username)) => Json(json!({
+            "role": role.as_str(),
+            "username": username,
+            "domains": state.store.domain_scope(&headers, unix_ms()).unwrap_or_default(),
+        }))
+        .into_response(),
         Err(error) => error_response(error),
     }
 }
@@ -1032,9 +1075,66 @@ mod tests {
                     password_hash,
                     disabled,
                     role: Role::Admin,
+                    domains: Vec::new(),
                 },
             );
         }
+    }
+
+    #[tokio::test]
+    async fn domain_sessions_need_the_marker_and_end_when_domains_change() {
+        let (store, lookup) = store(SessionLimits::default());
+        {
+            let mut users = lookup.users.lock().unwrap();
+            let record = users.get_mut(ADMIN).unwrap();
+            record.role = Role::Domain;
+            record.domains = vec!["example.test".into()];
+        }
+        let (token, role, _) = store
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(role, Role::Domain);
+        let headers = bearer_headers(&token);
+        assert_eq!(
+            store.domain_scope(&headers, 1),
+            Some(vec!["example.test".to_owned()])
+        );
+        // Never an admin session: cannot manage admins or tokens.
+        assert_eq!(store.session_admin(&headers, 1), None);
+        let authorizer = SessionAuthorizer::new(store.clone(), Role::Admin);
+        assert!(!authorizer.authorize_at(&headers, 1));
+        let mut read = headers.clone();
+        read.insert(READ_ONLY_MARKER, "1".parse().unwrap());
+        assert!(
+            !authorizer.authorize_at(&read, 1),
+            "reads need the scope too"
+        );
+        let mut scoped = headers.clone();
+        scoped.insert(
+            crate::admin_scope::DOMAIN_MARKER,
+            "example.test".parse().unwrap(),
+        );
+        assert!(authorizer.authorize_at(&scoped, 1));
+        // Another account's admin session has no domain scope.
+        lookup.put("root", 2, PASSWORD, false);
+        let (admin, _, _) = store
+            .login(lookup.as_ref(), "root", PASSWORD, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(store.domain_scope(&bearer_headers(&admin), 1), None);
+        // A changed domain list ends the open session.
+        lookup.users.lock().unwrap().get_mut(ADMIN).unwrap().domains =
+            vec!["example.test".into(), "other.test".into()];
+        assert_eq!(
+            store
+                .recheck(lookup.as_ref(), &headers, 2)
+                .await
+                .unwrap_err(),
+            SessionError::Unauthorized
+        );
+        assert_eq!(Role::from_stored("domain"), Role::Domain);
+        assert_eq!(Role::Domain.as_str(), "domain");
     }
 
     impl AdminUserLookup for Fake {

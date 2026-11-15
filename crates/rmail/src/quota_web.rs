@@ -29,6 +29,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::admin_scope::{address_allowed, domain_allowed, domain_scope, outside};
 use crate::quota_cli::refresh_state;
 use crate::quota_report::{QuotaConfig, QuotaReport};
 use crate::quota_store::{QuotaStore, QuotaStoreError};
@@ -135,11 +136,30 @@ async fn get_quota(State(state): State<Arc<QuotaWebState>>, headers: HeaderMap) 
         Ok(config) => config,
         Err(error) => return error_response(error),
     };
-    let state_report = match state.store.load_state() {
+    let mut state_report = match state.store.load_state() {
         Ok(report) => Some(report),
         Err(QuotaStoreError::Missing) => None,
         Err(error) => return error_response(error.into()),
     };
+    // A domain admin sees only its domains (and no server-wide total).
+    let mut config = config;
+    if let Some(scope) = domain_scope(&headers) {
+        config
+            .users
+            .retain(|(address, _)| address_allowed(&scope, address));
+        config
+            .domains
+            .retain(|(domain, _)| domain_allowed(&scope, domain));
+        if let Some(report) = state_report.as_mut() {
+            report
+                .users
+                .retain(|user| address_allowed(&scope, &user.address));
+            report
+                .domains
+                .retain(|domain| domain_allowed(&scope, &domain.domain));
+            report.total_bytes = report.users.iter().map(|user| user.used_bytes).sum();
+        }
+    }
     Json(json!({
         "warn_percent": config.warn_percent,
         "users": config.users.iter().map(|(address, limit)| json!({
@@ -183,6 +203,11 @@ async fn set_user(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
+    if let Some(scope) = domain_scope(&headers)
+        && !address_allowed(&scope, &body.address)
+    {
+        return outside();
+    }
     let _edit = state.edit.lock().await;
     let mut config = match load_or_default(&state.store) {
         Ok(config) => config,
@@ -208,6 +233,11 @@ async fn remove_user(
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
+    }
+    if let Some(scope) = domain_scope(&headers)
+        && !address_allowed(&scope, &address)
+    {
+        return outside();
     }
     let _edit = state.edit.lock().await;
     let mut config = match load_or_default(&state.store) {

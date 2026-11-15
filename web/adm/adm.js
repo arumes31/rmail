@@ -5,7 +5,19 @@
   // API; the bearer token lives only in this closure (never in web storage).
   const API = "/api/v1/admin";
 
-  const session = { token: "", role: "", label: "" };
+  const session = { token: "", role: "", label: "", domains: [] };
+
+  // Pages a domain admin can use; the server refuses everything else anyway.
+  const DOMAIN_PAGES = new Set([
+    "recipients/mailboxes",
+    "recipients/groups",
+    "mailflow/accepteddomains",
+    "mailflow/messagetrace",
+    "mailflow/deliveryreports",
+    "protection/quarantine",
+    "reporting/mailboxusage",
+  ]);
+  const domainSession = () => session.role === "domain";
 
   const state = {
     route: "dashboard",
@@ -260,9 +272,16 @@
     else window.location.hash = `#/${route}`;
   }
 
+  // The navigation this session may use (domain admins: their pages only).
+  function visibleNav() {
+    if (!domainSession()) return NAV;
+    return NAV.map((item) => ({ ...item, children: (item.children || []).filter(([page]) => DOMAIN_PAGES.has(page)) })).filter((item) => item.children.length);
+  }
+
   function primaryForRoute(route) {
     const first = route.split("/")[0];
-    return NAV.find((item) => item.id === first) || NAV[0];
+    const nav = visibleNav();
+    return nav.find((item) => item.id === first) || nav[0];
   }
 
   function pageTitle(route) {
@@ -277,7 +296,7 @@
     const primary = primaryForRoute(state.route);
     const nav = el("adm-prinav");
     nav.textContent = "";
-    for (const item of NAV) {
+    for (const item of visibleNav()) {
       const control = button("", "adm-prinav__item", () => {
         state.search = "";
         navigate(item.page || item.children[0][0]);
@@ -2192,12 +2211,72 @@
     main.appendChild(view.element);
   }
 
+  function roleText(role, domains) {
+    if (role === "viewer") return "viewer (read-only)";
+    if (role === "domain") return `domain admin: ${(domains || []).join(", ")}`;
+    return "admin";
+  }
+
+  // Role select plus, for domain admins, a multi-select of the accepted domains.
+  async function roleFields(wrapper, current) {
+    const role = document.createElement("select");
+    role.className = "mt-select";
+    for (const [value, label] of [["admin", "Admin: can change everything"], ["viewer", "Viewer: read-only"], ["domain", "Domain admin: mailboxes and aliases of chosen domains"]]) {
+      const option = node("option", "", label);
+      option.value = value;
+      option.selected = value === (current?.role || "admin");
+      role.appendChild(option);
+    }
+    field(wrapper, "Role", role, "Viewers can open every page but change nothing. Domain admins see and manage only their domains.");
+    const domains = document.createElement("select");
+    domains.className = "mt-select";
+    domains.multiple = true;
+    domains.size = 6;
+    const names = ((await api("/domains").catch(() => ({ domains: [] }))).domains || []).map((d) => d.name);
+    for (const name of new Set([...names, ...(current?.domains || [])])) {
+      const option = node("option", "", name);
+      option.value = name;
+      option.selected = (current?.domains || []).includes(name);
+      domains.appendChild(option);
+    }
+    const box = node("div");
+    field(box, "Domains", domains, "Hold Ctrl (or Cmd) to choose several.");
+    wrapper.appendChild(box);
+    const sync = () => (box.hidden = role.value !== "domain");
+    role.addEventListener("change", sync);
+    sync();
+    return () => {
+      const body = { role: role.value };
+      if (role.value === "domain") body.domains = [...domains.selectedOptions].map((option) => option.value);
+      return body;
+    };
+  }
+
+  function roleDialog(row, save) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    roleFields(wrapper, row.admin).then((read) => {
+      showDialog({
+        title: `Change role of ${row.id}`,
+        body: wrapper,
+        confirmLabel: "Change",
+        onConfirm: async () => {
+          const body = read();
+          if (body.role === "domain" && !body.domains.length) {
+            toast("Choose at least one domain.", "warning");
+            return false;
+          }
+          return save({ username: row.id, ...body }, `${row.id} is now ${roleText(body.role, body.domains)}. Open sessions end.`);
+        },
+      });
+    }, handleError);
+  }
+
   async function loadAdmins(main) {
     const data = await api("/admins");
     const rows = (data.admins || []).map((admin) => ({
       id: admin.username,
       name: admin.username,
-      role: admin.role === "viewer" ? "viewer (read-only)" : "admin",
+      role: roleText(admin.role, admin.domains),
       state: admin.disabled ? "disabled" : "active",
       created: admin.created_at,
       lastLogin: admin.last_login_at || "never",
@@ -2225,13 +2304,7 @@
           {
             label: "Change role",
             icon: "Org",
-            run: need((row) => {
-              const next = row.admin.role === "viewer" ? "admin" : "viewer";
-              const what = next === "viewer" ? "can then only view the admin center" : "can then change everything";
-              showConfirm("Change role?", `${row.id} ${what}. Open sessions end and sign in again.`, "Change", () =>
-                save({ username: row.id, role: next }, `${row.id} is now ${next}.`)
-              );
-            }),
+            run: need((row) => roleDialog(row, save)),
           },
           {
             label: "Enable / disable",
@@ -2274,6 +2347,7 @@
         detailHead(pane, row.name, "admin account", row.state);
         detailSection(pane, "account", [
           ["Role", row.role],
+          ["Domains", (row.admin.domains || []).join(", ") || "all"],
           ["Created", row.created],
           ["Last sign-in", row.lastLogin],
         ]);
@@ -2288,14 +2362,8 @@
     username.readOnly = Boolean(row);
     const password = field(wrapper, row ? "New password" : "Password", input("password", ""), "At least 12 characters.");
     password.autocomplete = "new-password";
-    const role = document.createElement("select");
-    role.className = "mt-select";
-    for (const [value, label] of [["admin", "Admin: can change everything"], ["viewer", "Viewer: read-only"]]) {
-      const option = node("option", "", label);
-      option.value = value;
-      role.appendChild(option);
-    }
-    if (!row) field(wrapper, "Role", role, "Viewers can open every page but change nothing.");
+    let readRole = null;
+    if (!row) roleFields(wrapper, null).then((read) => (readRole = read), handleError);
     showDialog({
       title: row ? `Reset password for ${row.id}` : "New admin account",
       body: wrapper,
@@ -2306,7 +2374,11 @@
           return false;
         }
         const body = { username: username.value.trim(), password: password.value };
-        if (!row) body.role = role.value;
+        if (!row && readRole) Object.assign(body, readRole());
+        if (body.role === "domain" && !body.domains.length) {
+          toast("Choose at least one domain.", "warning");
+          return false;
+        }
         const ok = await save(body, row ? "Password changed." : "Admin created.");
         password.value = "";
         return ok;
@@ -2469,7 +2541,8 @@
     password.autocomplete = "new-password";
     const forward = field(wrapper, "Forward to", input("text", box.redirect_to || ""), "Comma-separated addresses; leave empty for no forwarding.");
     const forwardOnly = checkbox(wrapper, "Forward only (no mailbox storage)", Boolean(box.redirect_only));
-    const domainAdmin = checkbox(wrapper, "Domain administrator", Boolean(box.domain_admin));
+    // Domain admins cannot hand out this flag; the server refuses it from them.
+    const domainAdmin = domainSession() ? null : checkbox(wrapper, "Domain administrator", Boolean(box.domain_admin));
     const disabled = checkbox(wrapper, "Disabled (no sign-in, no mail)", Boolean(box.disabled));
     showDialog({
       title: row ? `Edit ${row.address}` : "New mailbox",
@@ -2486,8 +2559,8 @@
           disabled: disabled.checked,
           redirect_to: forward.value.trim(),
           redirect_only: forwardOnly.checked,
-          domain_admin: domainAdmin.checked,
         };
+        if (domainAdmin) body.domain_admin = domainAdmin.checked;
         if (password.value) body.password = password.value;
         try {
           await api("/mailboxes", "POST", body);
@@ -3619,6 +3692,10 @@
   async function render() {
     stopLive();
     if (!session.token) return;
+    if (domainSession() && !DOMAIN_PAGES.has(state.route)) {
+      state.route = "recipients/mailboxes";
+      window.history.replaceState(null, "", `#/${state.route}`);
+    }
     const seq = ++renderSeq;
     renderNavigation();
     const title = pageTitle(state.route);
@@ -3756,6 +3833,7 @@
     session.token = "";
     session.role = "";
     session.label = "";
+    session.domains = [];
     el("adm-dialog-host").textContent = "";
     document.getElementById("adm-flyout")?.remove();
     el("adm-main").textContent = "";
@@ -3770,7 +3848,7 @@
     session.label = label;
     el("adm-login").hidden = true;
     renderChrome();
-    refreshAlerts();
+    if (!domainSession()) refreshAlerts();
     render();
   }
 
@@ -3792,6 +3870,7 @@
       const result = await api("/session", "POST", { username, password, code });
       session.token = result.token;
       session.role = result.role || "";
+      session.domains = result.domains || [];
       el("adm-login-password").value = "";
       el("adm-login-code").value = "";
       codeBox.hidden = true;
@@ -3847,7 +3926,7 @@
         ]);
       } else if (action === "me") {
         openFlyout(target, [
-          { label: session.role ? `Role: ${session.role}` : "Signed in", icon: "Contact" },
+          { label: session.role ? `Role: ${roleText(session.role, session.domains)}` : "Signed in", icon: "Contact" },
           { label: "Two-factor sign-in", icon: "Permissions", action: twoFactorDialog },
           { separator: true },
           { label: "Sign out", icon: "SignOut", action: signOut },

@@ -312,6 +312,146 @@ async fn admin_users_postgres_contract() {
         .login(&lookup, "second-admin", b"second admin password", 0, None)
         .await
         .expect("new admin can sign in");
+
+    // Domain admins (migration 43): role + validated domain list.
+    let (status, _) = api(
+        &router,
+        &token,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"dom-admin","password":"domain admin password","role":"domain","domains":["Own.test","b.example"]}"#),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (_, list) = api(&router, &token, "GET", "/api/v1/admin/admins", None).await;
+    let entry = list["admins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["username"] == "dom-admin")
+        .unwrap()
+        .clone();
+    assert_eq!(entry["role"], "domain");
+    assert_eq!(
+        entry["domains"],
+        serde_json::json!(["own.test", "b.example"])
+    );
+    for body in [
+        r#"{"username":"dom-admin","role":"domain","domains":[]}"#,
+        r#"{"username":"dom-admin","role":"domain"}"#,
+        r#"{"username":"dom-admin","role":"admin","domains":["own.test"]}"#,
+        r#"{"username":"dom-admin","role":"domain","domains":["bad domain"]}"#,
+        r#"{"username":"dom-admin","domains":["own.test"]}"#,
+    ] {
+        let (status, _) = api(&router, &token, "POST", "/api/v1/admin/admins", Some(body)).await;
+        assert_eq!(status, 400, "{body}");
+    }
+    let domain_store = SessionStore::new(SessionLimits::default()).unwrap();
+    let (domain_token, role, _) = domain_store
+        .login(&lookup, "dom-admin", b"domain admin password", 0, None)
+        .await
+        .expect("domain admin signs in");
+    assert_eq!(role, Role::Domain);
+    let domain_headers = {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {domain_token}").parse().unwrap(),
+        );
+        headers
+    };
+    assert_eq!(
+        domain_store.domain_scope(&domain_headers, 1),
+        Some(vec!["own.test".to_owned(), "b.example".to_owned()])
+    );
+    assert_eq!(domain_store.session_admin(&domain_headers, 1), None);
+    // A changed domain list ends the open session.
+    let (status, _) = api(
+        &router,
+        &token,
+        "POST",
+        "/api/v1/admin/admins",
+        Some(r#"{"username":"dom-admin","role":"domain","domains":["own.test"]}"#),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        domain_store
+            .recheck(&lookup, &domain_headers, 2)
+            .await
+            .unwrap_err(),
+        SessionError::Unauthorized
+    );
+    // The SQL functions validate on their own, for the app role only.
+    {
+        let mut app_conn = connect("RMAIL_TEST_APP_URL").await;
+        for (role, domains) in [
+            ("domain", "{}"),
+            ("admin", "{own.test}"),
+            ("domain", "{Own.test}"),
+            ("domain", "{own.test,own.test}"),
+            ("domain", "{own.test,NULL}"),
+            ("domain", "{nodot}"),
+            ("owner", "{}"),
+        ] {
+            let error = sqlx::query("SELECT rmail.admin_users_set_role('dom-admin',$1,$2::text[])")
+                .bind(role)
+                .bind(domains)
+                .execute(&mut app_conn)
+                .await
+                .unwrap_err();
+            assert_eq!(code(error), "22023", "{role} {domains}");
+        }
+        // The two-argument form still sets admin/viewer and clears the domains.
+        let found: bool =
+            sqlx::query_scalar("SELECT rmail.admin_users_set_role('dom-admin','viewer')")
+                .fetch_one(&mut app_conn)
+                .await
+                .unwrap();
+        assert!(found);
+        let (role, domains): (String, Vec<String>) = sqlx::query_as(
+            "SELECT role, domains FROM rmail.admin_users_list() WHERE username='dom-admin'",
+        )
+        .fetch_one(&mut app_conn)
+        .await
+        .unwrap();
+        assert_eq!((role.as_str(), domains.len()), ("viewer", 0));
+        let lookup_row: (String, Vec<String>) =
+            sqlx::query_as("SELECT role, domains FROM rmail.admin_user_lookup('dom-admin')")
+                .fetch_one(&mut app_conn)
+                .await
+                .unwrap();
+        assert_eq!(lookup_row, ("viewer".to_owned(), Vec::new()));
+        let error = sqlx::query("SELECT rmail.admin_users_set_role('dom-admin','viewer')")
+            .execute(&mut dovecot)
+            .await
+            .unwrap_err();
+        assert_eq!(code(error), "42501");
+    }
+    // The table CHECK holds for the owner too.
+    for statement in [
+        "UPDATE rmail.admin_users SET role='admin', domains='{own.test}' WHERE username='dom-admin'",
+        "UPDATE rmail.admin_users SET role='domain', domains='{}' WHERE username='dom-admin'",
+        "UPDATE rmail.admin_users SET role='domain', domains='{bad_domain.test}' WHERE username='dom-admin'",
+        "UPDATE rmail.admin_users SET role='root' WHERE username='dom-admin'",
+    ] {
+        let error = sqlx::query(statement)
+            .execute(&mut owner)
+            .await
+            .unwrap_err();
+        assert_eq!(code(error), "23514", "{statement}");
+    }
+    // Leave only the accounts the checks below expect.
+    let (status, _) = api(
+        &router,
+        &token,
+        "DELETE",
+        "/api/v1/admin/admins/dom-admin",
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+
     // Disable everyone but one; the last enabled admin stays.
     for user in [ADMIN, "mbox"] {
         let body = format!(r#"{{"username":"{user}","disabled":true}}"#);
