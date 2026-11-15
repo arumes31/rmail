@@ -36,6 +36,8 @@ pub struct Verdict {
     pub headers: String,
     /// Hold for review instead of delivering.
     pub quarantine: bool,
+    /// The local classifier gave no verdict yet: hold and retry the scan.
+    pub scan_pending: bool,
 }
 
 impl Default for SpamThresholds {
@@ -83,6 +85,7 @@ impl SpamThresholds {
         Ok(Verdict {
             headers,
             quarantine,
+            scan_pending: false,
         })
     }
 }

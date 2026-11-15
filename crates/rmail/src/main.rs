@@ -1,4 +1,3 @@
-mod payload_cli;
 use rmail::tls_server::TlsSource;
 use rmail_config::Config;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -40,7 +39,6 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         (Some("serve"), 1) => serve().await,
-        (Some("reap-payloads"), _) => payload_cli::run(&args).await,
         (Some("quota"), _) => rmail::quota_cli::run(&args).await,
         (Some("admin"), _) => rmail::admin_users::run(&args).await,
         (Some("backup"), _) => rmail::backup_web::run_cli(&args),
@@ -59,7 +57,7 @@ async fn run() -> Result<(), String> {
             println!("rmail {} (development foundation)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: rmail serve | migrate | reap-payloads [max-parents max-chunks max-bytes] | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | healthcheck [target] | --version".into()),
+        _ => Err("usage: rmail serve | migrate | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | healthcheck [target] | --version".into()),
     }
 }
 
@@ -239,9 +237,19 @@ async fn serve() -> Result<(), String> {
     let mail_rules = rmail::mail_rules::MailRules::new(pool.clone());
     // Message trace / delivery reports (30 days in PostgreSQL).
     let (tracer, trace_writer) = rmail::message_trace::channel(pool.clone());
+    let tracer = match std::env::var("MESSAGE_TRACE_SUBJECTS").as_deref() {
+        Err(_) | Ok("true") | Ok("1") => tracer,
+        Ok("false") | Ok("0") => tracer.without_subjects(),
+        Ok(_) => return Err("MESSAGE_TRACE_SUBJECTS must be true or false".into()),
+    };
     // Early talker, HELO, DNSBL, FCrDNS and karma in front of rspamd (MX only).
     let connection_checks =
         rmail::connection_checks::ConnectionChecks::from_lookup(|key| std::env::var(key).ok())?;
+    // Karma survives restarts, so a restart is no way around a deferral.
+    let karma_state = layout.root.join("karma.state");
+    if connection_checks.load_karma(&karma_state).is_err() {
+        eprintln!("karma state could not be read; starting empty");
+    }
     let connections = std::sync::Arc::new(
         rmail::connection_registry::ConnectionRegistry::new(
             rmail::connection_registry::RegistryLimits::default(),
@@ -401,6 +409,11 @@ async fn serve() -> Result<(), String> {
         let (stop, _) = tokio::sync::watch::channel(false);
         let (published, certificates) = tokio::sync::watch::channel(initial.server_config.clone());
         let mut services = tokio::task::JoinSet::new();
+        services.spawn(
+            connection_checks
+                .clone()
+                .persist_karma_loop(karma_state.clone(), stop.subscribe()),
+        );
         if let Some(heartbeat) = config.heartbeat.clone() {
             services.spawn(rmail::heartbeat::run(
                 heartbeat.url,
@@ -1050,36 +1063,6 @@ async fn serve() -> Result<(), String> {
                 }
             });
         }
-        if let Some(raw) = std::env::var_os("PAYLOAD_REAP_INTERVAL_SECS") {
-            let url = std::env::var("MIGRATION_DATABASE_URL").map_err(|_| {
-                "PAYLOAD_REAP_INTERVAL_SECS requires MIGRATION_DATABASE_URL".to_string()
-            })?;
-            let raw = raw
-                .to_str()
-                .ok_or("PAYLOAD_REAP_INTERVAL_SECS must be valid Unicode")?;
-            let secs: u64 = raw
-                .parse()
-                .map_err(|_| "invalid PAYLOAD_REAP_INTERVAL_SECS".to_string())?;
-            let interval = Duration::from_secs(secs);
-            rmail::queue_payload::validate_reap_interval(interval)
-                .map_err(|_| "invalid PAYLOAD_REAP_INTERVAL_SECS".to_string())?;
-            let stop_rx = stop.subscribe();
-            services.spawn(async move {
-                if let Err(error) = rmail::queue_payload::reap_loop(
-                    url,
-                    rmail::queue_payload::ReapLimits::default(),
-                    interval,
-                    stop_rx,
-                )
-                .await
-                {
-                    eprintln!("payload reaper stopped: {error}");
-                    Err("payload reaper stopped")
-                } else {
-                    Ok(())
-                }
-            });
-        }
         let alias_store = std::env::var_os("ALIAS_STORE_DIR").map(std::path::PathBuf::from);
         let alias_forwarder: Option<
             std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync>,
@@ -1164,6 +1147,29 @@ async fn serve() -> Result<(), String> {
                         .map_err(|_| "invalid SMTP queue policy".to_string())?,
                 );
             if let Some(listener) = mx_listener {
+                let mx_filter =
+                    rmail::mx::ContentFilter::from_lookup(|key| std::env::var(key).ok())?
+                        .with_settings(spam_settings.clone());
+                // Mail without a classifier verdict waits here; the scan is
+                // retried for up to 24 hours, then it goes to Junk.
+                let scan_hold = if mx_filter.has_classifier() {
+                    let store = std::sync::Arc::new(
+                        rmail::quarantine_store::QuarantineStore::open(
+                            &layout.quarantine.join("scan-pending"),
+                            forwarder.clone(),
+                        )
+                        .map_err(|_| "cannot open the antispam scan hold")?,
+                    );
+                    services.spawn(rmail::mx::scan_retry_loop(
+                        mx_filter.clone(),
+                        store.clone(),
+                        Some(quarantine_store.clone()),
+                        stop.subscribe(),
+                    ));
+                    Some(store)
+                } else {
+                    None
+                };
                 services.spawn(rmail::mx::serve(
                     listener,
                     rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true),
@@ -1172,11 +1178,9 @@ async fn serve() -> Result<(), String> {
                         directory: route.directory.clone(),
                         queue: forwarder.clone(),
                         wake: queue.wake(),
-                        filter: rmail::mx::ContentFilter::from_lookup(|key| {
-                            std::env::var(key).ok()
-                        })?
-                        .with_settings(spam_settings.clone()),
+                        filter: mx_filter,
                         quarantine: Some(quarantine_store.clone()),
+                        scan_hold,
                         lists: Some(sender_lists.clone()),
                         checks: Some(connection_checks.clone()),
                         rules: Some(mail_rules.clone()),
@@ -1213,6 +1217,12 @@ async fn serve() -> Result<(), String> {
                     }
                 }
             }
+            // On by default: a sender's home or mobile IP stays out of the mail.
+            let hide_client_ip = match std::env::var("SUBMISSION_HIDE_CLIENT_IP").as_deref() {
+                Err(_) | Ok("true") | Ok("1") => true,
+                Ok("false") | Ok("0") => false,
+                Ok(_) => return Err("SUBMISSION_HIDE_CLIENT_IP must be true or false".into()),
+            };
             if let Some(auth) = auth {
                 let submit = rmail::submit::SubmitServices {
                     auth: auth.clone(),
@@ -1234,6 +1244,7 @@ async fn serve() -> Result<(), String> {
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;
+                    session.hide_authenticated_client = hide_client_ip;
                     services.spawn(rmail::mx::serve(
                         listener,
                         session,
