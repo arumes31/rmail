@@ -820,12 +820,9 @@ impl RecipientSink for MxSink {
         RcptResult::Accepted
     }
 
-    fn deliver(&mut self, _address: &str, _message: &[u8]) -> DeliveryResult {
-        // SMTP mode only uses `accept`.
-        DeliveryResult::Failed(Failure::temporary(
-            "4.3.0",
-            "Per-recipient delivery unsupported",
-        ))
+    fn deliver(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
+        // LMTP mode: one queue job per recipient, so each gets its own reply.
+        self.accept(&[address.to_owned()], message)
     }
 
     fn set_sender(&mut self, sender: Option<&str>) {
@@ -1548,6 +1545,32 @@ mod tests {
 
     fn text(bytes: Vec<u8>) -> String {
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn lmtp_accepts_each_recipient_into_its_own_queue_job() {
+        let queue = Arc::new(Queue::default());
+        let sink = MxSink::new(
+            Arc::new(Directory),
+            queue.clone(),
+            Arc::new(Notify::new()),
+            "mx.test",
+        );
+        let mut s = Session::new(Config::new("mx.test"), sink).unwrap();
+        s.feed(b"LHLO client.example\r\n");
+        assert!(text(s.feed(b"MAIL FROM:<x@sender.example>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<alice@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<list@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<nobody@example.test>\r\n")).starts_with("550 5.1.1"));
+        assert!(text(s.feed(b"DATA\r\n")).starts_with("354"));
+        let replies = text(s.feed(b"Subject: hi\r\n\r\nbody\r\n.\r\n"));
+        // LMTP: one final reply per accepted recipient.
+        assert_eq!(replies.matches("250 ").count(), 2, "{replies}");
+        let jobs = queue.0.lock().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].1, ["alice@example.test"]);
+        assert_eq!(jobs[1].1, ["alice@example.test", "bob@remote.example"]);
+        assert!(String::from_utf8_lossy(&jobs[0].2).ends_with("Subject: hi\r\n\r\nbody\r\n"));
     }
 
     #[test]
