@@ -1194,6 +1194,12 @@ async fn serve() -> Result<(), String> {
                     }
                 }
             }
+            // On by default: a sender's home or mobile IP stays out of the mail.
+            let hide_client_ip = match std::env::var("SUBMISSION_HIDE_CLIENT_IP").as_deref() {
+                Err(_) | Ok("true") | Ok("1") => true,
+                Ok("false") | Ok("0") => false,
+                Ok(_) => return Err("SUBMISSION_HIDE_CLIENT_IP must be true or false".into()),
+            };
             if let Some(auth) = auth {
                 let submit = rmail::submit::SubmitServices {
                     auth: auth.clone(),
@@ -1214,6 +1220,7 @@ async fn serve() -> Result<(), String> {
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;
+                    session.hide_authenticated_client = hide_client_ip;
                     services.spawn(rmail::mx::serve(
                         listener,
                         session,
