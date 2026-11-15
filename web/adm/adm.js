@@ -555,6 +555,48 @@
     main.appendChild(grid);
   }
 
+  function thresholdDialog(current) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const limits = [
+      ["max_active", "Active queue jobs", "Messages waiting in the queue."],
+      ["max_oldest_age_seconds", "Oldest job age (seconds)", "86400 is one day."],
+      ["max_failed", "Failed jobs", "Messages that bounced for good."],
+      ["max_deferred", "Deferred jobs", "Messages waiting for a retry."],
+      ["max_skipped", "Skipped jobs", "Unreadable queue entries; 0 alerts on the first one."],
+      ["max_rejected_today", "Rejected today", "SMTP rejections since midnight."],
+    ];
+    const inputs = {};
+    for (const [key, label, hint] of limits) {
+      inputs[key] = field(wrapper, label, input("number", String(current[key] ?? "")), hint);
+      inputs[key].min = "0";
+    }
+    showDialog({
+      title: "Monitoring thresholds",
+      body: wrapper,
+      confirmLabel: "Save",
+      onConfirm: async () => {
+        const body = {};
+        for (const [key] of limits) {
+          const value = Number(inputs[key].value);
+          if (!Number.isInteger(value) || value < 0) {
+            toast("Enter whole numbers of 0 or more.", "warning");
+            return false;
+          }
+          body[key] = value;
+        }
+        try {
+          await api("/status/thresholds", "PUT", body);
+          toast("Thresholds saved.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
+  }
+
   function thresholdPanel(report) {
     const rows = [["Overall", report.healthy ? "healthy" : "attention required", report.healthy ? "ok" : "bad"]];
     if (report.incomplete) rows.push(["Data", "incomplete snapshot", "warn"]);
@@ -3051,6 +3093,10 @@
       state.breaches = thresholds.breaches || [];
       updateBadge();
       main.appendChild(thresholdPanel(thresholds));
+      const change = node("button", "mt-btn", "Edit thresholds");
+      change.type = "button";
+      change.addEventListener("click", () => thresholdDialog(thresholds.thresholds || {}));
+      main.appendChild(change);
     }
     const daily = [];
     for (const bucket of status.daily || []) {

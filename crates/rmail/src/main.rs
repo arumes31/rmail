@@ -752,6 +752,7 @@ async fn serve() -> Result<(), String> {
                 connections: Some(connections.clone()),
                 tls,
                 thresholds: Some(rmail::monitoring_thresholds::Thresholds::default()),
+                settings_pool: Some(pool.clone()),
             };
             let admin_router = rmail::admin_api::router(parts)
                 .map_err(|_| "invalid admin API configuration".to_string())?

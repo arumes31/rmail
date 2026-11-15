@@ -67,6 +67,8 @@ pub struct AdminApiParts {
     pub tls: Option<Arc<TlsAdminState>>,
     /// Monitoring thresholds. `None` keeps the thresholds route absent.
     pub thresholds: Option<Thresholds>,
+    /// Where operator settings (thresholds) are kept; `None` keeps them in memory.
+    pub settings_pool: Option<sqlx::PgPool>,
 }
 
 /// Build the merged router. Every endpoint still checks `authorizer` first.
@@ -109,17 +111,23 @@ pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
         router = router.merge(quarantine.router());
     }
     if let Some(thresholds) = parts.thresholds {
-        let state = Arc::new(
-            ThresholdsWebState::new(
-                parts.spool.clone(),
-                parts.daily.clone(),
-                parts.policy,
-                SnapshotLimits::default(),
-                thresholds,
-                authorizer.clone(),
-            )
-            .map_err(|_| AdminApiError::InvalidStatus)?,
-        );
+        let mut state = ThresholdsWebState::new(
+            parts.spool.clone(),
+            parts.daily.clone(),
+            parts.policy,
+            SnapshotLimits::default(),
+            thresholds,
+            authorizer.clone(),
+        )
+        .map_err(|_| AdminApiError::InvalidStatus)?;
+        if let Some(pool) = parts.settings_pool.clone() {
+            state = state.with_store(pool);
+        }
+        let state = Arc::new(state);
+        if parts.settings_pool.is_some() {
+            let loading = state.clone();
+            tokio::spawn(async move { loading.load().await });
+        }
         router = router.merge(state.router());
     }
     if let Some(tls) = parts.tls {
@@ -218,6 +226,7 @@ mod tests {
             connections: None,
             tls: None,
             thresholds: None,
+            settings_pool: None,
         }
     }
 
