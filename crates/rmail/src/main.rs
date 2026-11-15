@@ -1228,6 +1228,7 @@ async fn serve() -> Result<(), String> {
                     quarantine: Some(quarantine_store.clone()),
                     trace: Some(tracer.clone()),
                     mail_root: Some(layout.mail.clone()),
+                    routes: Some(smtp_routes.clone()),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());
