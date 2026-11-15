@@ -346,9 +346,11 @@ impl Default for Limits {
         Self {
             max_state_bytes: 96 * 1024,
             max_response_bytes: 256 * 1024,
-            classifier_timeout: Duration::from_secs(15),
+            // A sender waits up to 10 minutes for the DATA reply (RFC 5321
+            // 4.5.3.2.6); a slow verdict beats a deferred message.
+            classifier_timeout: Duration::from_secs(30),
             llm_timeout: Duration::from_secs(30),
-            total_timeout: Duration::from_secs(45),
+            total_timeout: Duration::from_secs(60),
             max_body_chars: 64 * 1024,
             max_header_bytes: 16 * 1024,
             max_urls: 32,

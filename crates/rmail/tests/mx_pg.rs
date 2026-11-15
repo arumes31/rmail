@@ -193,6 +193,8 @@ async fn mx_directory_postgres_contract() {
         quarantine: None,
         trace: None,
         mail_root: None,
+        known: None,
+        routes: None,
     }
     .sink_factory();
     let transcript = tokio::task::spawn_blocking(move || {
@@ -267,6 +269,8 @@ async fn mx_directory_postgres_contract() {
         quarantine: None,
         trace: None,
         mail_root: None,
+        known: None,
+        routes: None,
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -330,6 +334,8 @@ async fn mx_directory_postgres_contract() {
         quarantine: None,
         trace: None,
         mail_root: None,
+        known: None,
+        routes: None,
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -391,6 +397,8 @@ async fn mx_directory_postgres_contract() {
         quarantine: None,
         trace: None,
         mail_root: None,
+        known: None,
+        routes: None,
     }
     .sink_factory();
     let codes = tokio::task::spawn_blocking(move || {
