@@ -123,9 +123,14 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env run --rm -T 
 ```
 
 Then sign in at `https://mail.example.com/adm/`. Other subcommands:
-`passwd`, `role <username> admin|viewer`, `disable`, `enable`, `delete`,
+`passwd`, `role <username> admin|viewer`,
+`role <username> domain <domain>[,<domain>...]`, `disable`, `enable`, `delete`,
 `totp-reset` and `list`. A **viewer** can open every admin page but change
-nothing; the admin center can set roles too.
+nothing. A **domain admin** manages only the mailboxes, aliases, mailbox quotas,
+quarantine and message trace of its domains; every other admin route (settings,
+admins, API tokens, DKIM, queue, new domains, ...) refuses it. The admin center
+can set roles too; changing a role or domain list ends that account's open
+sessions.
 
 ### Import from an existing server
 

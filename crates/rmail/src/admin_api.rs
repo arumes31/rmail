@@ -165,11 +165,25 @@ async fn no_store(mut response: Response) -> Response {
 /// handler's own check only runs after JSON extraction). The session endpoint
 /// stays open because it is the login itself.
 pub fn with_auth(router: Router, authorizer: Arc<dyn AdminAuthorizer + Send + Sync>) -> Router {
+    with_auth_scoped(router, authorizer, None)
+}
+
+/// [`with_auth`] plus domain admins from `sessions`: only on a route in
+/// [`crate::admin_scope::route_allowed`] does a domain-admin session get the
+/// [`crate::admin_scope::DOMAIN_MARKER`] its authorizer requires.
+pub fn with_auth_scoped(
+    router: Router,
+    authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    sessions: Option<Arc<crate::admin_session::SessionStore>>,
+) -> Router {
     router.layer(middleware::from_fn(
         move |mut request: axum::extract::Request, next: middleware::Next| {
-            // Only this layer may mark a request as a read (viewer sessions).
+            // Only this layer may mark a request as a read (viewer sessions)
+            // or as domain-scoped (domain admins).
             let marker = crate::admin_session::READ_ONLY_MARKER;
+            let scope_marker = crate::admin_scope::DOMAIN_MARKER;
             request.headers_mut().remove(marker);
+            request.headers_mut().remove(scope_marker);
             if matches!(
                 *request.method(),
                 axum::http::Method::GET | axum::http::Method::HEAD
@@ -178,15 +192,33 @@ pub fn with_auth(router: Router, authorizer: Arc<dyn AdminAuthorizer + Send + Sy
                     .headers_mut()
                     .insert(marker, HeaderValue::from_static("1"));
             }
+            let domains = sessions.as_ref().and_then(|sessions| {
+                sessions.domain_scope(request.headers(), crate::failure_throttle::now_ms())
+            });
+            let route_open =
+                crate::admin_scope::route_allowed(request.method(), request.uri().path());
+            // A signed-in domain admin outside its routes is forbidden, not signed out.
+            let forbidden = domains.is_some() && !route_open;
+            if let Some(value) = domains
+                .filter(|_| route_open)
+                .and_then(|domains| crate::admin_scope::marker_value(&domains))
+                .and_then(|value| HeaderValue::from_str(&value).ok())
+            {
+                request.headers_mut().insert(scope_marker, value);
+            }
             let allowed = request.uri().path() == "/api/v1/admin/session"
                 || authorizer.authorize(request.headers());
             async move {
                 if !allowed {
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        axum::Json(serde_json::json!({ "error": "unauthorized" })),
-                    )
-                        .into_response();
+                    return if forbidden {
+                        crate::admin_scope::outside()
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({ "error": "unauthorized" })),
+                        )
+                            .into_response()
+                    };
                 }
                 next.run(request).await
             }
@@ -299,6 +331,121 @@ mod tests {
         assert_eq!(body(get).await, "marked");
         let post = app.clone().oneshot(call("POST", true)).await.unwrap();
         assert_eq!(body(post).await, "unmarked");
+    }
+
+    struct OneAdmin(crate::admin_session::AdminRecord);
+
+    impl crate::admin_session::AdminUserLookup for OneAdmin {
+        fn lookup(&self, _username: &str) -> crate::admin_session::LookupFuture<'_> {
+            let record = self.0.clone();
+            Box::pin(async move { Ok(Some(record)) })
+        }
+        fn record_login(&self, _id: i64) -> crate::admin_session::RecordFuture<'_> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn domain_admins_reach_only_allowlisted_routes_with_their_own_scope() {
+        use crate::admin_session::{AdminRecord, Role, SessionAuthorizer, SessionStore};
+        let sessions = Arc::new(SessionStore::new(Default::default()).unwrap());
+        let password = b"domain admin password";
+        let mut record = AdminRecord {
+            id: 1,
+            password_hash: crate::admin_users::hash_with_rounds(password, 1_000).unwrap(),
+            disabled: false,
+            role: Role::Domain,
+            domains: vec!["own.test".into()],
+        };
+        let now = crate::failure_throttle::now_ms();
+        let (domain, _, _) = sessions
+            .login(&OneAdmin(record.clone()), "dom", password, now, None)
+            .await
+            .unwrap();
+        record.role = Role::Admin;
+        record.domains.clear();
+        let (admin, _, _) = sessions
+            .login(&OneAdmin(record), "root", password, now, None)
+            .await
+            .unwrap();
+        // Echo the scope marker the handler sees.
+        let seen = |headers: axum::http::HeaderMap| async move {
+            headers
+                .get(crate::admin_scope::DOMAIN_MARKER)
+                .map_or("none".to_owned(), |v| v.to_str().unwrap().to_owned())
+        };
+        let inner = Router::new()
+            .route(
+                "/api/v1/admin/mailboxes",
+                axum::routing::get(seen).post(seen),
+            )
+            .route("/api/v1/admin/domains", axum::routing::get(seen).post(seen))
+            .route("/api/v1/admin/settings", axum::routing::get(seen))
+            .route("/api/v1/admin/admins", axum::routing::get(seen).post(seen))
+            .route("/api/v1/admin/tokens", axum::routing::get(seen))
+            .route("/api/v1/admin/dkim", axum::routing::get(seen))
+            .route("/api/v1/admin/queue", axum::routing::get(seen))
+            .route("/api/v1/admin/trace/top", axum::routing::get(seen));
+        let app = with_auth_scoped(
+            inner,
+            Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin)),
+            Some(sessions),
+        );
+        let call = |method: &str, uri: &str, token: &str, forged: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(forged) = forged {
+                builder = builder.header(crate::admin_scope::DOMAIN_MARKER, forged);
+            }
+            let request = builder.body(Body::empty()).unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(bytes.to_vec()).unwrap())
+            }
+        };
+        // Allowlisted: the handler sees the session's own domains, even when
+        // the client forged another scope.
+        for (method, uri) in [
+            ("GET", "/api/v1/admin/mailboxes"),
+            ("POST", "/api/v1/admin/mailboxes"),
+            ("GET", "/api/v1/admin/domains"),
+        ] {
+            let (status, body) = call(method, uri, &domain, Some("other.test")).await;
+            assert_eq!(status, StatusCode::OK, "{method} {uri}");
+            assert_eq!(body, "own.test", "{method} {uri}");
+        }
+        // Everything else is forbidden, forged marker or not.
+        for (method, uri) in [
+            ("POST", "/api/v1/admin/domains"),
+            ("GET", "/api/v1/admin/settings"),
+            ("GET", "/api/v1/admin/admins"),
+            ("POST", "/api/v1/admin/admins"),
+            ("GET", "/api/v1/admin/tokens"),
+            ("GET", "/api/v1/admin/dkim"),
+            ("GET", "/api/v1/admin/queue"),
+            ("GET", "/api/v1/admin/trace/top"),
+        ] {
+            for forged in [None, Some("own.test")] {
+                let (status, _) = call(method, uri, &domain, forged).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} {forged:?}");
+            }
+        }
+        // A full admin is never scoped, and a forged marker is removed.
+        let (status, body) = call("GET", "/api/v1/admin/mailboxes", &admin, Some("own.test")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "none");
+        let (status, _) = call("GET", "/api/v1/admin/settings", &admin, None).await;
+        assert_eq!(status, StatusCode::OK);
+        // Unknown bearer: still 401.
+        let (status, _) = call("GET", "/api/v1/admin/mailboxes", &"0".repeat(64), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
