@@ -29,6 +29,7 @@ use sqlx::{PgPool, Row};
 use zeroize::Zeroizing;
 
 use crate::admin_auth::AdminAuthorizer;
+use crate::admin_scope::{address_allowed, domain_allowed, domain_scope, outside};
 
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
@@ -203,6 +204,7 @@ macro_rules! authorize {
 
 async fn list_domains(State(state): State<Arc<MailboxAdminState>>, headers: HeaderMap) -> Response {
     authorize!(state, headers);
+    let scope = domain_scope(&headers);
     match sqlx::query("SELECT name, disabled, mailboxes, catch_all FROM rmail.admin_domain_list()")
         .fetch_all(&state.pool)
         .await
@@ -210,6 +212,11 @@ async fn list_domains(State(state): State<Arc<MailboxAdminState>>, headers: Head
         Ok(rows) => {
             let domains: Vec<DomainRow> = rows
                 .iter()
+                .filter(|row| {
+                    scope
+                        .as_ref()
+                        .is_none_or(|scope| domain_allowed(scope, row.get("name")))
+                })
                 .map(|row| DomainRow {
                     name: row.get("name"),
                     disabled: row.get("disabled"),
@@ -266,6 +273,12 @@ async fn update_domain(
 ) -> Response {
     authorize!(state, headers);
     let catch_all = request.catch_all.unwrap_or_default();
+    if let Some(scope) = domain_scope(&headers)
+        && (!domain_allowed(&scope, &name)
+            || (!catch_all.trim().is_empty() && !address_allowed(&scope, &catch_all)))
+    {
+        return outside();
+    }
     match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_domain_catch_all($1,$2)")
         .bind(name.to_ascii_lowercase())
         .bind(catch_all.trim())
@@ -324,6 +337,12 @@ async fn list_mailboxes(
     Query(query): Query<MailboxQuery>,
 ) -> Response {
     authorize!(state, headers);
+    let scope = domain_scope(&headers);
+    if let (Some(scope), Some(domain)) = (&scope, &query.domain)
+        && !domain_allowed(scope, domain)
+    {
+        return outside();
+    }
     match sqlx::query(
         "SELECT address, name, disabled, redirect_to, redirect_only, domain_admin, \
          super_admin, has_password FROM rmail.admin_mailbox_list($1)",
@@ -335,6 +354,11 @@ async fn list_mailboxes(
         Ok(rows) => {
             let mailboxes: Vec<MailboxRow> = rows
                 .iter()
+                .filter(|row| {
+                    scope
+                        .as_ref()
+                        .is_none_or(|scope| address_allowed(scope, row.get("address")))
+                })
                 .map(|row| MailboxRow {
                     address: row.get("address"),
                     name: row.get("name"),
@@ -360,6 +384,12 @@ async fn upsert_mailbox(
 ) -> Response {
     authorize!(state, headers);
     let address = request.address.trim().to_ascii_lowercase();
+    // A domain admin cannot hand out the legacy mailbox admin flag either.
+    if let Some(scope) = domain_scope(&headers)
+        && (!address_allowed(&scope, &address) || request.domain_admin == Some(true))
+    {
+        return outside();
+    }
     let password = request.password.map(Zeroizing::new);
     let hash = match password.as_ref().filter(|p| !p.is_empty()) {
         Some(password) => {
@@ -532,6 +562,11 @@ async fn delete_mailbox(
 ) -> Response {
     authorize!(state, headers);
     let address = address.to_ascii_lowercase();
+    if let Some(scope) = domain_scope(&headers)
+        && !address_allowed(&scope, &address)
+    {
+        return outside();
+    }
     let home =
         match sqlx::query_scalar::<_, Option<String>>("SELECT rmail.admin_mailbox_delete($1)")
             .bind(&address)

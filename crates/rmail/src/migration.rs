@@ -306,6 +306,13 @@ fn migrations() -> Migrator {
             false,
         ),
         Migration::new(
+            43,
+            "domain admins".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0043_domain_admins.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
             44,
             "passkeys".into(),
             MigrationType::Simple,
@@ -360,7 +367,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        // 43 (domain-scoped admin roles) lands in a separate change.
-        assert_eq!(versions, (1..=42).chain([44]).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=44).collect::<Vec<_>>());
     }
 }

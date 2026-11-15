@@ -730,6 +730,7 @@ async fn serve() -> Result<(), String> {
             services.spawn(api_tokens.clone().refresh_loop(stop.subscribe()));
             authorizers.push(api_tokens.clone());
             let admin_sessions = store.clone();
+            let scope_sessions = store.clone();
             // Audit entries name the signed-in admin; also used by modules without a pool.
             rmail::admin_audit::init(pool.clone(), store.clone());
             let mut session_router = std::sync::Arc::new(
@@ -984,7 +985,11 @@ async fn serve() -> Result<(), String> {
                 ))
                 .router(),
             );
-            let admin_router = rmail::admin_api::with_auth(admin_router, gate_authorizer);
+            let admin_router = rmail::admin_api::with_auth_scoped(
+                admin_router,
+                gate_authorizer,
+                Some(scope_sessions),
+            );
             router = router.merge(rmail::admin_api::with_guard(admin_router, guard));
         }
         services.spawn(rmail::tls_server::serve_tls_source_published(

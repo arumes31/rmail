@@ -23,6 +23,7 @@ use sqlx::{PgPool, Row};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::admin_auth::AdminAuthorizer;
+use crate::admin_scope::{address_allowed, domain_scope};
 
 const QUEUE: usize = 4096;
 const BATCH: usize = 200;
@@ -404,6 +405,8 @@ async fn search(
         )
             .into_response();
     }
+    // Domain admins: only events from or to their domains.
+    let scope = domain_scope(&headers);
     let clean = |value: Option<String>| {
         value
             .map(|v| v.trim().to_ascii_lowercase())
@@ -417,6 +420,10 @@ async fn search(
            AND ($2::text IS NULL OR lower(sender) = $2)
            AND ($3::text IS NULL OR recipients @> ARRAY[$3]::text[])
            AND ($4::text IS NULL OR message_id = $4)
+           AND ($6::text[] IS NULL
+                OR lower(substring(sender from '@([^@]+)$')) = ANY($6)
+                OR EXISTS (SELECT 1 FROM unnest(recipients) r
+                           WHERE lower(substring(r from '@([^@]+)$')) = ANY($6)))
          ORDER BY at DESC, id DESC
          LIMIT $5",
     )
@@ -430,6 +437,7 @@ async fn search(
             .filter(|v| !v.is_empty()),
     )
     .bind(query.limit.unwrap_or(200).clamp(1, 1000))
+    .bind(scope.clone())
     .fetch_all(&state.pool)
     .await;
     match rows {
@@ -437,12 +445,20 @@ async fn search(
             let events: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|row| {
+                    let sender = row.get::<String, _>("sender");
+                    let mut recipients = row.get::<Vec<String>, _>("recipients");
+                    // Mail from outside: a domain admin sees only its own recipients.
+                    if let Some(scope) = &scope
+                        && !address_allowed(scope, &sender)
+                    {
+                        recipients.retain(|r| address_allowed(scope, r));
+                    }
                     json!({
                         "at": row.get::<String, _>("at"),
                         "direction": row.get::<String, _>("direction"),
                         "event": row.get::<String, _>("event"),
-                        "sender": row.get::<String, _>("sender"),
-                        "recipients": row.get::<Vec<String>, _>("recipients"),
+                        "sender": sender,
+                        "recipients": recipients,
                         "subject": row.get::<String, _>("subject"),
                         "message_id": row.get::<String, _>("message_id"),
                         "detail": row.get::<String, _>("detail"),

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::admin_auth::AdminAuthorizer;
+use crate::admin_scope::{address_allowed, domain_scope, outside};
 use crate::alias_forward::AliasForwarder;
 use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientState};
 
@@ -466,10 +467,67 @@ async fn list(
     Query(query): Query<RecipientQuery>,
 ) -> Response {
     authorize!(state, headers);
+    let scope = domain_scope(&headers);
+    if let (Some(scope), Some(recipient)) = (&scope, &query.recipient)
+        && !address_allowed(scope, recipient)
+    {
+        return outside();
+    }
     let store = state.store.clone();
     match run(move || store.list(query.recipient.as_deref())).await {
-        Ok(held) => Json(json!({ "messages": held })).into_response(),
+        Ok(held) => {
+            let held: Vec<HeldMessage> = match &scope {
+                Some(scope) => held
+                    .into_iter()
+                    .filter_map(|message| scoped(message, scope))
+                    .collect(),
+                None => held,
+            };
+            Json(json!({ "messages": held })).into_response()
+        }
         Err(error) => error_response(error),
+    }
+}
+
+/// A domain admin sees a held message only through its own recipients.
+fn scoped(mut message: HeldMessage, scope: &[String]) -> Option<HeldMessage> {
+    message
+        .recipients
+        .retain(|recipient| address_allowed(scope, recipient));
+    (!message.recipients.is_empty()).then_some(message)
+}
+
+/// For a domain admin: refuse unless the message is held for its domains and
+/// the action touches only them (`recipient` in scope, or every recipient
+/// in scope when none is named).
+async fn scope_check(
+    state: &QuarantineAdminState,
+    headers: &HeaderMap,
+    id: &str,
+    recipient: Option<&str>,
+) -> Option<Response> {
+    let scope = domain_scope(headers)?;
+    if recipient.is_some_and(|recipient| !address_allowed(&scope, recipient)) {
+        return Some(outside());
+    }
+    let store = state.store.clone();
+    let id = id.to_owned();
+    match run(move || store.get(&id)).await {
+        Ok(held) => {
+            let mine = held
+                .recipients
+                .iter()
+                .filter(|r| address_allowed(&scope, r))
+                .count();
+            if mine == 0 {
+                Some(error_response(QuarantineError::NotFound))
+            } else if recipient.is_none() && mine != held.recipients.len() {
+                Some(outside())
+            } else {
+                None
+            }
+        }
+        Err(error) => Some(error_response(error)),
     }
 }
 
@@ -479,9 +537,16 @@ async fn show(
     UrlPath(id): UrlPath<String>,
 ) -> Response {
     authorize!(state, headers);
+    let scope = domain_scope(&headers);
     let store = state.store.clone();
     match run(move || store.get(&id)).await {
-        Ok(held) => Json(held).into_response(),
+        Ok(held) => match scope {
+            Some(scope) => match scoped(held, &scope) {
+                Some(held) => Json(held).into_response(),
+                None => error_response(QuarantineError::NotFound),
+            },
+            None => Json(held).into_response(),
+        },
         Err(error) => error_response(error),
     }
 }
@@ -493,6 +558,9 @@ async fn release(
     Query(query): Query<RecipientQuery>,
 ) -> Response {
     authorize!(state, headers);
+    if let Some(refused) = scope_check(&state, &headers, &id, query.recipient.as_deref()).await {
+        return refused;
+    }
     let store = state.store.clone();
     match run(move || store.release(&id, query.recipient.as_deref())).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -507,6 +575,9 @@ async fn remove(
     Query(query): Query<RecipientQuery>,
 ) -> Response {
     authorize!(state, headers);
+    if let Some(refused) = scope_check(&state, &headers, &id, query.recipient.as_deref()).await {
+        return refused;
+    }
     let store = state.store.clone();
     match run(move || store.delete(&id, query.recipient.as_deref())).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -619,6 +690,74 @@ mod tests {
             import_legacy(legacy.path(), later.path(), expired).unwrap(),
             (0, 2)
         );
+    }
+
+    #[tokio::test]
+    async fn domain_admins_see_and_act_only_on_their_recipients() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(QuarantineStore::open(dir.path(), Arc::new(Queue::default())).unwrap());
+        let shared = store
+            .hold(
+                None,
+                &["a@own.test".into(), "b@other.test".into()],
+                b"Subject: x\r\n\r\nx\r\n",
+            )
+            .unwrap();
+        let foreign = store
+            .hold(None, &["c@other.test".into()], b"Subject: y\r\n\r\ny\r\n")
+            .unwrap();
+        let token = "rmail-admin-token-0123456789";
+        let app = Arc::new(QuarantineAdminState::new(
+            store,
+            Arc::new(crate::admin_auth::StaticToken::new(token).unwrap()),
+        ))
+        .router();
+        // As set by `with_auth_scoped` for a domain admin of own.test.
+        let call = |method: &str, uri: String| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header(crate::admin_scope::DOMAIN_MARKER, "own.test")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(),
+                )
+            }
+        };
+        let (status, list) = call("GET", "/api/v1/admin/quarantine".into()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(list["messages"][0]["recipients"], json!(["a@own.test"]));
+        let (status, _) = call(
+            "GET",
+            "/api/v1/admin/quarantine?recipient=c@other.test".into(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call("GET", format!("/api/v1/admin/quarantine/{foreign}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call("DELETE", format!("/api/v1/admin/quarantine/{foreign}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Releasing for everyone would reach another domain's recipient.
+        let release = format!("/api/v1/admin/quarantine/{shared}/release");
+        let (status, _) = call("POST", release.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call("POST", format!("{release}?recipient=b@other.test")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call("POST", format!("{release}?recipient=a@own.test")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     #[test]
