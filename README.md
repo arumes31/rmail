@@ -109,6 +109,15 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env run --rm mig
 `rmail migrate` needs `MIGRATION_DATABASE_URL` (the migrator role) and never
 falls back to `DATABASE_URL`. SQL files live in `crates/rmail/migrations/`.
 
+### Updating
+
+`scripts/update.sh [compose-file] [env-file]` updates in stages: it builds the
+new image (keeping the running one as `rmail:previous`), dumps the database,
+stops rmail, runs the migrations, starts rmail and waits until it is healthy.
+Sending servers retry while rmail is stopped, so no mail is lost. On failure it
+prints the exact rollback commands (previous image plus `pg_restore` of the
+dump). Migrations are forward-only.
+
 ### Create the first admin
 
 Admin accounts are separate from mailboxes. The password (12+ characters) is
@@ -280,6 +289,15 @@ pwsh -NoProfile -File scripts/test-smtp-recovery.ps1  # SMTP contract test on a 
 ```sh
 docker compose -f compose.antispam.yaml build
 docker compose -f compose.antispam.yaml up
+```
+
+- **Performance baseline**: `scripts/bench-smtp.py` sends N messages over C
+  parallel SMTP connections to a lab instance and prints messages per second
+  plus p50/p95 time per message (standard library only; never point it at a
+  production server).
+
+```sh
+python3 scripts/bench-smtp.py --host 127.0.0.1 --port 25 --to alice@example.test --count 500 --concurrency 8
 ```
 
 ## Contributing
