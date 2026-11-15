@@ -193,6 +193,7 @@ async fn mx_directory_postgres_contract() {
         quarantine: None,
         trace: None,
         mail_root: None,
+        known: None,
         routes: None,
     }
     .sink_factory();
@@ -268,6 +269,7 @@ async fn mx_directory_postgres_contract() {
         quarantine: None,
         trace: None,
         mail_root: None,
+        known: None,
         routes: None,
     }
     .sink_factory();
@@ -332,6 +334,7 @@ async fn mx_directory_postgres_contract() {
         quarantine: None,
         trace: None,
         mail_root: None,
+        known: None,
         routes: None,
     }
     .sink_factory();
@@ -394,6 +397,7 @@ async fn mx_directory_postgres_contract() {
         quarantine: None,
         trace: None,
         mail_root: None,
+        known: None,
         routes: None,
     }
     .sink_factory();

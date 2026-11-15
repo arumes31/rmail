@@ -36,6 +36,8 @@ pub struct SubmitServices {
     pub trace: Option<crate::message_trace::Tracer>,
     /// Mail root for `copyToSent` copies into the sender's Sent folder.
     pub mail_root: Option<std::path::PathBuf>,
+    /// Recipients become known senders: their replies skip greylisting.
+    pub known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
     /// Send connectors, to name the relay each recipient leaves through
     /// (relay day limits).
     pub routes: Option<crate::relay_admin::SharedRoutes>,
@@ -639,6 +641,14 @@ impl SubmitSink {
             return DeliveryResult::Failed(failure);
         }
         self.services.wake.notify_one();
+        if let Some(known) = self.services.known.as_ref()
+            && let Ok(mut known) = known.lock()
+        {
+            let now = crate::reputation_store::unix_now();
+            for recipient in recipients {
+                let _ = known.add(recipient, now);
+            }
+        }
         self.copy_to_sent(message);
         DeliveryResult::Delivered
     }
