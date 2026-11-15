@@ -151,7 +151,6 @@ mailbox directory.
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
 | `rmail backup create\|restore ...` | File backup and restore of the data directory |
-| `rmail reap-payloads` | Bounded cleanup of unreferenced queue payloads |
 | `rmail --version` | Print the version |
 
 ## Project structure
