@@ -893,17 +893,23 @@ fn validate_sender(sender: &str) -> Result<(), QueueError> {
     if sender == "<>" {
         return Ok(());
     }
-    validate_address(sender)
+    // `/` is legal in a local part and common in SRS hashes (base64), and the
+    // sender never becomes a path. Recipients keep the stricter rule.
+    validate_envelope_address(sender, &['<', '>', '\\'])
 }
 
 fn validate_address(address: &str) -> Result<(), QueueError> {
+    validate_envelope_address(address, &['<', '>', '/', '\\'])
+}
+
+fn validate_envelope_address(address: &str, forbidden: &[char]) -> Result<(), QueueError> {
     if address.is_empty()
         || address.len() > MAX_ADDRESS_BYTES
         || !address.contains('@')
         || address
             .chars()
             .any(|character| character.is_control() || character.is_whitespace())
-        || address.contains(['<', '>', '/', '\\'])
+        || address.contains(forbidden)
     {
         return Err(QueueError::InvalidAddress);
     }
@@ -1176,6 +1182,24 @@ mod tests {
         .unwrap();
         spool.publish(&job).unwrap();
         assert_eq!(spool.load("null").unwrap(), job);
+    }
+
+    #[test]
+    fn srs_sender_with_base64_slash_and_plus_is_accepted() {
+        let (_root, spool) = spool();
+        let job = QueueJob::new(
+            "srs",
+            "SRS0=a/b+=AB=example.net=sender@mx.test",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            b"Subject: forward\r\n\r\nbody\r\n".to_vec(),
+            0,
+            policy(),
+        )
+        .unwrap();
+        spool.publish(&job).unwrap();
+        assert_eq!(spool.load("srs").unwrap(), job);
+        // Recipients keep the stricter rule: they can map to local paths.
+        assert!(RecipientState::new("a/b@example.test").is_err());
     }
 
     #[test]
