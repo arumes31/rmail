@@ -576,6 +576,8 @@ pub struct MxSink {
     /// What the last accepted message became, for the trace.
     outcome: &'static str,
     greylist: Option<Arc<crate::greylist::Greylist>>,
+    /// Addresses our users wrote to: their replies skip greylisting.
+    known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
     urls: Option<Arc<crate::url_policy::UrlPolicy>>,
 }
 
@@ -587,6 +589,14 @@ impl MxSink {
 
     pub fn with_trace(mut self, trace: Option<crate::message_trace::Tracer>) -> Self {
         self.trace = trace;
+        self
+    }
+
+    pub fn with_known_senders(
+        mut self,
+        known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
+    ) -> Self {
+        self.known = known;
         self
     }
 
@@ -677,6 +687,7 @@ impl MxSink {
             trace: None,
             outcome: "received",
             greylist: None,
+            known: None,
             urls: None,
         }
     }
@@ -771,6 +782,17 @@ impl MxSink {
     }
 }
 
+impl MxSink {
+    fn sender_is_known(&self) -> bool {
+        let (Some(known), Some(sender)) = (self.known.as_ref(), self.sender.as_deref()) else {
+            return false;
+        };
+        known
+            .lock()
+            .is_ok_and(|known| known.is_known(sender, crate::reputation_store::unix_now()))
+    }
+}
+
 impl RecipientSink for MxSink {
     fn rcpt(&mut self, address: &str) -> RcptResult {
         // A bounce to one of our SRS addresses goes back to the original sender.
@@ -860,8 +882,8 @@ impl RecipientSink for MxSink {
     }
 
     fn check_data(&mut self, recipients: &[String]) -> Option<Failure> {
-        // Allow-listed senders skip greylisting.
-        if self.allowed {
+        // Allow-listed senders, and people our users wrote to, skip greylisting.
+        if self.allowed || self.sender_is_known() {
             return None;
         }
         let (greylist, ip) = (self.greylist.as_ref()?, self.client.0?);
@@ -1007,6 +1029,7 @@ pub struct MxServices {
     pub stats: Option<crate::stats::StatsRecorder>,
     pub trace: Option<crate::message_trace::Tracer>,
     pub greylist: Option<Arc<crate::greylist::Greylist>>,
+    pub known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
     pub urls: Option<Arc<crate::url_policy::UrlPolicy>>,
 }
 
@@ -1031,6 +1054,7 @@ impl MxServices {
             .with_stats(self.stats.clone())
             .with_trace(self.trace.clone())
             .with_greylist(self.greylist.clone())
+            .with_known_senders(self.known.clone())
             .with_url_policy(self.urls.clone())
         }
     }
@@ -1551,6 +1575,31 @@ mod tests {
     }
 
     #[test]
+    fn people_our_users_wrote_to_are_known_senders() {
+        let known = Arc::new(std::sync::Mutex::new(
+            crate::reputation_store::KnownSenders::new(16, 3600).unwrap(),
+        ));
+        known
+            .lock()
+            .unwrap()
+            .add("Partner@Example.org", crate::reputation_store::unix_now())
+            .unwrap();
+        let mut sink = MxSink::new(
+            Arc::new(Directory),
+            Arc::new(Queue::default()),
+            Arc::new(Notify::new()),
+            "mx.test",
+        )
+        .with_known_senders(Some(known));
+        sink.set_sender(Some("partner@example.org"));
+        assert!(sink.sender_is_known());
+        sink.set_sender(Some("stranger@example.org"));
+        assert!(!sink.sender_is_known());
+        sink.set_sender(None);
+        assert!(!sink.sender_is_known());
+    }
+
+    #[test]
     fn accepts_local_mail_into_one_queue_job_with_a_received_header() {
         let queue = Arc::new(Queue::default());
         let mut s = session(queue.clone(), true);
@@ -1683,6 +1732,7 @@ mod tests {
                 stats: None,
                 trace: None,
                 greylist: None,
+                known: None,
                 urls: None,
             }
             .sink_factory("mx.test".into()),

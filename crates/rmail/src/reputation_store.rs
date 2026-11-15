@@ -1,9 +1,9 @@
 //! Bounded reputation state: karma, known senders and guard counters.
 //!
 //! All state is in-memory and caller-owned; time is an explicit `u64` second
-//! value so decay, TTL expiry and notice windows are deterministic. Nothing
-//! here authenticates a message, delivers mail or emits notices — it only
-//! tracks bounded counts for a future SMTP hook.
+//! value so decay, TTL expiry and notice windows are deterministic. The MX
+//! session uses karma (via connection checks) and known senders (replies to
+//! our users skip greylisting); nothing here delivers mail.
 //!
 //! - [`KarmaStore`] keeps one integer score per key with half-life decay and a
 //!   hard TTL; expired entries are dropped and the map is capped.
@@ -16,6 +16,13 @@ use std::fmt;
 
 pub const MAX_ENTRIES_CEILING: usize = 100_000;
 pub const MAX_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Seconds since the Unix epoch, the clock these stores are fed with.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 pub const MAX_KEY_BYTES: usize = 320;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

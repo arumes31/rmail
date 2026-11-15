@@ -624,6 +624,13 @@ async fn serve() -> Result<(), String> {
             Some(layout.root.join("greylist.json")),
         );
         services.spawn(greylist.clone().save_loop(stop.subscribe()));
+        // Addresses our users wrote to in the last 90 days skip greylisting.
+        // shortcut: in memory, so a restart greylists replies once; persist it
+        // like karma if that matters.
+        let known_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            rmail::reputation_store::KnownSenders::new(65_536, 90 * 86_400)
+                .map_err(|_| "invalid known-senders limits")?,
+        ));
         tokio::spawn({
             let greylist = greylist.clone();
             async move { greylist.load().await }
@@ -1180,6 +1187,7 @@ async fn serve() -> Result<(), String> {
                         stats: Some(stats_recorder.clone()),
                         trace: Some(tracer.clone()),
                         greylist: Some(greylist.clone()),
+                        known: Some(known_senders.clone()),
                         urls: Some(url_policy.clone()),
                     }
                     .sink_factory(config.mail_hostname.clone()),
@@ -1218,6 +1226,7 @@ async fn serve() -> Result<(), String> {
                     quarantine: Some(quarantine_store.clone()),
                     trace: Some(tracer.clone()),
                     mail_root: Some(layout.mail.clone()),
+                    known: Some(known_senders.clone()),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());
