@@ -237,6 +237,11 @@ async fn serve() -> Result<(), String> {
     let mail_rules = rmail::mail_rules::MailRules::new(pool.clone());
     // Message trace / delivery reports (30 days in PostgreSQL).
     let (tracer, trace_writer) = rmail::message_trace::channel(pool.clone());
+    let tracer = match std::env::var("MESSAGE_TRACE_SUBJECTS").as_deref() {
+        Err(_) | Ok("true") | Ok("1") => tracer,
+        Ok("false") | Ok("0") => tracer.without_subjects(),
+        Ok(_) => return Err("MESSAGE_TRACE_SUBJECTS must be true or false".into()),
+    };
     // Early talker, HELO, DNSBL, FCrDNS and karma in front of rspamd (MX only).
     let connection_checks =
         rmail::connection_checks::ConnectionChecks::from_lookup(|key| std::env::var(key).ok())?;
