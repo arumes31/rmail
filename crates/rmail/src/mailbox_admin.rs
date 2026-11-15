@@ -1044,7 +1044,9 @@ mod tests {
                 "{folder}"
             );
         }
-        let archive = dir.path().join("deleted-mail/example.test/bob-1000-emptied");
+        let archive = dir
+            .path()
+            .join("deleted-mail/example.test/bob-1000-emptied");
         assert_eq!(std::fs::read(archive.join("INBOX/new/2")).unwrap(), b"b");
         assert_eq!(std::fs::read(archive.join(".Sent/cur/4")).unwrap(), b"c");
         // The archive is swept like a deleted mailbox.
