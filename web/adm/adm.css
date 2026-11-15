@@ -633,6 +633,13 @@
   max-width: 1060px;
 }
 
+.adm-toplists {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 0 20px;
+  max-width: 1060px;
+}
+
 .adm-card {
   min-height: 172px;
   padding: 0 10px 10px;

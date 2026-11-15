@@ -438,14 +438,17 @@ async fn message_trace_postgres_contract() {
         ("received", "Bob@Example.TEST"),
         ("delivered", "carol@example.test"),
     ] {
-        tracer.record(rmail::message_trace::Event::about(
-            rmail::message_trace::Direction::Inbound,
-            event,
-            Some("trace-sender@example.org"),
-            &[recipient.to_owned()],
-            b"Subject: Traced\r\nMessage-ID: <t1@example.org>\r\n\r\nbody\r\n",
-            "",
-        ));
+        tracer.record(
+            rmail::message_trace::Event::about(
+                rmail::message_trace::Direction::Inbound,
+                event,
+                Some("trace-sender@example.org"),
+                &[recipient.to_owned()],
+                b"Subject: Traced\r\nMessage-ID: <t1@example.org>\r\n\r\nbody\r\n",
+                "",
+            )
+            .with_client(Some("198.51.100.20".parse().unwrap())),
+        );
     }
     // Stopping flushes everything already queued.
     stop_tx.send(true).unwrap();
@@ -493,4 +496,9 @@ async fn message_trace_postgres_contract() {
     let top = get("/api/v1/admin/trace/top?days=1").await;
     assert_eq!(top["senders"][0]["address"], "trace-sender@example.org");
     assert_eq!(top["recipients"][0]["address"], "bob@example.test");
+    assert_eq!(top["clients"][0]["address"], "198.51.100.20");
+    assert_eq!(top["clients"][0]["messages"], 2);
+    let day = get("/api/v1/admin/trace/top?hours=24").await;
+    assert_eq!(day["hours"], 24);
+    assert_eq!(day["senders"][0]["messages"], 1);
 }

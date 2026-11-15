@@ -923,6 +923,7 @@ impl RecipientSink for MxSink {
                 message,
                 &detail,
             )
+            .with_client(self.client.0)
         });
         result
     }

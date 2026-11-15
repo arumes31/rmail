@@ -413,6 +413,24 @@ x@unknown.test,X,correct horse battery,
     assert!(matches!(disabled, Route::Rejected(f) if f.status == "5.2.1"));
     let (status, _) = call(&router, "DELETE", "/api/v1/admin/domains/native.test", None).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    // Emptying keeps the mailbox and its folders, moves the messages away.
+    std::fs::write(mail_root.join("native.test/ann/Maildir/cur/1"), b"x").unwrap();
+    let empty = "/api/v1/admin/mailboxes/ann@native.test/empty";
+    let (status, _) = call(&router, "POST", empty, Some(r#"{"confirm":false}"#)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, emptied) = call(&router, "POST", empty, Some(r#"{"confirm":true}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{emptied}");
+    assert_eq!(emptied["moved"], 1);
+    assert!(mail_root.join("native.test/ann/Maildir/cur").is_dir());
+    assert!(!mail_root.join("native.test/ann/Maildir/cur/1").exists());
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes/nobody@native.test/empty",
+        Some(r#"{"confirm":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(
         &router,
         "DELETE",

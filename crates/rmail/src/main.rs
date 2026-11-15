@@ -242,6 +242,13 @@ async fn serve() -> Result<(), String> {
     // Early talker, HELO, DNSBL, FCrDNS and karma in front of rspamd (MX only).
     let connection_checks =
         rmail::connection_checks::ConnectionChecks::from_lookup(|key| std::env::var(key).ok())?;
+    tokio::spawn({
+        let (pool, checks) = (pool.clone(), connection_checks.clone());
+        async move { rmail::admin_settings::load_karma(&pool, &checks).await }
+    });
+    // Secret-free overview of the running configuration for the admin center.
+    let settings_summary =
+        rmail::admin_settings::summary(&config, &connection_checks, |key| std::env::var(key).ok());
     let connections = std::sync::Arc::new(
         rmail::connection_registry::ConnectionRegistry::new(
             rmail::connection_registry::RegistryLimits::default(),
@@ -862,8 +869,20 @@ async fn serve() -> Result<(), String> {
                 .router(),
             );
             let admin_router = admin_router.merge(
-                std::sync::Arc::new(rmail::message_trace::TraceAdminState::new(
+                std::sync::Arc::new(
+                    rmail::message_trace::TraceAdminState::new(
+                        pool.clone(),
+                        gate_authorizer.clone(),
+                    )
+                    .with_live(&tracer),
+                )
+                .router(),
+            );
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::admin_settings::SettingsAdminState::new(
+                    settings_summary.clone(),
                     pool.clone(),
+                    connection_checks.clone(),
                     gate_authorizer.clone(),
                 ))
                 .router(),
