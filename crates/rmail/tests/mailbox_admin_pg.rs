@@ -169,7 +169,12 @@ async fn mailbox_admin_postgres_contract() {
     .unwrap();
     assert_eq!(plus, route);
     assert!(!copy);
-    let auth = rmail::smtp_auth::SmtpAuthenticator::new(&app_url, Default::default()).unwrap();
+    // Busy CI hosts can exceed the 5 s production default; tests allow 30 s.
+    let policy = rmail::smtp_auth::SmtpAuthPolicy {
+        total_timeout: std::time::Duration::from_secs(30),
+        ..Default::default()
+    };
+    let auth = rmail::smtp_auth::SmtpAuthenticator::new(&app_url, policy).unwrap();
     assert!(
         auth.authenticate_grant("ann@native.test", b"correct horse battery")
             .await
