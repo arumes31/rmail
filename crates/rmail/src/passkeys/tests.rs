@@ -508,6 +508,7 @@ impl AdminUserLookup for Admins {
             password_hash: "$6$x$y".into(),
             disabled: self.disabled.load(std::sync::atomic::Ordering::Relaxed),
             role: Role::Viewer,
+            domains: Vec::new(),
         });
         Box::pin(async move { Ok(record) })
     }

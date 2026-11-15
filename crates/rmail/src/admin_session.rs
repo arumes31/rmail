@@ -389,10 +389,13 @@ impl SessionStore {
             .map_err(|()| SessionError::Verifier)?
             .filter(|record| !record.disabled)
             .ok_or(SessionError::InvalidCredentials)?;
+        // The session keeps the account's domains, so a domain admin signed
+        // in with a passkey is scoped exactly like after a password login.
         let identity = AdminIdentity {
             id: record.id,
             username,
             role: record.role,
+            domains: record.domains.clone(),
             fingerprint: fingerprint(&record.password_hash),
         };
         lookup.record_login(identity.id).await;

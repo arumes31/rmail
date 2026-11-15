@@ -308,9 +308,18 @@ mod tests {
     async fn passkey_sign_in_needs_no_session_but_passkey_management_does() {
         let reached = || async { "reached" };
         let inner = Router::new()
-            .route("/api/v1/admin/session/passkey/options", axum::routing::post(reached))
-            .route("/api/v1/admin/session/passkey", axum::routing::post(reached))
-            .route("/api/v1/admin/session/passkeys", axum::routing::post(reached));
+            .route(
+                "/api/v1/admin/session/passkey/options",
+                axum::routing::post(reached),
+            )
+            .route(
+                "/api/v1/admin/session/passkey",
+                axum::routing::post(reached),
+            )
+            .route(
+                "/api/v1/admin/session/passkeys",
+                axum::routing::post(reached),
+            );
         let app = with_auth(inner, Arc::new(StaticToken::new(TOKEN).unwrap()));
         let post = |uri: &str| {
             Request::builder()
@@ -319,7 +328,10 @@ mod tests {
                 .body(Body::empty())
                 .unwrap()
         };
-        for open in ["/api/v1/admin/session/passkey/options", "/api/v1/admin/session/passkey"] {
+        for open in [
+            "/api/v1/admin/session/passkey/options",
+            "/api/v1/admin/session/passkey",
+        ] {
             let response = app.clone().oneshot(post(open)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{open}");
         }
