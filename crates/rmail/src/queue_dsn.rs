@@ -8,7 +8,6 @@
 //! No SMTP transaction is opened here; `queue_worker` later delivers the DSN
 //! jobs through its injected callback.
 
-
 use crate::bounce::{
     BounceAction, BounceContext, BounceError, BounceLimits, BounceTemplate, render,
 };
