@@ -7,19 +7,26 @@
 //! POST /api/v1/user/mail/folders        {"name"}             create
 //! POST /api/v1/user/mail/folders/rename {"from","to"}
 //! POST /api/v1/user/mail/folders/delete {"name"}             with its messages
-//! GET  /api/v1/user/mail/messages?folder=INBOX&offset=0&limit=50   newest first
+//! POST /api/v1/user/mail/folders/subscribe {"name","subscribed"}  shared with IMAP
+//! POST /api/v1/user/mail/folders/empty  {"name"}             Trash and Junk only
+//! GET  /api/v1/user/mail/messages?folder=INBOX&offset=0&limit=50   newest first, with "thread"
 //! GET  /api/v1/user/mail/message?folder=INBOX&uid=7                marks it read
 //! GET  /api/v1/user/mail/search?folder=INBOX&q=invoice              headers + small bodies
 //! GET  /api/v1/user/mail/attachment?folder=INBOX&uid=7&index=1     download
+//! GET  /api/v1/user/mail/attachments.zip?folder=INBOX&uid=7        all of them as one ZIP
 //! POST /api/v1/user/mail/flags   {"folder","uids":[..],"add":[..],"remove":[..]}
 //! POST /api/v1/user/mail/move    {"folder","uids":[..],"to":"Archive"}
+//! POST /api/v1/user/mail/copy    {"folder","uids":[..],"to":"Archive"}
 //! POST /api/v1/user/mail/delete  {"folder","uids":[..]}   to Trash; in Trash: gone
 //! POST /api/v1/user/mail/send    {"to":[..],"cc","bcc","subject","text",
-//!                                 "in_reply_to","references","attachments":[{name,type,data}]}
+//!                                 "in_reply_to","references","attachments":[{name,type,data}],
+//!                                 "forward":{"folder","uid"}}  adds the original's attachments
 //! POST /api/v1/user/mail/draft   same body; saved to Drafts
-//! GET  /api/v1/user/mail/settings  {"vacation":{..},"rules":[..],"custom_script":false}
+//! GET  /api/v1/user/mail/settings  {"vacation":{..},"rules":[..],"spam_to_junk",
+//!                                   "custom_script":false,"script":".."}
 //! PUT  /api/v1/user/mail/settings  out-of-office + inbox rules -> the user's Sieve script
-//! GET/PUT /api/v1/user/mail/prefs   {"display_name","signature"}
+//! PUT  /api/v1/user/mail/sieve     {"script"}  hand-written script; replaces the form's
+//! GET/PUT /api/v1/user/mail/prefs   {"display_name","signature","canned":[{name,text}]}
 //! GET  /api/v1/user/mail/identities  own address + aliases that deliver to it
 //! POST /api/v1/user/password        {"current","new"}
 //! ```
@@ -114,12 +121,19 @@ impl WebmailState {
             )
             .route("/api/v1/user/mail/folders/rename", post(rename_folder))
             .route("/api/v1/user/mail/folders/delete", post(delete_folder))
+            .route(
+                "/api/v1/user/mail/folders/subscribe",
+                post(subscribe_folder),
+            )
+            .route("/api/v1/user/mail/folders/empty", post(empty_folder))
             .route("/api/v1/user/mail/messages", get(messages))
             .route("/api/v1/user/mail/message", get(message))
             .route("/api/v1/user/mail/search", get(search))
             .route("/api/v1/user/mail/attachment", get(attachment))
+            .route("/api/v1/user/mail/attachments.zip", get(attachments_zip))
             .route("/api/v1/user/mail/flags", post(flags))
             .route("/api/v1/user/mail/move", post(move_messages))
+            .route("/api/v1/user/mail/copy", post(copy_messages))
             .route("/api/v1/user/mail/delete", post(delete))
             .route("/api/v1/user/mail/send", post(send))
             .route("/api/v1/user/mail/draft", post(draft))
@@ -127,6 +141,7 @@ impl WebmailState {
                 "/api/v1/user/mail/settings",
                 get(get_settings).put(put_settings),
             )
+            .route("/api/v1/user/mail/sieve", axum::routing::put(put_sieve))
             .route("/api/v1/user/mail/prefs", get(get_prefs).put(put_prefs))
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/password", post(change_password))
@@ -192,6 +207,8 @@ async fn folders(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> 
     };
     blocking(move || {
         let entries = mailbox.entries().map_err(mailbox_error)?;
+        // The IMAP server's subscription list, so both clients agree.
+        let subscribed = mailbox.subscriptions().map_err(mailbox_error)?;
         let mut folders = Vec::with_capacity(entries.len());
         for entry in entries {
             let Some(snapshot) = mailbox.snapshot(&entry.name).map_err(mailbox_error)? else {
@@ -206,6 +223,8 @@ async fn folders(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> 
                 "name": entry.name,
                 "total": snapshot.messages.len(),
                 "unread": unread,
+                "subscribed": entry.name.eq_ignore_ascii_case("INBOX")
+                    || subscribed.contains(&entry.name),
             }));
         }
         Ok(Json(json!({ "folders": folders })).into_response())
@@ -221,6 +240,8 @@ struct FolderRequest {
     from: String,
     #[serde(default)]
     to: String,
+    #[serde(default)]
+    subscribed: bool,
 }
 
 async fn folder_change(
@@ -270,6 +291,53 @@ async fn delete_folder(
     folder_change(state, headers, move |m| m.delete_mailbox(&request.name)).await
 }
 
+async fn subscribe_folder(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<FolderRequest>,
+) -> Response {
+    folder_change(state, headers, move |m| {
+        if m.snapshot(&request.name)?.is_none() {
+            return Err(MailboxError::NotFound);
+        }
+        m.set_subscribed(&request.name, request.subscribed)
+    })
+    .await
+}
+
+/// Remove every message of Trash or Junk for good.
+async fn empty_folder(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<FolderRequest>,
+) -> Response {
+    if !["Trash", "Junk"]
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(&request.name))
+    {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "only Trash and Junk can be emptied",
+        );
+    }
+    folder_change(state, headers, move |m| {
+        let snapshot = m.snapshot(&request.name)?.ok_or(MailboxError::NotFound)?;
+        let uids: Vec<u32> = snapshot.messages.iter().map(|m| m.uid).collect();
+        for uid in &uids {
+            m.store_flags(
+                &request.name,
+                *uid,
+                &FlagUpdate {
+                    mode: StoreMode::Add,
+                    flags: vec!["\\Deleted".into()],
+                },
+            )?;
+        }
+        m.expunge(&request.name, &uids).map(|_| ())
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     folder: Option<String>,
@@ -293,14 +361,111 @@ fn head_of(message: &Message) -> Vec<u8> {
 }
 
 fn summary(message: &Message) -> Value {
+    summarize(message).0
+}
+
+/// What conversation grouping needs from one message.
+#[derive(Debug, Default)]
+struct ThreadHeaders {
+    id: Option<String>,
+    /// In-Reply-To and References message IDs.
+    parents: Vec<String>,
+    subject: String,
+    is_reply: bool,
+}
+
+/// The `<...>` message IDs in a header value (bounded).
+fn message_ids(value: &str) -> Vec<String> {
+    value
+        .split('<')
+        .skip(1)
+        .filter_map(|rest| rest.split_once('>'))
+        .map(|(id, _)| id.trim().to_owned())
+        .filter(|id| !id.is_empty() && id.len() <= 250)
+        .take(50)
+        .collect()
+}
+
+/// Subject without reply/forward prefixes, lowercased; and whether it had one.
+fn base_subject(subject: &str) -> (String, bool) {
+    let mut rest = subject.trim();
+    let mut prefixed = false;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(len) = ["re:", "fw:", "fwd:", "aw:", "wg:"]
+            .iter()
+            .find(|p| lower.starts_with(*p))
+            .map(|p| p.len())
+        else {
+            break;
+        };
+        rest = rest[len..].trim_start();
+        prefixed = true;
+    }
+    (rest.to_lowercase(), prefixed)
+}
+
+/// For each message, the index of the first (newest, the list is newest
+/// first) message of its conversation: linked by Message-ID, In-Reply-To and
+/// References; replies without those headers join by subject.
+fn thread_groups(items: &[ThreadHeaders]) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (root(parent, a), root(parent, b));
+        parent[a.max(b)] = a.min(b);
+    }
+    let mut parent: Vec<usize> = (0..items.len()).collect();
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut subjects: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        for id in item.id.iter().chain(&item.parents) {
+            match seen.get(id.as_str()) {
+                Some(&j) => join(&mut parent, i, j),
+                None => {
+                    seen.insert(id.as_str(), i);
+                }
+            }
+        }
+        if !item.subject.is_empty() {
+            subjects.entry(item.subject.as_str()).or_insert(i);
+        }
+    }
+    for (i, item) in items.iter().enumerate() {
+        if item.is_reply
+            && item.parents.is_empty()
+            && let Some(&j) = subjects.get(item.subject.as_str())
+        {
+            join(&mut parent, i, j);
+        }
+    }
+    (0..items.len()).map(|i| root(&mut parent, i)).collect()
+}
+
+fn summarize(message: &Message) -> (Value, ThreadHeaders) {
     let fields = crate::mime::header_fields(&head_of(message));
     let field = |name: &str| {
         crate::mime::header(&fields, name)
             .map(crate::mime::decode_words)
             .unwrap_or_default()
     };
+    let (subject, is_reply) = base_subject(&field("subject"));
+    let raw = |name: &str| crate::mime::header(&fields, name).unwrap_or("");
+    let mut parents = message_ids(raw("in-reply-to"));
+    parents.extend(message_ids(raw("references")));
+    let thread = ThreadHeaders {
+        id: message_ids(raw("message-id")).into_iter().next(),
+        parents,
+        subject,
+        is_reply,
+    };
     let content_type = field("content-type").to_ascii_lowercase();
-    json!({
+    let value = json!({
         "uid": message.uid,
         "from": field("from"),
         "to": field("to"),
@@ -312,7 +477,8 @@ fn summary(message: &Message) -> Value {
         "flagged": has(&message.flags, "\\Flagged"),
         "answered": has(&message.flags, "\\Answered"),
         "attachments": content_type.starts_with("multipart/mixed"),
-    })
+    });
+    (value, thread)
 }
 
 async fn messages(
@@ -333,14 +499,21 @@ async fn messages(
             .map_err(mailbox_error)?
             .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
         let total = snapshot.messages.len();
-        let page: Vec<Value> = snapshot
+        let (mut page, threads): (Vec<Value>, Vec<ThreadHeaders>) = snapshot
             .messages
             .iter()
             .rev()
             .skip(offset)
             .take(limit)
-            .map(summary)
-            .collect();
+            .map(summarize)
+            .unzip();
+        // shortcut: conversations are grouped within one page, not across
+        // the whole folder; the client asks for large pages in that view.
+        let groups = thread_groups(&threads);
+        let uids: Vec<Value> = page.iter().map(|m| m["uid"].clone()).collect();
+        for (row, group) in page.iter_mut().zip(groups) {
+            row["thread"] = uids[group].clone();
+        }
         Ok(Json(json!({ "folder": folder, "total": total, "messages": page })).into_response())
     })
     .await
@@ -460,10 +633,17 @@ async fn message(
                 .find(|p| !p.attachment && p.media_type == media_type)
                 .map(|p| p.text().chars().take(MAX_BODY_CHARS).collect::<String>())
         };
+        let (html, inline_images) = match body("text/html") {
+            Some(html) => {
+                let (html, count) = inline_cid_images(&html, &parts);
+                (Some(html), count)
+            }
+            None => (None, 0),
+        };
         let attachments: Vec<Value> = parts
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.attachment || (p.filename.is_some() && p.content_id.is_none()))
+            .filter(|(_, p)| listed_attachment(p))
             .map(|(index, p)| {
                 json!({
                     "index": index,
@@ -495,13 +675,79 @@ async fn message(
             "message_id": field("message-id"),
             "flagged": has(&message.flags, "\\Flagged"),
             "text": body("text/plain"),
-            "html": body("text/html"),
+            "html": html,
+            "inline_images": inline_images,
             "attachments": attachments,
             "security": security_of(&message.raw),
         }))
         .into_response())
     })
     .await
+}
+
+/// Parts shown as attachments: inline images referenced by Content-ID are not.
+fn listed_attachment(part: &crate::mime::Part) -> bool {
+    part.attachment || (part.filename.is_some() && part.content_id.is_none())
+}
+
+/// Inline images in one message may add at most this much to the HTML.
+const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Replace `cid:` references with `data:` URIs of the matching image parts.
+/// The sandboxed frame cannot send the session token, so the images travel
+/// inside the HTML; the page's CSP already allows `data:` images and nothing
+/// remote. Returns the HTML and how many images were embedded.
+fn inline_cid_images(html: &str, parts: &[crate::mime::Part]) -> (String, usize) {
+    use base64::Engine as _;
+    let mut out = html.to_owned();
+    let mut count = 0;
+    let mut budget = MAX_INLINE_IMAGE_BYTES;
+    for part in parts {
+        let Some(id) = part.content_id.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let safe_type = part.media_type.starts_with("image/")
+            && part.media_type != "image/svg+xml"
+            && part
+                .media_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/.+-".contains(&b));
+        if !safe_type || part.body.len() > budget {
+            continue;
+        }
+        let needle = format!("cid:{id}");
+        let mut replaced = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        let mut data_uri = None;
+        while let Some(at) = rest.find(&needle) {
+            let after = &rest[at + needle.len()..];
+            // Whole references only: `cid:a` must not match `cid:ab`.
+            let whole = after
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '"' | '\'' | ')' | '>') || c.is_whitespace());
+            replaced.push_str(&rest[..at]);
+            if whole {
+                replaced.push_str(data_uri.get_or_insert_with(|| {
+                    format!(
+                        "data:{};base64,{}",
+                        part.media_type,
+                        base64::engine::general_purpose::STANDARD.encode(&part.body)
+                    )
+                }));
+            } else {
+                replaced.push_str(&needle);
+            }
+            rest = after;
+        }
+        replaced.push_str(rest);
+        if data_uri.is_some() {
+            budget -= part.body.len();
+            count += 1;
+            out = replaced;
+        }
+    }
+    (out, count)
 }
 
 async fn attachment(
@@ -548,6 +794,126 @@ async fn attachment(
         Ok(response)
     })
     .await
+}
+
+/// All attachments of a message as one uncompressed ZIP.
+async fn attachments_zip(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<MessageQuery>,
+) -> Response {
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    blocking(move || {
+        let message = load(&mailbox, &query.folder, query.uid)?;
+        let parts = crate::mime::parts(&message.raw);
+        let mut used = std::collections::HashSet::new();
+        let files: Vec<(String, &[u8])> = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| listed_attachment(p))
+            .map(|(index, p)| {
+                let name: String = p
+                    .filename
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+                    .take(200)
+                    .collect();
+                let name = name.trim_start_matches('.').trim().to_owned();
+                let mut name = if name.is_empty() {
+                    format!("attachment-{index}")
+                } else {
+                    name
+                };
+                // Same name twice would overwrite on extraction.
+                if !used.insert(name.clone()) {
+                    name = format!("{index}-{name}");
+                    used.insert(name.clone());
+                }
+                (name, p.body.as_slice())
+            })
+            .collect();
+        if files.is_empty() {
+            return Err(reply(StatusCode::NOT_FOUND, "no attachments"));
+        }
+        let mut response = zip_store(&files).into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/zip"),
+        );
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"attachments.zip\""),
+        );
+        Ok(response)
+    })
+    .await
+}
+
+/// CRC-32 (IEEE), as ZIP needs it.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A STORE-only (no compression) ZIP archive. Mail attachments are bounded
+/// by the message size limit, far below ZIP's 4 GiB and 65535-entry limits.
+fn zip_store(files: &[(String, &[u8])]) -> Vec<u8> {
+    let u32_of = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let u16_of = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in files {
+        let offset = u32_of(out.len());
+        // Shared by the local and central headers: version needed 2.0,
+        // UTF-8 names, stored, 1980-01-01 00:00, CRC, sizes, name length.
+        let mut common = Vec::with_capacity(26);
+        for value in [20u16, 0x0800, 0, 0, 0x21] {
+            common.extend_from_slice(&value.to_le_bytes());
+        }
+        common.extend_from_slice(&crc32(data).to_le_bytes());
+        common.extend_from_slice(&u32_of(data.len()).to_le_bytes());
+        common.extend_from_slice(&u32_of(data.len()).to_le_bytes());
+        common.extend_from_slice(&u16_of(name.len()).to_le_bytes());
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&common);
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&common);
+        // Extra, comment, disk number, internal and external attributes.
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = u32_of(out.len());
+    let central_size = u32_of(central.len());
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]); // this disk, disk with the directory
+    out.extend_from_slice(&u16_of(files.len()).to_le_bytes());
+    out.extend_from_slice(&u16_of(files.len()).to_le_bytes());
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment length
+    out
 }
 
 fn percent_encode(value: &str) -> String {
@@ -688,6 +1054,33 @@ async fn move_messages(
     .await
 }
 
+async fn copy_messages(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<MoveRequest>,
+) -> Response {
+    let mut mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let Some(to) = request
+        .to
+        .filter(|to| !to.is_empty() && *to != request.folder)
+    else {
+        return reply(StatusCode::BAD_REQUEST, "choose another folder");
+    };
+    if request.uids.len() > MAX_UIDS {
+        return reply(StatusCode::BAD_REQUEST, "too many messages");
+    }
+    blocking(move || {
+        let copied = mailbox
+            .copy(&request.folder, &request.uids, &to, false)
+            .map_err(mailbox_error)?;
+        Ok(Json(json!({ "copied": copied.len() })).into_response())
+    })
+    .await
+}
+
 async fn delete(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
@@ -762,6 +1155,46 @@ struct SendRequest {
     attachments: Vec<Upload>,
     /// Send as one of the user's identities (default: the mailbox address).
     from: Option<String>,
+    /// Forwarding: the original message, whose attachments are added.
+    forward: Option<MessageRef>,
+}
+
+#[derive(Deserialize)]
+struct MessageRef {
+    folder: String,
+    uid: u32,
+}
+
+/// Add the attachments of the message being forwarded to `request`.
+async fn add_forwarded(
+    state: &WebmailState,
+    headers: &HeaderMap,
+    request: &mut SendRequest,
+) -> Result<(), Response> {
+    use base64::Engine as _;
+    let Some(source) = request.forward.take() else {
+        return Ok(());
+    };
+    let mailbox = state.open(headers)?;
+    let uploads = tokio::task::spawn_blocking(move || {
+        let message = load(&mailbox, &source.folder, source.uid)?;
+        Ok::<_, Response>(
+            crate::mime::parts(&message.raw)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, p)| listed_attachment(p))
+                .map(|(index, p)| Upload {
+                    name: p.filename.unwrap_or_else(|| format!("attachment-{index}")),
+                    content_type: Some(p.media_type),
+                    data: base64::engine::general_purpose::STANDARD.encode(&p.body),
+                })
+                .collect::<Vec<_>>(),
+        )
+    })
+    .await
+    .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"))??;
+    request.attachments.extend(uploads);
+    Ok(())
 }
 
 const MAX_RECIPIENTS: usize = 100;
@@ -979,7 +1412,7 @@ fn now_secs() -> u64 {
 async fn send(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
-    Json(request): Json<SendRequest>,
+    Json(mut request): Json<SendRequest>,
 ) -> Response {
     let Some((address, grant)) = state.users.session_grant(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -998,6 +1431,9 @@ async fn send(
             return reply(StatusCode::FORBIDDEN, "you cannot send as that address");
         }
         sender = chosen;
+    }
+    if let Err(response) = add_forwarded(&state, &headers, &mut request).await {
+        return response;
     }
     let prefs = match &state.pool {
         Some(pool) => load_prefs(pool, &address).await,
@@ -1046,11 +1482,14 @@ async fn send(
 async fn draft(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
-    Json(request): Json<SendRequest>,
+    Json(mut request): Json<SendRequest>,
 ) -> Response {
     let Some(address) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
+    if let Err(response) = add_forwarded(&state, &headers, &mut request).await {
+        return response;
+    }
     let (message, _) = match compose(&address, &request, now_secs()) {
         Ok(built) => built,
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
@@ -1074,6 +1513,26 @@ struct Prefs {
     /// ASCII-armored OpenPGP public key, sent as an Autocrypt header.
     #[serde(default)]
     pgp_public_key: String,
+    /// Saved text snippets to insert while writing.
+    #[serde(default)]
+    canned: Vec<Canned>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+struct Canned {
+    name: String,
+    text: String,
+}
+
+fn valid_canned(canned: &[Canned]) -> bool {
+    canned.len() <= 50
+        && canned.iter().all(|c| {
+            let name = c.name.trim();
+            !name.is_empty()
+                && name.chars().count() <= 80
+                && !name.chars().any(char::is_control)
+                && c.text.len() <= 8000
+        })
 }
 
 /// Base64 key data of an armored OpenPGP public key, or `None`.
@@ -1212,6 +1671,12 @@ async fn put_prefs(
         || prefs.signature.len() > 4000
     {
         return reply(StatusCode::BAD_REQUEST, "check the name and signature");
+    }
+    if !valid_canned(&prefs.canned) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "canned responses need a name (80 characters) and at most 8000 characters of text; at most 50",
+        );
     }
     if !prefs.pgp_public_key.trim().is_empty()
         && (prefs.pgp_public_key.len() > 32 * 1024 || pgp_keydata(&prefs.pgp_public_key).is_none())
@@ -1386,7 +1851,7 @@ struct InboxRule {
     /// `from`, `to` or `subject`.
     field: String,
     contains: String,
-    /// `move`, `delete` or `forward`.
+    /// `move`, `copy`, `delete` or `forward`.
     action: String,
     #[serde(default)]
     target: String,
@@ -1398,6 +1863,9 @@ struct MailSettings {
     vacation: Vacation,
     #[serde(default)]
     rules: Vec<InboxRule>,
+    /// File mail the spam filter tagged (`X-Spam: Yes`) into Junk.
+    #[serde(default)]
+    spam_to_junk: bool,
 }
 
 fn sieve_string(value: &str) -> String {
@@ -1417,6 +1885,15 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
     }
     let mut body = String::new();
     let mut fileinto = false;
+    let mut copy = false;
+    // First, so later rules and automatic replies never see spam.
+    if settings.spam_to_junk {
+        fileinto = true;
+        body.push_str(
+            "if anyof (header :is \"x-spam\" \"yes\", header :is \"x-spam-flag\" \"yes\") \
+{ fileinto \"Junk\"; stop; }\n",
+        );
+    }
     for rule in &settings.rules {
         let needle = rule.contains.trim();
         if needle.is_empty() || needle.len() > 200 {
@@ -1432,12 +1909,17 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
             _ => return Err("unknown rule condition"),
         };
         let target = rule.target.trim();
+        let folder_ok = !target.is_empty() && target.len() <= 128 && !target.contains(['/', '\\']);
         let action = match rule.action.as_str() {
-            "move"
-                if !target.is_empty() && target.len() <= 128 && !target.contains(['/', '\\']) =>
-            {
+            "move" if folder_ok => {
                 fileinto = true;
                 format!("fileinto {}; stop;", sieve_string(target))
+            }
+            // A copy keeps the original in the inbox and lets later rules run.
+            "copy" if folder_ok => {
+                fileinto = true;
+                copy = true;
+                format!("fileinto :copy {};", sieve_string(target))
             }
             "delete" => "discard; stop;".to_owned(),
             "forward" if valid_address(target) => format!("redirect {};", sieve_string(target)),
@@ -1469,6 +1951,9 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
     let mut extensions = Vec::new();
     if fileinto {
         extensions.push("\"fileinto\"");
+    }
+    if copy {
+        extensions.push("\"copy\"");
     }
     if vacation.enabled {
         extensions.push("\"vacation\"");
@@ -1512,7 +1997,9 @@ async fn get_settings(State(state): State<Arc<WebmailState>>, headers: HeaderMap
         Ok(Json(json!({
             "vacation": settings.vacation,
             "rules": settings.rules,
+            "spam_to_junk": settings.spam_to_junk,
             "custom_script": custom,
+            "script": script.unwrap_or_default(),
         }))
         .into_response())
     })
@@ -1536,6 +2023,70 @@ async fn put_settings(
     let script = match settings_script(&settings) {
         Ok(script) => script,
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
+    };
+    blocking(move || {
+        let result = match script {
+            Some(text) => sieve.write(&address, &text),
+            None => sieve.remove(&address),
+        };
+        result.map_err(|_| {
+            reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mail rules could not be saved",
+            )
+        })?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct RawScript {
+    script: String,
+}
+
+/// A hand-written script: checked like ManageSieve, or the problem with it.
+fn check_raw_script(text: &str) -> Result<String, String> {
+    // Without the settings marker the form treats it as hand-written.
+    let text = match text.lines().next() {
+        Some(first) if first.starts_with(SETTINGS_MARKER) => {
+            text.split_once('\n').map_or("", |(_, rest)| rest)
+        }
+        _ => text,
+    };
+    if text.len() > crate::sieve_store::MAX_SCRIPT_BYTES {
+        return Err("the script is larger than 64 KB".into());
+    }
+    let parsed = crate::sieve::Validator::new(crate::sieve::Limits::default())
+        .map_err(|_| "the script cannot be checked".to_owned())?
+        .validate(text.as_bytes())
+        .map_err(|error| format!("script error at {error}"))?;
+    crate::sieve_exec::check_supported(&parsed)
+        .map_err(|_| "the script uses a command delivery cannot run".to_owned())?;
+    Ok(text.to_owned())
+}
+
+async fn put_sieve(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<RawScript>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(sieve) = state.sieve.clone() else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mail rules are not configured",
+        );
+    };
+    let script = if request.script.trim().is_empty() {
+        None
+    } else {
+        match check_raw_script(&request.script) {
+            Ok(text) => Some(text),
+            Err(problem) => return reply(StatusCode::BAD_REQUEST, &problem),
+        }
     };
     blocking(move || {
         let result = match script {
@@ -1694,6 +2245,128 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[test]
+    fn conversations_group_by_references_then_subject() {
+        let item = |id: &str, parents: &[&str], subject: &str| {
+            let (subject, is_reply) = base_subject(subject);
+            ThreadHeaders {
+                id: (!id.is_empty()).then(|| id.to_owned()),
+                parents: parents.iter().map(|p| (*p).to_owned()).collect(),
+                subject,
+                is_reply,
+            }
+        };
+        // Newest first, like the list.
+        let items = [
+            item("c@x", &["a@x", "b@x"], "Re: Re: Plan"),
+            item("other@x", &[], "Lunch"),
+            item("b@x", &["a@x"], "RE: Plan"),
+            // Only In-Reply-To of the middle message: still the same thread.
+            item("d@x", &["b@x"], "Aw: Plan"),
+            item("a@x", &[], "Plan"),
+            // No reference headers: joins by subject only as a reply.
+            item("", &[], "Fwd: lunch"),
+            item("e@x", &[], "Lunch"),
+        ];
+        assert_eq!(thread_groups(&items), vec![0, 1, 0, 0, 0, 1, 6]);
+        assert_eq!(
+            message_ids("<a@x> <b@x>\r\n <c@x>"),
+            vec!["a@x", "b@x", "c@x"]
+        );
+        assert_eq!(base_subject("Re: FW: Hi"), ("hi".to_owned(), true));
+        assert!(thread_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn cid_references_become_data_uris() {
+        let part = |id: &str, media_type: &str, body: &[u8]| crate::mime::Part {
+            media_type: media_type.into(),
+            charset: None,
+            filename: None,
+            attachment: false,
+            content_id: Some(id.into()),
+            body: body.to_vec(),
+        };
+        let parts = [
+            part("logo", "image/png", b"PNG"),
+            part("x", "image/svg+xml", b"<svg/>"),
+        ];
+        let html = r#"<img src="cid:logo"><img src='cid:logo2'><img src="cid:x">"#;
+        let (out, count) = inline_cid_images(html, &parts);
+        assert_eq!(count, 1);
+        assert_eq!(
+            out,
+            r#"<img src="data:image/png;base64,UE5H"><img src='cid:logo2'><img src="cid:x">"#
+        );
+        let (same, none) = inline_cid_images("<p>no images</p>", &parts);
+        assert_eq!((same.as_str(), none), ("<p>no images</p>", 0));
+    }
+
+    #[test]
+    fn zip_store_writes_a_valid_archive() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let files: Vec<(String, &[u8])> = vec![
+            ("a.txt".into(), b"hello".as_slice()),
+            ("b/ü.bin".into(), b"".as_slice()),
+        ];
+        let zip = zip_store(&files);
+        let u16_at = |at: usize| u16::from_le_bytes([zip[at], zip[at + 1]]) as usize;
+        let u32_at =
+            |at: usize| u32::from_le_bytes([zip[at], zip[at + 1], zip[at + 2], zip[at + 3]]);
+        // End of central directory: 22 bytes, no comment.
+        let end = zip.len() - 22;
+        assert_eq!(u32_at(end), 0x0605_4b50);
+        assert_eq!(u16_at(end + 10), 2);
+        let mut central = u32_at(end + 16) as usize;
+        assert_eq!(central + u32_at(end + 12) as usize, end);
+        for (name, data) in &files {
+            assert_eq!(u32_at(central), 0x0201_4b50);
+            let crc = u32_at(central + 16);
+            assert_eq!(crc, crc32(data));
+            assert_eq!(u32_at(central + 24) as usize, data.len());
+            let name_len = u16_at(central + 28);
+            assert_eq!(&zip[central + 46..central + 46 + name_len], name.as_bytes());
+            // The local header it points to carries the same data.
+            let local = u32_at(central + 42) as usize;
+            assert_eq!(u32_at(local), 0x0403_4b50);
+            assert_eq!(u16_at(local + 8), 0, "stored");
+            assert_eq!(u32_at(local + 14), crc);
+            let start = local + 30 + u16_at(local + 26) + u16_at(local + 28);
+            assert_eq!(&zip[start..start + data.len()], *data);
+            central += 46 + name_len;
+        }
+        assert_eq!(central, end);
+    }
+
+    #[test]
+    fn spam_copy_rules_and_raw_scripts() {
+        let settings: MailSettings = serde_json::from_str(
+            r#"{"spam_to_junk":true,
+                "rules":[{"field":"to","contains":"list@example.org","action":"copy","target":"Lists"}]}"#,
+        )
+        .unwrap();
+        let script = settings_script(&settings).unwrap().unwrap();
+        assert!(script.contains("require [\"fileinto\", \"copy\"];"));
+        assert!(script.contains("fileinto :copy \"Lists\";"));
+        assert!(script.contains("header :is \"x-spam\" \"yes\""));
+        assert_eq!(settings_of(&script), Some(settings));
+        // The generated script passes the raw-editor check too, minus the marker.
+        let raw = check_raw_script(&script).unwrap();
+        assert!(!raw.starts_with(SETTINGS_MARKER));
+        assert!(settings_of(&raw).is_none());
+        let problem = check_raw_script("fileinto \"x\";").unwrap_err();
+        assert!(problem.starts_with("script error at line 1"), "{problem}");
+        assert!(check_raw_script("require \"editheader\";\naddheader \"X-A\" \"b\";").is_err());
+        assert!(valid_canned(&[Canned {
+            name: "Thanks".into(),
+            text: "Thank you!".into()
+        }]));
+        assert!(!valid_canned(&[Canned {
+            name: " ".into(),
+            text: String::new()
+        }]));
+    }
+
+    #[test]
     fn compose_builds_safe_mime() {
         let request: SendRequest = serde_json::from_str(
             r#"{"to":["Bob@Example.org"],"bcc":["hidden@example.net"],"subject":"Grüße\r\nBcc: evil@x.test",
@@ -1746,6 +2419,136 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         let (status, _, _) =
             call(&router, "POST", "/api/v1/user/mail/send", token, Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn zip_forward_copy_subscribe_and_empty() {
+        let (_dir, router, token, maildir_path) = setup();
+        let token = Some(token.as_str());
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/messages?folder=INBOX",
+            token,
+            None,
+        )
+        .await;
+        let list = json_of(&body);
+        let invoice = list["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["subject"] == "Invoice")
+            .unwrap()
+            .clone();
+        let uid = invoice["uid"].as_u64().unwrap();
+        // Unrelated messages are their own conversation.
+        assert_eq!(invoice["thread"], invoice["uid"]);
+
+        let (status, zip, headers) = call(
+            &router,
+            "GET",
+            &format!("/api/v1/user/mail/attachments.zip?folder=INBOX&uid={uid}"),
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
+        assert_eq!(
+            zip,
+            zip_store(&[("inv.pdf".to_owned(), b"hello".as_slice())])
+        );
+
+        // A forwarded draft carries the original attachment.
+        let forward = format!(
+            r#"{{"to":["bob@example.org"],"subject":"Fw: Invoice","text":"see below","forward":{{"folder":"INBOX","uid":{uid}}}}}"#
+        );
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/draft",
+            token,
+            Some(&forward),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let drafts = maildir_path.join(".Drafts").join("cur");
+        let saved = std::fs::read_dir(&drafts).unwrap().next().unwrap().unwrap();
+        let saved = std::fs::read(saved.path()).unwrap();
+        let parts = crate::mime::parts(&saved);
+        assert_eq!(parts[1].filename.as_deref(), Some("inv.pdf"));
+        assert_eq!(parts[1].body, b"hello");
+
+        // Copy keeps the original; emptying Junk removes the copy.
+        let copy = format!(r#"{{"folder":"INBOX","uids":[{uid}],"to":"Junk"}}"#);
+        let (_, body, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/copy",
+            token,
+            Some(&copy),
+        )
+        .await;
+        assert_eq!(json_of(&body)["copied"], 1);
+        let count = |folder: &str| {
+            let router = router.clone();
+            let uri = format!("/api/v1/user/mail/messages?folder={folder}");
+            async move { json_of(&call(&router, "GET", &uri, token, None).await.1)["total"].clone() }
+        };
+        assert_eq!(count("INBOX").await, 2);
+        assert_eq!(count("Junk").await, 1);
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/folders/empty",
+            token,
+            Some(r#"{"name":"INBOX"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/folders/empty",
+            token,
+            Some(r#"{"name":"Junk"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(count("Junk").await, 0);
+
+        // Subscriptions land in the IMAP server's file.
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/folders/subscribe",
+            token,
+            Some(r#"{"name":"Junk","subscribed":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let file = std::fs::read_to_string(maildir_path.join("subscriptions")).unwrap();
+        assert!(file.lines().any(|l| l == "Junk"));
+        let (_, body, _) = call(&router, "GET", "/api/v1/user/mail/folders", token, None).await;
+        let folders = json_of(&body);
+        let junk = folders["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "Junk")
+            .unwrap()
+            .clone();
+        assert_eq!(junk["subscribed"], true);
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/folders/subscribe",
+            token,
+            Some(r#"{"name":"Nope","subscribed":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test(flavor = "multi_thread")]

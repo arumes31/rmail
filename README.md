@@ -190,7 +190,12 @@ dependency/            Dependency inventory and CVE audit
   filters.
 - **Mail access**: IMAP and POP3 over Maildir, ManageSieve, LMTP, per-user and
   per-domain quotas.
-- **Web**: webmail at `/web/`; admin center at `/adm/` for domains, mailboxes,
+- **Webmail** at `/web/`: conversation view, inline images, forwarding with
+  attachments, all attachments as one ZIP, folder subscriptions shared with
+  IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
+  import/export, canned responses, and filter settings (spam to Junk, copy
+  rules, or a hand-written Sieve script).
+- **Web admin**: admin center at `/adm/` for domains, mailboxes,
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP for
   admins and API tokens.
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
