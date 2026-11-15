@@ -53,7 +53,9 @@ All base images are pinned by digest.
 - **Listeners** are enabled per environment variable (`SMTP_BIND`,
   `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`, `POP3_BIND`,
   `POP3S_BIND`, `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
-  and checked for address collisions at start-up.
+  and checked for address collisions at start-up. For authenticated senders the
+  `Received` header leaves out the client's name and IP
+  (`SUBMISSION_HIDE_CLIENT_IP=false` keeps them).
 - **HTTP** serves webmail (`/web/`), the admin center and its API (`/adm/`,
   `/api/`), CalDAV/CardDAV (`/dav/`, `/.well-known/caldav|carddav`),
   ActiveSync (`/Microsoft-Server-ActiveSync`) and autodiscover/autoconfig.
@@ -151,7 +153,6 @@ mailbox directory.
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
 | `rmail backup create\|restore ...` | File backup and restore of the data directory |
-| `rmail reap-payloads` | Bounded cleanup of unreferenced queue payloads |
 | `rmail --version` | Print the version |
 
 ## Project structure
@@ -204,8 +205,9 @@ dependency/            Dependency inventory and CVE audit
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
-  API, syslog, log retention, heartbeat pings, message trace, login audit,
-  backup/restore and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
+  API, syslog, log retention, heartbeat pings, message trace (subjects can be
+  left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
+  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
 
 ## Development workflow
 

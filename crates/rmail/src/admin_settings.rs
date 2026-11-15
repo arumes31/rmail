@@ -235,7 +235,16 @@ pub fn summary(
         (
             "privacy",
             vec![
-                row("Message trace keeps subjects", "yes", ""),
+                row(
+                    "Message trace keeps subjects",
+                    env("MESSAGE_TRACE_SUBJECTS", "true"),
+                    "MESSAGE_TRACE_SUBJECTS",
+                ),
+                row(
+                    "Hide the client name and IP in Received for authenticated senders",
+                    env("SUBMISSION_HIDE_CLIENT_IP", "true"),
+                    "SUBMISSION_HIDE_CLIENT_IP",
+                ),
                 row(
                     "Message trace keeps the SMTP client address of inbound mail",
                     "yes",

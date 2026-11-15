@@ -639,6 +639,27 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_client_is_left_out_of_received_when_hidden() {
+        let mut config = Config::smtp("mx.test", true);
+        config.hide_authenticated_client = true;
+        let mut s = Session::new(config, Fake::default()).unwrap();
+        s.tls_started();
+        s.feed(b"EHLO home-pc.lan\r\n");
+        let plain = format!("AUTH PLAIN {}\r\n", b64(b"\0user@example.test\0secret"));
+        assert!(text(s.feed(plain.as_bytes())).starts_with("235 "));
+        s.feed(b"MAIL FROM:<user@example.test>\r\n");
+        s.feed(b"RCPT TO:<x@remote.example>\r\n");
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"hi\r\n.\r\n")).starts_with("250 "));
+        let message = String::from_utf8(s.sink().accepted[0].clone()).unwrap();
+        assert!(
+            message.starts_with("Received: by mx.test (rmail) with ESMTPSA;\r\n\t"),
+            "{message}"
+        );
+        assert!(!message.contains("home-pc.lan"), "{message}");
+    }
+
+    #[test]
     fn login_mechanism_cancel_and_failure_limit() {
         let mut s = session();
         s.tls_started();
