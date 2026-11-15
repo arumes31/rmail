@@ -193,7 +193,13 @@ dependency/            Dependency inventory and CVE audit
   per-domain quotas.
 - **Web**: webmail at `/web/`; admin center at `/adm/` for domains, mailboxes,
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP for
-  admins and API tokens.
+  admins and API tokens. Its settings pages show the running configuration
+  (secret-free) with the environment variable behind each value; the karma
+  defer threshold and per-address karma entries can be changed live. The
+  dashboard shows top senders, recipients and client IPs (24 h / 7 days) and a
+  live event stream; a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
+  "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
+  days) without removing the mailbox.
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
   autodiscover and autoconfig for mail clients.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or

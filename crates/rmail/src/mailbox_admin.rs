@@ -13,6 +13,7 @@
 //!                                          "redirect_only":false,"domain_admin":false}
 //! DELETE /api/v1/admin/mailboxes/{address}
 //! POST   /api/v1/admin/mailboxes/import   text/csv: address,name,password[,forward]
+//! POST   /api/v1/admin/mailboxes/{address}/empty   {"confirm":true}
 //! ```
 
 use std::sync::Arc;
@@ -156,6 +157,10 @@ impl MailboxAdminState {
             .route(
                 "/api/v1/admin/mailboxes/import",
                 axum::routing::post(import_mailboxes),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/empty",
+                axum::routing::post(empty_mailbox),
             )
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(self)
@@ -566,6 +571,127 @@ async fn delete_mailbox(
     }
 }
 
+#[derive(Deserialize)]
+struct EmptyRequest {
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Empty a mailbox: every message of every folder moves to the
+/// `deleted-mail/` archive (purged after [`DELETED_MAIL_RETENTION`]). The
+/// account, its folders, settings and data outside the Maildir stay.
+async fn empty_mailbox(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+    client: Client,
+    Json(request): Json<EmptyRequest>,
+) -> Response {
+    authorize!(state, headers);
+    if !request.confirm {
+        return reply(StatusCode::BAD_REQUEST, "confirm must be true");
+    }
+    let address = address.trim().to_ascii_lowercase();
+    let Some((_, domain)) = address.rsplit_once('@') else {
+        return reply(StatusCode::BAD_REQUEST, "invalid address");
+    };
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM rmail.admin_mailbox_list($1) WHERE address = $2)",
+    )
+    .bind(domain)
+    .bind(&address)
+    .fetch_one(&state.pool)
+    .await;
+    match exists {
+        Ok(true) => {}
+        Ok(false) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+        Err(error) => return db_error(error),
+    }
+    // shortcut: home-override Maildirs (legacy layout) are not emptied here;
+    // resolve them like delivery does if that layout needs this action.
+    if !state.home_roots.is_empty() {
+        return reply(
+            StatusCode::CONFLICT,
+            "emptying is not available with HOME_OVERRIDE_ROOTS",
+        );
+    }
+    let root = state.mail_root.clone();
+    let target = address.clone();
+    let moved =
+        tokio::task::spawn_blocking(move || empty_maildir(&root, &target, unix_now())).await;
+    let moved = match moved {
+        Ok(Ok(moved)) => moved,
+        _ => {
+            return reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the mailbox could not be emptied completely; try again",
+            );
+        }
+    };
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "mailbox.empty",
+        &address,
+        json!({ "messages": moved }),
+    )
+    .await;
+    Json(json!({ "moved": moved })).into_response()
+}
+
+/// Move the messages (`cur/`, `new/`) of the Maildir at
+/// `<root>/<domain>/<user>/Maildir` and of each of its `.Folder` subfolders to
+/// `<root>/../deleted-mail/<domain>/<user>-<unix>-emptied/<folder>/`. Folders, `tmp/`
+/// (deliveries in progress) and index files stay. Returns the message count.
+fn empty_maildir(root: &std::path::Path, address: &str, now: u64) -> std::io::Result<usize> {
+    let (user, domain) = address
+        .rsplit_once('@')
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    if [user, domain]
+        .iter()
+        .any(|part| part.is_empty() || part.starts_with('.') || part.contains(['/', '\\']))
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let maildir = root.join(domain).join(user).join("Maildir");
+    if !maildir.is_dir() {
+        return Ok(0);
+    }
+    let mut folders = vec![(String::from("INBOX"), maildir.clone())];
+    for entry in std::fs::read_dir(&maildir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') && name.len() > 1 && entry.file_type()?.is_dir() {
+            folders.push((name, entry.path()));
+        }
+    }
+    let archive = root
+        .parent()
+        .ok_or(std::io::ErrorKind::InvalidInput)?
+        .join("deleted-mail")
+        .join(domain)
+        .join(format!("{user}-{now}-emptied"));
+    let mut moved = 0;
+    for (name, folder) in folders {
+        for part in ["cur", "new"] {
+            let source = folder.join(part);
+            let Ok(entries) = std::fs::read_dir(&source) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let destination = archive.join(&name).join(part);
+                std::fs::create_dir_all(&destination)?;
+                std::fs::rename(entry.path(), destination.join(entry.file_name()))?;
+                moved += 1;
+            }
+        }
+    }
+    Ok(moved)
+}
+
 /// Move `<root>/<domain>/<user>` to `<root>/../deleted-mail/<domain>/<user>-<unix>`.
 fn archive_maildir(root: &std::path::Path, address: &str) -> std::io::Result<()> {
     let (user, domain) = address
@@ -699,7 +825,8 @@ fn remove_address_data(cleanup: &Cleanup, address: &str) -> std::io::Result<()> 
 
 /// Remove archives under `archive_root` (`deleted-mail/<domain>/<entry>`)
 /// older than `max_age`, by the archive time in the entry name
-/// (`<user>-<unix>` or `<user>-<unix>-home`). Returns how many went.
+/// (`<user>-<unix>`, `<user>-<unix>-home` or `<user>-<unix>-emptied`).
+/// Returns how many went.
 pub fn purge_deleted_mail(
     archive_root: &std::path::Path,
     max_age: std::time::Duration,
@@ -730,7 +857,10 @@ pub fn purge_deleted_mail(
 }
 
 fn archived_at(name: &str) -> Option<u64> {
-    let name = name.strip_suffix("-home").unwrap_or(name);
+    let name = name
+        .strip_suffix("-home")
+        .or_else(|| name.strip_suffix("-emptied"))
+        .unwrap_or(name);
     name.rsplit_once('-')?.1.parse().ok()
 }
 
@@ -881,6 +1011,52 @@ mod tests {
         // Missing folders are fine; path tricks are refused.
         super::archive_maildir(&root, "nobody@example.test").unwrap();
         assert!(super::archive_maildir(&root, "../x@example.test").is_err());
+    }
+
+    #[test]
+    fn empty_moves_every_message_but_keeps_folders_and_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("mail");
+        let maildir = root.join("example.test/bob/Maildir");
+        for (path, body) in [
+            ("cur/1", "a"),
+            ("new/2", "b"),
+            ("tmp/3", "in progress"),
+            (".Sent/cur/4", "c"),
+            (".Sent/new/5", "d"),
+            ("dovecot-uidlist", "3 V1 N6"),
+        ] {
+            let file = maildir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+        assert_eq!(
+            super::empty_maildir(&root, "bob@example.test", 1000).unwrap(),
+            4
+        );
+        for kept in ["tmp/3", "dovecot-uidlist"] {
+            assert!(maildir.join(kept).exists(), "{kept}");
+        }
+        for folder in ["cur", "new", ".Sent/cur", ".Sent/new"] {
+            assert_eq!(
+                std::fs::read_dir(maildir.join(folder)).unwrap().count(),
+                0,
+                "{folder}"
+            );
+        }
+        let archive = dir
+            .path()
+            .join("deleted-mail/example.test/bob-1000-emptied");
+        assert_eq!(std::fs::read(archive.join("INBOX/new/2")).unwrap(), b"b");
+        assert_eq!(std::fs::read(archive.join(".Sent/cur/4")).unwrap(), b"c");
+        // The archive is swept like a deleted mailbox.
+        assert_eq!(super::archived_at("bob-1000-emptied"), Some(1000));
+        // Missing mailbox: nothing to do; path tricks are refused.
+        assert_eq!(
+            super::empty_maildir(&root, "nobody@example.test", 1000).unwrap(),
+            0
+        );
+        assert!(super::empty_maildir(&root, "../x@example.test", 1000).is_err());
     }
 
     #[test]

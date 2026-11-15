@@ -271,8 +271,145 @@ impl DnsHealthState {
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/admin/dns-health", get(health))
+            .route("/api/v1/admin/dns-lookup", get(lookup))
             .with_state(self)
     }
+}
+
+/// What the diagnostics tool looks up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Ip(std::net::IpAddr),
+    Domain(String),
+}
+
+/// An IP address or a host/domain name; anything else is refused.
+pub fn parse_target(raw: &str) -> Option<Target> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 253 {
+        return None;
+    }
+    if let Ok(ip) = raw.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return Some(Target::Ip(ip));
+    }
+    let domain = raw.trim_end_matches('.').to_ascii_lowercase();
+    crate::smtp_checks::valid_hostname(&domain).then_some(Target::Domain(domain))
+}
+
+const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Values shown per record type.
+const MAX_VALUES: usize = 20;
+
+/// One record set of the diagnostics answer.
+async fn record_set(
+    resolver: &dyn DnsResolver,
+    label: &str,
+    name: &str,
+    record_type: RecordType,
+    keep: fn(&str) -> bool,
+) -> serde_json::Value {
+    let answer = tokio::time::timeout(LOOKUP_TIMEOUT, resolver.lookup(name, record_type)).await;
+    let (values, error): (Vec<String>, Option<&str>) = match answer {
+        Ok(Ok(records)) => (
+            records
+                .into_iter()
+                .filter_map(|record| match record {
+                    Record::A(ip) => Some(ip.to_string()),
+                    Record::Aaaa(ip) => Some(ip.to_string()),
+                    Record::Mx {
+                        preference,
+                        exchange,
+                    } => Some(format!("{preference} {exchange}")),
+                    Record::Txt(text) | Record::Ptr(text) => Some(text),
+                    Record::Cname(_) => None,
+                })
+                .filter(|value| keep(value))
+                .take(MAX_VALUES)
+                .collect(),
+            None,
+        ),
+        Ok(Err(DnsError::NxDomain | DnsError::NoData)) => (Vec::new(), None),
+        Ok(Err(_)) => (Vec::new(), Some("lookup failed")),
+        Err(_) => (Vec::new(), Some("timed out")),
+    };
+    json!({ "type": label, "name": name, "values": values, "error": error })
+}
+
+#[derive(Deserialize)]
+struct LookupQuery {
+    target: String,
+}
+
+/// MX, A/AAAA, SPF and DMARC of a domain, or PTR (and its forward records)
+/// of an IP address, through the configured resolver.
+async fn lookup(
+    State(state): State<Arc<DnsHealthState>>,
+    headers: HeaderMap,
+    Query(query): Query<LookupQuery>,
+) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+    let Some(resolver) = state.resolver.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "set OUTBOUND_DNS_SERVER to run DNS lookups" })),
+        )
+            .into_response();
+    };
+    let Some(target) = parse_target(&query.target) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "enter a domain name or an IP address" })),
+        )
+            .into_response();
+    };
+    let all = |_: &str| true;
+    let records = match &target {
+        Target::Ip(ip) => {
+            let suffix = if ip.is_ipv4() {
+                "in-addr.arpa"
+            } else {
+                "ip6.arpa"
+            };
+            let name = format!("{}.{suffix}", crate::ops_checks::reverse_name(*ip));
+            let ptr = record_set(resolver, "PTR", &name, RecordType::Ptr, all).await;
+            let mut records = vec![ptr.clone()];
+            // Forward-confirm the first PTR name (FCrDNS).
+            if let Some(host) = ptr["values"][0].as_str() {
+                let host = host.trim_end_matches('.').to_owned();
+                records.push(record_set(resolver, "A", &host, RecordType::A, all).await);
+                records.push(record_set(resolver, "AAAA", &host, RecordType::Aaaa, all).await);
+            }
+            records
+        }
+        Target::Domain(domain) => vec![
+            record_set(resolver, "MX", domain, RecordType::Mx, all).await,
+            record_set(resolver, "A", domain, RecordType::A, all).await,
+            record_set(resolver, "AAAA", domain, RecordType::Aaaa, all).await,
+            record_set(resolver, "SPF", domain, RecordType::Txt, |text| {
+                text.trim().to_ascii_lowercase().starts_with("v=spf1")
+            })
+            .await,
+            record_set(
+                resolver,
+                "DMARC",
+                &format!("_dmarc.{domain}"),
+                RecordType::Txt,
+                |text| text.trim().to_ascii_uppercase().starts_with("V=DMARC1"),
+            )
+            .await,
+        ],
+    };
+    let target = match target {
+        Target::Ip(ip) => ip.to_string(),
+        Target::Domain(domain) => domain,
+    };
+    Json(json!({ "target": target, "records": records })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -430,5 +567,63 @@ mod tests {
             evaluate_dmarc(&s(&["v=DMARC1; p=bogus"])).status,
             Status::Error
         );
+    }
+
+    #[test]
+    fn diagnostics_targets_are_validated() {
+        assert_eq!(
+            parse_target(" Example.COM. "),
+            Some(Target::Domain("example.com".into()))
+        );
+        assert_eq!(
+            parse_target("192.0.2.1"),
+            Some(Target::Ip("192.0.2.1".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_target("[2001:db8::1]"),
+            Some(Target::Ip("2001:db8::1".parse().unwrap()))
+        );
+        for bad in [
+            "",
+            "   ",
+            "bad domain",
+            "a@example.com",
+            "example.com/path",
+            "-x.example",
+            "x;rm -rf",
+            &"a".repeat(300),
+        ] {
+            assert_eq!(parse_target(bad), None, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_requires_authorization_and_a_resolver() {
+        use tower::ServiceExt;
+        let state = |token: &str| {
+            Arc::new(
+                DnsHealthState::from_lookup(
+                    |_| None,
+                    "mail.example.test".into(),
+                    Arc::new(crate::admin_auth::StaticToken::new(token).unwrap()),
+                )
+                .unwrap(),
+            )
+            .router()
+        };
+        let token = "rmail-admin-token-0123456789";
+        let get = |auth: bool| {
+            let mut builder =
+                axum::http::Request::get("/api/v1/admin/dns-lookup?target=example.com");
+            if auth {
+                builder =
+                    builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+        let refused = state(token).oneshot(get(false)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let unconfigured = state(token).oneshot(get(true)).await.unwrap();
+        assert_eq!(unconfigured.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

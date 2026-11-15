@@ -168,6 +168,23 @@ impl KarmaStore {
             self.entries.insert(key, KarmaEntry { score, updated });
         }
     }
+
+    /// Live (unexpired) decayed scores, lowest first, at most `limit`.
+    pub fn live_entries(&self, now: u64, limit: usize) -> Vec<(String, i64)> {
+        let mut live: Vec<(String, i64)> = self
+            .entries
+            .keys()
+            .filter_map(|key| Some((key.clone(), self.score(key, now)?)))
+            .collect();
+        live.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        live.truncate(limit);
+        live
+    }
+
+    /// Forget `key`; `true` when it had an entry.
+    pub fn remove(&mut self, key: &str) -> bool {
+        self.entries.remove(key).is_some()
+    }
 }
 
 fn decay(score: i64, age: u64, half_life: u64) -> i64 {
@@ -419,6 +436,23 @@ mod tests {
         assert!(karma.score("a", 3).is_none());
         assert!(karma.score("b", 3).is_some());
         assert!(karma.score("c", 3).is_some());
+    }
+
+    #[test]
+    fn karma_entries_list_live_scores_and_remove_clears_one() {
+        let mut karma = KarmaStore::new(limits()).unwrap();
+        karma.record("a", -4, 0).unwrap();
+        karma.record("b", 3, 50).unwrap();
+        // "a" decayed to -1 by t=20 and expires at t=100.
+        assert_eq!(
+            karma.live_entries(20, 10),
+            [("a".to_owned(), -1), ("b".to_owned(), 3)]
+        );
+        assert_eq!(karma.live_entries(20, 1), [("a".to_owned(), -1)]);
+        assert_eq!(karma.live_entries(100, 10), [("b".to_owned(), 0)]);
+        assert!(karma.remove("b"));
+        assert!(!karma.remove("b"));
+        assert_eq!(karma.score("b", 50), None);
     }
 
     #[test]

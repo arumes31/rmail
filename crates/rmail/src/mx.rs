@@ -920,6 +920,7 @@ impl RecipientSink for MxSink {
             recipients: Vec::new(),
             subject: String::new(),
             message_id: String::new(),
+            client_ip: self.client.0,
             detail: format!(
                 "at MAIL from {}: {} {} {}",
                 self.client
@@ -966,6 +967,7 @@ impl RecipientSink for MxSink {
                 message,
                 &detail,
             )
+            .with_client(self.client.0)
         });
         result
     }
