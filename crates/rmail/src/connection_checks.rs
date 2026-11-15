@@ -14,6 +14,7 @@
 //! karma. Allow entries do not skip these checks.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,7 +39,8 @@ pub struct ConnectionChecks {
     dnsbl_zones: Vec<String>,
     resolver: Option<Arc<dyn crate::dns::DnsResolver>>,
     karma: Mutex<KarmaStore>,
-    defer_at: i64,
+    /// Admin-editable at runtime (karma page, `rmail.server_settings`).
+    defer_at: AtomicI64,
     policy: Policy,
 }
 
@@ -116,7 +118,7 @@ impl ConnectionChecks {
             dnsbl_zones,
             resolver,
             karma: Mutex::new(karma),
-            defer_at,
+            defer_at: AtomicI64::new(defer_at),
             policy,
         }))
     }
@@ -128,13 +130,98 @@ impl ConnectionChecks {
     /// 421 for an IP whose karma has fallen to the defer threshold.
     pub fn connect(&self, ip: IpAddr) -> Option<Failure> {
         let score = self.karma.lock().ok()?.score(&ip.to_string(), now())?;
-        (score <= self.defer_at)
+        (score <= self.defer_at())
             .then(|| Failure::new(421, "4.7.0", "Too many errors from your address, try later"))
+    }
+
+    pub fn defer_at(&self) -> i64 {
+        self.defer_at.load(Ordering::Relaxed)
+    }
+
+    pub fn set_defer_at(&self, value: i64) {
+        self.defer_at.store(value, Ordering::Relaxed);
+    }
+
+    /// Current karma scores, lowest first, at most `limit`.
+    pub fn karma_entries(&self, limit: usize) -> Vec<(String, i64)> {
+        self.karma
+            .lock()
+            .map(|karma| karma.live_entries(now(), limit))
+            .unwrap_or_default()
+    }
+
+    /// Forget one address's karma (it starts again from zero).
+    pub fn clear_karma(&self, ip: IpAddr) -> bool {
+        self.karma
+            .lock()
+            .is_ok_and(|mut karma| karma.remove(&ip.to_string()))
+    }
+
+    pub fn dnsbl_zones(&self) -> &[String] {
+        &self.dnsbl_zones
     }
 
     pub fn record(&self, ip: IpAddr, delta: i64) {
         if let Ok(mut karma) = self.karma.lock() {
             let _ = karma.record(&ip.to_string(), delta, now());
+        }
+    }
+
+    /// Write the karma table to `path` (one `ip score updated` line each),
+    /// replacing the file atomically.
+    pub fn save_karma(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let entries = self.karma.lock().map(|k| k.entries()).unwrap_or_default();
+        let text: String = entries
+            .iter()
+            .map(|(ip, score, updated)| format!("{ip} {score} {updated}\n"))
+            .collect();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// Load a table written by [`Self::save_karma`]; a missing file is empty.
+    /// Returns how many lines were read.
+    pub fn load_karma(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let entries: Vec<(String, i64, u64)> = text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let ip = fields.next()?.parse::<IpAddr>().ok()?.to_string();
+                let score = fields.next()?.parse().ok()?;
+                let updated = fields.next()?.parse().ok()?;
+                Some((ip, score, updated))
+            })
+            .collect();
+        let count = entries.len();
+        if let Ok(mut karma) = self.karma.lock() {
+            karma.restore(entries, now());
+        }
+        Ok(count)
+    }
+
+    /// Save the karma table every five minutes and once more at shutdown.
+    pub async fn persist_karma_loop(
+        self: Arc<Self>,
+        path: std::path::PathBuf,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), &'static str> {
+        loop {
+            let stopping = tokio::select! {
+                changed = stop.changed() => changed.is_err() || *stop.borrow(),
+                _ = tokio::time::sleep(Duration::from_secs(300)) => false,
+            };
+            if self.save_karma(&path).is_err() {
+                eprintln!("karma state could not be saved");
+            }
+            if stopping {
+                return Ok(());
+            }
         }
     }
 
@@ -269,6 +356,27 @@ fn now() -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn karma_survives_a_restart_through_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("karma.state");
+        let ip: IpAddr = "192.0.2.20".parse().unwrap();
+        let before = ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3).unwrap();
+        before.record(ip, -5);
+        assert!(before.connect(ip).is_some());
+        before.save_karma(&path).unwrap();
+
+        let after = ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3).unwrap();
+        assert!(after.connect(ip).is_none());
+        assert_eq!(after.load_karma(&path).unwrap(), 1);
+        assert!(after.connect(ip).is_some(), "the deferral must survive");
+
+        // Garbage lines are skipped; a missing file is an empty table.
+        std::fs::write(&path, "not-an-ip 1 2\n192.0.2.21 x 3\n").unwrap();
+        assert_eq!(after.load_karma(&path).unwrap(), 0);
+        assert_eq!(after.load_karma(&dir.path().join("absent")).unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn bad_helo_lowers_karma_until_the_ip_is_deferred() {
         let checks = ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3).unwrap();
@@ -285,6 +393,18 @@ mod tests {
         assert!(checks.evaluate(other, "mail.example.org").await.is_ok());
         assert!(checks.connect(other).is_none());
         checks.record(other, KARMA_ACCEPTED);
+        // An admin clears the deferred address; it may connect again.
+        let worst = &checks.karma_entries(10)[0];
+        assert!(worst.0 == ip.to_string() && worst.1 <= -3, "{worst:?}");
+        assert!(checks.clear_karma(ip));
+        assert!(!checks.clear_karma(ip));
+        assert!(checks.connect(ip).is_none());
+        let left = checks.karma_entries(10);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, other.to_string());
+        // A stricter threshold applies at once.
+        checks.set_defer_at(i64::MAX);
+        assert!(checks.connect(other).is_some());
     }
 
     #[test]

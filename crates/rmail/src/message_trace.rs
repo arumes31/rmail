@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! GET /api/v1/admin/trace?sender=&recipient=&message_id=&days=7&limit=200
-//! GET /api/v1/admin/trace/top?days=7        top senders and recipients
+//! GET /api/v1/admin/trace/top?hours=24       top senders, recipients, client IPs
+//! GET /api/v1/admin/trace/live               live events (text/event-stream)
 //! ```
 
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::{PgPool, Row};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::admin_auth::AdminAuthorizer;
 
@@ -27,6 +28,11 @@ const QUEUE: usize = 4096;
 const BATCH: usize = 200;
 const RETENTION_DAYS: i32 = 30;
 const MAX_FIELD: usize = 500;
+const LIVE_BUFFER: usize = 256;
+/// Concurrent live views and how long one may stay open.
+const LIVE_STREAMS: usize = 4;
+const LIVE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const LIVE_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -54,6 +60,8 @@ pub struct Event {
     pub subject: String,
     pub message_id: String,
     pub detail: String,
+    /// SMTP client of an inbound message (migration 41); `None` elsewhere.
+    pub client_ip: Option<std::net::IpAddr>,
 }
 
 fn bounded(value: &str) -> String {
@@ -93,7 +101,28 @@ impl Event {
             subject: bounded(&field("subject")),
             message_id: bounded(field("message-id").trim()),
             detail: bounded(detail),
+            client_ip: None,
         }
+    }
+
+    pub fn with_client(mut self, ip: Option<std::net::IpAddr>) -> Self {
+        self.client_ip = ip;
+        self
+    }
+
+    fn live_json(&self) -> serde_json::Value {
+        json!({
+            "at": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            "direction": self.direction.as_str(),
+            "event": self.event,
+            "sender": self.sender,
+            "recipients": self.recipients.iter().take(20).collect::<Vec<_>>(),
+            "subject": self.subject,
+            "detail": self.detail,
+            "client_ip": self.client_ip.map(|ip| ip.to_string()),
+        })
     }
 }
 
@@ -102,13 +131,29 @@ impl Event {
 pub struct Tracer {
     tx: mpsc::Sender<Event>,
     dropped: Arc<AtomicU64>,
+    log_subjects: bool,
+    /// Admin live view; a slow viewer lags (skips), it never blocks mail.
+    live: broadcast::Sender<Event>,
 }
 
 impl Tracer {
-    pub fn record(&self, event: Event) {
+    pub fn record(&self, mut event: Event) {
+        // The privacy setting applies to the live view as well.
+        if !self.log_subjects {
+            event.subject.clear();
+        }
+        if self.live.receiver_count() > 0 {
+            let _ = self.live.send(event.clone());
+        }
         if self.tx.try_send(event).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Store events without the message subject (privacy setting).
+    pub fn without_subjects(mut self) -> Self {
+        self.log_subjects = false;
+        self
     }
 }
 
@@ -132,6 +177,8 @@ pub fn channel(pool: PgPool) -> (Tracer, Writer) {
         Tracer {
             tx,
             dropped: dropped.clone(),
+            log_subjects: true,
+            live: broadcast::channel(LIVE_BUFFER).0,
         },
         Writer { pool, rx, dropped },
     )
@@ -184,7 +231,9 @@ impl Writer {
         let mut subjects = Vec::with_capacity(batch.len());
         let mut ids = Vec::with_capacity(batch.len());
         let mut details = Vec::with_capacity(batch.len());
+        let mut clients: Vec<Option<String>> = Vec::with_capacity(batch.len());
         for event in batch.drain(..) {
+            clients.push(event.client_ip.map(|ip| ip.to_string()));
             directions.push(event.direction.as_str());
             events.push(event.event);
             senders.push(event.sender);
@@ -195,10 +244,10 @@ impl Writer {
             details.push(event.detail);
         }
         let result = sqlx::query(
-            "INSERT INTO rmail.message_trace(direction,event,sender,recipients,subject,message_id,detail)
-             SELECT d, e, s, CASE WHEN r = '' THEN '{}'::text[] ELSE string_to_array(r, ',') END, j, m, x
-             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
-                AS t(d, e, s, r, j, m, x)",
+            "INSERT INTO rmail.message_trace(direction,event,sender,recipients,subject,message_id,detail,client_ip)
+             SELECT d, e, s, CASE WHEN r = '' THEN '{}'::text[] ELSE string_to_array(r, ',') END, j, m, x, c::inet
+             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])
+                AS t(d, e, s, r, j, m, x, c)",
         )
         .bind(&directions)
         .bind(&events)
@@ -207,6 +256,7 @@ impl Writer {
         .bind(&subjects)
         .bind(&ids)
         .bind(&details)
+        .bind(&clients)
         .execute(&self.pool)
         .await;
         if result.is_err() {
@@ -225,19 +275,112 @@ impl Writer {
 pub struct TraceAdminState {
     pool: PgPool,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    live: Option<broadcast::Sender<Event>>,
+    streams: Arc<Semaphore>,
 }
 
 impl TraceAdminState {
     pub fn new(pool: PgPool, authorizer: Arc<dyn AdminAuthorizer + Send + Sync>) -> Self {
-        Self { pool, authorizer }
+        Self {
+            pool,
+            authorizer,
+            live: None,
+            streams: Arc::new(Semaphore::new(LIVE_STREAMS)),
+        }
+    }
+
+    /// Serve `/trace/live` from the events `tracer` records.
+    pub fn with_live(mut self, tracer: &Tracer) -> Self {
+        self.live = Some(tracer.live.clone());
+        self
     }
 
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/admin/trace", get(search))
             .route("/api/v1/admin/trace/top", get(top))
+            .route("/api/v1/admin/trace/live", get(live))
             .with_state(self)
     }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+struct LiveView {
+    rx: broadcast::Receiver<Event>,
+    state: Arc<TraceAdminState>,
+    headers: HeaderMap,
+    deadline: tokio::time::Instant,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Next SSE chunk, or `None` when the view must end (signed out, too old,
+/// tracer gone). Authorization is checked again on every event and keepalive.
+async fn next_chunk(live: &mut LiveView) -> Option<String> {
+    let next = tokio::select! {
+        received = live.rx.recv() => Some(received),
+        _ = tokio::time::sleep(LIVE_KEEPALIVE) => None,
+        _ = tokio::time::sleep_until(live.deadline) => return None,
+    };
+    if !live.state.authorizer.authorize(&live.headers) {
+        return None;
+    }
+    match next {
+        Some(Ok(event)) => Some(format!("data: {}\n\n", event.live_json())),
+        Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+            Some(format!("event: lagged\ndata: {skipped}\n\n"))
+        }
+        Some(Err(broadcast::error::RecvError::Closed)) => None,
+        None => Some(": keepalive\n\n".to_owned()),
+    }
+}
+
+/// Server-Sent Events of new trace events. A signed-out or revoked session's
+/// stream ends within [`LIVE_KEEPALIVE`]; every stream ends after
+/// [`LIVE_MAX_AGE`] and at most [`LIVE_STREAMS`] run at once.
+async fn live(State(state): State<Arc<TraceAdminState>>, headers: HeaderMap) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return unauthorized();
+    }
+    let Some(sender) = &state.live else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "live events unavailable" })),
+        )
+            .into_response();
+    };
+    let Ok(permit) = state.streams.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many live views open" })),
+        )
+            .into_response();
+    };
+    let view = LiveView {
+        rx: sender.subscribe(),
+        state: state.clone(),
+        headers,
+        deadline: tokio::time::Instant::now() + LIVE_MAX_AGE,
+        _permit: permit,
+    };
+    let stream = futures_util::stream::unfold(view, |mut view| async move {
+        let chunk = next_chunk(&mut view).await?;
+        Some((Ok::<_, std::convert::Infallible>(chunk), view))
+    });
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/event-stream"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -319,63 +462,101 @@ async fn search(
 #[derive(Deserialize)]
 struct TopQuery {
     days: Option<i32>,
+    hours: Option<i32>,
 }
 
-/// Ten busiest senders and recipients of received and sent mail.
+/// Dashboard aggregates over the last `$1` hours, ten rows each.
+const TOP_QUERIES: [&str; 3] = [
+    "SELECT lower(sender), count(*) FROM rmail.message_trace
+     WHERE at >= clock_timestamp() - make_interval(hours => $1)
+       AND event IN ('received', 'sent') AND sender <> '<>'
+     GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
+    "SELECT r, count(*) FROM rmail.message_trace, unnest(recipients) AS r
+     WHERE at >= clock_timestamp() - make_interval(hours => $1)
+       AND event IN ('received', 'sent')
+     GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
+    "SELECT host(client_ip), count(*) FROM rmail.message_trace
+     WHERE at >= clock_timestamp() - make_interval(hours => $1)
+       AND client_ip IS NOT NULL
+     GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
+];
+
+/// Window in hours: `hours` wins over `days`; bounded by the retention.
+fn top_hours(days: Option<i32>, hours: Option<i32>) -> i32 {
+    hours
+        .unwrap_or_else(|| days.unwrap_or(7).saturating_mul(24))
+        .clamp(1, RETENTION_DAYS * 24)
+}
+
+/// Ten busiest senders, recipients and SMTP client addresses.
 async fn top(
     State(state): State<Arc<TraceAdminState>>,
     headers: HeaderMap,
     Query(query): Query<TopQuery>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+        return unauthorized();
     }
-    let days = query.days.unwrap_or(7).clamp(1, RETENTION_DAYS);
-    let senders = sqlx::query_as::<_, (String, i64)>(
-        "SELECT lower(sender), count(*) FROM rmail.message_trace
-         WHERE at >= clock_timestamp() - make_interval(days => $1)
-           AND event IN ('received', 'sent') AND sender <> '<>'
-         GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
-    )
-    .bind(days)
-    .fetch_all(&state.pool)
-    .await;
-    let recipients = sqlx::query_as::<_, (String, i64)>(
-        "SELECT r, count(*) FROM rmail.message_trace, unnest(recipients) AS r
-         WHERE at >= clock_timestamp() - make_interval(days => $1)
-           AND event IN ('received', 'sent')
-         GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
-    )
-    .bind(days)
-    .fetch_all(&state.pool)
-    .await;
-    match (senders, recipients) {
-        (Ok(senders), Ok(recipients)) => {
-            let pairs = |rows: Vec<(String, i64)>| {
-                rows.into_iter()
-                    .map(|(address, count)| json!({ "address": address, "messages": count }))
-                    .collect::<Vec<_>>()
-            };
-            Json(
-                json!({ "days": days, "senders": pairs(senders), "recipients": pairs(recipients) }),
+    let hours = top_hours(query.days, query.hours);
+    let mut lists = Vec::with_capacity(TOP_QUERIES.len());
+    for sql in TOP_QUERIES {
+        let Ok(rows) = sqlx::query_as::<_, (String, i64)>(sql)
+            .bind(hours)
+            .fetch_all(&state.pool)
+            .await
+        else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "message trace unavailable" })),
             )
-            .into_response()
-        }
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "message trace unavailable" })),
-        )
-            .into_response(),
+                .into_response();
+        };
+        lists.push(
+            rows.into_iter()
+                .map(|(address, count)| json!({ "address": address, "messages": count }))
+                .collect::<Vec<_>>(),
+        );
     }
+    Json(json!({
+        "days": (hours + 23) / 24,
+        "hours": hours,
+        "senders": lists[0],
+        "recipients": lists[1],
+        "clients": lists[2],
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subjects_are_dropped_when_the_privacy_setting_is_on() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let tracer = Tracer {
+            tx,
+            dropped: Arc::new(AtomicU64::new(0)),
+            log_subjects: true,
+            live: broadcast::channel(1).0,
+        };
+        let event = || {
+            Event::about(
+                Direction::Inbound,
+                "delivered",
+                None,
+                &[],
+                b"Subject: private\r\n\r\nx\r\n",
+                "",
+            )
+        };
+        tracer.record(event());
+        assert_eq!(rx.try_recv().unwrap().subject, "private");
+        tracer.without_subjects().record(event());
+        let stored = rx.try_recv().unwrap();
+        assert_eq!(stored.subject, "");
+        assert_eq!(stored.event, "delivered");
+    }
 
     #[test]
     fn events_take_metadata_only_and_are_bounded() {
@@ -402,10 +583,94 @@ mod tests {
         let tracer = Tracer {
             tx,
             dropped: Arc::new(AtomicU64::new(0)),
+            log_subjects: true,
+            live: broadcast::channel(1).0,
         };
         let event = Event::about(Direction::Outbound, "sent", None, &[], b"\r\n", "");
         tracer.record(event.clone());
         tracer.record(event);
         assert_eq!(tracer.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn top_queries_are_bounded_aggregates_over_the_window() {
+        for sql in TOP_QUERIES {
+            assert!(sql.contains("make_interval(hours => $1)"), "{sql}");
+            assert!(sql.contains("GROUP BY 1"), "{sql}");
+            assert!(sql.trim_end().ends_with("LIMIT 10"), "{sql}");
+        }
+        assert!(TOP_QUERIES[2].contains("client_ip IS NOT NULL"));
+        assert_eq!(top_hours(None, None), 7 * 24);
+        assert_eq!(top_hours(None, Some(24)), 24);
+        assert_eq!(top_hours(Some(1), Some(0)), 1);
+        assert_eq!(top_hours(Some(i32::MAX), None), RETENTION_DAYS * 24);
+    }
+
+    struct Toggle(Arc<std::sync::atomic::AtomicBool>);
+
+    impl AdminAuthorizer for Toggle {
+        fn authorize(&self, _headers: &HeaderMap) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn live_events_need_authorization_and_end_when_it_is_revoked() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tracer, _writer) = channel(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://rmail_app:unused@127.0.0.1:1/rmail")
+                .unwrap(),
+        );
+        let state = Arc::new(
+            TraceAdminState::new(
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://rmail_app:unused@127.0.0.1:1/rmail")
+                    .unwrap(),
+                Arc::new(Toggle(allowed.clone())),
+            )
+            .with_live(&tracer),
+        );
+        let request = || {
+            axum::http::Request::get("/api/v1/admin/trace/live")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        allowed.store(false, Ordering::SeqCst);
+        let refused = state.clone().router().oneshot(request()).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+        allowed.store(true, Ordering::SeqCst);
+        let response = state.clone().router().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let mut body = response.into_body();
+        let event = |sender: &str| {
+            Event::about(
+                Direction::Inbound,
+                "received",
+                Some(sender),
+                &[],
+                b"\r\n",
+                "",
+            )
+            .with_client(Some("192.0.2.9".parse().unwrap()))
+        };
+        tracer.record(event("first@example.org"));
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let text = String::from_utf8(frame.to_vec()).unwrap();
+        assert!(text.starts_with("data: "), "{text}");
+        assert!(text.contains("first@example.org") && text.contains("192.0.2.9"));
+
+        // Signed out: the next event closes the stream without being sent.
+        allowed.store(false, Ordering::SeqCst);
+        tracer.record(event("second@example.org"));
+        let rest = body.collect().await.unwrap().to_bytes();
+        assert!(rest.is_empty(), "{rest:?}");
     }
 }

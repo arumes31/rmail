@@ -1,11 +1,11 @@
-//! Served LMTP listener over the Maildir recipient sink.
+//! Served LMTP listener.
 //!
 //! One bounded TCP listener runs a [`Session`](crate::lmtp::Session) per
-//! connection with [`MaildirSink`] as the delivery target. The session owns the
-//! LMTP grammar and per-recipient replies; this module owns acceptance,
-//! concurrency, idle deadlines, graceful shutdown and the connection counter.
-//!
-//! No SMTP authority, queue publication or Sieve execution is claimed here.
+//! connection. The server accepts into the durable queue ([`serve_with`] with
+//! an MX sink), so an unavailable Maildir cannot lose accepted mail; [`serve`]
+//! delivers straight into [`MaildirSink`]. The session owns the LMTP grammar
+//! and per-recipient replies; this module owns acceptance, concurrency, idle
+//! deadlines, graceful shutdown and the connection counter.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -189,9 +189,8 @@ pub async fn serve(
     home: Option<HomeDelivery>,
     stats: Option<Arc<DovecotStats>>,
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
-    limits.validate()?;
     let delivery = Arc::new(LocalDelivery::open(
         mail_root,
         quota_store,
@@ -200,8 +199,36 @@ pub async fn serve(
         sieve_store,
         home,
     )?);
-    let probe = delivery.sink()?;
-    Session::new(config.clone(), probe).map_err(|_| "invalid LMTP session policy")?;
+    serve_with(
+        listener,
+        config,
+        limits,
+        move || delivery.sink(),
+        stats,
+        registry,
+        stop,
+    )
+    .await
+}
+
+/// Accept LMTP connections until `stop` fires, with one sink from `make_sink`
+/// per connection (direct Maildir delivery, or accept-then-queue).
+pub async fn serve_with<S, F>(
+    listener: TcpListener,
+    config: Config,
+    limits: ListenerLimits,
+    make_sink: F,
+    stats: Option<Arc<DovecotStats>>,
+    registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), &'static str>
+where
+    S: crate::lmtp::RecipientSink + Send + 'static,
+    F: Fn() -> Result<S, &'static str> + Send + Sync + 'static,
+{
+    limits.validate()?;
+    Session::new(config.clone(), make_sink()?).map_err(|_| "invalid LMTP session policy")?;
+    let make_sink = Arc::new(make_sink);
 
     let permits = Arc::new(Semaphore::new(limits.max_connections));
     let mut sessions = tokio::task::JoinSet::new();
@@ -235,15 +262,18 @@ pub async fn serve(
                     let _ = stream.set_nodelay(true);
                     continue;
                 };
-                let delivery = delivery.clone();
+                let make_sink = make_sink.clone();
                 let config = config.clone();
                 let stats = stats.clone();
                 let registry = registry.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
+                    let Ok(sink) = make_sink() else {
+                        return;
+                    };
                     let _ = handle_connection(
                         stream,
-                        &delivery,
+                        sink,
                         config,
                         limits.idle_timeout,
                         stats,
@@ -262,9 +292,9 @@ pub async fn serve(
     Ok(())
 }
 
-async fn handle_connection(
+async fn handle_connection<S: crate::lmtp::RecipientSink + Send + 'static>(
     mut stream: TcpStream,
-    delivery: &LocalDelivery,
+    sink: S,
     config: Config,
     idle_timeout: Duration,
     stats: Option<Arc<DovecotStats>>,
@@ -280,9 +310,6 @@ async fn handle_connection(
     let _tracked = registry.as_ref().and_then(|registry| {
         registry.open(crate::connection_diagnostics::Service::Lmtp, peer, false)
     });
-    let sink = delivery
-        .sink()
-        .map_err(|_| "LMTP Maildir sink unavailable")?;
     let session = Session::new(config, sink).map_err(|_| "LMTP session creation failed")?;
     let mut session = match stats.as_ref() {
         Some(stats) => session.with_stats(stats.clone()),

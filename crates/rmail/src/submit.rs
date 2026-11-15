@@ -36,6 +36,32 @@ pub struct SubmitServices {
     pub trace: Option<crate::message_trace::Tracer>,
     /// Mail root for `copyToSent` copies into the sender's Sent folder.
     pub mail_root: Option<std::path::PathBuf>,
+    /// Recipients become known senders: their replies skip greylisting.
+    pub known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
+    /// Send connectors, to name the relay each recipient leaves through
+    /// (relay day limits).
+    pub routes: Option<crate::relay_admin::SharedRoutes>,
+}
+
+/// Recipients that leave this server, counted per outbound relay: the host of
+/// the send connector for their domain, or `direct` for normal MX delivery.
+fn relay_groups(
+    recipients: &[String],
+    is_local: impl Fn(&str) -> bool,
+    route: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, usize)> {
+    let mut groups = std::collections::BTreeMap::<String, usize>::new();
+    for recipient in recipients {
+        let Some((_, domain)) = recipient.rsplit_once('@') else {
+            continue;
+        };
+        if is_local(domain) {
+            continue;
+        }
+        let relay = route(domain).unwrap_or_else(|| "direct".to_owned());
+        *groups.entry(relay).or_default() += 1;
+    }
+    groups.into_iter().collect()
 }
 
 /// 10 failures per login or client IP within 15 minutes.
@@ -272,16 +298,66 @@ impl SubmitSink {
             .map_err(|_| ())
     }
 
-    /// Box/domain day-limit verdict for `recipients` (no charge).
-    fn limit_failure(&self, recipients: usize) -> Option<Failure> {
+    /// External recipients per outbound relay. A failed local-domain lookup
+    /// counts the recipient as external, so a limit is never skipped.
+    fn relays(
+        &self,
+        recipients: &[String],
+    ) -> Vec<(crate::submission_relay_limits::RelayIdentifier, usize)> {
+        let routes = self.services.routes.as_ref();
+        relay_groups(
+            recipients,
+            |domain| {
+                self.services
+                    .directory
+                    .is_local_domain(domain)
+                    .unwrap_or(false)
+            },
+            |domain| {
+                routes?
+                    .read()
+                    .ok()?
+                    .route_for_domain(domain)
+                    .map(|route| route.relay_host.clone())
+            },
+        )
+        .into_iter()
+        .filter_map(|(relay, count)| {
+            Some((
+                crate::submission_relay_limits::RelayIdentifier::parse(&relay).ok()?,
+                count,
+            ))
+        })
+        .collect()
+    }
+
+    /// Box/domain day-limit verdict for the whole message, then the relay day
+    /// limit of each outbound route (no charge).
+    fn limit_failure(&self, recipients: &[String]) -> Option<Failure> {
+        let mut checks = vec![(None, recipients.len())];
+        checks.extend(
+            self.relays(recipients)
+                .into_iter()
+                .map(|(relay, n)| (Some(relay), n)),
+        );
+        checks
+            .into_iter()
+            .find_map(|(relay, count)| self.limit_verdict(count, relay.as_ref()))
+    }
+
+    fn limit_verdict(
+        &self,
+        recipients: usize,
+        relay: Option<&crate::submission_relay_limits::RelayIdentifier>,
+    ) -> Option<Failure> {
         use crate::smtp_auth::SubmissionLimitDecision as Decision;
         let account = self.account.as_ref()?;
-        let verdict = self.runtime.block_on(
-            self.services
-                .auth
-                .submission_limit(&account.grant, recipients),
-        );
-        // Wording for the box/domain day limits.
+        let verdict = self.runtime.block_on(self.services.auth.submission_limit(
+            &account.grant,
+            recipients,
+            relay,
+        ));
+        // Wording for the box/domain/relay day limits.
         match verdict {
             Ok(None | Some(Decision::Allowed)) => None,
             Ok(Some(Decision::DeniedBox)) => Some(Failure::new(
@@ -294,6 +370,11 @@ impl SubmitSink {
                 "5.7.1",
                 "Please contact your system administrator. This domain sent too many emails.",
             )),
+            Ok(Some(Decision::DeniedRelay)) => Some(Failure::new(
+                554,
+                "5.7.1",
+                "Please contact your system administrator. The sending limit for this route is reached.",
+            )),
             Err(_) => Some(Failure::new(
                 451,
                 "4.3.2",
@@ -304,15 +385,28 @@ impl SubmitSink {
 
     /// Charge the day counters once the message is durably queued; the mail
     /// is already accepted, so a failed charge is logged, not refused.
-    fn charge(&self, recipients: usize) {
-        if let Some(account) = self.account.as_ref()
-            && let Err(error) = self.runtime.block_on(
-                self.services
-                    .auth
-                    .charge_submission(&account.grant, recipients),
-            )
-        {
+    fn charge(&self, recipients: &[String]) {
+        let Some(account) = self.account.as_ref() else {
+            return;
+        };
+        if let Err(error) = self.runtime.block_on(
+            self.services
+                .auth
+                .charge_submission(&account.grant, recipients.len()),
+        ) {
             eprintln!("submission counter charge failed: {error:?}");
+        }
+        for (relay, count) in self.relays(recipients) {
+            if let Err(error) = self
+                .runtime
+                .block_on(
+                    self.services
+                        .auth
+                        .charge_relay_recipients(&account.grant, &relay, count),
+                )
+            {
+                eprintln!("relay counter charge failed: {error:?}");
+            }
         }
     }
 }
@@ -403,7 +497,7 @@ impl RecipientSink for SubmitSink {
     }
 
     fn check_data(&mut self, recipients: &[String]) -> Option<Failure> {
-        self.limit_failure(recipients.len())
+        self.limit_failure(recipients)
     }
 
     fn rcpt(&mut self, _address: &str) -> RcptResult {
@@ -534,19 +628,27 @@ impl SubmitSink {
         // lock, so parallel sessions cannot overrun a day limit together.
         let published = reserve_and_publish(
             &LIMIT_LOCK,
-            || self.limit_failure(recipients.len()),
+            || self.limit_failure(recipients),
             || {
                 self.services
                     .queue
                     .publish(self.sender.as_deref(), &targets, message)
                     .map_err(|_| Failure::temporary("4.3.0", "Queue unavailable"))
             },
-            || self.charge(recipients.len()),
+            || self.charge(recipients),
         );
         if let Err(failure) = published {
             return DeliveryResult::Failed(failure);
         }
         self.services.wake.notify_one();
+        if let Some(known) = self.services.known.as_ref()
+            && let Ok(mut known) = known.lock()
+        {
+            let now = crate::reputation_store::unix_now();
+            for recipient in recipients {
+                let _ = known.add(recipient, now);
+            }
+        }
         self.copy_to_sent(message);
         DeliveryResult::Delivered
     }
@@ -597,6 +699,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn external_recipients_are_counted_per_outbound_relay() {
+        let recipients: Vec<String> = [
+            "a@local.test",
+            "b@partner.example",
+            "c@partner.example",
+            "d@other.example",
+            "no-domain",
+        ]
+        .map(String::from)
+        .to_vec();
+        let groups = super::relay_groups(
+            &recipients,
+            |domain| domain == "local.test",
+            |domain| (domain == "partner.example").then(|| "smarthost.example".to_owned()),
+        );
+        assert_eq!(
+            groups,
+            [
+                ("direct".to_owned(), 1),
+                ("smarthost.example".to_owned(), 2)
+            ]
+        );
+    }
+
     fn session() -> Session<Fake> {
         Session::new(Config::smtp("mx.test", true), Fake::default()).unwrap()
     }
@@ -636,6 +763,27 @@ mod tests {
         assert!(text(s.feed(b"hi\r\n.\r\n")).starts_with("250 "));
         let message = String::from_utf8(s.sink().accepted[0].clone()).unwrap();
         assert!(message.contains("with ESMTPSA;"), "{message}");
+    }
+
+    #[test]
+    fn authenticated_client_is_left_out_of_received_when_hidden() {
+        let mut config = Config::smtp("mx.test", true);
+        config.hide_authenticated_client = true;
+        let mut s = Session::new(config, Fake::default()).unwrap();
+        s.tls_started();
+        s.feed(b"EHLO home-pc.lan\r\n");
+        let plain = format!("AUTH PLAIN {}\r\n", b64(b"\0user@example.test\0secret"));
+        assert!(text(s.feed(plain.as_bytes())).starts_with("235 "));
+        s.feed(b"MAIL FROM:<user@example.test>\r\n");
+        s.feed(b"RCPT TO:<x@remote.example>\r\n");
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"hi\r\n.\r\n")).starts_with("250 "));
+        let message = String::from_utf8(s.sink().accepted[0].clone()).unwrap();
+        assert!(
+            message.starts_with("Received: by mx.test (rmail) with ESMTPSA;\r\n\t"),
+            "{message}"
+        );
+        assert!(!message.contains("home-pc.lan"), "{message}");
     }
 
     #[test]
