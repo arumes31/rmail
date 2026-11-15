@@ -180,7 +180,11 @@ dependency/            Dependency inventory and CVE audit
   DMARC with aggregate reports, SRS for forwarded mail, MTA-STS, greylisting,
   sender allow/block lists and mail flow rules.
 - **Spam and virus**: rspamd scoring with learning from Junk moves, ClamAV
-  scanning, quarantine with user and admin release.
+  scanning, an optional local classifier with LLM review, quarantine with user
+  and admin release. When rspamd or ClamAV give no verdict the message is
+  deferred with `451`. When the classifier gives none, the message is accepted
+  and held; the scan is retried every 5 minutes for up to 24 hours, then the
+  message goes to Junk marked `X-Rmail-Antispam: unscanned`.
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.

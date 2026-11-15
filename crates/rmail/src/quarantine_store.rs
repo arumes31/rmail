@@ -52,6 +52,13 @@ pub struct HeldMessage {
     pub expires_at: u64,
 }
 
+/// A held message with its envelope; `sender` is `None` for a bounce.
+pub struct HeldMail {
+    pub sender: Option<String>,
+    pub recipients: Vec<String>,
+    pub message: Vec<u8>,
+}
+
 pub struct QuarantineStore {
     spool: QueueSpool,
     queue: Arc<dyn AliasForwarder + Send + Sync>,
@@ -141,11 +148,26 @@ impl QuarantineStore {
     /// Deliver to all recipients, or only `recipient`; the delivered share
     /// leaves the quarantine.
     pub fn release(&self, id: &str, recipient: Option<&str>) -> Result<(), QuarantineError> {
-        self.take(id, recipient, true)
+        self.take(id, recipient, Some(b""))
+    }
+
+    /// Deliver to every recipient with `prefix` (header lines) in front.
+    pub fn release_prefixed(&self, id: &str, prefix: &[u8]) -> Result<(), QuarantineError> {
+        self.take(id, None, Some(prefix))
     }
 
     pub fn delete(&self, id: &str, recipient: Option<&str>) -> Result<(), QuarantineError> {
-        self.take(id, recipient, false)
+        self.take(id, recipient, None)
+    }
+
+    /// The full held message with its envelope.
+    pub fn message(&self, id: &str) -> Result<HeldMail, QuarantineError> {
+        let job = self.load(id)?;
+        Ok(HeldMail {
+            sender: Some(job.sender.clone()).filter(|s| s != "<>"),
+            recipients: job.recipients.iter().map(|r| r.address.clone()).collect(),
+            message: job.payload,
+        })
     }
 
     /// Remove expired entries; returns how many were dropped.
@@ -170,11 +192,12 @@ impl QuarantineStore {
         self.spool.load(id).map_err(|_| QuarantineError::NotFound)
     }
 
+    /// `deliver`: `Some(prefix)` publishes `prefix` + message, `None` drops it.
     fn take(
         &self,
         id: &str,
         recipient: Option<&str>,
-        deliver: bool,
+        deliver: Option<&[u8]>,
     ) -> Result<(), QuarantineError> {
         let _guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
         let mut job = self.load(id)?;
@@ -185,11 +208,12 @@ impl QuarantineStore {
         if taken.is_empty() {
             return Err(QuarantineError::NotFound);
         }
-        if deliver {
+        if let Some(prefix) = deliver {
             let targets: Vec<String> = taken.iter().map(|r| r.address.clone()).collect();
             let sender = Some(job.sender.as_str()).filter(|s| *s != "<>");
+            let message = [prefix, job.payload.as_slice()].concat();
             self.queue
-                .publish(sender, &targets, &job.payload)
+                .publish(sender, &targets, &message)
                 .map_err(|_| QuarantineError::Unavailable)?;
         }
         if kept.is_empty() {
@@ -495,20 +519,52 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct Queue(Mutex<Vec<(Option<String>, Vec<String>)>>);
+    struct Queue(
+        Mutex<Vec<(Option<String>, Vec<String>)>>,
+        Mutex<Vec<Vec<u8>>>,
+    );
     impl AliasForwarder for Queue {
         fn publish(
             &self,
             sender: Option<&str>,
             recipients: &[String],
-            _message: &[u8],
+            message: &[u8],
         ) -> Result<(), crate::alias_forward::ForwardError> {
             self.0
                 .lock()
                 .unwrap()
                 .push((sender.map(str::to_owned), recipients.to_vec()));
+            self.1.lock().unwrap().push(message.to_vec());
             Ok(())
         }
+    }
+
+    #[test]
+    fn prefixed_release_puts_headers_in_front_and_empties_the_hold() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let store = QuarantineStore::open(root.path(), queue.clone()).unwrap();
+        let id = store
+            .hold(
+                Some("a@example.test"),
+                &["b@example.test".into()],
+                b"Subject: x\r\n\r\nbody\r\n",
+            )
+            .unwrap();
+        let HeldMail {
+            sender,
+            recipients,
+            message: payload,
+        } = store.message(&id).unwrap();
+        assert_eq!(sender.as_deref(), Some("a@example.test"));
+        assert_eq!(recipients, ["b@example.test"]);
+        assert_eq!(payload, b"Subject: x\r\n\r\nbody\r\n");
+        store.release_prefixed(&id, b"X-Test: 1\r\n").unwrap();
+        assert_eq!(
+            queue.1.lock().unwrap()[0],
+            b"X-Test: 1\r\nSubject: x\r\n\r\nbody\r\n"
+        );
+        assert_eq!(store.get(&id), Err(QuarantineError::NotFound));
     }
 
     #[test]

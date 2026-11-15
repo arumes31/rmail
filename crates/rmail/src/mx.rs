@@ -343,6 +343,11 @@ impl ContentFilter {
         self.rspamd.is_some() || self.clamav.is_some() || self.antispam.is_some()
     }
 
+    /// A local classifier is configured, so mail may wait in the scan hold.
+    pub fn has_classifier(&self) -> bool {
+        self.antispam.is_some()
+    }
+
     /// Live state of each configured scanner, for the admin center.
     pub async fn status(&self) -> serde_json::Value {
         let rspamd = match &self.rspamd {
@@ -404,6 +409,7 @@ impl ContentFilter {
             None => crate::spam_policy::Verdict {
                 headers: String::new(),
                 quarantine: false,
+                scan_pending: false,
             },
         };
         if let Some(config) = &self.antispam {
@@ -416,10 +422,24 @@ impl ContentFilter {
                     rcpt_count: recipients.len(),
                 },
             );
-            // A configuration error is logged and treated like an unavailable scanner.
+            // No verdict: the sink holds the message and the scan is retried.
             match crate::antispam::evaluate_parts(config, parts).await {
-                Ok(outcome) => merge_classifier(&mut verdict, outcome.verdict),
-                Err(_) => eprintln!("antispam pipeline misconfigured"),
+                Ok(outcome) => match outcome.verdict {
+                    crate::antispam::Verdict::Unavailable { tier, reason }
+                        if reason != crate::antispam::UnavailableReason::Disabled =>
+                    {
+                        eprintln!(
+                            "antispam unavailable: {tier:?} {reason:?} after {} ms",
+                            outcome.evidence.elapsed_ms
+                        );
+                        verdict.scan_pending = true;
+                    }
+                    other => merge_classifier(&mut verdict, other),
+                },
+                Err(_) => {
+                    eprintln!("antispam pipeline misconfigured");
+                    return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
+                }
             }
         }
         Ok(verdict)
@@ -563,6 +583,8 @@ pub struct MxSink {
     client: (Option<std::net::IpAddr>, String),
     srs: Option<SrsRewriter>,
     quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    /// Accepted mail waiting for a classifier verdict ([`scan_retry_loop`]).
+    scan_hold: Option<Arc<crate::quarantine_store::QuarantineStore>>,
     lists: Option<Arc<crate::sender_lists::SenderLists>>,
     /// The current transaction matched an admin-wide allow entry.
     allowed: bool,
@@ -638,6 +660,14 @@ impl MxSink {
         self
     }
 
+    pub fn with_scan_hold(
+        mut self,
+        scan_hold: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    ) -> Self {
+        self.scan_hold = scan_hold;
+        self
+    }
+
     pub fn with_srs(mut self, srs: Option<SrsRewriter>) -> Self {
         self.srs = srs;
         self
@@ -668,6 +698,7 @@ impl MxSink {
             client: (None, String::new()),
             srs: None,
             quarantine: None,
+            scan_hold: None,
             lists: None,
             allowed: false,
             checks: None,
@@ -905,6 +936,7 @@ impl MxSink {
         let mut filtered;
         let mut message = stripped.as_slice();
         let mut spam_quarantine = false;
+        let mut scan_pending = false;
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
             let verdict = runtime.block_on(self.filter.check(
@@ -921,6 +953,7 @@ impl MxSink {
                     filtered.extend_from_slice(message);
                     message = &filtered;
                     spam_quarantine = verdict.quarantine;
+                    scan_pending = verdict.scan_pending;
                 }
                 Err(failure) => {
                     if failure.code >= 500 {
@@ -989,6 +1022,27 @@ impl MxSink {
             self.outcome = "quarantined";
             return self.hold(targets, message);
         }
+        if scan_pending {
+            // Accept and keep the mail; the scan is retried for up to 24 hours.
+            let Some(store) = &self.scan_hold else {
+                return DeliveryResult::Failed(Failure::temporary(
+                    "4.3.0",
+                    "Spam filter unavailable",
+                ));
+            };
+            return match store.hold(self.sender.as_deref(), &targets, message) {
+                Ok(_) => {
+                    self.outcome = "scan pending";
+                    DeliveryResult::Delivered
+                }
+                Err(crate::quarantine_store::QuarantineError::Invalid) if targets.is_empty() => {
+                    DeliveryResult::Delivered
+                }
+                Err(_) => {
+                    DeliveryResult::Failed(Failure::temporary("4.3.0", "Spam filter unavailable"))
+                }
+            };
+        }
         self.publish_targets(targets, message)
     }
 }
@@ -1000,6 +1054,7 @@ pub struct MxServices {
     pub wake: Arc<Notify>,
     pub filter: ContentFilter,
     pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    pub scan_hold: Option<Arc<crate::quarantine_store::QuarantineStore>>,
     pub lists: Option<Arc<crate::sender_lists::SenderLists>>,
     pub checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
     pub rules: Option<Arc<crate::mail_rules::MailRules>>,
@@ -1025,6 +1080,7 @@ impl MxServices {
             .with_filter(self.filter.clone(), runtime.clone())
             .with_srs(self.srs.clone())
             .with_quarantine(self.quarantine.clone())
+            .with_scan_hold(self.scan_hold.clone())
             .with_lists(self.lists.clone())
             .with_checks(self.checks.clone())
             .with_rules(self.rules.clone())
@@ -1043,6 +1099,118 @@ pub enum TlsMode {
     StartTls,
     /// TLS handshake before the greeting (port 465).
     Implicit,
+}
+
+/// How long accepted mail waits for a classifier verdict before it goes to
+/// Junk, marked unscanned (rspamd and ClamAV have already passed it).
+pub const SCAN_HOLD_MAX_SECS: u64 = 24 * 60 * 60;
+const SCAN_RETRY_SECS: u64 = 5 * 60;
+
+/// One retry round over mail held for a classifier verdict, oldest first.
+/// A verdict releases the message with the classifier headers (Phishing goes
+/// to `quarantine`); after `max_age` seconds it goes to Junk. The round stops
+/// asking the classifier at its first missing verdict, so a down classifier
+/// is asked once per round. Returns how many messages left the hold.
+pub async fn scan_retry_pass(
+    filter: &ContentFilter,
+    scan: &crate::quarantine_store::QuarantineStore,
+    quarantine: Option<&crate::quarantine_store::QuarantineStore>,
+    max_age: u64,
+) -> Result<usize, crate::quarantine_store::QuarantineError> {
+    // shortcut: store calls are small blocking file operations on a runtime
+    // worker; move them to spawn_blocking if the hold ever gets large.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let junk = format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER);
+    let mut held = scan.list(None)?;
+    held.reverse();
+    let mut classifier_down = false;
+    let mut released = 0;
+    for item in held {
+        if now.saturating_sub(item.held_at) >= max_age {
+            let prefix = format!("{junk}X-Rmail-Antispam: unscanned\r\n");
+            scan.release_prefixed(&item.id, prefix.as_bytes())?;
+            released += 1;
+            continue;
+        }
+        let Some(config) = filter.antispam.as_ref().filter(|_| !classifier_down) else {
+            continue;
+        };
+        let crate::quarantine_store::HeldMail {
+            sender,
+            recipients,
+            message: payload,
+        } = scan.message(&item.id)?;
+        let parts = crate::antispam::mime::parts_from_message(
+            &payload,
+            &crate::antispam::mime::Envelope {
+                helo: None,
+                peer_ip: None,
+                mail_from: sender.as_deref(),
+                rcpt_count: recipients.len(),
+            },
+        );
+        let outcome = match crate::antispam::evaluate_parts(config, parts).await {
+            Ok(outcome)
+                if !matches!(
+                    outcome.verdict,
+                    crate::antispam::Verdict::Unavailable { .. }
+                ) =>
+            {
+                outcome.verdict
+            }
+            _ => {
+                classifier_down = true;
+                continue;
+            }
+        };
+        let mut verdict = crate::spam_policy::Verdict {
+            headers: String::new(),
+            quarantine: false,
+            scan_pending: false,
+        };
+        merge_classifier(&mut verdict, outcome);
+        match (verdict.quarantine, quarantine) {
+            (true, Some(store)) => {
+                let message = [verdict.headers.as_bytes(), &payload].concat();
+                store.hold(sender.as_deref(), &recipients, &message)?;
+                scan.delete(&item.id, None)?;
+            }
+            (true, None) => {
+                let prefix = format!("{junk}{}", verdict.headers);
+                scan.release_prefixed(&item.id, prefix.as_bytes())?;
+            }
+            (false, _) => scan.release_prefixed(&item.id, verdict.headers.as_bytes())?,
+        }
+        released += 1;
+    }
+    Ok(released)
+}
+
+/// Retry held scans every five minutes until `stop`.
+pub async fn scan_retry_loop(
+    filter: ContentFilter,
+    scan: Arc<crate::quarantine_store::QuarantineStore>,
+    quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    loop {
+        if scan_retry_pass(&filter, &scan, quarantine.as_deref(), SCAN_HOLD_MAX_SECS)
+            .await
+            .is_err()
+        {
+            eprintln!("antispam scan hold retry failed");
+        }
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(SCAN_RETRY_SECS)) => {}
+        }
+    }
 }
 
 /// Fold the local classifier's verdict into the rspamd tiers: it can only make
@@ -1676,6 +1844,7 @@ mod tests {
                 wake: wake.clone(),
                 filter: ContentFilter::default(),
                 quarantine: None,
+                scan_hold: None,
                 lists: None,
                 checks: None,
                 rules: None,
@@ -1782,12 +1951,73 @@ mod tests {
         )
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unreachable_classifier_marks_the_message_scan_pending() {
+        let filter = unreachable_classifier();
+        let verdict = filter
+            .check(
+                b"Subject: hi\r\n\r\nhi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect("accepted for a later scan, not refused");
+        assert!(verdict.scan_pending && !verdict.quarantine);
+    }
+
+    /// A classifier URL on a closed local port: every call is `Unavailable`.
+    fn unreachable_classifier() -> ContentFilter {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/systemone", closed.local_addr().unwrap());
+        drop(closed);
+        let mut filter = ContentFilter::new(None, None);
+        filter.antispam = crate::antispam::config_from_lookup(|key| {
+            (key == "ANTISPAM_CLASSIFIER_URL").then(|| url.clone())
+        })
+        .unwrap();
+        filter
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_mail_waits_for_a_verdict_then_goes_to_junk_unscanned() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let scan =
+            crate::quarantine_store::QuarantineStore::open(root.path(), queue.clone()).unwrap();
+        let message = b"Subject: hi\r\n\r\nhi\r\n";
+        scan.hold(Some("a@example.test"), &["b@example.test".into()], message)
+            .unwrap();
+        let filter = unreachable_classifier();
+
+        // Still within the limit: nothing leaves, nothing is delivered.
+        assert_eq!(scan_retry_pass(&filter, &scan, None, 3600).await, Ok(0));
+        assert_eq!(scan.list(None).unwrap().len(), 1);
+        assert!(queue.0.lock().unwrap().is_empty());
+
+        // Past the limit: delivered to Junk, marked unscanned.
+        assert_eq!(scan_retry_pass(&filter, &scan, None, 0).await, Ok(1));
+        assert!(scan.list(None).unwrap().is_empty());
+        let published = queue.0.lock().unwrap();
+        let (sender, recipients, delivered) = &published[0];
+        assert_eq!(sender.as_deref(), Some("a@example.test"));
+        assert_eq!(recipients, &["b@example.test"]);
+        let expected = format!(
+            "{}: junk\r\nX-Rmail-Antispam: unscanned\r\nSubject: hi\r\n\r\nhi\r\n",
+            crate::spam_policy::JUNK_HEADER
+        );
+        assert_eq!(delivered, expected.as_bytes());
+    }
+
     #[test]
     fn classifier_verdicts_only_tighten() {
         use crate::antispam::Verdict as V;
         let base = || crate::spam_policy::Verdict {
             headers: "X-Spam-Score: 1.00 / 15.00\r\n".into(),
             quarantine: false,
+            scan_pending: false,
         };
         let mut clean = base();
         merge_classifier(&mut clean, V::Clean);
