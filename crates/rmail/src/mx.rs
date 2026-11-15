@@ -802,6 +802,31 @@ impl MxSink {
     }
 }
 
+impl MxSink {
+    /// Sender block lists and connection checks for `MAIL FROM`.
+    fn check_mail_inner(&mut self, sender: Option<&str>) -> Option<Failure> {
+        self.allowed = false;
+        if let Some(lists) = self.lists.as_ref() {
+            let senders: Vec<String> = sender.map(str::to_ascii_lowercase).into_iter().collect();
+            match lists.global(self.client.0, &senders) {
+                Some(crate::sender_lists::ListKind::Block) => {
+                    return Some(Failure::permanent("5.7.1", "Rejected by local policy"));
+                }
+                Some(crate::sender_lists::ListKind::Allow) => self.allowed = true,
+                None => {}
+            }
+        }
+        if self.checked.is_none()
+            && let (Some(checks), Some(ip), Some(runtime)) =
+                (self.checks.clone(), self.client.0, self.runtime.as_ref())
+        {
+            let helo = self.client.1.clone();
+            self.checked = Some(runtime.block_on(checks.evaluate(ip, &helo)).err());
+        }
+        self.checked.clone().flatten()
+    }
+}
+
 impl RecipientSink for MxSink {
     fn rcpt(&mut self, address: &str) -> RcptResult {
         // A bounce to one of our SRS addresses goes back to the original sender.
@@ -869,25 +894,26 @@ impl RecipientSink for MxSink {
     }
 
     fn check_mail(&mut self, sender: Option<&str>) -> Option<Failure> {
-        self.allowed = false;
-        if let Some(lists) = self.lists.as_ref() {
-            let senders: Vec<String> = sender.map(str::to_ascii_lowercase).into_iter().collect();
-            match lists.global(self.client.0, &senders) {
-                Some(crate::sender_lists::ListKind::Block) => {
-                    return Some(Failure::permanent("5.7.1", "Rejected by local policy"));
-                }
-                Some(crate::sender_lists::ListKind::Allow) => self.allowed = true,
-                None => {}
-            }
-        }
-        if self.checked.is_none()
-            && let (Some(checks), Some(ip), Some(runtime)) =
-                (self.checks.clone(), self.client.0, self.runtime.as_ref())
-        {
-            let helo = self.client.1.clone();
-            self.checked = Some(runtime.block_on(checks.evaluate(ip, &helo)).err());
-        }
-        self.checked.clone().flatten()
+        let failure = self.check_mail_inner(sender)?;
+        // MAIL-time refusals (block list, DNSBL, HELO) show in the message trace.
+        crate::message_trace::record(self.trace.as_ref(), || crate::message_trace::Event {
+            direction: crate::message_trace::Direction::Inbound,
+            event: "rejected",
+            sender: sender.unwrap_or("<>").chars().take(320).collect(),
+            recipients: Vec::new(),
+            subject: String::new(),
+            message_id: String::new(),
+            detail: format!(
+                "at MAIL from {}: {} {} {}",
+                self.client
+                    .0
+                    .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string()),
+                failure.code,
+                failure.status,
+                failure.text
+            ),
+        });
+        Some(failure)
     }
 
     fn check_data(&mut self, recipients: &[String]) -> Option<Failure> {
@@ -1496,6 +1522,7 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
     if let Some(checks) = checks {
         if let Some(failure) = checks.connect(peer) {
             let line = format!("{} {} {}\r\n", failure.code, failure.status, failure.text);
+            eprintln!("smtp: refused {peer} at connect: {}", line.trim_end());
             let _ = stream.write_all(line.as_bytes()).await;
             return Ok(());
         }
@@ -1508,6 +1535,7 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
                 && read > 0
             {
                 checks.record(peer, crate::connection_checks::KARMA_REJECTED);
+                eprintln!("smtp: refused {peer} at connect: early talker");
                 let _ = stream
                     .write_all(b"554 5.7.1 Protocol violation: talking before the greeting\r\n")
                     .await;
