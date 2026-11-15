@@ -1237,6 +1237,7 @@ async fn serve() -> Result<(), String> {
                     trace: Some(tracer.clone()),
                     mail_root: Some(layout.mail.clone()),
                     known: Some(known_senders.clone()),
+                    routes: Some(smtp_routes.clone()),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());
