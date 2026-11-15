@@ -266,7 +266,11 @@ pub fn summary(
                     env("MX_KARMA_DEFER", "-10"),
                     "MX_KARMA_DEFER",
                 ),
-                row("Karma memory", "24 h, score halves every 6 h; kept across restarts in karma.state", ""),
+                row(
+                    "Karma memory",
+                    "24 h, score halves every 6 h; kept across restarts in karma.state",
+                    "",
+                ),
             ],
         ),
         (
