@@ -54,6 +54,7 @@ pub struct AdminRecord {
     pub id: i64,
     pub password_hash: String,
     pub disabled: bool,
+    pub role: Role,
 }
 
 impl std::fmt::Debug for AdminRecord {
@@ -97,6 +98,7 @@ pub trait AdminUserLookup: Send + Sync {
 pub struct AdminIdentity {
     pub id: i64,
     pub username: String,
+    pub role: Role,
     fingerprint: [u8; 32],
 }
 
@@ -113,6 +115,26 @@ impl Role {
             Self::Admin => "admin",
         }
     }
+
+    /// A stored role; anything unknown is the least privilege.
+    pub fn from_stored(value: &str) -> Self {
+        if value == "admin" {
+            Self::Admin
+        } else {
+            Self::Viewer
+        }
+    }
+}
+
+/// Set by the admin API layer ([`crate::admin_api::with_auth`]) on GET/HEAD
+/// requests only, after removing any client-supplied copy. A viewer session
+/// is accepted only on requests that carry it.
+pub const READ_ONLY_MARKER: &str = "x-rmail-read-only";
+
+fn read_only_request(headers: &HeaderMap) -> bool {
+    headers
+        .get(READ_ONLY_MARKER)
+        .is_some_and(|value| value.as_bytes() == b"1")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,7 +319,8 @@ impl SessionStore {
                 }
                 self.failures.succeed_login(&keys);
                 lookup.record_login(identity.id).await;
-                self.grant(Role::Admin, Some(identity), now_ms)
+                let role = identity.role;
+                self.grant(role, Some(identity), now_ms)
             }
             Ok(None) => Err(SessionError::InvalidCredentials),
             Err(error) => {
@@ -539,6 +562,7 @@ pub async fn verify_admin(
     Ok(active.filter(|_| verified).map(|record| AdminIdentity {
         id: record.id,
         username: username.to_owned(),
+        role: record.role,
         fingerprint: fingerprint(&record.password_hash),
     }))
 }
@@ -546,9 +570,11 @@ pub async fn verify_admin(
 /// `None` when the lookup failed; otherwise whether `user` is unchanged.
 async fn still_valid(lookup: &dyn AdminUserLookup, user: &AdminIdentity) -> Option<bool> {
     match lookup.lookup(&user.username).await {
+        // A changed role ends the session too: a demoted admin signs in again.
         Ok(Some(record)) => Some(
             !record.disabled
                 && record.id == user.id
+                && record.role == user.role
                 && fingerprint(&record.password_hash) == user.fingerprint,
         ),
         Ok(None) => Some(false),
@@ -597,7 +623,12 @@ impl AdminAuthorizer for SessionAuthorizer {
 
 impl SessionAuthorizer {
     fn authorize_at(&self, headers: &HeaderMap, now_ms: u64) -> bool {
-        self.store.authorize(headers, self.minimum, now_ms).is_ok()
+        match self.store.authorize(headers, Role::Viewer, now_ms) {
+            Ok(Role::Admin) => true,
+            // Read-only: only where the API layer marked the request as a read.
+            Ok(Role::Viewer) => self.minimum == Role::Viewer || read_only_request(headers),
+            Err(_) => false,
+        }
     }
 }
 
@@ -1000,6 +1031,7 @@ mod tests {
                     id,
                     password_hash,
                     disabled,
+                    role: Role::Admin,
                 },
             );
         }
@@ -1489,6 +1521,22 @@ mod tests {
             format!("Bearer {token}").parse().unwrap(),
         );
         headers
+    }
+
+    #[test]
+    fn viewer_sessions_pass_only_on_marked_reads() {
+        let store = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
+        let authorizer = SessionAuthorizer::new(store.clone(), Role::Admin);
+        let (viewer, _, _) = store.grant(Role::Viewer, None, 0).unwrap();
+        let (admin, _, _) = store.grant(Role::Admin, None, 0).unwrap();
+        let mut read = bearer_headers(&viewer);
+        read.insert(READ_ONLY_MARKER, "1".parse().unwrap());
+        assert!(authorizer.authorize_at(&read, 1));
+        assert!(!authorizer.authorize_at(&bearer_headers(&viewer), 1));
+        assert!(authorizer.authorize_at(&bearer_headers(&admin), 1));
+        assert_eq!(Role::from_stored("viewer"), Role::Viewer);
+        assert_eq!(Role::from_stored("superuser"), Role::Viewer);
+        assert_eq!(Role::from_stored("admin"), Role::Admin);
     }
 
     #[tokio::test]
