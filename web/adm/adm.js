@@ -1866,6 +1866,7 @@
     const rows = (data.admins || []).map((admin) => ({
       id: admin.username,
       name: admin.username,
+      role: admin.role === "viewer" ? "viewer (read-only)" : "admin",
       state: admin.disabled ? "disabled" : "active",
       created: admin.created_at,
       lastLogin: admin.last_login_at || "never",
@@ -1890,6 +1891,17 @@
           { label: "Refresh", icon: "Refresh", run: render },
           { label: "New", icon: "Add", run: () => adminDialog(null, save) },
           { label: "Reset password", icon: "Permissions", run: need((row) => adminDialog(row, save)) },
+          {
+            label: "Change role",
+            icon: "Org",
+            run: need((row) => {
+              const next = row.admin.role === "viewer" ? "admin" : "viewer";
+              const what = next === "viewer" ? "can then only view the admin center" : "can then change everything";
+              showConfirm("Change role?", `${row.id} ${what}. Open sessions end and sign in again.`, "Change", () =>
+                save({ username: row.id, role: next }, `${row.id} is now ${next}.`)
+              );
+            }),
+          },
           {
             label: "Enable / disable",
             icon: "Blocked",
@@ -1919,9 +1931,10 @@
     );
     const view = listView(
       [
-        { key: "name", label: "Username", width: "30%" },
-        { key: "state", label: "State", width: "16%", status: true },
-        { key: "created", label: "Created", width: "27%" },
+        { key: "name", label: "Username", width: "25%" },
+        { key: "role", label: "Role", width: "18%" },
+        { key: "state", label: "State", width: "14%", status: true },
+        { key: "created", label: "Created", width: "22%" },
         { key: "lastLogin", label: "Last sign-in" },
       ],
       rows,
@@ -1929,6 +1942,7 @@
         pane.textContent = "";
         detailHead(pane, row.name, "admin account", row.state);
         detailSection(pane, "account", [
+          ["Role", row.role],
           ["Created", row.created],
           ["Last sign-in", row.lastLogin],
         ]);
@@ -1943,6 +1957,14 @@
     username.readOnly = Boolean(row);
     const password = field(wrapper, row ? "New password" : "Password", input("password", ""), "At least 12 characters.");
     password.autocomplete = "new-password";
+    const role = document.createElement("select");
+    role.className = "mt-select";
+    for (const [value, label] of [["admin", "Admin: can change everything"], ["viewer", "Viewer: read-only"]]) {
+      const option = node("option", "", label);
+      option.value = value;
+      role.appendChild(option);
+    }
+    if (!row) field(wrapper, "Role", role, "Viewers can open every page but change nothing.");
     showDialog({
       title: row ? `Reset password for ${row.id}` : "New admin account",
       body: wrapper,
@@ -1952,7 +1974,9 @@
           toast("Enter a username and password.", "warning");
           return false;
         }
-        const ok = await save({ username: username.value.trim(), password: password.value }, row ? "Password changed." : "Admin created.");
+        const body = { username: username.value.trim(), password: password.value };
+        if (!row) body.role = role.value;
+        const ok = await save(body, row ? "Password changed." : "Admin created.");
         password.value = "";
         return ok;
       },

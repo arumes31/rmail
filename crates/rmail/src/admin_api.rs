@@ -158,7 +158,18 @@ async fn no_store(mut response: Response) -> Response {
 /// stays open because it is the login itself.
 pub fn with_auth(router: Router, authorizer: Arc<dyn AdminAuthorizer + Send + Sync>) -> Router {
     router.layer(middleware::from_fn(
-        move |request: axum::extract::Request, next: middleware::Next| {
+        move |mut request: axum::extract::Request, next: middleware::Next| {
+            // Only this layer may mark a request as a read (viewer sessions).
+            let marker = crate::admin_session::READ_ONLY_MARKER;
+            request.headers_mut().remove(marker);
+            if matches!(
+                *request.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD
+            ) {
+                request
+                    .headers_mut()
+                    .insert(marker, HeaderValue::from_static("1"));
+            }
             let allowed = request.uri().path() == "/api/v1/admin/session"
                 || authorizer.authorize(request.headers());
             async move {
@@ -245,6 +256,40 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn only_this_layer_marks_reads_and_a_forged_marker_is_removed() {
+        let marker = crate::admin_session::READ_ONLY_MARKER;
+        let seen = |headers: axum::http::HeaderMap| async move {
+            if headers.contains_key(crate::admin_session::READ_ONLY_MARKER) {
+                "marked"
+            } else {
+                "unmarked"
+            }
+        };
+        let inner = Router::new().route("/api/v1/admin/x", axum::routing::get(seen).post(seen));
+        let app = with_auth(inner, Arc::new(StaticToken::new(TOKEN).unwrap()));
+        let call = |method: &str, forged: bool| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri("/api/v1/admin/x")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+            if forged {
+                builder = builder.header(marker, "1");
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        let body = |response: axum::response::Response| async move {
+            let bytes = axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        let get = app.clone().oneshot(call("GET", false)).await.unwrap();
+        assert_eq!(body(get).await, "marked");
+        let post = app.clone().oneshot(call("POST", true)).await.unwrap();
+        assert_eq!(body(post).await, "unmarked");
     }
 
     #[tokio::test]

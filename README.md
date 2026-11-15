@@ -121,7 +121,9 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env run --rm -T 
 ```
 
 Then sign in at `https://mail.example.com/adm/`. Other subcommands:
-`passwd`, `disable`, `enable`, `delete`, `totp-reset` and `list`.
+`passwd`, `role <username> admin|viewer`, `disable`, `enable`, `delete`,
+`totp-reset` and `list`. A **viewer** can open every admin page but change
+nothing; the admin center can set roles too.
 
 ### Import from an existing server
 
