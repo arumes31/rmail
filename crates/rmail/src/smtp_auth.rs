@@ -439,6 +439,53 @@ impl SmtpAuthenticator {
         Ok(result.is_some())
     }
 
+    /// A grant for `address` (exact stored spelling) after the caller proved
+    /// the mailbox by other means (a verified passkey). It binds the main
+    /// credential's current version like a password grant, so a later
+    /// password change or disabling the mailbox ends sessions built on it.
+    /// `None` for a missing or disabled mailbox.
+    pub(crate) async fn grant_for_passkey(
+        &self,
+        address: &str,
+    ) -> Result<Option<SmtpAuthGrant>, SmtpAuthError> {
+        if address.is_empty()
+            || address.len() > 320
+            || address.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(SmtpAuthError::InvalidInput);
+        }
+        let deadline = Instant::now() + self.policy.total_timeout;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        let candidates = timeout_at(deadline, self.lookup_grant_candidates(address))
+            .await
+            .map_err(|_| SmtpAuthError::Timeout)??;
+        let Some(main) = candidates
+            .iter()
+            .find(|candidate| candidate.origin.source == CredentialSource::Main)
+        else {
+            return Ok(None);
+        };
+        if candidates
+            .iter()
+            .any(|c| c.identity != main.identity || c.disabled != main.disabled)
+        {
+            return Err(SmtpAuthError::Unavailable);
+        }
+        if main.disabled != Some(false) {
+            return Ok(None);
+        }
+        Ok(Some(SmtpAuthGrant {
+            address: address.to_owned(),
+            identity: main.identity,
+            origin: main.origin,
+            issuer: self.issuer.clone(),
+        }))
+    }
+
     /// Read current account policy metadata only while this issuer's exact
     /// credential grant is valid in the same fresh statement snapshot. Policy
     /// changes need not invalidate AUTH; subsequent calls observe their new

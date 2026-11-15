@@ -127,6 +127,18 @@ Then sign in at `https://mail.example.com/adm/`. Other subcommands:
 `totp-reset` and `list`. A **viewer** can open every admin page but change
 nothing; the admin center can set roles too.
 
+### Passkeys
+
+Admins (account menu -> Passkeys) and mailbox users (webmail settings) can
+register passkeys and then use "Sign in with a passkey" on the sign-in page,
+without user name, password or authenticator code. The relying party id is
+`MAIL_HOSTNAME`; set `WEBAUTHN_ORIGIN` when browsers reach the web UI under
+another origin, e.g. `https://mail.example.com:8443` behind a proxy (default
+`https://<MAIL_HOSTNAME>`; it must be that host or a subdomain, otherwise
+passkeys stay off). A disabled account or mailbox cannot sign in with a
+passkey; a password change keeps passkeys, and deleting the account or
+mailbox deletes them.
+
 ### Import from an existing server
 
 Two commands import from a **copy** of an existing mail server data directory
@@ -194,8 +206,8 @@ dependency/            Dependency inventory and CVE audit
 - **Mail access**: IMAP and POP3 over Maildir, ManageSieve, LMTP, per-user and
   per-domain quotas.
 - **Web**: webmail at `/web/`; admin center at `/adm/` for domains, mailboxes,
-  aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP for
-  admins and API tokens. Its settings pages show the running configuration
+  aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
+  passkeys for admins, passkeys for webmail users, and API tokens. Its settings pages show the running configuration
   (secret-free) with the environment variable behind each value; the karma
   defer threshold and per-address karma entries can be changed live. The
   dashboard shows top senders, recipients and client IPs (24 h / 7 days) and a

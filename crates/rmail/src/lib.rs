@@ -74,6 +74,7 @@ pub mod ops_checks;
 pub mod org_settings;
 pub mod outbound;
 pub mod outbound_smtp;
+pub mod passkeys;
 mod password_verify;
 pub mod pim;
 pub mod pop3;

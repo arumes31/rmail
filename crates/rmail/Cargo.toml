@@ -38,6 +38,8 @@ http-body-util = "0.1.5"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+# Passkey (WebAuthn) sign-in; pure Rust crypto since 0.6 (no OpenSSL). No danger-* features.
+webauthn-rs = { version = "=0.6.2", default-features = false, features = ["conditional-ui"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

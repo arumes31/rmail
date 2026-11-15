@@ -1,0 +1,1065 @@
+//! Passkey (WebAuthn) sign-in for admin accounts and mailboxes.
+//!
+//! The relying party id is the mail host name; the expected browser origin is
+//! `WEBAUTHN_ORIGIN` (default `https://<MAIL_HOSTNAME>`). Verification is done
+//! by `webauthn-rs`; credentials are stored in `rmail.admin_passkeys` and
+//! `rmail.mailbox_passkeys` (migration 44) through `rmail_app`-only functions.
+//!
+//! Sign-in is discoverable: the browser offers the passkeys it holds for this
+//! host, so no user name is sent and the server never reveals whether an
+//! account has passkeys. Each ceremony gets a random request id that maps to
+//! the server-side state in a bounded in-memory store for [`CHALLENGE_TTL`];
+//! every request id works once. Signed-in owners register, list, rename and
+//! delete their own passkeys. Bearer tokens only, no cookies (no CSRF).
+//!
+//! ```text
+//! GET    /api/v1/admin/session/passkeys            own passkeys (admin session)
+//! POST   /api/v1/admin/session/passkeys/options    -> {request, options}
+//! POST   /api/v1/admin/session/passkeys            {request, name, credential}
+//! PUT    /api/v1/admin/session/passkeys/{id}       {name}
+//! DELETE /api/v1/admin/session/passkeys/{id}
+//! POST   /api/v1/admin/session/passkey/options     -> {request, options}
+//! POST   /api/v1/admin/session/passkey             {request, credential} -> session
+//! (the same under /api/v1/user/passkeys and /api/v1/user/session/passkey)
+//! ```
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use webauthn_rs::prelude::{
+    DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder,
+};
+
+use crate::admin_session::{AdminUserLookup, SessionStore};
+use crate::user_quarantine::UserQuarantineState;
+
+/// How long a started registration or sign-in stays valid.
+pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Pending ceremonies kept at once; the oldest is dropped beyond this.
+pub const MAX_PENDING: usize = 1024;
+/// Passkeys per account or mailbox (also enforced in SQL).
+pub const MAX_PASSKEYS: usize = 20;
+pub const MAX_NAME_BYTES: usize = 100;
+const DB_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Admin,
+    Mailbox,
+}
+
+/// Bounded single-use store with a fixed time to live.
+pub struct ChallengeStore<T> {
+    capacity: usize,
+    ttl_ms: u64,
+    entries: Mutex<HashMap<String, (u64, T)>>,
+}
+
+impl<T> ChallengeStore<T> {
+    pub fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            ttl_ms: ttl.as_millis() as u64,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Keep `value` and return its new random id (`None` without randomness).
+    pub fn insert(&self, value: T, now_ms: u64) -> Option<String> {
+        let mut raw = [0u8; 16];
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut raw)
+            .ok()?;
+        let id: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut entries = self.entries.lock().ok()?;
+        entries.retain(|_, (expires, _)| *expires > now_ms);
+        while entries.len() >= self.capacity {
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, (expires, _))| *expires)
+                .map(|(key, _)| key.clone())?;
+            entries.remove(&oldest);
+        }
+        entries.insert(id.clone(), (now_ms.saturating_add(self.ttl_ms), value));
+        Some(id)
+    }
+
+    /// Remove and return a live entry; an id works at most once.
+    pub fn take(&self, id: &str, now_ms: u64) -> Option<T> {
+        let (expires, value) = self.entries.lock().ok()?.remove(id)?;
+        (expires > now_ms).then_some(value)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .map(|entries| entries.len())
+            .unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+enum Pending {
+    Register {
+        kind: Kind,
+        owner: String,
+        handle: Uuid,
+        state: PasskeyRegistration,
+    },
+    Login {
+        kind: Kind,
+        state: DiscoverableAuthentication,
+    },
+}
+
+/// One stored passkey as listed to its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredPasskey {
+    pub id: i64,
+    pub name: String,
+    pub credential_id: Vec<u8>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+/// The owner and record of a credential presented at sign-in.
+#[derive(Clone, Debug)]
+pub struct FoundPasskey {
+    pub owner: String,
+    pub user_handle: Uuid,
+    pub passkey: Value,
+}
+
+pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ()>> + Send + 'a>>;
+
+/// Passkey storage seam; `owner` is an admin username or a mailbox address.
+pub trait PasskeyStore: Send + Sync {
+    fn list<'a>(&'a self, kind: Kind, owner: &'a str) -> StoreFuture<'a, Vec<StoredPasskey>>;
+    /// `false` when the owner is missing, at its limit, or the credential exists.
+    fn add<'a>(
+        &'a self,
+        kind: Kind,
+        owner: &'a str,
+        name: &'a str,
+        credential_id: &'a [u8],
+        user_handle: Uuid,
+        passkey: Value,
+    ) -> StoreFuture<'a, bool>;
+    fn find<'a>(
+        &'a self,
+        kind: Kind,
+        credential_id: &'a [u8],
+    ) -> StoreFuture<'a, Option<FoundPasskey>>;
+    /// Persist a verified use; `false` when a nonzero counter did not grow.
+    fn used<'a>(
+        &'a self,
+        kind: Kind,
+        credential_id: &'a [u8],
+        passkey: Value,
+        sign_count: i64,
+    ) -> StoreFuture<'a, bool>;
+    fn rename<'a>(
+        &'a self,
+        kind: Kind,
+        owner: &'a str,
+        id: i64,
+        name: &'a str,
+    ) -> StoreFuture<'a, bool>;
+    fn delete<'a>(&'a self, kind: Kind, owner: &'a str, id: i64) -> StoreFuture<'a, bool>;
+}
+
+/// Production store through the SECURITY DEFINER functions of migration 44.
+pub struct PgPasskeys {
+    pool: PgPool,
+}
+
+impl PgPasskeys {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn pick(kind: Kind, admin: &'static str, mailbox: &'static str) -> &'static str {
+    match kind {
+        Kind::Admin => admin,
+        Kind::Mailbox => mailbox,
+    }
+}
+
+async fn timed<T>(query: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, ()> {
+    tokio::time::timeout(DB_TIMEOUT, query)
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
+type ListRow = (i64, String, Vec<u8>, i64, Option<i64>);
+
+impl PasskeyStore for PgPasskeys {
+    fn list<'a>(&'a self, kind: Kind, owner: &'a str) -> StoreFuture<'a, Vec<StoredPasskey>> {
+        let sql = pick(
+            kind,
+            "SELECT id,name,credential_id,extract(epoch FROM created_at)::bigint,\
+             extract(epoch FROM last_used_at)::bigint FROM rmail.admin_passkey_list($1)",
+            "SELECT id,name,credential_id,extract(epoch FROM created_at)::bigint,\
+             extract(epoch FROM last_used_at)::bigint FROM rmail.mailbox_passkey_list($1)",
+        );
+        Box::pin(async move {
+            let rows: Vec<ListRow> =
+                timed(sqlx::query_as(sql).bind(owner).fetch_all(&self.pool)).await?;
+            Ok(rows
+                .into_iter()
+                .map(
+                    |(id, name, credential_id, created_at, last_used_at)| StoredPasskey {
+                        id,
+                        name,
+                        credential_id,
+                        created_at,
+                        last_used_at,
+                    },
+                )
+                .collect())
+        })
+    }
+
+    fn add<'a>(
+        &'a self,
+        kind: Kind,
+        owner: &'a str,
+        name: &'a str,
+        credential_id: &'a [u8],
+        user_handle: Uuid,
+        passkey: Value,
+    ) -> StoreFuture<'a, bool> {
+        let sql = pick(
+            kind,
+            "SELECT rmail.admin_passkey_add($1,$2,$3,$4::uuid,$5)",
+            "SELECT rmail.mailbox_passkey_add($1,$2,$3,$4::uuid,$5)",
+        );
+        Box::pin(timed(
+            sqlx::query_scalar::<_, bool>(sql)
+                .bind(owner)
+                .bind(name)
+                .bind(credential_id)
+                .bind(user_handle.to_string())
+                .bind(passkey)
+                .fetch_one(&self.pool),
+        ))
+    }
+
+    fn find<'a>(
+        &'a self,
+        kind: Kind,
+        credential_id: &'a [u8],
+    ) -> StoreFuture<'a, Option<FoundPasskey>> {
+        let sql = pick(
+            kind,
+            "SELECT owner,user_handle::text,passkey FROM rmail.admin_passkey_find($1)",
+            "SELECT owner,user_handle::text,passkey FROM rmail.mailbox_passkey_find($1)",
+        );
+        Box::pin(async move {
+            let row: Option<(String, String, Value)> = timed(
+                sqlx::query_as(sql)
+                    .bind(credential_id)
+                    .fetch_optional(&self.pool),
+            )
+            .await?;
+            row.map(|(owner, handle, passkey)| {
+                Ok(FoundPasskey {
+                    owner,
+                    user_handle: Uuid::parse_str(&handle).map_err(|_| ())?,
+                    passkey,
+                })
+            })
+            .transpose()
+        })
+    }
+
+    fn used<'a>(
+        &'a self,
+        kind: Kind,
+        credential_id: &'a [u8],
+        passkey: Value,
+        sign_count: i64,
+    ) -> StoreFuture<'a, bool> {
+        let sql = pick(
+            kind,
+            "SELECT rmail.admin_passkey_used($1,$2,$3)",
+            "SELECT rmail.mailbox_passkey_used($1,$2,$3)",
+        );
+        Box::pin(timed(
+            sqlx::query_scalar::<_, bool>(sql)
+                .bind(credential_id)
+                .bind(passkey)
+                .bind(sign_count)
+                .fetch_one(&self.pool),
+        ))
+    }
+
+    fn rename<'a>(
+        &'a self,
+        kind: Kind,
+        owner: &'a str,
+        id: i64,
+        name: &'a str,
+    ) -> StoreFuture<'a, bool> {
+        let sql = pick(
+            kind,
+            "SELECT rmail.admin_passkey_rename($1,$2,$3)",
+            "SELECT rmail.mailbox_passkey_rename($1,$2,$3)",
+        );
+        Box::pin(timed(
+            sqlx::query_scalar::<_, bool>(sql)
+                .bind(owner)
+                .bind(id)
+                .bind(name)
+                .fetch_one(&self.pool),
+        ))
+    }
+
+    fn delete<'a>(&'a self, kind: Kind, owner: &'a str, id: i64) -> StoreFuture<'a, bool> {
+        let sql = pick(
+            kind,
+            "SELECT rmail.admin_passkey_delete($1,$2)",
+            "SELECT rmail.mailbox_passkey_delete($1,$2)",
+        );
+        Box::pin(timed(
+            sqlx::query_scalar::<_, bool>(sql)
+                .bind(owner)
+                .bind(id)
+                .fetch_one(&self.pool),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasskeyError {
+    InvalidName,
+    /// Unknown, used or expired request id (or one of another owner).
+    Expired,
+    /// The browser's answer did not verify, or the credential is unknown.
+    Rejected,
+    Limit,
+    Duplicate,
+    Unavailable,
+}
+
+impl PasskeyError {
+    fn response(self) -> Response {
+        let (status, message) = match self {
+            Self::InvalidName => (
+                StatusCode::BAD_REQUEST,
+                "give the passkey a name of 1 to 100 characters",
+            ),
+            Self::Expired => (
+                StatusCode::BAD_REQUEST,
+                "the passkey request expired; try again",
+            ),
+            Self::Rejected => (StatusCode::UNAUTHORIZED, "the passkey was not accepted"),
+            Self::Limit => (StatusCode::CONFLICT, "at most 20 passkeys per account"),
+            Self::Duplicate => (StatusCode::CONFLICT, "this passkey is already registered"),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "passkeys are unavailable right now",
+            ),
+        };
+        reply(status, message)
+    }
+}
+
+fn reply(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+/// A trimmed display name without control characters.
+fn clean_name(name: &str) -> Result<&str, PasskeyError> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(PasskeyError::InvalidName);
+    }
+    Ok(name)
+}
+
+/// The WebAuthn relying party plus pending ceremonies and storage.
+pub struct PasskeyService {
+    webauthn: Webauthn,
+    pending: ChallengeStore<Pending>,
+    store: Arc<dyn PasskeyStore>,
+}
+
+impl PasskeyService {
+    /// `rp_id` is the mail host name; `origin` the URL browsers show for the
+    /// web UI (scheme, host, optional port), on that host or a subdomain.
+    pub fn new(rp_id: &str, origin: &str, store: Arc<dyn PasskeyStore>) -> Result<Self, String> {
+        let origin = Url::parse(origin).map_err(|_| format!("invalid passkey origin {origin}"))?;
+        let webauthn = WebauthnBuilder::new(rp_id, &origin)
+            .and_then(|builder| builder.rp_name("Rmail").build())
+            .map_err(|_| format!("passkey origin {origin} does not match host {rp_id}"))?;
+        Ok(Self {
+            webauthn,
+            pending: ChallengeStore::new(MAX_PENDING, CHALLENGE_TTL),
+            store,
+        })
+    }
+
+    /// From `MAIL_HOSTNAME` and `WEBAUTHN_ORIGIN` (default `https://<host>`).
+    pub fn from_env(hostname: &str, store: Arc<dyn PasskeyStore>) -> Result<Self, String> {
+        let origin = std::env::var("WEBAUTHN_ORIGIN")
+            .ok()
+            .filter(|origin| !origin.trim().is_empty())
+            .unwrap_or_else(|| format!("https://{hostname}"));
+        Self::new(hostname, origin.trim(), store)
+    }
+
+    pub async fn list(&self, kind: Kind, owner: &str) -> Result<Vec<StoredPasskey>, PasskeyError> {
+        self.store
+            .list(kind, owner)
+            .await
+            .map_err(|()| PasskeyError::Unavailable)
+    }
+
+    /// Creation options for the browser and the request id to finish with.
+    pub async fn register_start(
+        &self,
+        kind: Kind,
+        owner: &str,
+        now_ms: u64,
+    ) -> Result<(String, Value), PasskeyError> {
+        let existing = self.list(kind, owner).await?;
+        if existing.len() >= MAX_PASSKEYS {
+            return Err(PasskeyError::Limit);
+        }
+        // Each passkey gets its own random user handle; it carries no account data.
+        let handle = Uuid::new_v4();
+        let exclude = existing.into_iter().map(|p| p.credential_id).collect();
+        let (options, state) = self
+            .webauthn
+            .start_passkey_registration(handle, owner, owner, Some(exclude))
+            .map_err(|_| PasskeyError::Unavailable)?;
+        let mut options = serde_json::to_value(&options).map_err(|_| PasskeyError::Unavailable)?;
+        // Sign-in is discoverable (no user name), so ask for a resident key.
+        if let Some(selection) = options
+            .pointer_mut("/publicKey/authenticatorSelection")
+            .and_then(Value::as_object_mut)
+        {
+            selection.insert("residentKey".into(), json!("required"));
+            selection.insert("requireResidentKey".into(), json!(true));
+        }
+        let pending = Pending::Register {
+            kind,
+            owner: owner.to_owned(),
+            handle,
+            state,
+        };
+        let id = self
+            .pending
+            .insert(pending, now_ms)
+            .ok_or(PasskeyError::Unavailable)?;
+        Ok((id, options))
+    }
+
+    /// Verify the browser's answer and store the new passkey for `owner`.
+    pub async fn register_finish(
+        &self,
+        kind: Kind,
+        owner: &str,
+        request: &str,
+        name: &str,
+        credential: &RegisterPublicKeyCredential,
+        now_ms: u64,
+    ) -> Result<(), PasskeyError> {
+        let name = clean_name(name)?;
+        let Some(Pending::Register {
+            kind: pending_kind,
+            owner: pending_owner,
+            handle,
+            state,
+        }) = self.pending.take(request, now_ms)
+        else {
+            return Err(PasskeyError::Expired);
+        };
+        if pending_kind != kind || pending_owner != owner {
+            return Err(PasskeyError::Expired);
+        }
+        let passkey = self
+            .webauthn
+            .finish_passkey_registration(credential, &state)
+            .map_err(|_| PasskeyError::Rejected)?;
+        let record = serde_json::to_value(&passkey).map_err(|_| PasskeyError::Unavailable)?;
+        match self
+            .store
+            .add(kind, owner, name, passkey.cred_id(), handle, record)
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(PasskeyError::Duplicate),
+            Err(()) => Err(PasskeyError::Unavailable),
+        }
+    }
+
+    /// Request options for a discoverable sign-in (no user name involved).
+    pub fn login_start(&self, kind: Kind, now_ms: u64) -> Result<(String, Value), PasskeyError> {
+        let (options, state) = self
+            .webauthn
+            .start_discoverable_authentication()
+            .map_err(|_| PasskeyError::Unavailable)?;
+        let mut options = serde_json::to_value(&options).map_err(|_| PasskeyError::Unavailable)?;
+        // A sign-in button opens the regular passkey dialog, not autofill.
+        if let Some(options) = options.as_object_mut() {
+            options.remove("mediation");
+        }
+        let id = self
+            .pending
+            .insert(Pending::Login { kind, state }, now_ms)
+            .ok_or(PasskeyError::Unavailable)?;
+        Ok((id, options))
+    }
+
+    /// Verify a sign-in and return the owner. The stored counter only grows:
+    /// a cloned authenticator replaying an old counter is refused.
+    pub async fn login_finish(
+        &self,
+        kind: Kind,
+        request: &str,
+        credential: &PublicKeyCredential,
+        now_ms: u64,
+    ) -> Result<String, PasskeyError> {
+        let Some(Pending::Login {
+            kind: pending_kind,
+            state,
+        }) = self.pending.take(request, now_ms)
+        else {
+            return Err(PasskeyError::Expired);
+        };
+        if pending_kind != kind {
+            return Err(PasskeyError::Expired);
+        }
+        let (handle, credential_id) = self
+            .webauthn
+            .identify_discoverable_authentication(credential)
+            .map_err(|_| PasskeyError::Rejected)?;
+        let found = self
+            .store
+            .find(kind, credential_id)
+            .await
+            .map_err(|()| PasskeyError::Unavailable)?
+            .ok_or(PasskeyError::Rejected)?;
+        if found.user_handle != handle {
+            return Err(PasskeyError::Rejected);
+        }
+        let mut passkey: Passkey =
+            serde_json::from_value(found.passkey).map_err(|_| PasskeyError::Unavailable)?;
+        let result = self
+            .webauthn
+            .finish_discoverable_authentication_v2(credential, state, &passkey)
+            .map_err(|_| PasskeyError::Rejected)?;
+        passkey.update_credential(&result);
+        let record = serde_json::to_value(&passkey).map_err(|_| PasskeyError::Unavailable)?;
+        match self
+            .store
+            .used(kind, credential_id, record, i64::from(result.counter()))
+            .await
+        {
+            Ok(true) => Ok(found.owner),
+            Ok(false) => Err(PasskeyError::Rejected),
+            Err(()) => Err(PasskeyError::Unavailable),
+        }
+    }
+
+    pub async fn rename(
+        &self,
+        kind: Kind,
+        owner: &str,
+        id: i64,
+        name: &str,
+    ) -> Result<bool, PasskeyError> {
+        let name = clean_name(name)?;
+        self.store
+            .rename(kind, owner, id, name)
+            .await
+            .map_err(|()| PasskeyError::Unavailable)
+    }
+
+    pub async fn delete(&self, kind: Kind, owner: &str, id: i64) -> Result<bool, PasskeyError> {
+        self.store
+            .delete(kind, owner, id)
+            .await
+            .map_err(|()| PasskeyError::Unavailable)
+    }
+}
+
+// ---- HTTP -------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterFinish {
+    request: String,
+    name: String,
+    credential: RegisterPublicKeyCredential,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginFinish {
+    request: String,
+    credential: PublicKeyCredential,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    name: String,
+}
+
+fn options_reply(result: Result<(String, Value), PasskeyError>) -> Response {
+    match result {
+        Ok((request, options)) => {
+            Json(json!({ "request": request, "options": options })).into_response()
+        }
+        Err(error) => error.response(),
+    }
+}
+
+fn list_reply(result: Result<Vec<StoredPasskey>, PasskeyError>) -> Response {
+    match result {
+        Ok(passkeys) => {
+            let passkeys: Vec<Value> = passkeys
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "created_at": p.created_at,
+                        "last_used_at": p.last_used_at,
+                    })
+                })
+                .collect();
+            Json(json!({ "passkeys": passkeys })).into_response()
+        }
+        Err(error) => error.response(),
+    }
+}
+
+fn changed_reply(result: Result<bool, PasskeyError>) -> Response {
+    match result {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => reply(StatusCode::NOT_FOUND, "no such passkey"),
+        Err(error) => error.response(),
+    }
+}
+
+type Client = Option<Extension<crate::http_guard::ClientAddr>>;
+
+fn client_ip(client: Client) -> Option<std::net::IpAddr> {
+    client.map(|Extension(addr)| addr.0)
+}
+
+/// Admin side: owners are admin accounts with a live session.
+pub struct AdminPasskeys {
+    service: Arc<PasskeyService>,
+    sessions: Arc<SessionStore>,
+    lookup: Arc<dyn AdminUserLookup>,
+}
+
+impl AdminPasskeys {
+    pub fn new(
+        service: Arc<PasskeyService>,
+        sessions: Arc<SessionStore>,
+        lookup: Arc<dyn AdminUserLookup>,
+    ) -> Self {
+        Self {
+            service,
+            sessions,
+            lookup,
+        }
+    }
+
+    pub fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route(
+                "/api/v1/admin/session/passkeys",
+                axum::routing::get(admin_list).post(admin_register_finish),
+            )
+            .route(
+                "/api/v1/admin/session/passkeys/options",
+                post(admin_register_start),
+            )
+            .route(
+                "/api/v1/admin/session/passkeys/{id}",
+                put(admin_rename).delete(admin_delete),
+            )
+            .route(
+                "/api/v1/admin/session/passkey/options",
+                post(admin_login_start),
+            )
+            .route("/api/v1/admin/session/passkey", post(admin_login_finish))
+            .layer(DefaultBodyLimit::max(64 * 1024))
+            .with_state(self)
+    }
+
+    /// The signed-in admin's username (a session, never a machine token).
+    async fn owner(&self, headers: &HeaderMap) -> Option<String> {
+        match self
+            .sessions
+            .recheck(
+                self.lookup.as_ref(),
+                headers,
+                crate::failure_throttle::now_ms(),
+            )
+            .await
+        {
+            Ok((_, Some(username))) => Some(username),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! owner_or_return {
+    ($state:expr, $headers:expr) => {
+        match $state.owner(&$headers).await {
+            Some(owner) => owner,
+            None => return reply(StatusCode::UNAUTHORIZED, "sign in first"),
+        }
+    };
+}
+
+async fn admin_list(State(state): State<Arc<AdminPasskeys>>, headers: HeaderMap) -> Response {
+    let owner = owner_or_return!(state, headers);
+    list_reply(state.service.list(Kind::Admin, &owner).await)
+}
+
+async fn admin_register_start(
+    State(state): State<Arc<AdminPasskeys>>,
+    headers: HeaderMap,
+) -> Response {
+    let owner = owner_or_return!(state, headers);
+    options_reply(
+        state
+            .service
+            .register_start(Kind::Admin, &owner, crate::failure_throttle::now_ms())
+            .await,
+    )
+}
+
+async fn admin_register_finish(
+    State(state): State<Arc<AdminPasskeys>>,
+    client: Client,
+    headers: HeaderMap,
+    Json(body): Json<RegisterFinish>,
+) -> Response {
+    let owner = owner_or_return!(state, headers);
+    let result = state
+        .service
+        .register_finish(
+            Kind::Admin,
+            &owner,
+            &body.request,
+            &body.name,
+            &body.credential,
+            crate::failure_throttle::now_ms(),
+        )
+        .await;
+    if result.is_ok() {
+        let detail = json!({ "name": body.name.trim() });
+        crate::admin_audit::record_global(
+            &headers,
+            client_ip(client),
+            "passkey.add",
+            &owner,
+            detail,
+        )
+        .await;
+    }
+    changed_reply(result.map(|()| true))
+}
+
+async fn admin_rename(
+    State(state): State<Arc<AdminPasskeys>>,
+    client: Client,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<Rename>,
+) -> Response {
+    let owner = owner_or_return!(state, headers);
+    let result = state
+        .service
+        .rename(Kind::Admin, &owner, id, &body.name)
+        .await;
+    if result == Ok(true) {
+        let detail = json!({ "id": id, "name": body.name.trim() });
+        crate::admin_audit::record_global(
+            &headers,
+            client_ip(client),
+            "passkey.rename",
+            &owner,
+            detail,
+        )
+        .await;
+    }
+    changed_reply(result)
+}
+
+async fn admin_delete(
+    State(state): State<Arc<AdminPasskeys>>,
+    client: Client,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let owner = owner_or_return!(state, headers);
+    let result = state.service.delete(Kind::Admin, &owner, id).await;
+    if result == Ok(true) {
+        crate::admin_audit::record_global(
+            &headers,
+            client_ip(client),
+            "passkey.delete",
+            &owner,
+            json!({ "id": id }),
+        )
+        .await;
+    }
+    changed_reply(result)
+}
+
+async fn admin_login_start(State(state): State<Arc<AdminPasskeys>>) -> Response {
+    options_reply(
+        state
+            .service
+            .login_start(Kind::Admin, crate::failure_throttle::now_ms()),
+    )
+}
+
+async fn admin_login_finish(
+    State(state): State<Arc<AdminPasskeys>>,
+    client: Client,
+    Json(body): Json<LoginFinish>,
+) -> Response {
+    let client = client_ip(client);
+    let now = crate::failure_throttle::now_ms();
+    if state.sessions.passkey_reserve(client, now).is_err() {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed admin logins",
+        );
+    }
+    let username = match state
+        .service
+        .login_finish(Kind::Admin, &body.request, &body.credential, now)
+        .await
+    {
+        Ok(username) => username,
+        Err(error @ (PasskeyError::Expired | PasskeyError::Unavailable)) => {
+            state.sessions.passkey_release(client, false);
+            return error.response();
+        }
+        Err(error) => return error.response(),
+    };
+    match state
+        .sessions
+        .grant_passkey(state.lookup.as_ref(), &username, now)
+        .await
+    {
+        Ok((token, role, expires_at)) => {
+            state.sessions.passkey_release(client, true);
+            // The audit actor is the new session's account.
+            let mut session = HeaderMap::new();
+            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                session.insert(header::AUTHORIZATION, value);
+            }
+            crate::admin_audit::record_global(
+                &session,
+                client,
+                "session.passkey",
+                &username,
+                json!({}),
+            )
+            .await;
+            Json(json!({
+                "token": token,
+                "role": role.as_str(),
+                "username": username,
+                "expires_at": expires_at / 1000,
+            }))
+            .into_response()
+        }
+        // A disabled or deleted account: same answer as an unknown passkey.
+        Err(crate::admin_session::SessionError::InvalidCredentials) => {
+            PasskeyError::Rejected.response()
+        }
+        Err(_) => {
+            state.sessions.passkey_release(client, false);
+            PasskeyError::Unavailable.response()
+        }
+    }
+}
+
+/// Mailbox side: owners are mailboxes with a live webmail session.
+pub struct MailPasskeys {
+    service: Arc<PasskeyService>,
+    users: Arc<UserQuarantineState>,
+}
+
+impl MailPasskeys {
+    pub fn new(service: Arc<PasskeyService>, users: Arc<UserQuarantineState>) -> Self {
+        Self { service, users }
+    }
+
+    pub fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route(
+                "/api/v1/user/passkeys",
+                axum::routing::get(mail_list).post(mail_register_finish),
+            )
+            .route("/api/v1/user/passkeys/options", post(mail_register_start))
+            .route(
+                "/api/v1/user/passkeys/{id}",
+                put(mail_rename).delete(mail_delete),
+            )
+            .route(
+                "/api/v1/user/session/passkey/options",
+                post(mail_login_start),
+            )
+            .route("/api/v1/user/session/passkey", post(mail_login_finish))
+            .layer(DefaultBodyLimit::max(64 * 1024))
+            .with_state(self)
+    }
+
+    async fn owner(&self, headers: &HeaderMap) -> Option<String> {
+        self.users.signed_in(headers)
+    }
+}
+
+async fn mail_list(State(state): State<Arc<MailPasskeys>>, headers: HeaderMap) -> Response {
+    let owner = owner_or_return!(state, headers);
+    list_reply(state.service.list(Kind::Mailbox, &owner).await)
+}
+
+async fn mail_register_start(
+    State(state): State<Arc<MailPasskeys>>,
+    headers: HeaderMap,
+) -> Response {
+    let owner = owner_or_return!(state, headers);
+    options_reply(
+        state
+            .service
+            .register_start(Kind::Mailbox, &owner, crate::failure_throttle::now_ms())
+            .await,
+    )
+}
+
+async fn mail_register_finish(
+    State(state): State<Arc<MailPasskeys>>,
+    headers: HeaderMap,
+    Json(body): Json<RegisterFinish>,
+) -> Response {
+    let owner = owner_or_return!(state, headers);
+    let result = state
+        .service
+        .register_finish(
+            Kind::Mailbox,
+            &owner,
+            &body.request,
+            &body.name,
+            &body.credential,
+            crate::failure_throttle::now_ms(),
+        )
+        .await;
+    changed_reply(result.map(|()| true))
+}
+
+async fn mail_rename(
+    State(state): State<Arc<MailPasskeys>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<Rename>,
+) -> Response {
+    let owner = owner_or_return!(state, headers);
+    changed_reply(
+        state
+            .service
+            .rename(Kind::Mailbox, &owner, id, &body.name)
+            .await,
+    )
+}
+
+async fn mail_delete(
+    State(state): State<Arc<MailPasskeys>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let owner = owner_or_return!(state, headers);
+    changed_reply(state.service.delete(Kind::Mailbox, &owner, id).await)
+}
+
+async fn mail_login_start(State(state): State<Arc<MailPasskeys>>) -> Response {
+    options_reply(
+        state
+            .service
+            .login_start(Kind::Mailbox, crate::failure_throttle::now_ms()),
+    )
+}
+
+async fn mail_login_finish(
+    State(state): State<Arc<MailPasskeys>>,
+    client: Client,
+    Json(body): Json<LoginFinish>,
+) -> Response {
+    let now = crate::failure_throttle::now_ms();
+    // The login-failure budget shared with password sign-in and SMTP AUTH.
+    let key = format!(
+        "passkey:{}",
+        client_ip(client)
+            .map(crate::failure_throttle::client_bucket)
+            .as_deref()
+            .unwrap_or("-")
+    );
+    let throttle = state.users.throttle();
+    if throttle.reserve(&key, now).is_err() {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, try again later",
+        );
+    }
+    let address = match state
+        .service
+        .login_finish(Kind::Mailbox, &body.request, &body.credential, now)
+        .await
+    {
+        Ok(address) => address,
+        Err(error @ (PasskeyError::Expired | PasskeyError::Unavailable)) => {
+            throttle.release(&key);
+            return error.response();
+        }
+        Err(error) => return error.response(),
+    };
+    match state.users.passkey_session(&address).await {
+        Ok(Some((token, address))) => {
+            throttle.clear(&key);
+            Json(json!({ "token": token, "address": address })).into_response()
+        }
+        // Disabled or deleted mailbox: same answer as an unknown passkey.
+        Ok(None) => PasskeyError::Rejected.response(),
+        Err(_) => {
+            throttle.release(&key);
+            PasskeyError::Unavailable.response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

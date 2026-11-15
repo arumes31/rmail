@@ -589,11 +589,32 @@ async fn serve() -> Result<(), String> {
             users.clone(),
             layout.root.join("dav"),
         ));
-        let user_router = users
+        // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
+        // WEBAUTHN_ORIGIN. A mismatching origin turns passkeys off, not the server.
+        let passkeys = match rmail::passkeys::PasskeyService::from_env(
+            &config.mail_hostname,
+            std::sync::Arc::new(rmail::passkeys::PgPasskeys::new(pool.clone())),
+        ) {
+            Ok(service) => Some(std::sync::Arc::new(service)),
+            Err(error) => {
+                eprintln!("rmail: passkey sign-in disabled: {error}");
+                None
+            }
+        };
+        let mut user_router = users
             .clone()
             .router()
             .merge(webmail.clone().router())
             .merge(pim.router());
+        if let Some(service) = &passkeys {
+            user_router = user_router.merge(
+                std::sync::Arc::new(rmail::passkeys::MailPasskeys::new(
+                    service.clone(),
+                    users.clone(),
+                ))
+                .router(),
+            );
+        }
         // Sessions of disabled, deleted or re-keyed mailboxes end within a minute.
         let user_router = users.clone().with_session_check(user_router);
         router = router.merge(rmail::admin_api::with_guard(user_router, user_guard));
@@ -711,11 +732,20 @@ async fn serve() -> Result<(), String> {
             let admin_sessions = store.clone();
             // Audit entries name the signed-in admin; also used by modules without a pool.
             rmail::admin_audit::init(pool.clone(), store.clone());
-            let session_router = std::sync::Arc::new(rmail::admin_session::SessionWebState::new(
-                store,
-                admin_lookup,
-            ))
+            let mut session_router = std::sync::Arc::new(
+                rmail::admin_session::SessionWebState::new(store.clone(), admin_lookup.clone()),
+            )
             .router();
+            if let Some(service) = &passkeys {
+                session_router = session_router.merge(
+                    std::sync::Arc::new(rmail::passkeys::AdminPasskeys::new(
+                        service.clone(),
+                        store,
+                        admin_lookup,
+                    ))
+                    .router(),
+                );
+            }
             let authorizer: std::sync::Arc<dyn rmail::admin_auth::AdminAuthorizer + Send + Sync> =
                 if authorizers.len() == 1 {
                     authorizers.remove(0)

@@ -305,6 +305,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0042_admin_roles.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            44,
+            "passkeys".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0044_passkeys.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
@@ -353,6 +360,7 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=42).collect::<Vec<_>>());
+        // 43 (domain-scoped admin roles) lands in a separate change.
+        assert_eq!(versions, (1..=42).chain([44]).collect::<Vec<_>>());
     }
 }

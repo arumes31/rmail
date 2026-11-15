@@ -126,9 +126,175 @@
       }
     });
     panel.appendChild(form);
+    const passkey = node("button", "mt-btn", "Sign in with a passkey");
+    passkey.type = "button";
+    passkey.addEventListener("click", async () => {
+      passkey.disabled = true;
+      try {
+        const start = await api("/session/passkey/options", { method: "POST", body: {} });
+        const credential = await getPasskey(start.options).catch((error) => {
+          throw new Error(passkeyError(error));
+        });
+        const session = await api("/session/passkey", { method: "POST", body: { request: start.request, credential } });
+        startSession(session.token, session.address);
+      } catch (error) {
+        toast(error.message, "error");
+      } finally {
+        passkey.disabled = false;
+      }
+    });
+    panel.appendChild(passkey);
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
     address.focus();
+  }
+
+  // ---- passkeys (WebAuthn) ---------------------------------------------------
+
+  const fromB64url = (text) => {
+    const plain = atob(text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "="));
+    return Uint8Array.from(plain, (c) => c.charCodeAt(0)).buffer;
+  };
+  const toB64url = (buffer) => {
+    let plain = "";
+    for (const byte of new Uint8Array(buffer)) plain += String.fromCharCode(byte);
+    return btoa(plain).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  };
+
+  function passkeyError(error) {
+    if (!window.PublicKeyCredential) return "This browser does not support passkeys.";
+    if (error && error.name === "NotAllowedError") return "The passkey prompt was cancelled or timed out.";
+    if (error && error.name === "InvalidStateError") return "This passkey is already registered.";
+    if (error && error.name === "SecurityError") return "Passkeys need this page to be opened under the mail server's host name over HTTPS.";
+    return (error && error.message) || "The passkey could not be used.";
+  }
+
+  async function createPasskey(options) {
+    if (!window.PublicKeyCredential) throw new Error("This browser does not support passkeys.");
+    const publicKey = options.publicKey;
+    publicKey.challenge = fromB64url(publicKey.challenge);
+    publicKey.user.id = fromB64url(publicKey.user.id);
+    for (const item of publicKey.excludeCredentials || []) item.id = fromB64url(item.id);
+    const credential = await navigator.credentials.create({ publicKey });
+    return {
+      id: credential.id,
+      rawId: toB64url(credential.rawId),
+      type: credential.type,
+      response: {
+        attestationObject: toB64url(credential.response.attestationObject),
+        clientDataJSON: toB64url(credential.response.clientDataJSON),
+      },
+      extensions: {},
+    };
+  }
+
+  async function getPasskey(options) {
+    if (!window.PublicKeyCredential) throw new Error("This browser does not support passkeys.");
+    const publicKey = options.publicKey;
+    publicKey.challenge = fromB64url(publicKey.challenge);
+    for (const item of publicKey.allowCredentials || []) item.id = fromB64url(item.id);
+    const credential = await navigator.credentials.get({ publicKey });
+    const response = credential.response;
+    return {
+      id: credential.id,
+      rawId: toB64url(credential.rawId),
+      type: credential.type,
+      response: {
+        authenticatorData: toB64url(response.authenticatorData),
+        clientDataJSON: toB64url(response.clientDataJSON),
+        signature: toB64url(response.signature),
+        userHandle: response.userHandle ? toB64url(response.userHandle) : null,
+      },
+      extensions: {},
+    };
+  }
+
+  // Settings section: list, add, rename and remove the mailbox's passkeys.
+  async function passkeySection() {
+    const section = node("section", "web-settings__section");
+    section.appendChild(node("h3", "", "Passkeys"));
+    section.appendChild(
+      node("p", "web-setting__hint", "Sign in with your device's screen lock or a security key instead of your password. Changing your password keeps your passkeys.")
+    );
+    const list = node("div", "");
+    section.appendChild(list);
+    const render = async () => {
+      list.textContent = "";
+      let data;
+      try {
+        data = await api("/passkeys");
+      } catch (error) {
+        list.appendChild(node("p", "web-setting__hint", error.message));
+        return;
+      }
+      if (!data.passkeys.length) list.appendChild(node("p", "web-setting__hint", "No passkeys yet."));
+      for (const passkey of data.passkeys) {
+        const row = node("div", "web-setting__row");
+        const used = passkey.last_used_at ? `last used ${new Date(passkey.last_used_at * 1000).toLocaleString()}` : "never used";
+        row.appendChild(node("span", "", `${passkey.name} (${used})`));
+        const rename = node("button", "mt-icon-btn");
+        rename.type = "button";
+        rename.title = "Rename passkey";
+        rename.setAttribute("aria-label", "Rename passkey");
+        rename.appendChild(icon("Edit"));
+        rename.addEventListener("click", async () => {
+          const name = window.prompt("New name for this passkey", passkey.name);
+          if (name === null) return;
+          try {
+            await api(`/passkeys/${passkey.id}`, { method: "PUT", body: { name: name.trim() } });
+            render();
+          } catch (error) {
+            toast(error.message, "error");
+          }
+        });
+        const remove = node("button", "mt-icon-btn");
+        remove.type = "button";
+        remove.title = "Remove passkey";
+        remove.setAttribute("aria-label", "Remove passkey");
+        remove.appendChild(icon("Delete"));
+        remove.addEventListener("click", async () => {
+          if (!window.confirm(`Remove the passkey "${passkey.name}"?`)) return;
+          try {
+            await api(`/passkeys/${passkey.id}`, { method: "DELETE" });
+            render();
+          } catch (error) {
+            toast(error.message, "error");
+          }
+        });
+        row.append(rename, remove);
+        list.appendChild(row);
+      }
+    };
+    const name = node("input", "mt-input");
+    name.maxLength = 100;
+    name.placeholder = "For example: Work laptop";
+    section.appendChild(labelled("New passkey name ", name));
+    const add = node("button", "mt-btn", "Add passkey");
+    add.type = "button";
+    add.addEventListener("click", async () => {
+      if (!name.value.trim()) {
+        toast("Give the new passkey a name.", "error");
+        return;
+      }
+      add.disabled = true;
+      try {
+        const start = await api("/passkeys/options", { method: "POST", body: {} });
+        const credential = await createPasskey(start.options).catch((error) => {
+          throw new Error(passkeyError(error));
+        });
+        await api("/passkeys", { method: "POST", body: { request: start.request, name: name.value.trim(), credential } });
+        name.value = "";
+        toast("Passkey added.");
+        render();
+      } catch (error) {
+        toast(error.message, "error");
+      } finally {
+        add.disabled = false;
+      }
+    });
+    section.appendChild(add);
+    await render();
+    return section;
   }
 
   function startSession(token, address) {
@@ -894,6 +1060,7 @@ ${state.signature}${draft.text}` : draft.text;
     });
     personal.appendChild(changePassword);
     body.appendChild(personal);
+    body.appendChild(await passkeySection());
 
     if (data.custom_script) {
       body.appendChild(

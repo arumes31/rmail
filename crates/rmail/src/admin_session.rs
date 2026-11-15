@@ -365,6 +365,54 @@ impl SessionStore {
         Ok((encoded, role, expires_at))
     }
 
+    /// Session for an account already proven by a passkey: missing and
+    /// disabled accounts are refused like a wrong password, the session gets
+    /// the stored role and the login is recorded. A passkey (possession plus
+    /// user verification) counts as both factors, so no TOTP code is asked.
+    pub async fn grant_passkey(
+        &self,
+        lookup: &dyn AdminUserLookup,
+        username: &str,
+        now_ms: u64,
+    ) -> Result<(String, Role, u64), SessionError> {
+        let username = normalize_username(username).ok_or(SessionError::InvalidCredentials)?;
+        let record = lookup
+            .lookup(&username)
+            .await
+            .map_err(|()| SessionError::Verifier)?
+            .filter(|record| !record.disabled)
+            .ok_or(SessionError::InvalidCredentials)?;
+        let identity = AdminIdentity {
+            id: record.id,
+            username,
+            role: record.role,
+            fingerprint: fingerprint(&record.password_hash),
+        };
+        lookup.record_login(identity.id).await;
+        self.grant(identity.role, Some(identity), now_ms)
+    }
+
+    /// Count a passkey sign-in attempt per client against the login
+    /// throttle until [`Self::passkey_release`] settles it.
+    pub fn passkey_reserve(
+        &self,
+        client: Option<std::net::IpAddr>,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        self.reserve_attempt(&passkey_key(client), now_ms)
+    }
+
+    /// Settle [`Self::passkey_reserve`]: success clears the client's
+    /// failures, `false` withdraws an attempt that was no guess (expired
+    /// request, store outage). A rejected passkey is not settled: it counts.
+    pub fn passkey_release(&self, client: Option<std::net::IpAddr>, success: bool) {
+        if success {
+            self.clear_failures(&passkey_key(client));
+        } else {
+            self.release_attempt(&passkey_key(client));
+        }
+    }
+
     /// Check the bearer session; an authorized request refreshes its idle
     /// timer, an expired or idle session is dropped.
     pub fn authorize(
@@ -516,6 +564,11 @@ impl SessionStore {
     fn clear_failures(&self, username: &str) {
         self.failures.clear(username);
     }
+}
+
+fn passkey_key(client: Option<std::net::IpAddr>) -> String {
+    let bucket = client.map(crate::failure_throttle::client_bucket);
+    format!("passkey:{}", bucket.as_deref().unwrap_or("-"))
 }
 
 fn throttle_error(error: crate::failure_throttle::ThrottleError) -> SessionError {
