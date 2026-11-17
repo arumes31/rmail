@@ -11,7 +11,7 @@ const USAGE: &str = "usage: rmail-import import-legacy <legacy-data-copy> <rmail
 async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.first().and_then(|s| s.to_str()) {
-        Some("import-legacy") => legacy_import::run_cli(&args),
+        Some("import-legacy") => legacy_import::run_cli(&args).await,
         Some("import-legacy-users") => legacy_import::run_users_cli(&args).await,
         _ => Err(USAGE.into()),
     };

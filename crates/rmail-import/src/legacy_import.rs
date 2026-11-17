@@ -1,7 +1,8 @@
 //! Import user data from a copy of a legacy server data directory into rmail:
 //! calendars, address books and their shares (`dav.db`), webmail
-//! contacts (`roundcube/roundcube.db`) and each mailbox's active Sieve script
-//! (`domains/<domain>/<user>/.dovecot.sieve`).
+//! contacts, default identity name/signature and canned responses
+//! (`roundcube/roundcube.db`; settings need DATABASE_URL) and each mailbox's
+//! active Sieve script (`domains/<domain>/<user>/.dovecot.sieve`).
 //!
 //! ```text
 //! rmail-import import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir>
@@ -15,7 +16,9 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-use rmail::dav_server::{Kind, LegacyItem, LegacyState, Share, write_legacy_state};
+use rmail::dav_server::{
+    Kind, LegacyItem, LegacyShares, LegacyState, Share, write_legacy_shares, write_legacy_state,
+};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ImportSummary {
@@ -30,10 +33,26 @@ pub struct ImportSummary {
     pub skipped: usize,
 }
 
-fn open(path: &Path) -> Option<Connection> {
+/// Open a legacy SQLite copy (None when the file does not exist).
+fn open(path: &Path) -> Result<Option<Connection>, String> {
     if !path.is_file() {
-        return None;
+        return Ok(None);
     }
+    // immutable=1 never reads the -wal file, so changes still in it would be
+    // missed (it also keeps SQLite's WAL code, RUSTSEC-2026-0459, out of reach).
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+        return Err(format!(
+            "{} has a non-empty -wal file: copy the data while the legacy server is stopped, \
+             or run `sqlite3 <copy> 'PRAGMA wal_checkpoint(TRUNCATE)'` on the copy first",
+            path.display()
+        ));
+    }
+    Ok(open_immutable(path))
+}
+
+fn open_immutable(path: &Path) -> Option<Connection> {
     // immutable: a copy in a directory we may not write to (WAL/-shm/locks
     // would otherwise fail with "attempt to write a readonly database").
     let uri = format!(
@@ -328,7 +347,10 @@ fn import_dav(
     }
     let mut shares: std::collections::HashMap<(String, String), Vec<Share>> =
         std::collections::HashMap::new();
-    for (calendar, principal, _, access) in &instances {
+    // The sharee's old URL /dav.php/calendars/<sharee>/<instance uri>/.
+    let mut sharee_urls: std::collections::BTreeMap<String, LegacyShares> =
+        std::collections::BTreeMap::new();
+    for (calendar, principal, uri, access) in &instances {
         if *access == 1 {
             continue;
         }
@@ -337,6 +359,12 @@ fn import_dav(
         else {
             continue;
         };
+        if let Some(instance) = safe_name(uri) {
+            sharee_urls
+                .entry(guest.clone())
+                .or_default()
+                .insert(instance, (owner.clone(), collection.clone()));
+        }
         shares
             .entry((owner.clone(), collection.clone()))
             .or_default()
@@ -348,6 +376,10 @@ fn import_dav(
     for ((owner, collection), list) in shares {
         summary.shares += list.len();
         let _ = rmail::dav_server::set_shares(dav_root, &owner, Kind::Calendar, &collection, &list);
+    }
+    for (sharee, urls) in sharee_urls {
+        // Without it the sharee's client rediscovers the calendar once.
+        let _ = write_legacy_shares(dav_root, &sharee, &urls);
     }
     Ok(())
 }
@@ -404,6 +436,419 @@ fn import_webmail_contacts(
     Ok(())
 }
 
+// ---- webmail settings (roundcube.db) ---------------------------------------
+
+/// What rmail's webmail keeps per user (`user-prefs:<address>` in
+/// `rmail.server_settings`) that the legacy webmail also had.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WebmailSettings {
+    pub display_name: String,
+    pub signature: String,
+    /// Canned responses: (name, text).
+    pub canned: Vec<(String, String)>,
+}
+
+/// Legacy webmail data without an rmail equivalent.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WebmailDropped {
+    /// Identities besides the default one (rmail derives send-as addresses).
+    pub identities: usize,
+    /// Reply-To, Bcc, organization, or a name/signature rmail would refuse.
+    pub identity_fields: usize,
+    /// Responses over rmail's limits (50 per user, name 80, text 8000).
+    pub responses: usize,
+    /// Users whose preferences could not be parsed.
+    pub unreadable_prefs: usize,
+    /// Preference names with no rmail setting (at most 64 listed).
+    pub prefs: std::collections::BTreeSet<String>,
+}
+
+// Limits of rmail's webmail preferences (webmail.rs `put_prefs`).
+const MAX_DISPLAY_NAME: usize = 120;
+const MAX_SIGNATURE: usize = 4000;
+const MAX_CANNED: usize = 50;
+const MAX_CANNED_NAME_CHARS: usize = 80;
+const MAX_CANNED_TEXT: usize = 8000;
+const MAX_PREFS_BYTES: usize = 1024 * 1024;
+
+/// A value of PHP's `serialize()` (Roundcube's `users.preferences`).
+#[derive(Debug, PartialEq)]
+enum Php {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float,
+    Str(String),
+    Array(Vec<(Php, Php)>),
+}
+
+impl Php {
+    fn get(&self, key: &str) -> Option<&Php> {
+        match self {
+            Php::Array(items) => items
+                .iter()
+                .find(|(k, _)| matches!(k, Php::Str(s) if s == key))
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn str(&self) -> Option<&str> {
+        match self {
+            Php::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// Parse the subset of `serialize()` preferences use; objects, references
+/// and anything malformed or deeper than 16 levels give None.
+fn php_unserialize(input: &[u8]) -> Option<Php> {
+    if input.len() > MAX_PREFS_BYTES {
+        return None;
+    }
+    let mut pos = 0;
+    php_value(input, &mut pos, 0)
+}
+
+fn php_value(b: &[u8], pos: &mut usize, depth: usize) -> Option<Php> {
+    fn expect(b: &[u8], pos: &mut usize, what: &[u8]) -> Option<()> {
+        let end = pos.checked_add(what.len())?;
+        (b.get(*pos..end)? == what).then(|| *pos = end)
+    }
+    fn until<'a>(b: &'a [u8], pos: &mut usize, end: u8) -> Option<&'a str> {
+        let len = b.get(*pos..)?.iter().position(|&c| c == end)?;
+        let text = std::str::from_utf8(&b[*pos..*pos + len]).ok()?;
+        *pos += len + 1;
+        Some(text)
+    }
+    if depth > 16 {
+        return None;
+    }
+    let tag = *b.get(*pos)?;
+    if tag == b'N' {
+        expect(b, pos, b"N;")?;
+        return Some(Php::Null);
+    }
+    expect(b, pos, &[tag, b':'])?;
+    match tag {
+        b'b' => Some(Php::Bool(until(b, pos, b';')? != "0")),
+        b'i' => Some(Php::Int(until(b, pos, b';')?.parse().ok()?)),
+        b'd' => until(b, pos, b';').map(|_| Php::Float),
+        b's' => {
+            let len: usize = until(b, pos, b':')?.parse().ok()?;
+            expect(b, pos, b"\"")?;
+            let end = pos.checked_add(len)?;
+            let text = String::from_utf8_lossy(b.get(*pos..end)?).into_owned();
+            *pos = end;
+            expect(b, pos, b"\";")?;
+            Some(Php::Str(text))
+        }
+        b'a' => {
+            let count: usize = until(b, pos, b':')?.parse().ok()?;
+            expect(b, pos, b"{")?;
+            // Each entry consumes input, so a huge count just runs out of it.
+            let mut items = Vec::new();
+            for _ in 0..count {
+                let key = php_value(b, pos, depth + 1)?;
+                let value = php_value(b, pos, depth + 1)?;
+                items.push((key, value));
+            }
+            expect(b, pos, b"}")?;
+            Some(Php::Array(items))
+        }
+        _ => None,
+    }
+}
+
+/// Plain text of a legacy HTML signature or response (rmail's are text).
+fn html_to_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        text.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            rest = "";
+            break;
+        };
+        let name: String = rest[start + 1..start + end]
+            .trim_start_matches('/')
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if ["br", "p", "div", "li", "tr"].contains(&name.as_str()) {
+            text.push('\n');
+        }
+        rest = &rest[start + end + 1..];
+    }
+    text.push_str(rest);
+    let text = text
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    lines.join("\n").trim().to_owned()
+}
+
+fn valid_display_name(name: &str) -> bool {
+    name.len() <= MAX_DISPLAY_NAME && !name.chars().any(|c| c.is_control() || "<>\"".contains(c))
+}
+
+/// Add a canned response unless rmail would refuse it or has one of that name.
+fn add_canned(settings: &mut WebmailSettings, dropped: &mut usize, name: &str, text: String) {
+    let name = name.trim();
+    if settings.canned.iter().any(|(n, _)| n == name) {
+        return;
+    }
+    if name.is_empty()
+        || name.chars().count() > MAX_CANNED_NAME_CHARS
+        || name.chars().any(char::is_control)
+        || text.len() > MAX_CANNED_TEXT
+        || settings.canned.len() >= MAX_CANNED
+    {
+        *dropped += 1;
+        return;
+    }
+    settings.canned.push((name.to_owned(), text));
+}
+
+type WebmailUsers = std::collections::BTreeMap<String, WebmailSettings>;
+
+/// Default identity (name, signature) and canned responses per user from the
+/// legacy webmail database: the `responses` table (Roundcube 1.5+) and the
+/// older `compose_responses` preference.
+pub fn read_webmail_settings(db: &Connection) -> rusqlite::Result<(WebmailUsers, WebmailDropped)> {
+    let mut users = WebmailUsers::new();
+    let mut dropped = WebmailDropped::default();
+    let user_of = |name: String| {
+        let name = name.trim().to_ascii_lowercase();
+        valid_address(&name).then_some(name)
+    };
+    let text = |r: &rusqlite::Row<'_>, i: usize| -> rusqlite::Result<String> {
+        Ok(r.get::<_, Option<String>>(i)?.unwrap_or_default())
+    };
+
+    if !columns(db, "identities").is_empty() {
+        // The default identity first, else the one of the login address.
+        let mut identities = db.prepare(
+            "SELECT u.username, i.name, i.signature, i.html_signature, i.\"reply-to\", i.bcc, \
+             i.organization FROM identities i JOIN users u ON u.user_id = i.user_id \
+             WHERE i.del = 0 ORDER BY u.user_id, i.standard DESC, \
+             lower(i.email) = lower(u.username) DESC, i.identity_id",
+        )?;
+        let rows = identities.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                text(r, 1)?,
+                text(r, 2)?,
+                r.get::<_, Option<bool>>(3)?.unwrap_or(false),
+                [text(r, 4)?, text(r, 5)?, text(r, 6)?],
+            ))
+        })?;
+        let mut seen = std::collections::BTreeSet::new();
+        for (user, name, signature, html, others) in rows.filter_map(Result::ok) {
+            let Some(user) = user_of(user) else { continue };
+            if !seen.insert(user.clone()) {
+                dropped.identities += 1;
+                continue;
+            }
+            let entry = users.entry(user).or_default();
+            dropped.identity_fields += others.iter().filter(|v| !v.trim().is_empty()).count();
+            let name = name.trim();
+            if valid_display_name(name) {
+                entry.display_name = name.to_owned();
+            } else {
+                dropped.identity_fields += 1;
+            }
+            let signature = if html {
+                html_to_text(&signature)
+            } else {
+                signature.trim_end().to_owned()
+            };
+            if signature.len() <= MAX_SIGNATURE {
+                entry.signature = signature;
+            } else {
+                dropped.identity_fields += 1;
+            }
+        }
+    }
+
+    let response_columns = columns(db, "responses");
+    if ["name", "data", "is_html", "del"]
+        .iter()
+        .all(|c| response_columns.iter().any(|have| have == c))
+    {
+        let mut responses = db.prepare(
+            "SELECT u.username, r.name, r.data, r.is_html FROM responses r \
+             JOIN users u ON u.user_id = r.user_id WHERE r.del = 0 ORDER BY r.response_id",
+        )?;
+        let rows = responses.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                text(r, 1)?,
+                text(r, 2)?,
+                r.get::<_, Option<bool>>(3)?.unwrap_or(false),
+            ))
+        })?;
+        for (user, name, data, html) in rows.filter_map(Result::ok) {
+            let Some(user) = user_of(user) else { continue };
+            let data = if html { html_to_text(&data) } else { data };
+            add_canned(
+                users.entry(user).or_default(),
+                &mut dropped.responses,
+                &name,
+                data,
+            );
+        }
+    }
+
+    if columns(db, "users").iter().any(|c| c == "preferences") {
+        let mut prefs = db.prepare("SELECT username, preferences FROM users ORDER BY user_id")?;
+        let rows = prefs.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                match r.get_ref(1)? {
+                    // TEXT or BLOB, depending on the Roundcube version.
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => {
+                        b.to_vec()
+                    }
+                    _ => Vec::new(),
+                },
+            ))
+        })?;
+        for (user, raw) in rows.filter_map(Result::ok) {
+            let Some(user) = user_of(user) else { continue };
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Some(Php::Array(items)) = php_unserialize(&raw) else {
+                dropped.unreadable_prefs += 1;
+                continue;
+            };
+            for (key, value) in &items {
+                let Some(key) = key.str() else { continue };
+                if key != "compose_responses" {
+                    if dropped.prefs.len() < 64 {
+                        dropped.prefs.insert(key.to_owned());
+                    }
+                    continue;
+                }
+                let Php::Array(list) = value else { continue };
+                for (_, response) in list {
+                    let (Some(name), Some(data)) = (
+                        response.get("name").and_then(Php::str),
+                        response.get("text").and_then(Php::str),
+                    ) else {
+                        dropped.responses += 1;
+                        continue;
+                    };
+                    let html = response.get("format").and_then(Php::str) == Some("html");
+                    let data = if html {
+                        html_to_text(data)
+                    } else {
+                        data.to_owned()
+                    };
+                    add_canned(
+                        users.entry(user.clone()).or_default(),
+                        &mut dropped.responses,
+                        name,
+                        data,
+                    );
+                }
+            }
+        }
+    }
+    users.retain(|_, s| *s != WebmailSettings::default());
+    Ok((users, dropped))
+}
+
+/// Merge legacy settings into a user's stored webmail preferences: only an
+/// empty name or signature is filled and responses are added by name, so
+/// re-imports and settings changed in rmail since are kept. Says if it changed.
+fn merge_webmail_settings(prefs: &mut serde_json::Value, legacy: &WebmailSettings) -> bool {
+    if !prefs.is_object() {
+        *prefs = serde_json::json!({});
+    }
+    let mut changed = false;
+    for (field, value) in [
+        ("display_name", &legacy.display_name),
+        ("signature", &legacy.signature),
+    ] {
+        let empty = prefs[field].as_str().is_none_or(|v| v.trim().is_empty());
+        if empty && !value.trim().is_empty() {
+            prefs[field] = value.clone().into();
+            changed = true;
+        }
+    }
+    if !prefs["canned"].is_array() {
+        prefs["canned"] = serde_json::json!([]);
+    }
+    if let Some(canned) = prefs["canned"].as_array_mut() {
+        for (name, text) in &legacy.canned {
+            let known = canned
+                .iter()
+                .any(|c| c["name"].as_str().map(str::trim) == Some(name.as_str()));
+            if !known && canned.len() < MAX_CANNED {
+                canned.push(serde_json::json!({ "name": name, "text": text }));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Store the settings in rmail (DATABASE_URL): (users changed, failures).
+pub async fn store_webmail_settings(
+    settings: &WebmailUsers,
+    app_url: &str,
+) -> Result<(usize, Vec<String>), String> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(app_url)
+        .await
+        .map_err(|_| "cannot connect DATABASE_URL")?;
+    let (mut changed, mut failed) = (0, Vec::new());
+    for (user, legacy) in settings {
+        // The key rmail's webmail reads (webmail.rs `prefs_key`).
+        let key = format!("user-prefs:{user}");
+        let current: Result<Option<String>, _> =
+            sqlx::query_scalar("SELECT value::text FROM rmail.server_settings WHERE key = $1")
+                .bind(&key)
+                .fetch_optional(&pool)
+                .await;
+        let mut prefs = match current {
+            Ok(value) => value
+                .and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or_else(|| serde_json::json!({})),
+            Err(e) => {
+                failed.push(format!("{user}: {e}"));
+                continue;
+            }
+        };
+        if !merge_webmail_settings(&mut prefs, legacy) {
+            continue;
+        }
+        let stored = sqlx::query(
+            "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2::jsonb) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, \
+             revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(&key)
+        .bind(prefs.to_string())
+        .execute(&pool)
+        .await;
+        match stored {
+            Ok(_) => changed += 1,
+            Err(e) => failed.push(format!("{user}: {e}")),
+        }
+    }
+    Ok((changed, failed))
+}
+
 fn import_sieve(mail_root: &Path, sieve_dir: &Path, summary: &mut ImportSummary) {
     let Ok(library) = rmail::sieve_store::SieveLibrary::shared(sieve_dir) else {
         return;
@@ -448,10 +893,10 @@ pub fn import(
         return Err(format!("{} is not a directory", legacy_data.display()));
     }
     let mut summary = ImportSummary::default();
-    if let Some(db) = open(&legacy_data.join("dav.db")) {
+    if let Some(db) = open(&legacy_data.join("dav.db"))? {
         import_dav(&db, dav_root, &mut summary).map_err(|e| format!("dav.db: {e}"))?;
     }
-    if let Some(db) = open(&legacy_data.join("roundcube").join("roundcube.db")) {
+    if let Some(db) = open(&legacy_data.join("roundcube").join("roundcube.db"))? {
         import_webmail_contacts(&db, dav_root, &mut summary)
             .map_err(|e| format!("roundcube.db: {e}"))?;
     }
@@ -469,8 +914,9 @@ pub fn import(
     Ok(summary)
 }
 
-/// `rmail-import import-legacy <legacy-data-copy> <dav-root> <sieve-dir> <quarantine-dir>`.
-pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
+/// `rmail-import import-legacy <legacy-data-copy> <dav-root> <sieve-dir> <quarantine-dir>`;
+/// with DATABASE_URL also the webmail settings.
+pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     let [_, data, dav, sieve, quarantine] = args else {
         return Err(
             "usage: rmail-import import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir> <rmail-quarantine-dir>".into(),
@@ -494,7 +940,41 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         summary.quarantined,
         summary.skipped
     );
-    Ok(())
+    let Some(db) = open(&Path::new(data).join("roundcube").join("roundcube.db"))? else {
+        return Ok(());
+    };
+    let (settings, dropped) =
+        read_webmail_settings(&db).map_err(|e| format!("roundcube.db: {e}"))?;
+    let Ok(app_url) = std::env::var("DATABASE_URL") else {
+        println!(
+            "  note: webmail settings of {} users not imported (set DATABASE_URL)",
+            settings.len()
+        );
+        return Ok(());
+    };
+    let (changed, failed) = store_webmail_settings(&settings, &app_url).await?;
+    println!(
+        "webmail settings (name, signature, responses) {changed} of {} users updated, failed {}",
+        settings.len(),
+        failed.len()
+    );
+    for failure in &failed {
+        println!("  failed: {failure}");
+    }
+    println!(
+        "  not imported (no rmail equivalent): {} further identities, {} Reply-To/Bcc/organization \
+         or invalid name/signature fields, {} responses over limits, {} unreadable preference sets",
+        dropped.identities, dropped.identity_fields, dropped.responses, dropped.unreadable_prefs
+    );
+    if !dropped.prefs.is_empty() {
+        let names: Vec<&str> = dropped.prefs.iter().map(String::as_str).collect();
+        println!("  preferences not imported: {}", names.join(", "));
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err("some webmail settings were not imported".into())
+    }
 }
 
 // ---- accounts (users.db) -------------------------------------------------
@@ -531,7 +1011,7 @@ pub struct LegacyAccounts {
 
 /// Read accounts, domains and IP allow/block entries (read-only).
 pub fn read_accounts(users_db: &Path) -> Result<LegacyAccounts, String> {
-    let db = open(users_db).ok_or_else(|| format!("cannot open {}", users_db.display()))?;
+    let db = open(users_db)?.ok_or_else(|| format!("cannot open {}", users_db.display()))?;
     let flag =
         |r: &rusqlite::Row<'_>, i: usize| r.get::<_, Option<bool>>(i).map(|v| v.unwrap_or(false));
     let mut accounts = LegacyAccounts::default();
@@ -992,6 +1472,15 @@ mod tests {
             shares.contains("bob@example.com") && shares.contains("true"),
             "{shares}"
         );
+        // Bob's old URL of the share maps to Ann's collection.
+        let urls: LegacyShares = serde_json::from_slice(
+            &std::fs::read(dav_root.join("bob@example.com/calendars/.legacy-shares.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            urls.get("ann-work"),
+            Some(&("ann@example.com".to_owned(), "work".to_owned()))
+        );
         let carol = std::fs::read_to_string(
             dav_root.join("ann@example.com/addressbooks/default/contact-5.vcf"),
         )
@@ -1070,5 +1559,175 @@ mod tests {
                 changes: vec![(4, "gone.ics".to_owned()), (3, "e1.ics".to_owned())],
             }
         );
+    }
+
+    #[test]
+    fn php_unserialize_reads_preferences_and_refuses_malformed_input() {
+        let prefs =
+            br#"a:3:{s:8:"timezone";s:4:"auto";s:5:"flags";a:2:{i:0;b:1;i:1;d:0.5;}s:1:"n";N;}"#;
+        let value = php_unserialize(prefs).unwrap();
+        assert_eq!(value.get("timezone").and_then(Php::str), Some("auto"));
+        assert_eq!(
+            value.get("flags"),
+            Some(&Php::Array(vec![
+                (Php::Int(0), Php::Bool(true)),
+                (Php::Int(1), Php::Float)
+            ]))
+        );
+        // Byte lengths, not characters.
+        assert_eq!(
+            php_unserialize("s:2:\"é\";".as_bytes()),
+            Some(Php::Str("é".into()))
+        );
+        for bad in [
+            &b"s:99:\"short\";"[..],
+            b"a:1000000000:{i:0;i:1;}",
+            b"O:8:\"stdClass\":0:{}",
+            b"a:1:{i:0;",
+            b"i:x;",
+            b"s:-1:\"\";",
+            b"",
+        ] {
+            assert_eq!(
+                php_unserialize(bad),
+                None,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let deep = "a:1:{i:0;".repeat(40) + "N;" + &"}".repeat(40);
+        assert_eq!(php_unserialize(deep.as_bytes()), None);
+    }
+
+    #[test]
+    fn html_signatures_become_text() {
+        assert_eq!(
+            html_to_text("<p>Ann &amp; Co<br/>Tel. &lt;1&gt;</p><div>x&nbsp;y</div>"),
+            "Ann & Co\nTel. <1>\n\nx y"
+        );
+        assert_eq!(html_to_text("a <b>bold</b> <unclosed"), "a bold");
+    }
+
+    fn roundcube_fixture(dir: &Path) -> Connection {
+        let db = Connection::open(dir.join("roundcube.db")).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, preferences TEXT);
+             CREATE TABLE identities (identity_id INTEGER PRIMARY KEY, user_id INTEGER, del INTEGER,
+               standard INTEGER, name TEXT, organization TEXT, email TEXT, "reply-to" TEXT, bcc TEXT,
+               signature TEXT, html_signature INTEGER);
+             CREATE TABLE responses (response_id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT,
+               data TEXT, is_html INTEGER, del INTEGER);
+             INSERT INTO users VALUES (1, 'Ann@Example.com', 'a:1:{s:8:"timezone";s:4:"auto";}');
+             INSERT INTO users VALUES (2, 'bob@example.com',
+               'a:2:{s:10:"htmleditor";i:1;s:17:"compose_responses";a:2:{i:0;a:3:{s:4:"name";s:6:"Thanks";s:4:"text";s:10:"Thank you!";s:3:"key";s:8:"abcd1234";}i:1;a:1:{s:4:"name";s:4:"Oops";}}}');
+             INSERT INTO users VALUES (3, 'carol@example.com', 'not serialized');
+             INSERT INTO identities VALUES (1, 1, 0, 0, 'Ann Alias', '', 'info@example.com', '', '', 'alias sig', 0);
+             INSERT INTO identities VALUES (2, 1, 0, 1, 'Ann Example', 'Example Ltd', 'ann@example.com',
+               'office@example.com', '', '<p>Ann</p><p>Example Ltd</p>', 1);
+             INSERT INTO identities VALUES (3, 1, 1, 1, 'Deleted', '', 'ann@example.com', '', '', '', 0);
+             INSERT INTO identities VALUES (4, 3, 0, 0, 'Carol "C"', '', 'carol@example.com', '', '', 'Carol', 0);
+             INSERT INTO responses VALUES (1, 1, 'Meeting', 'See you at <b>10</b>', 1, 0);
+             INSERT INTO responses VALUES (2, 1, 'Gone', 'x', 0, 1);
+             INSERT INTO responses VALUES (3, 1, '', 'nameless', 0, 0);"#,
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn reads_default_identity_responses_and_old_compose_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (users, dropped) = read_webmail_settings(&roundcube_fixture(dir.path())).unwrap();
+        assert_eq!(
+            users.get("ann@example.com"),
+            Some(&WebmailSettings {
+                display_name: "Ann Example".into(),
+                signature: "Ann\n\nExample Ltd".into(),
+                canned: vec![("Meeting".into(), "See you at 10".into())],
+            })
+        );
+        assert_eq!(
+            users.get("bob@example.com"),
+            Some(&WebmailSettings {
+                canned: vec![("Thanks".into(), "Thank you!".into())],
+                ..Default::default()
+            })
+        );
+        // A name with quotes is refused by rmail; the signature still comes along.
+        assert_eq!(
+            users.get("carol@example.com"),
+            Some(&WebmailSettings {
+                signature: "Carol".into(),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            dropped,
+            WebmailDropped {
+                identities: 1,
+                identity_fields: 3,
+                responses: 2,
+                unreadable_prefs: 1,
+                prefs: ["htmleditor", "timezone"].map(String::from).into(),
+            }
+        );
+    }
+
+    #[test]
+    fn merging_webmail_settings_keeps_rmail_values_and_is_idempotent() {
+        let legacy = WebmailSettings {
+            display_name: "Ann Example".into(),
+            signature: "Ann".into(),
+            canned: vec![
+                ("Thanks".into(), "Thank you!".into()),
+                ("Meeting".into(), "10".into()),
+            ],
+        };
+        let mut prefs = serde_json::json!({
+            "display_name": "Ann (rmail)",
+            "signature": "",
+            "pgp_public_key": "KEY",
+            "canned": [{ "name": "Thanks", "text": "rmail text" }],
+        });
+        assert!(merge_webmail_settings(&mut prefs, &legacy));
+        assert_eq!(
+            prefs,
+            serde_json::json!({
+                "display_name": "Ann (rmail)",
+                "signature": "Ann",
+                "pgp_public_key": "KEY",
+                "canned": [
+                    { "name": "Thanks", "text": "rmail text" },
+                    { "name": "Meeting", "text": "10" },
+                ],
+            })
+        );
+        assert!(!merge_webmail_settings(&mut prefs, &legacy));
+        let mut empty = serde_json::Value::Null;
+        assert!(merge_webmail_settings(&mut empty, &legacy));
+        assert_eq!(empty["display_name"], "Ann Example");
+        assert_eq!(empty["canned"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_copy_with_changes_left_in_its_wal_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        // immutable=1 does not read the -wal file: the row is not visible.
+        let rows: i64 = open_immutable(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(open(&path).unwrap_err().contains("-wal"));
+        drop(writer); // checkpoints and removes the -wal file
+        assert!(open(&path).unwrap().is_some());
     }
 }

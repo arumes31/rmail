@@ -12,7 +12,8 @@
 //! the ETag is a hash of the content, the collection tag a hash of its
 //! listing; imported items keep their legacy ETag (and the collection its
 //! legacy sync token) until they change, see [`LegacyState`]. Old client
-//! URLs under `/dav.php/` redirect to `/dav/`. A shared calendar (see `shares.json` in a collection) appears in
+//! URLs under `/dav.php/` redirect to `/dav/` (a sharee's old share URL to the
+//! owner's collection, see [`LegacyShares`]). A shared calendar (see `shares.json` in a collection) appears in
 //! the grantee's calendar home with read or read-write access.
 //! REPORT bodies go through the bounded parser in [`crate::dav`]
 //! (multiget hrefs, calendar/address-book query filters, sync-collection).
@@ -129,8 +130,32 @@ async fn well_known() -> Response {
 
 /// Client URLs of the previous server (`/dav.php/...`) move to `/dav/...`:
 /// 301 for GET/HEAD, 308 otherwise so PROPFIND/REPORT/PUT keep method and body.
-async fn legacy_redirect(method: Method, uri: axum::http::Uri) -> Response {
-    let rest = uri.path().strip_prefix("/dav.php").unwrap_or_default();
+/// A sharee's old URL of an imported shared calendar moves to the owner's
+/// collection, but only for the signed-in sharee, so it never reveals a share.
+async fn legacy_redirect(State(state): State<Arc<DavState>>, request: Request) -> Response {
+    let mut shared = None;
+    if request.headers().contains_key(header::AUTHORIZATION)
+        && let Some((sharee, path)) = legacy_share_path(&state.root, request.uri().path())
+    {
+        let client = request
+            .extensions()
+            .get::<crate::http_guard::ClientAddr>()
+            .map(|addr| addr.0);
+        if sign_in(&state, request.headers(), client).await.as_deref() == Some(sharee.as_str()) {
+            shared = Some(path);
+        }
+    }
+    redirect_to_dav(request.method(), request.uri(), shared)
+}
+
+/// The redirect to `/dav` + `path` (default: the request path minus `/dav.php`).
+fn redirect_to_dav(method: &Method, uri: &axum::http::Uri, path: Option<String>) -> Response {
+    let rest = path.unwrap_or_else(|| {
+        uri.path()
+            .strip_prefix("/dav.php")
+            .unwrap_or_default()
+            .to_owned()
+    });
     let first = rest.trim_start_matches('/').split('/').next().unwrap_or("");
     if !["", "calendars", "addressbooks", "principals"].contains(&first) {
         return StatusCode::NOT_FOUND.into_response();
@@ -144,7 +169,7 @@ async fn legacy_redirect(method: Method, uri: axum::http::Uri) -> Response {
         location.push('?');
         location.push_str(query);
     }
-    let status = if method == Method::GET || method == Method::HEAD {
+    let status = if *method == Method::GET || *method == Method::HEAD {
         StatusCode::MOVED_PERMANENTLY
     } else {
         StatusCode::PERMANENT_REDIRECT
@@ -153,6 +178,50 @@ async fn legacy_redirect(method: Method, uri: axum::http::Uri) -> Response {
         Ok(value) => (status, [(header::LOCATION, value)]).into_response(),
         Err(_) => StatusCode::BAD_REQUEST.into_response(),
     }
+}
+
+/// Per-sharee file `rmail-import import-legacy` writes into
+/// `<root>/<sharee>/calendars/`, so the sharee's old calendar URLs keep working.
+const LEGACY_SHARES_FILE: &str = ".legacy-shares.json";
+const MAX_LEGACY_SHARES_BYTES: u64 = 1024 * 1024;
+
+/// Legacy share instance name -> (owner, owner's collection).
+pub type LegacyShares = std::collections::BTreeMap<String, (String, String)>;
+
+pub fn write_legacy_shares(
+    root: &Path,
+    sharee: &str,
+    shares: &LegacyShares,
+) -> std::io::Result<()> {
+    let dir = root.join(sharee).join(Kind::Calendar.dir());
+    std::fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec(shares).map_err(|_| std::io::ErrorKind::InvalidData)?;
+    write_atomic(&dir, LEGACY_SHARES_FILE, &bytes)
+}
+
+/// `/dav.php/calendars/<sharee>/<instance>[/rest]` of an imported share:
+/// (sharee, `/calendars/<owner>/<collection>[/rest]`).
+fn legacy_share_path(root: &Path, path: &str) -> Option<(String, String)> {
+    let mut parts = path.strip_prefix("/dav.php/calendars/")?.splitn(3, '/');
+    let sharee = percent_decode(parts.next()?).to_ascii_lowercase();
+    let instance = percent_decode(parts.next()?);
+    let rest = parts.next().map(|r| format!("/{r}")).unwrap_or_default();
+    if !segment_ok(&sharee) || !segment_ok(&instance) {
+        return None;
+    }
+    let home = root.join(&sharee).join(Kind::Calendar.dir());
+    // The sharee's own calendar of that name wins.
+    if home.join(&instance).is_dir() {
+        return None;
+    }
+    let file = home.join(LEGACY_SHARES_FILE);
+    if std::fs::metadata(&file).ok()?.len() > MAX_LEGACY_SHARES_BYTES {
+        return None;
+    }
+    let shares: LegacyShares = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let (owner, collection) = shares.get(&instance)?;
+    (segment_ok(owner) && segment_ok(collection))
+        .then(|| (sharee, format!("/calendars/{owner}/{collection}{rest}")))
 }
 
 /// Safe path segment (address, collection or item name).
@@ -1372,19 +1441,71 @@ mod tests {
             ),
         ];
         for (method, uri, status, location) in cases {
-            let response = legacy_redirect(
-                Method::from_bytes(method.as_bytes()).unwrap(),
-                axum::http::Uri::from_static(uri),
-            )
-            .await;
+            let response = redirect_to_dav(
+                &Method::from_bytes(method.as_bytes()).unwrap(),
+                &axum::http::Uri::from_static(uri),
+                None,
+            );
             assert_eq!(response.status().as_u16(), status, "{uri}");
             assert_eq!(response.headers()[header::LOCATION], location, "{uri}");
         }
-        let other = legacy_redirect(
-            Method::GET,
-            axum::http::Uri::from_static("/dav.php/other/x"),
-        )
-        .await;
+        let other = redirect_to_dav(
+            &Method::GET,
+            &axum::http::Uri::from_static("/dav.php/other/x"),
+            None,
+        );
         assert_eq!(other.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn legacy_share_urls_map_to_the_owner_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = |p: &str| legacy_share_path(root, p);
+        assert_eq!(path("/dav.php/calendars/bob@x.test/ann-work/"), None);
+        let shares: LegacyShares = [(
+            "ann-work".to_owned(),
+            ("ann@x.test".to_owned(), "work".to_owned()),
+        )]
+        .into_iter()
+        .collect();
+        write_legacy_shares(root, "bob@x.test", &shares).unwrap();
+        for (old, new) in [
+            (
+                "/dav.php/calendars/bob@x.test/ann-work",
+                "/calendars/ann@x.test/work",
+            ),
+            (
+                "/dav.php/calendars/Bob%40x.test/ann-work/",
+                "/calendars/ann@x.test/work/",
+            ),
+            (
+                "/dav.php/calendars/bob@x.test/ann-work/e1.ics",
+                "/calendars/ann@x.test/work/e1.ics",
+            ),
+        ] {
+            assert_eq!(
+                path(old),
+                Some(("bob@x.test".to_owned(), new.to_owned())),
+                "{old}"
+            );
+        }
+        assert_eq!(path("/dav.php/calendars/bob@x.test/other/"), None);
+        assert_eq!(path("/dav.php/calendars/carol@x.test/ann-work/"), None);
+        assert_eq!(path("/dav.php/addressbooks/bob@x.test/ann-work/"), None);
+        assert_eq!(path("/dav.php/calendars/bob@x.test/%2e%2e/"), None);
+        let moved = redirect_to_dav(
+            &Method::from_bytes(b"REPORT").unwrap(),
+            &axum::http::Uri::from_static("/dav.php/calendars/bob@x.test/ann-work/"),
+            path("/dav.php/calendars/bob@x.test/ann-work/").map(|(_, p)| p),
+        );
+        assert_eq!(moved.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            moved.headers()[header::LOCATION],
+            "/dav/calendars/ann@x.test/work/"
+        );
+        // The sharee's own calendar of that name wins.
+        std::fs::create_dir_all(root.join("bob@x.test/calendars/ann-work")).unwrap();
+        assert_eq!(path("/dav.php/calendars/bob@x.test/ann-work/"), None);
     }
 }
