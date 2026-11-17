@@ -194,7 +194,7 @@ fn etag_of(bytes: &[u8]) -> String {
     format!("\"{hex}\"")
 }
 
-/// Per-collection file `rmail import-legacy` writes, so clients of the
+/// Per-collection file `rmail-import import-legacy` writes, so clients of the
 /// previous server keep their ETags and sync token (no full resync).
 const LEGACY_STATE_FILE: &str = ".legacy.json";
 const MAX_LEGACY_STATE_BYTES: u64 = 16 * 1024 * 1024;
@@ -1233,30 +1233,31 @@ mod tests {
 
     #[test]
     fn imported_collections_keep_legacy_etags_and_sync_token() {
-        let legacy = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
-        let db = rusqlite::Connection::open(legacy.path().join("dav.db")).unwrap();
-        db.execute_batch(
-            "CREATE TABLE addressbooks (id INTEGER PRIMARY KEY, principaluri TEXT, uri TEXT, synctoken INTEGER);
-             CREATE TABLE cards (id INTEGER PRIMARY KEY, addressbookid INTEGER, carddata BLOB, uri TEXT, etag TEXT);
-             CREATE TABLE calendars (id INTEGER PRIMARY KEY, synctoken INTEGER);
-             CREATE TABLE calendarinstances (id INTEGER PRIMARY KEY, calendarid INTEGER, principaluri TEXT, access INTEGER, uri TEXT);
-             CREATE TABLE calendarobjects (id INTEGER PRIMARY KEY, calendardata BLOB, uri TEXT, calendarid INTEGER, etag TEXT);
-             CREATE TABLE calendarchanges (id INTEGER PRIMARY KEY, uri TEXT, synctoken INTEGER, calendarid INTEGER, operation INTEGER);
-             INSERT INTO calendars VALUES (7, 5);
-             INSERT INTO calendarinstances VALUES (1, 7, 'principals/ann@x.test', 1, 'work');
-             INSERT INTO calendarobjects VALUES (1, CAST('BEGIN:VCALENDAR\r\nUID:1\r\nEND:VCALENDAR\r\n' AS BLOB), 'e1.ics', 7, 'abc123');
-             INSERT INTO calendarobjects VALUES (2, CAST('BEGIN:VCALENDAR\r\nUID:2\r\nEND:VCALENDAR\r\n' AS BLOB), 'e2.ics', 7, 'def456');
-             INSERT INTO calendarchanges VALUES (1, 'e1.ics', 3, 7, 2);
-             INSERT INTO calendarchanges VALUES (2, 'gone.ics', 4, 7, 3);",
-        )
-        .unwrap();
-        drop(db);
-        crate::legacy_import::import(
-            legacy.path(),
-            root.path(),
-            &root.path().join("sieve"),
-            &root.path().join("quarantine"),
+        // What `rmail-import import-legacy` writes for a legacy calendar.
+        let dir = root.path().join("ann@x.test/calendars/work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let e1 = b"BEGIN:VCALENDAR\r\nUID:1\r\nEND:VCALENDAR\r\n";
+        let e2 = b"BEGIN:VCALENDAR\r\nUID:2\r\nEND:VCALENDAR\r\n";
+        std::fs::write(dir.join("e1.ics"), e1).unwrap();
+        std::fs::write(dir.join("e2.ics"), e2).unwrap();
+        let item = |data: &[u8], etag: &str| LegacyItem {
+            hash: content_etag(data),
+            etag: etag.to_owned(),
+        };
+        write_legacy_state(
+            &dir,
+            &LegacyState {
+                sync_token: 5,
+                floor: 0,
+                items: [
+                    ("e1.ics".to_owned(), item(e1, "\"abc123\"")),
+                    ("e2.ics".to_owned(), item(e2, "\"def456\"")),
+                ]
+                .into_iter()
+                .collect(),
+                changes: vec![(4, "gone.ics".to_owned()), (3, "e1.ics".to_owned())],
+            },
         )
         .unwrap();
         let state = state(root.path());

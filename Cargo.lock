@@ -2219,6 +2219,18 @@ name = "rmail-config"
 version = "0.1.0"
 
 [[package]]
+name = "rmail-import"
+version = "0.1.0"
+dependencies = [
+ "rmail",
+ "rusqlite",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rmail-tls"
 version = "0.1.0"
 dependencies = [

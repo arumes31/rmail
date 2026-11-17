@@ -1,0 +1,25 @@
+//! One-shot import of a legacy server data copy into rmail. Shipped as its
+//! own image so the server binary carries no SQLite.
+
+use std::process::ExitCode;
+
+use rmail_import::legacy_import;
+
+const USAGE: &str = "usage: rmail-import import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir> <rmail-quarantine-dir> | import-legacy-users <copy-of-users.db>";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = match args.first().and_then(|s| s.to_str()) {
+        Some("import-legacy") => legacy_import::run_cli(&args),
+        Some("import-legacy-users") => legacy_import::run_users_cli(&args).await,
+        _ => Err(USAGE.into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("rmail-import: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
