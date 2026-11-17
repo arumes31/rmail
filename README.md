@@ -168,6 +168,22 @@ passkeys stay off). A disabled account or mailbox cannot sign in with a
 passkey; a password change (by the user or by an admin) deletes the
 account's passkeys, and so does deleting the account or mailbox.
 
+### Outbound scanning and limit notices
+
+Mail from authenticated users (submission on 587/465, webmail, ActiveSync) is
+scanned with the inbound rspamd and ClamAV settings before it is queued.
+rspamd gets the sender as `User`, so its outbound rules apply. A virus is
+refused with `554 5.7.1`, an rspamd `reject` with `550 5.7.1`; `add header` and
+`rewrite subject` are sent unchanged and noted in the message trace. When a
+sending limit refuses a message, the user (and an optional admin address) get
+one notice mail per limit and day, saying when the limit resets.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OUTBOUND_SCAN` | `on` when rspamd or ClamAV is configured | `off` sends outbound mail unscanned |
+| `OUTBOUND_SCAN_FAIL` | `defer` | Scanner down: `defer` answers `451 4.3.0` (the client retries), `accept` sends unscanned |
+| `LIMIT_NOTICE_ADMIN` | `OUTBOUND_POSTMASTER`, if set | Admin copy of limit notices; `off` sends none |
+
 ### Import from an existing server
 
 Two commands import from a **copy** of an existing mail server data directory
@@ -243,8 +259,9 @@ dependency/            Dependency inventory and CVE audit
 ## Key features
 
 - **SMTP**: inbound MX on 25, authenticated submission on 587 (STARTTLS) and
-  465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits,
-  relay ACLs, connection checks, DNSBL and URIBL lookups.
+  465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits
+  with notice mails, rspamd/ClamAV scanning of outbound mail, relay ACLs,
+  connection checks, DNSBL and URIBL lookups.
 - **Sender authentication and policy**: SPF, DKIM signing and verification,
   DMARC with aggregate reports, SRS for forwarded mail, MTA-STS, greylisting,
   sender allow/block lists and mail flow rules.

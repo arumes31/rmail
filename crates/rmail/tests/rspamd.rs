@@ -128,6 +128,7 @@ async fn posts_to_checkv2_and_parses_response() {
         recipients: &recipients,
         helo: Some("mx.example.test"),
         client_ip: Some("192.0.2.10".parse().unwrap()),
+        user: Some("alice@example.test"),
     };
 
     let result = client.check(&request).await.unwrap();
@@ -160,7 +161,8 @@ async fn posts_to_checkv2_and_parses_response() {
     assert!(head.contains("\r\nFrom: sender@example.test\r\n"), "{head}");
     assert!(head.contains("\r\nRcpt: rcpt@example.test\r\n"), "{head}");
     assert!(head.contains("\r\nHelo: mx.example.test\r\n"), "{head}");
-    assert!(head.contains("\r\nIP: 192.0.2.10"), "{head}");
+    assert!(head.contains("\r\nIP: 192.0.2.10\r\n"), "{head}");
+    assert!(head.ends_with("\r\nUser: alice@example.test"), "{head}");
     assert_eq!(&raw[body_start..], message);
 }
 
@@ -300,6 +302,7 @@ async fn control_characters_in_context_headers_are_rejected() {
         recipients: &[],
         helo: None,
         client_ip: None,
+        user: None,
     };
     let error = client.check(&request).await.unwrap_err();
     assert!(

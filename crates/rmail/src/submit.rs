@@ -41,6 +41,122 @@ pub struct SubmitServices {
     /// Send connectors, to name the relay each recipient leaves through
     /// (relay day limits).
     pub routes: Option<crate::relay_admin::SharedRoutes>,
+    /// rspamd/ClamAV scan before queueing (`OUTBOUND_SCAN`).
+    pub scan: Option<OutboundScan>,
+    /// Refused outbound mail counts as rejected / spam.
+    pub stats: Option<crate::stats::StatsRecorder>,
+    /// Notice mails when a sending limit refuses a message.
+    pub notices: Option<LimitNotices>,
+}
+
+/// Outbound scanning with the inbound rspamd/ClamAV configuration.
+#[derive(Clone)]
+pub struct OutboundScan {
+    pub filter: crate::mx::ContentFilter,
+    /// `OUTBOUND_SCAN_FAIL=accept`: send unscanned when a scanner is down.
+    pub fail_open: bool,
+}
+
+impl OutboundScan {
+    /// `OUTBOUND_SCAN=on|off` (default on when rspamd or ClamAV is configured),
+    /// `OUTBOUND_SCAN_FAIL=defer|accept` (default defer).
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, &'static str> {
+        let setting = |key: &str| lookup(key).map(|v| v.trim().to_ascii_lowercase());
+        match setting("OUTBOUND_SCAN").as_deref() {
+            None | Some("on" | "true" | "1") => {}
+            Some("off" | "false" | "0") => return Ok(None),
+            Some(_) => return Err("OUTBOUND_SCAN must be on or off"),
+        }
+        let fail_open = match setting("OUTBOUND_SCAN_FAIL").as_deref() {
+            None | Some("defer") => false,
+            Some("accept") => true,
+            Some(_) => return Err("OUTBOUND_SCAN_FAIL must be defer or accept"),
+        };
+        let filter = crate::mx::ContentFilter::from_lookup(&lookup)?;
+        Ok(filter
+            .scans_outbound()
+            .then_some(Self { filter, fail_open }))
+    }
+}
+
+/// Apply the fail policy to a scan verdict: `Ok(note for the trace)` sends.
+fn scan_outcome(
+    verdict: crate::mx::OutboundVerdict,
+    fail_open: bool,
+) -> Result<Option<String>, Failure> {
+    use crate::mx::OutboundVerdict as V;
+    match verdict {
+        V::Clean => Ok(None),
+        V::Flagged(note) => Ok(Some(note)),
+        V::Refused(failure) => Err(failure),
+        V::Unavailable(reason) if fail_open => Ok(Some(format!("outbound scan skipped: {reason}"))),
+        V::Unavailable(_) => Err(Failure::temporary(
+            "4.3.0",
+            "Content scanner unavailable, try again later",
+        )),
+    }
+}
+
+/// Limit notice mail settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitNotices {
+    /// `From: postmaster@<hostname>`.
+    pub hostname: String,
+    /// Copy for an admin: `LIMIT_NOTICE_ADMIN`, else `OUTBOUND_POSTMASTER`;
+    /// `LIMIT_NOTICE_ADMIN=off` sends none.
+    pub admin: Option<String>,
+}
+
+impl LimitNotices {
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+        hostname: &str,
+    ) -> Result<Self, &'static str> {
+        let admin = match lookup("LIMIT_NOTICE_ADMIN").map(|v| v.trim().to_owned()) {
+            Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => None,
+            Some(v) => Some(v),
+            None => lookup("OUTBOUND_POSTMASTER").map(|v| v.trim().to_owned()),
+        };
+        let invalid = |a: &str| {
+            !a.contains('@')
+                || a.len() > 254
+                || a.chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || "<>\",;".contains(c))
+        };
+        if admin.as_deref().is_some_and(invalid) {
+            return Err("LIMIT_NOTICE_ADMIN must be one mail address or off");
+        }
+        Ok(Self {
+            hostname: hostname.to_owned(),
+            admin,
+        })
+    }
+}
+
+/// The notice mail for `recipient` about `user` hitting `limit`.
+fn limit_notice_message(
+    hostname: &str,
+    recipient: &str,
+    user: &str,
+    limit: &str,
+    resets: &str,
+    now: u64,
+) -> Vec<u8> {
+    format!(
+        "From: Mail system <postmaster@{hostname}>\r\nTo: <{recipient}>\r\n\
+         Subject: Sending limit reached for {user}\r\nDate: {}\r\n\
+         Auto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\n\
+         The mailbox {user} reached {limit}.\r\n\
+         Messages from it are refused until the limit resets at {resets}.\r\n\
+         If an administrator blocked sending for it, the block stays until it is lifted.\r\n\
+         \r\n\
+         This notice is sent once per limit and day.\r\n",
+        crate::queue_dsn::rfc5322_date(now)
+    )
+    .into_bytes()
 }
 
 /// Recipients that leave this server, counted per outbound relay: the host of
@@ -95,6 +211,7 @@ impl SubmitServices {
             peer: None,
             // Webmail and ActiveSync file their own Sent copy.
             caller_files_sent: true,
+            scan_note: None,
         };
         match sink.bind(grant) {
             AuthResult::Accepted => {}
@@ -135,6 +252,7 @@ impl SubmitServices {
             sender: None,
             peer: None,
             caller_files_sent: false,
+            scan_note: None,
         }
     }
 }
@@ -232,6 +350,8 @@ pub struct SubmitSink {
     sender: Option<String>,
     peer: Option<std::net::IpAddr>,
     caller_files_sent: bool,
+    /// Outbound scan remark for the trace of the message being accepted.
+    scan_note: Option<String>,
 }
 
 impl SubmitSink {
@@ -357,6 +477,9 @@ impl SubmitSink {
             recipients,
             relay,
         ));
+        if let Ok(Some(decision)) = verdict {
+            self.limit_notice(account, decision, relay);
+        }
         // Wording for the box/domain/relay day limits.
         match verdict {
             Ok(None | Some(Decision::Allowed)) => None,
@@ -381,6 +504,65 @@ impl SubmitSink {
                 "Sending limits service unavailable",
             )),
         }
+    }
+
+    /// Mail the user (and the admin copy) once per limit and local day when
+    /// `decision` refused a message. Best effort: never changes the reply.
+    fn limit_notice(
+        &self,
+        account: &Account,
+        decision: crate::smtp_auth::SubmissionLimitDecision,
+        relay: Option<&crate::submission_relay_limits::RelayIdentifier>,
+    ) {
+        use crate::smtp_auth::SubmissionLimitDecision as Decision;
+        let Some(notices) = self.services.notices.as_ref() else {
+            return;
+        };
+        let user = &account.address;
+        let (scope, limit) = match (decision, relay) {
+            (Decision::Allowed, _) => return,
+            (Decision::DeniedBox, _) => {
+                (format!("box|{user}"), "its daily sending limit".to_owned())
+            }
+            (Decision::DeniedDomain, _) => (
+                format!("domain|{user}"),
+                "the daily sending limit of its domain".to_owned(),
+            ),
+            (Decision::DeniedRelay, relay) => {
+                let relay = relay.map_or("direct", |r| r.as_str());
+                (
+                    format!("relay|{relay}|{user}"),
+                    format!("the daily sending limit of the outbound route {relay}"),
+                )
+            }
+        };
+        let resets = match self.runtime.block_on(
+            self.services
+                .auth
+                .claim_limit_notice(&account.grant, &scope),
+        ) {
+            Ok(Some(resets)) => resets,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("submission limit notice for {user} skipped: {error}");
+                return;
+            }
+        };
+        let now = crate::reputation_store::unix_now();
+        for recipient in std::iter::once(user).chain(notices.admin.as_ref()) {
+            let message =
+                limit_notice_message(&notices.hostname, recipient, user, &limit, &resets, now);
+            // Null sender: a notice never bounces back into a loop.
+            if self
+                .services
+                .queue
+                .publish(None, std::slice::from_ref(recipient), &message)
+                .is_err()
+            {
+                eprintln!("submission limit notice to {recipient} could not be queued");
+            }
+        }
+        self.services.wake.notify_one();
     }
 
     /// Charge the day counters once the message is durably queued; the mail
@@ -516,10 +698,11 @@ impl RecipientSink for SubmitSink {
     }
 
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
+        self.scan_note = None;
         let result = self.accept_inner(recipients, message);
         crate::message_trace::record(self.services.trace.as_ref(), || {
             let (event, detail) = match &result {
-                DeliveryResult::Delivered => ("sent", String::new()),
+                DeliveryResult::Delivered => ("sent", self.scan_note.clone().unwrap_or_default()),
                 DeliveryResult::Failed(failure) => (
                     "rejected",
                     format!("{} {} {}", failure.code, failure.status, failure.text),
@@ -555,6 +738,29 @@ impl SubmitSink {
             Ok(may_sign) => may_sign,
             Err(failure) => return DeliveryResult::Failed(failure),
         };
+        if let Some(scan) = &self.services.scan {
+            let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
+            let verdict = self.runtime.block_on(scan.filter.check_outbound(
+                message,
+                self.sender.as_deref(),
+                &rcpts,
+                &account.address,
+                self.peer,
+            ));
+            let spam = matches!(&verdict, crate::mx::OutboundVerdict::Refused(f) if f.code == 550);
+            match scan_outcome(verdict, scan.fail_open) {
+                Ok(note) => self.scan_note = note,
+                Err(failure) => {
+                    if let Some(stats) = &self.services.stats {
+                        stats.add(crate::stats::Counter::SmtpRejected, 1);
+                        if spam {
+                            stats.add(crate::stats::Counter::SmtpSpam, 1);
+                        }
+                    }
+                    return DeliveryResult::Failed(failure);
+                }
+            }
+        }
         let mut targets: Vec<String> = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             let recipient = recipient.to_ascii_lowercase();
@@ -990,5 +1196,118 @@ mod tests {
             || panic!("charged without a queued message"),
         );
         assert!(failed.is_err());
+    }
+
+    #[test]
+    fn outbound_scan_verdicts_follow_the_fail_policy() {
+        use super::scan_outcome;
+        use crate::mx::OutboundVerdict as V;
+        assert_eq!(scan_outcome(V::Clean, false), Ok(None));
+        assert_eq!(
+            scan_outcome(V::Flagged("rspamd add header".into()), false),
+            Ok(Some("rspamd add header".into()))
+        );
+        let virus = Failure::new(554, "5.7.1", "Message rejected: virus found");
+        assert_eq!(scan_outcome(V::Refused(virus.clone()), true), Err(virus));
+        let spam = Failure::new(550, "5.7.1", "Message rejected as spam");
+        assert_eq!(scan_outcome(V::Refused(spam.clone()), false), Err(spam));
+        let deferred = scan_outcome(V::Unavailable("spam filter unavailable"), false).unwrap_err();
+        assert_eq!((deferred.code, deferred.status.as_str()), (451, "4.3.0"));
+        assert_eq!(
+            scan_outcome(V::Unavailable("spam filter unavailable"), true),
+            Ok(Some(
+                "outbound scan skipped: spam filter unavailable".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn outbound_scan_configuration() {
+        use super::OutboundScan;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        // No scanner configured: nothing to scan with.
+        assert!(OutboundScan::from_lookup(env(&[])).unwrap().is_none());
+        let scan = OutboundScan::from_lookup(env(&[("RSPAMD_HOST", "127.0.0.1")]))
+            .unwrap()
+            .expect("on by default with a scanner");
+        assert!(!scan.fail_open);
+        assert!(
+            OutboundScan::from_lookup(env(&[
+                ("CLAMAV_HOST", "127.0.0.1"),
+                ("OUTBOUND_SCAN_FAIL", "accept")
+            ]))
+            .unwrap()
+            .unwrap()
+            .fail_open
+        );
+        assert!(
+            OutboundScan::from_lookup(env(&[
+                ("RSPAMD_HOST", "127.0.0.1"),
+                ("OUTBOUND_SCAN", "off")
+            ]))
+            .unwrap()
+            .is_none()
+        );
+        assert!(OutboundScan::from_lookup(env(&[("OUTBOUND_SCAN", "maybe")])).is_err());
+        assert!(OutboundScan::from_lookup(env(&[("OUTBOUND_SCAN_FAIL", "drop")])).is_err());
+    }
+
+    #[test]
+    fn limit_notice_settings_and_text() {
+        use super::LimitNotices;
+        let lookup = |pairs: Vec<(&'static str, &'static str)>| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let admin = |pairs| LimitNotices::from_lookup(lookup(pairs), "mx.test").map(|n| n.admin);
+        assert_eq!(admin(vec![]), Ok(None));
+        assert_eq!(
+            admin(vec![("OUTBOUND_POSTMASTER", "pm@example.test")]),
+            Ok(Some("pm@example.test".into()))
+        );
+        assert_eq!(
+            admin(vec![
+                ("OUTBOUND_POSTMASTER", "pm@example.test"),
+                ("LIMIT_NOTICE_ADMIN", "boss@example.org")
+            ]),
+            Ok(Some("boss@example.org".into()))
+        );
+        assert_eq!(
+            admin(vec![
+                ("OUTBOUND_POSTMASTER", "pm@example.test"),
+                ("LIMIT_NOTICE_ADMIN", "off")
+            ]),
+            Ok(None)
+        );
+        assert!(admin(vec![("LIMIT_NOTICE_ADMIN", "a@b, c@d")]).is_err());
+
+        let text = String::from_utf8(super::limit_notice_message(
+            "mx.test",
+            "alice@example.test",
+            "alice@example.test",
+            "its daily sending limit",
+            "2026-11-18 00:00 Europe/Vienna",
+            0,
+        ))
+        .unwrap();
+        assert!(
+            text.starts_with(
+                "From: Mail system <postmaster@mx.test>\r\nTo: <alice@example.test>\r\n"
+            )
+        );
+        assert!(text.contains("\r\nAuto-Submitted: auto-generated\r\n"));
+        assert!(text.contains("reached its daily sending limit."));
+        assert!(text.contains("resets at 2026-11-18 00:00 Europe/Vienna."));
     }
 }
