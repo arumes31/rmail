@@ -1021,6 +1021,20 @@
   font-size: 13px;
 }
 
+.web-setting__row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 0;
+  font-size: 13px;
+}
+
+.web-setting__row > span:first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .web-setting__hint {
   margin-top: 2px;
   color: #666;

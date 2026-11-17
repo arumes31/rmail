@@ -372,6 +372,104 @@ impl SessionStore {
         Ok((encoded, role, expires_at))
     }
 
+    /// Session for an account already proven by a passkey: missing and
+    /// disabled accounts are refused like a wrong password, the session gets
+    /// the stored role and the login is recorded. A passkey (possession plus
+    /// user verification) counts as both factors, so no TOTP code is asked.
+    pub async fn grant_passkey(
+        &self,
+        lookup: &dyn AdminUserLookup,
+        username: &str,
+        now_ms: u64,
+    ) -> Result<(String, Role, u64), SessionError> {
+        let username = normalize_username(username).ok_or(SessionError::InvalidCredentials)?;
+        let record = lookup
+            .lookup(&username)
+            .await
+            .map_err(|()| SessionError::Verifier)?
+            .filter(|record| !record.disabled)
+            .ok_or(SessionError::InvalidCredentials)?;
+        // The session keeps the account's domains, so a domain admin signed
+        // in with a passkey is scoped exactly like after a password login.
+        let identity = AdminIdentity {
+            id: record.id,
+            username,
+            role: record.role,
+            domains: record.domains.clone(),
+            fingerprint: fingerprint(&record.password_hash),
+        };
+        lookup.record_login(identity.id).await;
+        self.grant(identity.role, Some(identity), now_ms)
+    }
+
+    /// Re-prove the signed-in account's password and, when two-factor sign-in
+    /// is on, a fresh authenticator code (a stolen session alone must not add
+    /// a sign-in method). Failures are throttled per username.
+    pub async fn confirm_factors(
+        &self,
+        lookup: &dyn AdminUserLookup,
+        username: &str,
+        password: Option<&[u8]>,
+        code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        let password = password
+            .filter(|password| !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES)
+            .ok_or(SessionError::InvalidPassword)?;
+        let key = format!("confirm:{username}");
+        self.reserve_attempt(&key, now_ms)?;
+        let release = |error| {
+            self.release_attempt(&key);
+            Err(error)
+        };
+        match verify_admin(lookup, username, password).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(SessionError::InvalidCredentials),
+            Err(error) => return release(error),
+        }
+        match lookup.totp(username).await {
+            Ok(None) => {}
+            Ok(Some(secret)) => {
+                // The password was right: asking for the code is no failure.
+                let Some(code) = code.filter(|code| !code.is_empty()) else {
+                    return release(SessionError::CodeRequired);
+                };
+                let Some(step) = crate::totp::verify_step(&secret, code, now_ms / 1000) else {
+                    return Err(SessionError::InvalidCredentials);
+                };
+                match lookup.totp_accept(username, step).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(SessionError::InvalidCredentials),
+                    Err(()) => return release(SessionError::Verifier),
+                }
+            }
+            Err(()) => return release(SessionError::Verifier),
+        }
+        self.clear_failures(&key);
+        Ok(())
+    }
+
+    /// Count a passkey sign-in attempt per client against the login
+    /// throttle until [`Self::passkey_release`] settles it.
+    pub fn passkey_reserve(
+        &self,
+        client: Option<std::net::IpAddr>,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        self.reserve_attempt(&passkey_key(client), now_ms)
+    }
+
+    /// Settle [`Self::passkey_reserve`]: success clears the client's
+    /// failures, `false` withdraws an attempt that was no guess (expired
+    /// request, store outage). A rejected passkey is not settled: it counts.
+    pub fn passkey_release(&self, client: Option<std::net::IpAddr>, success: bool) {
+        if success {
+            self.clear_failures(&passkey_key(client));
+        } else {
+            self.release_attempt(&passkey_key(client));
+        }
+    }
+
     /// Check the bearer session; an authorized request refreshes its idle
     /// timer, an expired or idle session is dropped.
     pub fn authorize(
@@ -550,6 +648,11 @@ impl SessionStore {
     fn clear_failures(&self, username: &str) {
         self.failures.clear(username);
     }
+}
+
+fn passkey_key(client: Option<std::net::IpAddr>) -> String {
+    let bucket = client.map(crate::failure_throttle::client_bucket);
+    format!("passkey:{}", bucket.as_deref().unwrap_or("-"))
 }
 
 fn throttle_error(error: crate::failure_throttle::ThrottleError) -> SessionError {
@@ -899,7 +1002,7 @@ async fn totp_disable(
     }
 }
 
-fn error_response(error: SessionError) -> Response {
+pub(crate) fn error_response(error: SessionError) -> Response {
     let status = match error {
         SessionError::InvalidLimits
         | SessionError::InvalidUsername
@@ -1166,6 +1269,48 @@ mod tests {
             }
             Box::pin(async move { Ok(fresh) })
         }
+    }
+
+    #[tokio::test]
+    async fn confirming_factors_needs_the_password_and_a_fresh_code() {
+        let (store, lookup) = store(SessionLimits::default());
+        let confirm = |password: Option<&'static [u8]>, code: Option<&'static str>| {
+            let (store, lookup) = (store.clone(), lookup.clone());
+            async move {
+                store
+                    .confirm_factors(lookup.as_ref(), ADMIN, password, code, 59_000)
+                    .await
+            }
+        };
+        assert_eq!(
+            confirm(None, None).await,
+            Err(SessionError::InvalidPassword)
+        );
+        assert_eq!(
+            confirm(Some(b"wrong"), None).await,
+            Err(SessionError::InvalidCredentials)
+        );
+        assert_eq!(confirm(Some(PASSWORD), None).await, Ok(()));
+        // RFC 6238 test secret; at t=59 s the code is 287082.
+        *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        assert_eq!(
+            confirm(Some(PASSWORD), None).await,
+            Err(SessionError::CodeRequired)
+        );
+        assert_eq!(
+            confirm(Some(PASSWORD), Some("000000")).await,
+            Err(SessionError::InvalidCredentials)
+        );
+        assert_eq!(
+            confirm(Some(b"wrong"), Some("287082")).await,
+            Err(SessionError::InvalidCredentials)
+        );
+        assert_eq!(confirm(Some(PASSWORD), Some("287082")).await, Ok(()));
+        // The same code cannot be used twice.
+        assert_eq!(
+            confirm(Some(PASSWORD), Some("287082")).await,
+            Err(SessionError::InvalidCredentials)
+        );
     }
 
     #[tokio::test]

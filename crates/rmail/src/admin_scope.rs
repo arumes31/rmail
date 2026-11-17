@@ -95,8 +95,12 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
         ["quarantine", id] => one(id) && (get || delete),
         ["quarantine", id, "release"] => one(id) && post,
         ["trace"] => get,
-        // Own two-factor sign-in only (the handlers use the session's account).
+        // Own two-factor sign-in and passkeys only (the handlers use the
+        // session's account).
         ["session", "totp"] => get || post || delete,
+        ["session", "passkeys"] => get || post,
+        ["session", "passkeys", "options"] => post,
+        ["session", "passkeys", id] => one(id) && (*method == Method::PUT || delete),
         _ => false,
     }
 }

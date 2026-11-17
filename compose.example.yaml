@@ -87,6 +87,8 @@ services:
       DATABASE_URL: "postgresql://rmail_app:${RMAIL_APP_PASSWORD:?}@postgres:5432/rmail"
       DOVECOT_DATABASE_URL: "postgresql://rmail_dovecot:${RMAIL_DOVECOT_PASSWORD:?}@postgres:5432/rmail"
       MAIL_HOSTNAME: "${MAIL_HOSTNAME:?}"
+      # Passkey origin; empty means https://<MAIL_HOSTNAME>.
+      WEBAUTHN_ORIGIN: "${WEBAUTHN_ORIGIN:-}"
       RMAIL_DATA_DIR: /data
       RMAIL_MAIL_DIR: /data/domains
       # fullchain.pem holds the leaf certificate and the chain.

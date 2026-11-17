@@ -154,6 +154,20 @@ admins, API tokens, DKIM, queue, new domains, ...) refuses it. The admin center
 can set roles too; changing a role or domain list ends that account's open
 sessions.
 
+### Passkeys
+
+Admins (account menu -> Passkeys, viewers included) and mailbox users (webmail
+settings) can register passkeys, confirmed with the current password (plus the
+authenticator code when an admin has two-factor sign-in on), and then use
+"Sign in with a passkey" on the sign-in page, without user name, password or
+authenticator code. The relying party id is
+`MAIL_HOSTNAME`; set `WEBAUTHN_ORIGIN` when browsers reach the web UI under
+another origin, e.g. `https://mail.example.com:8443` behind a proxy (default
+`https://<MAIL_HOSTNAME>`; it must be that host or a subdomain, otherwise
+passkeys stay off). A disabled account or mailbox cannot sign in with a
+passkey; a password change (by the user or by an admin) deletes the
+account's passkeys, and so does deleting the account or mailbox.
+
 ### Import from an existing server
 
 Two commands import from a **copy** of an existing mail server data directory
@@ -248,11 +262,11 @@ dependency/            Dependency inventory and CVE audit
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
   attachments, all attachments as one ZIP, folder subscriptions shared with
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
-  import/export, canned responses, and filter settings (spam to Junk, copy
-  rules, or a hand-written Sieve script).
+  import/export, canned responses, filter settings (spam to Junk, copy
+  rules, or a hand-written Sieve script), and passkey sign-in.
 - **Web admin**: admin center at `/adm/` for domains, mailboxes,
-  aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP for
-  admins and API tokens. Its settings pages show the running configuration
+  aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
+  passkeys for admins, and API tokens. Its settings pages show the running configuration
   (secret-free) with the environment variable behind each value; the karma
   defer threshold and per-address karma entries can be changed live. The
   dashboard shows top senders, recipients and client IPs (24 h / 7 days) and a

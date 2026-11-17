@@ -201,6 +201,34 @@ impl UserQuarantineState {
         Some((address, grant?))
     }
 
+    /// Sign in a mailbox already proven by a passkey: the same enabled-mailbox
+    /// check and session (with a grant, so webmail can send) as a password
+    /// sign-in. `Ok(None)` for a missing or disabled mailbox; `Err` when the
+    /// store is unavailable or the session store is full. Call only after a
+    /// verified passkey ([`crate::passkeys`]); public for the database contract.
+    pub async fn passkey_session(
+        &self,
+        address: &str,
+    ) -> Result<Option<(String, String)>, crate::smtp_auth::SmtpAuthError> {
+        let grant = match self.auth.grant_for_passkey(address).await {
+            Ok(Some(grant)) => grant,
+            Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let address = match self.auth.read_sender_context(&grant).await? {
+            Some(context) if context.disabled() != Some(true) => {
+                context.address().to_ascii_lowercase()
+            }
+            _ => return Ok(None),
+        };
+        // A full session store: same refusal as a busy authenticator.
+        let token = self
+            .sessions
+            .issue(&address, Some(Arc::new(grant)))
+            .ok_or(crate::smtp_auth::SmtpAuthError::Busy)?;
+        Ok(Some((token, address)))
+    }
+
     /// The authenticator that issued the session grants.
     pub fn authenticator(&self) -> &SmtpAuthenticator {
         &self.auth

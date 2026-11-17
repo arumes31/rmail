@@ -3894,6 +3894,189 @@
     }
   }
 
+  // ---- Passkeys (WebAuthn) -------------------------------------------------
+
+  const fromB64url = (text) => {
+    const plain = atob(text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "="));
+    return Uint8Array.from(plain, (c) => c.charCodeAt(0)).buffer;
+  };
+  const toB64url = (buffer) => {
+    let plain = "";
+    for (const byte of new Uint8Array(buffer)) plain += String.fromCharCode(byte);
+    return btoa(plain).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  };
+
+  function passkeyError(error) {
+    if (!window.PublicKeyCredential) return "This browser does not support passkeys.";
+    if (error && error.name === "NotAllowedError") return "The passkey prompt was cancelled or timed out.";
+    if (error && error.name === "InvalidStateError") return "This passkey is already registered.";
+    if (error && error.name === "SecurityError") return "Passkeys need this page to be opened under the server's host name over HTTPS.";
+    return (error && error.message) || "The passkey could not be used.";
+  }
+
+  // navigator.credentials.create() with the server's options; returns JSON for the server.
+  async function createPasskey(options) {
+    const publicKey = options.publicKey;
+    publicKey.challenge = fromB64url(publicKey.challenge);
+    publicKey.user.id = fromB64url(publicKey.user.id);
+    for (const item of publicKey.excludeCredentials || []) item.id = fromB64url(item.id);
+    const credential = await navigator.credentials.create({ publicKey });
+    return {
+      id: credential.id,
+      rawId: toB64url(credential.rawId),
+      type: credential.type,
+      response: {
+        attestationObject: toB64url(credential.response.attestationObject),
+        clientDataJSON: toB64url(credential.response.clientDataJSON),
+      },
+      extensions: {},
+    };
+  }
+
+  async function getPasskey(options) {
+    const publicKey = options.publicKey;
+    publicKey.challenge = fromB64url(publicKey.challenge);
+    for (const item of publicKey.allowCredentials || []) item.id = fromB64url(item.id);
+    const credential = await navigator.credentials.get({ publicKey });
+    const response = credential.response;
+    return {
+      id: credential.id,
+      rawId: toB64url(credential.rawId),
+      type: credential.type,
+      response: {
+        authenticatorData: toB64url(response.authenticatorData),
+        clientDataJSON: toB64url(response.clientDataJSON),
+        signature: toB64url(response.signature),
+        userHandle: response.userHandle ? toB64url(response.userHandle) : null,
+      },
+      extensions: {},
+    };
+  }
+
+  async function loginWithPasskey() {
+    const error = el("adm-login-error");
+    const passkey = el("adm-login-passkey");
+    error.textContent = "";
+    passkey.disabled = true;
+    try {
+      if (!window.PublicKeyCredential) throw new Error("This browser does not support passkeys.");
+      const start = await api("/session/passkey/options", "POST", {});
+      let credential;
+      try {
+        credential = await getPasskey(start.options);
+      } catch (failure) {
+        throw new Error(passkeyError(failure));
+      }
+      const result = await api("/session/passkey", "POST", { request: start.request, credential });
+      session.token = result.token;
+      session.role = result.role || "";
+      el("adm-login-code-box").hidden = true;
+      enterApp(result.username);
+    } catch (failure) {
+      if (failure.notConfigured) error.textContent = "Passkey sign-in is not available on this server.";
+      else error.textContent = failure.message;
+    } finally {
+      passkey.disabled = false;
+    }
+  }
+
+  async function passkeysDialog() {
+    let data;
+    try {
+      data = await api("/session/passkeys");
+    } catch (error) {
+      if (error.notConfigured) toast("Passkeys are not available on this server.", "error");
+      else handleError(error);
+      return;
+    }
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    wrapper.appendChild(
+      node("p", "adm-dialog__text", "Passkeys sign you in with your device's screen lock or a security key, without password or authenticator code.")
+    );
+    const list = node("div", "adm-passkeys");
+    for (const passkey of data.passkeys || []) {
+      const row = node("div", "adm-statusrow");
+      const used = passkey.last_used_at ? `last used ${fmtTime(passkey.last_used_at)}` : "never used";
+      row.appendChild(node("span", "", `${passkey.name} (added ${fmtTime(passkey.created_at)}, ${used})`));
+      const actions = node("span", "adm-statusrow__value");
+      const rename = button("", "mt-icon-btn", async () => {
+        const name = window.prompt("New name for this passkey", passkey.name);
+        if (name === null) return;
+        try {
+          await api(`/session/passkeys/${passkey.id}`, "PUT", { name: name.trim() });
+          passkeysDialog();
+        } catch (error) {
+          toast(error.message, "error");
+        }
+      });
+      rename.title = "Rename passkey";
+      rename.setAttribute("aria-label", "Rename passkey");
+      rename.appendChild(icon("Edit"));
+      const remove = button("", "mt-icon-btn", async () => {
+        if (!window.confirm(`Remove the passkey "${passkey.name}"?`)) return;
+        try {
+          await api(`/session/passkeys/${passkey.id}`, "DELETE");
+          toast("Passkey removed.");
+          passkeysDialog();
+        } catch (error) {
+          toast(error.message, "error");
+        }
+      });
+      remove.title = "Remove passkey";
+      remove.setAttribute("aria-label", "Remove passkey");
+      remove.appendChild(icon("Delete"));
+      actions.append(rename, remove);
+      row.appendChild(actions);
+      list.appendChild(row);
+    }
+    if (!(data.passkeys || []).length) list.appendChild(node("div", "adm-listempty", "No passkeys yet."));
+    wrapper.appendChild(list);
+    const name = field(wrapper, "New passkey name", input("text", ""), "For example \"Work laptop\" or \"Security key\".");
+    name.maxLength = 100;
+    const password = field(wrapper, "Password", input("password", ""), "Your admin password, to confirm adding a passkey.");
+    const code = input("text", "");
+    code.inputMode = "numeric";
+    code.maxLength = 6;
+    code.autocomplete = "one-time-code";
+    field(wrapper, "Authenticator code", code, "Only when two-factor sign-in is on.");
+    showDialog({
+      title: "Passkeys",
+      body: wrapper,
+      confirmLabel: "Add passkey",
+      onConfirm: async () => {
+        if (!name.value.trim()) {
+          toast("Give the new passkey a name.", "error");
+          return false;
+        }
+        if (!password.value) {
+          toast("Enter your password to add a passkey.", "error");
+          return false;
+        }
+        try {
+          const confirm = { password: password.value };
+          if (code.value.trim()) confirm.code = code.value.trim();
+          const start = await api("/session/passkeys/options", "POST", confirm);
+          let credential;
+          try {
+            credential = await createPasskey(start.options);
+          } catch (failure) {
+            throw new Error(passkeyError(failure));
+          }
+          await api("/session/passkeys", "POST", { request: start.request, name: name.value.trim(), credential });
+          toast("Passkey added.");
+          passkeysDialog();
+          return false;
+        } catch (error) {
+          if (error.status === 401 && error.message === "sign in first") handleError(error);
+          else if (error.codeRequired) toast("Enter the code from your authenticator app.", "error");
+          else if (error.status === 401) toast("The password or code was not accepted.", "error");
+          else toast(error.message, "error");
+          return false;
+        }
+      },
+    });
+  }
+
   const CREATE_ADMIN_HINT = "If no admin exists yet, create one on the server with: rmail admin add <username>";
 
   async function signOut() {
@@ -3907,6 +4090,7 @@
 
   function bindGlobal() {
     el("adm-login-form").addEventListener("submit", login);
+    el("adm-login-passkey").addEventListener("click", loginWithPasskey);
     document.addEventListener("click", (event) => {
       const target = event.target.closest("[data-action]");
       if (!target) return;
@@ -3928,6 +4112,7 @@
         openFlyout(target, [
           { label: session.role ? `Role: ${roleText(session.role, session.domains)}` : "Signed in", icon: "Contact" },
           { label: "Two-factor sign-in", icon: "Permissions", action: twoFactorDialog },
+          { label: "Passkeys", icon: "Lock", action: passkeysDialog },
           { separator: true },
           { label: "Sign out", icon: "SignOut", action: signOut },
         ]);
