@@ -1473,6 +1473,43 @@
   }
 }
 
+.web-canned {
+  display: grid;
+  grid-template-columns: 1fr 2fr auto;
+  gap: 6px;
+  align-items: start;
+}
+
+.web-sieve {
+  width: 100%;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 13px;
+}
+
+/* Conversation size in the message list. */
+.web-row__threadcount {
+  display: inline-block;
+  min-width: 18px;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: #e6e6e6;
+  color: #666;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.web-nav__item.is-unsubscribed .web-nav__name {
+  color: #888;
+  font-style: italic;
+}
+
+.web-nav__more {
+  margin: 4px 12px;
+  font-size: 12px;
+}
+
 /* Calendar and People views. */
 .web-view {
   flex: 1 1 auto;

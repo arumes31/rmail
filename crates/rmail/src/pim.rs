@@ -9,9 +9,13 @@
 //! GET    /api/v1/user/calendar/shares     {"shares":[{"address","write"}]}
 //! PUT    /api/v1/user/calendar/shares     share the default calendar
 //! GET    /api/v1/user/contacts
-//! POST   /api/v1/user/contacts            {"name","email","phone","org"}
+//! POST   /api/v1/user/contacts            {"name","email","phone","org","groups":[..]}
+//! PUT    /api/v1/user/contacts/{uid}      {"groups":[..]}
 //! DELETE /api/v1/user/contacts/{uid}
+//! POST   /api/v1/user/contacts/import     {"vcf":"BEGIN:VCARD..."}  -> {"imported","skipped"}
+//! GET    /api/v1/user/contacts/export?group=Team                    one .vcf file
 //! ```
+//! Contact groups are vCard `CATEGORIES`, which CardDAV clients show too.
 //! shortcut: recurring events (RRULE) are listed at their first occurrence
 //! only; expand recurrences here if users rely on repeating events in web mail.
 
@@ -30,6 +34,10 @@ use crate::dav_server::{Kind, Share};
 use crate::user_quarantine::UserQuarantineState;
 
 const MAX_FIELD: usize = 2000;
+/// An uploaded .vcf file; photos make cards large.
+const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CARD_BYTES: usize = 256 * 1024;
+const MAX_IMPORT_CARDS: usize = 5000;
 
 pub struct PimState {
     users: Arc<UserQuarantineState>,
@@ -56,7 +64,17 @@ impl PimState {
                 "/api/v1/user/contacts",
                 get(list_contacts).post(create_contact),
             )
-            .route("/api/v1/user/contacts/{uid}", delete(delete_contact))
+            .route(
+                "/api/v1/user/contacts/{uid}",
+                axum::routing::put(update_contact).delete(delete_contact),
+            )
+            .route(
+                "/api/v1/user/contacts/import",
+                axum::routing::post(import_contacts)
+                    // JSON escaping can double the size of the file.
+                    .layer(axum::extract::DefaultBodyLimit::max(MAX_IMPORT_BYTES * 2)),
+            )
+            .route("/api/v1/user/contacts/export", get(export_contacts))
             .route("/api/v1/user/tasks", get(list_tasks).post(create_task))
             .route(
                 "/api/v1/user/tasks/{uid}",
@@ -93,6 +111,14 @@ fn reply(status: StatusCode, message: &str) -> Response {
 
 /// Unfolded `NAME;PARAMS:VALUE` lines of an iCalendar / vCard text.
 pub(crate) fn lines(text: &str) -> Vec<(String, String, String)> {
+    raw_lines(text)
+        .into_iter()
+        .map(|(name, params, value)| (name, params, unescape(&value)))
+        .collect()
+}
+
+/// Like [`lines`], values still escaped.
+fn raw_lines(text: &str) -> Vec<(String, String, String)> {
     let mut unfolded: Vec<String> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix([' ', '\t']) {
@@ -111,7 +137,7 @@ pub(crate) fn lines(text: &str) -> Vec<(String, String, String)> {
             Some((
                 name.to_ascii_uppercase(),
                 params.to_owned(),
-                unescape(value),
+                value.to_owned(),
             ))
         })
         .collect()
@@ -607,6 +633,7 @@ async fn list_contacts(State(state): State<Arc<PimState>>, headers: HeaderMap) -
                     "email": get("EMAIL"),
                     "phone": get("TEL"),
                     "org": get("ORG").replace(';', " ").trim().to_owned(),
+                    "groups": groups_of(&text),
                 })
             })
             .collect()
@@ -625,6 +652,55 @@ struct NewContact {
     phone: String,
     #[serde(default)]
     org: String,
+    #[serde(default)]
+    groups: Vec<String>,
+}
+
+/// The groups of a card: every `CATEGORIES` line, split on unescaped commas
+/// (`Smith\, Inc` is one group).
+fn groups_of(card: &str) -> Vec<String> {
+    let mut groups = Vec::new();
+    for (_, _, value) in raw_lines(card).iter().filter(|l| l.0 == "CATEGORIES") {
+        let mut current = String::new();
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    current.push(c);
+                    current.extend(chars.next());
+                }
+                ',' => groups.push(std::mem::take(&mut current)),
+                _ => current.push(c),
+            }
+        }
+        groups.push(current);
+    }
+    groups
+        .iter()
+        .map(|g| unescape(g).trim().to_owned())
+        .filter(|g| !g.is_empty())
+        .collect()
+}
+
+/// `CATEGORIES:` line for `groups`, or `None` when a group name is unusable.
+fn categories_line(groups: &[String]) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for group in groups.iter().map(|g| g.trim()).filter(|g| !g.is_empty()) {
+        if group.chars().count() > 60 || group.chars().any(|c| c.is_control() || c == ',') {
+            return None;
+        }
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(group)) {
+            names.push(group);
+        }
+    }
+    if names.len() > 20 {
+        return None;
+    }
+    if names.is_empty() {
+        return Some(String::new());
+    }
+    let escaped: Vec<String> = names.iter().map(|n| escape(n)).collect();
+    Some(format!("CATEGORIES:{}\r\n", escaped.join(",")))
 }
 
 async fn create_contact(
@@ -638,6 +714,9 @@ async fn create_contact(
     if contact.name.trim().is_empty() {
         return reply(StatusCode::BAD_REQUEST, "enter a name");
     }
+    let Some(categories) = categories_line(&contact.groups) else {
+        return reply(StatusCode::BAD_REQUEST, "check the group names");
+    };
     let uid = new_uid();
     let mut vcf = format!(
         "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{}\r\nN:{};;;;\r\n",
@@ -653,6 +732,7 @@ async fn create_contact(
             vcf.push_str(&format!("{name}:{}\r\n", escape(value.trim())));
         }
     }
+    vcf.push_str(&categories);
     vcf.push_str("END:VCARD\r\n");
     match std::fs::write(
         state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf")),
@@ -669,6 +749,238 @@ async fn delete_contact(
     UrlPath(uid): UrlPath<String>,
 ) -> Response {
     remove(&state, &headers, Kind::Contacts, &uid, "vcf")
+}
+
+/// `card` with its `CATEGORIES` replaced by `categories` (may be empty).
+fn with_categories(card: &str, categories: &str) -> String {
+    with_property(card, "CATEGORIES", categories)
+}
+
+/// `card` with every `property` line replaced by `replacement` (may be empty),
+/// which goes right before `END:VCARD`.
+fn with_property(card: &str, property: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(card.len() + replacement.len());
+    let mut dropping = false;
+    for line in card.split_inclusive('\n') {
+        // Folded continuation lines belong to the line before them.
+        if line.starts_with([' ', '\t']) {
+            if !dropping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        let name = line.split([':', ';']).next().unwrap_or("");
+        dropping = name.trim().eq_ignore_ascii_case(property);
+        if dropping {
+            continue;
+        }
+        if line.trim_end().eq_ignore_ascii_case("END:VCARD") {
+            out.push_str(replacement);
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct ContactUpdate {
+    groups: Vec<String>,
+}
+
+/// Change the groups of a contact; everything else in the card is kept.
+async fn update_contact(
+    State(state): State<Arc<PimState>>,
+    headers: HeaderMap,
+    UrlPath(uid): UrlPath<String>,
+    Json(update): Json<ContactUpdate>,
+) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    if !safe_uid(&uid) {
+        return reply(StatusCode::BAD_REQUEST, "invalid id");
+    }
+    let Some(categories) = categories_line(&update.groups) else {
+        return reply(StatusCode::BAD_REQUEST, "check the group names");
+    };
+    let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
+    let Ok(card) = std::fs::read_to_string(&path) else {
+        return reply(StatusCode::NOT_FOUND, "not found");
+    };
+    match std::fs::write(&path, with_categories(&card, &categories)) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
+    }
+}
+
+/// The `BEGIN:VCARD` .. `END:VCARD` blocks of an uploaded file, with CRLF lines.
+fn split_vcards(text: &str) -> Vec<String> {
+    let mut cards = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().eq_ignore_ascii_case("BEGIN:VCARD") {
+            current = Some(String::new());
+        }
+        if let Some(card) = current.as_mut() {
+            card.push_str(line);
+            card.push_str("\r\n");
+        }
+        if line.trim().eq_ignore_ascii_case("END:VCARD")
+            && let Some(card) = current.take()
+        {
+            cards.push(card);
+        }
+    }
+    cards
+}
+
+/// One imported card ready to store: its file id and text. A card needs a
+/// name or an email address; a missing `FN` (which the lists show) is filled
+/// in from `N` or the address. A missing or unusable `UID` becomes a hash of
+/// the card, so importing the same card again finds the same file, and the
+/// stored `UID` line is rewritten to match.
+fn import_card(card: &str) -> Option<(String, String)> {
+    if card.len() > MAX_CARD_BYTES {
+        return None;
+    }
+    let fields = lines(card);
+    let get = |name: &str| {
+        fields
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, _, v)| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let name = get("N")
+        .map(|n| {
+            // N is family;given;additional;prefix;suffix.
+            let parts: Vec<&str> = n.split(';').map(str::trim).collect();
+            let given = parts.get(1).copied().unwrap_or("");
+            format!("{given} {}", parts[0]).trim().to_owned()
+        })
+        .filter(|n| !n.is_empty());
+    let display = get("FN").or(name).or_else(|| get("EMAIL"))?;
+    let mut text = card.to_owned();
+    if get("FN").is_none() {
+        text = with_property(&text, "FN", &format!("FN:{}\r\n", escape(&display)));
+    }
+    let uid = match get("UID") {
+        Some(uid) if safe_uid(&uid) => uid,
+        _ => {
+            let uid = crate::activesync::content_hash(card);
+            text = with_property(&text, "UID", &format!("UID:{uid}\r\n"));
+            uid
+        }
+    };
+    Some((uid, text))
+}
+
+#[derive(Deserialize)]
+struct ImportRequest {
+    vcf: String,
+}
+
+async fn import_contacts(
+    State(state): State<Arc<PimState>>,
+    headers: HeaderMap,
+    Json(request): Json<ImportRequest>,
+) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    if request.vcf.len() > MAX_IMPORT_BYTES {
+        return reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the file is larger than 4 MB",
+        );
+    }
+    let cards = split_vcards(&request.vcf);
+    if cards.is_empty() || cards.len() > MAX_IMPORT_CARDS {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "choose a .vcf file with 1 to 5000 contacts",
+        );
+    }
+    let dir = state.dir(&user, Kind::Contacts);
+    let counts = tokio::task::spawn_blocking(move || {
+        let (mut imported, mut skipped) = (0usize, 0usize);
+        for card in cards {
+            let Some((uid, text)) = import_card(&card) else {
+                skipped += 1;
+                continue;
+            };
+            let path = dir.join(format!("{uid}.vcf"));
+            // Importing the same file twice must not duplicate or overwrite.
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
+            if created.is_ok() {
+                imported += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        (imported, skipped)
+    })
+    .await;
+    match counts {
+        Ok((imported, skipped)) => {
+            Json(json!({ "imported": imported, "skipped": skipped })).into_response()
+        }
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    group: Option<String>,
+}
+
+/// All contacts (or one group) as a single .vcf file.
+async fn export_contacts(
+    State(state): State<Arc<PimState>>,
+    headers: HeaderMap,
+    Query(query): Query<ExportQuery>,
+) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let dir = state.dir(&user, Kind::Contacts);
+    let group = query.group.filter(|g| !g.trim().is_empty());
+    let text = tokio::task::spawn_blocking(move || {
+        let mut out = String::new();
+        for (_, card) in files(&dir, ".vcf") {
+            let in_group = group.as_deref().is_none_or(|wanted| {
+                groups_of(&card)
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(wanted.trim()))
+            });
+            if in_group {
+                out.push_str(card.trim_end());
+                out.push_str("\r\n");
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/vcard; charset=utf-8",
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"contacts.vcf\"",
+            ),
+        ],
+        text,
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -692,6 +1004,71 @@ mod tests {
         let done = task_ics("t1", "x", None, "", true);
         assert_eq!(task_json(&done, "t1.ics").unwrap()["completed"], true);
         assert!(task_json("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\n", "e.ics").is_none());
+    }
+
+    #[test]
+    fn vcard_import_groups_and_mapping() {
+        let file = "junk before\nBEGIN:VCARD\nVERSION:3.0\nUID:abc-1\nFN:Ann Lee\nEMAIL:ann@x.test\nEND:VCARD\n\
+BEGIN:VCARD\r\nVERSION:3.0\r\nN:Doe;John;;;\r\nTEL:123\r\nEND:VCARD\r\n\
+BEGIN:VCARD\r\nVERSION:3.0\r\nUID:../evil\r\nEMAIL:only@x.test\r\nEND:VCARD\r\n\
+BEGIN:VCARD\r\nVERSION:3.0\r\nTEL:5\r\nEND:VCARD\r\n";
+        let cards = split_vcards(file);
+        assert_eq!(cards.len(), 4);
+        assert!(cards[0].starts_with("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
+
+        let (uid, text) = import_card(&cards[0]).unwrap();
+        assert_eq!((uid.as_str(), text.as_str()), ("abc-1", cards[0].as_str()));
+        // Missing FN and UID are added before END:VCARD.
+        let (uid, text) = import_card(&cards[1]).unwrap();
+        let fields = lines(&text);
+        let get = |name: &str| fields.iter().find(|f| f.0 == name).map(|f| f.2.clone());
+        assert_eq!(get("FN").as_deref(), Some("John Doe"));
+        assert_eq!(get("UID"), Some(uid.clone()));
+        assert!(text.ends_with("END:VCARD\r\n"));
+        // An unsafe UID never becomes a file name.
+        let (uid, text) = import_card(&cards[2]).unwrap();
+        assert!(safe_uid(&uid) && !uid.contains('/'));
+        assert!(text.contains("FN:only@x.test\r\n"));
+        // ... and the stored UID line names the file id, not the unsafe one.
+        let uids: Vec<String> = lines(&text)
+            .into_iter()
+            .filter(|f| f.0 == "UID")
+            .map(|f| f.2)
+            .collect();
+        assert_eq!(uids, vec![uid]);
+        // A UID-less card gets the same id on every import (so a re-import
+        // finds the existing file); mixed-case END:VCARD still takes the fields.
+        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Doe;Jane;;;\r\nEnd:VCard\r\n";
+        let (first, text) = import_card(card).unwrap();
+        assert_eq!(import_card(card).unwrap().0, first);
+        assert!(safe_uid(&first));
+        assert_eq!(
+            text,
+            format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Doe;Jane;;;\r\nFN:Jane Doe\r\nUID:{first}\r\nEnd:VCard\r\n"
+            )
+        );
+        // Neither name nor address: skipped.
+        assert!(import_card(&cards[3]).is_none());
+
+        let line = categories_line(&["Team".into(), "team".into(), " Family ".into()]).unwrap();
+        assert_eq!(line, "CATEGORIES:Team,Family\r\n");
+        assert!(categories_line(&["a,b".into()]).is_none());
+        assert_eq!(categories_line(&[]).unwrap(), "");
+        let card = "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Old,\r\n More\r\nEND:VCARD\r\n";
+        let updated = with_categories(card, &line);
+        assert_eq!(
+            updated,
+            "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Team,Family\r\nEND:VCARD\r\n"
+        );
+        assert_eq!(groups_of(&updated), vec!["Team", "Family"]);
+        // Escaped commas stay inside a group; every CATEGORIES line counts.
+        let card = "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Smith\\, Inc,Team\r\ncategories:Golf\r\nEND:VCARD\r\n";
+        assert_eq!(groups_of(card), vec!["Smith, Inc", "Team", "Golf"]);
+        assert_eq!(
+            with_categories(card, ""),
+            "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n"
+        );
     }
 
     #[test]

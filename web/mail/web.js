@@ -25,8 +25,23 @@
     total: 0,
     offset: 0,
     selected: null,
+    // All messages of the open conversation (delete/move act on them).
+    selectedUids: [],
     unreadOnly: false,
+    threads: localSetting("rmail.web.threads") === "1",
+    allFolders: false,
+    canned: [],
   };
+
+  // Per-browser conveniences; the page works without storage.
+  function localSetting(key, value) {
+    try {
+      if (value !== undefined) window.localStorage.setItem(key, value);
+      return window.localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
 
   function storage(action, value) {
     try {
@@ -316,11 +331,14 @@
     api("/mail/prefs")
       .then((prefs) => {
         state.signature = prefs.signature || "";
+        state.canned = prefs.canned || [];
         if (prefs.display_name) el("web-me-name").textContent = prefs.display_name;
       })
       .catch(() => {});
     el("web-search").disabled = false;
     el("web-unread-toggle").disabled = false;
+    el("web-thread-toggle").disabled = false;
+    el("web-thread-toggle").setAttribute("aria-pressed", String(state.threads));
     document.querySelector('.web-commandbar [data-action="compose"]').disabled = false;
     document.querySelector('[data-action="new-folder"]').disabled = false;
     el("web-list-empty").hidden = true;
@@ -349,7 +367,17 @@
     state.folders = data.folders;
     const nav = el("web-nav");
     nav.textContent = "";
+    // Standard folders always show; others when subscribed (shared with IMAP apps) or
+    // holding unread mail, so folders that Sieve fileinto created are not missed.
+    const shown = (folder) =>
+      state.allFolders ||
+      folder.subscribed ||
+      folder.unread > 0 ||
+      folder.name === state.folder ||
+      FOLDER_ICONS[folder.name.toLowerCase()];
+    const hidden = data.folders.filter((folder) => !shown(folder)).length;
     for (const folder of data.folders) {
+      if (!shown(folder)) continue;
       const item = node("button", "web-nav__item");
       item.type = "button";
       item.dataset.folder = folder.name;
@@ -358,8 +386,22 @@
       item.appendChild(icon(FOLDER_ICONS[folder.name.toLowerCase()] || "Folder"));
       item.appendChild(node("span", "web-nav__name", folderLabel(folder.name)));
       if (folder.unread > 0) item.appendChild(node("span", "web-nav__count", String(folder.unread)));
+      if (!folder.subscribed) item.classList.add("is-unsubscribed");
       item.addEventListener("click", () => openFolder(folder.name));
       nav.appendChild(item);
+    }
+    if (hidden || state.allFolders) {
+      const toggle = node(
+        "button",
+        "mt-btn mt-btn--link web-nav__more",
+        state.allFolders ? "Show subscribed folders only" : `Show ${hidden} unsubscribed folder${hidden === 1 ? "" : "s"}`
+      );
+      toggle.type = "button";
+      toggle.addEventListener("click", () => {
+        state.allFolders = !state.allFolders;
+        loadFolders().catch((error) => toast(error.message, "error"));
+      });
+      nav.appendChild(toggle);
     }
   }
 
@@ -393,6 +435,7 @@
     state.folder = name;
     state.offset = 0;
     state.selected = null;
+    state.selectedUids = [];
     clearReading();
     for (const item of el("web-nav").querySelectorAll(".web-nav__item")) {
       item.classList.toggle("is-selected", item.dataset.folder === name);
@@ -401,10 +444,15 @@
     await loadMessages();
   }
 
+  // Conversations are grouped per page on the server, so that view loads bigger pages.
+  function pageSize() {
+    return state.threads ? 200 : PAGE;
+  }
+
   async function loadMessages() {
     try {
       const data = await api(
-        `/mail/messages?folder=${encodeURIComponent(state.folder)}&offset=${state.offset}&limit=${PAGE}`
+        `/mail/messages?folder=${encodeURIComponent(state.folder)}&offset=${state.offset}&limit=${pageSize()}`
       );
       state.messages = data.messages;
       state.total = data.total;
@@ -423,17 +471,31 @@
     });
   }
 
+  // Rows to show: one per message, or in conversation view one per thread
+  // (newest message first; the server marks each message's thread).
+  function conversations(messages) {
+    if (!state.threads) return messages.map((m) => [m]);
+    const groups = new Map();
+    for (const message of messages) {
+      const key = message.thread === undefined ? `uid:${message.uid}` : String(message.thread);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(message);
+    }
+    return Array.from(groups.values());
+  }
+
   function renderList() {
     const list = el("web-messages");
     list.textContent = "";
     el("web-folder-count").textContent = state.total ? String(state.total) : "";
     const shown = visibleMessages();
-    for (const message of shown) {
+    for (const group of conversations(shown)) {
+      const message = group[0];
       const row = node("div", "web-row");
       row.setAttribute("role", "option");
       row.tabIndex = -1;
       row.dataset.uid = String(message.uid);
-      if (!message.seen) row.classList.add("is-unread");
+      if (group.some((m) => !m.seen)) row.classList.add("is-unread");
       if (message.uid === state.selected) {
         row.classList.add("is-selected");
         row.setAttribute("aria-selected", "true");
@@ -444,24 +506,26 @@
       line1.appendChild(node("span", "web-row__sender", senderName(message.from)));
       const side = node("span", "web-row__side");
       const flags = node("span", "web-row__flags");
-      if (message.attachments) flags.appendChild(Object.assign(icon("Attach"), { className: "icon icon--Attach is-attachment" }));
-      if (message.flagged) flags.appendChild(icon("FlagSolid"));
+      if (group.some((m) => m.attachments)) flags.appendChild(Object.assign(icon("Attach"), { className: "icon icon--Attach is-attachment" }));
+      if (group.some((m) => m.flagged)) flags.appendChild(icon("FlagSolid"));
       side.appendChild(flags);
       side.appendChild(node("span", "web-row__date", shortDate(message.date || message.internal_date)));
       line1.appendChild(side);
       main.appendChild(line1);
-      main.appendChild(node("div", "web-row__subject", message.subject || "(no subject)"));
+      const subjectLine = node("div", "web-row__subject", message.subject || "(no subject)");
+      if (group.length > 1) subjectLine.prepend(node("span", "web-row__threadcount", String(group.length)));
+      main.appendChild(subjectLine);
       row.appendChild(main);
-      row.addEventListener("click", () => openMessage(message.uid));
+      row.addEventListener("click", () => openMessage(message.uid, group.map((m) => m.uid)));
       list.appendChild(row);
     }
-    if (state.offset + PAGE < state.total) {
+    if (state.offset + pageSize() < state.total) {
       const more = node("button", "mt-btn mt-btn--link", "Load more");
       more.type = "button";
       more.addEventListener("click", async () => {
-        state.offset += PAGE;
+        state.offset += pageSize();
         const data = await api(
-          `/mail/messages?folder=${encodeURIComponent(state.folder)}&offset=${state.offset}&limit=${PAGE}`
+          `/mail/messages?folder=${encodeURIComponent(state.folder)}&offset=${state.offset}&limit=${pageSize()}`
         ).catch((error) => toast(error.message, "error"));
         if (data) {
           state.messages = state.messages.concat(data.messages);
@@ -497,28 +561,49 @@
     setCommandsEnabled(false);
   }
 
-  async function openMessage(uid) {
+  // Open one message, or with `threadUids` (newest first) a whole conversation.
+  async function openMessage(uid, threadUids) {
+    const uids = threadUids && threadUids.length > 1 ? threadUids : [uid];
     state.selected = uid;
-    let data;
+    state.selectedUids = uids;
+    let all;
     try {
-      data = await api(`/mail/message?folder=${encodeURIComponent(state.folder)}&uid=${uid}`);
+      // At most five requests in flight; results keep the uid order.
+      all = new Array(uids.length);
+      let next = 0;
+      const worker = async () => {
+        while (next < uids.length) {
+          const at = next++;
+          all[at] = await api(`/mail/message?folder=${encodeURIComponent(state.folder)}&uid=${uids[at]}`);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(5, uids.length) }, worker));
     } catch (error) {
       toast(error.message, "error");
       return;
     }
-    current = data;
-    const listed = state.messages.find((m) => m.uid === uid);
-    if (listed && !listed.seen) {
-      listed.seen = true;
-      loadFolders().catch(() => {});
+    let changed = false;
+    for (const one of uids) {
+      const listed = state.messages.find((m) => m.uid === one);
+      if (listed && !listed.seen) {
+        listed.seen = true;
+        changed = true;
+      }
     }
+    if (changed) loadFolders().catch(() => {});
     renderList();
     const pane = el("web-reading");
     clearReading();
+    current = all[0];
     el("web-reading-empty").hidden = true;
     pane.classList.add("is-open");
     setCommandsEnabled(true);
+    // Oldest first, like reading a conversation.
+    for (const data of all.slice().reverse()) pane.appendChild(renderMessage(data));
+  }
 
+  function renderMessage(data) {
+    const uid = data.uid;
     const reading = node("article", "web-reading");
     const header = node("header", "web-reading__header");
     const subjectRow = node("div", "web-reading__subjectrow");
@@ -558,25 +643,43 @@
         link.addEventListener("click", () => download(uid, attachment));
         box.appendChild(link);
       }
+      if (data.attachments.length > 1) {
+        const all = node("button", "mt-btn", "Download all");
+        all.type = "button";
+        all.addEventListener("click", () =>
+          download(uid, { name: "attachments.zip" }, `/mail/attachments.zip?folder=${encodeURIComponent(state.folder)}&uid=${uid}`)
+        );
+        box.appendChild(all);
+      }
       reading.appendChild(box);
     }
 
     const content = node("div", "web-reading__content");
-    if (data.text) {
-      content.appendChild(node("div", "web-reading__text", data.text));
-    } else if (data.html) {
-      const frame = document.createElement("iframe");
-      frame.className = "web-reading__frame";
-      frame.setAttribute("sandbox", "");
-      frame.setAttribute("referrerpolicy", "no-referrer");
-      frame.title = "Message content";
-      frame.srcdoc = data.html;
-      content.appendChild(frame);
-    } else {
-      content.appendChild(node("div", "web-reading__text", "(This message has no text.)"));
-    }
+    // Formatted view when there is no plain text or it has inline images;
+    // the frame stays sandboxed and the page CSP blocks remote content.
+    const showBody = (html) => {
+      content.textContent = "";
+      if (html) {
+        const frame = document.createElement("iframe");
+        frame.className = "web-reading__frame";
+        frame.setAttribute("sandbox", "");
+        frame.setAttribute("referrerpolicy", "no-referrer");
+        frame.title = "Message content";
+        frame.srcdoc = data.html;
+        content.appendChild(frame);
+      } else {
+        content.appendChild(node("div", "web-reading__text", data.text || "(This message has no text.)"));
+      }
+      if (data.text && data.html) {
+        const toggle = node("button", "mt-btn mt-btn--link", html ? "Show plain text" : "Show formatted");
+        toggle.type = "button";
+        toggle.addEventListener("click", () => showBody(!html));
+        content.prepend(toggle);
+      }
+    };
+    showBody(Boolean(data.html) && (!data.text || data.inline_images > 0));
     reading.appendChild(content);
-    pane.appendChild(reading);
+    return reading;
   }
 
   function formatSize(bytes) {
@@ -585,10 +688,10 @@
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   }
 
-  async function download(uid, attachment) {
+  async function download(uid, attachment, path) {
     try {
       const response = await api(
-        `/mail/attachment?folder=${encodeURIComponent(state.folder)}&uid=${uid}&index=${attachment.index}`,
+        path || `/mail/attachment?folder=${encodeURIComponent(state.folder)}&uid=${uid}&index=${attachment.index}`,
         { raw: true }
       );
       const blob = await response.blob();
@@ -621,6 +724,7 @@
       await api(path, { method: "POST", body });
       if (done) toast(done);
       state.selected = null;
+      state.selectedUids = [];
       clearReading();
       await Promise.all([loadMessages(), loadFolders()]);
     } catch (error) {
@@ -629,7 +733,30 @@
   }
 
   function selection() {
-    return state.selected === null ? [] : [state.selected];
+    if (state.selected === null) return [];
+    return state.selectedUids.length ? state.selectedUids : [state.selected];
+  }
+
+  function copyTo() {
+    const select = node("select", "mt-select");
+    for (const folder of state.folders) {
+      if (folder.name === state.folder) continue;
+      const option = node("option", "", folderLabel(folder.name));
+      option.value = folder.name;
+      select.appendChild(option);
+    }
+    const uids = selection();
+    dialog("Copy to folder", select, "Copy", async (to) => {
+      try {
+        await api("/mail/copy", { method: "POST", body: { folder: state.folder, uids, to } });
+        toast(`Copied to ${folderLabel(to)}.`);
+        loadFolders().catch(() => {});
+        return true;
+      } catch (error) {
+        toast(error.message, "error");
+        return false;
+      }
+    });
   }
 
   function moveTo(target, done) {
@@ -669,6 +796,7 @@
       [message.flagged ? "Clear flag" : "Flag", () => setFlag("\\Flagged", !message.flagged)],
       [state.folder.toLowerCase() === "junk" ? "Not junk" : "Move to Junk", () =>
         state.folder.toLowerCase() === "junk" ? moveTo("INBOX", "Moved to Inbox.") : moveTo("Junk", "Moved to Junk.")],
+      ["Copy to folder…", copyTo],
     ];
     for (const folder of state.folders) {
       if (folder.name !== state.folder) {
@@ -759,6 +887,13 @@
     renderList();
   });
 
+  el("web-thread-toggle").addEventListener("click", () => {
+    state.threads = !state.threads;
+    localSetting("rmail.web.threads", state.threads ? "1" : "0");
+    el("web-thread-toggle").setAttribute("aria-pressed", String(state.threads));
+    openFolder(state.folder);
+  });
+
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeMenus();
     if (event.target.closest("input, textarea")) return;
@@ -793,9 +928,10 @@
 
   function openCompose(mode) {
     closeCompose();
-    const draft = { to: "", cc: "", subject: "", text: "", inReplyTo: "", references: "" };
+    const draft = { to: "", cc: "", subject: "", text: "", inReplyTo: "", references: "", forward: null };
     if (current && mode !== "new") {
       if (mode === "forward") {
+        if (current.attachments.length) draft.forward = { folder: current.folder, uid: current.uid, attachments: current.attachments };
         draft.subject = prefixed("Fw:", current.subject);
         draft.text = `\n\n---------- Forwarded message ----------\nFrom: ${current.from}\nDate: ${current.date}\nSubject: ${current.subject}\nTo: ${current.to}\n\n${current.text || ""}`;
       } else {
@@ -891,6 +1027,25 @@ ${state.signature}${draft.text}` : draft.text;
     });
     pane.appendChild(attachList);
 
+    // Forwarding: the original's attachments go along unless unticked.
+    const keepOriginal = node("input");
+    keepOriginal.type = "checkbox";
+    keepOriginal.checked = true;
+    if (draft.forward) {
+      const original = node("div", "web-attachments");
+      const label = node("label", "web-setting");
+      label.append(keepOriginal, node("span", "web-setting__label", " Include the original attachments:"));
+      original.appendChild(label);
+      for (const attachment of draft.forward.attachments) {
+        const chip = node("span", "web-attachment");
+        chip.appendChild(icon("Attach"));
+        chip.appendChild(node("span", "web-attachment__name", attachment.name));
+        chip.appendChild(node("span", "web-attachment__size", formatSize(attachment.size)));
+        original.appendChild(chip);
+      }
+      pane.appendChild(original);
+    }
+
     const foot = node("footer", "web-compose__foot");
     const send = node("button", "web-send", "Send");
     send.type = "button";
@@ -899,7 +1054,27 @@ ${state.signature}${draft.text}` : draft.text;
     attach.addEventListener("click", () => files.click());
     const save = node("button", "mt-btn", "Save draft");
     save.type = "button";
-    foot.append(send, attach, save, node("span", "web-compose__footspacer"), files);
+    foot.append(send, attach, save);
+    if (state.canned.length) {
+      const canned = node("select", "mt-select");
+      canned.setAttribute("aria-label", "Insert a canned response");
+      canned.appendChild(node("option", "", "Insert canned response"));
+      canned.options[0].value = "";
+      state.canned.forEach((entry, index) => {
+        const option = node("option", "", entry.name);
+        option.value = String(index);
+        canned.appendChild(option);
+      });
+      canned.addEventListener("change", () => {
+        const entry = state.canned[Number(canned.value)];
+        canned.value = "";
+        if (!entry) return;
+        body.setRangeText(entry.text, body.selectionStart, body.selectionEnd, "end");
+        body.focus();
+      });
+      foot.appendChild(canned);
+    }
+    foot.append(node("span", "web-compose__footspacer"), files);
     pane.appendChild(foot);
 
     async function payload() {
@@ -923,6 +1098,7 @@ ${state.signature}${draft.text}` : draft.text;
         in_reply_to: draft.inReplyTo || null,
         references: draft.references || null,
         attachments,
+        forward: draft.forward && keepOriginal.checked ? { folder: draft.forward.folder, uid: draft.forward.uid } : null,
       };
     }
 
@@ -1036,17 +1212,54 @@ ${state.signature}${draft.text}` : draft.text;
     personal.appendChild(node("span", "web-setting__label", "PGP public key (optional)"));
     personal.appendChild(pgpKey);
     personal.appendChild(node("p", "web-setting__hint", "Sent with your mail (Autocrypt), so recipients' mail apps can encrypt replies to you. Only the public key; keep the private key in your mail app."));
-    const savePrefs = node("button", "mt-btn", "Save name, signature and key");
+    // Canned responses are part of the same preferences record.
+    const cannedList = node("div", "web-rules");
+    const addCanned = (entry) => {
+      const row = node("div", "web-setting web-canned");
+      const name = node("input", "mt-input");
+      name.placeholder = "Name";
+      name.maxLength = 80;
+      name.value = entry.name || "";
+      name.setAttribute("aria-label", "Canned response name");
+      const text = node("textarea", "mt-textarea");
+      text.rows = 3;
+      text.maxLength = 8000;
+      text.value = entry.text || "";
+      text.setAttribute("aria-label", "Canned response text");
+      const remove = node("button", "mt-icon-btn");
+      remove.type = "button";
+      remove.title = "Remove canned response";
+      remove.setAttribute("aria-label", "Remove canned response");
+      remove.appendChild(icon("Delete"));
+      remove.addEventListener("click", () => row.remove());
+      row.append(name, text, remove);
+      row.read = () => ({ name: name.value.trim(), text: text.value });
+      cannedList.appendChild(row);
+    };
+    for (const entry of prefs.canned || []) addCanned(entry);
+    const savePrefs = node("button", "mt-btn", "Save account settings");
     savePrefs.type = "button";
     savePrefs.addEventListener("click", async () => {
+      const canned = Array.from(cannedList.children).map((row) => row.read()).filter((c) => c.name || c.text);
       try {
-        await api("/mail/prefs", { method: "PUT", body: { display_name: displayName.value.trim(), signature: signature.value, pgp_public_key: pgpKey.value.trim() } });
+        await api("/mail/prefs", {
+          method: "PUT",
+          body: { display_name: displayName.value.trim(), signature: signature.value, pgp_public_key: pgpKey.value.trim(), canned },
+        });
         state.signature = signature.value;
+        state.canned = canned;
         toast("Saved.");
       } catch (error) {
         toast(error.message, "error");
       }
     });
+    personal.appendChild(node("span", "web-setting__label", "Canned responses"));
+    personal.appendChild(cannedList);
+    const newCanned = node("button", "mt-btn", "Add canned response");
+    newCanned.type = "button";
+    newCanned.addEventListener("click", () => addCanned({}));
+    personal.appendChild(newCanned);
+    personal.appendChild(node("p", "web-setting__hint", "Insert them while writing from the list next to Send."));
     personal.appendChild(savePrefs);
     const currentPassword = node("input", "mt-input");
     currentPassword.type = "password";
@@ -1113,7 +1326,13 @@ ${state.signature}${draft.text}` : draft.text;
     rulesSection.appendChild(node("h3", "", "Inbox rules"));
     const list = node("div", "web-rules");
     const fieldOptions = [["from", "From contains"], ["to", "To or Cc contains"], ["subject", "Subject contains"]];
-    const actionOptions = [["move", "Move to folder"], ["delete", "Delete"], ["forward", "Forward to"]];
+    const actionOptions = [["move", "Move to folder"], ["copy", "Copy to folder"], ["delete", "Delete"], ["forward", "Forward to"]];
+    const spamRow = node("label", "web-setting");
+    const spamToJunk = node("input");
+    spamToJunk.type = "checkbox";
+    spamToJunk.checked = Boolean(data.spam_to_junk);
+    spamRow.append(spamToJunk, node("span", "web-setting__label", " Move mail marked as spam to Junk"));
+    rulesSection.appendChild(spamRow);
     const select = (options, value) => {
       const element = node("select", "mt-select");
       for (const [key, label] of options) {
@@ -1161,6 +1380,7 @@ ${state.signature}${draft.text}` : draft.text;
       const payload = {
         vacation: { enabled: enabled.checked, subject: subject.value, message: message.value, days: Number(days.value) || 7 },
         rules: Array.from(list.children).map((row) => row.read()),
+        spam_to_junk: spamToJunk.checked,
       };
       try {
         await api("/mail/settings", { method: "PUT", body: payload });
@@ -1171,6 +1391,32 @@ ${state.signature}${draft.text}` : draft.text;
       }
     });
     body.appendChild(save);
+
+    // Advanced: the Sieve script itself.
+    const raw = node("section", "web-settings__section");
+    raw.appendChild(node("h3", "", "Filter script (Sieve)"));
+    raw.appendChild(
+      node("p", "web-setting__hint", "For people who write Sieve themselves. Saving the script replaces the automatic replies and rules above, and saving those replaces this script.")
+    );
+    const script = node("textarea", "mt-textarea web-sieve");
+    script.rows = 12;
+    script.spellcheck = false;
+    script.value = data.script || "";
+    script.setAttribute("aria-label", "Sieve script");
+    raw.appendChild(script);
+    const saveScript = node("button", "mt-btn", "Save script");
+    saveScript.type = "button";
+    saveScript.addEventListener("click", async () => {
+      try {
+        await api("/mail/sieve", { method: "PUT", body: { script: script.value } });
+        toast(script.value.trim() ? "Script saved." : "Script removed.");
+        closeSettings();
+      } catch (error) {
+        toast(error.message, "error");
+      }
+    });
+    raw.appendChild(saveScript);
+    body.appendChild(raw);
     panel.appendChild(body);
     document.body.appendChild(panel);
   }
@@ -1183,16 +1429,22 @@ ${state.signature}${draft.text}` : draft.text;
   // ---- folders: create, rename, delete ----------------------------------------
 
   function askText(title, value, confirmLabel, run) {
+    const field = node("input", "mt-input");
+    field.value = value || "";
+    dialog(title, field, confirmLabel, run);
+  }
+
+  // A modal with one control (input or select; a plain text node asks to confirm).
+  function dialog(title, field, confirmLabel, run, allowEmpty) {
     const backdrop = node("div", "mt-dialog-backdrop");
-    const dialog = node("div", "mt-dialog");
-    dialog.setAttribute("role", "dialog");
-    dialog.setAttribute("aria-modal", "true");
+    const box = node("div", "mt-dialog");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
     const head = node("div", "mt-dialog__head");
     head.appendChild(node("h2", "mt-dialog__title", title));
     const body = node("div", "mt-dialog__body");
-    const field = node("input", "mt-input");
-    field.value = value || "";
-    field.setAttribute("aria-label", title);
+    const asks = field.tagName === "INPUT" || field.tagName === "SELECT";
+    if (asks) field.setAttribute("aria-label", title);
     body.appendChild(field);
     const foot = node("div", "mt-dialog__foot");
     const ok = node("button", "mt-btn mt-btn--primary", confirmLabel);
@@ -1200,21 +1452,22 @@ ${state.signature}${draft.text}` : draft.text;
     const cancel = node("button", "mt-btn", "Cancel");
     cancel.type = "button";
     foot.append(ok, cancel);
-    dialog.append(head, body, foot);
-    backdrop.appendChild(dialog);
+    box.append(head, body, foot);
+    backdrop.appendChild(box);
     const close = () => backdrop.remove();
     cancel.addEventListener("click", close);
     const submit = async () => {
-      if (!field.value.trim()) return;
-      if ((await run(field.value.trim())) !== false) close();
+      const value = asks ? field.value.trim() : "";
+      if (asks && !value && !allowEmpty) return;
+      if ((await run(value)) !== false) close();
     };
     ok.addEventListener("click", submit);
-    field.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") submit();
+    backdrop.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && field.tagName === "INPUT") submit();
       if (event.key === "Escape") close();
     });
     el("web-dialog-host").appendChild(backdrop);
-    field.focus();
+    (asks ? field : ok).focus();
   }
 
   async function folderAction(path, body, done) {
@@ -1241,7 +1494,14 @@ ${state.signature}${draft.text}` : draft.text;
     }
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
+    const folder = findFolder(state.folder) || { name: state.folder, subscribed: true };
     const entries = [
+      [folder.subscribed ? "Unsubscribe" : "Subscribe", async () => {
+        if (await folderAction("/mail/folders/subscribe", { name: folder.name, subscribed: !folder.subscribed },
+          folder.subscribed ? "Unsubscribed. Mail apps hide the folder." : "Subscribed.")) {
+          renderList();
+        }
+      }],
       ["Rename folder", () =>
         askText("Rename folder", state.folder, "Rename", async (to) => {
           const ok = await folderAction("/mail/folders/rename", { from: state.folder, to }, "Folder renamed.");
@@ -1259,6 +1519,14 @@ ${state.signature}${draft.text}` : draft.text;
           return ok;
         })],
     ];
+    if (["trash", "junk"].includes(state.folder.toLowerCase())) {
+      entries.unshift(["Empty folder", () =>
+        dialog(`Empty ${state.folder}`, node("p", "", "All messages in this folder are deleted for good."), "Empty", async () => {
+          const ok = await folderAction("/mail/folders/empty", { name: state.folder }, "Folder emptied.");
+          if (ok) openFolder(state.folder);
+          return ok;
+        })]);
+    }
     for (const [label, run] of entries) {
       const item = node("button", "mt-flyout__item", label);
       item.type = "button";
@@ -1540,6 +1808,19 @@ ${state.signature}${draft.text}` : draft.text;
     summary.focus();
   }
 
+  function groupsFrom(text) {
+    return text.split(",").map((g) => g.trim()).filter(Boolean);
+  }
+
+  function writeTo(addresses) {
+    showView("mail");
+    openCompose("new");
+    const to = document.querySelector("#web-compose .web-compose__input");
+    if (to) to.value = addresses.join(", ");
+  }
+
+  let peopleGroup = "";
+
   async function openPeople() {
     const view = showView("people");
     view.appendChild(node("h1", "web-view__title", "People"));
@@ -1547,9 +1828,63 @@ ${state.signature}${draft.text}` : draft.text;
     back.type = "button";
     back.addEventListener("click", () => showView("mail"));
     view.appendChild(back);
+
+    // Groups, import and export
+    const tools = node("section", "web-settings__section");
+    const groupFilter = node("select", "mt-select");
+    tools.appendChild(labelled("Group ", groupFilter));
+    const writeGroup = node("button", "mt-btn", "Write to group");
+    writeGroup.type = "button";
+    const exportVcf = node("button", "mt-btn", "Export .vcf");
+    exportVcf.type = "button";
+    exportVcf.addEventListener("click", () =>
+      download(null, { name: peopleGroup ? `${peopleGroup}.vcf` : "contacts.vcf" },
+        `/contacts/export${peopleGroup ? `?group=${encodeURIComponent(peopleGroup)}` : ""}`)
+    );
+    const importFile = node("input");
+    importFile.type = "file";
+    importFile.accept = ".vcf,text/vcard";
+    importFile.hidden = true;
+    importFile.addEventListener("change", async () => {
+      const file = importFile.files[0];
+      if (!file) return;
+      if (file.size > 4 * 1024 * 1024) {
+        toast("The file is larger than 4 MB.", "error");
+        return;
+      }
+      try {
+        const result = await api("/contacts/import", { method: "POST", body: { vcf: await file.text() } });
+        toast(`Imported ${result.imported} contact(s)${result.skipped ? `, skipped ${result.skipped}` : ""}.`);
+        openPeople();
+      } catch (error) {
+        toast(error.message, "error");
+      }
+    });
+    const importVcf = node("button", "mt-btn", "Import .vcf");
+    importVcf.type = "button";
+    importVcf.addEventListener("click", () => importFile.click());
+    tools.append(writeGroup, importVcf, exportVcf, importFile);
+    view.appendChild(tools);
+
     const section = node("section", "web-settings__section");
     try {
-      const contacts = await loadContacts();
+      const all = await loadContacts();
+      const groups = [...new Set(all.flatMap((c) => c.groups || []))].sort((a, b) => a.localeCompare(b));
+      if (!groups.includes(peopleGroup)) peopleGroup = "";
+      for (const [value, label] of [["", "All contacts"], ...groups.map((g) => [g, g])]) {
+        const option = node("option", "", label);
+        option.value = value;
+        option.selected = value === peopleGroup;
+        groupFilter.appendChild(option);
+      }
+      groupFilter.addEventListener("change", () => {
+        peopleGroup = groupFilter.value;
+        openPeople();
+      });
+      const contacts = peopleGroup ? all.filter((c) => (c.groups || []).includes(peopleGroup)) : all;
+      const emails = contacts.map((c) => c.email).filter(Boolean);
+      writeGroup.disabled = !peopleGroup || !emails.length;
+      writeGroup.addEventListener("click", () => writeTo(emails));
       if (!contacts.length) section.appendChild(node("p", "web-setting__hint", "No contacts yet."));
       for (const contact of contacts) {
         const row = node("div", "web-event");
@@ -1557,18 +1892,36 @@ ${state.signature}${draft.text}` : draft.text;
         if (contact.email) row.appendChild(node("span", "web-event__when", ` ${contact.email}`));
         if (contact.phone) row.appendChild(node("span", "web-event__where", ` ${contact.phone}`));
         if (contact.org) row.appendChild(node("span", "web-event__where", ` - ${contact.org}`));
+        if ((contact.groups || []).length) row.appendChild(node("span", "web-event__where", ` [${contact.groups.join(", ")}]`));
+        const editGroups = node("button", "mt-icon-btn");
+        editGroups.type = "button";
+        editGroups.title = "Edit groups";
+        editGroups.setAttribute("aria-label", "Edit groups");
+        editGroups.appendChild(icon("Group"));
+        editGroups.addEventListener("click", () => {
+          const field = node("input", "mt-input");
+          field.value = (contact.groups || []).join(", ");
+          field.placeholder = "Family, Team";
+          // Empty clears the groups.
+          dialog(`Groups of ${contact.name} (comma-separated)`, field, "Save", async () => {
+            try {
+              await api(`/contacts/${encodeURIComponent(contact.uid)}`, { method: "PUT", body: { groups: groupsFrom(field.value) } });
+              openPeople();
+              return true;
+            } catch (error) {
+              toast(error.message, "error");
+              return false;
+            }
+          }, true);
+        });
+        row.appendChild(editGroups);
         const write = node("button", "mt-icon-btn");
         write.type = "button";
         write.title = "Write an email";
         write.setAttribute("aria-label", "Write an email");
         write.appendChild(icon("Mail"));
         write.disabled = !contact.email;
-        write.addEventListener("click", () => {
-          showView("mail");
-          openCompose("new");
-          const to = document.querySelector("#web-compose .web-compose__input");
-          if (to) to.value = contact.email;
-        });
+        write.addEventListener("click", () => writeTo([contact.email]));
         const remove = node("button", "mt-icon-btn");
         remove.type = "button";
         remove.title = "Delete contact";
@@ -1596,12 +1949,24 @@ ${state.signature}${draft.text}` : draft.text;
     email.type = "email";
     const phone = node("input", "mt-input");
     const org = node("input", "mt-input");
-    form.append(labelled("Name ", name), labelled("Email ", email), labelled("Phone ", phone), labelled("Company ", org));
+    const groupsInput = node("input", "mt-input");
+    groupsInput.placeholder = "Family, Team";
+    groupsInput.value = peopleGroup;
+    form.append(
+      labelled("Name ", name),
+      labelled("Email ", email),
+      labelled("Phone ", phone),
+      labelled("Company ", org),
+      labelled("Groups ", groupsInput)
+    );
     const add = node("button", "mt-btn mt-btn--primary", "Add contact");
     add.type = "button";
     add.addEventListener("click", async () => {
       try {
-        await api("/contacts", { method: "POST", body: { name: name.value.trim(), email: email.value.trim(), phone: phone.value.trim(), org: org.value.trim() } });
+        await api("/contacts", {
+          method: "POST",
+          body: { name: name.value.trim(), email: email.value.trim(), phone: phone.value.trim(), org: org.value.trim(), groups: groupsFrom(groupsInput.value) },
+        });
         toast("Contact added.");
         openPeople();
       } catch (error) {
@@ -1654,11 +2019,11 @@ ${state.signature}${draft.text}` : draft.text;
   applyTheme();
 
   function moveSelection(step) {
-    const shown = visibleMessages();
+    const shown = conversations(visibleMessages());
     if (!shown.length) return;
-    const index = shown.findIndex((m) => m.uid === state.selected);
+    const index = shown.findIndex((group) => group[0].uid === state.selected);
     const next = shown[Math.min(shown.length - 1, Math.max(0, index + step))];
-    if (next) openMessage(next.uid);
+    if (next) openMessage(next[0].uid, next.map((m) => m.uid));
   }
 
   document.addEventListener("keydown", (event) => {

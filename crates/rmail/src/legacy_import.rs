@@ -15,7 +15,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-use crate::dav_server::{Kind, Share};
+use crate::dav_server::{Kind, LegacyItem, LegacyState, Share, write_legacy_state};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ImportSummary {
@@ -92,12 +92,148 @@ fn write_new(path: &Path, data: &[u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Column names of `table` (empty when the table does not exist).
+fn columns(db: &Connection, table: &str) -> Vec<String> {
+    let Ok(mut statement) = db.prepare("SELECT name FROM pragma_table_info(?1)") else {
+        return Vec::new();
+    };
+    statement
+        .query_map([table], |r| r.get::<_, String>(0))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+/// The legacy ETag as served (quoted), if it is a plain bounded token.
+fn legacy_etag(raw: &str) -> Option<String> {
+    let value = raw.trim().trim_matches('"');
+    let ok = !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:+/=-".contains(&b));
+    ok.then(|| format!("\"{value}\""))
+}
+
+const MAX_LEGACY_CHANGES: usize = 10_000;
+
+/// Legacy sync token, oldest fully logged token and change log of the
+/// collection `id` in `table` (whose changes are in `changes` by `key`).
+/// Table and column names are constants, never legacy data.
+fn legacy_sync(
+    db: &Connection,
+    table: &str,
+    changes: &str,
+    key: &str,
+    id: i64,
+) -> (u64, u64, Vec<(u64, String)>) {
+    let token = if columns(db, table).iter().any(|c| c == "synctoken") {
+        db.query_row(
+            &format!("SELECT synctoken FROM {table} WHERE id = ?1"),
+            [id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .and_then(|t| u64::try_from(t).ok())
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    // Without a usable log only the exact current token is honoured.
+    let exact_only = (token, token.max(1), Vec::new());
+    if token == 0 || columns(db, changes).is_empty() {
+        return exact_only;
+    }
+    let Ok(mut statement) = db.prepare(&format!(
+        "SELECT synctoken, uri FROM {changes} WHERE {key} = ?1 AND synctoken < ?2 \
+         ORDER BY synctoken DESC LIMIT {MAX_LEGACY_CHANGES}"
+    )) else {
+        return exact_only;
+    };
+    let Ok(rows) = statement.query_map(rusqlite::params![id, token as i64], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    }) else {
+        return exact_only;
+    };
+    let rows: Vec<(i64, String)> = rows.filter_map(Result::ok).collect();
+    let log: Vec<(u64, String)> = rows
+        .iter()
+        .filter_map(|(at, uri)| Some((u64::try_from(*at).ok()?, safe_name(uri)?)))
+        .collect();
+    // A change we cannot name could be missed by an incremental sync.
+    if log.len() < rows.len() {
+        return exact_only;
+    }
+    let floor = match rows.last() {
+        // Truncated: older tokens may have changes we did not keep.
+        Some((oldest, _)) if rows.len() >= MAX_LEGACY_CHANGES => *oldest as u64 + 1,
+        _ => 0,
+    };
+    (token, floor, log)
+}
+
+/// (uri, data, legacy ETag); an unreadable ETag must not drop the item.
+fn item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Vec<u8>, Option<String>)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get::<_, Option<String>>(2).ok().flatten(),
+    ))
+}
+
+/// Write one collection's items and remember their legacy ETags. Also says
+/// whether the folder now holds exactly the legacy items: if not, legacy sync
+/// tokens must not be honoured, or clients keep items rmail does not have.
+fn import_items(
+    rows: impl Iterator<Item = rusqlite::Result<(String, Vec<u8>, Option<String>)>>,
+    dir: &Path,
+    imported: &mut usize,
+    skipped: &mut usize,
+) -> (std::collections::BTreeMap<String, LegacyItem>, bool) {
+    let mut items = std::collections::BTreeMap::new();
+    let mut exact = true;
+    for row in rows {
+        let Some((name, data, etag)) = row
+            .ok()
+            .and_then(|(uri, data, etag)| Some((safe_name(&uri)?, data, etag)))
+        else {
+            *skipped += 1;
+            exact = false;
+            continue;
+        };
+        let path = dir.join(&name);
+        if write_new(&path, &data).unwrap_or(false) {
+            *imported += 1;
+        } else {
+            *skipped += 1;
+            // An earlier import (or a client) left other content here.
+            exact &= std::fs::read(&path).is_ok_and(|current| current == data);
+        }
+        // An existing file with other content just gets rmail's ETag.
+        if let Some(etag) = etag.as_deref().and_then(legacy_etag) {
+            let hash = crate::dav_server::content_etag(&data);
+            items.insert(name, LegacyItem { hash, etag });
+        }
+    }
+    (items, exact)
+}
+
 fn import_dav(
     db: &Connection,
     dav_root: &Path,
     summary: &mut ImportSummary,
 ) -> rusqlite::Result<()> {
     // Address books and cards.
+    let card_etag = if columns(db, "cards").iter().any(|c| c == "etag") {
+        "etag"
+    } else {
+        "NULL"
+    };
+    let object_etag = if columns(db, "calendarobjects").iter().any(|c| c == "etag") {
+        "etag"
+    } else {
+        "NULL"
+    };
     let mut books = db.prepare("SELECT id, principaluri, uri FROM addressbooks")?;
     let books: Vec<(i64, String, String)> = books
         .query_map([], |r| {
@@ -118,18 +254,29 @@ fn import_dav(
         let dir = dav_root.join(&owner).join("addressbooks").join(&collection);
         let _ = std::fs::create_dir_all(&dir);
         summary.address_books += 1;
-        let mut cards = db.prepare("SELECT uri, carddata FROM cards WHERE addressbookid = ?1")?;
-        let rows = cards.query_map([id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        for (uri, data) in rows.filter_map(Result::ok) {
-            match safe_name(&uri) {
-                Some(name) if write_new(&dir.join(&name), &data).unwrap_or(false) => {
-                    summary.cards += 1
-                }
-                _ => summary.skipped += 1,
-            }
-        }
+        let mut cards = db.prepare(&format!(
+            "SELECT uri, carddata, {card_etag} FROM cards WHERE addressbookid = ?1"
+        ))?;
+        let rows = cards.query_map([id], item_row)?;
+        let (items, exact) = import_items(rows, &dir, &mut summary.cards, &mut summary.skipped);
+        let (sync_token, floor, changes) = legacy_sync(
+            db,
+            "addressbooks",
+            "addressbookchanges",
+            "addressbookid",
+            id,
+        );
+        // Without it clients resync in full; nothing is lost.
+        let _ = write_legacy_state(
+            &dir,
+            &LegacyState {
+                // Token 0 refuses every legacy token; the ETags still spare downloads.
+                sync_token: if exact { sync_token } else { 0 },
+                floor,
+                items,
+                changes,
+            },
+        );
     }
 
     // Calendars: the owner instance (access 1) holds the data; other
@@ -160,19 +307,23 @@ fn import_dav(
         let dir = dav_root.join(&owner).join("calendars").join(&collection);
         let _ = std::fs::create_dir_all(&dir);
         summary.calendars += 1;
-        let mut objects =
-            db.prepare("SELECT uri, calendardata FROM calendarobjects WHERE calendarid = ?1")?;
-        let rows = objects.query_map([calendar], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        for (uri, data) in rows.filter_map(Result::ok) {
-            match safe_name(&uri) {
-                Some(name) if write_new(&dir.join(&name), &data).unwrap_or(false) => {
-                    summary.events += 1
-                }
-                _ => summary.skipped += 1,
-            }
-        }
+        let mut objects = db.prepare(&format!(
+            "SELECT uri, calendardata, {object_etag} FROM calendarobjects WHERE calendarid = ?1"
+        ))?;
+        let rows = objects.query_map([calendar], item_row)?;
+        let (items, exact) = import_items(rows, &dir, &mut summary.events, &mut summary.skipped);
+        let (sync_token, floor, changes) =
+            legacy_sync(db, "calendars", "calendarchanges", "calendarid", *calendar);
+        let _ = write_legacy_state(
+            &dir,
+            &LegacyState {
+                // Token 0 refuses every legacy token; the ETags still spare downloads.
+                sync_token: if exact { sync_token } else { 0 },
+                floor,
+                items,
+                changes,
+            },
+        );
         owners.insert(*calendar, (owner, collection));
     }
     let mut shares: std::collections::HashMap<(String, String), Vec<Share>> =
@@ -621,6 +772,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dav_items_are_exact_only_when_the_folder_matches_the_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = |uri: &str, data: &str| {
+            Ok((
+                uri.to_owned(),
+                data.as_bytes().to_vec(),
+                Some("\"e\"".to_owned()),
+            ))
+        };
+        let (mut imported, mut skipped) = (0, 0);
+        let (items, exact) = import_items(
+            [row("a.ics", "A")].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(exact && items.contains_key("a.ics") && imported == 1);
+        // The same rows again (a repeated import) stay exact.
+        let (_, exact) = import_items(
+            [row("a.ics", "A")].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(exact);
+        // Changed on the old server since: the folder keeps the old content.
+        let (_, exact) = import_items(
+            [row("a.ics", "A2")].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(!exact);
+        // An unsafe name or an unreadable row is missing from the folder.
+        let (_, exact) = import_items(
+            [row("../x.ics", "X")].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(!exact);
+        let unreadable = Err(rusqlite::Error::InvalidQuery);
+        let (_, exact) = import_items(
+            [unreadable].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(!exact && skipped == 4);
+    }
+
+    #[test]
     fn reads_legacy_accounts_strips_hash_scheme_and_counts_skipped_tables() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("users.db");
@@ -697,6 +900,16 @@ mod tests {
                 flags: [false; 5],
             }
         );
+    }
+
+    #[test]
+    fn legacy_etags_are_bounded_tokens() {
+        assert_eq!(legacy_etag("abc123").as_deref(), Some("\"abc123\""));
+        assert_eq!(legacy_etag("\"abc\"").as_deref(), Some("\"abc\""));
+        assert_eq!(legacy_etag(""), None);
+        assert_eq!(legacy_etag("a\"b"), None);
+        assert_eq!(legacy_etag("a\r\nX: y"), None);
+        assert_eq!(legacy_etag(&"a".repeat(129)), None);
     }
 
     #[test]
