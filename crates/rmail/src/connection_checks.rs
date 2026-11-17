@@ -209,20 +209,9 @@ impl ConnectionChecks {
     pub async fn persist_karma_loop(
         self: Arc<Self>,
         path: std::path::PathBuf,
-        mut stop: tokio::sync::watch::Receiver<bool>,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        loop {
-            let stopping = tokio::select! {
-                changed = stop.changed() => changed.is_err() || *stop.borrow(),
-                _ = tokio::time::sleep(Duration::from_secs(300)) => false,
-            };
-            if self.save_karma(&path).is_err() {
-                eprintln!("karma state could not be saved");
-            }
-            if stopping {
-                return Ok(());
-            }
-        }
+        crate::reputation_store::persist_loop("karma", stop, || self.save_karma(&path)).await
     }
 
     /// Evaluate HELO, DNSBL and FCrDNS for one connection (async DNS).
