@@ -205,10 +205,21 @@ profile, so `up` never starts it:
 docker compose -f compose.example.yaml --env-file rmail.compose.env \
   --profile tools run --rm import import-legacy-users /data/users.db
 
-# Calendars, address books, sharing, contacts, active Sieve scripts, quarantine.
+# Calendars, address books, sharing, contacts, active Sieve scripts, quarantine,
+# and (with DATABASE_URL, set by the compose service) webmail settings.
 docker compose -f compose.example.yaml --env-file rmail.compose.env \
   --profile tools run --rm import import-legacy /data /data/dav /data/sieve /data/quarantine
 ```
+
+Webmail settings from the legacy webmail database: the default identity's
+name and signature (HTML signatures become plain text) and canned responses
+(the `responses` table or the older `compose_responses` preference) fill only
+empty rmail settings and add responses by name, so a re-run adds nothing
+twice. Not imported, as rmail has no equivalent: further identities (rmail
+offers the mailbox address and the aliases that deliver to it), Reply-To,
+Bcc, organization and other preferences; the command prints what it left
+out. The import refuses an SQLite copy whose `-wal` file still holds changes
+(copy while the legacy server is stopped, or checkpoint the copy first).
 
 Mail itself is used in place (same Maildir layout, UIDs from
 `dovecot-uidlist`). Set `RMAIL_UID`/`RMAIL_GID` to the owner of the imported
@@ -226,8 +237,11 @@ Calendar and contact clients do not need a full resync after the import:
 - Old client URLs under `/dav.php/` (`calendars/`, `addressbooks/`,
   `principals/`) redirect to the same path under `/dav/` (301 for GET/HEAD,
   308 for other methods).
-- Calendars shared with someone are not kept at the sharee's old URL: the
-  client finds them again under the owner's path (a one-time download).
+- A calendar shared with someone keeps working at the sharee's old URL
+  (`/dav.php/calendars/<sharee>/<share-name>/`): once the client sends the
+  sharee's credentials it is redirected to the owner's collection, with the
+  same ETags and sync token (mapping in the sharee's
+  `calendars/.legacy-shares.json`).
 - Import from the final snapshot. If items could not be imported or changed
   on the old server since an earlier import, the collection's legacy token is
   refused and clients re-list it once.
