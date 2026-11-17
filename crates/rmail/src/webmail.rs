@@ -1273,7 +1273,7 @@ fn clean_header(value: &str) -> String {
 }
 
 /// RFC 2047 for non-ASCII header text.
-fn encode_header(value: &str) -> String {
+pub(crate) fn encode_header(value: &str) -> String {
     let value = clean_header(value);
     if value.is_ascii() {
         return value;
@@ -2218,6 +2218,21 @@ async fn answer_invite(
         let ics = invitation(&mailbox, &answer.folder, answer.uid)?;
         let me = crate::itip::invited_as(&ics, &identities)
             .ok_or_else(|| reply(StatusCode::FORBIDDEN, "you are not on the invitation"))?;
+        // Checked before anything is sent.
+        let path =
+            crate::itip::invite_path(&dav_root, &address, &ics, &identities).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::PermissionDenied => reply(
+                        StatusCode::FORBIDDEN,
+                        "this invitation claims to be organised by you",
+                    ),
+                    std::io::ErrorKind::AlreadyExists => reply(
+                        StatusCode::CONFLICT,
+                        "another event in your calendar has this invitation's ID",
+                    ),
+                    _ => reply(StatusCode::BAD_REQUEST, "cannot answer this invitation"),
+                }
+            })?;
         let now = now_secs();
         let (ics_reply, organizer) = crate::itip::reply_for(&ics, &me, &answer.partstat, now)
             .ok_or_else(|| reply(StatusCode::BAD_REQUEST, "cannot answer this invitation"))?;
@@ -2232,7 +2247,7 @@ async fn answer_invite(
         services
             .submit_as(runtime, grant, &me, &recipients, &message)
             .map_err(|failure| reply(StatusCode::UNPROCESSABLE_ENTITY, &failure.text))?;
-        if crate::itip::file_invite(&dav_root, &address, &ics, &me, &answer.partstat).is_err() {
+        if crate::itip::file_invite(&path, &ics, &me, &answer.partstat).is_err() {
             return Err(reply(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "answer sent; calendar unavailable",

@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 pub(crate) use submission_limits::SubmissionLimitError;
-pub(crate) use submission_limits_service::SubmissionLimitDecision;
+pub(crate) use submission_limits_service::{NoticeFlags, SubmissionLimitDecision};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},

@@ -547,7 +547,7 @@ async fn submission_limits_store_postgres_contract() {
 
     // Limit notice mail claims (migration 45): one per scope and local day.
     let version = configure(&mut owner, true, (4096, 100000, 67108864)).await;
-    let scope = "box|notice@example.invalid";
+    let scope = "user|box|notice@example.invalid";
     let first = notice_claim(&mut app, Guard::Exclusive, version, scope)
         .await
         .unwrap();
@@ -567,12 +567,12 @@ async fn submission_limits_store_postgres_contract() {
             &mut app,
             Guard::Exclusive,
             version,
-            "domain|notice@example.invalid"
+            "admin|box|example.invalid"
         )
         .await
         .unwrap()
         .is_some(),
-        "another limit has its own notice"
+        "the admin copy has its own claim"
     );
     // The next local day: the claim expired, so a new notice goes out.
     let mut transaction = begin(&mut owner, Guard::Exclusive, false).await;

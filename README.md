@@ -174,21 +174,26 @@ passkeys stay off). A disabled account or mailbox cannot sign in with a
 passkey; a password change (by the user or by an admin) deletes the
 account's passkeys, and so does deleting the account or mailbox.
 
-### Outbound scanning and limit notices
+### Outbound scanning, limit notices and invitations
 
 Mail from authenticated users (submission on 587/465, webmail, ActiveSync) is
 scanned with the inbound rspamd and ClamAV settings before it is queued.
 rspamd gets the sender as `User`, so its outbound rules apply. A virus is
 refused with `554 5.7.1`, an rspamd `reject` with `550 5.7.1`; `add header` and
 `rewrite subject` are sent unchanged and noted in the message trace. When a
-sending limit refuses a message, the user (and an optional admin address) get
-one notice mail per limit and day, saying when the limit resets.
+sending limit refuses a message, the recipients the limit rule's notify flags
+name get a notice saying when the limit resets: the mailbox (`notify box`),
+the admin address below (`notify admin`) and `postmaster@<domain>` (`notify
+domain admin`). The mailbox gets one per limit and day; the admin copies come
+once per domain (relay limits: per route), limit and day. An admin block
+without a limit rule notifies the admin only.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `OUTBOUND_SCAN` | `on` when rspamd or ClamAV is configured | `off` sends outbound mail unscanned |
 | `OUTBOUND_SCAN_FAIL` | `defer` | Scanner down: `defer` answers `451 4.3.0` (the client retries), `accept` sends unscanned |
 | `LIMIT_NOTICE_ADMIN` | `OUTBOUND_POSTMASTER`, if set | Admin copy of limit notices; `off` sends none |
+| `ITIP_CLIENT_AGENTS` | `Thunderbird,Evolution,eM Client` | CalDAV clients (User-Agent substrings, case-insensitive) that mail meeting invitations themselves; the server sends none for their changes. `none` makes the server schedule for every client |
 
 ### Import from an existing server
 
@@ -321,14 +326,21 @@ dependency/            Dependency inventory and CVE audit
 - **Meeting invitations (iMIP)**: saving or deleting an event you organise
   over CalDAV mails the attendees an invitation, update or cancellation
   (iTIP REQUEST/CANCEL, RFC 6047) through normal submission, with your
-  sending limits and outbound rules; saving it unchanged sends nothing.
-  Attendee answers (REPLY) arriving by mail update their status in your event
-  (only from the attendee's own address, never from spam). Invitations you
-  receive stay in the inbox; webmail offers Accept / Tentative / Decline,
-  which answers the organiser and adds the event to your calendar. This is
-  iMIP only, not RFC 6638 server scheduling (`calendar-auto-schedule` is not
-  advertised): clients that mail invitations themselves (Thunderbird) can
-  cause a second copy unless attendees carry `SCHEDULE-AGENT=CLIENT`.
+  sending limits and outbound rules; saving it unchanged, moving it to
+  another calendar or importing meetings that are already over sends
+  nothing. Mails go out after the save; a temporary refusal is retried once,
+  refusals show in the message trace. Attendee answers (REPLY) arriving by
+  mail update their status in events you organise (only from the attendee's
+  own From address, proven by DMARC when rspamd is configured or sent from a
+  domain hosted here; never from spam). Invitations you receive stay in the
+  inbox; webmail offers Accept / Tentative / Decline, which answers the
+  organiser and adds the event to your calendar (refused for invitations
+  claiming you as organiser or reusing the ID of another organiser's event).
+  This is iMIP only, not RFC 6638 server scheduling (`calendar-auto-schedule`
+  is not advertised): clients that mail invitations themselves are skipped by
+  User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
+  Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
+  on the server to send them.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
 - **Operations**: liveness/readiness endpoints, token-protected monitoring

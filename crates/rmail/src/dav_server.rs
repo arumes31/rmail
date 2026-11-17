@@ -90,6 +90,24 @@ pub struct DavState {
     throttle: Arc<crate::failure_throttle::FailureThrottle>,
     /// Sends iTIP invitations / cancellations for organisers ([`crate::itip`]).
     submit: std::sync::OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
+    /// Lower-case User-Agent substrings of clients that mail invitations
+    /// themselves (`ITIP_CLIENT_AGENTS`); the server does not schedule for them.
+    client_agents: Vec<String>,
+}
+
+/// `ITIP_CLIENT_AGENTS`: comma-separated, case-insensitive User-Agent
+/// substrings; unset or empty uses the default list, `none` lists none.
+fn client_agents(value: Option<&str>) -> Vec<String> {
+    let value = match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("none") => return Vec::new(),
+        Some(v) if !v.is_empty() => v,
+        _ => "Thunderbird,Evolution,eM Client",
+    };
+    value
+        .split(',')
+        .map(|agent| agent.trim().to_ascii_lowercase())
+        .filter(|agent| !agent.is_empty())
+        .collect()
 }
 
 impl DavState {
@@ -103,6 +121,7 @@ impl DavState {
             auth,
             throttle,
             submit: std::sync::OnceLock::new(),
+            client_agents: client_agents(std::env::var("ITIP_CLIENT_AGENTS").ok().as_deref()),
         }
     }
 
@@ -153,7 +172,8 @@ async fn legacy_redirect(State(state): State<Arc<DavState>>, request: Request) -
             .extensions()
             .get::<crate::http_guard::ClientAddr>()
             .map(|addr| addr.0);
-        let signed_in = basic_sign_in(&state.auth, &state.throttle, request.headers(), client).await;
+        let signed_in =
+            basic_sign_in(&state.auth, &state.throttle, request.headers(), client).await;
         if signed_in.is_some_and(|(address, _)| address == sharee) {
             shared = Some(path);
         }
@@ -842,7 +862,7 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
     };
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {
-        let scheduled = scheduled_item(&state2, &user, &method, &target);
+        let scheduled = scheduled_item(&state2, &user, &method, &target, &headers);
         let old = scheduled
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok());
@@ -850,8 +870,8 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
         if let Some(path) = scheduled
             && response.status().is_success()
         {
-            let new = std::fs::read_to_string(path).ok();
-            schedule(&state2, &user, grant, old.as_deref(), new.as_deref());
+            let new = std::fs::read_to_string(&path).ok();
+            schedule(&state2, &user, grant, &path, old.as_deref(), new.as_deref());
         }
         response
     })
@@ -1157,18 +1177,31 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
     }
 }
 
-/// The owner's own calendar item a PUT / DELETE changes, when sending is on.
+/// The client mails invitations itself: its User-Agent contains one of `agents`.
+fn schedules_itself(agents: &[String], headers: &HeaderMap) -> bool {
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    agents.iter().any(|a| agent.contains(a.as_str()))
+}
+
+/// The owner's own calendar item a PUT / DELETE changes, when sending is on
+/// and the client does not mail invitations itself (`ITIP_CLIENT_AGENTS`).
 fn scheduled_item(
     state: &DavState,
     user: &str,
     method: &Method,
     target: &Target,
+    headers: &HeaderMap,
 ) -> Option<PathBuf> {
     let Target::Item(Kind::Calendar, owner, collection, item) = target else {
         return None;
     };
     (owner == user
         && (*method == Method::PUT || *method == Method::DELETE)
+        && !schedules_itself(&state.client_agents, headers)
         && state.submit.get().is_some())
     .then(|| {
         state
@@ -1177,13 +1210,15 @@ fn scheduled_item(
     })
 }
 
-/// iMIP for the organiser's change (see [`crate::itip::plan`]), through
-/// submission like any mail of the user. Best effort: a refused send is
-/// logged and never fails the DAV request.
+/// iMIP for the organiser's change of the item at `path` (see
+/// [`crate::itip::plan`]), sent through submission like any mail of the user
+/// after the DAV response. Best effort: a refused send is logged (and traced
+/// by submission) and never fails the DAV request.
 fn schedule(
     state: &DavState,
     user: &str,
     grant: crate::smtp_auth::SmtpAuthGrant,
+    path: &Path,
     old: Option<&str>,
     new: Option<&str>,
 ) {
@@ -1196,34 +1231,197 @@ fn schedule(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let mails = plan_change(&state.root, user, path, old, new, now, owns);
+    if mails.is_empty() {
+        return;
+    }
     let grant = Arc::new(grant);
-    for mail in crate::itip::plan(old, new, now, owns) {
-        let message = crate::itip::compose(
-            &mail.organizer,
-            &mail.recipients,
-            mail.method,
-            &mail.ics,
-            now,
-        );
-        if let Err(failure) = services.submit_as(
-            runtime.clone(),
-            grant.clone(),
-            &mail.organizer,
-            &mail.recipients,
-            &message,
-        ) {
-            eprintln!(
-                "dav: iTIP {} for {user} not sent: {}",
-                mail.method.as_str(),
-                failure.text
+    let user = user.to_owned();
+    let handle = runtime.clone();
+    drop(handle.spawn_blocking(move || {
+        for mail in mails {
+            let message = crate::itip::compose(
+                &mail.organizer,
+                &mail.recipients,
+                mail.method,
+                &mail.ics,
+                now,
             );
+            let sent = send_with_retry(ITIP_RETRY_DELAY, || {
+                services.submit_as(
+                    runtime.clone(),
+                    grant.clone(),
+                    &mail.organizer,
+                    &mail.recipients,
+                    &message,
+                )
+            });
+            if let Err(failure) = sent {
+                eprintln!(
+                    "dav: iTIP {} for {user} not sent: {} {} {}",
+                    mail.method.as_str(),
+                    failure.code,
+                    failure.status,
+                    failure.text
+                );
+            }
         }
+    }));
+}
+
+/// [`crate::itip::plan`] for the item at `path`. Clients move an event as a
+/// PUT into the new calendar, then a DELETE from the old one: neither is a
+/// new invitation or a cancellation while another copy of the UID exists.
+fn plan_change(
+    root: &Path,
+    user: &str,
+    path: &Path,
+    old: Option<&str>,
+    new: Option<&str>,
+    now: u64,
+    owns: impl Fn(&str) -> bool,
+) -> Vec<crate::itip::Outgoing> {
+    let mails = crate::itip::plan(old, new, now, &owns);
+    if mails.is_empty() {
+        return mails;
+    }
+    match (old, new) {
+        (None, Some(new)) => match crate::itip::other_copy(root, user, new, path) {
+            Some(copy) => crate::itip::plan(Some(&copy), Some(new), now, &owns),
+            None => mails,
+        },
+        (Some(old), None) if crate::itip::other_copy(root, user, old, path).is_some() => Vec::new(),
+        _ => mails,
+    }
+}
+
+/// A temporary refusal (scanner down, service busy) is retried once.
+const ITIP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn send_with_retry(
+    delay: std::time::Duration,
+    mut send: impl FnMut() -> Result<(), crate::lmtp::Failure>,
+) -> Result<(), crate::lmtp::Failure> {
+    match send() {
+        Err(failure) if (400..500).contains(&failure.code) => {
+            std::thread::sleep(delay);
+            send()
+        }
+        other => other,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_agents_list_and_retry() {
+        let default = client_agents(None);
+        assert_eq!(default, ["thunderbird", "evolution", "em client"]);
+        assert_eq!(client_agents(Some(" ")), default);
+        assert!(client_agents(Some("None")).is_empty());
+        assert_eq!(client_agents(Some("Foo, ,BAR")), ["foo", "bar"]);
+
+        let mut headers = HeaderMap::new();
+        assert!(!schedules_itself(&default, &headers));
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 Thunderbird/128.0"),
+        );
+        assert!(schedules_itself(&default, &headers));
+        assert!(
+            !schedules_itself(&[], &headers),
+            "none: the server schedules"
+        );
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("iOS/17.0 (21A329) dataaccessd/1.0"),
+        );
+        assert!(!schedules_itself(&default, &headers));
+
+        let temporary = || -> Result<(), crate::lmtp::Failure> {
+            Err(crate::lmtp::Failure::temporary("4.3.0", "scanner down"))
+        };
+        let mut calls = 0;
+        let sent = send_with_retry(std::time::Duration::ZERO, || {
+            calls += 1;
+            if calls == 1 { temporary() } else { Ok(()) }
+        });
+        assert!(sent.is_ok());
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        let refused = send_with_retry(std::time::Duration::ZERO, || {
+            calls += 1;
+            Err(crate::lmtp::Failure::new(554, "5.7.1", "limit"))
+        });
+        assert_eq!(refused.unwrap_err().code, 554);
+        assert_eq!(calls, 1, "a permanent refusal is not retried");
+    }
+
+    #[test]
+    fn moving_an_event_between_calendars_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ann@x.test/calendars");
+        let (work, private) = (home.join("work"), home.join("private"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        let event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:m-1\r\nDTSTART:20990101T100000Z\r\n\
+SUMMARY:Plan\r\nORGANIZER:mailto:ann@x.test\r\nATTENDEE:mailto:bob@y.test\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let owns = |a: &str| a == "ann@x.test";
+        let (old_path, new_path) = (work.join("m-1.ics"), private.join("copy.ics"));
+        std::fs::write(&old_path, event).unwrap();
+        // A new event elsewhere is an invitation.
+        let fresh = event.replace("UID:m-1", "UID:m-2");
+        let sent = plan_change(
+            dir.path(),
+            "ann@x.test",
+            &new_path,
+            None,
+            Some(&fresh),
+            0,
+            owns,
+        );
+        assert_eq!(sent.len(), 1);
+        // PUT of the same UID into another calendar: the old copy is the old
+        // version, unchanged, so nothing is sent.
+        std::fs::write(&new_path, event).unwrap();
+        let put = plan_change(
+            dir.path(),
+            "ann@x.test",
+            &new_path,
+            None,
+            Some(event),
+            0,
+            owns,
+        );
+        assert!(put.is_empty(), "{put:?}");
+        // DELETE of the old copy while the new one exists: no CANCEL.
+        std::fs::remove_file(&old_path).unwrap();
+        let delete = plan_change(
+            dir.path(),
+            "ann@x.test",
+            &old_path,
+            Some(event),
+            None,
+            0,
+            owns,
+        );
+        assert!(delete.is_empty(), "{delete:?}");
+        // Deleting the last copy cancels.
+        std::fs::remove_file(&new_path).unwrap();
+        let last = plan_change(
+            dir.path(),
+            "ann@x.test",
+            &new_path,
+            Some(event),
+            None,
+            0,
+            owns,
+        );
+        assert_eq!(last[0].method, crate::itip::Method::Cancel);
+    }
 
     #[test]
     fn paths_parse_and_reject_traversal() {
