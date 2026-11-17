@@ -111,6 +111,28 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env run --rm mig
 `rmail migrate` needs `MIGRATION_DATABASE_URL` (the migrator role) and never
 falls back to `DATABASE_URL`. SQL files live in `crates/rmail/migrations/`.
 
+### Updating
+
+`scripts/update.sh [compose-file] [env-file]` (paths relative to the repo
+root) updates in stages: it tags the image of the running rmail as
+`rmail:previous`, builds the new image, stops rmail, dumps the `rmail` schema,
+runs the migrations, starts rmail and waits until it is healthy. Sending servers
+retry while rmail is stopped, so no mail is lost. Run it under `tmux` or
+`screen` so a dropped SSH session does not kill it halfway.
+
+Any failure or interruption after the stop rolls back automatically: the
+previous image is re-tagged, the `rmail` schema is dropped and restored from the
+dump (`pg_restore --exit-on-error`), and rmail is started again. If the
+migrations failed before committing anything only the image re-tag matters; the
+restore is then a no-op copy. Migrations are forward-only.
+
+The dump goes to `$RMAIL_BACKUPS/db/pre-update-<time>.dump` (read from the env
+file, relative to the compose file). With `BACKUP_AGE_RECIPIENT` set it is
+encrypted with `age` on the host after a successful update (the script refuses
+to start without `age`); after a rollback the plaintext dump stays for manual
+use. Pre-update dumps are not pruned: delete them once the new version runs
+well.
+
 ### Create the first admin
 
 Admin accounts are separate from mailboxes. The password (12+ characters) is
@@ -295,6 +317,17 @@ pwsh -NoProfile -File scripts/test-smtp-recovery.ps1  # SMTP contract test on a 
 ```sh
 docker compose -f compose.antispam.yaml build
 docker compose -f compose.antispam.yaml up
+```
+
+- **Performance baseline**: `scripts/bench-smtp.py` sends N messages over C
+  parallel SMTP connections to a lab instance and prints messages per second
+  plus p50/p95 time per message (standard library only; never point it at a
+  production server). Disable outbound delivery on the target first. `--to`
+  must be a reserved test domain (`.test`, `.example`, `.invalid`, `localhost`,
+  `example.com/net/org`) unless `--i-know-this-is-real` is given.
+
+```sh
+python3 scripts/bench-smtp.py --host 127.0.0.1 --port 25 --to alice@example.test --count 500 --concurrency 8
 ```
 
 ## Contributing
