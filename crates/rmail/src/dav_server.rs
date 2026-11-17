@@ -249,6 +249,8 @@ fn served_etag(legacy: Option<&LegacyState>, name: &str, bytes: &[u8]) -> (Strin
     }
 }
 
+// shortcut: parses the sidecar per GET/DELETE; cache it by mtime if a full
+// item-by-item resync of a big imported collection shows up as load.
 fn item_etag(dir: &Path, name: &str, bytes: &[u8]) -> String {
     served_etag(read_legacy_state(dir).as_ref(), name, bytes).0
 }
@@ -877,6 +879,11 @@ fn dispatch(
                 return StatusCode::BAD_REQUEST.into_response();
             };
             let dir = state.collection_dir(owner, *kind, name);
+            // Else a missing collection (e.g. an old share URL) reads as empty
+            // and the client deletes its copy.
+            if !dir.is_dir() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             let list = items(&dir, *kind);
             let base = format!("/dav/{}/{owner}/{name}/", kind.dir());
             let names_of = |hrefs: &[String]| -> Vec<String> {
@@ -984,7 +991,10 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
                 return StatusCode::CONFLICT.into_response();
             }
             let path = dir.join(item);
-            let current = std::fs::read(&path).ok().map(|b| item_etag(&dir, item, &b));
+            let legacy = read_legacy_state(&dir);
+            let current = std::fs::read(&path)
+                .ok()
+                .map(|b| served_etag(legacy.as_ref(), item, &b).0);
             let header_value = |name: &str| {
                 headers
                     .get(name)
@@ -1013,7 +1023,7 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
                 StatusCode::CREATED
             }
             .into_response();
-            if let Ok(value) = HeaderValue::from_str(&item_etag(&dir, item, body)) {
+            if let Ok(value) = HeaderValue::from_str(&served_etag(legacy.as_ref(), item, body).0) {
                 response.headers_mut().insert(header::ETAG, value);
             }
             response
@@ -1330,6 +1340,11 @@ mod tests {
             sync("http://old.example/ns/sync/5").status(),
             StatusCode::FORBIDDEN
         );
+        // A collection that does not exist (an old share URL) is not "empty".
+        let missing = Target::Collection(Kind::Calendar, user.into(), "shared-cal".into());
+        let body = Bytes::from_static(b"<?xml version=\"1.0\"?><d:sync-collection xmlns:d=\"DAV:\"><d:sync-token/><d:prop><d:getetag/></d:prop></d:sync-collection>");
+        let got = dispatch(&state, user, &report, &missing, &none, &body);
+        assert_eq!(got.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

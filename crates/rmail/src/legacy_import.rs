@@ -156,15 +156,19 @@ fn legacy_sync(
         return exact_only;
     };
     let rows: Vec<(i64, String)> = rows.filter_map(Result::ok).collect();
+    let log: Vec<(u64, String)> = rows
+        .iter()
+        .filter_map(|(at, uri)| Some((u64::try_from(*at).ok()?, safe_name(uri)?)))
+        .collect();
+    // A change we cannot name could be missed by an incremental sync.
+    if log.len() < rows.len() {
+        return exact_only;
+    }
     let floor = match rows.last() {
         // Truncated: older tokens may have changes we did not keep.
         Some((oldest, _)) if rows.len() >= MAX_LEGACY_CHANGES => *oldest as u64 + 1,
         _ => 0,
     };
-    let log = rows
-        .into_iter()
-        .filter_map(|(at, uri)| Some((u64::try_from(at).ok()?, safe_name(&uri)?)))
-        .collect();
     (token, floor, log)
 }
 
@@ -177,23 +181,33 @@ fn item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Vec<u8>, Option<
     ))
 }
 
-/// Write one collection's items and remember their legacy ETags.
+/// Write one collection's items and remember their legacy ETags. Also says
+/// whether the folder now holds exactly the legacy items: if not, legacy sync
+/// tokens must not be honoured, or clients keep items rmail does not have.
 fn import_items(
-    rows: impl Iterator<Item = (String, Vec<u8>, Option<String>)>,
+    rows: impl Iterator<Item = rusqlite::Result<(String, Vec<u8>, Option<String>)>>,
     dir: &Path,
     imported: &mut usize,
     skipped: &mut usize,
-) -> std::collections::BTreeMap<String, LegacyItem> {
+) -> (std::collections::BTreeMap<String, LegacyItem>, bool) {
     let mut items = std::collections::BTreeMap::new();
-    for (uri, data, etag) in rows {
-        let Some(name) = safe_name(&uri) else {
+    let mut exact = true;
+    for row in rows {
+        let Some((name, data, etag)) = row
+            .ok()
+            .and_then(|(uri, data, etag)| Some((safe_name(&uri)?, data, etag)))
+        else {
             *skipped += 1;
+            exact = false;
             continue;
         };
-        if write_new(&dir.join(&name), &data).unwrap_or(false) {
+        let path = dir.join(&name);
+        if write_new(&path, &data).unwrap_or(false) {
             *imported += 1;
         } else {
             *skipped += 1;
+            // An earlier import (or a client) left other content here.
+            exact &= std::fs::read(&path).is_ok_and(|current| current == data);
         }
         // An existing file with other content just gets rmail's ETag.
         if let Some(etag) = etag.as_deref().and_then(legacy_etag) {
@@ -201,7 +215,7 @@ fn import_items(
             items.insert(name, LegacyItem { hash, etag });
         }
     }
-    items
+    (items, exact)
 }
 
 fn import_dav(
@@ -244,12 +258,7 @@ fn import_dav(
             "SELECT uri, carddata, {card_etag} FROM cards WHERE addressbookid = ?1"
         ))?;
         let rows = cards.query_map([id], item_row)?;
-        let items = import_items(
-            rows.filter_map(Result::ok),
-            &dir,
-            &mut summary.cards,
-            &mut summary.skipped,
-        );
+        let (items, exact) = import_items(rows, &dir, &mut summary.cards, &mut summary.skipped);
         let (sync_token, floor, changes) = legacy_sync(
             db,
             "addressbooks",
@@ -261,7 +270,8 @@ fn import_dav(
         let _ = write_legacy_state(
             &dir,
             &LegacyState {
-                sync_token,
+                // Token 0 refuses every legacy token; the ETags still spare downloads.
+                sync_token: if exact { sync_token } else { 0 },
                 floor,
                 items,
                 changes,
@@ -301,18 +311,14 @@ fn import_dav(
             "SELECT uri, calendardata, {object_etag} FROM calendarobjects WHERE calendarid = ?1"
         ))?;
         let rows = objects.query_map([calendar], item_row)?;
-        let items = import_items(
-            rows.filter_map(Result::ok),
-            &dir,
-            &mut summary.events,
-            &mut summary.skipped,
-        );
+        let (items, exact) = import_items(rows, &dir, &mut summary.events, &mut summary.skipped);
         let (sync_token, floor, changes) =
             legacy_sync(db, "calendars", "calendarchanges", "calendarid", *calendar);
         let _ = write_legacy_state(
             &dir,
             &LegacyState {
-                sync_token,
+                // Token 0 refuses every legacy token; the ETags still spare downloads.
+                sync_token: if exact { sync_token } else { 0 },
                 floor,
                 items,
                 changes,
@@ -764,6 +770,58 @@ pub async fn run_users_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dav_items_are_exact_only_when_the_folder_matches_the_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = |uri: &str, data: &str| {
+            Ok((
+                uri.to_owned(),
+                data.as_bytes().to_vec(),
+                Some("\"e\"".to_owned()),
+            ))
+        };
+        let (mut imported, mut skipped) = (0, 0);
+        let (items, exact) = import_items(
+            [row("a.ics", "A")].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(exact && items.contains_key("a.ics") && imported == 1);
+        // The same rows again (a repeated import) stay exact.
+        let (_, exact) = import_items(
+            [row("a.ics", "A")].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(exact);
+        // Changed on the old server since: the folder keeps the old content.
+        let (_, exact) = import_items(
+            [row("a.ics", "A2")].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(!exact);
+        // An unsafe name or an unreadable row is missing from the folder.
+        let (_, exact) = import_items(
+            [row("../x.ics", "X")].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(!exact);
+        let unreadable = Err(rusqlite::Error::InvalidQuery);
+        let (_, exact) = import_items(
+            [unreadable].into_iter(),
+            dir.path(),
+            &mut imported,
+            &mut skipped,
+        );
+        assert!(!exact && skipped == 4);
+    }
 
     #[test]
     fn reads_legacy_accounts_strips_hash_scheme_and_counts_skipped_tables() {

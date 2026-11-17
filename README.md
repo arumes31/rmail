@@ -163,6 +163,11 @@ Calendar and contact clients do not need a full resync after the import:
 - Old client URLs under `/dav.php/` (`calendars/`, `addressbooks/`,
   `principals/`) redirect to the same path under `/dav/` (301 for GET/HEAD,
   308 for other methods).
+- Calendars shared with someone are not kept at the sharee's old URL: the
+  client finds them again under the owner's path (a one-time download).
+- Import from the final snapshot. If items could not be imported or changed
+  on the old server since an earlier import, the collection's legacy token is
+  refused and clients re-list it once.
 
 Phones using ActiveSync must sync again from scratch: the previous server kept
 device partnerships and sync keys as PHP-serialized state that maps its own
