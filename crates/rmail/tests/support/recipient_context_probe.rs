@@ -265,9 +265,9 @@ async fn visibility_and_tokens(owner: &mut PgConnection) {
             route_version(owner).await > deleted,
             "recipient INSERT must invalidate epoch"
         );
-        execute(owner, &format!("TRUNCATE rmail.{table}")).await;
+        execute(owner, &format!("TRUNCATE rmail.{table} CASCADE")).await;
         let truncated = route_version(owner).await;
-        execute(owner, &format!("TRUNCATE rmail.{table}")).await;
+        execute(owner, &format!("TRUNCATE rmail.{table} CASCADE")).await;
         assert!(
             route_version(owner).await > truncated,
             "even empty TRUNCATE must invalidate epoch"
@@ -294,7 +294,7 @@ async fn visibility_and_tokens(owner: &mut PgConnection) {
         "UPDATE rmail.identity_domains SET forward=NOT coalesce(forward,false)",
         "UPDATE rmail.identity_users SET redirect_only=NOT coalesce(redirect_only,false)",
         "TRUNCATE rmail.identity_domains",
-        "TRUNCATE rmail.identity_users",
+        "TRUNCATE rmail.identity_users CASCADE",
     ] {
         execute(
             owner,
