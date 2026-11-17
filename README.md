@@ -134,15 +134,17 @@ sessions.
 
 ### Passkeys
 
-Admins (account menu -> Passkeys) and mailbox users (webmail settings) can
-register passkeys and then use "Sign in with a passkey" on the sign-in page,
-without user name, password or authenticator code. The relying party id is
+Admins (account menu -> Passkeys, viewers included) and mailbox users (webmail
+settings) can register passkeys, confirmed with the current password (plus the
+authenticator code when an admin has two-factor sign-in on), and then use
+"Sign in with a passkey" on the sign-in page, without user name, password or
+authenticator code. The relying party id is
 `MAIL_HOSTNAME`; set `WEBAUTHN_ORIGIN` when browsers reach the web UI under
 another origin, e.g. `https://mail.example.com:8443` behind a proxy (default
 `https://<MAIL_HOSTNAME>`; it must be that host or a subdomain, otherwise
 passkeys stay off). A disabled account or mailbox cannot sign in with a
-passkey; a password change keeps passkeys, and deleting the account or
-mailbox deletes them.
+passkey; a password change (by the user or by an admin) deletes the
+account's passkeys, and so does deleting the account or mailbox.
 
 ### Import from an existing server
 

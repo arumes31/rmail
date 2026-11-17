@@ -184,10 +184,21 @@ pub fn with_auth_scoped(
             let scope_marker = crate::admin_scope::DOMAIN_MARKER;
             request.headers_mut().remove(marker);
             request.headers_mut().remove(scope_marker);
-            if matches!(
-                *request.method(),
-                axum::http::Method::GET | axum::http::Method::HEAD
-            ) {
+            // Viewers also manage their own passkeys (those handlers act only
+            // on the session's account).
+            let own_passkeys = request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/admin/session/passkeys")
+                .is_some_and(|rest| {
+                    rest.is_empty() || rest.strip_prefix('/').is_some_and(|id| !id.contains('/'))
+                });
+            if own_passkeys
+                || matches!(
+                    *request.method(),
+                    axum::http::Method::GET | axum::http::Method::HEAD
+                )
+            {
                 request
                     .headers_mut()
                     .insert(marker, HeaderValue::from_static("1"));
@@ -385,6 +396,71 @@ mod tests {
         }
         fn record_login(&self, _id: i64) -> crate::admin_session::RecordFuture<'_> {
             Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn viewers_manage_their_own_passkeys_but_write_nothing_else() {
+        use crate::admin_session::{AdminRecord, Role, SessionAuthorizer, SessionStore};
+        let sessions = Arc::new(SessionStore::new(Default::default()).unwrap());
+        let password = b"viewer password";
+        let record = AdminRecord {
+            id: 1,
+            password_hash: crate::admin_users::hash_with_rounds(password, 1_000).unwrap(),
+            disabled: false,
+            role: Role::Viewer,
+            domains: Vec::new(),
+        };
+        let now = crate::failure_throttle::now_ms();
+        let (viewer, _, _) = sessions
+            .login(&OneAdmin(record), "view", password, now, None)
+            .await
+            .unwrap();
+        let ok = || async { "ok" };
+        let any = || axum::routing::get(ok).post(ok).put(ok).delete(ok);
+        let inner = Router::new()
+            .route("/api/v1/admin/session/passkeys", any())
+            .route("/api/v1/admin/session/passkeys/options", any())
+            .route("/api/v1/admin/session/passkeys/{id}", any())
+            .route("/api/v1/admin/session/passkeys/{id}/x", any())
+            .route("/api/v1/admin/mailboxes", any())
+            .route("/api/v1/admin/admins/{id}", any());
+        let app = with_auth_scoped(
+            inner,
+            Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin)),
+            Some(sessions),
+        );
+        let call = |method: &str, uri: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {viewer}"))
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        for (method, uri) in [
+            ("GET", "/api/v1/admin/session/passkeys"),
+            ("POST", "/api/v1/admin/session/passkeys"),
+            ("POST", "/api/v1/admin/session/passkeys/options"),
+            ("PUT", "/api/v1/admin/session/passkeys/3"),
+            ("DELETE", "/api/v1/admin/session/passkeys/3"),
+            ("GET", "/api/v1/admin/mailboxes"),
+        ] {
+            assert_eq!(call(method, uri).await, StatusCode::OK, "{method} {uri}");
+        }
+        for (method, uri) in [
+            ("POST", "/api/v1/admin/mailboxes"),
+            ("DELETE", "/api/v1/admin/admins/3"),
+            ("PUT", "/api/v1/admin/admins/3"),
+            ("POST", "/api/v1/admin/session/passkeys/3/x"),
+        ] {
+            assert_eq!(
+                call(method, uri).await,
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri}"
+            );
         }
     }
 

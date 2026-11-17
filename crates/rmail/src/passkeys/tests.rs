@@ -418,7 +418,7 @@ async fn wrong_origin_kind_owner_or_expired_requests_are_refused() {
         service
             .login_finish(Kind::Mailbox, &request, &assertion, 1)
             .await,
-        Err(PasskeyError::Rejected)
+        Err(PasskeyError::Unknown)
     );
     // A request id of the other kind is refused.
     let (request, options) = service.login_start(Kind::Admin, 0).unwrap();
@@ -496,19 +496,36 @@ async fn the_number_of_passkeys_is_bounded() {
 
 // ---- admin routes ----------------------------------------------------------------
 
+const ADMIN_PASSWORD: &str = "ops password";
+
 struct Admins {
     disabled: std::sync::atomic::AtomicBool,
     logins: Mutex<Vec<i64>>,
+    hash: String,
+    role: Role,
+    domains: Vec<String>,
+}
+
+impl Admins {
+    fn new(role: Role, domains: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            disabled: false.into(),
+            logins: Mutex::new(Vec::new()),
+            hash: crate::admin_users::hash_with_rounds(ADMIN_PASSWORD.as_bytes(), 1_000).unwrap(),
+            role,
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+        })
+    }
 }
 
 impl AdminUserLookup for Admins {
     fn lookup(&self, username: &str) -> LookupFuture<'_> {
         let record = (username == "ops").then(|| AdminRecord {
             id: 7,
-            password_hash: "$6$x$y".into(),
+            password_hash: self.hash.clone(),
             disabled: self.disabled.load(std::sync::atomic::Ordering::Relaxed),
-            role: Role::Viewer,
-            domains: Vec::new(),
+            role: self.role,
+            domains: self.domains.clone(),
         });
         Box::pin(async move { Ok(record) })
     }
@@ -569,10 +586,7 @@ async fn admin_login_options(router: &Router) -> Value {
 async fn admin_routes_register_sign_in_and_refuse_disabled_accounts() {
     let (service, _) = service();
     let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
-    let admins = Arc::new(Admins {
-        disabled: false.into(),
-        logins: Mutex::new(Vec::new()),
-    });
+    let admins = Admins::new(Role::Viewer, &[]);
     let router = Arc::new(AdminPasskeys::new(
         service,
         sessions.clone(),
@@ -598,12 +612,25 @@ async fn admin_routes_register_sign_in_and_refuse_disabled_accounts() {
         .await
         .unwrap()
         .0;
+    // Adding a passkey re-proves the password: a session alone is not enough.
+    let options = "/api/v1/admin/session/passkeys/options";
+    for (body, wanted) in [
+        (json!({}), StatusCode::BAD_REQUEST),
+        (json!({ "password": "wrong" }), StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(
+            call(&router, "POST", options, Some(&token), Some(body))
+                .await
+                .0,
+            wanted
+        );
+    }
     let (status, start) = call(
         &router,
         "POST",
-        "/api/v1/admin/session/passkeys/options",
+        options,
         Some(&token),
-        None,
+        Some(json!({ "password": ADMIN_PASSWORD })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -702,10 +729,7 @@ async fn admin_routes_register_sign_in_and_refuse_disabled_accounts() {
 async fn failed_passkey_sign_ins_are_throttled_per_client() {
     let (service, _) = service();
     let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
-    let admins = Arc::new(Admins {
-        disabled: false.into(),
-        logins: Mutex::new(Vec::new()),
-    });
+    let admins = Admins::new(Role::Viewer, &[]);
     let mut key = enroll(&service, Kind::Admin, "nobody-known").await;
     let router = Arc::new(AdminPasskeys::new(service, sessions, admins)).router();
     // A valid signature for an account that does not exist counts as a failure.
@@ -771,31 +795,127 @@ async fn mailbox_passkey_routes_need_a_webmail_session() {
             "{method} {uri}"
         );
     }
+    // A session alone does not start a registration: the password is
+    // needed (checked against the database in tests/passkeys_pg.rs).
     let token = users.session_for_test("alice@example.test");
-    let (status, start) = call(
+    let (status, _) = call(
         &router,
         "POST",
         "/api/v1/user/passkeys/options",
         Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(store.rows.lock().unwrap().is_empty());
+}
+
+// ---- review fixes --------------------------------------------------------------
+
+#[tokio::test]
+async fn sign_in_option_flooding_does_not_evict_a_registration() {
+    let (service, _) = service();
+    let mut key = SoftKey::new();
+    let (register, options) = service.register_start(Kind::Admin, "ops", 0).await.unwrap();
+    let credential = key.register(&options, ORIGIN);
+    let (admin_login, admin_options) = service.login_start(Kind::Admin, 0).unwrap();
+    // The open sign-in endpoint of the mailbox side, flooded past the bound.
+    for _ in 0..=MAX_PENDING {
+        service.login_start(Kind::Mailbox, 0).unwrap();
+    }
+    service
+        .register_finish(Kind::Admin, "ops", &register, "Laptop", &credential, 1)
+        .await
+        .unwrap();
+    let assertion = key.assert(&admin_options, ORIGIN);
+    assert_eq!(
+        service
+            .login_finish(Kind::Admin, &admin_login, &assertion, 2)
+            .await
+            .unwrap(),
+        "ops"
+    );
+    // Flooding admin sign-in options leaves registrations alone too.
+    let (register, options) = service.register_start(Kind::Admin, "ops", 3).await.unwrap();
+    for _ in 0..=MAX_PENDING {
+        service.login_start(Kind::Admin, 3).unwrap();
+    }
+    let credential = SoftKey::new().register(&options, ORIGIN);
+    service
+        .register_finish(Kind::Admin, "ops", &register, "Phone", &credential, 4)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_passkey_of_the_other_kind_is_not_a_failed_sign_in() {
+    let (service, _) = service();
+    let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
+    let mut key = enroll(&service, Kind::Mailbox, "a@example.test").await;
+    let router = Arc::new(AdminPasskeys::new(
+        service,
+        sessions,
+        Admins::new(Role::Admin, &[]),
+    ))
+    .router();
+    for _ in 0..8 {
+        let start = admin_login_options(&router).await;
+        let assertion = key.assert(&start["options"], ORIGIN);
+        let (status, _) = call(
+            &router,
+            "POST",
+            "/api/v1/admin/session/passkey",
+            None,
+            Some(json!({ "request": start["request"], "credential": assertion })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "refused, never throttled");
+    }
+}
+
+#[tokio::test]
+async fn a_domain_admin_signed_in_by_passkey_is_scoped_to_its_domains() {
+    use crate::admin_session::SessionAuthorizer;
+    let (service, _) = service();
+    let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
+    let mut key = enroll(&service, Kind::Admin, "ops").await;
+    let passkeys = Arc::new(AdminPasskeys::new(
+        service,
+        sessions.clone(),
+        Admins::new(Role::Domain, &["own.test"]),
+    ))
+    .router();
+    let seen = |headers: HeaderMap| async move {
+        Json(json!({
+            "scope": headers
+                .get(crate::admin_scope::DOMAIN_MARKER)
+                .map(|value| value.to_str().unwrap().to_owned()),
+        }))
+    };
+    let inner = passkeys
+        .route("/api/v1/admin/mailboxes", axum::routing::get(seen))
+        .route("/api/v1/admin/settings", axum::routing::get(seen));
+    let app = crate::admin_api::with_auth_scoped(
+        inner,
+        Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin)),
+        Some(sessions),
+    );
+    let start = admin_login_options(&app).await;
+    let assertion = key.assert(&start["options"], ORIGIN);
+    let (status, session) = call(
+        &app,
+        "POST",
+        "/api/v1/admin/session/passkey",
         None,
+        Some(json!({ "request": start["request"], "credential": assertion })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let mut key = SoftKey::new();
-    let credential = key.register(&start["options"], ORIGIN);
-    let (status, _) = call(
-        &router,
-        "POST",
-        "/api/v1/user/passkeys",
-        Some(&token),
-        Some(json!({ "request": start["request"], "name": "Phone", "credential": credential })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let rows = store.rows.lock().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-        (rows[0].0, rows[0].1.as_str()),
-        (Kind::Mailbox, "alice@example.test")
-    );
+    assert_eq!(session["role"], "domain");
+    let token = session["token"].as_str().unwrap();
+    let (status, body) = call(&app, "GET", "/api/v1/admin/mailboxes", Some(token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["scope"], "own.test");
+    let (status, _) = call(&app, "GET", "/api/v1/admin/settings", Some(token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

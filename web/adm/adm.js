@@ -4033,6 +4033,12 @@
     wrapper.appendChild(list);
     const name = field(wrapper, "New passkey name", input("text", ""), "For example \"Work laptop\" or \"Security key\".");
     name.maxLength = 100;
+    const password = field(wrapper, "Password", input("password", ""), "Your admin password, to confirm adding a passkey.");
+    const code = input("text", "");
+    code.inputMode = "numeric";
+    code.maxLength = 6;
+    code.autocomplete = "one-time-code";
+    field(wrapper, "Authenticator code", code, "Only when two-factor sign-in is on.");
     showDialog({
       title: "Passkeys",
       body: wrapper,
@@ -4042,8 +4048,14 @@
           toast("Give the new passkey a name.", "error");
           return false;
         }
+        if (!password.value) {
+          toast("Enter your password to add a passkey.", "error");
+          return false;
+        }
         try {
-          const start = await api("/session/passkeys/options", "POST", {});
+          const confirm = { password: password.value };
+          if (code.value.trim()) confirm.code = code.value.trim();
+          const start = await api("/session/passkeys/options", "POST", confirm);
           let credential;
           try {
             credential = await createPasskey(start.options);
@@ -4056,6 +4068,8 @@
           return false;
         } catch (error) {
           if (error.status === 401 && error.message === "sign in first") handleError(error);
+          else if (error.codeRequired) toast("Enter the code from your authenticator app.", "error");
+          else if (error.status === 401) toast("The password or code was not accepted.", "error");
           else toast(error.message, "error");
           return false;
         }

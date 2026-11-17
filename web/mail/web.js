@@ -269,6 +269,10 @@
     name.maxLength = 100;
     name.placeholder = "For example: Work laptop";
     section.appendChild(labelled("New passkey name ", name));
+    const password = node("input", "mt-input");
+    password.type = "password";
+    password.autocomplete = "current-password";
+    section.appendChild(labelled("Current password ", password));
     const add = node("button", "mt-btn", "Add passkey");
     add.type = "button";
     add.addEventListener("click", async () => {
@@ -276,9 +280,14 @@
         toast("Give the new passkey a name.", "error");
         return;
       }
+      if (!password.value) {
+        toast("Enter your current password to add a passkey.", "error");
+        return;
+      }
       add.disabled = true;
       try {
-        const start = await api("/passkeys/options", { method: "POST", body: {} });
+        const start = await api("/passkeys/options", { method: "POST", body: { password: password.value } });
+        password.value = "";
         const credential = await createPasskey(start.options).catch((error) => {
           throw new Error(passkeyError(error));
         });

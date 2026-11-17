@@ -183,6 +183,38 @@ async fn passkeys_postgres_contract() {
     let error = store.rename(Kind::Admin, "pk-admin", id, "").await;
     assert!(error.is_err(), "empty names violate the table check");
 
+    // A new admin password drops the account's passkeys; other edits keep them.
+    assert!(
+        store
+            .add(
+                Kind::Admin,
+                "pk-other",
+                "Key",
+                b"cred-o",
+                handle,
+                record.clone()
+            )
+            .await
+            .unwrap()
+    );
+    let admin_upsert = "SELECT rmail.admin_users_upsert('pk-other',$1,NULL)";
+    sqlx::query(admin_upsert)
+        .bind(Option::<String>::None)
+        .execute(&app)
+        .await
+        .unwrap();
+    assert!(store.find(Kind::Admin, b"cred-o").await.unwrap().is_some());
+    sqlx::query(admin_upsert)
+        .bind(hash_password(b"a new admin password").unwrap())
+        .execute(&app)
+        .await
+        .unwrap();
+    assert!(store.find(Kind::Admin, b"cred-o").await.unwrap().is_none());
+    assert!(
+        store.find(Kind::Admin, b"cred-1").await.unwrap().is_some(),
+        "other accounts keep theirs"
+    );
+
     // At most 20 per account.
     for n in 2..=20u8 {
         assert!(
@@ -285,9 +317,13 @@ async fn passkeys_postgres_contract() {
         Arc::new(
             rmail::quarantine_store::QuarantineStore::open(&dir.path().join("q"), queue).unwrap(),
         ),
+        // Busy CI hosts can exceed the 5 s production default; tests allow 30 s.
         rmail::smtp_auth::SmtpAuthenticator::new(
             &app_url,
-            rmail::smtp_auth::SmtpAuthPolicy::default(),
+            rmail::smtp_auth::SmtpAuthPolicy {
+                total_timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
         )
         .unwrap(),
         rmail::submit::default_throttle(),
@@ -299,7 +335,38 @@ async fn passkeys_postgres_contract() {
         .expect("enabled mailbox signs in");
     assert_eq!((token.len(), address.as_str()), (64, "ann@pk.test"));
     assert_eq!(users.passkey_session("nobody@pk.test").await, Ok(None));
-    // A password change keeps the passkeys.
+    // Starting a registration needs the mailbox's current password.
+    let users = Arc::new(users);
+    let service = Arc::new(
+        rmail::passkeys::PasskeyService::new(
+            "mail.example.test",
+            "https://mail.example.test",
+            Arc::new(PgPasskeys::new(app.clone())),
+        )
+        .unwrap(),
+    );
+    let router = Arc::new(rmail::passkeys::MailPasskeys::new(service, users.clone())).router();
+    let options = |password: &str| {
+        let request = axum::http::Request::post("/api/v1/user/passkeys/options")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({ "password": password }).to_string(),
+            ))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            tower::ServiceExt::oneshot(router, request)
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(options("wrong password").await, 403);
+    assert_eq!(options("correct horse battery").await, 200);
+    // A password change (same function as the webmail and admin center)
+    // drops the passkeys: one added with a stolen session does not outlive
+    // the reset.
     sqlx::query(upsert)
         .bind("ann@pk.test")
         .bind(hash_password(b"another horse battery").unwrap())
@@ -312,11 +379,32 @@ async fn passkeys_postgres_contract() {
             .find(Kind::Mailbox, b"mbox-1")
             .await
             .unwrap()
-            .is_some()
+            .is_none()
     );
     assert!(
-        users
-            .passkey_session("ann@pk.test")
+        store
+            .add(
+                Kind::Mailbox,
+                "ann@pk.test",
+                "Phone",
+                b"mbox-1",
+                handle,
+                record.clone()
+            )
+            .await
+            .unwrap()
+    );
+    // Changing other fields (here: enabled again with no new password) keeps them.
+    sqlx::query(upsert)
+        .bind("ann@pk.test")
+        .bind(Option::<String>::None)
+        .bind(false)
+        .execute(&app)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .find(Kind::Mailbox, b"mbox-1")
             .await
             .unwrap()
             .is_some()

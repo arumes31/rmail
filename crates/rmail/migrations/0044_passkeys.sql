@@ -219,6 +219,34 @@ BEGIN
     RETURN FOUND;
 END $$;
 
+-- A new password ends the account's passkeys: a reset after a compromise
+-- must not leave a passkey an attacker added with a stolen session.
+CREATE FUNCTION rmail.admin_password_drops_passkeys() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    DELETE FROM rmail.admin_passkeys WHERE admin_id=NEW.id;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER admin_password_drops_passkeys
+    AFTER UPDATE OF password_hash ON rmail.admin_users
+    FOR EACH ROW WHEN (NEW.password_hash IS DISTINCT FROM OLD.password_hash)
+    EXECUTE FUNCTION rmail.admin_password_drops_passkeys();
+
+CREATE FUNCTION rmail.mailbox_password_drops_passkeys() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    DELETE FROM rmail.mailbox_passkeys
+        WHERE generation_id=NEW.generation_id AND address=NEW.address;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER mailbox_password_drops_passkeys
+    AFTER UPDATE OF password ON rmail.identity_users
+    FOR EACH ROW WHEN (NEW.password IS DISTINCT FROM OLD.password)
+    EXECUTE FUNCTION rmail.mailbox_password_drops_passkeys();
+
+REVOKE ALL ON FUNCTION rmail.admin_password_drops_passkeys(),
+    rmail.mailbox_password_drops_passkeys() FROM PUBLIC, rmail_app, rmail_dovecot;
+
 REVOKE ALL ON FUNCTION rmail.passkey_limit(), rmail.mailbox_passkey_owner(text)
     FROM PUBLIC, rmail_app, rmail_dovecot;
 REVOKE ALL ON FUNCTION

@@ -47,7 +47,7 @@ use crate::user_quarantine::UserQuarantineState;
 
 /// How long a started registration or sign-in stays valid.
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
-/// Pending ceremonies kept at once; the oldest is dropped beyond this.
+/// Pending ceremonies kept at once per store; the oldest is dropped beyond this.
 pub const MAX_PENDING: usize = 1024;
 /// Passkeys per account or mailbox (also enforced in SQL).
 pub const MAX_PASSKEYS: usize = 20;
@@ -353,8 +353,11 @@ pub enum PasskeyError {
     InvalidName,
     /// Unknown, used or expired request id (or one of another owner).
     Expired,
-    /// The browser's answer did not verify, or the credential is unknown.
+    /// The browser's answer did not verify.
     Rejected,
+    /// No passkey of this kind has the credential id (e.g. one of the other
+    /// kind). Answered like [`Self::Rejected`], but no guess: ids are random.
+    Unknown,
     Limit,
     Duplicate,
     Unavailable,
@@ -371,7 +374,9 @@ impl PasskeyError {
                 StatusCode::BAD_REQUEST,
                 "the passkey request expired; try again",
             ),
-            Self::Rejected => (StatusCode::UNAUTHORIZED, "the passkey was not accepted"),
+            Self::Rejected | Self::Unknown => {
+                (StatusCode::UNAUTHORIZED, "the passkey was not accepted")
+            }
             Self::Limit => (StatusCode::CONFLICT, "at most 20 passkeys per account"),
             Self::Duplicate => (StatusCode::CONFLICT, "this passkey is already registered"),
             Self::Unavailable => (
@@ -399,7 +404,11 @@ fn clean_name(name: &str) -> Result<&str, PasskeyError> {
 /// The WebAuthn relying party plus pending ceremonies and storage.
 pub struct PasskeyService {
     webauthn: Webauthn,
-    pending: ChallengeStore<Pending>,
+    /// Separate stores: flooding the open sign-in options of one kind evicts
+    /// neither registrations (which need a session) nor the other kind.
+    registrations: ChallengeStore<Pending>,
+    admin_logins: ChallengeStore<Pending>,
+    mailbox_logins: ChallengeStore<Pending>,
     store: Arc<dyn PasskeyStore>,
 }
 
@@ -413,9 +422,18 @@ impl PasskeyService {
             .map_err(|_| format!("passkey origin {origin} does not match host {rp_id}"))?;
         Ok(Self {
             webauthn,
-            pending: ChallengeStore::new(MAX_PENDING, CHALLENGE_TTL),
+            registrations: ChallengeStore::new(MAX_PENDING, CHALLENGE_TTL),
+            admin_logins: ChallengeStore::new(MAX_PENDING, CHALLENGE_TTL),
+            mailbox_logins: ChallengeStore::new(MAX_PENDING, CHALLENGE_TTL),
             store,
         })
+    }
+
+    fn logins(&self, kind: Kind) -> &ChallengeStore<Pending> {
+        match kind {
+            Kind::Admin => &self.admin_logins,
+            Kind::Mailbox => &self.mailbox_logins,
+        }
     }
 
     /// From `MAIL_HOSTNAME` and `WEBAUTHN_ORIGIN` (default `https://<host>`).
@@ -468,7 +486,7 @@ impl PasskeyService {
             state,
         };
         let id = self
-            .pending
+            .registrations
             .insert(pending, now_ms)
             .ok_or(PasskeyError::Unavailable)?;
         Ok((id, options))
@@ -490,7 +508,7 @@ impl PasskeyService {
             owner: pending_owner,
             handle,
             state,
-        }) = self.pending.take(request, now_ms)
+        }) = self.registrations.take(request, now_ms)
         else {
             return Err(PasskeyError::Expired);
         };
@@ -525,7 +543,7 @@ impl PasskeyService {
             options.remove("mediation");
         }
         let id = self
-            .pending
+            .logins(kind)
             .insert(Pending::Login { kind, state }, now_ms)
             .ok_or(PasskeyError::Unavailable)?;
         Ok((id, options))
@@ -543,7 +561,7 @@ impl PasskeyService {
         let Some(Pending::Login {
             kind: pending_kind,
             state,
-        }) = self.pending.take(request, now_ms)
+        }) = self.logins(kind).take(request, now_ms)
         else {
             return Err(PasskeyError::Expired);
         };
@@ -559,7 +577,7 @@ impl PasskeyService {
             .find(kind, credential_id)
             .await
             .map_err(|()| PasskeyError::Unavailable)?
-            .ok_or(PasskeyError::Rejected)?;
+            .ok_or(PasskeyError::Unknown)?;
         if found.user_handle != handle {
             return Err(PasskeyError::Rejected);
         }
@@ -620,6 +638,21 @@ struct LoginFinish {
     request: String,
     credential: PublicKeyCredential,
 }
+
+/// Starting a registration re-proves the account: its current password and,
+/// for admins with two-factor sign-in, a code. A stolen session alone must
+/// not add a lasting way in.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirm {
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Parsed after the session check, so a signed-out call is a 401.
+type ConfirmBody = Result<Json<Confirm>, axum::extract::rejection::JsonRejection>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -747,8 +780,27 @@ async fn admin_list(State(state): State<Arc<AdminPasskeys>>, headers: HeaderMap)
 async fn admin_register_start(
     State(state): State<Arc<AdminPasskeys>>,
     headers: HeaderMap,
+    body: ConfirmBody,
 ) -> Response {
     let owner = owner_or_return!(state, headers);
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let password = body.password.map(zeroize::Zeroizing::new);
+    if let Err(error) = state
+        .sessions
+        .confirm_factors(
+            state.lookup.as_ref(),
+            &owner,
+            password.as_deref().map(String::as_bytes),
+            body.code.as_deref(),
+            crate::failure_throttle::now_ms(),
+        )
+        .await
+    {
+        return crate::admin_session::error_response(error);
+    }
     options_reply(
         state
             .service
@@ -863,7 +915,9 @@ async fn admin_login_finish(
         .await
     {
         Ok(username) => username,
-        Err(error @ (PasskeyError::Expired | PasskeyError::Unavailable)) => {
+        Err(
+            error @ (PasskeyError::Expired | PasskeyError::Unknown | PasskeyError::Unavailable),
+        ) => {
             state.sessions.passkey_release(client, false);
             return error.response();
         }
@@ -951,15 +1005,74 @@ async fn mail_list(State(state): State<Arc<MailPasskeys>>, headers: HeaderMap) -
 
 async fn mail_register_start(
     State(state): State<Arc<MailPasskeys>>,
+    client: Client,
     headers: HeaderMap,
+    body: ConfirmBody,
 ) -> Response {
     let owner = owner_or_return!(state, headers);
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    if let Some(response) = mailbox_password(&state.users, client, &owner, body.password).await {
+        return response;
+    }
     options_reply(
         state
             .service
             .register_start(Kind::Mailbox, &owner, crate::failure_throttle::now_ms())
             .await,
     )
+}
+
+/// Check the mailbox's current password with the login-failure budget of a
+/// password sign-in; `Some` is the refusal. Wrong is 403: a 401 would end the
+/// webmail session.
+async fn mailbox_password(
+    users: &UserQuarantineState,
+    client: Client,
+    address: &str,
+    password: Option<String>,
+) -> Option<Response> {
+    let password = zeroize::Zeroizing::new(password.unwrap_or_default().into_bytes());
+    if password.is_empty() {
+        return Some(reply(
+            StatusCode::BAD_REQUEST,
+            "enter your current password",
+        ));
+    }
+    let throttle = users.throttle();
+    let keys = crate::failure_throttle::LoginKeys::new(client_ip(client), address);
+    if throttle
+        .reserve_login(&keys, crate::failure_throttle::now_ms())
+        .is_err()
+    {
+        return Some(reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, try again later",
+        ));
+    }
+    match users
+        .authenticator()
+        .authenticate_grant(address, &password)
+        .await
+    {
+        Ok(Some(_)) => {
+            throttle.succeed_login(&keys);
+            None
+        }
+        Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => Some(reply(
+            StatusCode::FORBIDDEN,
+            "the current password is wrong",
+        )),
+        Err(_) => {
+            throttle.release_login(&keys);
+            Some(reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "password check unavailable",
+            ))
+        }
+    }
 }
 
 async fn mail_register_finish(
@@ -1041,7 +1154,9 @@ async fn mail_login_finish(
         .await
     {
         Ok(address) => address,
-        Err(error @ (PasskeyError::Expired | PasskeyError::Unavailable)) => {
+        Err(
+            error @ (PasskeyError::Expired | PasskeyError::Unknown | PasskeyError::Unavailable),
+        ) => {
             throttle.release(&key);
             return error.response();
         }
