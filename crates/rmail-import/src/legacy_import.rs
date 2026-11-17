@@ -4,7 +4,7 @@
 //! (`domains/<domain>/<user>/.dovecot.sieve`).
 //!
 //! ```text
-//! rmail import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir>
+//! rmail-import import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir>
 //! ```
 //!
 //! Read-only on the source (opened with SQLITE_OPEN_READ_ONLY); existing
@@ -15,7 +15,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-use crate::dav_server::{Kind, LegacyItem, LegacyState, Share, write_legacy_state};
+use rmail::dav_server::{Kind, LegacyItem, LegacyState, Share, write_legacy_state};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ImportSummary {
@@ -211,7 +211,7 @@ fn import_items(
         }
         // An existing file with other content just gets rmail's ETag.
         if let Some(etag) = etag.as_deref().and_then(legacy_etag) {
-            let hash = crate::dav_server::content_etag(&data);
+            let hash = rmail::dav_server::content_etag(&data);
             items.insert(name, LegacyItem { hash, etag });
         }
     }
@@ -347,7 +347,7 @@ fn import_dav(
     }
     for ((owner, collection), list) in shares {
         summary.shares += list.len();
-        let _ = crate::dav_server::set_shares(dav_root, &owner, Kind::Calendar, &collection, &list);
+        let _ = rmail::dav_server::set_shares(dav_root, &owner, Kind::Calendar, &collection, &list);
     }
     Ok(())
 }
@@ -387,8 +387,8 @@ fn import_webmail_contacts(
             }
             format!(
                 "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-{id}\r\nFN:{}\r\nEMAIL;TYPE=INTERNET:{}\r\nEND:VCARD\r\n",
-                crate::pim::escape(name.trim()),
-                crate::pim::escape(&email)
+                rmail::pim::escape(name.trim()),
+                rmail::pim::escape(&email)
             )
         };
         let path = dav_root
@@ -405,7 +405,7 @@ fn import_webmail_contacts(
 }
 
 fn import_sieve(mail_root: &Path, sieve_dir: &Path, summary: &mut ImportSummary) {
-    let Ok(library) = crate::sieve_store::SieveLibrary::shared(sieve_dir) else {
+    let Ok(library) = rmail::sieve_store::SieveLibrary::shared(sieve_dir) else {
         return;
     };
     for domain in std::fs::read_dir(mail_root).into_iter().flatten().flatten() {
@@ -462,18 +462,18 @@ pub fn import(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let (imported, skipped) =
-            crate::quarantine_store::import_legacy(&legacy_quarantine, quarantine_dir, now)?;
+            rmail::quarantine_store::import_legacy(&legacy_quarantine, quarantine_dir, now)?;
         summary.quarantined += imported;
         summary.skipped += skipped;
     }
     Ok(summary)
 }
 
-/// `rmail import-legacy <legacy-data-copy> <dav-root> <sieve-dir> <quarantine-dir>`.
+/// `rmail-import import-legacy <legacy-data-copy> <dav-root> <sieve-dir> <quarantine-dir>`.
 pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     let [_, data, dav, sieve, quarantine] = args else {
         return Err(
-            "usage: rmail import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir> <rmail-quarantine-dir>".into(),
+            "usage: rmail-import import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir> <rmail-quarantine-dir>".into(),
         );
     };
     let summary = import(
@@ -731,10 +731,10 @@ pub async fn import_accounts(
     Ok(summary)
 }
 
-/// `rmail import-legacy-users <users.db-copy>` (DATABASE_URL + MIGRATION_DATABASE_URL).
+/// `rmail-import import-legacy-users <users.db-copy>` (DATABASE_URL + MIGRATION_DATABASE_URL).
 pub async fn run_users_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     let [_, path] = args else {
-        return Err("usage: rmail import-legacy-users <copy-of-users.db>".into());
+        return Err("usage: rmail-import import-legacy-users <copy-of-users.db>".into());
     };
     let app = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
     let owner = std::env::var("MIGRATION_DATABASE_URL")
@@ -1014,6 +1014,61 @@ mod tests {
                 again.sieve_scripts
             ),
             (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn imported_calendar_keeps_legacy_etags_and_sync_log() {
+        let legacy = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let db = Connection::open(legacy.path().join("dav.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE addressbooks (id INTEGER PRIMARY KEY, principaluri TEXT, uri TEXT, synctoken INTEGER);
+             CREATE TABLE cards (id INTEGER PRIMARY KEY, addressbookid INTEGER, carddata BLOB, uri TEXT, etag TEXT);
+             CREATE TABLE calendars (id INTEGER PRIMARY KEY, synctoken INTEGER);
+             CREATE TABLE calendarinstances (id INTEGER PRIMARY KEY, calendarid INTEGER, principaluri TEXT, access INTEGER, uri TEXT);
+             CREATE TABLE calendarobjects (id INTEGER PRIMARY KEY, calendardata BLOB, uri TEXT, calendarid INTEGER, etag TEXT);
+             CREATE TABLE calendarchanges (id INTEGER PRIMARY KEY, uri TEXT, synctoken INTEGER, calendarid INTEGER, operation INTEGER);
+             INSERT INTO calendars VALUES (7, 5);
+             INSERT INTO calendarinstances VALUES (1, 7, 'principals/ann@x.test', 1, 'work');
+             INSERT INTO calendarobjects VALUES (1, CAST('BEGIN:VCALENDAR\r\nUID:1\r\nEND:VCALENDAR\r\n' AS BLOB), 'e1.ics', 7, 'abc123');
+             INSERT INTO calendarobjects VALUES (2, CAST('BEGIN:VCALENDAR\r\nUID:2\r\nEND:VCALENDAR\r\n' AS BLOB), 'e2.ics', 7, 'def456');
+             INSERT INTO calendarchanges VALUES (1, 'e1.ics', 3, 7, 2);
+             INSERT INTO calendarchanges VALUES (2, 'gone.ics', 4, 7, 3);",
+        )
+        .unwrap();
+        drop(db);
+        import(
+            legacy.path(),
+            root.path(),
+            &root.path().join("sieve"),
+            &root.path().join("quarantine"),
+        )
+        .unwrap();
+        let dir = root.path().join("ann@x.test/calendars/work");
+        let e1 = b"BEGIN:VCALENDAR\r\nUID:1\r\nEND:VCALENDAR\r\n";
+        let e2 = b"BEGIN:VCALENDAR\r\nUID:2\r\nEND:VCALENDAR\r\n";
+        assert_eq!(std::fs::read(dir.join("e1.ics")).unwrap(), e1);
+        assert_eq!(std::fs::read(dir.join("e2.ics")).unwrap(), e2);
+        let state: LegacyState =
+            serde_json::from_slice(&std::fs::read(dir.join(".legacy.json")).unwrap()).unwrap();
+        let item = |data: &[u8], etag: &str| LegacyItem {
+            hash: rmail::dav_server::content_etag(data),
+            etag: etag.to_owned(),
+        };
+        assert_eq!(
+            state,
+            LegacyState {
+                sync_token: 5,
+                floor: 0,
+                items: [
+                    ("e1.ics".to_owned(), item(e1, "\"abc123\"")),
+                    ("e2.ics".to_owned(), item(e2, "\"def456\"")),
+                ]
+                .into_iter()
+                .collect(),
+                changes: vec![(4, "gone.ics".to_owned()), (3, "e1.ics".to_owned())],
+            }
         );
     }
 }

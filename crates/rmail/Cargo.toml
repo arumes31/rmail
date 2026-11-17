@@ -37,10 +37,6 @@ hyper-rustls = { version = "=0.27.10", default-features = false, features = ["ri
 http-body-util = "0.1.5"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 time = { version = "0.3.55", default-features = false, features = ["std"] }
-# shortcut: RUSTSEC-2026-0459 (bundled SQLite) needs libsqlite3-sys >=0.39, which
-# sqlx 0.9.0 blocks (links cap <0.38). SQLite only reads the operator's own legacy
-# DB in import-legacy; bump rusqlite once sqlx allows it.
-rusqlite = { version = "0.37", features = ["bundled"] }
 # Passkey (WebAuthn) sign-in; pure Rust crypto since 0.6 (no OpenSSL). No danger-* features.
 webauthn-rs = { version = "=0.6.2", default-features = false, features = ["conditional-ui"] }
 
@@ -48,6 +44,8 @@ webauthn-rs = { version = "=0.6.2", default-features = false, features = ["condi
 tower = { version = "0.5", features = ["util"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 tempfile = "=3.27.0"
+# Fixtures of the redirect_* integration tests only; the server has no SQLite.
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [lints]
 workspace = true

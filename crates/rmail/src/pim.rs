@@ -152,7 +152,7 @@ fn unescape(value: &str) -> String {
         .replace("\\\\", "\\")
 }
 
-pub(crate) fn escape(value: &str) -> String {
+pub fn escape(value: &str) -> String {
     value
         .chars()
         .filter(|c| *c == '\n' || !c.is_control())

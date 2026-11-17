@@ -20,7 +20,7 @@ as an unprivileged user on a read-only root file system.
 | TLS | rustls 0.23 (ring), tokio-rustls 0.26, x509-parser 0.18, webpki-roots 1.0 |
 | Certificates | instant-acme 0.8 (ACME HTTP-01 / DNS-01), rcgen 0.14 |
 | Crypto | ring 0.17, rsa 0.9 (DKIM), sha-crypt 0.6 (SHA512-CRYPT), zeroize 1.9 |
-| Import | rusqlite 0.37 (bundled SQLite, read-only source access) |
+| Import | rusqlite 0.37 (bundled SQLite, read-only source access), separate `rmail-import` image only |
 | Spam / virus | rspamd 3.13 (with Redis 8), ClamAV 1.4 |
 | Optional antispam sidecars | Laya classifier and llama.cpp (small instruct model) in `lab/antispam`, lab only |
 | Container | multi-stage `Dockerfile`: `rust:1.99.1-bookworm` build, `debian:bookworm-slim` runtime, UID 10001 |
@@ -172,15 +172,20 @@ account's passkeys, and so does deleting the account or mailbox.
 
 Two commands import from a **copy** of an existing mail server data directory
 (users.db SQLite + Maildir layout). The source is opened read-only, and both
-commands can be re-run safely.
+commands can be re-run safely. They live in the separate one-shot
+`rmail-import` image (Dockerfile target `import`); the server image contains
+no SQLite. In `compose.example.yaml` the `import` service has the `tools`
+profile, so `up` never starts it:
 
 ```sh
 # Domains, mailboxes (existing SHA512-CRYPT hashes), forwards, account flags.
-# Needs DATABASE_URL and MIGRATION_DATABASE_URL.
-rmail import-legacy-users /data/users.db
+# Uses DATABASE_URL and MIGRATION_DATABASE_URL (set by the compose service).
+docker compose -f compose.example.yaml --env-file rmail.compose.env \
+  --profile tools run --rm import import-legacy-users /data/users.db
 
 # Calendars, address books, sharing, contacts, active Sieve scripts, quarantine.
-rmail import-legacy /data /data/dav /data/sieve /data/quarantine
+docker compose -f compose.example.yaml --env-file rmail.compose.env \
+  --profile tools run --rm import import-legacy /data /data/dav /data/sieve /data/quarantine
 ```
 
 Mail itself is used in place (same Maildir layout, UIDs from
@@ -231,6 +236,7 @@ crates/rmail/          Server binary and library: protocols, queue, admin, webma
   src/bin/             antispam-eval (offline classifier evaluation)
   migrations/          PostgreSQL schema migrations (sqlx)
   tests/               Integration tests and PostgreSQL contract tests
+crates/rmail-import/   One-shot legacy import (`rmail-import` binary/image, the only SQLite user)
 crates/rmail-config/   Environment configuration parsing and validation
 crates/rmail-tls/      Certificate loading, TLS policy, live reload and certificate copy
 web/                   Embedded browser UIs: mail/ (webmail), adm/ (admin), quarantine/, shared/

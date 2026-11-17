@@ -49,7 +49,6 @@ pub mod http_rate_limit;
 pub mod imap;
 pub mod imap_migration;
 pub mod imap_mime;
-pub mod legacy_import;
 pub mod lmtp;
 pub mod lmtp_server;
 pub mod log_capture;

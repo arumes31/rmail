@@ -3,7 +3,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY web ./web
-RUN cargo build --locked --release -p rmail
+RUN cargo build --locked --release -p rmail -p rmail-import
 
 # Local verification only. Cargo's artifact messages let the host test runner
 # execute the compiled unit/integration tests without writable Cargo caches.
@@ -16,6 +16,20 @@ USER 10001:10001
 ENV HOME=/tmp TMPDIR=/tmp
 # Use scripts/test-tls-container.ps1; no tests or services start implicitly.
 CMD ["/bin/false"]
+
+# One-shot legacy import (`docker compose --profile tools run --rm import ...`).
+# Separate image so the server image carries no SQLite.
+FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS import
+LABEL org.opencontainers.image.title="Rmail import" \
+      org.opencontainers.image.description="One-shot import of a legacy mail server data copy into rmail"
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /build/target/release/rmail-import /usr/local/bin/rmail-import
+COPY LICENSES/ /usr/share/doc/rmail/licenses/
+RUN groupadd --gid 10001 rmail \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data --shell /usr/sbin/nologin rmail
+USER 10001:10001
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/rmail-import"]
 
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS runtime-base
 LABEL org.opencontainers.image.title="Rmail" \

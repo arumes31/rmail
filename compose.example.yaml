@@ -161,6 +161,37 @@ services:
     stop_grace_period: 60s
     restart: unless-stopped
 
+  # One-shot legacy import; never started by `up` (profile "tools"):
+  #   docker compose -f compose.example.yaml --env-file rmail.compose.env \
+  #     --profile tools run --rm import import-legacy-users /data/users.db
+  import:
+    image: rmail-import:latest
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: import
+    profiles: ["tools"]
+    user: "${RMAIL_UID:-10001}:${RMAIL_GID:-10001}"
+    environment:
+      DATABASE_URL: "postgresql://rmail_app:${RMAIL_APP_PASSWORD:?}@postgres:5432/rmail"
+      MIGRATION_DATABASE_URL: "postgresql://rmail_migrator:${RMAIL_MIGRATOR_PASSWORD:?}@postgres:5432/rmail"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - "${RMAIL_DATA:-./data}:/data"
+    networks: [back]
+    read_only: true
+    # SQLite temp files for sorting large legacy tables.
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    logging: *logging
+    restart: "no"
+
   # Spam scoring, SPF/DKIM/DMARC checks and greylisting for inbound mail.
   rspamd:
     image: rspamd/rspamd:3.13@sha256:f20e9228ea498c258afb61d7260f6e0a5f7c7068c676daee0d6572267ce2d96c
