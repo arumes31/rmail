@@ -153,7 +153,8 @@ async fn legacy_redirect(State(state): State<Arc<DavState>>, request: Request) -
             .extensions()
             .get::<crate::http_guard::ClientAddr>()
             .map(|addr| addr.0);
-        if sign_in(&state, request.headers(), client).await.as_deref() == Some(sharee.as_str()) {
+        let signed_in = basic_sign_in(&state.auth, &state.throttle, request.headers(), client).await;
+        if signed_in.is_some_and(|(address, _)| address == sharee) {
             shared = Some(path);
         }
     }
