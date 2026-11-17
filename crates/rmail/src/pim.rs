@@ -111,6 +111,14 @@ fn reply(status: StatusCode, message: &str) -> Response {
 
 /// Unfolded `NAME;PARAMS:VALUE` lines of an iCalendar / vCard text.
 pub(crate) fn lines(text: &str) -> Vec<(String, String, String)> {
+    raw_lines(text)
+        .into_iter()
+        .map(|(name, params, value)| (name, params, unescape(&value)))
+        .collect()
+}
+
+/// Like [`lines`], values still escaped.
+fn raw_lines(text: &str) -> Vec<(String, String, String)> {
     let mut unfolded: Vec<String> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix([' ', '\t']) {
@@ -129,7 +137,7 @@ pub(crate) fn lines(text: &str) -> Vec<(String, String, String)> {
             Some((
                 name.to_ascii_uppercase(),
                 params.to_owned(),
-                unescape(value),
+                value.to_owned(),
             ))
         })
         .collect()
@@ -625,7 +633,7 @@ async fn list_contacts(State(state): State<Arc<PimState>>, headers: HeaderMap) -
                     "email": get("EMAIL"),
                     "phone": get("TEL"),
                     "org": get("ORG").replace(';', " ").trim().to_owned(),
-                    "groups": groups_of(&get("CATEGORIES")),
+                    "groups": groups_of(&text),
                 })
             })
             .collect()
@@ -648,12 +656,29 @@ struct NewContact {
     groups: Vec<String>,
 }
 
-fn groups_of(categories: &str) -> Vec<String> {
-    categories
-        .split(',')
-        .map(str::trim)
+/// The groups of a card: every `CATEGORIES` line, split on unescaped commas
+/// (`Smith\, Inc` is one group).
+fn groups_of(card: &str) -> Vec<String> {
+    let mut groups = Vec::new();
+    for (_, _, value) in raw_lines(card).iter().filter(|l| l.0 == "CATEGORIES") {
+        let mut current = String::new();
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    current.push(c);
+                    current.extend(chars.next());
+                }
+                ',' => groups.push(std::mem::take(&mut current)),
+                _ => current.push(c),
+            }
+        }
+        groups.push(current);
+    }
+    groups
+        .iter()
+        .map(|g| unescape(g).trim().to_owned())
         .filter(|g| !g.is_empty())
-        .map(str::to_owned)
         .collect()
 }
 
@@ -728,7 +753,13 @@ async fn delete_contact(
 
 /// `card` with its `CATEGORIES` replaced by `categories` (may be empty).
 fn with_categories(card: &str, categories: &str) -> String {
-    let mut out = String::with_capacity(card.len() + categories.len());
+    with_property(card, "CATEGORIES", categories)
+}
+
+/// `card` with every `property` line replaced by `replacement` (may be empty),
+/// which goes right before `END:VCARD`.
+fn with_property(card: &str, property: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(card.len() + replacement.len());
     let mut dropping = false;
     for line in card.split_inclusive('\n') {
         // Folded continuation lines belong to the line before them.
@@ -739,12 +770,12 @@ fn with_categories(card: &str, categories: &str) -> String {
             continue;
         }
         let name = line.split([':', ';']).next().unwrap_or("");
-        dropping = name.trim().eq_ignore_ascii_case("CATEGORIES");
+        dropping = name.trim().eq_ignore_ascii_case(property);
         if dropping {
             continue;
         }
         if line.trim_end().eq_ignore_ascii_case("END:VCARD") {
-            out.push_str(categories);
+            out.push_str(replacement);
         }
         out.push_str(line);
     }
@@ -806,7 +837,9 @@ fn split_vcards(text: &str) -> Vec<String> {
 
 /// One imported card ready to store: its file id and text. A card needs a
 /// name or an email address; a missing `FN` (which the lists show) is filled
-/// in from `N` or the address, a missing or unusable `UID` is generated.
+/// in from `N` or the address. A missing or unusable `UID` becomes a hash of
+/// the card, so importing the same card again finds the same file, and the
+/// stored `UID` line is rewritten to match.
 fn import_card(card: &str) -> Option<(String, String)> {
     if card.len() > MAX_CARD_BYTES {
         return None;
@@ -828,22 +861,17 @@ fn import_card(card: &str) -> Option<(String, String)> {
         })
         .filter(|n| !n.is_empty());
     let display = get("FN").or(name).or_else(|| get("EMAIL"))?;
-    let mut extra = String::new();
+    let mut text = card.to_owned();
     if get("FN").is_none() {
-        extra.push_str(&format!("FN:{}\r\n", escape(&display)));
+        text = with_property(&text, "FN", &format!("FN:{}\r\n", escape(&display)));
     }
     let uid = match get("UID") {
         Some(uid) if safe_uid(&uid) => uid,
-        Some(_) => new_uid(),
-        None => {
-            let uid = new_uid();
-            extra.push_str(&format!("UID:{uid}\r\n"));
+        _ => {
+            let uid = crate::activesync::content_hash(card);
+            text = with_property(&text, "UID", &format!("UID:{uid}\r\n"));
             uid
         }
-    };
-    let text = match card.rfind("END:VCARD").or_else(|| card.rfind("end:vcard")) {
-        Some(at) if !extra.is_empty() => format!("{}{extra}{}", &card[..at], &card[at..]),
-        _ => card.to_owned(),
     };
     Some((uid, text))
 }
@@ -926,12 +954,9 @@ async fn export_contacts(
         let mut out = String::new();
         for (_, card) in files(&dir, ".vcf") {
             let in_group = group.as_deref().is_none_or(|wanted| {
-                lines(&card).iter().any(|(n, _, v)| {
-                    n == "CATEGORIES"
-                        && groups_of(v)
-                            .iter()
-                            .any(|g| g.eq_ignore_ascii_case(wanted.trim()))
-                })
+                groups_of(&card)
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(wanted.trim()))
             });
             if in_group {
                 out.push_str(card.trim_end());
@@ -1004,6 +1029,25 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nTEL:5\r\nEND:VCARD\r\n";
         let (uid, text) = import_card(&cards[2]).unwrap();
         assert!(safe_uid(&uid) && !uid.contains('/'));
         assert!(text.contains("FN:only@x.test\r\n"));
+        // ... and the stored UID line names the file id, not the unsafe one.
+        let uids: Vec<String> = lines(&text)
+            .into_iter()
+            .filter(|f| f.0 == "UID")
+            .map(|f| f.2)
+            .collect();
+        assert_eq!(uids, vec![uid]);
+        // A UID-less card gets the same id on every import (so a re-import
+        // finds the existing file); mixed-case END:VCARD still takes the fields.
+        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Doe;Jane;;;\r\nEnd:VCard\r\n";
+        let (first, text) = import_card(card).unwrap();
+        assert_eq!(import_card(card).unwrap().0, first);
+        assert!(safe_uid(&first));
+        assert_eq!(
+            text,
+            format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Doe;Jane;;;\r\nFN:Jane Doe\r\nUID:{first}\r\nEnd:VCard\r\n"
+            )
+        );
         // Neither name nor address: skipped.
         assert!(import_card(&cards[3]).is_none());
 
@@ -1017,9 +1061,10 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nTEL:5\r\nEND:VCARD\r\n";
             updated,
             "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Team,Family\r\nEND:VCARD\r\n"
         );
-        let get = lines(&updated);
-        let categories = &get.iter().find(|f| f.0 == "CATEGORIES").unwrap().2;
-        assert_eq!(groups_of(categories), vec!["Team", "Family"]);
+        assert_eq!(groups_of(&updated), vec!["Team", "Family"]);
+        // Escaped commas stay inside a group; every CATEGORIES line counts.
+        let card = "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Smith\\, Inc,Team\r\ncategories:Golf\r\nEND:VCARD\r\n";
+        assert_eq!(groups_of(card), vec!["Smith, Inc", "Team", "Golf"]);
         assert_eq!(
             with_categories(card, ""),
             "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n"

@@ -192,9 +192,14 @@
     state.folders = data.folders;
     const nav = el("web-nav");
     nav.textContent = "";
-    // Standard folders always show; others only when subscribed (shared with IMAP apps).
+    // Standard folders always show; others when subscribed (shared with IMAP apps) or
+    // holding unread mail, so folders that Sieve fileinto created are not missed.
     const shown = (folder) =>
-      state.allFolders || folder.subscribed || folder.name === state.folder || FOLDER_ICONS[folder.name.toLowerCase()];
+      state.allFolders ||
+      folder.subscribed ||
+      folder.unread > 0 ||
+      folder.name === state.folder ||
+      FOLDER_ICONS[folder.name.toLowerCase()];
     const hidden = data.folders.filter((folder) => !shown(folder)).length;
     for (const folder of data.folders) {
       if (!shown(folder)) continue;
@@ -388,9 +393,16 @@
     state.selectedUids = uids;
     let all;
     try {
-      all = await Promise.all(
-        uids.map((one) => api(`/mail/message?folder=${encodeURIComponent(state.folder)}&uid=${one}`))
-      );
+      // At most five requests in flight; results keep the uid order.
+      all = new Array(uids.length);
+      let next = 0;
+      const worker = async () => {
+        while (next < uids.length) {
+          const at = next++;
+          all[at] = await api(`/mail/message?folder=${encodeURIComponent(state.folder)}&uid=${uids[at]}`);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(5, uids.length) }, worker));
     } catch (error) {
       toast(error.message, "error");
       return;

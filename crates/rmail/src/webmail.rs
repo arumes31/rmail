@@ -372,6 +372,9 @@ struct ThreadHeaders {
     parents: Vec<String>,
     subject: String,
     is_reply: bool,
+    /// Lowercased From address and all From/To/Cc addresses.
+    from: Option<String>,
+    people: Vec<String>,
 }
 
 /// The `<...>` message IDs in a header value (bounded).
@@ -407,8 +410,11 @@ fn base_subject(subject: &str) -> (String, bool) {
 
 /// For each message, the index of the first (newest, the list is newest
 /// first) message of its conversation: linked by Message-ID, In-Reply-To and
-/// References; replies without those headers join by subject.
-fn thread_groups(items: &[ThreadHeaders]) -> Vec<usize> {
+/// References; replies without those headers join the newest same-subject
+/// message they share a correspondent with (their sender is among its
+/// addresses or the other way round; the mailbox `owner` is in every message
+/// and does not count), so strangers' mail never merges.
+fn thread_groups(items: &[ThreadHeaders], owner: &str) -> Vec<usize> {
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];
@@ -422,7 +428,6 @@ fn thread_groups(items: &[ThreadHeaders]) -> Vec<usize> {
     }
     let mut parent: Vec<usize> = (0..items.len()).collect();
     let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut subjects: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (i, item) in items.iter().enumerate() {
         for id in item.id.iter().chain(&item.parents) {
             match seen.get(id.as_str()) {
@@ -432,15 +437,21 @@ fn thread_groups(items: &[ThreadHeaders]) -> Vec<usize> {
                 }
             }
         }
-        if !item.subject.is_empty() {
-            subjects.entry(item.subject.as_str()).or_insert(i);
-        }
     }
+    let knows = |a: &ThreadHeaders, b: &ThreadHeaders| {
+        a.from
+            .as_ref()
+            .is_some_and(|from| from != owner && b.people.contains(from))
+    };
     for (i, item) in items.iter().enumerate() {
-        if item.is_reply
-            && item.parents.is_empty()
-            && let Some(&j) = subjects.get(item.subject.as_str())
-        {
+        if !item.is_reply || !item.parents.is_empty() || item.subject.is_empty() {
+            continue;
+        }
+        if let Some(j) = (0..items.len()).find(|&j| {
+            j != i
+                && items[j].subject == item.subject
+                && (knows(item, &items[j]) || knows(&items[j], item))
+        }) {
             join(&mut parent, i, j);
         }
     }
@@ -458,11 +469,17 @@ fn summarize(message: &Message) -> (Value, ThreadHeaders) {
     let raw = |name: &str| crate::mime::header(&fields, name).unwrap_or("");
     let mut parents = message_ids(raw("in-reply-to"));
     parents.extend(message_ids(raw("references")));
+    let from = crate::activesync::addresses(raw("from")).into_iter().next();
+    let mut people = crate::activesync::addresses(raw("from"));
+    people.extend(crate::activesync::addresses(raw("to")));
+    people.extend(crate::activesync::addresses(raw("cc")));
     let thread = ThreadHeaders {
         id: message_ids(raw("message-id")).into_iter().next(),
         parents,
         subject,
         is_reply,
+        from,
+        people,
     };
     let content_type = field("content-type").to_ascii_lowercase();
     let value = json!({
@@ -493,6 +510,11 @@ async fn messages(
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, MAX_PAGE);
+    let owner = state
+        .users
+        .signed_in(&headers)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     blocking(move || {
         let snapshot = mailbox
             .snapshot(&folder)
@@ -509,7 +531,7 @@ async fn messages(
             .unzip();
         // shortcut: conversations are grouped within one page, not across
         // the whole folder; the client asks for large pages in that view.
-        let groups = thread_groups(&threads);
+        let groups = thread_groups(&threads, &owner);
         let uids: Vec<Value> = page.iter().map(|m| m["uid"].clone()).collect();
         for (row, group) in page.iter_mut().zip(groups) {
             row["thread"] = uids[group].clone();
@@ -727,7 +749,10 @@ fn inline_cid_images(html: &str, parts: &[crate::mime::Part]) -> (String, usize)
                 .next()
                 .is_none_or(|c| matches!(c, '"' | '\'' | ')' | '>') || c.is_whitespace());
             replaced.push_str(&rest[..at]);
-            if whole {
+            // Charge every inserted copy: one image referenced many times must not
+            // multiply past the budget. Once spent, leave the `cid:` reference as-is.
+            if whole && part.body.len() <= budget {
+                budget -= part.body.len();
                 replaced.push_str(data_uri.get_or_insert_with(|| {
                     format!(
                         "data:{};base64,{}",
@@ -742,7 +767,6 @@ fn inline_cid_images(html: &str, parts: &[crate::mime::Part]) -> (String, usize)
         }
         replaced.push_str(rest);
         if data_uri.is_some() {
-            budget -= part.body.len();
             count += 1;
             out = replaced;
         }
@@ -797,6 +821,22 @@ async fn attachment(
 }
 
 /// All attachments of a message as one uncompressed ZIP.
+/// `name`, or `{index}-name` (then `{index}-{n}-name`) when an earlier file
+/// already took it: the same name twice would overwrite on extraction.
+fn unique_name(used: &mut std::collections::HashSet<String>, index: usize, name: String) -> String {
+    let mut candidate = name.clone();
+    let mut n = 0;
+    while !used.insert(candidate.clone()) {
+        n += 1;
+        candidate = if n == 1 {
+            format!("{index}-{name}")
+        } else {
+            format!("{index}-{n}-{name}")
+        };
+    }
+    candidate
+}
+
 async fn attachments_zip(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
@@ -824,17 +864,12 @@ async fn attachments_zip(
                     .take(200)
                     .collect();
                 let name = name.trim_start_matches('.').trim().to_owned();
-                let mut name = if name.is_empty() {
+                let name = if name.is_empty() {
                     format!("attachment-{index}")
                 } else {
                     name
                 };
-                // Same name twice would overwrite on extraction.
-                if !used.insert(name.clone()) {
-                    name = format!("{index}-{name}");
-                    used.insert(name.clone());
-                }
-                (name, p.body.as_slice())
+                (unique_name(&mut used, index, name), p.body.as_slice())
             })
             .collect();
         if files.is_empty() {
@@ -2246,34 +2281,45 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
 
     #[test]
     fn conversations_group_by_references_then_subject() {
-        let item = |id: &str, parents: &[&str], subject: &str| {
+        let item = |id: &str, parents: &[&str], subject: &str, from: &str, to: &str| {
             let (subject, is_reply) = base_subject(subject);
             ThreadHeaders {
                 id: (!id.is_empty()).then(|| id.to_owned()),
                 parents: parents.iter().map(|p| (*p).to_owned()).collect(),
                 subject,
                 is_reply,
+                from: Some(from.to_owned()),
+                people: vec![from.to_owned(), to.to_owned()],
             }
         };
+        let (me, ann, bob) = ("me@x", "ann@x", "bob@x");
         // Newest first, like the list.
         let items = [
-            item("c@x", &["a@x", "b@x"], "Re: Re: Plan"),
-            item("other@x", &[], "Lunch"),
-            item("b@x", &["a@x"], "RE: Plan"),
+            item("c@x", &["a@x", "b@x"], "Re: Re: Plan", ann, me),
+            item("other@x", &[], "Lunch", ann, me),
+            item("b@x", &["a@x"], "RE: Plan", me, ann),
             // Only In-Reply-To of the middle message: still the same thread.
-            item("d@x", &["b@x"], "Aw: Plan"),
-            item("a@x", &[], "Plan"),
-            // No reference headers: joins by subject only as a reply.
-            item("", &[], "Fwd: lunch"),
-            item("e@x", &[], "Lunch"),
+            item("d@x", &["b@x"], "Aw: Plan", ann, me),
+            item("a@x", &[], "Plan", me, ann),
+            // No reference headers: joins by subject only as a reply to a
+            // shared correspondent.
+            item("", &[], "Fwd: lunch", me, ann),
+            item("e@x", &[], "Lunch", bob, me),
+            // A stranger's same-subject reply never joins another sender's mail.
+            item("", &[], "Re: Lunch", bob, me),
         ];
-        assert_eq!(thread_groups(&items), vec![0, 1, 0, 0, 0, 1, 6]);
+        assert_eq!(thread_groups(&items, me), vec![0, 1, 0, 0, 0, 1, 6, 6]);
+        let strangers = [
+            item("", &[], "Re: Invoice", bob, me),
+            item("f@x", &[], "Invoice", ann, me),
+        ];
+        assert_eq!(thread_groups(&strangers, me), vec![0, 1]);
         assert_eq!(
             message_ids("<a@x> <b@x>\r\n <c@x>"),
             vec!["a@x", "b@x", "c@x"]
         );
         assert_eq!(base_subject("Re: FW: Hi"), ("hi".to_owned(), true));
-        assert!(thread_groups(&[]).is_empty());
+        assert!(thread_groups(&[], "me@x").is_empty());
     }
 
     #[test]
@@ -2299,6 +2345,27 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         );
         let (same, none) = inline_cid_images("<p>no images</p>", &parts);
         assert_eq!((same.as_str(), none), ("<p>no images</p>", 0));
+        // Every inserted copy is charged: a 4 MiB image referenced five times
+        // inlines twice, the rest stay `cid:` references.
+        let big = [part("big", "image/png", &vec![0; 4 * 1024 * 1024])];
+        let (out, count) = inline_cid_images(&r#"<img src="cid:big">"#.repeat(5), &big);
+        assert_eq!(count, 1);
+        assert_eq!(out.matches("data:image/png").count(), 2);
+        assert_eq!(out.matches("cid:big").count(), 3);
+    }
+
+    #[test]
+    fn zip_names_never_collide() {
+        let mut used = std::collections::HashSet::new();
+        // The third attachment is literally named like the dedup of the second.
+        let names: Vec<String> = [(0, "a.txt"), (1, "a.txt"), (2, "1-a.txt"), (3, "1-a.txt")]
+            .into_iter()
+            .map(|(index, name)| unique_name(&mut used, index, name.to_owned()))
+            .collect();
+        assert_eq!(names, ["a.txt", "1-a.txt", "2-1-a.txt", "3-1-a.txt"]);
+        let mut used: std::collections::HashSet<String> =
+            ["a.txt", "1-a.txt"].map(String::from).into();
+        assert_eq!(unique_name(&mut used, 1, "a.txt".into()), "1-2-a.txt");
     }
 
     #[test]
