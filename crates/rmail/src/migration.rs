@@ -291,34 +291,31 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0040_admin_audit.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            41,
+            "message trace client ip".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0041_message_trace_client_ip.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            42,
+            "admin roles".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0042_admin_roles.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            43,
+            "domain admins".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0043_domain_admins.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
     migrator
-}
-
-/// Reads the complete embedded migration history without migrating. This assumes
-/// a trusted schema owner: a ledger is not an attestation of all current DDL or
-/// privileges. It never fetches source values, SQL text or stored checksums.
-pub(crate) async fn validate_history(connection: &mut PgConnection) -> Result<(), ()> {
-    let migrator = migrations();
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rmail._sqlx_migrations")
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|_| ())?;
-    if count != i64::try_from(migrator.iter().count()).map_err(|_| ())? {
-        return Err(());
-    }
-    for migration in migrator.iter() {
-        let matches: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM rmail._sqlx_migrations WHERE version=$1 AND success AND checksum=$2)"
-        ).bind(migration.version).bind(migration.checksum.as_ref())
-            .fetch_one(&mut *connection).await.map_err(|_| ())?;
-        if !matches {
-            return Err(());
-        }
-    }
-    Ok(())
 }
 
 /// Explicit maintenance operation. Serving never invokes this function.
@@ -363,6 +360,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=40).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=43).collect::<Vec<_>>());
     }
 }

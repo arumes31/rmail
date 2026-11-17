@@ -7,6 +7,8 @@
 //! rmail admin enable <username>
 //! rmail admin delete <username>
 //! rmail admin totp-reset <username>   # turn two-factor sign-in off
+//! rmail admin role <username> admin|viewer
+//! rmail admin role <username> domain <domain>[,<domain>...]
 //! rmail admin list
 //! ```
 //!
@@ -26,7 +28,7 @@ use zeroize::Zeroizing;
 
 use crate::admin_session::{AdminRecord, AdminUserLookup, LookupFuture, RecordFuture};
 
-pub const USAGE: &str = "usage: rmail admin add <username> | passwd <username> | disable <username> | enable <username> | delete <username> | totp-reset <username> | list";
+pub const USAGE: &str = "usage: rmail admin add <username> | passwd <username> | role <username> admin|viewer|domain <domain>[,<domain>...] | disable <username> | enable <username> | delete <username> | totp-reset <username> | list";
 /// SHA512-CRYPT rounds for new admin hashes; also the verification cap.
 pub const HASH_ROUNDS: u32 = 100_000;
 pub const MAX_USERNAME_BYTES: usize = 64;
@@ -89,20 +91,27 @@ impl AdminUserLookup for PgAdminUsers {
     fn lookup(&self, username: &str) -> LookupFuture<'_> {
         let username = username.to_owned();
         Box::pin(async move {
-            let row: Option<(i64, String, bool)> = tokio::time::timeout(
+            type LookupRow = (i64, String, bool, String, Vec<String>);
+            let row: Option<LookupRow> = tokio::time::timeout(
                 DB_TIMEOUT,
-                sqlx::query_as("SELECT id,password_hash,disabled FROM rmail.admin_user_lookup($1)")
-                    .bind(&username)
-                    .fetch_optional(&self.pool),
+                sqlx::query_as(
+                    "SELECT id,password_hash,disabled,role,domains FROM rmail.admin_user_lookup($1)",
+                )
+                .bind(&username)
+                .fetch_optional(&self.pool),
             )
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
-            Ok(row.map(|(id, password_hash, disabled)| AdminRecord {
-                id,
-                password_hash,
-                disabled,
-            }))
+            Ok(
+                row.map(|(id, password_hash, disabled, role, domains)| AdminRecord {
+                    id,
+                    password_hash,
+                    disabled,
+                    role: crate::admin_session::Role::from_stored(&role),
+                    domains,
+                }),
+            )
         })
     }
 
@@ -189,7 +198,33 @@ pub enum AdminCommand {
     Delete(String),
     /// Clear the account's two-factor secret (lost authenticator).
     TotpReset(String),
+    /// `admin` (full rights) or `viewer` (read-only admin API).
+    Role(String, &'static str),
+    /// Domain admin: mailboxes and aliases of these domains only.
+    DomainRole(String, Vec<String>),
     List,
+}
+
+/// Parse a domain-admin domain list (`a.example,b.example`): normalized,
+/// validated, duplicate-free, 1 to 100 entries.
+pub fn parse_domains<'a>(raw: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>, String> {
+    let mut domains: Vec<String> = Vec::new();
+    for domain in raw {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if domain.is_empty() {
+            continue;
+        }
+        if !crate::admin_scope::valid_domain(&domain) {
+            return Err(format!("invalid domain: {domain}"));
+        }
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    if domains.is_empty() || domains.len() > 100 {
+        return Err("a domain admin needs 1 to 100 domains".to_owned());
+    }
+    Ok(domains)
 }
 
 /// Parse the arguments after `admin` (including the literal `admin`).
@@ -211,6 +246,11 @@ pub fn parse(args: &[OsString]) -> Result<AdminCommand, String> {
         ["admin", "enable", user] => AdminCommand::Enable(name(user)?),
         ["admin", "delete", user] => AdminCommand::Delete(name(user)?),
         ["admin", "totp-reset", user] => AdminCommand::TotpReset(name(user)?),
+        ["admin", "role", user, "admin"] => AdminCommand::Role(name(user)?, "admin"),
+        ["admin", "role", user, "viewer"] => AdminCommand::Role(name(user)?, "viewer"),
+        ["admin", "role", user, "domain", domains] => {
+            AdminCommand::DomainRole(name(user)?, parse_domains(domains.split(','))?)
+        }
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -245,20 +285,34 @@ pub async fn run(args: &[OsString]) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     let changed = match &command {
         AdminCommand::List => {
-            let rows: Vec<(String, bool, String, Option<String>)> = sqlx::query_as(
-                "SELECT username,disabled,
+            type ListRow = (String, String, bool, String, Option<String>, String);
+            let rows: Vec<ListRow> = sqlx::query_as(
+                "SELECT username,role,disabled,
                     to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
-                    to_char(last_login_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+                    to_char(last_login_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                    array_to_string(domains,',')
                  FROM rmail.admin_users ORDER BY username",
             )
             .fetch_all(&mut db)
             .await
             .map_err(failed)?;
-            writeln!(out, "username\tdisabled\tcreated\tlast_login").map_err(|_| "write failed")?;
-            for (username, disabled, created, last_login) in rows {
+            writeln!(
+                out,
+                "username\trole\tdisabled\tcreated\tlast_login\tdomains"
+            )
+            .map_err(|_| "write failed")?;
+            for (username, role, disabled, created, last_login, domains) in rows {
                 let last_login = last_login.unwrap_or_else(|| "-".to_owned());
-                writeln!(out, "{username}\t{disabled}\t{created}\t{last_login}")
-                    .map_err(|_| "write failed")?;
+                let domains = if domains.is_empty() {
+                    "-".to_owned()
+                } else {
+                    domains
+                };
+                writeln!(
+                    out,
+                    "{username}\t{role}\t{disabled}\t{created}\t{last_login}\t{domains}"
+                )
+                .map_err(|_| "write failed")?;
             }
             return Ok(());
         }
@@ -303,6 +357,28 @@ pub async fn run(args: &[OsString]) -> Result<(), String> {
         AdminCommand::TotpReset(user) => {
             update(&mut db, "UPDATE rmail.admin_users SET totp_secret=NULL,totp_last_step=NULL,updated_at=clock_timestamp() WHERE username=$1", user, None).await?;
             writeln!(out, "turned two-factor sign-in off for admin user {user}")
+        }
+        AdminCommand::Role(user, role) => {
+            update(&mut db, "UPDATE rmail.admin_users SET role=$2,domains='{}',updated_at=clock_timestamp() WHERE username=$1", user, Some(role)).await?;
+            writeln!(out, "admin user {user} is now {role}")
+        }
+        AdminCommand::DomainRole(user, domains) => {
+            let updated = sqlx::query(
+                "UPDATE rmail.admin_users SET role='domain',domains=$2,updated_at=clock_timestamp() WHERE username=$1",
+            )
+            .bind(user)
+            .bind(domains)
+            .execute(&mut db)
+            .await
+            .map_err(failed)?;
+            if updated.rows_affected() == 0 {
+                return Err(format!("no admin user {user}"));
+            }
+            writeln!(
+                out,
+                "admin user {user} is now domain admin of {}",
+                domains.join(", ")
+            )
         }
     };
     changed.map_err(|_| "write failed".to_owned())
@@ -371,7 +447,7 @@ fn stty(mode: &str) -> bool {
 ///
 /// ```text
 /// GET    /api/v1/admin/admins
-/// POST   /api/v1/admin/admins              {"username","password"?,"disabled"?}
+/// POST   /api/v1/admin/admins              {"username","password"?,"disabled"?,"role"?}
 /// DELETE /api/v1/admin/admins/{username}
 /// ```
 pub struct AdminAccountsState {
@@ -437,8 +513,8 @@ impl AdminAccountsState {
 
 type Web = axum::response::Response;
 const SESSION_REQUIRED: &str = "sign in as an admin; API tokens cannot manage admins or tokens";
-/// username, disabled, created, last sign-in.
-type AdminRow = (String, bool, String, Option<String>);
+/// username, disabled, created, last sign-in, role, domains.
+type AdminRow = (String, bool, String, Option<String>, String, Vec<String>);
 
 fn web_reply(status: axum::http::StatusCode, message: &str) -> Web {
     use axum::response::IntoResponse;
@@ -471,7 +547,8 @@ async fn list_admins(
     let rows: Result<Vec<AdminRow>, _> = sqlx::query_as(
         "SELECT username, disabled,
             to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
-            to_char(last_login_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+            to_char(last_login_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+            role, domains
          FROM rmail.admin_users_list()",
     )
     .fetch_all(&state.pool)
@@ -480,12 +557,14 @@ async fn list_admins(
         Ok(rows) => {
             let admins: Vec<serde_json::Value> = rows
                 .into_iter()
-                .map(|(username, disabled, created, last_login)| {
+                .map(|(username, disabled, created, last_login, role, domains)| {
                     serde_json::json!({
                         "username": username,
                         "disabled": disabled,
                         "created_at": created,
                         "last_login_at": last_login,
+                        "role": role,
+                        "domains": domains,
                     })
                 })
                 .collect();
@@ -500,6 +579,11 @@ struct SaveAdmin {
     username: String,
     password: Option<String>,
     disabled: Option<bool>,
+    /// `admin` (full rights), `viewer` (read-only) or `domain` (needs `domains`).
+    role: Option<String>,
+    /// The domains a `domain` admin manages.
+    #[serde(default)]
+    domains: Option<Vec<String>>,
 }
 
 async fn save_admin(
@@ -512,12 +596,37 @@ async fn save_admin(
     if !state.authorizer.authorize(&headers) {
         return web_reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if state.session_admin(&headers).is_none() {
+    let Some(signed_in) = state.session_admin(&headers) else {
         return web_reply(StatusCode::FORBIDDEN, SESSION_REQUIRED);
-    }
+    };
     let Some(username) = normalize_username(&request.username) else {
         return web_reply(StatusCode::BAD_REQUEST, "invalid admin username");
     };
+    let mut domains: Vec<String> = Vec::new();
+    if let Some(role) = request.role.as_deref() {
+        match role {
+            "admin" | "viewer" if request.domains.as_ref().is_none_or(Vec::is_empty) => {}
+            "domain" => {
+                let raw = request.domains.as_deref().unwrap_or_default();
+                match parse_domains(raw.iter().map(String::as_str)) {
+                    Ok(parsed) => domains = parsed,
+                    Err(problem) => return web_reply(StatusCode::BAD_REQUEST, &problem),
+                }
+            }
+            _ => {
+                return web_reply(
+                    StatusCode::BAD_REQUEST,
+                    "role must be admin, viewer or domain (with domains)",
+                );
+            }
+        }
+        // Nobody locks themselves out by demoting their own account.
+        if signed_in == username {
+            return web_reply(StatusCode::BAD_REQUEST, "you cannot change your own role");
+        }
+    } else if request.domains.is_some() {
+        return web_reply(StatusCode::BAD_REQUEST, "domains need role domain");
+    }
     let password_changed = request.password.is_some();
     let hash = match request.password.map(|p| Zeroizing::new(p.into_bytes())) {
         Some(password) => {
@@ -531,13 +640,28 @@ async fn save_admin(
         }
         None => None,
     };
-    match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_users_upsert($1,$2,$3)")
-        .bind(&username)
-        .bind(hash)
-        .bind(request.disabled)
-        .fetch_one(&state.pool)
-        .await
-    {
+    // One transaction: a new account never exists with a broader role than asked.
+    let saved = async {
+        let mut tx = state.pool.begin().await?;
+        let created = sqlx::query_scalar::<_, bool>("SELECT rmail.admin_users_upsert($1,$2,$3)")
+            .bind(&username)
+            .bind(hash)
+            .bind(request.disabled)
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Some(role) = request.role.as_deref() {
+            sqlx::query("SELECT rmail.admin_users_set_role($1,$2,$3)")
+                .bind(&username)
+                .bind(role)
+                .bind(&domains)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok::<bool, sqlx::Error>(created)
+    }
+    .await;
+    match saved {
         Ok(created) => {
             state.reload_tokens().await;
             crate::admin_audit::record_global(
@@ -545,7 +669,7 @@ async fn save_admin(
                 None,
                 if created { "admin.create" } else { "admin.update" },
                 &username,
-                serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed }),
+                serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed, "role": request.role, "domains": domains }),
             )
             .await;
             (
@@ -1060,6 +1184,40 @@ mod tests {
         assert!(parse(&args(&["admin", "totp-reset"])).is_err());
         assert!(parse(&args(&["admin", "add", "root@example.test"])).is_err());
         assert!(parse(&args(&["admin", "add", "root", "password"])).is_err());
+        assert_eq!(
+            parse(&args(&["admin", "role", "Root", "viewer"])),
+            Ok(AdminCommand::Role("root".into(), "viewer"))
+        );
+        assert!(parse(&args(&["admin", "role", "root", "owner"])).is_err());
+        assert_eq!(
+            parse(&args(&[
+                "admin",
+                "role",
+                "Ops",
+                "domain",
+                "Example.TEST.,b.example,example.test"
+            ])),
+            Ok(AdminCommand::DomainRole(
+                "ops".into(),
+                vec!["example.test".into(), "b.example".into()]
+            ))
+        );
+        for bad in [
+            "",
+            ",",
+            "nodot",
+            "a_b.example",
+            "bad,dom ain.example",
+            "-x.example",
+        ] {
+            assert!(
+                parse(&args(&["admin", "role", "ops", "domain", bad])).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(parse(&args(&["admin", "role", "ops", "domain"])).is_err());
+        let many: Vec<String> = (0..101).map(|n| format!("d{n}.example")).collect();
+        assert!(parse_domains(many.iter().map(String::as_str)).is_err());
         assert!(parse(&args(&["admin"])).is_err());
     }
 }

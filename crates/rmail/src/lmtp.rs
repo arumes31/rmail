@@ -72,6 +72,9 @@ pub struct Config {
     pub starttls: bool,
     /// SMTP only: AUTH is offered and accepted only over TLS.
     pub auth_requires_tls: bool,
+    /// Leave the client's HELO name and IP out of `Received` for
+    /// authenticated senders (their home or mobile address).
+    pub hide_authenticated_client: bool,
 }
 
 impl Config {
@@ -82,6 +85,7 @@ impl Config {
             smtp: false,
             starttls: false,
             auth_requires_tls: true,
+            hide_authenticated_client: false,
         }
     }
 
@@ -975,6 +979,13 @@ where
             (true, false) => "ESMTPS",
             (false, false) => "ESMTP",
         };
+        if self.authenticated && self.config.hide_authenticated_client {
+            return format!(
+                "Received: by {} (rmail) with {with};\r\n\t{}\r\n",
+                self.config.hostname,
+                crate::queue_dsn::rfc5322_date(now)
+            );
+        }
         format!(
             "Received: from {} ([{peer}])\r\n\tby {} (rmail) with {with};\r\n\t{}\r\n",
             sanitize_reply_text(&self.helo),

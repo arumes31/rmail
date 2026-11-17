@@ -53,7 +53,9 @@ All base images are pinned by digest.
 - **Listeners** are enabled per environment variable (`SMTP_BIND`,
   `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`, `POP3_BIND`,
   `POP3S_BIND`, `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
-  and checked for address collisions at start-up.
+  and checked for address collisions at start-up. For authenticated senders the
+  `Received` header leaves out the client's name and IP
+  (`SUBMISSION_HIDE_CLIENT_IP=false` keeps them).
 - **HTTP** serves webmail (`/web/`), the admin center and its API (`/adm/`,
   `/api/`), CalDAV/CardDAV (`/dav/`, `/.well-known/caldav|carddav`),
   ActiveSync (`/Microsoft-Server-ActiveSync`) and autodiscover/autoconfig.
@@ -121,7 +123,14 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env run --rm -T 
 ```
 
 Then sign in at `https://mail.example.com/adm/`. Other subcommands:
-`passwd`, `disable`, `enable`, `delete`, `totp-reset` and `list`.
+`passwd`, `role <username> admin|viewer`,
+`role <username> domain <domain>[,<domain>...]`, `disable`, `enable`, `delete`,
+`totp-reset` and `list`. A **viewer** can open every admin page but change
+nothing. A **domain admin** manages only the mailboxes, aliases, mailbox quotas,
+quarantine and message trace of its domains; every other admin route (settings,
+admins, API tokens, DKIM, queue, new domains, ...) refuses it. The admin center
+can set roles too; changing a role or domain list ends that account's open
+sessions.
 
 ### Import from an existing server
 
@@ -151,7 +160,6 @@ mailbox directory.
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
 | `rmail backup create\|restore ...` | File backup and restore of the data directory |
-| `rmail reap-payloads` | Bounded cleanup of unreferenced queue payloads |
 | `rmail --version` | Print the version |
 
 ## Project structure
@@ -197,14 +205,21 @@ dependency/            Dependency inventory and CVE audit
   rules, or a hand-written Sieve script).
 - **Web admin**: admin center at `/adm/` for domains, mailboxes,
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP for
-  admins and API tokens.
+  admins and API tokens. Its settings pages show the running configuration
+  (secret-free) with the environment variable behind each value; the karma
+  defer threshold and per-address karma entries can be changed live. The
+  dashboard shows top senders, recipients and client IPs (24 h / 7 days) and a
+  live event stream; a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
+  "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
+  days) without removing the mailbox.
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
   autodiscover and autoconfig for mail clients.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
-  API, syslog, log retention, heartbeat pings, message trace, login audit,
-  backup/restore and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
+  API, syslog, log retention, heartbeat pings, message trace (subjects can be
+  left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
+  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
 
 ## Development workflow
 

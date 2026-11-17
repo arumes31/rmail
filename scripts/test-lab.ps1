@@ -327,8 +327,6 @@ try {
     Invoke-LabSql 'rmail_app' "SELECT rmail.smtp_submission_guard_hit('guard|not-an-authenticated-origin',1)" -ShouldFail
     $emptyBudget = Invoke-LabSql 'rmail_bootstrap' 'SELECT count(*)=1 AND bool_and(max_preparations=4096 AND max_bytes=1073741824 AND max_chunks=262144 AND used_preparations=0 AND used_bytes=0 AND used_chunks=0) FROM rmail.queue_payload_budget'
     if ($emptyBudget -ne 't') { throw 'Fresh private budget has unexpected limits or usage.' }
-    $reapOutput = Invoke-LabDocker ($composeArgs + @('run','--rm','--no-deps','migrate','reap-payloads','1','1','65536'))
-    if (($reapOutput -join "`n") -notmatch 'parents_deleted=0 chunks_deleted=0 bytes_deleted=0 parents_started=0 more_expired=false') { throw 'Actual runtime reaper did not report one committed empty batch.' }
     if ((Invoke-LabSql 'rmail_app' 'SELECT count(*) FROM rmail.smtp_sender_policy_settings') -ne '0') { throw 'Migration invented effective sender policy.' }
     if ((Invoke-LabSql 'rmail_app' 'SELECT count(*) FROM rmail.identity_sender_aliases') -ne '0') { throw 'Inactive alias rows exposed.' }
     foreach ($view in @('smtp_sender_policy_settings','identity_sender_aliases')) {

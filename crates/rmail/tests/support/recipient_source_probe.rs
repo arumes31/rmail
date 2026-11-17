@@ -4,7 +4,7 @@ use rmail::{
     envelope_address::{EnvelopeProfile, parse_envelope},
     smtp_auth::{
         RecipientError, RecipientLimits, RecipientRejection, RecipientResolution,
-        RecipientTargetKind, SmtpAuthPolicy, SmtpAuthenticator,
+        RecipientTargetKind, SmtpAuthenticator,
     },
 };
 use serde_json::Value;
@@ -509,7 +509,7 @@ pub async fn run(owner: &mut PgConnection) {
     let (import, generation) = prepare(owner).await;
     let auth = SmtpAuthenticator::new(
         &std::env::var("RMAIL_TEST_APP_URL").expect("isolated Source PG URL"),
-        SmtpAuthPolicy::default(),
+        crate::test_policy(),
     )
     .expect("reference PG authenticator");
     let grant = auth

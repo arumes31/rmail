@@ -1,9 +1,7 @@
 //! Current account context must be read in the same snapshot as its grant check.
 //! All writes affect only the disposable synthetic fixture. App reads require
 //! committed changes; private snapshots restore legacy data with fresh tokens.
-use rmail::smtp_auth::{
-    SenderContext, SmtpAuthError, SmtpAuthGrant, SmtpAuthPolicy, SmtpAuthenticator,
-};
+use rmail::smtp_auth::{SenderContext, SmtpAuthError, SmtpAuthGrant, SmtpAuthenticator};
 use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 
 const ADDRESS: &str = "a@example.invalid";
@@ -102,8 +100,8 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
         .expect("synthetic sender main password");
     sqlx::query("UPDATE rmail.identity_webauthn SET box_address='a@example.invalid',session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=11").bind(SESSION_HASH).execute(&mut *owner).await.expect("synthetic sender session password");
     let url = std::env::var("RMAIL_TEST_APP_URL").expect("isolated sender app URL");
-    let auth = SmtpAuthenticator::new(&url, SmtpAuthPolicy::default())
-        .expect("synthetic sender authenticator");
+    let auth =
+        SmtpAuthenticator::new(&url, crate::test_policy()).expect("synthetic sender authenticator");
     let main = grant(&auth, MAIN_PASSWORD).await;
     let initial = context(&auth, &main).await;
     assert_eq!(
@@ -160,7 +158,7 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
         "oversized policy field must fail closed"
     );
     execute(owner, "UPDATE rmail.identity_users SET domain_name=(SELECT domain_name FROM rmail.sender_probe_user) WHERE address='a@example.invalid'").await;
-    let independent = SmtpAuthenticator::new(&url, SmtpAuthPolicy::default())
+    let independent = SmtpAuthenticator::new(&url, crate::test_policy())
         .expect("independent sender authenticator");
     absent(&independent, &main).await;
     let cloned = auth.clone();

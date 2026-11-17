@@ -25,7 +25,7 @@ use crate::monitoring_snapshot::{MonitoringSnapshot, SnapshotError, SnapshotLimi
 use crate::queue_spool::{QueuePolicy, QueueSpool};
 use crate::stats::{Counter, DailyStats};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Thresholds {
     pub max_active: u64,
     pub max_oldest_age_seconds: u64,
@@ -171,9 +171,15 @@ pub struct ThresholdsWebState {
     daily: Arc<DailyStats>,
     policy: QueuePolicy,
     limits: SnapshotLimits,
-    thresholds: Thresholds,
+    thresholds: std::sync::RwLock<Thresholds>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    /// `rmail.server_settings` (key `monitoring_thresholds`); `None` keeps
+    /// changes in memory only.
+    store: Option<sqlx::PgPool>,
 }
+
+/// Settings key of the operator's thresholds.
+const SETTINGS_KEY: &str = "monitoring_thresholds";
 
 impl ThresholdsWebState {
     pub fn new(
@@ -193,23 +199,115 @@ impl ThresholdsWebState {
             daily,
             policy,
             limits,
-            thresholds,
+            thresholds: std::sync::RwLock::new(thresholds),
             authorizer,
+            store: None,
         })
+    }
+
+    /// Keep the operator's thresholds in `rmail.server_settings`.
+    pub fn with_store(mut self, pool: sqlx::PgPool) -> Self {
+        self.store = Some(pool);
+        self
+    }
+
+    /// Replace the defaults with the stored thresholds, when valid.
+    pub async fn load(&self) {
+        let Some(pool) = &self.store else {
+            return;
+        };
+        let value: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
+                .bind(SETTINGS_KEY)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+        if let Some(stored) = value.and_then(|v| serde_json::from_value::<Thresholds>(v).ok())
+            && stored.validate().is_ok()
+            && let Ok(mut current) = self.thresholds.write()
+        {
+            *current = stored;
+        }
     }
 
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
-            .route("/api/v1/admin/status/thresholds", get(status))
+            .route("/api/v1/admin/status/thresholds", get(status).put(update))
             .with_state(self)
+    }
+
+    fn current(&self) -> Thresholds {
+        self.thresholds
+            .read()
+            .map_or_else(|e| *e.into_inner(), |t| *t)
     }
 
     fn report(&self, now: u64) -> Result<Report, ThresholdError> {
         let snapshot: MonitoringSnapshot =
             snapshot(&self.spool, &self.daily, self.policy, now, self.limits)
                 .map_err(|_: SnapshotError| ThresholdError::Snapshot)?;
-        evaluate(&snapshot, self.thresholds)
+        evaluate(&snapshot, self.current())
     }
+}
+
+/// `PUT /api/v1/admin/status/thresholds`: replace the thresholds.
+async fn update(
+    State(state): State<Arc<ThresholdsWebState>>,
+    headers: HeaderMap,
+    body: Result<Json<Thresholds>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let Ok(Json(thresholds)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid thresholds"})),
+        )
+            .into_response();
+    };
+    if thresholds.validate().is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid thresholds"})),
+        )
+            .into_response();
+    }
+    if let Some(pool) = &state.store {
+        let saved = sqlx::query(
+            "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
+                revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(SETTINGS_KEY)
+        .bind(json!(thresholds))
+        .execute(pool)
+        .await;
+        if saved.is_err() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "could not save thresholds"})),
+            )
+                .into_response();
+        }
+    }
+    if let Ok(mut current) = state.thresholds.write() {
+        *current = thresholds;
+    }
+    crate::admin_audit::record_global(
+        &headers,
+        None,
+        "monitoring.thresholds",
+        SETTINGS_KEY,
+        json!(thresholds),
+    )
+    .await;
+    Json(json!({ "thresholds": thresholds })).into_response()
 }
 
 async fn status(State(state): State<Arc<ThresholdsWebState>>, headers: HeaderMap) -> Response {
@@ -220,6 +318,7 @@ async fn status(State(state): State<Arc<ThresholdsWebState>>, headers: HeaderMap
         )
             .into_response();
     }
+    let thresholds = state.current();
     match state.report(unix_seconds()) {
         Ok(report) => Json(json!({
             "healthy": report.healthy,
@@ -230,12 +329,12 @@ async fn status(State(state): State<Arc<ThresholdsWebState>>, headers: HeaderMap
                 "limit": breach.limit,
             })).collect::<Vec<_>>(),
             "thresholds": {
-                "max_active": state.thresholds.max_active,
-                "max_oldest_age_seconds": state.thresholds.max_oldest_age_seconds,
-                "max_failed": state.thresholds.max_failed,
-                "max_deferred": state.thresholds.max_deferred,
-                "max_skipped": state.thresholds.max_skipped,
-                "max_rejected_today": state.thresholds.max_rejected_today,
+                "max_active": thresholds.max_active,
+                "max_oldest_age_seconds": thresholds.max_oldest_age_seconds,
+                "max_failed": thresholds.max_failed,
+                "max_deferred": thresholds.max_deferred,
+                "max_skipped": thresholds.max_skipped,
+                "max_rejected_today": thresholds.max_rejected_today,
             },
         }))
         .into_response(),
@@ -429,5 +528,55 @@ mod tests {
         assert_eq!(value["incomplete"], false);
         assert_eq!(value["breaches"].as_array().unwrap().len(), 0);
         assert_eq!(value["thresholds"]["max_active"], 1_000);
+    }
+
+    #[tokio::test]
+    async fn operators_can_change_the_thresholds() {
+        use crate::admin_auth::StaticToken;
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            ThresholdsWebState::new(
+                QueueSpool::create(directory.path().join("queue")).unwrap(),
+                Arc::new(DailyStats::new(2).unwrap()),
+                QueuePolicy::default(),
+                SnapshotLimits::default(),
+                Thresholds::default(),
+                Arc::new(StaticToken::new("rmail-admin-token-0123456789").unwrap()),
+            )
+            .unwrap(),
+        );
+        let router = state.clone().router();
+        let put = |body: serde_json::Value| {
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/admin/status/thresholds")
+                .header(header::AUTHORIZATION, "Bearer rmail-admin-token-0123456789")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let changed = Thresholds {
+            max_active: 50,
+            ..Thresholds::default()
+        };
+        let response = router.clone().oneshot(put(json!(changed))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.current().max_active, 50);
+
+        let too_big = json!(Thresholds {
+            max_active: 2_000_000,
+            ..Thresholds::default()
+        });
+        let response = router.oneshot(put(too_big)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state.current().max_active,
+            50,
+            "an invalid update changes nothing"
+        );
     }
 }
