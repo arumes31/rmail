@@ -450,6 +450,49 @@ fn shown(ics: &str, key: &str) -> String {
         .unwrap_or_default()
 }
 
+/// DTSTART for people: `2026-11-19 10:00 UTC`, `2026-11-19 10:00 (Europe/Vienna)`
+/// or `2026-11-19` for a whole day; anything else as written.
+fn when(ics: &str) -> String {
+    let Some((_, params, value)) = crate::pim::lines(ics)
+        .into_iter()
+        .find(|(name, _, _)| name == "DTSTART")
+    else {
+        return String::new();
+    };
+    let value: String = value.chars().filter(|c| !c.is_control()).collect();
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if value.len() < 8 || !value.is_char_boundary(8) || !digits(&value[..8]) {
+        return value;
+    }
+    let (date, rest) = value.split_at(8);
+    let day = format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..8]);
+    let Some(time) = rest.strip_prefix('T') else {
+        return if rest.is_empty() { day } else { value.clone() };
+    };
+    let (clock, utc) = match time.strip_suffix('Z') {
+        Some(clock) => (clock, true),
+        None => (time, false),
+    };
+    if clock.len() != 6 || !digits(clock) {
+        return value.clone();
+    }
+    let zone: Option<String> = params
+        .split(';')
+        .find_map(|p| p.strip_prefix("TZID="))
+        .map(|z| {
+            z.trim_matches('"')
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect()
+        });
+    let suffix = match (utc, zone) {
+        (true, _) => " UTC".to_owned(),
+        (false, Some(zone)) if !zone.is_empty() => format!(" ({zone})"),
+        _ => String::new(),
+    };
+    format!("{day} {}:{}{suffix}", &clock[..2], &clock[2..4])
+}
+
 /// The iMIP mail (RFC 6047): text and `text/calendar; method=...` as
 /// alternatives, plus the same calendar as an `.ics` attachment.
 pub fn compose(from: &str, to: &[String], method: Method, ics: &str, now: u64) -> Vec<u8> {
@@ -481,8 +524,7 @@ pub fn compose(from: &str, to: &[String], method: Method, ics: &str, now: u64) -
         }
     };
     let mut text = text;
-    for (label, key) in [("When", "DTSTART"), ("Where", "LOCATION")] {
-        let value = shown(ics, key);
+    for (label, value) in [("When", when(ics)), ("Where", shown(ics, "LOCATION"))] {
         if !value.is_empty() {
             text.push_str(&format!("{label}: {value}\r\n"));
         }
@@ -917,6 +959,23 @@ pub fn is_invite(part: &crate::mime::Part) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invitation_times_are_readable() {
+        let at = |line: &str| {
+            when(&format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n{line}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            ))
+        };
+        assert_eq!(at("DTSTART:20261119T100000Z"), "2026-11-19 10:00 UTC");
+        assert_eq!(
+            at("DTSTART;TZID=Europe/Vienna:20261119T100000"),
+            "2026-11-19 10:00 (Europe/Vienna)"
+        );
+        assert_eq!(at("DTSTART;VALUE=DATE:20261119"), "2026-11-19");
+        assert_eq!(at("DTSTART:20261119T100000"), "2026-11-19 10:00");
+        assert_eq!(at("DTSTART:soon"), "soon");
+    }
 
     const NOW: u64 = 1_800_000_000; // 2027-01-15
 
