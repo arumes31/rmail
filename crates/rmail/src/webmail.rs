@@ -412,9 +412,10 @@ fn base_subject(subject: &str) -> (String, bool) {
 /// first) message of its conversation: linked by Message-ID, In-Reply-To and
 /// References; replies without those headers join the newest same-subject
 /// message they share a correspondent with (their sender is among its
-/// addresses or the other way round; the mailbox `owner` is in every message
-/// and does not count), so strangers' mail never merges.
-fn thread_groups(items: &[ThreadHeaders], owner: &str) -> Vec<usize> {
+/// addresses or the other way round; the mailbox `owner` addresses (own
+/// address and send-as identities, lowercase) are in every message and do not
+/// count), so strangers' mail never merges.
+fn thread_groups(items: &[ThreadHeaders], owner: &[String]) -> Vec<usize> {
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];
@@ -441,7 +442,7 @@ fn thread_groups(items: &[ThreadHeaders], owner: &str) -> Vec<usize> {
     let knows = |a: &ThreadHeaders, b: &ThreadHeaders| {
         a.from
             .as_ref()
-            .is_some_and(|from| from != owner && b.people.contains(from))
+            .is_some_and(|from| !owner.contains(from) && b.people.contains(from))
     };
     for (i, item) in items.iter().enumerate() {
         if !item.is_reply || !item.parents.is_empty() || item.subject.is_empty() {
@@ -510,11 +511,12 @@ async fn messages(
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, MAX_PAGE);
-    let owner = state
-        .users
-        .signed_in(&headers)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let address = state.users.signed_in(&headers).unwrap_or_default();
+    let mut owner = match &state.pool {
+        Some(pool) => identity_list(pool, &address).await,
+        None => vec![address],
+    };
+    owner.iter_mut().for_each(|a| a.make_ascii_lowercase());
     blocking(move || {
         let snapshot = mailbox
             .snapshot(&folder)
@@ -2308,18 +2310,29 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             // A stranger's same-subject reply never joins another sender's mail.
             item("", &[], "Re: Lunch", bob, me),
         ];
-        assert_eq!(thread_groups(&items, me), vec![0, 1, 0, 0, 0, 1, 6, 6]);
+        let owner = [me.to_owned()];
+        assert_eq!(thread_groups(&items, &owner), vec![0, 1, 0, 0, 0, 1, 6, 6]);
         let strangers = [
             item("", &[], "Re: Invoice", bob, me),
             item("f@x", &[], "Invoice", ann, me),
         ];
-        assert_eq!(thread_groups(&strangers, me), vec![0, 1]);
+        assert_eq!(thread_groups(&strangers, &owner), vec![0, 1]);
+        // Mail sent from a send-as identity is the owner too: it does not
+        // link unrelated same-subject mail from different people.
+        let alias = "team@x";
+        let via_alias = [
+            item("", &[], "Re: Report", alias, ann),
+            item("g@x", &[], "Report", bob, alias),
+        ];
+        assert_eq!(thread_groups(&via_alias, &owner), vec![0, 0]);
+        let owner = [me.to_owned(), alias.to_owned()];
+        assert_eq!(thread_groups(&via_alias, &owner), vec![0, 1]);
         assert_eq!(
             message_ids("<a@x> <b@x>\r\n <c@x>"),
             vec!["a@x", "b@x", "c@x"]
         );
         assert_eq!(base_subject("Re: FW: Hi"), ("hi".to_owned(), true));
-        assert!(thread_groups(&[], "me@x").is_empty());
+        assert!(thread_groups(&[], &owner).is_empty());
     }
 
     #[test]
