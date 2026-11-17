@@ -1,5 +1,5 @@
 //! Actual disposable PostgreSQL recipient schema contract; not a relay grant.
-use rmail::smtp_auth::{SmtpAuthPolicy, SmtpAuthenticator};
+use rmail::smtp_auth::SmtpAuthenticator;
 use sqlx::PgConnection;
 
 // Dynamic SQL below contains only test-owned identifiers/assignments. Neither
@@ -377,7 +377,7 @@ async fn auth_survives_routing_change(owner: &mut PgConnection) {
     execute(owner, "COMMIT").await;
     let auth = SmtpAuthenticator::new(
         &std::env::var("RMAIL_TEST_APP_URL").expect("isolated recipient URL"),
-        SmtpAuthPolicy::default(),
+        crate::test_policy(),
     )
     .expect("recipient auth backend");
     let grant = auth

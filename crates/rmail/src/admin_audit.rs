@@ -29,13 +29,14 @@ pub fn init(pool: PgPool, sessions: Arc<crate::admin_session::SessionStore>) {
     let _ = GLOBAL.set((pool, sessions));
 }
 
-/// Who made the request: `admin:<username>` for an admin session, otherwise a
-/// short fingerprint of the bearer token (API tokens), never the token itself.
+/// Who made the request: `<role>:<username>` for an account session
+/// (`admin:ops`, `domain:ops`), otherwise a short fingerprint of the bearer
+/// token (API tokens), never the token itself.
 pub fn actor(headers: &HeaderMap) -> String {
-    if let Some(name) = GLOBAL.get().and_then(|(_, sessions)| {
-        sessions.session_admin(headers, crate::failure_throttle::now_ms())
+    if let Some((name, role)) = GLOBAL.get().and_then(|(_, sessions)| {
+        sessions.session_account(headers, crate::failure_throttle::now_ms())
     }) {
-        return format!("admin:{name}");
+        return format!("{}:{name}", role.as_str());
     }
     token_actor(headers)
 }

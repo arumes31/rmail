@@ -5,7 +5,19 @@
   // API; the bearer token lives only in this closure (never in web storage).
   const API = "/api/v1/admin";
 
-  const session = { token: "", role: "", label: "" };
+  const session = { token: "", role: "", label: "", domains: [] };
+
+  // Pages a domain admin can use; the server refuses everything else anyway.
+  const DOMAIN_PAGES = new Set([
+    "recipients/mailboxes",
+    "recipients/groups",
+    "mailflow/accepteddomains",
+    "mailflow/messagetrace",
+    "mailflow/deliveryreports",
+    "protection/quarantine",
+    "reporting/mailboxusage",
+  ]);
+  const domainSession = () => session.role === "domain";
 
   const state = {
     route: "dashboard",
@@ -152,6 +164,20 @@
 
   // ---- Navigation ----------------------------------------------------------
 
+  // Settings pages: [section key in GET /settings, label, description].
+  const SETTINGS_PAGES = [
+    ["server", "server", "Host name and listeners."],
+    ["dnsbl", "DNSBL", "DNS block lists checked for every inbound SMTP client."],
+    ["srs", "SRS", "Sender rewriting, so forwarded mail still passes SPF at the receiver."],
+    ["strictfrom", "sender ownership", "Which sender addresses a signed-in user may use."],
+    ["cleaning", "cleaning", "How long logs, traces and removed mail are kept."],
+    ["limits", "size limits", "Message and mailbox size limits."],
+    ["privacy", "privacy", "What the message trace records."],
+    ["badconnections", "bad connections", "Early talkers and the per-address karma score. Addresses at or below the defer threshold get 421 at connect until their score recovers or you clear it."],
+    ["sieve", "Sieve", "Limits for users' mail filter scripts."],
+    ["performance", "performance", "Delivery concurrency and timeouts."],
+  ];
+
   // `load` marks pages wired to a real endpoint; everything else shows the
   // "not available yet" panel.
   const NAV = [
@@ -186,7 +212,11 @@
     },
     {
       id: "servers", label: "servers", icon: "Server",
-      children: [["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/logs", "logs"], ["servers/dns", "DNS health"]],
+      children: [["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/logs", "logs"], ["servers/dns", "DNS health"], ["servers/diagnostics", "DNS lookup"]],
+    },
+    {
+      id: "settings", label: "settings", icon: "Settings",
+      children: SETTINGS_PAGES.map(([key, label]) => [`settings/${key}`, label]),
     },
   ];
 
@@ -227,7 +257,11 @@
     "servers/logs": { title: "logs", description: "Recent server log lines (sign-ins, delivery, errors). Kept in memory; docker logs and SYSLOG_TARGET keep the full history.", load: loadLogs },
     "servers/backup": { title: "backup", description: "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. The PostgreSQL database is not included; dump it with pg_dump. Restore with: rmail backup restore <backup> <new data dir>, services stopped.", load: loadBackups },
     "servers/redis": { title: "Redis", description: "Flush cached Redis data.", load: loadRedis },
+    "servers/diagnostics": { title: "DNS lookup", description: "MX, A/AAAA, SPF and DMARC of a domain, or the reverse DNS (PTR) of an IP address, as this server's resolver sees them.", load: loadDiagnostics },
   };
+  for (const [key, label, description] of SETTINGS_PAGES) {
+    PAGES[`settings/${key}`] = { title: label, description, load: (main) => loadSettings(main, key) };
+  }
 
   function routeFromHash() {
     return window.location.hash.replace(/^#\/?/, "").trim() || "dashboard";
@@ -238,9 +272,16 @@
     else window.location.hash = `#/${route}`;
   }
 
+  // The navigation this session may use (domain admins: their pages only).
+  function visibleNav() {
+    if (!domainSession()) return NAV;
+    return NAV.map((item) => ({ ...item, children: (item.children || []).filter(([page]) => DOMAIN_PAGES.has(page)) })).filter((item) => item.children.length);
+  }
+
   function primaryForRoute(route) {
     const first = route.split("/")[0];
-    return NAV.find((item) => item.id === first) || NAV[0];
+    const nav = visibleNav();
+    return nav.find((item) => item.id === first) || nav[0];
   }
 
   function pageTitle(route) {
@@ -255,7 +296,7 @@
     const primary = primaryForRoute(state.route);
     const nav = el("adm-prinav");
     nav.textContent = "";
-    for (const item of NAV) {
+    for (const item of visibleNav()) {
       const control = button("", "adm-prinav__item", () => {
         state.search = "";
         navigate(item.page || item.children[0][0]);
@@ -553,6 +594,182 @@
       grid.appendChild(card);
     }
     main.appendChild(grid);
+    main.appendChild(topPanel());
+    main.appendChild(livePanel());
+  }
+
+  // Top senders, recipients and client addresses from the message trace.
+  function topPanel() {
+    const box = section("top senders, recipients and clients");
+    const bar = node("div", "adm-toolbar");
+    const host = node("div", "adm-toplists");
+    const show = async (hours, control) => {
+      for (const other of bar.querySelectorAll("button")) other.classList.toggle("is-primary", other === control);
+      let data;
+      try {
+        data = await api(`/trace/top?hours=${hours}`);
+      } catch (error) {
+        if (error.status === 401) return handleError(error);
+        host.replaceChildren(node("div", "adm-listempty", error.notConfigured ? "Message trace is not available." : error.message));
+        return;
+      }
+      host.textContent = "";
+      for (const [key, label] of [["senders", "Sender"], ["recipients", "Recipient"], ["clients", "Client IP"]]) {
+        const rows = data[key] || [];
+        const column = node("div", "adm-toplist");
+        column.appendChild(buildTable([{ key: "address", label }, { key: "messages", label: "Messages", width: "28%" }], rows));
+        if (!rows.length) column.appendChild(node("div", "adm-listempty", "No messages recorded."));
+        host.appendChild(column);
+      }
+    };
+    for (const [hours, label] of [[24, "Last 24 hours"], [168, "Last 7 days"]]) {
+      const control = button("", "adm-toolbar__action", () => show(hours, control));
+      control.append(icon("Clock"), node("span", "", label));
+      bar.appendChild(control);
+    }
+    box.append(bar, host);
+    show(24, bar.querySelector("button"));
+    return box;
+  }
+
+  // Live trace events over Server-Sent Events. fetch() (not EventSource) so
+  // the bearer token stays in a header; stopped on navigation and sign-out.
+  const liveView = { controller: null };
+
+  function stopLive() {
+    liveView.controller?.abort();
+    liveView.controller = null;
+  }
+
+  function livePanel() {
+    stopLive();
+    const box = section("live events");
+    const bar = node("div", "adm-toolbar");
+    const status = node("span", "adm-hint", "Stopped.");
+    const rows = [];
+    const host = node("div");
+    const draw = () => {
+      host.replaceChildren(
+        rows.length
+          ? buildTable(
+              [
+                { key: "time", label: "Time", width: "12%" },
+                { key: "event", label: "Event", width: "12%", status: true },
+                { key: "sender", label: "Sender", width: "24%" },
+                { key: "recipients", label: "Recipients" },
+                { key: "client", label: "Client IP", width: "14%" },
+              ],
+              rows
+            )
+          : node("div", "adm-listempty", "No events yet.")
+      );
+    };
+    const start = async () => {
+      stopLive();
+      const controller = new AbortController();
+      liveView.controller = controller;
+      status.textContent = "Listening...";
+      try {
+        const response = await fetch(`${API}/trace/live`, {
+          headers: { Accept: "text/event-stream", Authorization: `Bearer ${session.token}` },
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.status === 401) return showLogin("Your session has ended. Sign in again.");
+        if (!response.ok || !response.body) {
+          status.textContent = response.status === 429 ? "Too many live views are open." : "Live events are not available.";
+          return;
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let cut;
+          while ((cut = buffer.indexOf("\n\n")) >= 0) {
+            const chunk = buffer.slice(0, cut);
+            buffer = buffer.slice(cut + 2);
+            if (!chunk.startsWith("data: ")) continue;
+            let item;
+            try {
+              item = JSON.parse(chunk.slice(6));
+            } catch {
+              continue;
+            }
+            rows.unshift({
+              time: new Date(Number(item.at) * 1000).toLocaleTimeString(),
+              event: item.event,
+              sender: item.sender,
+              recipients: (item.recipients || []).join(", "),
+              client: item.client_ip,
+            });
+            rows.length = Math.min(rows.length, 50);
+            draw();
+          }
+        }
+        if (liveView.controller === controller) status.textContent = "The stream ended. Start again to continue.";
+      } catch {
+        if (liveView.controller === controller) status.textContent = "The connection was lost.";
+      } finally {
+        if (liveView.controller === controller) liveView.controller = null;
+      }
+    };
+    const startButton = button("", "adm-toolbar__action", start);
+    startButton.append(icon("LightningBolt"), node("span", "", "Start"));
+    const stopButton = button("", "adm-toolbar__action", () => {
+      stopLive();
+      status.textContent = "Stopped.";
+    });
+    stopButton.append(icon("Cancel"), node("span", "", "Stop"));
+    bar.append(startButton, stopButton, status);
+    box.append(bar, host);
+    draw();
+    return box;
+  }
+
+  function thresholdDialog(current) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const limits = [
+      ["max_active", "Active queue jobs", "Messages waiting in the queue."],
+      ["max_oldest_age_seconds", "Oldest job age (seconds)", "86400 is one day."],
+      ["max_failed", "Failed jobs", "Messages that bounced for good."],
+      ["max_deferred", "Deferred jobs", "Messages waiting for a retry."],
+      ["max_skipped", "Skipped jobs", "Unreadable queue entries; 0 alerts on the first one."],
+      ["max_rejected_today", "Rejected today", "SMTP rejections since midnight."],
+    ];
+    const inputs = {};
+    for (const [key, label, hint] of limits) {
+      inputs[key] = field(wrapper, label, input("number", String(current[key] ?? "")), hint);
+      inputs[key].min = "0";
+    }
+    showDialog({
+      title: "Monitoring thresholds",
+      body: wrapper,
+      confirmLabel: "Save",
+      onConfirm: async () => {
+        const body = {};
+        for (const [key] of limits) {
+          const value = Number(inputs[key].value);
+          if (!Number.isInteger(value) || value < 0) {
+            toast("Enter whole numbers of 0 or more.", "warning");
+            return false;
+          }
+          body[key] = value;
+        }
+        try {
+          await api("/status/thresholds", "PUT", body);
+          toast("Thresholds saved.");
+          render();
+          return true;
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      },
+    });
   }
 
   function thresholdPanel(report) {
@@ -1300,6 +1517,19 @@
         }
       });
     };
+    const empty = () => {
+      const row = selected();
+      if (!row) return toast("Select a mailbox first.", "warning");
+      showConfirm("Empty mailbox?", `Every message in every folder of ${row.address} is removed. The mailbox, its folders and settings stay. Removed messages are kept on the server for 30 days, then deleted.`, "Empty", async () => {
+        try {
+          const result = await api(`/mailboxes/${encodeURIComponent(row.address)}/empty`, "POST", { confirm: true });
+          toast(`${result.moved} message(s) removed from ${row.address}.`);
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      });
+    };
     main.appendChild(
       toolbar(
         [
@@ -1307,6 +1537,7 @@
           { label: "New", icon: "Add", run: () => mailboxDialog() },
           { label: "Edit", icon: "Edit", run: () => (selected() ? mailboxDialog(selected()) : toast("Select a mailbox first.", "warning")) },
           { label: "Delete", icon: "Delete", run: remove },
+          { label: "Empty", icon: "Archive", run: empty },
           { label: "Import CSV", icon: "Upload", run: importDialog },
         ],
         true,
@@ -1677,6 +1908,125 @@
     }
   }
 
+  // Read-only view of the running configuration; changes go through the
+  // listed environment variable and a restart. Karma is edited live.
+  async function loadSettings(main, key) {
+    const data = await api("/settings");
+    const rows = ((data.sections || {})[key] || []).map((item) => ({
+      setting: item.label,
+      value: item.value,
+      env: item.env || "fixed",
+    }));
+    main.appendChild(node("div", "adm-form__notice", "These settings come from the server's environment. To change one, set the listed variable and restart the server; \"fixed\" values are built in."));
+    main.appendChild(buildTable([
+      { key: "setting", label: "Setting", width: "40%" },
+      { key: "value", label: "Current value", width: "30%" },
+      { key: "env", label: "Environment variable" },
+    ], rows));
+    if (key === "badconnections") await karmaPanels(main);
+  }
+
+  async function karmaPanels(main) {
+    const data = await api("/karma");
+    const settings = section("karma defer threshold");
+    const form = node("div", "adm-form");
+    const threshold = field(form, "Defer at score", input("number", String(data.defer_at)), "-1000 to -1. Bad HELO, missing reverse DNS, unknown recipients and rejections lower the score; accepted mail raises it. Saved here, it replaces MX_KARMA_DEFER.");
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save", "mt-btn mt-btn--primary", async () => {
+        try {
+          await api("/karma/settings", "PUT", { defer_at: Number(threshold.value) });
+          toast("Karma threshold saved.");
+        } catch (error) {
+          if (error.status === 400) toast(error.message, "error");
+          else handleError(error);
+        }
+      })
+    );
+    form.appendChild(actions);
+    settings.appendChild(form);
+    main.appendChild(settings);
+
+    const listBox = section("karma by address");
+    const rows = (data.entries || []).map((entry) => ({
+      id: entry.ip,
+      ip: entry.ip,
+      score: entry.score,
+      state: entry.score <= data.defer_at ? "deferred" : "ok",
+    }));
+    const clear = () => {
+      const row = rows.find((item) => String(item.id) === String(state.selectedId));
+      if (!row) return toast("Select an address first.", "warning");
+      showConfirm("Clear karma?", `${row.ip} starts again from a score of 0 and may connect at once.`, "Clear", async () => {
+        try {
+          await api(`/karma/${encodeURIComponent(row.ip)}`, "DELETE");
+          state.selectedId = null;
+          toast("Karma cleared.");
+          render();
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      }, false);
+    };
+    listBox.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }, { label: "Clear", icon: "Delete", run: clear }], true, () => view.update()));
+    const view = listView(
+      [
+        { key: "ip", label: "Client address", width: "45%" },
+        { key: "score", label: "Score", width: "20%" },
+        { key: "state", label: "State", status: true },
+      ],
+      rows,
+      (row, pane) => {
+        pane.textContent = "";
+        detailHead(pane, row.ip, `score ${row.score}`, row.state);
+        detailSection(pane, "karma", [["Score", row.score], ["Defer threshold", data.defer_at]]);
+      }
+    );
+    if (rows.length >= data.limit) view.status.appendChild(node("span", "", ` Showing the ${data.limit} lowest scores.`));
+    listBox.appendChild(view.element);
+    main.appendChild(listBox);
+  }
+
+  async function loadDiagnostics(main) {
+    const form = node("form", "adm-form");
+    const target = field(form, "Domain or IP address", input("text", ""), "For example example.com or 192.0.2.1.");
+    target.maxLength = 253;
+    target.autocomplete = "off";
+    const actions = node("div", "adm-form__actions");
+    const submit = button("Look up", "mt-btn mt-btn--primary");
+    submit.type = "submit";
+    actions.appendChild(submit);
+    form.appendChild(actions);
+    const results = node("div");
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const value = target.value.trim();
+      if (!value) return toast("Enter a domain or an IP address.", "warning");
+      submit.disabled = true;
+      results.replaceChildren(node("div", "adm-listempty", "Looking up..."));
+      try {
+        const data = await api(`/dns-lookup?target=${encodeURIComponent(value)}`);
+        const rows = (data.records || []).flatMap((record) => {
+          const values = record.error ? [`(${record.error})`] : record.values.length ? record.values : ["(none)"];
+          return values.map((value) => ({ type: record.type, name: record.name, value }));
+        });
+        results.replaceChildren(buildTable([
+          { key: "type", label: "Record", width: "12%" },
+          { key: "name", label: "Name", width: "30%" },
+          { key: "value", label: "Value" },
+        ], rows));
+      } catch (error) {
+        if (error.status === 401) return handleError(error);
+        results.replaceChildren(node("div", "adm-listempty", error.message));
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    main.append(form, results);
+    window.setTimeout(() => target.focus(), 20);
+  }
+
   async function loadDnsHealth(main) {
     const data = await api("/domains");
     const domains = (data.domains || []).map((d) => d.name);
@@ -1861,11 +2211,72 @@
     main.appendChild(view.element);
   }
 
+  function roleText(role, domains) {
+    if (role === "viewer") return "viewer (read-only)";
+    if (role === "domain") return `domain admin: ${(domains || []).join(", ")}`;
+    return "admin";
+  }
+
+  // Role select plus, for domain admins, a multi-select of the accepted domains.
+  async function roleFields(wrapper, current) {
+    const role = document.createElement("select");
+    role.className = "mt-select";
+    for (const [value, label] of [["admin", "Admin: can change everything"], ["viewer", "Viewer: read-only"], ["domain", "Domain admin: mailboxes and aliases of chosen domains"]]) {
+      const option = node("option", "", label);
+      option.value = value;
+      option.selected = value === (current?.role || "admin");
+      role.appendChild(option);
+    }
+    field(wrapper, "Role", role, "Viewers can open every page but change nothing. Domain admins see and manage only their domains.");
+    const domains = document.createElement("select");
+    domains.className = "mt-select";
+    domains.multiple = true;
+    domains.size = 6;
+    const names = ((await api("/domains").catch(() => ({ domains: [] }))).domains || []).map((d) => d.name);
+    for (const name of new Set([...names, ...(current?.domains || [])])) {
+      const option = node("option", "", name);
+      option.value = name;
+      option.selected = (current?.domains || []).includes(name);
+      domains.appendChild(option);
+    }
+    const box = node("div");
+    field(box, "Domains", domains, "Hold Ctrl (or Cmd) to choose several.");
+    wrapper.appendChild(box);
+    const sync = () => (box.hidden = role.value !== "domain");
+    role.addEventListener("change", sync);
+    sync();
+    return () => {
+      const body = { role: role.value };
+      if (role.value === "domain") body.domains = [...domains.selectedOptions].map((option) => option.value);
+      return body;
+    };
+  }
+
+  function roleDialog(row, save) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    roleFields(wrapper, row.admin).then((read) => {
+      showDialog({
+        title: `Change role of ${row.id}`,
+        body: wrapper,
+        confirmLabel: "Change",
+        onConfirm: async () => {
+          const body = read();
+          if (body.role === "domain" && !body.domains.length) {
+            toast("Choose at least one domain.", "warning");
+            return false;
+          }
+          return save({ username: row.id, ...body }, `${row.id} is now ${roleText(body.role, body.domains)}. Open sessions end.`);
+        },
+      });
+    }, handleError);
+  }
+
   async function loadAdmins(main) {
     const data = await api("/admins");
     const rows = (data.admins || []).map((admin) => ({
       id: admin.username,
       name: admin.username,
+      role: roleText(admin.role, admin.domains),
       state: admin.disabled ? "disabled" : "active",
       created: admin.created_at,
       lastLogin: admin.last_login_at || "never",
@@ -1890,6 +2301,11 @@
           { label: "Refresh", icon: "Refresh", run: render },
           { label: "New", icon: "Add", run: () => adminDialog(null, save) },
           { label: "Reset password", icon: "Permissions", run: need((row) => adminDialog(row, save)) },
+          {
+            label: "Change role",
+            icon: "Org",
+            run: need((row) => roleDialog(row, save)),
+          },
           {
             label: "Enable / disable",
             icon: "Blocked",
@@ -1919,9 +2335,10 @@
     );
     const view = listView(
       [
-        { key: "name", label: "Username", width: "30%" },
-        { key: "state", label: "State", width: "16%", status: true },
-        { key: "created", label: "Created", width: "27%" },
+        { key: "name", label: "Username", width: "25%" },
+        { key: "role", label: "Role", width: "18%" },
+        { key: "state", label: "State", width: "14%", status: true },
+        { key: "created", label: "Created", width: "22%" },
         { key: "lastLogin", label: "Last sign-in" },
       ],
       rows,
@@ -1929,6 +2346,8 @@
         pane.textContent = "";
         detailHead(pane, row.name, "admin account", row.state);
         detailSection(pane, "account", [
+          ["Role", row.role],
+          ["Domains", (row.admin.domains || []).join(", ") || "all"],
           ["Created", row.created],
           ["Last sign-in", row.lastLogin],
         ]);
@@ -1943,6 +2362,8 @@
     username.readOnly = Boolean(row);
     const password = field(wrapper, row ? "New password" : "Password", input("password", ""), "At least 12 characters.");
     password.autocomplete = "new-password";
+    let readRole = null;
+    if (!row) roleFields(wrapper, null).then((read) => (readRole = read), handleError);
     showDialog({
       title: row ? `Reset password for ${row.id}` : "New admin account",
       body: wrapper,
@@ -1952,7 +2373,13 @@
           toast("Enter a username and password.", "warning");
           return false;
         }
-        const ok = await save({ username: username.value.trim(), password: password.value }, row ? "Password changed." : "Admin created.");
+        const body = { username: username.value.trim(), password: password.value };
+        if (!row && readRole) Object.assign(body, readRole());
+        if (body.role === "domain" && !body.domains.length) {
+          toast("Choose at least one domain.", "warning");
+          return false;
+        }
+        const ok = await save(body, row ? "Password changed." : "Admin created.");
         password.value = "";
         return ok;
       },
@@ -2114,7 +2541,8 @@
     password.autocomplete = "new-password";
     const forward = field(wrapper, "Forward to", input("text", box.redirect_to || ""), "Comma-separated addresses; leave empty for no forwarding.");
     const forwardOnly = checkbox(wrapper, "Forward only (no mailbox storage)", Boolean(box.redirect_only));
-    const domainAdmin = checkbox(wrapper, "Domain administrator", Boolean(box.domain_admin));
+    // Domain admins cannot hand out this flag; the server refuses it from them.
+    const domainAdmin = domainSession() ? null : checkbox(wrapper, "Domain administrator", Boolean(box.domain_admin));
     const disabled = checkbox(wrapper, "Disabled (no sign-in, no mail)", Boolean(box.disabled));
     showDialog({
       title: row ? `Edit ${row.address}` : "New mailbox",
@@ -2131,8 +2559,8 @@
           disabled: disabled.checked,
           redirect_to: forward.value.trim(),
           redirect_only: forwardOnly.checked,
-          domain_admin: domainAdmin.checked,
         };
+        if (domainAdmin) body.domain_admin = domainAdmin.checked;
         if (password.value) body.password = password.value;
         try {
           await api("/mailboxes", "POST", body);
@@ -3051,6 +3479,10 @@
       state.breaches = thresholds.breaches || [];
       updateBadge();
       main.appendChild(thresholdPanel(thresholds));
+      const change = node("button", "mt-btn", "Edit thresholds");
+      change.type = "button";
+      change.addEventListener("click", () => thresholdDialog(thresholds.thresholds || {}));
+      main.appendChild(change);
     }
     const daily = [];
     for (const bucket of status.daily || []) {
@@ -3258,7 +3690,12 @@
   let renderSeq = 0;
 
   async function render() {
+    stopLive();
     if (!session.token) return;
+    if (domainSession() && !DOMAIN_PAGES.has(state.route)) {
+      state.route = "recipients/mailboxes";
+      window.history.replaceState(null, "", `#/${state.route}`);
+    }
     const seq = ++renderSeq;
     renderNavigation();
     const title = pageTitle(state.route);
@@ -3392,9 +3829,11 @@
   }
 
   function showLogin(message) {
+    stopLive();
     session.token = "";
     session.role = "";
     session.label = "";
+    session.domains = [];
     el("adm-dialog-host").textContent = "";
     document.getElementById("adm-flyout")?.remove();
     el("adm-main").textContent = "";
@@ -3409,7 +3848,7 @@
     session.label = label;
     el("adm-login").hidden = true;
     renderChrome();
-    refreshAlerts();
+    if (!domainSession()) refreshAlerts();
     render();
   }
 
@@ -3431,6 +3870,7 @@
       const result = await api("/session", "POST", { username, password, code });
       session.token = result.token;
       session.role = result.role || "";
+      session.domains = result.domains || [];
       el("adm-login-password").value = "";
       el("adm-login-code").value = "";
       codeBox.hidden = true;
@@ -3486,7 +3926,7 @@
         ]);
       } else if (action === "me") {
         openFlyout(target, [
-          { label: session.role ? `Role: ${session.role}` : "Signed in", icon: "Contact" },
+          { label: session.role ? `Role: ${roleText(session.role, session.domains)}` : "Signed in", icon: "Contact" },
           { label: "Two-factor sign-in", icon: "Permissions", action: twoFactorDialog },
           { separator: true },
           { label: "Sign out", icon: "SignOut", action: signOut },

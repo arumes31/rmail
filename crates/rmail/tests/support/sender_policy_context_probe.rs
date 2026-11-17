@@ -3,9 +3,7 @@
 //! restored because authenticator reads use separate application connections.
 use rmail::{
     redirect_membership::MatchProfile,
-    smtp_auth::{
-        SenderPolicyContext, SmtpAuthError, SmtpAuthGrant, SmtpAuthPolicy, SmtpAuthenticator,
-    },
+    smtp_auth::{SenderPolicyContext, SmtpAuthError, SmtpAuthGrant, SmtpAuthenticator},
 };
 use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 
@@ -133,7 +131,7 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
         .await
         .expect("synthetic policy main password");
     let url = std::env::var("RMAIL_TEST_APP_URL").expect("isolated sender policy app URL");
-    let auth = SmtpAuthenticator::new(&url, SmtpAuthPolicy::default())
+    let auth = SmtpAuthenticator::new(&url, crate::test_policy())
         .expect("synthetic sender policy authenticator");
     let proof = grant(&auth).await;
     let unset = context(&auth, &proof, None).await;
@@ -302,7 +300,7 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
             "invalid candidate must not become an alias policy read"
         );
     }
-    let independent = SmtpAuthenticator::new(&url, SmtpAuthPolicy::default())
+    let independent = SmtpAuthenticator::new(&url, crate::test_policy())
         .expect("independent sender policy authenticator");
     assert!(
         independent

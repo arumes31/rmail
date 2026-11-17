@@ -8,12 +8,10 @@
 //! No SMTP transaction is opened here; `queue_worker` later delivers the DSN
 //! jobs through its injected callback.
 
-use std::time::Duration;
-
 use crate::bounce::{
     BounceAction, BounceContext, BounceError, BounceLimits, BounceTemplate, render,
 };
-use crate::header_capture::{CapturePolicy, parse_headers};
+use crate::header_parse::{HeaderLimits, parse_headers};
 use crate::queue_spool::{
     QueueError, QueueJob, QueuePolicy, QueueSpool, QueueState, RecipientOutcome, RecipientState,
 };
@@ -214,15 +212,12 @@ fn original_headers(job: &QueueJob, max_headers: usize) -> Vec<(String, String)>
     }
     let message_bytes = job.payload.len().max(1);
     let header_bytes = (64 * 1024).min(message_bytes);
-    let policy = CapturePolicy {
-        enabled: false,
-        retention: Duration::from_secs(3_600),
-        operation_timeout: Duration::from_secs(5),
+    let limits = HeaderLimits {
         max_headers,
         max_header_bytes: header_bytes,
         max_message_bytes: message_bytes,
     };
-    parse_headers(&job.payload, policy)
+    parse_headers(&job.payload, limits)
         .map(|headers| {
             headers
                 .into_iter()

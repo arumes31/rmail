@@ -15,10 +15,10 @@ pub(crate) enum SubmissionLimitDecision {
     Allowed,
     DeniedBox,
     DeniedDomain,
+    DeniedRelay,
 }
 
-/// Relay-aware verdict. The existing [`SubmissionLimitDecision`] is left
-/// untouched because the submission data path matches it exhaustively.
+/// Relay-aware verdict of one inspection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmissionLimitVerdict {
     Allowed,
@@ -33,7 +33,7 @@ impl SubmissionLimitVerdict {
             Self::Allowed => Some(SubmissionLimitDecision::Allowed),
             Self::DeniedBox => Some(SubmissionLimitDecision::DeniedBox),
             Self::DeniedDomain => Some(SubmissionLimitDecision::DeniedDomain),
-            Self::DeniedRelay => None,
+            Self::DeniedRelay => Some(SubmissionLimitDecision::DeniedRelay),
         }
     }
 }
@@ -131,15 +131,17 @@ impl SmtpAuthenticator {
 
 /// Grant-level API for the shared submission session (`rmail::submit`).
 impl SmtpAuthenticator {
-    /// Box/domain day-limit verdict for `recipients` accepted RCPTs.
+    /// Box/domain day-limit verdict for `recipients` accepted RCPTs, plus the
+    /// relay day limit when `relay` names the outbound route they take.
     /// `Ok(None)` when no enabled limits profile exists.
     pub(crate) async fn submission_limit(
         &self,
         grant: &SmtpAuthGrant,
         recipients: usize,
+        relay: Option<&RelayIdentifier>,
     ) -> Result<Option<SubmissionLimitDecision>, SubmissionLimitError> {
         match self
-            .inspect_submission_limits_relay(grant, recipients, None)
+            .inspect_submission_limits_relay(grant, recipients, relay)
             .await
         {
             Ok(verdict) => verdict
@@ -235,8 +237,6 @@ impl SmtpAuthenticator {
 /// DATA/queue. The SQL function re-validates the profile, advisory lock and
 /// storage budget.
 impl SmtpAuthenticator {
-    // shortcut: no RCPT hook calls this yet; remove the allow once relay charging is wired.
-    #[allow(dead_code)]
     pub(crate) async fn charge_relay_recipients(
         &self,
         grant: &SmtpAuthGrant,
