@@ -229,6 +229,57 @@ impl SmtpAuthenticator {
     }
 }
 
+impl SmtpAuthenticator {
+    /// Claim the one limit notice mail of `scope` (user, limit) for the current
+    /// local policy day. `Some(reset time)` when this caller should send it,
+    /// `None` when it was already sent or no enabled profile exists.
+    pub(crate) async fn claim_limit_notice(
+        &self,
+        grant: &SmtpAuthGrant,
+        scope: &str,
+    ) -> Result<Option<String>, SubmissionLimitError> {
+        if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
+            return Err(SubmissionLimitError::InvalidOrigin);
+        }
+        let deadline = Instant::now() + self.policy.total_timeout;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SubmissionLimitError::Busy)?;
+        let result = timeout_at(deadline, async {
+            let mut connection = PgConnection::connect_with(&self.options)
+                .await
+                .map_err(db_error)?;
+            let mut tx = authority_guard::begin_writer(&mut connection)
+                .await
+                .map_err(db_error)?;
+            let version: Option<i64> = sqlx::query_scalar(
+                "SELECT policy_version FROM rmail.smtp_submission_limits_settings
+                 WHERE singleton AND enabled",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            let Some(version) = version else {
+                return Ok(None);
+            };
+            let resets: Option<String> =
+                sqlx::query_scalar("SELECT rmail.smtp_submission_limit_notice_claim($1,$2)")
+                    .bind(version)
+                    .bind(scope)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+            // A lost commit at worst skips one notice; it never sends two.
+            tx.commit().await.map_err(db_error)?;
+            Ok(resets)
+        })
+        .await;
+        result.unwrap_or(Err(SubmissionLimitError::Timeout))
+    }
+}
+
 /// Charge accepted RCPT recipients against the relay day counter.
 ///
 /// The caller invokes this only after the SMTP hook accepted the recipients.

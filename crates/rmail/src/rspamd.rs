@@ -289,7 +289,7 @@ impl std::error::Error for RspamdConfigError {}
 pub enum RspamdPolicy {
     /// Rspamd reported `no action`.
     Accept,
-    /// Rspamd reported `add header`; headers are applied by the caller.
+    /// Rspamd reported `add header` or `rewrite subject`; the caller tags.
     AddHeader,
     /// Rspamd reported `greylist`; deferral state is owned by the caller.
     Greylist,
@@ -310,7 +310,8 @@ impl RspamdPolicy {
     pub fn from_server_action(action: &str) -> Self {
         match action {
             "no action" => Self::Accept,
-            "add header" => Self::AddHeader,
+            // Both tag-and-deliver actions; the caller decides how to tag.
+            "add header" | "rewrite subject" => Self::AddHeader,
             "greylist" => Self::Greylist,
             "soft reject" => Self::SoftReject,
             "reject" => Self::Reject,
@@ -414,6 +415,9 @@ pub struct CheckRequest<'a> {
     pub recipients: &'a [&'a str],
     pub helo: Option<&'a str>,
     pub client_ip: Option<IpAddr>,
+    /// Authenticated submitter (`User` header): rspamd applies its outbound
+    /// rules to the message instead of the inbound ones.
+    pub user: Option<&'a str>,
 }
 
 impl<'a> CheckRequest<'a> {
@@ -425,6 +429,7 @@ impl<'a> CheckRequest<'a> {
             recipients: &[],
             helo: None,
             client_ip: None,
+            user: None,
         }
     }
 }
@@ -636,6 +641,9 @@ impl RspamdClient {
         for recipient in request.recipients {
             validate_context_value("Rcpt", recipient)?;
         }
+        if let Some(user) = request.user {
+            validate_context_value("User", user)?;
+        }
 
         let mut head = String::new();
         head.push_str("POST ");
@@ -656,6 +664,9 @@ impl RspamdClient {
         }
         if let Some(client_ip) = request.client_ip {
             push_context(&mut head, "IP", &client_ip.to_string());
+        }
+        if let Some(user) = request.user {
+            push_context(&mut head, "User", user);
         }
         head.push_str("\r\n");
 

@@ -462,6 +462,7 @@ impl ContentFilter {
             recipients,
             helo,
             client_ip,
+            user: None,
         };
         let Ok(result) = rspamd.check(&request).await else {
             return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
@@ -496,6 +497,83 @@ impl ContentFilter {
             RspamdPolicy::Unavailable => {
                 Err(Failure::temporary("4.3.0", "Spam filter unavailable"))
             }
+        }
+    }
+}
+
+/// Outcome of [`ContentFilter::check_outbound`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutboundVerdict {
+    Clean,
+    /// rspamd wanted a header or subject rewrite: sent unchanged, but noted.
+    Flagged(String),
+    Refused(Failure),
+    /// A configured scanner gave no verdict; the caller's fail policy decides.
+    Unavailable(&'static str),
+}
+
+impl ContentFilter {
+    /// rspamd or ClamAV is configured (the local classifier is inbound-only).
+    pub fn scans_outbound(&self) -> bool {
+        self.rspamd.is_some() || self.clamav.is_some()
+    }
+
+    /// Scan mail an authenticated `user` submits: ClamAV, then rspamd with the
+    /// `User` header so its outbound rules apply. The admin spam tiers and the
+    /// classifier are for inbound mail only.
+    pub async fn check_outbound(
+        &self,
+        message: &[u8],
+        sender: Option<&str>,
+        recipients: &[&str],
+        user: &str,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> OutboundVerdict {
+        if let Some(clamav) = &self.clamav {
+            match clamav.scan(message).await {
+                crate::clamav::ScanResult::Clean => {}
+                crate::clamav::ScanResult::Infected(signature) => {
+                    eprintln!("outbound scan: virus {signature} from {user}");
+                    return OutboundVerdict::Refused(Failure::new(
+                        554,
+                        "5.7.1",
+                        "Message rejected: virus found",
+                    ));
+                }
+                _ => return OutboundVerdict::Unavailable("virus scanner unavailable"),
+            }
+        }
+        let Some(rspamd) = &self.rspamd else {
+            return OutboundVerdict::Clean;
+        };
+        let request = crate::rspamd::CheckRequest {
+            message,
+            sender,
+            // rspamd takes at most 100 `Rcpt` headers; the rest add nothing.
+            recipients: &recipients[..recipients.len().min(100)],
+            helo: None,
+            client_ip,
+            user: Some(user),
+        };
+        let Ok(result) = rspamd.check(&request).await else {
+            return OutboundVerdict::Unavailable("spam filter unavailable");
+        };
+        use crate::rspamd::RspamdPolicy as P;
+        match result.effective_policy() {
+            P::Accept => OutboundVerdict::Clean,
+            // rspamd does not greylist its own users; treat like a tag.
+            policy @ (P::AddHeader | P::Greylist) => OutboundVerdict::Flagged(format!(
+                "outbound scan: rspamd {policy}, score {:.2}",
+                result.score
+            )),
+            // Outbound ratelimits answer with a soft reject.
+            P::SoftReject => {
+                OutboundVerdict::Refused(Failure::new(451, "4.7.1", "Try again later"))
+            }
+            P::Reject => {
+                OutboundVerdict::Refused(Failure::new(550, "5.7.1", "Message rejected as spam"))
+            }
+            P::Unavailable => OutboundVerdict::Unavailable("spam filter unavailable"),
         }
     }
 }
@@ -2050,6 +2128,95 @@ mod tests {
             ),
             None,
         )
+    }
+
+    /// Answers one clamd INSTREAM scan with `reply`.
+    fn fake_clamd(reply: &'static [u8]) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut command = [0u8; 10];
+            stream.read_exact(&mut command).unwrap();
+            loop {
+                let mut length = [0u8; 4];
+                stream.read_exact(&mut length).unwrap();
+                let length = u32::from_be_bytes(length) as usize;
+                if length == 0 {
+                    break;
+                }
+                stream.read_exact(&mut vec![0u8; length]).unwrap();
+            }
+            stream.write_all(reply).unwrap();
+        });
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbound_scan_branches() {
+        use super::OutboundVerdict as V;
+        let message = b"From: a@example.test\r\nSubject: hi\r\n\r\nhi\r\n";
+        let scan = |filter: ContentFilter| async move {
+            filter
+                .check_outbound(
+                    message,
+                    Some("a@example.test"),
+                    &["b@example.org"],
+                    "a@example.test",
+                    None,
+                )
+                .await
+        };
+        let port = fake_rspamd(vec![
+            r#"{"score": 1.0, "required_score": 15.0, "action": "no action"}"#,
+            r#"{"score": 7.5, "required_score": 15.0, "action": "add header"}"#,
+            r#"{"score": 6.0, "required_score": 15.0, "action": "rewrite subject"}"#,
+            r#"{"score": 20.0, "required_score": 15.0, "action": "reject"}"#,
+            r#"{"score": 1.0, "required_score": 15.0, "action": "soft reject"}"#,
+        ]);
+        assert_eq!(scan(rspamd_filter(port)).await, V::Clean);
+        assert!(
+            matches!(scan(rspamd_filter(port)).await, V::Flagged(n) if n.contains("add header"))
+        );
+        assert!(matches!(scan(rspamd_filter(port)).await, V::Flagged(_)));
+        assert_eq!(
+            scan(rspamd_filter(port)).await,
+            V::Refused(Failure::new(550, "5.7.1", "Message rejected as spam"))
+        );
+        assert!(matches!(scan(rspamd_filter(port)).await, V::Refused(f) if f.code == 451));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(matches!(
+            scan(rspamd_filter(closed_port)).await,
+            V::Unavailable(_)
+        ));
+
+        let clamav = |port| {
+            Some(
+                crate::clamav::ClamAvClient::new(crate::clamav::ClamAvConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+        };
+        let virus = ContentFilter::new(None, clamav(fake_clamd(b"stream: Eicar-Test FOUND\0")));
+        assert_eq!(
+            scan(virus).await,
+            V::Refused(Failure::new(554, "5.7.1", "Message rejected: virus found"))
+        );
+        let clean = ContentFilter::new(None, clamav(fake_clamd(b"stream: OK\0")));
+        assert!(clean.scans_outbound());
+        assert_eq!(scan(clean).await, V::Clean);
+        assert!(matches!(
+            scan(ContentFilter::new(None, clamav(closed_port))).await,
+            V::Unavailable(_)
+        ));
+        assert!(!ContentFilter::default().scans_outbound());
     }
 
     #[tokio::test(flavor = "multi_thread")]

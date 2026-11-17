@@ -1322,6 +1322,12 @@ async fn serve() -> Result<(), String> {
                     mail_root: Some(layout.mail.clone()),
                     known: Some(known_senders.clone()),
                     routes: Some(smtp_routes.clone()),
+                    scan: rmail::submit::OutboundScan::from_lookup(|key| std::env::var(key).ok())?,
+                    stats: Some(stats_recorder.clone()),
+                    notices: Some(rmail::submit::LimitNotices::from_lookup(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    )?),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());
