@@ -3,7 +3,8 @@
 
 Sends N small messages over C parallel connections and prints messages per
 second plus p50/p95 time per message. Point it at a lab or rehearsal instance,
-never at a production server.
+never at a production server, and disable outbound delivery on the target
+(--to must be a reserved test domain unless --i-know-this-is-real is given).
 
   python3 scripts/bench-smtp.py --host 127.0.0.1 --port 25 \
       --to alice@example.test --count 500 --concurrency 8
@@ -18,6 +19,19 @@ import statistics
 import threading
 import time
 from email.message import EmailMessage
+
+
+TEST_DOMAINS = ("test", "example", "invalid", "localhost",
+                "example.com", "example.net", "example.org")
+
+
+def is_test_domain(address):
+    domain = address.rpartition("@")[2].strip().rstrip(".>").lower()
+    return any(domain == d or domain.endswith("." + d) for d in TEST_DOMAINS)
+
+
+assert is_test_domain("a@b.example.test") and is_test_domain("a@localhost")
+assert not is_test_domain("a@gmail.com") and not is_test_domain("a@notexample.com")
 
 
 def worker(args, per_conn, password, timings, errors, lock):
@@ -45,7 +59,7 @@ def worker(args, per_conn, password, timings, errors, lock):
                     smtp.send_message(msg)
                     with lock:
                         timings.append(time.perf_counter() - started)
-                except smtplib.SMTPException as error:
+                except (OSError, smtplib.SMTPException) as error:
                     with lock:
                         errors.append(str(error)[:120])
     except (OSError, smtplib.SMTPException) as error:
@@ -66,14 +80,21 @@ def main():
     parser.add_argument("--insecure", action="store_true", help="skip certificate checks (lab only)")
     parser.add_argument("--user")
     parser.add_argument("--password-file")
+    parser.add_argument("--i-know-this-is-real", action="store_true",
+                        help="allow a --to outside the reserved test domains")
     args = parser.parse_args()
+    if not args.i_know_this_is_real and not is_test_domain(args.to):
+        parser.error(f"refusing --to {args.to}: not a reserved test domain "
+                     "(.test, .example, .invalid, localhost, example.com/net/org)")
     password = open(args.password_file).read().strip() if args.password_file else ""
 
-    per_conn = max(1, args.count // args.concurrency)
+    # Spread the remainder so the connections send exactly --count messages.
+    shares = [args.count // args.concurrency + (i < args.count % args.concurrency)
+              for i in range(args.concurrency)]
     timings, errors, lock = [], [], threading.Lock()
     threads = [
-        threading.Thread(target=worker, args=(args, per_conn, password, timings, errors, lock))
-        for _ in range(args.concurrency)
+        threading.Thread(target=worker, args=(args, share, password, timings, errors, lock))
+        for share in shares if share
     ]
     started = time.perf_counter()
     for thread in threads:
@@ -83,8 +104,8 @@ def main():
     elapsed = time.perf_counter() - started
 
     sent = len(timings)
-    print(f"sent {sent} of {per_conn * args.concurrency} in {elapsed:.1f} s "
-          f"= {sent / elapsed:.1f} msg/s over {args.concurrency} connections")
+    print(f"sent {sent} of {args.count} in {elapsed:.1f} s "
+          f"= {sent / elapsed:.1f} msg/s over {len(threads)} connections")
     if timings:
         ordered = sorted(timings)
         p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
