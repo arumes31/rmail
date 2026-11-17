@@ -94,6 +94,8 @@ pub struct MaildirSink {
     lists: Option<Arc<crate::sender_lists::SenderLists>>,
     /// Sieve redirects to external targets get the SRS sender (as MX forwards).
     srs: Option<crate::mx::SrsRewriter>,
+    /// CalDAV data root: attendee answers (iTIP REPLY) update the events.
+    dav_root: Option<PathBuf>,
 }
 
 /// Current used bytes for one recipient domain, supplied by the caller.
@@ -236,7 +238,14 @@ impl MaildirSink {
             marks: None,
             lists: None,
             srs: None,
+            dav_root: None,
         })
+    }
+
+    /// Apply incoming iTIP REPLY mails to the organiser's events ([`crate::itip`]).
+    pub fn with_dav_root(mut self, dav_root: Option<PathBuf>) -> Self {
+        self.dav_root = dav_root;
+        self
     }
 
     /// Rewrite the envelope sender of Sieve redirects to external targets.
@@ -570,6 +579,13 @@ impl MaildirSink {
     /// Run the recipient's Sieve script (when present) and apply its actions.
     fn deliver_recipient(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
         let junk = crate::spam_policy::is_junk(message);
+        // The answer is still delivered as mail; spam never touches a calendar.
+        if !junk
+            && let Some(root) = self.dav_root.clone()
+            && let Ok((owner, _)) = self.resolve(address)
+        {
+            crate::itip::apply_reply(&root, &owner, self.sender.as_deref(), message);
+        }
         let Some(scripts) = self.sieve.clone() else {
             return self.keep(address, junk, message);
         };
@@ -1217,6 +1233,52 @@ mod tests {
                     .len()
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn calendar_reply_updates_the_organizers_event_but_not_from_spam() {
+        let (root, mail_root) = root();
+        let dav = root.path().join("dav");
+        let event = dav.join("bob@example.test/calendars/default/m1.ics");
+        std::fs::create_dir_all(event.parent().unwrap()).unwrap();
+        std::fs::write(
+            &event,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:m1\r\nORGANIZER:mailto:bob@example.test\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_dav_root(Some(dav));
+        let reply = |partstat: &str| {
+            format!(
+                "From: eve@else.test\r\nContent-Type: text/calendar; method=REPLY\r\n\r\n\
+BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:m1\r\n\
+ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let spam = format!("X-Rmail-Spam: junk\r\n{}", reply("DECLINED"));
+        assert_eq!(
+            sink.deliver("bob@example.test", spam.as_bytes()),
+            DeliveryResult::Delivered
+        );
+        assert!(
+            std::fs::read_to_string(&event)
+                .unwrap()
+                .contains("NEEDS-ACTION")
+        );
+        assert_eq!(
+            sink.deliver("bob@example.test", reply("ACCEPTED").as_bytes()),
+            DeliveryResult::Delivered
+        );
+        assert!(
+            std::fs::read_to_string(&event)
+                .unwrap()
+                .contains("ATTENDEE;PARTSTAT=ACCEPTED:mailto:eve@else.test")
+        );
+        // The answer is still delivered as mail.
+        let maildir = mail_root.join("example.test").join("bob").join("Maildir");
+        assert_eq!(files(&maildir), 1);
     }
 
     #[test]

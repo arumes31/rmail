@@ -602,6 +602,34 @@
     for (const data of all.slice().reverse()) pane.appendChild(renderMessage(data));
   }
 
+  // A calendar invitation: what, when, and Accept / Tentative / Decline.
+  function renderInvite(data) {
+    const box = node("div", "web-security web-invite");
+    const query = `folder=${encodeURIComponent(data.folder)}&uid=${data.uid}`;
+    const info = node("div", "web-invite__info", "Calendar invitation");
+    box.appendChild(info);
+    api(`/mail/invite?${query}`).then((invite) => {
+      const when = invite.start ? ` · ${invite.start}` : "";
+      const where = invite.location ? ` · ${invite.location}` : "";
+      info.textContent = `Invitation: ${invite.summary || "(no title)"}${when}${where}`;
+    }).catch(() => box.remove());
+    for (const [partstat, label] of [["ACCEPTED", "Accept"], ["TENTATIVE", "Tentative"], ["DECLINED", "Decline"]]) {
+      const button = node("button", "mt-btn", label);
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        try {
+          await api("/mail/invite", { method: "POST", body: { folder: data.folder, uid: data.uid, partstat } });
+          toast(`Answer sent: ${label}`);
+          for (const b of box.querySelectorAll("button")) b.disabled = true;
+        } catch (error) {
+          toast(error.message, "error");
+        }
+      });
+      box.appendChild(button);
+    }
+    return box;
+  }
+
   function renderMessage(data) {
     const uid = data.uid;
     const reading = node("article", "web-reading");
@@ -630,6 +658,8 @@
       notice.append(icon(iconName), document.createTextNode(` ${text}`));
       reading.appendChild(notice);
     }
+
+    if (data.invite) reading.appendChild(renderInvite(data));
 
     if (data.attachments.length) {
       const box = node("div", "web-attachments");

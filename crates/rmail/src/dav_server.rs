@@ -87,6 +87,8 @@ pub struct DavState {
     root: PathBuf,
     auth: SmtpAuthenticator,
     throttle: Arc<crate::failure_throttle::FailureThrottle>,
+    /// Sends iTIP invitations / cancellations for organisers ([`crate::itip`]).
+    submit: std::sync::OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
 }
 
 impl DavState {
@@ -99,7 +101,17 @@ impl DavState {
             root,
             auth,
             throttle,
+            submit: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Send iTIP mail for events the signed-in user organises. Must be called
+    /// inside the server runtime; grants come from this server's sign-in.
+    pub fn enable_sending(&self, mut services: crate::submit::SubmitServices) {
+        services.auth = self.auth.clone();
+        let _ = self
+            .submit
+            .set((services, tokio::runtime::Handle::current()));
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -347,17 +359,6 @@ fn unauthorized() -> Response {
         HeaderValue::from_static("Basic realm=\"Rmail calendars and contacts\", charset=\"UTF-8\""),
     );
     response
-}
-
-/// HTTP Basic with the mailbox credentials; returns the canonical address.
-async fn sign_in(
-    state: &DavState,
-    headers: &HeaderMap,
-    client: Option<std::net::IpAddr>,
-) -> Option<String> {
-    basic_sign_in(&state.auth, &state.throttle, headers, client)
-        .await
-        .map(|(address, _)| address)
 }
 
 /// HTTP Basic sign-in with mailbox credentials (DAV, ActiveSync): the
@@ -758,7 +759,8 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
         .extensions()
         .get::<crate::http_guard::ClientAddr>()
         .map(|addr| addr.0);
-    let Some(user) = sign_in(&state, &headers, client).await else {
+    let Some((user, grant)) = basic_sign_in(&state.auth, &state.throttle, &headers, client).await
+    else {
         return unauthorized();
     };
     let Some(target) = parse_target(&path) else {
@@ -770,7 +772,18 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
     };
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {
-        dispatch(&state2, &user, &method, &target, &headers, &body)
+        let scheduled = scheduled_item(&state2, &user, &method, &target);
+        let old = scheduled
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        let response = dispatch(&state2, &user, &method, &target, &headers, &body);
+        if let Some(path) = scheduled
+            && response.status().is_success()
+        {
+            let new = std::fs::read_to_string(path).ok();
+            schedule(&state2, &user, grant, old.as_deref(), new.as_deref());
+        }
+        response
     })
     .await
     {
@@ -1071,6 +1084,70 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
             }
         }
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+/// The owner's own calendar item a PUT / DELETE changes, when sending is on.
+fn scheduled_item(
+    state: &DavState,
+    user: &str,
+    method: &Method,
+    target: &Target,
+) -> Option<PathBuf> {
+    let Target::Item(Kind::Calendar, owner, collection, item) = target else {
+        return None;
+    };
+    (owner == user
+        && (*method == Method::PUT || *method == Method::DELETE)
+        && state.submit.get().is_some())
+    .then(|| {
+        state
+            .collection_dir(owner, Kind::Calendar, collection)
+            .join(item)
+    })
+}
+
+/// iMIP for the organiser's change (see [`crate::itip::plan`]), through
+/// submission like any mail of the user. Best effort: a refused send is
+/// logged and never fails the DAV request.
+fn schedule(
+    state: &DavState,
+    user: &str,
+    grant: crate::smtp_auth::SmtpAuthGrant,
+    old: Option<&str>,
+    new: Option<&str>,
+) {
+    let Some((services, runtime)) = state.submit.get().cloned() else {
+        return;
+    };
+    let owns = |address: &str| {
+        address == user || matches!(services.directory.may_send_as(address, user), Ok(true))
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let grant = Arc::new(grant);
+    for mail in crate::itip::plan(old, new, now, owns) {
+        let message = crate::itip::compose(
+            &mail.organizer,
+            &mail.recipients,
+            mail.method,
+            &mail.ics,
+            now,
+        );
+        if let Err(failure) = services.submit_as(
+            runtime.clone(),
+            grant.clone(),
+            &mail.organizer,
+            &mail.recipients,
+            &message,
+        ) {
+            eprintln!(
+                "dav: iTIP {} for {user} not sent: {}",
+                mail.method.as_str(),
+                failure.text
+            );
+        }
     }
 }
 
