@@ -907,10 +907,6 @@
 }
 
 @media (max-width: 760px) {
-  .adm-prinav {
-    display: none;
-  }
-
   .adm-content {
     margin-left: 10px;
     padding-right: 10px;

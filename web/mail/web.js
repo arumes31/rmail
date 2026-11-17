@@ -598,8 +598,27 @@
     el("web-reading-empty").hidden = true;
     pane.classList.add("is-open");
     setCommandsEnabled(true);
+    // On narrow screens the pane covers the list; CSS shows this button there.
+    const close = node("button", "mt-icon-btn web-reading__close");
+    close.type = "button";
+    close.title = "Back to the list";
+    close.setAttribute("aria-label", "Back to the list");
+    close.appendChild(icon("Close"));
+    close.addEventListener("click", clearReading);
+    pane.appendChild(close);
     // Oldest first, like reading a conversation.
     for (const data of all.slice().reverse()) pane.appendChild(renderMessage(data));
+  }
+
+  // iCalendar DATE / DATE-TIME (20261119T100000Z) in the reader's locale;
+  // anything else is shown as sent. Times without Z are floating or TZID-bound.
+  function icalTime(value) {
+    const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z?))?$/.exec(value);
+    if (!m) return value;
+    const [, y, mo, d, h, mi, s, utc] = m;
+    if (h === undefined) return new Date(+y, mo - 1, +d).toLocaleDateString();
+    const date = utc ? new Date(Date.UTC(+y, mo - 1, +d, +h, +mi, +s)) : new Date(+y, mo - 1, +d, +h, +mi, +s);
+    return date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
   }
 
   // A calendar invitation: what, when, and Accept / Tentative / Decline.
@@ -609,7 +628,7 @@
     const info = node("div", "web-invite__info", "Calendar invitation");
     box.appendChild(info);
     api(`/mail/invite?${query}`).then((invite) => {
-      const when = invite.start ? ` · ${invite.start}` : "";
+      const when = invite.start ? ` · ${icalTime(invite.start)}` : "";
       const where = invite.location ? ` · ${invite.location}` : "";
       info.textContent = `Invitation: ${invite.summary || "(no title)"}${when}${where}`;
     }).catch(() => box.remove());
@@ -1164,6 +1183,9 @@ ${state.signature}${draft.text}` : draft.text;
 
     document.body.appendChild(pane);
     (draft.to ? body : to).focus();
+    // Type above the quoted text and signature, not after them.
+    body.setSelectionRange(0, 0);
+    body.scrollTop = 0;
   }
 
   function closeCompose() {
