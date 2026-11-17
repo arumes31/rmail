@@ -665,13 +665,22 @@ async fn serve() -> Result<(), String> {
             Some(layout.root.join("greylist.json")),
         );
         services.spawn(greylist.clone().save_loop(stop.subscribe()));
-        // Addresses our users wrote to in the last 90 days skip greylisting.
-        // shortcut: in memory, so a restart greylists replies once; persist it
-        // like karma if that matters.
+        // Addresses our users wrote to in the last 90 days skip greylisting;
+        // kept across restarts like karma.
         let known_senders = std::sync::Arc::new(std::sync::Mutex::new(
             rmail::reputation_store::KnownSenders::new(65_536, 90 * 86_400)
                 .map_err(|_| "invalid known-senders limits")?,
         ));
+        let known_state = layout.root.join("known_senders.state");
+        if rmail::reputation_store::load_known_senders(&known_senders, &known_state).is_err() {
+            eprintln!("known-senders state could not be read; starting empty");
+        }
+        services.spawn({
+            let known = known_senders.clone();
+            rmail::reputation_store::persist_loop("known-senders", stop.subscribe(), move || {
+                rmail::reputation_store::save_known_senders(&known, &known_state)
+            })
+        });
         tokio::spawn({
             let greylist = greylist.clone();
             async move { greylist.load().await }

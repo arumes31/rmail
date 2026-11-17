@@ -1,6 +1,7 @@
 //! Bounded reputation state: karma, known senders and guard counters.
 //!
-//! All state is in-memory and caller-owned; time is an explicit `u64` second
+//! State is in-memory and caller-owned (karma and known senders can be
+//! snapshotted to a file under the data directory); time is an explicit `u64` second
 //! value so decay, TTL expiry and notice windows are deterministic. The MX
 //! session uses karma (via connection checks) and known senders (replies to
 //! our users skip greylisting); nothing here delivers mail.
@@ -260,6 +261,94 @@ impl KnownSenders {
         let ttl = self.ttl_secs;
         self.entries
             .retain(|_, seen| now.saturating_sub(*seen) < ttl);
+    }
+
+    /// One `address seen` line per entry.
+    pub fn snapshot(&self) -> String {
+        self.entries
+            .iter()
+            .map(|(address, seen)| {
+                format!(
+                    "{address} {seen}
+"
+                )
+            })
+            .collect()
+    }
+
+    /// Replace the set with a [`Self::snapshot`]. Any malformed line rejects
+    /// the whole snapshot (the set stays unchanged); expired and future
+    /// entries are dropped and only the newest `max_entries` are kept.
+    pub fn restore(&mut self, snapshot: &str, now: u64) -> Result<usize, ReputationError> {
+        let mut entries = Vec::new();
+        for line in snapshot.lines() {
+            let mut fields = line.split(' ');
+            let (Some(address), Some(seen), None) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(ReputationError::InvalidKey);
+            };
+            let address = normalize_address(address)?;
+            let seen: u64 = seen.parse().map_err(|_| ReputationError::InvalidKey)?;
+            if seen <= now && now - seen < self.ttl_secs {
+                entries.push((address, seen));
+            }
+        }
+        entries.sort_unstable_by_key(|(_, seen)| std::cmp::Reverse(*seen));
+        entries.truncate(self.max_entries);
+        self.entries = entries.into_iter().collect();
+        Ok(self.entries.len())
+    }
+}
+
+/// Write the known-senders set to `path`, replacing the file atomically.
+pub fn save_known_senders(
+    known: &std::sync::Mutex<KnownSenders>,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    let text = known
+        .lock()
+        .map_err(|_| std::io::Error::other("known senders lock poisoned"))?
+        .snapshot();
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(tmp, path)
+}
+
+/// Load a file written by [`save_known_senders`]; a missing file is empty and
+/// a damaged one is an error that leaves the set empty.
+pub fn load_known_senders(
+    known: &std::sync::Mutex<KnownSenders>,
+    path: &std::path::Path,
+) -> std::io::Result<usize> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    known
+        .lock()
+        .map_err(|_| std::io::Error::other("known senders lock poisoned"))?
+        .restore(&text, unix_now())
+        .map_err(std::io::Error::other)
+}
+
+/// Run `save` every five minutes and once more when `stop` fires.
+pub async fn persist_loop(
+    what: &'static str,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    save: impl Fn() -> std::io::Result<()>,
+) -> Result<(), &'static str> {
+    loop {
+        let stopping = tokio::select! {
+            changed = stop.changed() => changed.is_err() || *stop.borrow(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => false,
+        };
+        if save().is_err() {
+            eprintln!("{what} state could not be saved");
+        }
+        if stopping {
+            return Ok(());
+        }
     }
 }
 
@@ -523,5 +612,67 @@ mod tests {
             GuardCounters::new(1, 0).err(),
             Some(ReputationError::InvalidLimits)
         );
+    }
+
+    #[test]
+    fn known_senders_survive_a_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_senders.state");
+        let now = unix_now();
+        let known = std::sync::Mutex::new(KnownSenders::new(16, 3600).unwrap());
+        known.lock().unwrap().add("Bob@Example.org", now).unwrap();
+        known.lock().unwrap().add("carol@example.net", now).unwrap();
+        save_known_senders(&known, &path).unwrap();
+        assert!(!path.with_extension("tmp").exists());
+
+        let loaded = std::sync::Mutex::new(KnownSenders::new(16, 3600).unwrap());
+        assert_eq!(load_known_senders(&loaded, &path).unwrap(), 2);
+        assert!(loaded.lock().unwrap().is_known("bob@example.org", now));
+        assert!(loaded.lock().unwrap().is_known("carol@example.net", now));
+        // A missing file is simply empty.
+        let empty = std::sync::Mutex::new(KnownSenders::new(16, 3600).unwrap());
+        assert_eq!(
+            load_known_senders(&empty, &dir.path().join("none")).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_damaged_known_senders_file_loads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_senders.state");
+        let now = unix_now();
+        std::fs::write(
+            &path,
+            format!(
+                "a@example.org {now}
+not a line
+"
+            ),
+        )
+        .unwrap();
+        let known = std::sync::Mutex::new(KnownSenders::new(16, 3600).unwrap());
+        assert!(load_known_senders(&known, &path).is_err());
+        assert!(known.lock().unwrap().is_empty());
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(load_known_senders(&known, &path).is_err());
+        assert!(known.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn known_senders_restore_keeps_the_newest_live_entries() {
+        let mut known = KnownSenders::new(2, 200).unwrap();
+        let snapshot = "old@x.org 900
+expired@x.org 700
+new@x.org 990
+mid@x.org 950
+future@x.org 2000
+";
+        assert_eq!(known.restore(snapshot, 1_000), Ok(2));
+        assert!(known.is_known("new@x.org", 1_000));
+        assert!(known.is_known("mid@x.org", 1_000));
+        assert!(!known.is_known("old@x.org", 1_000));
+        assert!(!known.is_known("expired@x.org", 1_000));
+        assert!(!known.is_known("future@x.org", 1_000));
     }
 }
