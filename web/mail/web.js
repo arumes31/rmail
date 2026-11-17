@@ -1183,7 +1183,7 @@ ${state.signature}${draft.text}` : draft.text;
     });
     look.appendChild(labelled("Theme ", theme));
     if (window.Notification && Notification.permission !== "granted") {
-      const notify = node("button", "mt-btn", "Show desktop notifications for new mail");
+      const notify = node("button", "mt-btn", "Show desktop notifications for new mail and reminders");
       notify.type = "button";
       notify.addEventListener("click", () => Notification.requestPermission());
       look.appendChild(notify);
@@ -1581,6 +1581,32 @@ ${state.signature}${draft.text}` : draft.text;
     return start.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
   }
 
+  const REMINDERS = [
+    ["", "No reminder"],
+    ["0", "At start"],
+    ["5", "5 minutes before"],
+    ["15", "15 minutes before"],
+    ["30", "30 minutes before"],
+    ["60", "1 hour before"],
+    ["1440", "1 day before"],
+  ];
+
+  // Reminder choice (minutes before start); keeps an uncommon value set elsewhere.
+  function reminderSelect(minutes) {
+    const select = node("select", "mt-input");
+    const current = minutes === null || minutes === undefined ? "" : String(minutes);
+    const choices = REMINDERS.some(([value]) => value === current) ? REMINDERS : REMINDERS.concat([[current, `${current} minutes before`]]);
+    for (const [value, label] of choices) {
+      const option = node("option", "", label);
+      option.value = value;
+      select.appendChild(option);
+    }
+    select.value = current;
+    return select;
+  }
+
+  const reminderValue = (select) => (select.value === "" ? null : Number(select.value));
+
   async function openCalendar() {
     const view = showView("calendar");
     view.appendChild(node("h1", "web-view__title", "Calendar"));
@@ -1596,6 +1622,7 @@ ${state.signature}${draft.text}` : draft.text;
     agenda.appendChild(node("h3", "", "Next 60 days"));
     try {
       const data = await api(`/calendar/events?from=${from}&to=${until}`);
+      noteReminders(data.events);
       if (!data.events.length) agenda.appendChild(node("p", "web-setting__hint", "No events."));
       for (const event of data.events) {
         const row = node("div", "web-event");
@@ -1604,6 +1631,19 @@ ${state.signature}${draft.text}` : draft.text;
         if (event.location) row.appendChild(node("span", "web-event__where", ` - ${event.location}`));
         if (event.owner !== state.address && state.address) row.appendChild(node("span", "web-event__where", ` (${event.owner})`));
         if (!state.address || event.owner === state.address) {
+          const reminder = reminderSelect(event.reminder);
+          reminder.title = "Reminder";
+          reminder.setAttribute("aria-label", "Reminder");
+          reminder.addEventListener("change", async () => {
+            try {
+              await api(`/calendar/events/${encodeURIComponent(event.uid)}`, { method: "PUT", body: { reminder: reminderValue(reminder) } });
+              toast("Reminder saved.");
+              openCalendar();
+            } catch (error) {
+              toast(error.message, "error");
+            }
+          });
+          row.appendChild(reminder);
           const remove = node("button", "mt-icon-btn");
           remove.type = "button";
           remove.title = "Delete event";
@@ -1637,6 +1677,7 @@ ${state.signature}${draft.text}` : draft.text;
     const end = node("input", "mt-input");
     end.type = "datetime-local";
     const location = node("input", "mt-input");
+    const reminder = reminderSelect(null);
     allDay.addEventListener("change", () => {
       start.type = allDay.checked ? "date" : "datetime-local";
       end.type = allDay.checked ? "date" : "datetime-local";
@@ -1646,7 +1687,8 @@ ${state.signature}${draft.text}` : draft.text;
       labelled("All day ", allDay),
       labelled("Starts ", start),
       labelled("Ends ", end),
-      labelled("Location ", location)
+      labelled("Location ", location),
+      labelled("Reminder ", reminder)
     );
     const add = node("button", "mt-btn mt-btn--primary", "Add event");
     add.type = "button";
@@ -1665,6 +1707,7 @@ ${state.signature}${draft.text}` : draft.text;
             end: end.value ? iso(end.value) : null,
             all_day: allDay.checked,
             location: location.value.trim(),
+            reminder: reminderValue(reminder),
           },
         });
         toast("Event added.");
@@ -2001,6 +2044,46 @@ ${state.signature}${draft.text}` : draft.text;
     }
   }
   window.setInterval(pollNewMail, 60000);
+
+  // Event reminders while the page is open (no server push): the next four
+  // weeks are reloaded every 15 minutes, the calendar view refreshes them too.
+  let reminders = [];
+  let remindersLoaded = 0;
+  const reminded = new Set();
+
+  function noteReminders(events) {
+    reminders = events.filter((event) => event.reminder !== null && event.reminder !== undefined);
+  }
+
+  async function checkReminders() {
+    if (!state.token) {
+      // Signed out: the next session loads its own events.
+      reminders = [];
+      remindersLoaded = 0;
+      return;
+    }
+    if (Date.now() - remindersLoaded > 15 * 60000) {
+      remindersLoaded = Date.now();
+      const day = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+      try {
+        noteReminders((await api(`/calendar/events?from=${day(-1)}&to=${day(29)}`)).events);
+      } catch (_) {
+        // Next check tries again.
+      }
+    }
+    const now = Date.now();
+    for (const event of reminders) {
+      const start = new Date(event.all_day ? `${event.start}T00:00:00` : event.start).getTime();
+      const key = `${event.uid} ${event.start}`;
+      // Due, and the event started at most 15 minutes ago.
+      if (reminded.has(key) || Number.isNaN(start) || now < start - event.reminder * 60000 || now > start + 15 * 60000) continue;
+      reminded.add(key);
+      const text = `${event.summary || "(no title)"} - ${when(event)}`;
+      if (window.Notification && Notification.permission === "granted") new Notification("Reminder", { body: text });
+      else toast(`Reminder: ${text}`);
+    }
+  }
+  window.setInterval(checkReminders, 30000);
 
   function storedTheme(value) {
     try {
