@@ -1534,7 +1534,7 @@ fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
 }
 
 /// Addresses in a header value: `<a@b>` forms or bare `a@b` tokens.
-fn addresses(value: &str) -> Vec<String> {
+pub(crate) fn addresses(value: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut quoted = false;
     let mut current = String::new();
@@ -1712,7 +1712,7 @@ struct PimCollection {
     previous: Option<PimSnapshot>,
 }
 
-fn content_hash(text: &str) -> String {
+pub(crate) fn content_hash(text: &str) -> String {
     use sha2::Digest as _;
     sha2::Sha256::digest(text.as_bytes())[..12]
         .iter()
