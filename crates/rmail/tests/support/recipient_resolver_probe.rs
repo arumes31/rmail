@@ -3,7 +3,7 @@ use rmail::{
     envelope_address::{EnvelopeProfile, parse_envelope},
     smtp_auth::{
         RecipientError, RecipientLimits, RecipientPlan, RecipientResolution, RecipientTargetKind,
-        SmtpAuthGrant, SmtpAuthPolicy, SmtpAuthenticator,
+        SmtpAuthGrant, SmtpAuthenticator,
     },
 };
 use sqlx::PgConnection;
@@ -61,7 +61,7 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
     sqlx::query("UPDATE rmail.identity_users SET password=$1 WHERE generation_id=$2 AND address='a@example.invalid'")
         .bind(HASH).bind(generation).execute(&mut *owner).await.expect("isolated recipient credential");
     let url = std::env::var("RMAIL_TEST_APP_URL").expect("isolated recipient URL");
-    let auth = SmtpAuthenticator::new(&url, SmtpAuthPolicy::default()).expect("recipient backend");
+    let auth = SmtpAuthenticator::new(&url, crate::test_policy()).expect("recipient backend");
     let grant = auth
         .authenticate_grant("a@example.invalid", b"Rmail-synthetic-login-42")
         .await
@@ -149,8 +149,7 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
             .await
             .expect("fresh explicit relay plan")
     );
-    let foreign =
-        SmtpAuthenticator::new(&url, SmtpAuthPolicy::default()).expect("independent issuer");
+    let foreign = SmtpAuthenticator::new(&url, crate::test_policy()).expect("independent issuer");
     assert!(
         matches!(
             foreign

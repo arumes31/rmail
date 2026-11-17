@@ -16,6 +16,15 @@ use std::sync::Mutex;
 // Public synthetic fixture (password "Rmail-synthetic-login-42").
 const HASH: &str = "$6$RmailTest$A0HFsx5HTY7xieXJ0p3aMY31hsWNK5ERSne/qOtV49iqc6XNG/omJ1r85z8gh/S5wltC15YoffoBdMMv3Ne5N.";
 
+/// The production default allows 5 s per authentication; a busy CI host can
+/// exceed that and turn a correct rejection into a timeout. Tests allow 30 s.
+fn test_policy() -> SmtpAuthPolicy {
+    SmtpAuthPolicy {
+        total_timeout: std::time::Duration::from_secs(30),
+        ..SmtpAuthPolicy::default()
+    }
+}
+
 #[derive(Default)]
 struct Queue(Mutex<Vec<(Option<String>, Vec<String>)>>);
 impl AliasForwarder for Queue {
@@ -183,7 +192,7 @@ async fn mx_directory_postgres_contract() {
     // Authenticated submission end to end through the real authenticator.
     let queue = Arc::new(Queue::default());
     let make_sink = SubmitServices {
-        auth: SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default()).expect("authenticator"),
+        auth: SmtpAuthenticator::new(&app_url, test_policy()).expect("authenticator"),
         directory: directory.clone(),
         queue: queue.clone(),
         wake: Arc::new(tokio::sync::Notify::new()),
@@ -259,7 +268,7 @@ async fn mx_directory_postgres_contract() {
     )
     .await;
     let limited_sink = SubmitServices {
-        auth: SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default()).expect("authenticator"),
+        auth: SmtpAuthenticator::new(&app_url, test_policy()).expect("authenticator"),
         directory: directory.clone(),
         queue: queue.clone(),
         wake: Arc::new(tokio::sync::Notify::new()),
@@ -324,7 +333,7 @@ async fn mx_directory_postgres_contract() {
     )
     .await;
     let strict_sink = SubmitServices {
-        auth: SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default()).expect("authenticator"),
+        auth: SmtpAuthenticator::new(&app_url, test_policy()).expect("authenticator"),
         directory: directory.clone(),
         queue: queue.clone(),
         wake: Arc::new(tokio::sync::Notify::new()),
@@ -387,7 +396,7 @@ async fn mx_directory_postgres_contract() {
     // Brute force across connections: ten failures for one account, then
     // even the right password is refused with 454 (no backend check).
     let throttled_sink = SubmitServices {
-        auth: SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default()).expect("authenticator"),
+        auth: SmtpAuthenticator::new(&app_url, test_policy()).expect("authenticator"),
         directory: directory.clone(),
         queue: queue.clone(),
         wake: Arc::new(tokio::sync::Notify::new()),
