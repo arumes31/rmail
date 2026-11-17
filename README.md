@@ -115,7 +115,7 @@ falls back to `DATABASE_URL`. SQL files live in `crates/rmail/migrations/`.
 
 `scripts/update.sh [compose-file] [env-file]` (paths relative to the repo
 root) updates in stages: it tags the image of the running rmail as
-`rmail:previous`, builds the new image, stops rmail, dumps the `rmail` schema,
+`<image>:previous` (`rmail:previous` with `compose.example.yaml`), builds the new image, stops rmail, dumps the `rmail` schema,
 runs the migrations, starts rmail and waits until it is healthy. Sending servers
 retry while rmail is stopped, so no mail is lost. Run it under `tmux` or
 `screen` so a dropped SSH session does not kill it halfway.
@@ -132,6 +132,12 @@ encrypted with `age` on the host after a successful update (the script refuses
 to start without `age`); after a rollback the plaintext dump stays for manual
 use. Pre-update dumps are not pruned: delete them once the new version runs
 well.
+
+`scripts/test-update.sh` exercises both paths against a real PostgreSQL in a
+throwaway compose project (needs Docker; removes everything afterwards): a
+successful update, and a broken image whose migration changes the schema and
+whose rmail never gets healthy, which must be rolled back with the schema and
+data restored from the dump.
 
 ### Create the first admin
 
