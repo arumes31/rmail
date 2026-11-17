@@ -27,23 +27,32 @@ if [ -n "$AGE_TO" ] && ! command -v age >/dev/null; then
 fi
 DUMP="$BACKUPS/db/pre-update-$(date -u +%Y%m%d-%H%M%S).dump"
 
-echo "== 1/4 keep the running image as rmail:previous, build the new one"
 CID=$(dc ps -q rmail)
 [ -n "$CID" ] || { echo "rmail is not running" >&2; exit 1; }
-docker tag "$(docker inspect -f '{{.Image}}' "$CID")" rmail:previous
+# The image name from the compose file (rmail:latest in compose.example.yaml).
+IMAGE=$(docker inspect -f '{{.Config.Image}}' "$CID")
+PREVIOUS="${IMAGE%:*}:previous"
+echo "== 1/4 keep the running image as $PREVIOUS, build the new one"
+RUNNING=$(docker inspect -f '{{.Image}}' "$CID")
+# Gone when it was removed or re-tagged and pruned since rmail started.
+docker image inspect "$RUNNING" >/dev/null 2>&1 || {
+  echo "the image rmail runs no longer exists; restart rmail on a known-good $IMAGE first" >&2
+  exit 1
+}
+docker tag "$RUNNING" "$PREVIOUS"
 dc build rmail migrate
 
 rollback() {
   trap - EXIT INT TERM HUP
   set +e
   echo "== update FAILED, rolling back"
-  docker tag rmail:previous rmail:latest
+  docker tag "$PREVIOUS" "$IMAGE"
   rm -f "$DUMP.tmp"
   dc stop rmail
   if [ -s "$DUMP" ]; then
     # Not pg_restore --clean: it would keep objects the new migrations created.
     if ! { dc exec -T postgres psql -v ON_ERROR_STOP=1 -U rmail_bootstrap -d rmail \
-             -c 'DROP SCHEMA IF EXISTS rmail CASCADE' &&
+             -c 'SET client_min_messages = warning' -c 'DROP SCHEMA IF EXISTS rmail CASCADE' &&
            dc exec -T postgres pg_restore --exit-on-error -U rmail_bootstrap -d rmail < "$DUMP"; }; then
       echo "== RESTORE FAILED; rmail stays stopped. Dump: $DUMP"
       exit 1
@@ -69,7 +78,11 @@ dc run --rm migrate
 echo "== 4/4 start rmail and wait until healthy"
 dc up -d --no-build rmail
 i=0
-until [ "$(docker inspect -f '{{.State.Health.Status}}' "$(dc ps -q rmail)" 2>/dev/null)" = healthy ]; do
+while :; do
+  st=$(docker inspect -f '{{.State.Health.Status}}' "$(dc ps -q rmail)" 2>/dev/null || true)
+  [ "$st" != healthy ] || break
+  # unhealthy = the image's health check retries are used up: roll back now.
+  [ "$st" != unhealthy ] || exit 1
   i=$((i + 1))
   [ "$i" -lt 60 ] || exit 1
   sleep 5

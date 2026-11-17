@@ -68,3 +68,4 @@ desktop.ini
 .stfolder/
 .stignore
 *.sync-conflict-*
+/.test-update-*/
