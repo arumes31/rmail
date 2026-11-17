@@ -5,7 +5,7 @@
 //! App connections require committed mutations. Private snapshot tables restore
 //! all legacy row values afterwards; auth tokens intentionally remain fresh.
 //! A failing assertion leaves only the disposable database for harness cleanup.
-use rmail::smtp_auth::{SmtpAuthGrant, SmtpAuthPolicy, SmtpAuthenticator};
+use rmail::smtp_auth::{SmtpAuthGrant, SmtpAuthenticator};
 use sqlx::PgConnection;
 
 const ADDRESS: &str = "a@example.invalid";
@@ -92,8 +92,8 @@ pub async fn run(owner: &mut PgConnection, generation: i64) {
     sqlx::query("UPDATE rmail.identity_webauthn SET box_address='a@example.invalid',session_password=$1,session_password_expires_legacy='2099-01-01 00:00:00' WHERE id=15")
         .bind(MAIN_HASH).execute(&mut *owner).await.expect("synthetic independent session");
     let url = std::env::var("RMAIL_TEST_APP_URL").expect("isolated SMTP app URL required");
-    let auth = SmtpAuthenticator::new(&url, SmtpAuthPolicy::default())
-        .expect("synthetic grant authenticator");
+    let auth =
+        SmtpAuthenticator::new(&url, crate::test_policy()).expect("synthetic grant authenticator");
 
     let main = grant(&auth, MAIN_PASSWORD, "main").await;
     let session = grant(&auth, SESSION_PASSWORD, "session").await;

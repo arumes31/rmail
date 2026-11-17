@@ -447,11 +447,14 @@ async fn search(
                 .map(|row| {
                     let sender = row.get::<String, _>("sender");
                     let mut recipients = row.get::<Vec<String>, _>("recipients");
+                    let mut detail = row.get::<String, _>("detail");
                     // Mail from outside: a domain admin sees only its own recipients.
                     if let Some(scope) = &scope
                         && !address_allowed(scope, &sender)
                     {
+                        let before = recipients.len();
                         recipients.retain(|r| address_allowed(scope, r));
+                        detail = scoped_detail(detail, recipients.len() < before);
                     }
                     json!({
                         "at": row.get::<String, _>("at"),
@@ -461,7 +464,7 @@ async fn search(
                         "recipients": recipients,
                         "subject": row.get::<String, _>("subject"),
                         "message_id": row.get::<String, _>("message_id"),
-                        "detail": row.get::<String, _>("detail"),
+                        "detail": detail,
                     })
                 })
                 .collect();
@@ -543,9 +546,26 @@ async fn top(
     .into_response()
 }
 
+/// The detail text (a server reply) can name any recipient of the message, so
+/// a domain admin does not see it once other domains' recipients were hidden.
+fn scoped_detail(detail: String, trimmed: bool) -> String {
+    if trimmed {
+        "hidden: the message also went to other domains".to_owned()
+    } else {
+        detail
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_is_hidden_when_other_domains_were_trimmed() {
+        let reply = "550 5.1.1 <x@other.test>: no such user".to_owned();
+        assert_eq!(scoped_detail(reply.clone(), false), reply);
+        assert!(!scoped_detail(reply, true).contains("other.test"));
+    }
 
     #[test]
     fn subjects_are_dropped_when_the_privacy_setting_is_on() {
