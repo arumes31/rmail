@@ -115,8 +115,10 @@ falls back to `DATABASE_URL`. SQL files live in `crates/rmail/migrations/`.
 
 `scripts/update.sh [compose-file] [env-file]` (paths relative to the repo
 root) updates in stages: it tags the image of the running rmail as
-`rmail:previous`, builds the new image, stops rmail, dumps the `rmail` schema,
-runs the migrations, starts rmail and waits until it is healthy. Sending servers
+`<image>:previous` (`rmail:previous` with `compose.example.yaml`), builds the new image, stops rmail, dumps the `rmail` schema,
+runs the migrations, starts rmail and waits up to 5 minutes until it is healthy
+(an `unhealthy` status counts only after `UPDATE_HEALTH_GRACE` seconds, default
+120, so a slow first start after a migration is not rolled back). Sending servers
 retry while rmail is stopped, so no mail is lost. Run it under `tmux` or
 `screen` so a dropped SSH session does not kill it halfway.
 
@@ -132,6 +134,12 @@ encrypted with `age` on the host after a successful update (the script refuses
 to start without `age`); after a rollback the plaintext dump stays for manual
 use. Pre-update dumps are not pruned: delete them once the new version runs
 well.
+
+`scripts/test-update.sh` exercises both paths against a real PostgreSQL in a
+throwaway compose project (needs Docker; removes everything afterwards): a
+successful update, and a broken image whose migration changes the schema and
+whose rmail never gets healthy, which must be rolled back with the schema and
+data restored from the dump.
 
 ### Create the first admin
 
@@ -168,6 +176,27 @@ passkeys stay off). A disabled account or mailbox cannot sign in with a
 passkey; a password change (by the user or by an admin) deletes the
 account's passkeys, and so does deleting the account or mailbox.
 
+### Outbound scanning, limit notices and invitations
+
+Mail from authenticated users (submission on 587/465, webmail, ActiveSync) is
+scanned with the inbound rspamd and ClamAV settings before it is queued.
+rspamd gets the sender as `User`, so its outbound rules apply. A virus is
+refused with `554 5.7.1`, an rspamd `reject` with `550 5.7.1`; `add header` and
+`rewrite subject` are sent unchanged and noted in the message trace. When a
+sending limit refuses a message, the recipients the limit rule's notify flags
+name get a notice saying when the limit resets: the mailbox (`notify box`),
+the admin address below (`notify admin`) and `postmaster@<domain>` (`notify
+domain admin`). The mailbox gets one per limit and day; the admin copies come
+once per domain (relay limits: per route), limit and day. An admin block
+without a limit rule notifies the admin only.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OUTBOUND_SCAN` | `on` when rspamd or ClamAV is configured | `off` sends outbound mail unscanned |
+| `OUTBOUND_SCAN_FAIL` | `defer` | Scanner down: `defer` answers `451 4.3.0` (the client retries), `accept` sends unscanned |
+| `LIMIT_NOTICE_ADMIN` | `OUTBOUND_POSTMASTER`, if set | Admin copy of limit notices; `off` sends none |
+| `ITIP_CLIENT_AGENTS` | `Thunderbird,Evolution,eM Client` | CalDAV clients (User-Agent substrings, case-insensitive) that mail meeting invitations themselves; the server sends none for their changes. `none` makes the server schedule for every client |
+
 ### Import from an existing server
 
 Two commands import from a **copy** of an existing mail server data directory
@@ -183,10 +212,21 @@ profile, so `up` never starts it:
 docker compose -f compose.example.yaml --env-file rmail.compose.env \
   --profile tools run --rm import import-legacy-users /data/users.db
 
-# Calendars, address books, sharing, contacts, active Sieve scripts, quarantine.
+# Calendars, address books, sharing, contacts, active Sieve scripts, quarantine,
+# and (with DATABASE_URL, set by the compose service) webmail settings.
 docker compose -f compose.example.yaml --env-file rmail.compose.env \
   --profile tools run --rm import import-legacy /data /data/dav /data/sieve /data/quarantine
 ```
+
+Webmail settings from the legacy webmail database: the default identity's
+name and signature (HTML signatures become plain text) and canned responses
+(the `responses` table or the older `compose_responses` preference) fill only
+empty rmail settings and add responses by name, so a re-run adds nothing
+twice. Not imported, as rmail has no equivalent: further identities (rmail
+offers the mailbox address and the aliases that deliver to it), Reply-To,
+Bcc, organization and other preferences; the command prints what it left
+out. The import refuses an SQLite copy whose `-wal` file still holds changes
+(copy while the legacy server is stopped, or checkpoint the copy first).
 
 Mail itself is used in place (same Maildir layout, UIDs from
 `dovecot-uidlist`). Set `RMAIL_UID`/`RMAIL_GID` to the owner of the imported
@@ -204,8 +244,11 @@ Calendar and contact clients do not need a full resync after the import:
 - Old client URLs under `/dav.php/` (`calendars/`, `addressbooks/`,
   `principals/`) redirect to the same path under `/dav/` (301 for GET/HEAD,
   308 for other methods).
-- Calendars shared with someone are not kept at the sharee's old URL: the
-  client finds them again under the owner's path (a one-time download).
+- A calendar shared with someone keeps working at the sharee's old URL
+  (`/dav.php/calendars/<sharee>/<share-name>/`): once the client sends the
+  sharee's credentials it is redirected to the owner's collection, with the
+  same ETags and sync token (mapping in the sharee's
+  `calendars/.legacy-shares.json`).
 - Import from the final snapshot. If items could not be imported or changed
   on the old server since an earlier import, the collection's legacy token is
   refused and clients re-list it once.
@@ -249,8 +292,9 @@ dependency/            Dependency inventory and CVE audit
 ## Key features
 
 - **SMTP**: inbound MX on 25, authenticated submission on 587 (STARTTLS) and
-  465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits,
-  relay ACLs, connection checks, DNSBL and URIBL lookups.
+  465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits
+  with notice mails, rspamd/ClamAV scanning of outbound mail, relay ACLs,
+  connection checks, DNSBL and URIBL lookups.
 - **Sender authentication and policy**: SPF, DKIM signing and verification,
   DMARC with aggregate reports, SRS for forwarded mail, MTA-STS, greylisting,
   sender allow/block lists and mail flow rules.
@@ -281,6 +325,24 @@ dependency/            Dependency inventory and CVE audit
   days) without removing the mailbox.
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
   autodiscover and autoconfig for mail clients.
+- **Meeting invitations (iMIP)**: saving or deleting an event you organise
+  over CalDAV mails the attendees an invitation, update or cancellation
+  (iTIP REQUEST/CANCEL, RFC 6047) through normal submission, with your
+  sending limits and outbound rules; saving it unchanged, moving it to
+  another calendar or importing meetings that are already over sends
+  nothing. Mails go out after the save; a temporary refusal is retried once,
+  refusals show in the message trace. Attendee answers (REPLY) arriving by
+  mail update their status in events you organise (only from the attendee's
+  own From address, proven by DMARC when rspamd is configured or sent from a
+  domain hosted here; never from spam). Invitations you receive stay in the
+  inbox; webmail offers Accept / Tentative / Decline, which answers the
+  organiser and adds the event to your calendar (refused for invitations
+  claiming you as organiser or reusing the ID of another organiser's event).
+  This is iMIP only, not RFC 6638 server scheduling (`calendar-auto-schedule`
+  is not advertised): clients that mail invitations themselves are skipped by
+  User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
+  Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
+  on the server to send them.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
 - **Operations**: liveness/readiness endpoints, token-protected monitoring

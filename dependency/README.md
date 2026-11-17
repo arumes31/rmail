@@ -33,7 +33,7 @@ Generated from `Cargo.toml` files, `Cargo.lock` (261 packages), `rust-toolchain.
 | tempfile | 3.27.0 | `=3.27.0` | `pkg:cargo/tempfile@3.27.0` | production | yes | rmail |
 | serde / serde_json | 1.0.229 / 1.0.154 | `1.0` | `pkg:cargo/serde@1.0.229` | production | yes | all |
 | libc (Linux) | 0.2.191 | `=0.2.191` | `pkg:cargo/libc@0.2.191` | production | yes | rmail |
-| rusqlite | 0.37.0 | `0.37` (bundled) | `pkg:cargo/rusqlite@0.37.0` | production | yes | rmail-legacy |
+| rusqlite | 0.37.0 | `0.37` (bundled) | `pkg:cargo/rusqlite@0.37.0` | production | yes | rmail-import |
 | rustls-pemfile | 2.2.0 | `2.2.0` | `pkg:cargo/rustls-pemfile@2.2.0` | production | yes | rmail-tls |
 | x509-parser | 0.18.1 | `0.18.1` | `pkg:cargo/x509-parser@0.18.1` | production | yes | rmail-tls |
 | instant-acme | 0.8.5 | `=0.8.5` (ring, rcgen; no default features) | `pkg:cargo/instant-acme@0.8.5` | production | yes | rmail (ACME client) |
@@ -58,4 +58,5 @@ Last audit: 2026-11-06T02:00Z, osv-scanner 2.2.4 (Docker) on `Cargo.lock`.
 | RUSTSEC-2026-0385 | ctutils@0.4.2 | n/a (timing) | 0.4.4 | open | Non-constant-time mask generation and u128 comparisons; pulled in by `digest`/`sha-crypt` (production password verification path) |
 | RUSTSEC-2025-0134 | rustls-pemfile@2.2.0 | informational (unmaintained) | — | open | Direct dependency of rmail-tls; migrate to `rustls-pki-types` PEM APIs |
 | RUSTSEC-2026-0387 | crypto-bigint@0.5.5 | n/a (timing) | 0.7.6 | open (dev-only) | Via p256/elliptic-curve test dependency of rmail-tls |
+| RUSTSEC-2026-0459 / CVE-2026-119375 | libsqlite3-sys@0.35.0 (bundled SQLite <3.54) | 6.8 (medium, local) | 0.39.0 | open (not reachable) | Only in the `rmail-import` image. sqlx 0.9.0 caps libsqlite3-sys <0.38 via sqlx-sqlite, which its `json`/`migrate` features pull into any graph with rmail (also with the crate outside the workspace); Debian bookworm/trixie libsqlite3 is unfixed. The import opens copies with `immutable=1` (never reads `-wal`) and refuses a non-empty `-wal` or `-journal` |
 | RUSTSEC-2023-0071 / CVE-2023-49092 | rsa@0.9.10 | 5.9 (medium) | none | open (dev-only) | Marvin attack; rsa is only a dev-dependency of rmail-tls tests |

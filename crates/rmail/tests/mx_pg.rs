@@ -204,6 +204,9 @@ async fn mx_directory_postgres_contract() {
         mail_root: None,
         known: None,
         routes: None,
+        scan: None,
+        stats: None,
+        notices: None,
     }
     .sink_factory();
     let transcript = tokio::task::spawn_blocking(move || {
@@ -264,7 +267,7 @@ async fn mx_directory_postgres_contract() {
         &mut owner,
         "INSERT INTO rmail.smtp_submission_box_limits
             (identifier,day_limit,block,notify_admin,notify_domain_admin,notify_box)
-         VALUES('alice@example.test',1,false,false,false,false)",
+         VALUES('alice@example.test',1,false,true,true,true)",
     )
     .await;
     let limited_sink = SubmitServices {
@@ -280,6 +283,12 @@ async fn mx_directory_postgres_contract() {
         mail_root: None,
         known: None,
         routes: None,
+        scan: None,
+        stats: None,
+        notices: Some(rmail::submit::LimitNotices {
+            hostname: "mx.test".into(),
+            admin: Some("admin@example.org".into()),
+        }),
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -294,7 +303,7 @@ async fn mx_directory_postgres_contract() {
             b64(b"\0alice@example.test\0Rmail-synthetic-login-42")
         ));
         let mut replies = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             feed("MAIL FROM:<alice@example.test>\r\n".into());
             feed("RCPT TO:<x@remote.example>\r\n".into());
             let data = feed("DATA\r\n".into());
@@ -312,6 +321,25 @@ async fn mx_directory_postgres_contract() {
     assert!(
         replies[1].starts_with("554 5.7.1 Please contact your system administrator. This email account sent too many emails."),
         "{replies:?}"
+    );
+    assert!(replies[2].starts_with("554 5.7.1"), "{replies:?}");
+    // One notice per limit and day to each recipient the rule's notify flags
+    // name (box, admin, domain admin as postmaster@), null sender.
+    let notices: Vec<_> = queue
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(sender, _)| sender.is_none())
+        .cloned()
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            (None, vec!["alice@example.test".to_owned()]),
+            (None, vec!["admin@example.org".to_owned()]),
+            (None, vec!["postmaster@example.test".to_owned()])
+        ]
     );
     let counter: i64 = sqlx::query_scalar(
         "SELECT convert_from(raw_value,'UTF8')::bigint FROM rmail.smtp_submission_counters
@@ -345,6 +373,9 @@ async fn mx_directory_postgres_contract() {
         mail_root: None,
         known: None,
         routes: None,
+        scan: None,
+        stats: None,
+        notices: None,
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -408,6 +439,9 @@ async fn mx_directory_postgres_contract() {
         mail_root: None,
         known: None,
         routes: None,
+        scan: None,
+        stats: None,
+        notices: None,
     }
     .sink_factory();
     let codes = tokio::task::spawn_blocking(move || {

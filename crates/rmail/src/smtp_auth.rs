@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 pub(crate) use submission_limits::SubmissionLimitError;
-pub(crate) use submission_limits_service::SubmissionLimitDecision;
+pub(crate) use submission_limits_service::{NoticeFlags, SubmissionLimitDecision};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
@@ -1345,7 +1345,8 @@ mod tests {
     async fn dummy_verify_holds_the_cpu_permit_until_done() {
         let semaphore = Arc::new(Semaphore::new(1));
         let permit = semaphore.clone().acquire_owned().await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // A debug-build SHA512-crypt on a busy CI host can take well over 10 s.
+        let deadline = Instant::now() + Duration::from_secs(60);
         dummy_verify(permit, deadline, RACE_PASSWORD).await.unwrap();
         assert_eq!(semaphore.available_permits(), 1);
         let permit = semaphore.clone().acquire_owned().await.unwrap();

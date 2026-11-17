@@ -29,6 +29,9 @@
 //! GET/PUT /api/v1/user/mail/prefs   {"display_name","signature","canned":[{name,text}]}
 //! GET  /api/v1/user/mail/identities  own address + aliases that deliver to it
 //! POST /api/v1/user/password        {"current","new"}
+//! GET  /api/v1/user/mail/invite?folder=INBOX&uid=7   the invitation in a message
+//! POST /api/v1/user/mail/invite  {"folder","uid","partstat"}  ACCEPTED|TENTATIVE|DECLINED:
+//!                                 iTIP REPLY to the organiser, event to the calendar
 //! ```
 //! Sending goes through [`crate::submit::SubmitServices::submit_as`] with the
 //! session's authentication grant: the same sender rules, sending limits,
@@ -74,6 +77,8 @@ pub struct WebmailState {
     sieve: Option<Arc<crate::sieve_store::SieveLibrary>>,
     /// Preferences and password changes.
     pool: Option<sqlx::PgPool>,
+    /// CalDAV data root: answered invitations go to the default calendar.
+    dav_root: Option<PathBuf>,
 }
 
 impl WebmailState {
@@ -89,7 +94,14 @@ impl WebmailState {
             submit: std::sync::OnceLock::new(),
             sieve: None,
             pool: None,
+            dav_root: None,
         }
+    }
+
+    /// Enable answering calendar invitations ([`crate::itip`]).
+    pub fn with_dav_root(mut self, dav_root: PathBuf) -> Self {
+        self.dav_root = Some(dav_root);
+        self
     }
 
     /// Enable preferences and password changes (PostgreSQL).
@@ -145,6 +157,7 @@ impl WebmailState {
             .route("/api/v1/user/mail/prefs", get(get_prefs).put(put_prefs))
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/password", post(change_password))
+            .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
             // Base64 attachments: 25 MiB of files is about 34 MiB of JSON.
             .layer(axum::extract::DefaultBodyLimit::max(52 * 1024 * 1024))
             .with_state(self)
@@ -412,9 +425,10 @@ fn base_subject(subject: &str) -> (String, bool) {
 /// first) message of its conversation: linked by Message-ID, In-Reply-To and
 /// References; replies without those headers join the newest same-subject
 /// message they share a correspondent with (their sender is among its
-/// addresses or the other way round; the mailbox `owner` is in every message
-/// and does not count), so strangers' mail never merges.
-fn thread_groups(items: &[ThreadHeaders], owner: &str) -> Vec<usize> {
+/// addresses or the other way round; the mailbox `owner` addresses (own
+/// address and send-as identities, lowercase) are in every message and do not
+/// count), so strangers' mail never merges.
+fn thread_groups(items: &[ThreadHeaders], owner: &[String]) -> Vec<usize> {
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];
@@ -441,7 +455,7 @@ fn thread_groups(items: &[ThreadHeaders], owner: &str) -> Vec<usize> {
     let knows = |a: &ThreadHeaders, b: &ThreadHeaders| {
         a.from
             .as_ref()
-            .is_some_and(|from| from != owner && b.people.contains(from))
+            .is_some_and(|from| !owner.contains(from) && b.people.contains(from))
     };
     for (i, item) in items.iter().enumerate() {
         if !item.is_reply || !item.parents.is_empty() || item.subject.is_empty() {
@@ -510,11 +524,12 @@ async fn messages(
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, MAX_PAGE);
-    let owner = state
-        .users
-        .signed_in(&headers)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let address = state.users.signed_in(&headers).unwrap_or_default();
+    let mut owner = match &state.pool {
+        Some(pool) => identity_list(pool, &address).await,
+        None => vec![address],
+    };
+    owner.iter_mut().for_each(|a| a.make_ascii_lowercase());
     blocking(move || {
         let snapshot = mailbox
             .snapshot(&folder)
@@ -701,6 +716,7 @@ async fn message(
             "inline_images": inline_images,
             "attachments": attachments,
             "security": security_of(&message.raw),
+            "invite": parts.iter().any(crate::itip::is_invite),
         }))
         .into_response())
     })
@@ -1257,7 +1273,7 @@ fn clean_header(value: &str) -> String {
 }
 
 /// RFC 2047 for non-ASCII header text.
-fn encode_header(value: &str) -> String {
+pub(crate) fn encode_header(value: &str) -> String {
     let value = clean_header(value);
     if value.is_ascii() {
         return value;
@@ -2139,6 +2155,109 @@ async fn put_sieve(
     .await
 }
 
+/// The invitation (iTIP REQUEST) in a message, never one filed as junk.
+fn invitation(mailbox: &UserMailbox, folder: &str, uid: u32) -> Result<String, Response> {
+    let none = || reply(StatusCode::NOT_FOUND, "no invitation in this message");
+    if folder.eq_ignore_ascii_case("Junk") {
+        return Err(none());
+    }
+    let message = load(mailbox, folder, uid)?;
+    if crate::spam_policy::is_junk(&message.raw) {
+        return Err(none());
+    }
+    crate::itip::calendar_part(&message.raw, crate::itip::Method::Request).ok_or_else(none)
+}
+
+async fn invite(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<MessageQuery>,
+) -> Response {
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    blocking(move || {
+        let ics = invitation(&mailbox, &query.folder, query.uid)?;
+        Ok(Json(crate::itip::describe(&ics)).into_response())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct InviteAnswer {
+    folder: String,
+    uid: u32,
+    partstat: String,
+}
+
+/// Answer an invitation: REPLY to the organiser through submission (as the
+/// invited identity), then file or (declined) remove the calendar copy.
+async fn answer_invite(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(answer): Json<InviteAnswer>,
+) -> Response {
+    let Some((address, grant)) = state.users.session_grant(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let (Some((services, runtime)), Some(dav_root)) =
+        (state.submit.get().cloned(), state.dav_root.clone())
+    else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "sending is not configured");
+    };
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let identities = match &state.pool {
+        Some(pool) => identity_list(pool, &address).await,
+        None => vec![address.clone()],
+    };
+    blocking(move || {
+        let ics = invitation(&mailbox, &answer.folder, answer.uid)?;
+        let me = crate::itip::invited_as(&ics, &identities)
+            .ok_or_else(|| reply(StatusCode::FORBIDDEN, "you are not on the invitation"))?;
+        // Checked before anything is sent.
+        let path =
+            crate::itip::invite_path(&dav_root, &address, &ics, &identities).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::PermissionDenied => reply(
+                        StatusCode::FORBIDDEN,
+                        "this invitation claims to be organised by you",
+                    ),
+                    std::io::ErrorKind::AlreadyExists => reply(
+                        StatusCode::CONFLICT,
+                        "another event in your calendar has this invitation's ID",
+                    ),
+                    _ => reply(StatusCode::BAD_REQUEST, "cannot answer this invitation"),
+                }
+            })?;
+        let now = now_secs();
+        let (ics_reply, organizer) = crate::itip::reply_for(&ics, &me, &answer.partstat, now)
+            .ok_or_else(|| reply(StatusCode::BAD_REQUEST, "cannot answer this invitation"))?;
+        let recipients = [organizer];
+        let message = crate::itip::compose(
+            &me,
+            &recipients,
+            crate::itip::Method::Reply,
+            &ics_reply,
+            now,
+        );
+        services
+            .submit_as(runtime, grant, &me, &recipients, &message)
+            .map_err(|failure| reply(StatusCode::UNPROCESSABLE_ENTITY, &failure.text))?;
+        if crate::itip::file_invite(&path, &ics, &me, &answer.partstat).is_err() {
+            return Err(reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "answer sent; calendar unavailable",
+            ));
+        }
+        Ok(Json(json!({ "answered": answer.partstat })).into_response())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2308,18 +2427,29 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             // A stranger's same-subject reply never joins another sender's mail.
             item("", &[], "Re: Lunch", bob, me),
         ];
-        assert_eq!(thread_groups(&items, me), vec![0, 1, 0, 0, 0, 1, 6, 6]);
+        let owner = [me.to_owned()];
+        assert_eq!(thread_groups(&items, &owner), vec![0, 1, 0, 0, 0, 1, 6, 6]);
         let strangers = [
             item("", &[], "Re: Invoice", bob, me),
             item("f@x", &[], "Invoice", ann, me),
         ];
-        assert_eq!(thread_groups(&strangers, me), vec![0, 1]);
+        assert_eq!(thread_groups(&strangers, &owner), vec![0, 1]);
+        // Mail sent from a send-as identity is the owner too: it does not
+        // link unrelated same-subject mail from different people.
+        let alias = "team@x";
+        let via_alias = [
+            item("", &[], "Re: Report", alias, ann),
+            item("g@x", &[], "Report", bob, alias),
+        ];
+        assert_eq!(thread_groups(&via_alias, &owner), vec![0, 0]);
+        let owner = [me.to_owned(), alias.to_owned()];
+        assert_eq!(thread_groups(&via_alias, &owner), vec![0, 1]);
         assert_eq!(
             message_ids("<a@x> <b@x>\r\n <c@x>"),
             vec!["a@x", "b@x", "c@x"]
         );
         assert_eq!(base_subject("Re: FW: Hi"), ("hi".to_owned(), true));
-        assert!(thread_groups(&[], "me@x").is_empty());
+        assert!(thread_groups(&[], &owner).is_empty());
     }
 
     #[test]

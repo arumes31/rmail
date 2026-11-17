@@ -137,6 +137,22 @@ async fn effect_committed(
     result
 }
 
+async fn notice_claim(
+    app: &mut PgConnection,
+    guard: Guard,
+    version: i64,
+    scope: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut transaction = begin(app, guard, false).await;
+    let resets = sqlx::query_scalar("SELECT rmail.smtp_submission_limit_notice_claim($1,$2)")
+        .bind(version)
+        .bind(scope)
+        .fetch_one(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(resets)
+}
+
 async fn configure(owner: &mut PgConnection, enabled: bool, caps: (i64, i64, i64)) -> i64 {
     let mut transaction = begin(owner, Guard::Exclusive, false).await;
     let version = sqlx::query_scalar("UPDATE rmail.smtp_submission_limits_profile SET enabled=$1,max_events=$2,max_state_rows=$3,max_payload_bytes=$4 WHERE singleton RETURNING policy_version")
@@ -528,6 +544,60 @@ async fn submission_limits_store_postgres_contract() {
         unchanged, raw_counter,
         "bookkeeping charged a pre-DATA counter"
     );
+
+    // Limit notice mail claims (migration 45): one per scope and local day.
+    let version = configure(&mut owner, true, (4096, 100000, 67108864)).await;
+    let scope = "user|box|notice@example.invalid";
+    let first = notice_claim(&mut app, Guard::Exclusive, version, scope)
+        .await
+        .unwrap();
+    assert!(
+        first.as_deref().is_some_and(|r| r.ends_with(" 00:00 UTC")),
+        "{first:?}"
+    );
+    assert_eq!(
+        notice_claim(&mut app, Guard::Exclusive, version, scope)
+            .await
+            .unwrap(),
+        None,
+        "second notice in the same window"
+    );
+    assert!(
+        notice_claim(
+            &mut app,
+            Guard::Exclusive,
+            version,
+            "admin|box|example.invalid"
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "the admin copy has its own claim"
+    );
+    // The next local day: the claim expired, so a new notice goes out.
+    let mut transaction = begin(&mut owner, Guard::Exclusive, false).await;
+    sqlx::query("UPDATE rmail.smtp_submission_notices SET expires_at=clock_timestamp()-interval '1 second' WHERE notice_key=$1")
+        .bind(format!("mail|{scope}"))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    assert!(
+        notice_claim(&mut app, Guard::Exclusive, version, scope)
+            .await
+            .unwrap()
+            .is_some(),
+        "new window sends again"
+    );
+    refused(
+        notice_claim(&mut app, Guard::None, version, scope).await,
+        "42501",
+    );
+    refused(
+        notice_claim(&mut app, Guard::Exclusive, version + 1, scope).await,
+        "22023",
+    );
+
     app.close().await.unwrap();
     owner.close().await.unwrap();
     bootstrap.close().await.unwrap();

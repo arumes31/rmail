@@ -12,7 +12,8 @@
 //! the ETag is a hash of the content, the collection tag a hash of its
 //! listing; imported items keep their legacy ETag (and the collection its
 //! legacy sync token) until they change, see [`LegacyState`]. Old client
-//! URLs under `/dav.php/` redirect to `/dav/`. A shared calendar (see `shares.json` in a collection) appears in
+//! URLs under `/dav.php/` redirect to `/dav/` (a sharee's old share URL to the
+//! owner's collection, see [`LegacyShares`]). A shared calendar (see `shares.json` in a collection) appears in
 //! the grantee's calendar home with read or read-write access.
 //! REPORT bodies go through the bounded parser in [`crate::dav`]
 //! (multiget hrefs, calendar/address-book query filters, sync-collection).
@@ -87,6 +88,26 @@ pub struct DavState {
     root: PathBuf,
     auth: SmtpAuthenticator,
     throttle: Arc<crate::failure_throttle::FailureThrottle>,
+    /// Sends iTIP invitations / cancellations for organisers ([`crate::itip`]).
+    submit: std::sync::OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
+    /// Lower-case User-Agent substrings of clients that mail invitations
+    /// themselves (`ITIP_CLIENT_AGENTS`); the server does not schedule for them.
+    client_agents: Vec<String>,
+}
+
+/// `ITIP_CLIENT_AGENTS`: comma-separated, case-insensitive User-Agent
+/// substrings; unset or empty uses the default list, `none` lists none.
+fn client_agents(value: Option<&str>) -> Vec<String> {
+    let value = match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("none") => return Vec::new(),
+        Some(v) if !v.is_empty() => v,
+        _ => "Thunderbird,Evolution,eM Client",
+    };
+    value
+        .split(',')
+        .map(|agent| agent.trim().to_ascii_lowercase())
+        .filter(|agent| !agent.is_empty())
+        .collect()
 }
 
 impl DavState {
@@ -99,7 +120,18 @@ impl DavState {
             root,
             auth,
             throttle,
+            submit: std::sync::OnceLock::new(),
+            client_agents: client_agents(std::env::var("ITIP_CLIENT_AGENTS").ok().as_deref()),
         }
+    }
+
+    /// Send iTIP mail for events the signed-in user organises. Must be called
+    /// inside the server runtime; grants come from this server's sign-in.
+    pub fn enable_sending(&self, mut services: crate::submit::SubmitServices) {
+        services.auth = self.auth.clone();
+        let _ = self
+            .submit
+            .set((services, tokio::runtime::Handle::current()));
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -129,8 +161,47 @@ async fn well_known() -> Response {
 
 /// Client URLs of the previous server (`/dav.php/...`) move to `/dav/...`:
 /// 301 for GET/HEAD, 308 otherwise so PROPFIND/REPORT/PUT keep method and body.
-async fn legacy_redirect(method: Method, uri: axum::http::Uri) -> Response {
-    let rest = uri.path().strip_prefix("/dav.php").unwrap_or_default();
+/// A sharee's old URL of an imported shared calendar moves to the owner's
+/// collection, but only for the signed-in sharee, so it never reveals a share.
+/// Calendar collection URLs therefore ask for sign-in first (401, as `/dav`
+/// would): clients that send credentials only after a 401 (Thunderbird, iOS)
+/// still reach the share, and neither the answer nor its timing tells whether
+/// a share exists.
+async fn legacy_redirect(State(state): State<Arc<DavState>>, request: Request) -> Response {
+    let path = request.uri().path();
+    let collection = path
+        .strip_prefix("/dav.php/calendars/")
+        .is_some_and(|rest| {
+            let mut segments = rest.split('/');
+            segments.next().is_some_and(|s| !s.is_empty())
+                && segments.next().is_some_and(|s| !s.is_empty())
+        });
+    if !collection {
+        return redirect_to_dav(request.method(), request.uri(), None);
+    }
+    let client = request
+        .extensions()
+        .get::<crate::http_guard::ClientAddr>()
+        .map(|addr| addr.0);
+    let Some((address, _)) =
+        basic_sign_in(&state.auth, &state.throttle, request.headers(), client).await
+    else {
+        return unauthorized();
+    };
+    let shared = legacy_share_path(&state.root, path)
+        .filter(|(sharee, _)| *sharee == address)
+        .map(|(_, path)| path);
+    redirect_to_dav(request.method(), request.uri(), shared)
+}
+
+/// The redirect to `/dav` + `path` (default: the request path minus `/dav.php`).
+fn redirect_to_dav(method: &Method, uri: &axum::http::Uri, path: Option<String>) -> Response {
+    let rest = path.unwrap_or_else(|| {
+        uri.path()
+            .strip_prefix("/dav.php")
+            .unwrap_or_default()
+            .to_owned()
+    });
     let first = rest.trim_start_matches('/').split('/').next().unwrap_or("");
     if !["", "calendars", "addressbooks", "principals"].contains(&first) {
         return StatusCode::NOT_FOUND.into_response();
@@ -144,7 +215,7 @@ async fn legacy_redirect(method: Method, uri: axum::http::Uri) -> Response {
         location.push('?');
         location.push_str(query);
     }
-    let status = if method == Method::GET || method == Method::HEAD {
+    let status = if *method == Method::GET || *method == Method::HEAD {
         StatusCode::MOVED_PERMANENTLY
     } else {
         StatusCode::PERMANENT_REDIRECT
@@ -153,6 +224,50 @@ async fn legacy_redirect(method: Method, uri: axum::http::Uri) -> Response {
         Ok(value) => (status, [(header::LOCATION, value)]).into_response(),
         Err(_) => StatusCode::BAD_REQUEST.into_response(),
     }
+}
+
+/// Per-sharee file `rmail-import import-legacy` writes into
+/// `<root>/<sharee>/calendars/`, so the sharee's old calendar URLs keep working.
+const LEGACY_SHARES_FILE: &str = ".legacy-shares.json";
+const MAX_LEGACY_SHARES_BYTES: u64 = 1024 * 1024;
+
+/// Legacy share instance name -> (owner, owner's collection).
+pub type LegacyShares = std::collections::BTreeMap<String, (String, String)>;
+
+pub fn write_legacy_shares(
+    root: &Path,
+    sharee: &str,
+    shares: &LegacyShares,
+) -> std::io::Result<()> {
+    let dir = root.join(sharee).join(Kind::Calendar.dir());
+    std::fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec(shares).map_err(|_| std::io::ErrorKind::InvalidData)?;
+    write_atomic(&dir, LEGACY_SHARES_FILE, &bytes)
+}
+
+/// `/dav.php/calendars/<sharee>/<instance>[/rest]` of an imported share:
+/// (sharee, `/calendars/<owner>/<collection>[/rest]`).
+fn legacy_share_path(root: &Path, path: &str) -> Option<(String, String)> {
+    let mut parts = path.strip_prefix("/dav.php/calendars/")?.splitn(3, '/');
+    let sharee = percent_decode(parts.next()?).to_ascii_lowercase();
+    let instance = percent_decode(parts.next()?);
+    let rest = parts.next().map(|r| format!("/{r}")).unwrap_or_default();
+    if !segment_ok(&sharee) || !segment_ok(&instance) {
+        return None;
+    }
+    let home = root.join(&sharee).join(Kind::Calendar.dir());
+    // The sharee's own calendar of that name wins.
+    if home.join(&instance).is_dir() {
+        return None;
+    }
+    let file = home.join(LEGACY_SHARES_FILE);
+    if std::fs::metadata(&file).ok()?.len() > MAX_LEGACY_SHARES_BYTES {
+        return None;
+    }
+    let shares: LegacyShares = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let (owner, collection) = shares.get(&instance)?;
+    (segment_ok(owner) && segment_ok(collection))
+        .then(|| (sharee, format!("/calendars/{owner}/{collection}{rest}")))
 }
 
 /// Safe path segment (address, collection or item name).
@@ -347,17 +462,6 @@ fn unauthorized() -> Response {
         HeaderValue::from_static("Basic realm=\"Rmail calendars and contacts\", charset=\"UTF-8\""),
     );
     response
-}
-
-/// HTTP Basic with the mailbox credentials; returns the canonical address.
-async fn sign_in(
-    state: &DavState,
-    headers: &HeaderMap,
-    client: Option<std::net::IpAddr>,
-) -> Option<String> {
-    basic_sign_in(&state.auth, &state.throttle, headers, client)
-        .await
-        .map(|(address, _)| address)
 }
 
 /// HTTP Basic sign-in with mailbox credentials (DAV, ActiveSync): the
@@ -758,7 +862,8 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
         .extensions()
         .get::<crate::http_guard::ClientAddr>()
         .map(|addr| addr.0);
-    let Some(user) = sign_in(&state, &headers, client).await else {
+    let Some((user, grant)) = basic_sign_in(&state.auth, &state.throttle, &headers, client).await
+    else {
         return unauthorized();
     };
     let Some(target) = parse_target(&path) else {
@@ -770,7 +875,18 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
     };
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {
-        dispatch(&state2, &user, &method, &target, &headers, &body)
+        let scheduled = scheduled_item(&state2, &user, &method, &target, &headers);
+        let old = scheduled
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        let response = dispatch(&state2, &user, &method, &target, &headers, &body);
+        if let Some(path) = scheduled
+            && response.status().is_success()
+        {
+            let new = std::fs::read_to_string(&path).ok();
+            schedule(&state2, &user, grant, &path, old.as_deref(), new.as_deref());
+        }
+        response
     })
     .await
     {
@@ -1074,9 +1190,251 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
     }
 }
 
+/// The client mails invitations itself: its User-Agent contains one of `agents`.
+fn schedules_itself(agents: &[String], headers: &HeaderMap) -> bool {
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    agents.iter().any(|a| agent.contains(a.as_str()))
+}
+
+/// The owner's own calendar item a PUT / DELETE changes, when sending is on
+/// and the client does not mail invitations itself (`ITIP_CLIENT_AGENTS`).
+fn scheduled_item(
+    state: &DavState,
+    user: &str,
+    method: &Method,
+    target: &Target,
+    headers: &HeaderMap,
+) -> Option<PathBuf> {
+    let Target::Item(Kind::Calendar, owner, collection, item) = target else {
+        return None;
+    };
+    (owner == user
+        && (*method == Method::PUT || *method == Method::DELETE)
+        && !schedules_itself(&state.client_agents, headers)
+        && state.submit.get().is_some())
+    .then(|| {
+        state
+            .collection_dir(owner, Kind::Calendar, collection)
+            .join(item)
+    })
+}
+
+/// iMIP for the organiser's change of the item at `path` (see
+/// [`crate::itip::plan`]), sent through submission like any mail of the user
+/// after the DAV response. Best effort: a refused send is logged (and traced
+/// by submission) and never fails the DAV request.
+fn schedule(
+    state: &DavState,
+    user: &str,
+    grant: crate::smtp_auth::SmtpAuthGrant,
+    path: &Path,
+    old: Option<&str>,
+    new: Option<&str>,
+) {
+    let Some((services, runtime)) = state.submit.get().cloned() else {
+        return;
+    };
+    let owns = |address: &str| {
+        address == user || matches!(services.directory.may_send_as(address, user), Ok(true))
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mails = plan_change(&state.root, user, path, old, new, now, owns);
+    if mails.is_empty() {
+        return;
+    }
+    let grant = Arc::new(grant);
+    let user = user.to_owned();
+    let handle = runtime.clone();
+    drop(handle.spawn_blocking(move || {
+        for mail in mails {
+            let message = crate::itip::compose(
+                &mail.organizer,
+                &mail.recipients,
+                mail.method,
+                &mail.ics,
+                now,
+            );
+            let sent = send_with_retry(ITIP_RETRY_DELAY, || {
+                services.submit_as(
+                    runtime.clone(),
+                    grant.clone(),
+                    &mail.organizer,
+                    &mail.recipients,
+                    &message,
+                )
+            });
+            if let Err(failure) = sent {
+                eprintln!(
+                    "dav: iTIP {} for {user} not sent: {} {} {}",
+                    mail.method.as_str(),
+                    failure.code,
+                    failure.status,
+                    failure.text
+                );
+            }
+        }
+    }));
+}
+
+/// [`crate::itip::plan`] for the item at `path`. Clients move an event as a
+/// PUT into the new calendar, then a DELETE from the old one: neither is a
+/// new invitation or a cancellation while another copy of the UID exists.
+fn plan_change(
+    root: &Path,
+    user: &str,
+    path: &Path,
+    old: Option<&str>,
+    new: Option<&str>,
+    now: u64,
+    owns: impl Fn(&str) -> bool,
+) -> Vec<crate::itip::Outgoing> {
+    let mails = crate::itip::plan(old, new, now, &owns);
+    if mails.is_empty() {
+        return mails;
+    }
+    match (old, new) {
+        (None, Some(new)) => match crate::itip::other_copy(root, user, new, path) {
+            Some(copy) => crate::itip::plan(Some(&copy), Some(new), now, &owns),
+            None => mails,
+        },
+        (Some(old), None) if crate::itip::other_copy(root, user, old, path).is_some() => Vec::new(),
+        _ => mails,
+    }
+}
+
+/// A temporary refusal (scanner down, service busy) is retried once.
+const ITIP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn send_with_retry(
+    delay: std::time::Duration,
+    mut send: impl FnMut() -> Result<(), crate::lmtp::Failure>,
+) -> Result<(), crate::lmtp::Failure> {
+    match send() {
+        Err(failure) if (400..500).contains(&failure.code) => {
+            std::thread::sleep(delay);
+            send()
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_agents_list_and_retry() {
+        let default = client_agents(None);
+        assert_eq!(default, ["thunderbird", "evolution", "em client"]);
+        assert_eq!(client_agents(Some(" ")), default);
+        assert!(client_agents(Some("None")).is_empty());
+        assert_eq!(client_agents(Some("Foo, ,BAR")), ["foo", "bar"]);
+
+        let mut headers = HeaderMap::new();
+        assert!(!schedules_itself(&default, &headers));
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 Thunderbird/128.0"),
+        );
+        assert!(schedules_itself(&default, &headers));
+        assert!(
+            !schedules_itself(&[], &headers),
+            "none: the server schedules"
+        );
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("iOS/17.0 (21A329) dataaccessd/1.0"),
+        );
+        assert!(!schedules_itself(&default, &headers));
+
+        let temporary = || -> Result<(), crate::lmtp::Failure> {
+            Err(crate::lmtp::Failure::temporary("4.3.0", "scanner down"))
+        };
+        let mut calls = 0;
+        let sent = send_with_retry(std::time::Duration::ZERO, || {
+            calls += 1;
+            if calls == 1 { temporary() } else { Ok(()) }
+        });
+        assert!(sent.is_ok());
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        let refused = send_with_retry(std::time::Duration::ZERO, || {
+            calls += 1;
+            Err(crate::lmtp::Failure::new(554, "5.7.1", "limit"))
+        });
+        assert_eq!(refused.unwrap_err().code, 554);
+        assert_eq!(calls, 1, "a permanent refusal is not retried");
+    }
+
+    #[test]
+    fn moving_an_event_between_calendars_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ann@x.test/calendars");
+        let (work, private) = (home.join("work"), home.join("private"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        let event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:m-1\r\nDTSTART:20990101T100000Z\r\n\
+SUMMARY:Plan\r\nORGANIZER:mailto:ann@x.test\r\nATTENDEE:mailto:bob@y.test\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let owns = |a: &str| a == "ann@x.test";
+        let (old_path, new_path) = (work.join("m-1.ics"), private.join("copy.ics"));
+        std::fs::write(&old_path, event).unwrap();
+        // A new event elsewhere is an invitation.
+        let fresh = event.replace("UID:m-1", "UID:m-2");
+        let sent = plan_change(
+            dir.path(),
+            "ann@x.test",
+            &new_path,
+            None,
+            Some(&fresh),
+            0,
+            owns,
+        );
+        assert_eq!(sent.len(), 1);
+        // PUT of the same UID into another calendar: the old copy is the old
+        // version, unchanged, so nothing is sent.
+        std::fs::write(&new_path, event).unwrap();
+        let put = plan_change(
+            dir.path(),
+            "ann@x.test",
+            &new_path,
+            None,
+            Some(event),
+            0,
+            owns,
+        );
+        assert!(put.is_empty(), "{put:?}");
+        // DELETE of the old copy while the new one exists: no CANCEL.
+        std::fs::remove_file(&old_path).unwrap();
+        let delete = plan_change(
+            dir.path(),
+            "ann@x.test",
+            &old_path,
+            Some(event),
+            None,
+            0,
+            owns,
+        );
+        assert!(delete.is_empty(), "{delete:?}");
+        // Deleting the last copy cancels.
+        std::fs::remove_file(&new_path).unwrap();
+        let last = plan_change(
+            dir.path(),
+            "ann@x.test",
+            &new_path,
+            Some(event),
+            None,
+            0,
+            owns,
+        );
+        assert_eq!(last[0].method, crate::itip::Method::Cancel);
+    }
 
     #[test]
     fn paths_parse_and_reject_traversal() {
@@ -1372,19 +1730,123 @@ mod tests {
             ),
         ];
         for (method, uri, status, location) in cases {
-            let response = legacy_redirect(
-                Method::from_bytes(method.as_bytes()).unwrap(),
-                axum::http::Uri::from_static(uri),
-            )
-            .await;
+            let response = redirect_to_dav(
+                &Method::from_bytes(method.as_bytes()).unwrap(),
+                &axum::http::Uri::from_static(uri),
+                None,
+            );
             assert_eq!(response.status().as_u16(), status, "{uri}");
             assert_eq!(response.headers()[header::LOCATION], location, "{uri}");
         }
-        let other = legacy_redirect(
-            Method::GET,
-            axum::http::Uri::from_static("/dav.php/other/x"),
-        )
-        .await;
+        let other = redirect_to_dav(
+            &Method::GET,
+            &axum::http::Uri::from_static("/dav.php/other/x"),
+            None,
+        );
         assert_eq!(other.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn legacy_share_urls_map_to_the_owner_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = |p: &str| legacy_share_path(root, p);
+        assert_eq!(path("/dav.php/calendars/bob@x.test/ann-work/"), None);
+        let shares: LegacyShares = [(
+            "ann-work".to_owned(),
+            ("ann@x.test".to_owned(), "work".to_owned()),
+        )]
+        .into_iter()
+        .collect();
+        write_legacy_shares(root, "bob@x.test", &shares).unwrap();
+        for (old, new) in [
+            (
+                "/dav.php/calendars/bob@x.test/ann-work",
+                "/calendars/ann@x.test/work",
+            ),
+            (
+                "/dav.php/calendars/Bob%40x.test/ann-work/",
+                "/calendars/ann@x.test/work/",
+            ),
+            (
+                "/dav.php/calendars/bob@x.test/ann-work/e1.ics",
+                "/calendars/ann@x.test/work/e1.ics",
+            ),
+        ] {
+            assert_eq!(
+                path(old),
+                Some(("bob@x.test".to_owned(), new.to_owned())),
+                "{old}"
+            );
+        }
+        assert_eq!(path("/dav.php/calendars/bob@x.test/other/"), None);
+        assert_eq!(path("/dav.php/calendars/carol@x.test/ann-work/"), None);
+        assert_eq!(path("/dav.php/addressbooks/bob@x.test/ann-work/"), None);
+        assert_eq!(path("/dav.php/calendars/bob@x.test/%2e%2e/"), None);
+        let moved = redirect_to_dav(
+            &Method::from_bytes(b"REPORT").unwrap(),
+            &axum::http::Uri::from_static("/dav.php/calendars/bob@x.test/ann-work/"),
+            path("/dav.php/calendars/bob@x.test/ann-work/").map(|(_, p)| p),
+        );
+        assert_eq!(moved.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            moved.headers()[header::LOCATION],
+            "/dav/calendars/ann@x.test/work/"
+        );
+        // The sharee's own calendar of that name wins.
+        std::fs::create_dir_all(root.join("bob@x.test/calendars/ann-work")).unwrap();
+        assert_eq!(path("/dav.php/calendars/bob@x.test/ann-work/"), None);
+    }
+
+    #[tokio::test]
+    async fn legacy_calendar_urls_ask_for_sign_in_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares: LegacyShares = [(
+            "ann-work".to_owned(),
+            ("ann@x.test".to_owned(), "work".to_owned()),
+        )]
+        .into_iter()
+        .collect();
+        write_legacy_shares(dir.path(), "bob@x.test", &shares).unwrap();
+        let state = Arc::new(state(dir.path()));
+        let send = |method: &str, uri: &str, auth: Option<&'static str>| {
+            let mut request = axum::http::Request::builder().method(method).uri(uri);
+            if let Some(auth) = auth {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            legacy_redirect(
+                State(state.clone()),
+                request.body(axum::body::Body::empty()).unwrap(),
+            )
+        };
+        // Shared or not, with no or invalid credentials: the same 401, not a
+        // redirect the client would follow (and keep) without the share.
+        for uri in [
+            "/dav.php/calendars/bob@x.test/ann-work/",
+            "/dav.php/calendars/bob@x.test/ann-work/e1.ics",
+            "/dav.php/calendars/bob@x.test/other/",
+        ] {
+            for auth in [None, Some("Basic !!!")] {
+                let response = send("PROPFIND", uri, auth).await;
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+                assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+            }
+        }
+        // Other old URLs redirect without sign-in.
+        for (uri, location) in [
+            ("/dav.php/", "/dav/"),
+            (
+                "/dav.php/calendars/bob@x.test/",
+                "/dav/calendars/bob@x.test/",
+            ),
+            (
+                "/dav.php/principals/bob@x.test/",
+                "/dav/principals/bob@x.test/",
+            ),
+        ] {
+            let response = send("PROPFIND", uri, None).await;
+            assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT, "{uri}");
+            assert_eq!(response.headers()[header::LOCATION], location, "{uri}");
+        }
     }
 }

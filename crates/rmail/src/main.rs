@@ -549,7 +549,8 @@ async fn serve() -> Result<(), String> {
                 spam_learner.clone(),
             )
             .with_sieve(sieve_library.clone())
-            .with_pool(pool.clone()),
+            .with_pool(pool.clone())
+            .with_dav_root(layout.root.join("dav")),
         );
         // Calendars and contacts (CalDAV/CardDAV) with the mailbox password.
         let dav_root = layout.root.join("dav");
@@ -583,7 +584,7 @@ async fn serve() -> Result<(), String> {
             .map_err(|_| "invalid DAV rate limit configuration")?,
         );
         router = router.merge(rmail::admin_api::with_guard(
-            dav.router().merge(activesync.clone().router()),
+            dav.clone().router().merge(activesync.clone().router()),
             dav_guard,
         ));
         let pim = std::sync::Arc::new(rmail::pim::PimState::new(
@@ -666,13 +667,22 @@ async fn serve() -> Result<(), String> {
             Some(layout.root.join("greylist.json")),
         );
         services.spawn(greylist.clone().save_loop(stop.subscribe()));
-        // Addresses our users wrote to in the last 90 days skip greylisting.
-        // shortcut: in memory, so a restart greylists replies once; persist it
-        // like karma if that matters.
+        // Addresses our users wrote to in the last 90 days skip greylisting;
+        // kept across restarts like karma.
         let known_senders = std::sync::Arc::new(std::sync::Mutex::new(
             rmail::reputation_store::KnownSenders::new(65_536, 90 * 86_400)
                 .map_err(|_| "invalid known-senders limits")?,
         ));
+        let known_state = layout.root.join("known_senders.state");
+        if rmail::reputation_store::load_known_senders(&known_senders, &known_state).is_err() {
+            eprintln!("known-senders state could not be read; starting empty");
+        }
+        services.spawn({
+            let known = known_senders.clone();
+            rmail::reputation_store::persist_loop("known-senders", stop.subscribe(), move || {
+                rmail::reputation_store::save_known_senders(&known, &known_state)
+            })
+        });
         tokio::spawn({
             let greylist = greylist.clone();
             async move { greylist.load().await }
@@ -1152,6 +1162,11 @@ async fn serve() -> Result<(), String> {
                             home.clone(),
                         )?
                         .with_sender_lists(sender_lists.clone())
+                        .with_dav_root(layout.root.join("dav"))
+                        .with_reply_authserv(
+                            rmail::mx::ContentFilter::from_lookup(|key| std::env::var(key).ok())?
+                                .dmarc_authserv_id(),
+                        )
                         .with_srs(rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,
@@ -1313,10 +1328,17 @@ async fn serve() -> Result<(), String> {
                     mail_root: Some(layout.mail.clone()),
                     known: Some(known_senders.clone()),
                     routes: Some(smtp_routes.clone()),
+                    scan: rmail::submit::OutboundScan::from_lookup(|key| std::env::var(key).ok())?,
+                    stats: Some(stats_recorder.clone()),
+                    notices: Some(rmail::submit::LimitNotices::from_lookup(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    )?),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());
                 activesync.enable_sending(submit.clone());
+                dav.enable_sending(submit.clone());
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;

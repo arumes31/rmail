@@ -94,6 +94,11 @@ pub struct MaildirSink {
     lists: Option<Arc<crate::sender_lists::SenderLists>>,
     /// Sieve redirects to external targets get the SRS sender (as MX forwards).
     srs: Option<crate::mx::SrsRewriter>,
+    /// CalDAV data root: attendee answers (iTIP REPLY) update the events.
+    dav_root: Option<PathBuf>,
+    /// authserv-id of the MX's own `Authentication-Results` when rspamd
+    /// checks DMARC: a REPLY from outside must carry `dmarc=pass` there.
+    reply_authserv: Option<String>,
 }
 
 /// Current used bytes for one recipient domain, supplied by the caller.
@@ -236,7 +241,15 @@ impl MaildirSink {
             marks: None,
             lists: None,
             srs: None,
+            dav_root: None,
+            reply_authserv: None,
         })
+    }
+
+    /// Apply incoming iTIP REPLY mails to the organiser's events ([`crate::itip`]).
+    pub fn with_dav_root(mut self, dav_root: Option<PathBuf>) -> Self {
+        self.dav_root = dav_root;
+        self
     }
 
     /// Rewrite the envelope sender of Sieve redirects to external targets.
@@ -247,24 +260,31 @@ impl MaildirSink {
 
     /// Envelope sender for a Sieve redirect to `target`: SRS-rewritten when
     /// the target is not hosted here, so SPF passes at the receiver.
-    // shortcut: "hosted here" means a domain directory under the mail root; pass the directory's is_local_domain if homes move elsewhere.
     fn redirect_sender(&self, target: &str) -> Result<Option<String>, ()> {
         let (Some(srs), Some(sender)) = (self.srs.as_ref(), self.sender.as_deref()) else {
             return Ok(self.sender.clone());
         };
-        let domain = target
-            .rsplit_once('@')
-            .map_or("", |(_, domain)| domain)
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let local = !domain.is_empty()
-            && !domain.starts_with('.')
-            && !domain.contains(['/', '\\'])
-            && self.mail_root.join(&domain).is_dir();
-        if local {
+        let domain = target.rsplit_once('@').map_or("", |(_, domain)| domain);
+        if self.hosted(domain) {
             return Ok(Some(sender.to_owned()));
         }
         srs.forward(sender).map(Some)
+    }
+
+    // shortcut: "hosted here" means a domain directory under the mail root; pass the directory's is_local_domain if homes move elsewhere.
+    fn hosted(&self, domain: &str) -> bool {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        !domain.is_empty()
+            && !domain.starts_with('.')
+            && !domain.contains(['/', '\\'])
+            && self.mail_root.join(&domain).is_dir()
+    }
+
+    /// Require DMARC (our `Authentication-Results: <id>`) for REPLY mail
+    /// from outside; None trusts the From alone (no rspamd).
+    pub fn with_reply_authserv(mut self, authserv_id: Option<String>) -> Self {
+        self.reply_authserv = authserv_id;
+        self
     }
 
     /// Apply caller-supplied `identity_userdb.home` overrides.
@@ -570,6 +590,22 @@ impl MaildirSink {
     /// Run the recipient's Sieve script (when present) and apply its actions.
     fn deliver_recipient(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
         let junk = crate::spam_policy::is_junk(message);
+        // The answer is still delivered as mail; spam never touches a calendar.
+        if !junk
+            && let Some(root) = self.dav_root.clone()
+            && let Ok((owner, _)) = self.resolve(address)
+        {
+            // The recipient address (maybe an alias) and the mailbox count as
+            // the organiser's identities.
+            crate::itip::apply_reply(
+                &root,
+                &owner,
+                &[owner.as_str(), address],
+                self.reply_authserv.as_deref(),
+                |domain| self.hosted(domain),
+                message,
+            );
+        }
         let Some(scripts) = self.sieve.clone() else {
             return self.keep(address, junk, message);
         };
@@ -1217,6 +1253,52 @@ mod tests {
                     .len()
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn calendar_reply_updates_the_organizers_event_but_not_from_spam() {
+        let (root, mail_root) = root();
+        let dav = root.path().join("dav");
+        let event = dav.join("bob@example.test/calendars/default/m1.ics");
+        std::fs::create_dir_all(event.parent().unwrap()).unwrap();
+        std::fs::write(
+            &event,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:m1\r\nORGANIZER:mailto:bob@example.test\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_dav_root(Some(dav));
+        let reply = |partstat: &str| {
+            format!(
+                "From: eve@else.test\r\nContent-Type: text/calendar; method=REPLY\r\n\r\n\
+BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:m1\r\n\
+ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let spam = format!("X-Rmail-Spam: junk\r\n{}", reply("DECLINED"));
+        assert_eq!(
+            sink.deliver("bob@example.test", spam.as_bytes()),
+            DeliveryResult::Delivered
+        );
+        assert!(
+            std::fs::read_to_string(&event)
+                .unwrap()
+                .contains("NEEDS-ACTION")
+        );
+        assert_eq!(
+            sink.deliver("bob@example.test", reply("ACCEPTED").as_bytes()),
+            DeliveryResult::Delivered
+        );
+        assert!(
+            std::fs::read_to_string(&event)
+                .unwrap()
+                .contains("ATTENDEE;PARTSTAT=ACCEPTED:mailto:eve@else.test")
+        );
+        // The answer is still delivered as mail.
+        let maildir = mail_root.join("example.test").join("bob").join("Maildir");
+        assert_eq!(files(&maildir), 1);
     }
 
     #[test]

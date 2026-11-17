@@ -112,69 +112,8 @@ pub struct RecipientPlan {
     grant_address: String,
     identity: GrantIdentity,
     origin: CredentialOrigin,
-    context: PlanContext,
 }
 
-enum PlanContext {
-    Observed,
-    Mx,
-}
-
-/// Relay derives from a real observation or the MX receive context. Callers
-/// cannot supply an independent permission boolean.
-enum RecipientContext<'a> {
-    Observed(&'a SmtpAuthGrant),
-    // shortcut: MX context is unfinished WIP (no constructor, grant-less plan
-    // and generation-0 lookups unimplemented); finish before wiring a caller.
-    #[allow(dead_code)]
-    Mx {
-        relay_allowed: bool,
-    },
-}
-impl RecipientContext<'_> {
-    fn grant(&self) -> Option<&SmtpAuthGrant> {
-        match self {
-            Self::Observed(grant) => Some(grant),
-            Self::Mx { .. } => None,
-        }
-    }
-
-    fn is_live(&self) -> bool {
-        match self {
-            Self::Observed(_) => true,
-            Self::Mx { .. } => true,
-        }
-    }
-
-    fn check_live(&self) -> Result<(), RecipientError> {
-        if self.is_live() {
-            Ok(())
-        } else {
-            Err(RecipientError::InvalidGrant)
-        }
-    }
-
-    fn relay(&self, state: &Snapshot) -> bool {
-        match self {
-            Self::Observed(_) => state.relay,
-            Self::Mx { relay_allowed } => *relay_allowed,
-        }
-    }
-
-    fn plan_context(&self) -> PlanContext {
-        match self {
-            Self::Observed(_) => PlanContext::Observed,
-            Self::Mx { .. } => PlanContext::Mx,
-        }
-    }
-
-    fn matches_plan(&self, plan: &PlanContext) -> bool {
-        matches!(
-            (self, plan),
-            (Self::Observed(_), PlanContext::Observed) | (Self::Mx { .. }, PlanContext::Mx)
-        )
-    }
-}
 impl RecipientPlan {
     pub fn targets(&self) -> &[RecipientTarget] {
         &self.targets
@@ -475,17 +414,9 @@ impl Resolver<'_> {
             .charge(name.len() * 2 + 128, name.len() * 2 + 1)?;
         self.budget
             .query(self.budget.limits.max_text_bytes * 5 + 1024, 1)?;
-        let row = if self.generation != 0 {
-            sqlx::query("SELECT CASE WHEN octet_length(name)<=$3 THEN name END AS name,disabled,forward,CASE WHEN octet_length(forward_domain)<=$3 THEN forward_domain END AS forward_domain,force_route,CASE WHEN octet_length(force_route_host)<=$3 THEN force_route_host END AS force_route_host,domain_bin,CASE WHEN octet_length(domain_bin_address)<=$3 THEN domain_bin_address END AS domain_bin_address,coalesce(octet_length(name)>$3 OR octet_length(forward_domain)>$3 OR octet_length(force_route_host)>$3 OR octet_length(domain_bin_address)>$3,false) AS oversized FROM rmail.identity_recipient_domains WHERE generation_id=$1 AND name=$2 LIMIT 1")
+        let row = sqlx::query("SELECT CASE WHEN octet_length(name)<=$3 THEN name END AS name,disabled,forward,CASE WHEN octet_length(forward_domain)<=$3 THEN forward_domain END AS forward_domain,force_route,CASE WHEN octet_length(force_route_host)<=$3 THEN force_route_host END AS force_route_host,domain_bin,CASE WHEN octet_length(domain_bin_address)<=$3 THEN domain_bin_address END AS domain_bin_address,coalesce(octet_length(name)>$3 OR octet_length(forward_domain)>$3 OR octet_length(force_route_host)>$3 OR octet_length(domain_bin_address)>$3,false) AS oversized FROM rmail.identity_recipient_domains WHERE generation_id=$1 AND name=$2 LIMIT 1")
                 .bind(self.generation).bind(name).bind(self.budget.limits.max_text_bytes as i64)
-                .fetch_optional(&mut *self.db).await.map_err(unavailable)?
-        } else {
-            // MX (no grant): the view exposes only the activated generation;
-            // newest-first keeps the pick deterministic, never an old import.
-            sqlx::query("SELECT CASE WHEN octet_length(name)<=$2 THEN name END AS name,disabled,forward,CASE WHEN octet_length(forward_domain)<=$2 THEN forward_domain END AS forward_domain,force_route,CASE WHEN octet_length(force_route_host)<=$2 THEN force_route_host END AS force_route_host,domain_bin,CASE WHEN octet_length(domain_bin_address)<=$2 THEN domain_bin_address END AS domain_bin_address,coalesce(octet_length(name)>$2 OR octet_length(forward_domain)>$2 OR octet_length(force_route_host)>$2 OR octet_length(domain_bin_address)>$2,false) AS oversized FROM rmail.identity_recipient_domains WHERE name=$1 ORDER BY generation_id DESC LIMIT 1")
-                .bind(name).bind(self.budget.limits.max_text_bytes as i64)
-                .fetch_optional(&mut *self.db).await.map_err(unavailable)?
-        };
+                .fetch_optional(&mut *self.db).await.map_err(unavailable)?;
         self.budget.query_finished(row.iter())?;
         row.map(|r| {
             if col!(&r, "oversized") {
@@ -525,16 +456,9 @@ impl Resolver<'_> {
             .charge(address.len() * 2 + 128, address.len() * 2 + 1)?;
         self.budget
             .query(self.budget.limits.max_text_bytes + 1024, 1)?;
-        let row = if self.generation != 0 {
-            sqlx::query("SELECT disabled,redirect_only,CASE WHEN octet_length(redirect_to_legacy)<=$3 THEN redirect_to_legacy END AS redirect_to,discard,internal_only,coalesce(octet_length(redirect_to_legacy)>$3,false) AS oversized FROM rmail.identity_recipient_users WHERE generation_id=$1 AND address=$2 LIMIT 1")
+        let row = sqlx::query("SELECT disabled,redirect_only,CASE WHEN octet_length(redirect_to_legacy)<=$3 THEN redirect_to_legacy END AS redirect_to,discard,internal_only,coalesce(octet_length(redirect_to_legacy)>$3,false) AS oversized FROM rmail.identity_recipient_users WHERE generation_id=$1 AND address=$2 LIMIT 1")
                 .bind(self.generation).bind(address).bind(self.budget.limits.max_text_bytes as i64)
-                .fetch_optional(&mut *self.db).await.map_err(unavailable)?
-        } else {
-            // Same active-generation, newest-first rule as domain_exact.
-            sqlx::query("SELECT disabled,redirect_only,CASE WHEN octet_length(redirect_to_legacy)<=$2 THEN redirect_to_legacy END AS redirect_to,discard,internal_only,coalesce(octet_length(redirect_to_legacy)>$2,false) AS oversized FROM rmail.identity_recipient_users WHERE address=$1 ORDER BY generation_id DESC LIMIT 1")
-                .bind(address).bind(self.budget.limits.max_text_bytes as i64)
-                .fetch_optional(&mut *self.db).await.map_err(unavailable)?
-        };
+                .fetch_optional(&mut *self.db).await.map_err(unavailable)?;
         self.budget.query_finished(row.iter())?;
         let Some(row) = row else {
             return Ok(None);
@@ -867,41 +791,6 @@ async fn snapshot(
     })
 }
 
-#[allow(dead_code)]
-async fn mx_snapshot(
-    db: &mut PgConnection,
-    budget: &mut Budget,
-) -> Result<Snapshot, RecipientError> {
-    budget.charge(256, 1)?;
-    budget.query(1024, 1)?;
-    let row = sqlx::query("SELECT p.enabled,p.profile,p.policy_version,CASE WHEN octet_length(p.source_key)<=256 THEN p.source_key END AS source_key,coalesce(octet_length(p.source_key)>256,false) AS oversized,r.routing_version FROM rmail.smtp_recipient_policy_settings p LEFT JOIN rmail.smtp_recipient_routing_state r ON true LIMIT 1")
-        .fetch_optional(db).await.map_err(unavailable)?;
-    budget.query_finished(row.iter())?;
-    let row = row.ok_or(RecipientError::MissingPolicy)?;
-    if col!(&row, "oversized") {
-        return Err(RecipientError::LimitExceeded);
-    }
-    let enabled: Option<bool> = col!(&row, "enabled");
-    let enabled = enabled.ok_or(RecipientError::MissingPolicy)?;
-    let profile: String = col!(&row, "profile");
-    let source_key: String = col!(&row, "source_key");
-    let policy_version: i64 = col!(&row, "policy_version");
-    let routing_version: Option<i64> = col!(&row, "routing_version");
-    let routing_version = routing_version
-        .filter(|v| *v > 0)
-        .ok_or(RecipientError::Unavailable)?;
-    if profile != "RmailRecipientV1" || source_key.is_empty() || policy_version <= 0 {
-        return Err(RecipientError::Unavailable);
-    }
-    Ok(Snapshot {
-        enabled,
-        relay: false,
-        policy_version,
-        routing_version,
-        source_key,
-    })
-}
-
 impl SmtpAuthenticator {
     pub async fn inspect_recipient(
         &self,
@@ -930,26 +819,6 @@ impl SmtpAuthenticator {
         limits: RecipientLimits,
         after_snapshot: F,
     ) -> Result<RecipientResolution, RecipientError> {
-        self.inspect_recipient_in_context_after_snapshot(
-            RecipientContext::Observed(grant),
-            input,
-            input_profile,
-            limits,
-            after_snapshot,
-        )
-        .await
-    }
-
-    async fn inspect_recipient_in_context_after_snapshot<F: Future<Output = ()> + Send>(
-        &self,
-        context: RecipientContext<'_>,
-        input: &EnvelopeAddress,
-        input_profile: EnvelopeProfile,
-        limits: RecipientLimits,
-        after_snapshot: F,
-    ) -> Result<RecipientResolution, RecipientError> {
-        context.check_live()?;
-        let grant = context.grant().ok_or(RecipientError::InvalidGrant)?;
         if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
             return Err(RecipientError::InvalidGrant);
         }
@@ -964,7 +833,6 @@ impl SmtpAuthenticator {
             let mut db = PgConnection::connect_with(&self.options)
                 .await
                 .map_err(unavailable)?;
-            context.check_live()?;
             // https://docs.rs/sqlx/0.9.0/sqlx/trait.Connection.html#method.begin_with
             // https://www.postgresql.org/docs/18/transaction-iso.html#XACT-REPEATABLE-READ
             // SQLx transaction owns rollback on every error/cancellation. Its
@@ -973,14 +841,11 @@ impl SmtpAuthenticator {
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
                 .map_err(unavailable)?;
-            context.check_live()?;
             let state = snapshot(&mut transaction, grant, &mut budget).await?;
-            context.check_live()?;
             if !state.enabled {
                 return Err(RecipientError::PolicyDisabled);
             }
             after_snapshot.await;
-            context.check_live()?;
             budget.checkpoint()?;
             let original = budget.copy(input.original())?;
             let value = AddressValue::from_envelope(input, &mut budget)?;
@@ -988,11 +853,10 @@ impl SmtpAuthenticator {
                 db: &mut transaction,
                 generation: grant.identity.generation_id,
                 budget,
-                relay: context.relay(&state),
+                relay: state.relay,
             };
             let outcome = resolver.direct(value).await?;
             resolver.budget.checkpoint()?;
-            context.check_live()?;
             let result = match outcome {
                 DirectOutcome::NotLocal => RecipientResolution::NotLocal,
                 DirectOutcome::Rejected(reason) => RecipientResolution::Rejected(reason),
@@ -1012,12 +876,10 @@ impl SmtpAuthenticator {
                         grant_address: grant.address.clone(),
                         identity: grant.identity,
                         origin: grant.origin,
-                        context: context.plan_context(),
                     })
                 }
             };
             transaction.commit().await.map_err(unavailable)?;
-            context.check_live()?;
             Ok(result)
         })
         .await
@@ -1025,7 +887,6 @@ impl SmtpAuthenticator {
         if Instant::now() >= deadline {
             return Err(RecipientError::Timeout);
         }
-        context.check_live()?;
         Ok(result)
     }
 
@@ -1038,20 +899,7 @@ impl SmtpAuthenticator {
         grant: &SmtpAuthGrant,
         plan: &RecipientPlan,
     ) -> Result<bool, RecipientError> {
-        self.recipient_plan_is_current_in_context(RecipientContext::Observed(grant), plan)
-            .await
-    }
-
-    async fn recipient_plan_is_current_in_context(
-        &self,
-        context: RecipientContext<'_>,
-        plan: &RecipientPlan,
-    ) -> Result<bool, RecipientError> {
-        let Some(grant) = context.grant() else {
-            return Ok(false);
-        };
-        if !context.matches_plan(&plan.context)
-            || !Arc::ptr_eq(&self.issuer, &grant.issuer)
+        if !Arc::ptr_eq(&self.issuer, &grant.issuer)
             || !Arc::ptr_eq(&self.issuer, &plan.issuer)
             || grant.address != plan.grant_address
             || grant.identity != plan.identity
@@ -1071,9 +919,6 @@ impl SmtpAuthenticator {
             let mut db = PgConnection::connect_with(&self.options)
                 .await
                 .map_err(unavailable)?;
-            if !context.is_live() {
-                return Ok(false);
-            }
             let state = match snapshot(&mut db, grant, &mut budget).await {
                 Ok(state) => state,
                 Err(RecipientError::InvalidGrant | RecipientError::MissingPolicy) => {
@@ -1082,14 +927,13 @@ impl SmtpAuthenticator {
                 Err(error) => return Err(error),
             };
             budget.checkpoint()?;
-            Ok(context.matches_plan(&plan.context)
-                && state.enabled
+            Ok(state.enabled
                 && state.policy_version == plan.policy_version
                 && state.routing_version == plan.routing_version)
         })
         .await
         .map_err(|_| RecipientError::Timeout)??;
         budget.checkpoint()?;
-        Ok(current && context.matches_plan(&plan.context))
+        Ok(current)
     }
 }
