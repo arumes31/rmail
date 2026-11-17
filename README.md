@@ -275,6 +275,17 @@ dependency/            Dependency inventory and CVE audit
   days) without removing the mailbox.
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
   autodiscover and autoconfig for mail clients.
+- **Meeting invitations (iMIP)**: saving or deleting an event you organise
+  over CalDAV mails the attendees an invitation, update or cancellation
+  (iTIP REQUEST/CANCEL, RFC 6047) through normal submission, with your
+  sending limits and outbound rules; saving it unchanged sends nothing.
+  Attendee answers (REPLY) arriving by mail update their status in your event
+  (only from the attendee's own address, never from spam). Invitations you
+  receive stay in the inbox; webmail offers Accept / Tentative / Decline,
+  which answers the organiser and adds the event to your calendar. This is
+  iMIP only, not RFC 6638 server scheduling (`calendar-auto-schedule` is not
+  advertised): clients that mail invitations themselves (Thunderbird) can
+  cause a second copy unless attendees carry `SCHEDULE-AGENT=CLIENT`.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
 - **Operations**: liveness/readiness endpoints, token-protected monitoring

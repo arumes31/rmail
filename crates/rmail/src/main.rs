@@ -548,7 +548,8 @@ async fn serve() -> Result<(), String> {
                 spam_learner.clone(),
             )
             .with_sieve(sieve_library.clone())
-            .with_pool(pool.clone()),
+            .with_pool(pool.clone())
+            .with_dav_root(layout.root.join("dav")),
         );
         // Calendars and contacts (CalDAV/CardDAV) with the mailbox password.
         let dav_root = layout.root.join("dav");
@@ -582,7 +583,7 @@ async fn serve() -> Result<(), String> {
             .map_err(|_| "invalid DAV rate limit configuration")?,
         );
         router = router.merge(rmail::admin_api::with_guard(
-            dav.router().merge(activesync.clone().router()),
+            dav.clone().router().merge(activesync.clone().router()),
             dav_guard,
         ));
         let pim = std::sync::Arc::new(rmail::pim::PimState::new(
@@ -1151,6 +1152,7 @@ async fn serve() -> Result<(), String> {
                             home.clone(),
                         )?
                         .with_sender_lists(sender_lists.clone())
+                        .with_dav_root(layout.root.join("dav"))
                         .with_srs(rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,
@@ -1316,6 +1318,7 @@ async fn serve() -> Result<(), String> {
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());
                 activesync.enable_sending(submit.clone());
+                dav.enable_sending(submit.clone());
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;
