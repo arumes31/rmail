@@ -174,7 +174,7 @@ fi
 exec sleep infinity
 EOF
 write_compose ./fail Dockerfile
-if sh scripts/update.sh "$F" "$E"; then fail "case 2: update.sh succeeded"; fi
+if UPDATE_HEALTH_GRACE=5 sh scripts/update.sh "$F" "$E"; then fail "case 2: update.sh succeeded"; fi
 [ "$(image_of "$IMG")" = "$ORIG" ] || fail "case 2: $IMG not re-tagged to the old image"
 [ "$(q "SELECT to_regclass('rmail.updtest_failed') IS NULL")" = t ] || fail "case 2: migration table survived"
 [ "$(admins)" = 1 ] || fail "case 2: seeded admin not restored"

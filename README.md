@@ -116,7 +116,9 @@ falls back to `DATABASE_URL`. SQL files live in `crates/rmail/migrations/`.
 `scripts/update.sh [compose-file] [env-file]` (paths relative to the repo
 root) updates in stages: it tags the image of the running rmail as
 `<image>:previous` (`rmail:previous` with `compose.example.yaml`), builds the new image, stops rmail, dumps the `rmail` schema,
-runs the migrations, starts rmail and waits until it is healthy. Sending servers
+runs the migrations, starts rmail and waits up to 5 minutes until it is healthy
+(an `unhealthy` status counts only after `UPDATE_HEALTH_GRACE` seconds, default
+120, so a slow first start after a migration is not rolled back). Sending servers
 retry while rmail is stopped, so no mail is lost. Run it under `tmux` or
 `screen` so a dropped SSH session does not kill it halfway.
 

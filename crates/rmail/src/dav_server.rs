@@ -144,20 +144,34 @@ async fn well_known() -> Response {
 /// 301 for GET/HEAD, 308 otherwise so PROPFIND/REPORT/PUT keep method and body.
 /// A sharee's old URL of an imported shared calendar moves to the owner's
 /// collection, but only for the signed-in sharee, so it never reveals a share.
+/// Calendar collection URLs therefore ask for sign-in first (401, as `/dav`
+/// would): clients that send credentials only after a 401 (Thunderbird, iOS)
+/// still reach the share, and neither the answer nor its timing tells whether
+/// a share exists.
 async fn legacy_redirect(State(state): State<Arc<DavState>>, request: Request) -> Response {
-    let mut shared = None;
-    if request.headers().contains_key(header::AUTHORIZATION)
-        && let Some((sharee, path)) = legacy_share_path(&state.root, request.uri().path())
-    {
-        let client = request
-            .extensions()
-            .get::<crate::http_guard::ClientAddr>()
-            .map(|addr| addr.0);
-        let signed_in = basic_sign_in(&state.auth, &state.throttle, request.headers(), client).await;
-        if signed_in.is_some_and(|(address, _)| address == sharee) {
-            shared = Some(path);
-        }
+    let path = request.uri().path();
+    let collection = path
+        .strip_prefix("/dav.php/calendars/")
+        .is_some_and(|rest| {
+            let mut segments = rest.split('/');
+            segments.next().is_some_and(|s| !s.is_empty())
+                && segments.next().is_some_and(|s| !s.is_empty())
+        });
+    if !collection {
+        return redirect_to_dav(request.method(), request.uri(), None);
     }
+    let client = request
+        .extensions()
+        .get::<crate::http_guard::ClientAddr>()
+        .map(|addr| addr.0);
+    let Some((address, _)) =
+        basic_sign_in(&state.auth, &state.throttle, request.headers(), client).await
+    else {
+        return unauthorized();
+    };
+    let shared = legacy_share_path(&state.root, path)
+        .filter(|(sharee, _)| *sharee == address)
+        .map(|(_, path)| path);
     redirect_to_dav(request.method(), request.uri(), shared)
 }
 
@@ -1585,5 +1599,57 @@ mod tests {
         // The sharee's own calendar of that name wins.
         std::fs::create_dir_all(root.join("bob@x.test/calendars/ann-work")).unwrap();
         assert_eq!(path("/dav.php/calendars/bob@x.test/ann-work/"), None);
+    }
+
+    #[tokio::test]
+    async fn legacy_calendar_urls_ask_for_sign_in_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares: LegacyShares = [(
+            "ann-work".to_owned(),
+            ("ann@x.test".to_owned(), "work".to_owned()),
+        )]
+        .into_iter()
+        .collect();
+        write_legacy_shares(dir.path(), "bob@x.test", &shares).unwrap();
+        let state = Arc::new(state(dir.path()));
+        let send = |method: &str, uri: &str, auth: Option<&'static str>| {
+            let mut request = axum::http::Request::builder().method(method).uri(uri);
+            if let Some(auth) = auth {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            legacy_redirect(
+                State(state.clone()),
+                request.body(axum::body::Body::empty()).unwrap(),
+            )
+        };
+        // Shared or not, with no or invalid credentials: the same 401, not a
+        // redirect the client would follow (and keep) without the share.
+        for uri in [
+            "/dav.php/calendars/bob@x.test/ann-work/",
+            "/dav.php/calendars/bob@x.test/ann-work/e1.ics",
+            "/dav.php/calendars/bob@x.test/other/",
+        ] {
+            for auth in [None, Some("Basic !!!")] {
+                let response = send("PROPFIND", uri, auth).await;
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+                assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+            }
+        }
+        // Other old URLs redirect without sign-in.
+        for (uri, location) in [
+            ("/dav.php/", "/dav/"),
+            (
+                "/dav.php/calendars/bob@x.test/",
+                "/dav/calendars/bob@x.test/",
+            ),
+            (
+                "/dav.php/principals/bob@x.test/",
+                "/dav/principals/bob@x.test/",
+            ),
+        ] {
+            let response = send("PROPFIND", uri, None).await;
+            assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT, "{uri}");
+            assert_eq!(response.headers()[header::LOCATION], location, "{uri}");
+        }
     }
 }

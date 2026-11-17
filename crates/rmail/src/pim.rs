@@ -20,8 +20,8 @@
 //! Reminders are a standard `VALARM` (`ACTION:DISPLAY`, `TRIGGER:-PT15M`), so
 //! CalDAV and ActiveSync clients ring too; `reminder` is minutes before start.
 //! Recurring events are expanded within the listed range for FREQ=DAILY /
-//! WEEKLY / MONTHLY / YEARLY with INTERVAL, COUNT, UNTIL, BYDAY (weekly),
-//! EXDATE and `RECURRENCE-ID` overrides.
+//! WEEKLY / MONTHLY / YEARLY with INTERVAL, COUNT, UNTIL, WKST, BYDAY (daily
+//! and weekly), EXDATE and `RECURRENCE-ID` overrides.
 //! shortcut: other rule parts (BYSETPOS, BYMONTHDAY, monthly BYDAY, ...) and
 //! RDATE list the event at its first occurrence only; extend [`expand`] if
 //! users rely on those in web mail.
@@ -223,7 +223,7 @@ pub(crate) fn new_uid() -> String {
 }
 
 /// One `VEVENT`: its own properties (not those of nested `VALARM`s or of a
-/// `VTIMEZONE`) and the `TRIGGER`s (params, value) of its alarms.
+/// `VTIMEZONE`) and the `TRIGGER`s (params, value) of its `DISPLAY` alarms.
 #[derive(Default)]
 struct Vevent {
     props: Vec<(String, String, String)>,
@@ -239,6 +239,8 @@ impl Vevent {
 fn vevents(text: &str) -> Vec<Vevent> {
     let mut out = Vec::new();
     let mut stack: Vec<String> = Vec::new();
+    // The current alarm's TRIGGER and whether it is a DISPLAY alarm.
+    let mut alarm: (Option<(String, String)>, bool) = (None, true);
     for (name, params, value) in lines(text) {
         match name.as_str() {
             "BEGIN" => {
@@ -249,6 +251,15 @@ fn vevents(text: &str) -> Vec<Vevent> {
                 stack.push(component);
             }
             "END" => {
+                let at_alarm = stack.len() >= 2
+                    && stack[stack.len() - 1] == "VALARM"
+                    && stack[stack.len() - 2] == "VEVENT";
+                let (trigger, display) = std::mem::replace(&mut alarm, (None, true));
+                if let (true, true, Some(trigger), Some(event)) =
+                    (at_alarm, display, trigger, out.last_mut())
+                {
+                    event.triggers.push(trigger);
+                }
                 stack.pop();
             }
             _ => {
@@ -260,7 +271,10 @@ fn vevents(text: &str) -> Vec<Vevent> {
                 match (inner, outer) {
                     (Some("VEVENT"), _) => event.props.push((name, params, value)),
                     (Some("VALARM"), Some("VEVENT")) if name == "TRIGGER" => {
-                        event.triggers.push((params, value))
+                        alarm.0 = Some((params, value))
+                    }
+                    (Some("VALARM"), Some("VEVENT")) if name == "ACTION" => {
+                        alarm.1 = value.trim().eq_ignore_ascii_case("DISPLAY")
                     }
                     _ => {}
                 }
@@ -326,19 +340,35 @@ fn alarm_block(minutes: i64) -> String {
     )
 }
 
-/// The calendar text with every event's alarms replaced by one reminder (or
-/// removed); all other lines stay as they are. None without an event.
+/// The calendar text with every event's `DISPLAY` alarms (the reminders)
+/// replaced by one reminder (or removed); other alarms (`EMAIL`, `AUDIO`) and
+/// all other lines stay as they are. None without an event.
 fn with_reminder(text: &str, minutes: Option<i64>) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 120);
-    let (mut in_alarm, mut events) = (false, 0);
+    let mut events = 0;
+    // The lines of the alarm being read, and whether it is a reminder.
+    let mut alarm: Option<(String, bool)> = None;
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
-        let marker = line.trim().to_ascii_uppercase();
+        // Folded continuation lines (leading space or tab) are never markers.
+        let marker = if line.starts_with([' ', '\t']) {
+            String::new()
+        } else {
+            line.trim_end().to_ascii_uppercase()
+        };
         if marker == "BEGIN:VALARM" {
-            in_alarm = true;
+            alarm = Some((String::new(), false));
         }
-        if in_alarm {
-            in_alarm = marker != "END:VALARM";
+        if let Some((lines, display)) = &mut alarm {
+            lines.push_str(line);
+            lines.push_str("\r\n");
+            *display |= marker == "ACTION:DISPLAY";
+            if marker == "END:VALARM" {
+                if !*display {
+                    out.push_str(lines);
+                }
+                alarm = None;
+            }
             continue;
         }
         if marker == "END:VEVENT" {
@@ -349,6 +379,10 @@ fn with_reminder(text: &str, minutes: Option<i64>) -> Option<String> {
         }
         out.push_str(line);
         out.push_str("\r\n");
+    }
+    // An unterminated alarm stays as it was.
+    if let Some((lines, _)) = alarm {
+        out.push_str(&lines);
     }
     (events > 0).then_some(out)
 }
@@ -383,10 +417,11 @@ fn event_value(event: &Vevent, owner: &str, file: &str) -> Option<Value> {
     }))
 }
 
-/// Most occurrences one recurring event lists, and periods (days, weeks,
-/// months, years) the expansion steps through.
+/// Most occurrences one recurring event lists, periods (days, weeks, months,
+/// years) the expansion steps through past the range end, and at most in all.
 const MAX_OCCURRENCES: usize = 500;
 const MAX_PERIODS: i64 = 5000;
+const MAX_STEPS: i64 = 100_000;
 
 /// A date, with a wall-clock time unless it is an all-day value.
 type Moment = (time::Date, Option<time::Time>);
@@ -444,19 +479,27 @@ fn add_months(date: time::Date, months: i64) -> Option<time::Date> {
     time::Date::from_calendar_date(year, month, date.day()).ok()
 }
 
-/// Start times of a recurring event's occurrences, from `start` up to the
-/// day `last_day` (listing range end), skipping `excluded`. None when the
+/// Start times of a recurring event's occurrences from the day before
+/// `first_day` (listing range start) up to the day `last_day` (range end),
+/// skipping `excluded`; `utc` is whether DTSTART is in UTC. None when the
 /// rule uses parts this expansion does not support.
 fn expand(
     rule: &str,
     start: Moment,
+    utc: bool,
     excluded: &[Moment],
     first_day: Option<time::Date>,
     last_day: Option<time::Date>,
 ) -> Option<Vec<Moment>> {
     use time::Duration;
     let (mut freq, mut interval, mut count, mut until) = (String::new(), 1i64, None, None);
-    let mut days: Vec<i64> = Vec::new();
+    let (mut days, mut week_start): (Vec<i64>, i64) = (Vec::new(), 0);
+    let weekday = |day: &str| {
+        ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+            .iter()
+            .position(|d| d.eq_ignore_ascii_case(day.trim()))
+            .map(|i| i as i64)
+    };
     for part in rule.trim().split(';').filter(|p| !p.trim().is_empty()) {
         let (key, value) = part.split_once('=')?;
         let value = value.trim();
@@ -464,45 +507,51 @@ fn expand(
             "FREQ" => freq = value.to_ascii_uppercase(),
             "INTERVAL" => interval = value.parse().ok().filter(|i| (1..=1000).contains(i))?,
             "COUNT" => count = Some(value.parse::<u32>().ok()?),
-            "UNTIL" => until = Some(parse_ics(value)?.0),
+            "UNTIL" => until = Some(parse_ics(value)?),
             "BYDAY" => {
                 for day in value.split(',') {
-                    let index = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
-                        .iter()
-                        .position(|d| d.eq_ignore_ascii_case(day.trim()))?;
-                    days.push(index as i64);
+                    days.push(weekday(day)?);
                 }
             }
-            "WKST" => {}
+            "WKST" => week_start = weekday(value)?,
             _ => return None,
         }
     }
-    days.sort_unstable();
-    days.dedup();
+    // Days of the week as offsets from the week start, in date order.
+    let mut offsets: Vec<i64> = days
+        .iter()
+        .map(|d| (d - week_start).rem_euclid(7))
+        .collect();
+    offsets.sort_unstable();
+    offsets.dedup();
     let period_days = match freq.as_str() {
         "WEEKLY" => 7,
-        _ if !days.is_empty() => return None,
         "DAILY" => 1,
+        _ if !days.is_empty() => return None,
         "MONTHLY" => 31,
         "YEARLY" => 366,
         _ => return None,
     };
     let (first, clock) = start;
-    let week0 = first.checked_sub(Duration::days(i64::from(
-        first.weekday().number_days_from_monday(),
-    )))?;
+    let week0 = first.checked_sub(Duration::days(
+        (i64::from(first.weekday().number_days_from_monday()) - week_start).rem_euclid(7),
+    ))?;
     let candidates = |k: i64| -> Vec<time::Date> {
         let step = k * interval;
         match freq.as_str() {
             "DAILY" => first
                 .checked_add(Duration::days(step))
+                .filter(|d| {
+                    days.is_empty()
+                        || days.contains(&i64::from(d.weekday().number_days_from_monday()))
+                })
                 .into_iter()
                 .collect(),
             "WEEKLY" if days.is_empty() => first
                 .checked_add(Duration::weeks(step))
                 .into_iter()
                 .collect(),
-            "WEEKLY" => days
+            "WEEKLY" => offsets
                 .iter()
                 .filter_map(|d| week0.checked_add(Duration::days(step * 7 + d)))
                 .filter(|d| *d >= first)
@@ -511,15 +560,30 @@ fn expand(
             _ => add_months(first, step * 12).into_iter().collect(),
         }
     };
-    // Without COUNT, skip whole periods before the range (a conservative
-    // lower bound, so occurrences overlapping its start are still listed).
-    let skip = match (count, first_day) {
-        (None, Some(day)) => ((day - first).whole_days() / (period_days * interval) - 2).max(0),
+    let periods_to = |day: time::Date| (day - first).whole_days() / (period_days * interval);
+    // Skip whole periods before the range (a conservative lower bound, so
+    // occurrences overlapping its start are still listed). With COUNT only
+    // where each period has exactly one occurrence, so they can be counted.
+    let one_per_period = days.is_empty() && matches!(freq.as_str(), "DAILY" | "WEEKLY");
+    let skip = match first_day {
+        Some(day) if count.is_none() || one_per_period => (periods_to(day) - 2).max(0),
         _ => 0,
     };
+    let mut seen = if count.is_some() {
+        u32::try_from(skip).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    // Steps through the whole range (a COUNT series from long before it is
+    // counted from its start), bounded for absurd rules.
+    let limit = last_day
+        .map_or(0, periods_to)
+        .max(skip)
+        .saturating_add(MAX_PERIODS)
+        .min(skip.saturating_add(MAX_STEPS));
+    let from = first_day.and_then(|d| d.previous_day());
     let mut out = Vec::new();
-    let mut seen = 0u32;
-    for k in skip..skip + MAX_PERIODS {
+    for k in skip..limit {
         let mut dates = candidates(k);
         // DTSTART is always the first instance, even off the BYDAY pattern.
         if k == 0 && dates.first() != Some(&first) {
@@ -527,12 +591,14 @@ fn expand(
         }
         for date in dates {
             let moment = (date, clock);
-            // shortcut: UNTIL and EXDATE in another zone than DTSTART compare
-            // as wall-clock values.
-            let past_until = until.is_some_and(|end: Moment| match (end.1, clock) {
-                (Some(_), Some(_)) => moment > end,
-                _ => date > end.0,
-            });
+            // shortcut: UNTIL in UTC with a DTSTART in a zone (or floating)
+            // compares dates only, so the last day's occurrence is kept;
+            // EXDATE in another zone compares as wall-clock values.
+            let past_until =
+                until.is_some_and(|(end, end_utc): (Moment, bool)| match (end.1, clock) {
+                    (Some(_), Some(_)) if end_utc == utc => moment > end,
+                    _ => date > end.0,
+                });
             if past_until
                 || count.is_some_and(|c| seen >= c)
                 || last_day.is_some_and(|day| date > day)
@@ -544,7 +610,7 @@ fn expand(
             let skipped = excluded
                 .iter()
                 .any(|(day, at)| *day == date && (at.is_none() || *at == clock));
-            if !skipped {
+            if !skipped && from.is_none_or(|from| date >= from) {
                 out.push(moment);
             }
         }
@@ -579,7 +645,7 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
         for (_, _, list) in event.props.iter().filter(|(n, _, _)| n == "EXDATE") {
             excluded.extend(list.split(',').filter_map(|v| parse_ics(v).map(|(m, _)| m)));
         }
-        let Some(starts) = expand(&rule.2, start, &excluded, day(from), day(to)) else {
+        let Some(starts) = expand(&rule.2, start, utc, &excluded, day(from), day(to)) else {
             out.push(value);
             continue;
         };
@@ -785,7 +851,8 @@ async fn update_event(
     };
     // A hidden temporary file renamed over the event, so a failed write never
     // leaves a cut-off event behind.
-    let temporary = dir.join(format!(".{uid}.ics.tmp"));
+    // A unique name, so concurrent updates never write the same file.
+    let temporary = dir.join(format!(".{uid}.{}.ics.tmp", new_uid()));
     match std::fs::write(&temporary, updated).and_then(|()| std::fs::rename(&temporary, &path)) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => {
@@ -1584,7 +1651,7 @@ DTEND;TZID=Europe/Vienna:20261116T101500\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let day = |v: &str| Some(m(v).0);
         let run = |rule: &str, start: &str, excluded: &[&str]| {
             let excluded: Vec<Moment> = excluded.iter().map(|v| m(v)).collect();
-            expand(rule, m(start), &excluded, None, None)
+            expand(rule, m(start), false, &excluded, None, None)
                 .unwrap()
                 .into_iter()
                 .map(|x| format_ics(x, false))
@@ -1647,7 +1714,7 @@ DTEND;TZID=Europe/Vienna:20261116T101500\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             "FREQ=WEEKLY;BYDAY=1MO",
         ] {
             assert!(
-                expand(unsupported, m("20260101"), &[], None, None).is_none(),
+                expand(unsupported, m("20260101"), false, &[], None, None).is_none(),
                 "{unsupported}"
             );
         }
@@ -1655,6 +1722,7 @@ DTEND;TZID=Europe/Vienna:20261116T101500\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let late = expand(
             "FREQ=DAILY",
             m("20200101T090000"),
+            false,
             &[],
             day("20261110"),
             day("20261112"),
@@ -1690,5 +1758,121 @@ DTEND;TZID=Europe/Vienna:20261116T101500\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             file_events(single, "a", "d.ics", "2026-12-01", "2027-01-01").len(),
             1
         );
+    }
+
+    #[test]
+    fn reminders_keep_folded_lines_and_other_alarms() {
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:i\r\nDTSTART:20261102T090000Z\r\n\
+DESCRIPTION:Agenda follows\r\n END:VEVENT\r\n\tBEGIN:VALARM\r\n\
+BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:x\r\nTRIGGER:-PT1H\r\nEND:VALARM\r\n\
+BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        // Only the DISPLAY alarm is the reminder.
+        assert_eq!(event_json(text, "a", "i.ics").unwrap()["reminder"], 15);
+        let changed = with_reminder(text, Some(30)).unwrap();
+        assert!(
+            changed.contains("DESCRIPTION:Agenda follows\r\n END:VEVENT\r\n\tBEGIN:VALARM\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\n"),
+            "{changed}"
+        );
+        assert!(changed.contains("TRIGGER:-PT1H\r\nEND:VALARM\r\n"));
+        assert!(!changed.contains("-PT15M"));
+        assert!(
+            changed.ends_with("TRIGGER:-PT30M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        );
+        let events = vevents(&changed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].triggers,
+            vec![(String::new(), "-PT30M".to_owned())]
+        );
+        assert_eq!(
+            events[0].get("DESCRIPTION").unwrap().2,
+            "Agenda followsEND:VEVENTBEGIN:VALARM"
+        );
+        let removed = with_reminder(&changed, None).unwrap();
+        assert!(removed.contains("ACTION:EMAIL") && !removed.contains("ACTION:DISPLAY"));
+    }
+
+    #[test]
+    fn recurrences_until_count_wkst_and_weekdays() {
+        let m = |v: &str| parse_ics(v).unwrap().0;
+        let day = |v: &str| Some(m(v).0);
+        let run = |rule: &str, start: &str, utc: bool| {
+            expand(rule, m(start), utc, &[], None, None)
+                .unwrap()
+                .into_iter()
+                .map(|x| format_ics(x, false))
+                .collect::<Vec<_>>()
+        };
+        // UNTIL in UTC with DTSTART in a zone east of UTC (Outlook, Apple,
+        // Thunderbird) or at the day's end (Google) keeps the last day.
+        for until in ["20261123T080000Z", "20261123T225959Z"] {
+            let rule = format!("FREQ=WEEKLY;UNTIL={until}");
+            assert_eq!(run(&rule, "20261102T090000", false).len(), 4, "{until}");
+        }
+        // Both in UTC compare times.
+        assert_eq!(
+            run(
+                "FREQ=WEEKLY;UNTIL=20261123T080000Z",
+                "20261102T090000Z",
+                true
+            )
+            .len(),
+            3
+        );
+        // RFC 5545: WKST changes which days fall into an INTERVAL=2 week.
+        assert_eq!(
+            run(
+                "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU",
+                "19970805T090000",
+                false
+            ),
+            [
+                "19970805T090000",
+                "19970817T090000",
+                "19970819T090000",
+                "19970831T090000"
+            ]
+        );
+        assert_eq!(
+            run(
+                "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO",
+                "19970805T090000",
+                false
+            ),
+            [
+                "19970805T090000",
+                "19970810T090000",
+                "19970819T090000",
+                "19970824T090000"
+            ]
+        );
+        // Every weekday (Thunderbird); 2026-11-06 is a Friday.
+        assert_eq!(
+            run(
+                "FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=4",
+                "20261106T090000",
+                false
+            ),
+            [
+                "20261106T090000",
+                "20261109T090000",
+                "20261110T090000",
+                "20261111T090000"
+            ]
+        );
+        // A COUNT series from long before the range is listed in it.
+        let ranged = |rule: &str, start: &str| {
+            expand(rule, m(start), false, &[], day("20261101"), day("20261130")).unwrap()
+        };
+        let daily = ranged("FREQ=DAILY;COUNT=730", "20250601");
+        assert_eq!(daily.len(), 31);
+        assert_eq!(daily[0].0, m("20261031").0);
+        assert!(ranged("FREQ=DAILY;COUNT=10", "20250601").is_empty());
+        // ... also beyond 5000 periods when they cannot be skipped.
+        let weekdays = ranged("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=50000", "19900101");
+        assert_eq!(weekdays.len(), 21);
+        assert_eq!(weekdays[0].0, m("20261102").0);
+        // COUNT ends inside the range: 2025-06-01 + 529 days = 2026-11-12.
+        assert_eq!(ranged("FREQ=DAILY;COUNT=530", "20250601").len(), 13);
     }
 }

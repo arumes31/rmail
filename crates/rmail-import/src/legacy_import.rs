@@ -39,15 +39,20 @@ fn open(path: &Path) -> Result<Option<Connection>, String> {
         return Ok(None);
     }
     // immutable=1 never reads the -wal file, so changes still in it would be
-    // missed (it also keeps SQLite's WAL code, RUSTSEC-2026-0459, out of reach).
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
-        return Err(format!(
-            "{} has a non-empty -wal file: copy the data while the legacy server is stopped, \
-             or run `sqlite3 <copy> 'PRAGMA wal_checkpoint(TRUNCATE)'` on the copy first",
-            path.display()
-        ));
+    // missed, and never rolls back a hot -journal, so a copy taken mid
+    // transaction would be read torn (it also keeps SQLite's WAL code,
+    // RUSTSEC-2026-0459, out of reach). The import image has no sqlite3.
+    for suffix in ["-wal", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        if std::fs::metadata(&side).is_ok_and(|m| m.len() > 0) {
+            return Err(format!(
+                "{} has a non-empty {suffix} file: copy the data while the legacy server is \
+                 stopped, or open the copy once with sqlite3 on the host (for example \
+                 `sqlite3 <copy> 'PRAGMA wal_checkpoint(TRUNCATE)'`) and import again",
+                path.display()
+            ));
+        }
     }
     Ok(open_immutable(path))
 }
@@ -1729,5 +1734,17 @@ mod tests {
         assert!(open(&path).unwrap_err().contains("-wal"));
         drop(writer); // checkpoints and removes the -wal file
         assert!(open(&path).unwrap().is_some());
+        // A hot rollback journal (copy taken mid transaction) is refused too;
+        // an empty one is left over from a finished transaction.
+        let mut journal = path.as_os_str().to_owned();
+        journal.push("-journal");
+        std::fs::write(&journal, b"").unwrap();
+        assert!(open(&path).unwrap().is_some());
+        std::fs::write(&journal, b"x").unwrap();
+        let refused = open(&path).unwrap_err();
+        assert!(
+            refused.contains("-journal") && refused.contains("host"),
+            "{refused}"
+        );
     }
 }

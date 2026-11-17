@@ -7,6 +7,9 @@
 # previous image, schema dropped and restored from the dump, rmail restarted.
 # Senders retry while rmail is stopped (SMTP 4xx/connection refused), so no mail
 # is lost. Run it under tmux or screen.
+# UPDATE_HEALTH_GRACE (seconds, default 120): an "unhealthy" rmail counts as
+# failed only this long after the start (slow first start after a migration);
+# not healthy within 5 minutes always fails.
 #
 #   scripts/update.sh [compose-file] [env-file]   (paths relative to the repo root)
 set -eu
@@ -25,13 +28,16 @@ if [ -n "$AGE_TO" ] && ! command -v age >/dev/null; then
   echo "BACKUP_AGE_RECIPIENT is set but age is not installed on this host" >&2
   exit 1
 fi
+GRACE=${UPDATE_HEALTH_GRACE:-120}
+case $GRACE in '' | *[!0-9]*) echo "UPDATE_HEALTH_GRACE must be seconds" >&2; exit 1 ;; esac
 DUMP="$BACKUPS/db/pre-update-$(date -u +%Y%m%d-%H%M%S).dump"
 
 CID=$(dc ps -q rmail)
 [ -n "$CID" ] || { echo "rmail is not running" >&2; exit 1; }
 # The image name from the compose file (rmail:latest in compose.example.yaml).
 IMAGE=$(docker inspect -f '{{.Config.Image}}' "$CID")
-PREVIOUS="${IMAGE%:*}:previous"
+# Strip a :tag, but not the port of an untagged registry:5000/rmail.
+case ${IMAGE##*:} in */*) PREVIOUS="$IMAGE:previous" ;; *) PREVIOUS="${IMAGE%:*}:previous" ;; esac
 echo "== 1/4 keep the running image as $PREVIOUS, build the new one"
 RUNNING=$(docker inspect -f '{{.Image}}' "$CID")
 # Gone when it was removed or re-tagged and pruned since rmail started.
@@ -77,14 +83,15 @@ dc run --rm migrate
 
 echo "== 4/4 start rmail and wait until healthy"
 dc up -d --no-build rmail
-i=0
+started=$(date +%s)
 while :; do
   st=$(docker inspect -f '{{.State.Health.Status}}' "$(dc ps -q rmail)" 2>/dev/null || true)
   [ "$st" != healthy ] || break
-  # unhealthy = the image's health check retries are used up: roll back now.
-  [ "$st" != unhealthy ] || exit 1
-  i=$((i + 1))
-  [ "$i" -lt 60 ] || exit 1
+  elapsed=$(($(date +%s) - started))
+  # unhealthy = the image's health check retries are used up (about 40 s), which
+  # a slow first start after a migration can reach: roll back after the grace.
+  [ "$st" != unhealthy ] || [ "$elapsed" -lt "$GRACE" ] || exit 1
+  [ "$elapsed" -lt 300 ] || exit 1
   sleep 5
 done
 trap - EXIT INT TERM HUP
