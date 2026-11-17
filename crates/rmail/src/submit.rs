@@ -159,6 +159,41 @@ fn limit_notice_message(
     .into_bytes()
 }
 
+/// `(recipient, once-per-day claim scope)` of each limit notice `flags` ask
+/// for. The admin and domain admin get one copy per domain (relay: per
+/// route) and limit, not one per mailbox; domain admins have no address of
+/// their own, so theirs goes to `postmaster@<domain>`.
+fn notice_targets(
+    flags: crate::smtp_auth::NoticeFlags,
+    kind: &str,
+    user: &str,
+    admin: Option<&str>,
+) -> Vec<(String, String)> {
+    let domain = user.rsplit_once('@').map_or("", |(_, domain)| domain);
+    // A relay limit is one counter for every domain.
+    let group = if kind.starts_with("relay|") {
+        "*"
+    } else {
+        domain
+    };
+    let mut targets = Vec::new();
+    if flags.user {
+        targets.push((user.to_owned(), format!("user|{kind}|{user}")));
+    }
+    if flags.admin
+        && let Some(admin) = admin
+    {
+        targets.push((admin.to_owned(), format!("admin|{kind}|{group}")));
+    }
+    if flags.domain_admin && !domain.is_empty() {
+        targets.push((
+            format!("postmaster@{domain}"),
+            format!("domain-admin|{kind}|{domain}"),
+        ));
+    }
+    targets
+}
+
 /// Recipients that leave this server, counted per outbound relay: the host of
 /// the send connector for their domain, or `direct` for normal MX delivery.
 fn relay_groups(
@@ -200,7 +235,38 @@ impl SubmitServices {
         recipients: &[String],
         message: &[u8],
     ) -> Result<(), Failure> {
-        if let Some(failure) = size_failure(recipients.len(), message.len()) {
+        let mut sink = match self.prepared_sink(runtime, grant, sender, recipients, message.len()) {
+            Ok(sink) => sink,
+            Err(failure) => {
+                crate::message_trace::record(self.trace.as_ref(), || {
+                    crate::message_trace::Event::about(
+                        crate::message_trace::Direction::Outbound,
+                        "rejected",
+                        Some(sender),
+                        recipients,
+                        message,
+                        &format!("{} {} {}", failure.code, failure.status, failure.text),
+                    )
+                });
+                return Err(failure);
+            }
+        };
+        match sink.accept(recipients, message) {
+            DeliveryResult::Delivered => Ok(()),
+            DeliveryResult::Failed(failure) => Err(failure),
+        }
+    }
+
+    /// The sink for [`Self::submit_as`] once sender and limits passed.
+    fn prepared_sink(
+        &self,
+        runtime: tokio::runtime::Handle,
+        grant: Arc<SmtpAuthGrant>,
+        sender: &str,
+        recipients: &[String],
+        message_bytes: usize,
+    ) -> Result<SubmitSink, Failure> {
+        if let Some(failure) = size_failure(recipients.len(), message_bytes) {
             return Err(failure);
         }
         let mut sink = SubmitSink {
@@ -236,10 +302,7 @@ impl SubmitServices {
         if let Some(failure) = sink.check_data(recipients) {
             return Err(failure);
         }
-        match sink.accept(recipients, message) {
-            DeliveryResult::Delivered => Ok(()),
-            DeliveryResult::Failed(failure) => Err(failure),
-        }
+        Ok(sink)
     }
 
     /// Must be called inside the Tokio runtime that serves the sessions.
@@ -483,17 +546,17 @@ impl SubmitSink {
         // Wording for the box/domain/relay day limits.
         match verdict {
             Ok(None | Some(Decision::Allowed)) => None,
-            Ok(Some(Decision::DeniedBox)) => Some(Failure::new(
+            Ok(Some(Decision::DeniedBox(_))) => Some(Failure::new(
                 554,
                 "5.7.1",
                 "Please contact your system administrator. This email account sent too many emails.",
             )),
-            Ok(Some(Decision::DeniedDomain)) => Some(Failure::new(
+            Ok(Some(Decision::DeniedDomain(_))) => Some(Failure::new(
                 554,
                 "5.7.1",
                 "Please contact your system administrator. This domain sent too many emails.",
             )),
-            Ok(Some(Decision::DeniedRelay)) => Some(Failure::new(
+            Ok(Some(Decision::DeniedRelay(_))) => Some(Failure::new(
                 554,
                 "5.7.1",
                 "Please contact your system administrator. The sending limit for this route is reached.",
@@ -506,8 +569,9 @@ impl SubmitSink {
         }
     }
 
-    /// Mail the user (and the admin copy) once per limit and local day when
-    /// `decision` refused a message. Best effort: never changes the reply.
+    /// Mail the recipients the denying rule's notify flags name, each once
+    /// per limit and local day, when `decision` refused a message. Best
+    /// effort: never changes the reply.
     fn limit_notice(
         &self,
         account: &Account,
@@ -519,50 +583,58 @@ impl SubmitSink {
             return;
         };
         let user = &account.address;
-        let (scope, limit) = match (decision, relay) {
-            (Decision::Allowed, _) => return,
-            (Decision::DeniedBox, _) => {
-                (format!("box|{user}"), "its daily sending limit".to_owned())
-            }
-            (Decision::DeniedDomain, _) => (
-                format!("domain|{user}"),
-                "the daily sending limit of its domain".to_owned(),
+        let (kind, limit, flags) = match decision {
+            Decision::Allowed => return,
+            Decision::DeniedBox(flags) => (
+                "box".to_owned(),
+                "its daily sending limit".to_owned(),
+                flags,
             ),
-            (Decision::DeniedRelay, relay) => {
+            Decision::DeniedDomain(flags) => (
+                "domain".to_owned(),
+                "the daily sending limit of its domain".to_owned(),
+                flags,
+            ),
+            Decision::DeniedRelay(flags) => {
                 let relay = relay.map_or("direct", |r| r.as_str());
                 (
-                    format!("relay|{relay}|{user}"),
+                    format!("relay|{relay}"),
                     format!("the daily sending limit of the outbound route {relay}"),
+                    flags,
                 )
             }
         };
-        let resets = match self.runtime.block_on(
-            self.services
-                .auth
-                .claim_limit_notice(&account.grant, &scope),
-        ) {
-            Ok(Some(resets)) => resets,
-            Ok(None) => return,
-            Err(error) => {
-                eprintln!("submission limit notice for {user} skipped: {error}");
-                return;
-            }
-        };
         let now = crate::reputation_store::unix_now();
-        for recipient in std::iter::once(user).chain(notices.admin.as_ref()) {
+        let mut queued = false;
+        for (recipient, scope) in notice_targets(flags, &kind, user, notices.admin.as_deref()) {
+            let resets = match self.runtime.block_on(
+                self.services
+                    .auth
+                    .claim_limit_notice(&account.grant, &scope),
+            ) {
+                Ok(Some(resets)) => resets,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("submission limit notice for {user} skipped: {error}");
+                    return;
+                }
+            };
             let message =
-                limit_notice_message(&notices.hostname, recipient, user, &limit, &resets, now);
+                limit_notice_message(&notices.hostname, &recipient, user, &limit, &resets, now);
             // Null sender: a notice never bounces back into a loop.
             if self
                 .services
                 .queue
-                .publish(None, std::slice::from_ref(recipient), &message)
+                .publish(None, std::slice::from_ref(&recipient), &message)
                 .is_err()
             {
                 eprintln!("submission limit notice to {recipient} could not be queued");
             }
+            queued = true;
         }
-        self.services.wake.notify_one();
+        if queued {
+            self.services.wake.notify_one();
+        }
     }
 
     /// Charge the day counters once the message is durably queued; the mail
@@ -1309,5 +1381,41 @@ mod tests {
         assert!(text.contains("\r\nAuto-Submitted: auto-generated\r\n"));
         assert!(text.contains("reached its daily sending limit."));
         assert!(text.contains("resets at 2026-11-18 00:00 Europe/Vienna."));
+    }
+
+    #[test]
+    fn limit_notices_follow_the_rule_flags() {
+        use crate::smtp_auth::NoticeFlags;
+        let all = NoticeFlags {
+            user: true,
+            admin: true,
+            domain_admin: true,
+        };
+        let targets =
+            |flags, kind, user| super::notice_targets(flags, kind, user, Some("boss@x.org"));
+        assert_eq!(
+            targets(all, "box", "al@ex.test"),
+            [
+                ("al@ex.test".to_owned(), "user|box|al@ex.test".to_owned()),
+                ("boss@x.org".to_owned(), "admin|box|ex.test".to_owned()),
+                (
+                    "postmaster@ex.test".to_owned(),
+                    "domain-admin|box|ex.test".to_owned()
+                ),
+            ]
+        );
+        // The admin copy is claimed per domain and limit, not per mailbox.
+        assert_eq!(targets(all, "box", "bo@ex.test")[1].1, "admin|box|ex.test");
+        assert_eq!(
+            targets(all, "relay|smtp.relay", "al@ex.test")[1].1,
+            "admin|relay|smtp.relay|*"
+        );
+        assert!(targets(NoticeFlags::default(), "box", "al@ex.test").is_empty());
+        // A block without a rule: the admin only.
+        assert_eq!(
+            targets(NoticeFlags::ADMIN, "box", "al@ex.test"),
+            [("boss@x.org".to_owned(), "admin|box|ex.test".to_owned())]
+        );
+        assert!(super::notice_targets(NoticeFlags::ADMIN, "box", "al@ex.test", None).is_empty());
     }
 }

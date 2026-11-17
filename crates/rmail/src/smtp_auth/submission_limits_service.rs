@@ -10,33 +10,36 @@ use sqlx::{Connection, PgConnection, Postgres, Row, Transaction};
 use std::sync::Arc;
 use tokio::time::{Instant, timeout_at};
 
+/// Who gets a notice mail about a denial: the imported notify flags of the
+/// rule that denied. A block without a rule notifies the admin only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NoticeFlags {
+    /// `notify_box`: the sending mailbox.
+    pub user: bool,
+    /// `notify_admin`: `LIMIT_NOTICE_ADMIN`.
+    pub admin: bool,
+    /// `notify_domain_admin`: `postmaster@<domain>`.
+    pub domain_admin: bool,
+}
+
+impl NoticeFlags {
+    pub(crate) const ADMIN: Self = Self {
+        user: false,
+        admin: true,
+        domain_admin: false,
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmissionLimitDecision {
     Allowed,
-    DeniedBox,
-    DeniedDomain,
-    DeniedRelay,
+    DeniedBox(NoticeFlags),
+    DeniedDomain(NoticeFlags),
+    DeniedRelay(NoticeFlags),
 }
 
 /// Relay-aware verdict of one inspection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SubmissionLimitVerdict {
-    Allowed,
-    DeniedBox,
-    DeniedDomain,
-    DeniedRelay,
-}
-
-impl SubmissionLimitVerdict {
-    fn decision(self) -> Option<SubmissionLimitDecision> {
-        match self {
-            Self::Allowed => Some(SubmissionLimitDecision::Allowed),
-            Self::DeniedBox => Some(SubmissionLimitDecision::DeniedBox),
-            Self::DeniedDomain => Some(SubmissionLimitDecision::DeniedDomain),
-            Self::DeniedRelay => Some(SubmissionLimitDecision::DeniedRelay),
-        }
-    }
-}
+pub(crate) type SubmissionLimitVerdict = SubmissionLimitDecision;
 
 struct Policy<'a> {
     timezone: &'a str,
@@ -92,24 +95,19 @@ impl SmtpAuthenticator {
             }
             let domain = grant.address.split('@').nth(1);
             let policy = Policy { timezone: &timezone, version };
-            let verdict = if check_scope(&mut tx, &grant.address, domain,
+            let verdict = if let Some(flags) = check_scope(&mut tx, &grant.address, domain,
                 false, &policy, recipients).await? {
-                SubmissionLimitVerdict::DeniedBox
-            } else if let Some(domain) = domain {
-                if check_scope(&mut tx, domain, None, true,
-                    &policy, recipients).await? {
-                    SubmissionLimitVerdict::DeniedDomain
-                } else if let Some(relay) = relay {
-                    if check_relay(&mut tx, &grant.address, relay,
-                        &policy, recipients).await? {
-                        SubmissionLimitVerdict::DeniedRelay
-                    } else { SubmissionLimitVerdict::Allowed }
-                } else { SubmissionLimitVerdict::Allowed }
+                SubmissionLimitVerdict::DeniedBox(flags)
+            } else if let Some(flags) = match domain {
+                Some(domain) => check_scope(&mut tx, domain, None, true, &policy, recipients).await?,
+                None => None,
+            } {
+                SubmissionLimitVerdict::DeniedDomain(flags)
             } else if let Some(relay) = relay {
-                if check_relay(&mut tx, &grant.address, relay,
-                    &policy, recipients).await? {
-                    SubmissionLimitVerdict::DeniedRelay
-                } else { SubmissionLimitVerdict::Allowed }
+                match check_relay(&mut tx, &grant.address, relay, &policy, recipients).await? {
+                    Some(flags) => SubmissionLimitVerdict::DeniedRelay(flags),
+                    None => SubmissionLimitVerdict::Allowed,
+                }
             } else { SubmissionLimitVerdict::Allowed };
             // The guard cannot stop session time expiry while a SQL operation
             // waits. Recheck on a fresh statement before committing effects.
@@ -144,10 +142,7 @@ impl SmtpAuthenticator {
             .inspect_submission_limits_relay(grant, recipients, relay)
             .await
         {
-            Ok(verdict) => verdict
-                .decision()
-                .map(Some)
-                .ok_or(SubmissionLimitError::InvalidState),
+            Ok(verdict) => Ok(Some(verdict)),
             Err(SubmissionLimitError::MissingPolicy | SubmissionLimitError::InvalidPolicy) => {
                 Ok(None)
             }
@@ -356,20 +351,14 @@ impl SmtpAuthenticator {
     }
 }
 
-/// true means the exact Source relay denial.
+/// Some(notice flags) means the exact Source relay denial.
 async fn check_relay(
     tx: &mut Transaction<'_, Postgres>,
     selector: &str,
     relay: &RelayIdentifier,
     policy: &Policy<'_>,
     recipients: usize,
-) -> Result<bool, SubmissionLimitError> {
-    // Same semantics as box/domain: a block written by an earlier relay hit
-    // (guard|relay|<id>) denies until it expires or is cleared.
-    let guard_key = format!("guard|relay|{}", relay.as_str());
-    if guard_denies(tx, &guard_key, policy).await? {
-        return Ok(true);
-    }
+) -> Result<Option<NoticeFlags>, SubmissionLimitError> {
     let row = sqlx::query(
         "SELECT identifier,day_limit,block,notify_admin
          FROM rmail.smtp_submission_relay_limits_settings
@@ -380,8 +369,21 @@ async fn check_relay(
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_error)?;
+    let flags = match &row {
+        Some(row) => NoticeFlags {
+            admin: row.try_get("notify_admin").map_err(db_error)?,
+            ..NoticeFlags::default()
+        },
+        None => NoticeFlags::ADMIN,
+    };
+    // Same semantics as box/domain: a block written by an earlier relay hit
+    // (guard|relay|<id>) denies until it expires or is cleared.
+    let guard_key = format!("guard|relay|{}", relay.as_str());
+    if guard_denies(tx, &guard_key, policy).await? {
+        return Ok(Some(flags));
+    }
     let Some(row) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let rule = RelayRule {
         identifier: row.try_get("identifier").map_err(db_error)?,
@@ -408,11 +410,11 @@ async fn check_relay(
         used_from_counter(counter.as_deref()).map_err(|_| SubmissionLimitError::InvalidState)?;
     let recipients = u32::try_from(recipients).map_err(|_| SubmissionLimitError::Resource)?;
     match evaluate_relay(&rule, used, recipients).map_err(|_| SubmissionLimitError::InvalidState)? {
-        RelayGate::Allow => Ok(false),
+        RelayGate::Allow => Ok(None),
         // Same as box/domain Gate::EarlyReject: deny before block/notice.
         RelayGate::Deny {
             multi_recipient: true,
-        } => Ok(true),
+        } => Ok(Some(flags)),
         RelayGate::Deny {
             multi_recipient: false,
         } => {
@@ -430,7 +432,7 @@ async fn check_relay(
             .fetch_one(&mut **tx)
             .await
             .map_err(db_error)?;
-            Ok(true)
+            Ok(Some(flags))
         }
     }
 }
@@ -476,8 +478,9 @@ fn db_error(error: sqlx::Error) -> SubmissionLimitError {
     }
 }
 
-/// true means the exact Source box/domain denial, false means this scope passed
-/// or had no rule in the explicitly present, enabled, validated policy.
+/// Some(the rule's notice flags) means the exact Source box/domain denial,
+/// None means this scope passed or had no rule in the explicitly present,
+/// enabled, validated policy.
 async fn check_scope(
     tx: &mut Transaction<'_, Postgres>,
     identifier: &str,
@@ -485,12 +488,7 @@ async fn check_scope(
     domain: bool,
     policy: &Policy<'_>,
     recipients: usize,
-) -> Result<bool, SubmissionLimitError> {
-    // Keep Source's asymmetric domain keys: read guard|domain here, while an
-    // automatic domain block below writes guard|@domain.
-    if guard_denies(tx, &format!("guard|{identifier}"), policy).await? {
-        return Ok(true);
-    }
+) -> Result<Option<NoticeFlags>, SubmissionLimitError> {
     let rule =
         if domain {
             sqlx::query(
@@ -512,8 +510,21 @@ async fn check_scope(
             .await
             .map_err(db_error)?
         };
+    let flags = match &rule {
+        Some(rule) => NoticeFlags {
+            user: rule.try_get("notify_box").map_err(db_error)?,
+            admin: rule.try_get("notify_admin").map_err(db_error)?,
+            domain_admin: rule.try_get("notify_domain_admin").map_err(db_error)?,
+        },
+        None => NoticeFlags::ADMIN,
+    };
+    // Keep Source's asymmetric domain keys: read guard|domain here, while an
+    // automatic domain block below writes guard|@domain.
+    if guard_denies(tx, &format!("guard|{identifier}"), policy).await? {
+        return Ok(Some(flags));
+    }
     let Some(rule) = rule else {
-        return Ok(false);
+        return Ok(None);
     };
     let target = if domain {
         format!("@{identifier}")
@@ -540,10 +551,10 @@ async fn check_scope(
         rule.try_get("day_limit").map_err(db_error)?,
         recipients,
     )? {
-        Gate::Pass => Ok(false),
+        Gate::Pass => Ok(None),
         // Source returns before block/notice even when the selected rule has
         // automatic block enabled. Duplicate RCPT commands remain counted.
-        Gate::EarlyReject => Ok(true),
+        Gate::EarlyReject => Ok(Some(flags)),
         Gate::SingleReject => {
             let selector: String = rule.try_get("identifier").map_err(db_error)?;
             let block: bool = rule.try_get("block").map_err(db_error)?;
@@ -562,16 +573,13 @@ async fn check_scope(
             // reverse stays NULL, never borrowed from client EHLO text.
             .bind(Option::<&str>::None)
             .bind(comment)
-            .bind(rule.try_get::<bool, _>("notify_admin").map_err(db_error)?)
-            .bind(
-                rule.try_get::<bool, _>("notify_domain_admin")
-                    .map_err(db_error)?,
-            )
-            .bind(rule.try_get::<bool, _>("notify_box").map_err(db_error)?)
+            .bind(flags.admin)
+            .bind(flags.domain_admin)
+            .bind(flags.user)
             .fetch_one(&mut **tx)
             .await
             .map_err(db_error)?;
-            Ok(true)
+            Ok(Some(flags))
         }
     }
 }

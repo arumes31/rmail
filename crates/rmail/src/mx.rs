@@ -339,6 +339,12 @@ impl ContentFilter {
         Ok(filter)
     }
 
+    /// The authserv-id under which this filter writes rspamd's DMARC result,
+    /// when it does (rspamd configured and `MAIL_HOSTNAME` valid).
+    pub fn dmarc_authserv_id(&self) -> Option<String> {
+        (self.rspamd.is_some() && !self.authserv_id.is_empty()).then(|| self.authserv_id.clone())
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.rspamd.is_some() || self.clamav.is_some() || self.antispam.is_some()
     }

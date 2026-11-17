@@ -1163,6 +1163,10 @@ async fn serve() -> Result<(), String> {
                         )?
                         .with_sender_lists(sender_lists.clone())
                         .with_dav_root(layout.root.join("dav"))
+                        .with_reply_authserv(
+                            rmail::mx::ContentFilter::from_lookup(|key| std::env::var(key).ok())?
+                                .dmarc_authserv_id(),
+                        )
                         .with_srs(rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
                             &config.mail_hostname,

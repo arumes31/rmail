@@ -13,9 +13,9 @@
 //!
 //! shortcut: iMIP only, not RFC 6638 implicit scheduling: there is no
 //! schedule inbox/outbox and `calendar-auto-schedule` is not advertised.
-//! Clients that send invitations themselves (Thunderbird) may mail attendees
-//! a second copy; mark them SCHEDULE-AGENT=CLIENT to make the server skip
-//! them. Attendee-side answers from CalDAV clients are not sent (use the web
+//! Clients that send invitations themselves are skipped by User-Agent
+//! (`ITIP_CLIENT_AGENTS`, see the DAV server) or per SCHEDULE-AGENT=CLIENT.
+//! Attendee-side answers from CalDAV clients are not sent (use the web
 //! client's buttons); incoming CANCEL is left to the user. Implement the
 //! RFC 6638 outbox if clients need server-side scheduling for both roles.
 
@@ -29,9 +29,9 @@ pub const MAX_ICS_BYTES: usize = 256 * 1024;
 const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Recipients per scheduling message (submission allows 100).
 const MAX_ATTENDEES: usize = 100;
-/// Calendar files searched for the event a REPLY answers.
-const MAX_SCAN_FILES: usize = 20_000;
-const MAX_ITEM_BYTES: u64 = 4 * 1024 * 1024;
+/// Calendar files searched for the event a REPLY answers; each is read up to
+/// [`MAX_ICS_BYTES`]. Bounds the work one unauthenticated mail can cause.
+const MAX_SCAN_FILES: usize = 2_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -197,6 +197,14 @@ fn organizer(lines: &[String]) -> Option<String> {
             return None;
         }
         mailto(value)
+    })
+}
+
+/// The ORGANIZER address, whoever schedules the event.
+fn organizer_address(lines: &[String]) -> Option<String> {
+    event_lines(lines).into_iter().find_map(|line| {
+        let (name, _, value) = split_line(line);
+        (name == "ORGANIZER").then(|| mailto(value)).flatten()
     })
 }
 
@@ -385,12 +393,17 @@ pub fn plan(
             });
         }
     };
+    let today = stamp(now);
     match (scheduled(&old), scheduled(&new)) {
         (old, Some((new, organizer))) => {
             if old
                 .as_ref()
                 .is_some_and(|(old, _)| signature(old) == signature(&new))
             {
+                return out;
+            }
+            // Importing past meetings is not an invitation.
+            if old.is_none() && ended_before(&new, &today[..8]) {
                 return out;
             }
             let current = recipients(&new, &organizer);
@@ -407,12 +420,11 @@ pub fn plan(
                 push(Method::Cancel, &old, &organizer, removed);
             }
         }
-        (Some((old, organizer)), None) if new.is_none() => {
-            let today = stamp(now);
-            if !cancelled(&old) && !ended_before(&old, &today[..8]) {
-                let to = recipients(&old, &organizer);
-                push(Method::Cancel, &old, &organizer, to);
-            }
+        (Some((old, organizer)), None)
+            if new.is_none() && !cancelled(&old) && !ended_before(&old, &today[..8]) =>
+        {
+            let to = recipients(&old, &organizer);
+            push(Method::Cancel, &old, &organizer, to);
         }
         _ => {}
     }
@@ -480,7 +492,7 @@ pub fn compose(from: &str, to: &[String], method: Method, ics: &str, now: u64) -
     let (mixed, alternative) = (format!("mixed-{id}"), format!("alt-{id}"));
     let method = method.as_str();
     format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: =?UTF-8?B?{subject}?=\r\nDate: {date}\r\n\
+        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nDate: {date}\r\n\
 Message-ID: <{id}@{domain}>\r\nMIME-Version: 1.0\r\n\
 Content-Type: multipart/mixed; boundary=\"{mixed}\"\r\n\r\n\
 --{mixed}\r\nContent-Type: multipart/alternative; boundary=\"{alternative}\"\r\n\r\n\
@@ -491,8 +503,9 @@ Content-Transfer-Encoding: base64\r\n\r\n{calendar}\
 --{mixed}\r\nContent-Type: application/ics; name=\"invite.ics\"\r\n\
 Content-Disposition: attachment; filename=\"invite.ics\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{calendar}\
 --{mixed}--\r\n",
-        to = to.join(", "),
-        subject = base64::engine::general_purpose::STANDARD.encode(subject),
+        // One address per line keeps long attendee lists under 998 octets.
+        to = to.join(",\r\n "),
+        subject = crate::webmail::encode_header(&subject),
         date = crate::queue_dsn::rfc5322_date(now),
         text = wrap_base64(text.as_bytes()),
         calendar = wrap_base64(ics.as_bytes()),
@@ -619,9 +632,23 @@ fn file_name(uid: &str) -> String {
     }
 }
 
-/// The owner's calendar file holding the event `uid`: `<uid>.ics` first,
-/// then a bounded scan of every calendar.
-fn find_event(dav_root: &Path, owner: &str, uid: &str) -> Option<PathBuf> {
+/// At most [`MAX_ICS_BYTES`] of a file, lossy.
+fn read_capped(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ICS_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The owner's calendar file holding the event `uid` (other than `skip`):
+/// `<uid>.ics` first, then a bounded scan of every calendar.
+fn find_event(dav_root: &Path, owner: &str, uid: &str, skip: Option<&Path>) -> Option<PathBuf> {
     if !crate::dav_server::valid_segment(owner) {
         return None;
     }
@@ -635,9 +662,9 @@ fn find_event(dav_root: &Path, owner: &str, uid: &str) -> Option<PathBuf> {
         .collect();
     collections.sort();
     let holds = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_ITEM_BYTES)
-            && std::fs::read_to_string(path)
-                .is_ok_and(|text| event_value(&unfold(&text), "UID").as_deref() == Some(uid))
+        skip != Some(path)
+            && read_capped(path)
+                .is_some_and(|text| event_value(&unfold(&text), "UID").as_deref() == Some(uid))
     };
     let named = file_name(uid);
     if let Some(found) = collections
@@ -665,11 +692,45 @@ fn find_event(dav_root: &Path, owner: &str, uid: &str) -> Option<PathBuf> {
     None
 }
 
+/// Another copy of the event `ics` in `owner`'s calendars than the file
+/// `skip`: a client moving an event PUTs the new copy, then DELETEs the old.
+pub fn other_copy(dav_root: &Path, owner: &str, ics: &str, skip: &Path) -> Option<String> {
+    let uid = event_value(&unfold(ics), "UID")?;
+    read_capped(&find_event(dav_root, owner, &uid, Some(skip))?)
+}
+
+/// Our own `Authentication-Results: <authserv_id>` says DMARC passed for the
+/// From domain (the MX drops incoming copies claiming that id).
+fn dmarc_pass(message: &[u8], authserv_id: &str) -> bool {
+    let (head, _) = crate::mime::split(message);
+    crate::mime::header_fields(head)
+        .iter()
+        .any(|(name, value)| {
+            let mut parts = value.split(';');
+            name == "authentication-results"
+                && parts
+                    .next()
+                    .is_some_and(|id| id.trim().eq_ignore_ascii_case(authserv_id))
+                && parts.any(|p| p.trim().to_ascii_lowercase().starts_with("dmarc=pass"))
+        })
+}
+
 /// Apply an attendee's METHOD:REPLY in `message` to `owner`'s event with the
-/// same UID. Only attendees that are the message's `From:` or envelope
-/// sender count, and only ATTENDEE lines already in the event change.
-/// Returns whether the event was updated. Callers skip junk.
-pub fn apply_reply(dav_root: &Path, owner: &str, envelope: Option<&str>, message: &[u8]) -> bool {
+/// same UID. Only the attendee that is the message's `From:` counts, and
+/// only when that From is proven: DMARC passed per our own
+/// `Authentication-Results` (`authserv_id`), or it is in a domain hosted here
+/// (`is_local`; submission enforces From ownership). Without rspamd
+/// (`authserv_id` None) the From alone counts. Only events organised by one
+/// of `identities` (the owner's addresses) and ATTENDEE lines already in the
+/// event change. Returns whether the event was updated. Callers skip junk.
+pub fn apply_reply(
+    dav_root: &Path,
+    owner: &str,
+    identities: &[&str],
+    authserv_id: Option<&str>,
+    is_local: impl Fn(&str) -> bool,
+    message: &[u8],
+) -> bool {
     let Some(ics) = calendar_part(message, Method::Reply) else {
         return false;
     };
@@ -677,10 +738,9 @@ pub fn apply_reply(dav_root: &Path, owner: &str, envelope: Option<&str>, message
     let Some(uid) = event_value(&lines, "UID") else {
         return false;
     };
-    let senders = [
-        envelope.map(str::to_ascii_lowercase),
-        crate::dkim::from_address(message),
-    ];
+    let Some(from) = crate::dkim::from_address(message) else {
+        return false;
+    };
     let answers: Vec<(String, String)> = event_lines(&lines)
         .into_iter()
         .filter_map(|line| {
@@ -690,7 +750,7 @@ pub fn apply_reply(dav_root: &Path, owner: &str, envelope: Option<&str>, message
             }
             let address = mailto(value)?;
             let partstat = param(params, "PARTSTAT")?;
-            (senders.iter().flatten().any(|s| *s == address)
+            (address.eq_ignore_ascii_case(&from)
                 && (PARTSTATS.contains(&partstat.as_str()) || partstat == "DELEGATED"))
                 .then_some((address, partstat))
         })
@@ -698,16 +758,26 @@ pub fn apply_reply(dav_root: &Path, owner: &str, envelope: Option<&str>, message
     if answers.is_empty() {
         return false;
     }
+    // Trust before the calendar scan, so forged mail costs no file reads.
+    let local = from
+        .rsplit_once('@')
+        .is_some_and(|(_, domain)| is_local(domain));
+    if authserv_id.is_some_and(|id| !local && !dmarc_pass(message, id)) {
+        return false;
+    }
     let rid = event_value(&lines, "RECURRENCE-ID");
-    let Some(path) = find_event(dav_root, owner, &uid) else {
+    let Some(path) = find_event(dav_root, owner, &uid, None) else {
         return false;
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
     };
-    let stored = unfold(&text);
-    // Never let an attendee rewrite an event it organises.
-    if organizer(&stored).is_none_or(|o| answers.iter().any(|(a, _)| *a == o)) {
+    // Only the owner's own meetings; never one an attendee organises.
+    let stored = organizer_address(&unfold(&text));
+    if stored.is_none_or(|o| {
+        !identities.iter().any(|i| i.eq_ignore_ascii_case(&o))
+            || answers.iter().any(|(a, _)| *a == o)
+    }) {
         return false;
     }
     match set_partstat(&text, &answers, |r| r == rid.as_deref(), false) {
@@ -758,32 +828,70 @@ pub fn reply_for(ics: &str, attendee: &str, partstat: &str, now: u64) -> Option<
     Some((fold_join(&out), organizer_address))
 }
 
-/// File an answered invitation in `owner`'s default calendar with the
-/// attendee's answer; a decline removes the copy.
-pub fn file_invite(
+/// Where an answered invitation goes in `owner`'s calendars: the existing
+/// copy of the same organiser's event, else `<uid>.ics` in the default
+/// calendar. `PermissionDenied` when one of `identities` organises it (later
+/// CalDAV edits would mail its attendees as that identity); `AlreadyExists`
+/// when the UID is taken by another organiser's event, so a forged
+/// invitation can neither overwrite nor (declined) delete it.
+pub fn invite_path(
     dav_root: &Path,
     owner: &str,
     ics: &str,
-    attendee: &str,
-    partstat: &str,
-) -> std::io::Result<()> {
-    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    identities: &[String],
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
     if !crate::dav_server::valid_segment(owner) {
-        return Err(invalid());
+        return Err(Error::from(ErrorKind::InvalidInput));
     }
-    let uid = event_value(&unfold(ics), "UID").ok_or_else(invalid)?;
-    let dir = dav_root.join(owner).join("calendars").join("default");
-    std::fs::create_dir_all(&dir)?;
-    let path = find_event(dav_root, owner, &uid).unwrap_or_else(|| dir.join(file_name(&uid)));
+    let lines = unfold(ics);
+    let (Some(uid), Some(organizer)) = (event_value(&lines, "UID"), organizer_address(&lines))
+    else {
+        return Err(Error::from(ErrorKind::InvalidInput));
+    };
+    if identities
+        .iter()
+        .any(|i| i.eq_ignore_ascii_case(&organizer))
+    {
+        return Err(Error::from(ErrorKind::PermissionDenied));
+    }
+    let path = match find_event(dav_root, owner, &uid, None) {
+        Some(path) => path,
+        None => {
+            let path = dav_root
+                .join(owner)
+                .join("calendars")
+                .join("default")
+                .join(file_name(&uid));
+            // A client-named file of another event under that name.
+            return match path.exists() {
+                true => Err(Error::from(ErrorKind::AlreadyExists)),
+                false => Ok(path),
+            };
+        }
+    };
+    let stored = read_capped(&path).and_then(|text| organizer_address(&unfold(&text)));
+    match stored.as_deref() == Some(organizer.as_str()) {
+        true => Ok(path),
+        false => Err(Error::from(ErrorKind::AlreadyExists)),
+    }
+}
+
+/// File an answered invitation at `path` (from [`invite_path`]) with the
+/// attendee's answer; a decline removes the copy.
+pub fn file_invite(path: &Path, ics: &str, attendee: &str, partstat: &str) -> std::io::Result<()> {
     if partstat == "DECLINED" {
-        return match std::fs::remove_file(&path) {
+        return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
     }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let answer = [(attendee.to_ascii_lowercase(), partstat.to_owned())];
     let copy = set_partstat(ics, &answer, |_| true, true).unwrap_or_else(|| ics.to_owned());
-    write_atomic(&path, &copy)
+    write_atomic(path, &copy)
 }
 
 /// What the web client shows for an invitation.
@@ -943,6 +1051,18 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         compose(from, &["ann@x.test".into()], Method::Reply, &ics, NOW)
     }
 
+    /// `apply_reply` for Ann's mailbox, without rspamd (From alone counts).
+    fn answer(root: &Path, message: &[u8]) -> bool {
+        apply_reply(
+            root,
+            "ann@x.test",
+            &["ann@x.test"],
+            None,
+            |_| false,
+            message,
+        )
+    }
+
     #[test]
     fn reply_updates_partstat_only_from_the_attendee() {
         let dir = tempfile::tempdir().unwrap();
@@ -954,12 +1074,7 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
 
         // Someone else claiming to be Bob: refused.
         let forged = reply_mail("mallory@evil.test", "bob@y.test", "ACCEPTED");
-        assert!(!apply_reply(
-            dir.path(),
-            "ann@x.test",
-            Some("mallory@evil.test"),
-            &forged
-        ));
+        assert!(!answer(dir.path(), &forged));
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
@@ -967,12 +1082,7 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         );
 
         let good = reply_mail("bob@y.test", "bob@y.test", "ACCEPTED");
-        assert!(apply_reply(
-            dir.path(),
-            "ann@x.test",
-            Some("bob@y.test"),
-            &good
-        ));
+        assert!(answer(dir.path(), &good));
         let text = std::fs::read_to_string(&path).unwrap();
         let lines = unfold(&text);
         let bob = event_lines(&lines)
@@ -987,18 +1097,129 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         assert!(text.contains("PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:carl@z.test"));
         assert!(text.contains("BEGIN:VALARM"), "the rest of the event stays");
         // The same answer again changes nothing.
-        assert!(!apply_reply(
-            dir.path(),
-            "ann@x.test",
-            Some("bob@y.test"),
-            &good
-        ));
+        assert!(!answer(dir.path(), &good));
         // Not an attendee of this event.
         let stranger = reply_mail("dave@q.test", "dave@q.test", "ACCEPTED");
-        assert!(!apply_reply(dir.path(), "ann@x.test", None, &stranger));
+        assert!(!answer(dir.path(), &stranger));
         // An answer is not a scheduling change for the organizer.
         let before = event(&["bob@y.test", "carl@z.test"], "");
         assert!(plan(Some(&before), Some(&text), NOW, ann).is_empty());
+    }
+
+    #[test]
+    fn reply_needs_dmarc_or_a_local_sender_and_an_own_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let cal = dir.path().join("ann@x.test/calendars/default");
+        std::fs::create_dir_all(&cal).unwrap();
+        let path = cal.join("meet-1.ics");
+        std::fs::write(&path, event(&["bob@y.test", "lu@x.test"], "")).unwrap();
+        let with_rspamd = |message: &[u8]| {
+            apply_reply(
+                dir.path(),
+                "ann@x.test",
+                &["ann@x.test"],
+                Some("mx.x.test"),
+                |domain| domain == "x.test",
+                message,
+            )
+        };
+        let unproven = reply_mail("bob@y.test", "bob@y.test", "ACCEPTED");
+        assert!(!with_rspamd(&unproven), "a From alone is forgeable");
+        let foreign = [
+            b"Authentication-Results: other.test; dmarc=pass\r\n".as_slice(),
+            &unproven,
+        ]
+        .concat();
+        assert!(!with_rspamd(&foreign), "only our own results count");
+        let failed = [
+            b"Authentication-Results: mx.x.test;\r\n\tspf=pass;\r\n\tdmarc=fail\r\n".as_slice(),
+            &unproven,
+        ]
+        .concat();
+        assert!(!with_rspamd(&failed));
+        let proven = [
+            b"Authentication-Results: MX.x.test;\r\n\tspf=pass;\r\n\tdkim=pass;\r\n\tdmarc=pass\r\n"
+                .as_slice(),
+            &unproven,
+        ]
+        .concat();
+        assert!(with_rspamd(&proven));
+        // A sender in a domain hosted here: submission checked the From.
+        assert!(with_rspamd(&reply_mail(
+            "lu@x.test",
+            "lu@x.test",
+            "TENTATIVE"
+        )));
+
+        // An event Ann was merely invited to: nobody else may change it.
+        let invited = event(&["bob@y.test"], "").replace("ann@x.test", "zed@q.test");
+        std::fs::write(&path, invited).unwrap();
+        let reply = reply_mail("bob@y.test", "bob@y.test", "DECLINED");
+        assert!(!answer(dir.path(), &reply));
+        // An alias she organises as counts as hers.
+        assert!(apply_reply(
+            dir.path(),
+            "ann@x.test",
+            &["ann@x.test", "zed@q.test"],
+            None,
+            |_| false,
+            &reply
+        ));
+    }
+
+    #[test]
+    fn event_scan_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ann@x.test/calendars");
+        let (first, second) = (home.join("a-first"), home.join("b-second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        for n in 0..MAX_SCAN_FILES {
+            std::fs::write(first.join(format!("{n}.ics")), "BEGIN:VCALENDAR\r\n").unwrap();
+        }
+        std::fs::write(second.join("x.ics"), event(&["bob@y.test"], "")).unwrap();
+        assert_eq!(find_event(dir.path(), "ann@x.test", "meet-1", None), None);
+        // `<uid>.ics` is still found at once.
+        std::fs::write(second.join("meet-1.ics"), event(&["bob@y.test"], "")).unwrap();
+        assert!(find_event(dir.path(), "ann@x.test", "meet-1", None).is_some());
+        // Reads stop at the size cap.
+        let big = first.join("big.ics");
+        std::fs::write(&big, "x".repeat(MAX_ICS_BYTES * 2)).unwrap();
+        assert_eq!(read_capped(&big).unwrap().len(), MAX_ICS_BYTES);
+    }
+
+    #[test]
+    fn past_events_send_no_invitation() {
+        let old = event(&["bob@y.test"], "")
+            .replace("20270201T100000Z", "20260201T100000Z")
+            .replace("20270201T110000Z", "20260201T110000Z");
+        assert!(plan(None, Some(&old), NOW, ann).is_empty());
+        let repeating = old.replace("SUMMARY:", "RRULE:FREQ=WEEKLY\r\nSUMMARY:");
+        assert_eq!(plan(None, Some(&repeating), NOW, ann).len(), 1);
+    }
+
+    #[test]
+    fn long_headers_are_folded() {
+        let attendees: Vec<String> = (0..100)
+            .map(|n| format!("attendee-number-{n}@some-long-domain.example"))
+            .collect();
+        let summary = "Überprüfung-".repeat(10);
+        let text = event(&[], "").replace("SUMMARY:Planning", &format!("SUMMARY:{summary}"));
+        let mail = compose("ann@x.test", &attendees, Method::Request, &text, NOW);
+        let head = String::from_utf8_lossy(crate::mime::split(&mail).0).into_owned();
+        assert!(head.split("\r\n").all(|line| line.len() <= 998), "{head}");
+        let fields = crate::mime::header_fields(head.as_bytes());
+        let to = crate::mime::header(&fields, "to").unwrap();
+        assert_eq!(to.split(',').count(), 100);
+        let subject = crate::mime::header(&fields, "subject").unwrap();
+        assert!(subject.split(' ').all(|word| word.len() <= 75), "{subject}");
+        assert_eq!(
+            crate::mime::decode_words(subject),
+            format!(
+                "Invitation: {}",
+                summary.chars().take(120).collect::<String>()
+            )
+        );
     }
 
     #[test]
@@ -1017,13 +1238,47 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         assert!(String::from_utf8_lossy(&mail).contains("method=REPLY"));
 
         let dir = tempfile::tempdir().unwrap();
-        file_invite(dir.path(), "me@home.test", &invite, &me, "ACCEPTED").unwrap();
-        let path = dir.path().join("me@home.test/calendars/default/meet-1.ics");
+        let ids = vec![me.clone()];
+        let path = invite_path(dir.path(), "me@home.test", &invite, &ids).unwrap();
+        file_invite(&path, &invite, &me, "ACCEPTED").unwrap();
+        assert_eq!(
+            path,
+            dir.path().join("me@home.test/calendars/default/meet-1.ics")
+        );
         let stored = std::fs::read_to_string(&path).unwrap();
         assert!(!stored.contains("METHOD:"), "a stored object has no METHOD");
         assert!(stored.contains("PARTSTAT=ACCEPTED:mailto:me@home.test"));
-        file_invite(dir.path(), "me@home.test", &invite, &me, "DECLINED").unwrap();
+        // Answering again reuses the copy of the same organiser's event.
+        assert_eq!(
+            invite_path(dir.path(), "me@home.test", &invite, &ids).unwrap(),
+            path
+        );
+        file_invite(&path, &invite, &me, "DECLINED").unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn forged_invitations_cannot_touch_own_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let cal = dir.path().join("ann@x.test/calendars/work");
+        std::fs::create_dir_all(&cal).unwrap();
+        let own = cal.join("mine.ics");
+        std::fs::write(&own, event(&["bob@y.test"], "")).unwrap();
+        let ids = vec!["ann@x.test".to_owned(), "boss@x.test".to_owned()];
+        // Claims to come from Ann herself: answering would make the server
+        // mail its attendees as Ann later.
+        let as_ann = event(&["boss@x.test", "victim@q.test"], "")
+            .replace("VERSION:2.0", "VERSION:2.0\r\nMETHOD:REQUEST");
+        let refused = invite_path(dir.path(), "ann@x.test", &as_ann, &ids).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        // Another organiser reusing the UID of Ann's meeting.
+        let reused = as_ann.replace(
+            "ORGANIZER;CN=Ann:mailto:ann@x.test",
+            "ORGANIZER:mailto:eve@q.test",
+        );
+        let refused = invite_path(dir.path(), "ann@x.test", &reused, &ids).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(own.exists());
     }
 
     #[test]

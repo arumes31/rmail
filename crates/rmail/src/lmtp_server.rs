@@ -72,6 +72,7 @@ pub struct LocalDelivery {
     lists: Option<Arc<crate::sender_lists::SenderLists>>,
     srs: Option<crate::mx::SrsRewriter>,
     dav_root: Option<PathBuf>,
+    reply_authserv: Option<String>,
 }
 
 impl LocalDelivery {
@@ -123,6 +124,7 @@ impl LocalDelivery {
             lists: None,
             srs: None,
             dav_root: None,
+            reply_authserv: None,
         };
         delivery.sink()?;
         Ok(delivery)
@@ -143,6 +145,13 @@ impl LocalDelivery {
     /// Calendar answers (iTIP REPLY) update the organiser's CalDAV events.
     pub fn with_dav_root(mut self, dav_root: PathBuf) -> Self {
         self.dav_root = Some(dav_root);
+        self
+    }
+
+    /// Calendar answers from outside need DMARC under this authserv-id
+    /// (see [`MaildirSink::with_reply_authserv`]).
+    pub fn with_reply_authserv(mut self, authserv_id: Option<String>) -> Self {
+        self.reply_authserv = authserv_id;
         self
     }
 
@@ -174,7 +183,8 @@ impl LocalDelivery {
             None => sink,
         }
         .with_srs(self.srs.clone())
-        .with_dav_root(self.dav_root.clone());
+        .with_dav_root(self.dav_root.clone())
+        .with_reply_authserv(self.reply_authserv.clone());
         Ok(match &self.home {
             Some(home) => sink
                 .with_home_overrides((*home.overrides).clone())

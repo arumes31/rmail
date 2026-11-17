@@ -267,7 +267,7 @@ async fn mx_directory_postgres_contract() {
         &mut owner,
         "INSERT INTO rmail.smtp_submission_box_limits
             (identifier,day_limit,block,notify_admin,notify_domain_admin,notify_box)
-         VALUES('alice@example.test',1,false,false,false,false)",
+         VALUES('alice@example.test',1,false,true,true,true)",
     )
     .await;
     let limited_sink = SubmitServices {
@@ -323,7 +323,8 @@ async fn mx_directory_postgres_contract() {
         "{replies:?}"
     );
     assert!(replies[2].starts_with("554 5.7.1"), "{replies:?}");
-    // One notice per limit and day, to alice and the admin copy, null sender.
+    // One notice per limit and day to each recipient the rule's notify flags
+    // name (box, admin, domain admin as postmaster@), null sender.
     let notices: Vec<_> = queue
         .0
         .lock()
@@ -336,7 +337,8 @@ async fn mx_directory_postgres_contract() {
         notices,
         [
             (None, vec!["alice@example.test".to_owned()]),
-            (None, vec!["admin@example.org".to_owned()])
+            (None, vec!["admin@example.org".to_owned()]),
+            (None, vec!["postmaster@example.test".to_owned()])
         ]
     );
     let counter: i64 = sqlx::query_scalar(

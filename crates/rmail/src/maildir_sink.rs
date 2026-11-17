@@ -96,6 +96,9 @@ pub struct MaildirSink {
     srs: Option<crate::mx::SrsRewriter>,
     /// CalDAV data root: attendee answers (iTIP REPLY) update the events.
     dav_root: Option<PathBuf>,
+    /// authserv-id of the MX's own `Authentication-Results` when rspamd
+    /// checks DMARC: a REPLY from outside must carry `dmarc=pass` there.
+    reply_authserv: Option<String>,
 }
 
 /// Current used bytes for one recipient domain, supplied by the caller.
@@ -239,6 +242,7 @@ impl MaildirSink {
             lists: None,
             srs: None,
             dav_root: None,
+            reply_authserv: None,
         })
     }
 
@@ -256,24 +260,31 @@ impl MaildirSink {
 
     /// Envelope sender for a Sieve redirect to `target`: SRS-rewritten when
     /// the target is not hosted here, so SPF passes at the receiver.
-    // shortcut: "hosted here" means a domain directory under the mail root; pass the directory's is_local_domain if homes move elsewhere.
     fn redirect_sender(&self, target: &str) -> Result<Option<String>, ()> {
         let (Some(srs), Some(sender)) = (self.srs.as_ref(), self.sender.as_deref()) else {
             return Ok(self.sender.clone());
         };
-        let domain = target
-            .rsplit_once('@')
-            .map_or("", |(_, domain)| domain)
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let local = !domain.is_empty()
-            && !domain.starts_with('.')
-            && !domain.contains(['/', '\\'])
-            && self.mail_root.join(&domain).is_dir();
-        if local {
+        let domain = target.rsplit_once('@').map_or("", |(_, domain)| domain);
+        if self.hosted(domain) {
             return Ok(Some(sender.to_owned()));
         }
         srs.forward(sender).map(Some)
+    }
+
+    // shortcut: "hosted here" means a domain directory under the mail root; pass the directory's is_local_domain if homes move elsewhere.
+    fn hosted(&self, domain: &str) -> bool {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        !domain.is_empty()
+            && !domain.starts_with('.')
+            && !domain.contains(['/', '\\'])
+            && self.mail_root.join(&domain).is_dir()
+    }
+
+    /// Require DMARC (our `Authentication-Results: <id>`) for REPLY mail
+    /// from outside; None trusts the From alone (no rspamd).
+    pub fn with_reply_authserv(mut self, authserv_id: Option<String>) -> Self {
+        self.reply_authserv = authserv_id;
+        self
     }
 
     /// Apply caller-supplied `identity_userdb.home` overrides.
@@ -584,7 +595,16 @@ impl MaildirSink {
             && let Some(root) = self.dav_root.clone()
             && let Ok((owner, _)) = self.resolve(address)
         {
-            crate::itip::apply_reply(&root, &owner, self.sender.as_deref(), message);
+            // The recipient address (maybe an alias) and the mailbox count as
+            // the organiser's identities.
+            crate::itip::apply_reply(
+                &root,
+                &owner,
+                &[owner.as_str(), address],
+                self.reply_authserv.as_deref(),
+                |domain| self.hosted(domain),
+                message,
+            );
         }
         let Some(scripts) = self.sieve.clone() else {
             return self.keep(address, junk, message);
