@@ -598,6 +598,8 @@ pub struct MxSink {
     /// What the last accepted message became, for the trace.
     outcome: &'static str,
     greylist: Option<Arc<crate::greylist::Greylist>>,
+    /// Addresses our users wrote to: their replies skip greylisting.
+    known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
     urls: Option<Arc<crate::url_policy::UrlPolicy>>,
 }
 
@@ -609,6 +611,14 @@ impl MxSink {
 
     pub fn with_trace(mut self, trace: Option<crate::message_trace::Tracer>) -> Self {
         self.trace = trace;
+        self
+    }
+
+    pub fn with_known_senders(
+        mut self,
+        known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
+    ) -> Self {
+        self.known = known;
         self
     }
 
@@ -708,6 +718,7 @@ impl MxSink {
             trace: None,
             outcome: "received",
             greylist: None,
+            known: None,
             urls: None,
         }
     }
@@ -802,6 +813,40 @@ impl MxSink {
     }
 }
 
+impl MxSink {
+    fn sender_is_known(&self) -> bool {
+        let (Some(known), Some(sender)) = (self.known.as_ref(), self.sender.as_deref()) else {
+            return false;
+        };
+        known
+            .lock()
+            .is_ok_and(|known| known.is_known(sender, crate::reputation_store::unix_now()))
+    }
+
+    /// Sender block lists and connection checks for `MAIL FROM`.
+    fn check_mail_inner(&mut self, sender: Option<&str>) -> Option<Failure> {
+        self.allowed = false;
+        if let Some(lists) = self.lists.as_ref() {
+            let senders: Vec<String> = sender.map(str::to_ascii_lowercase).into_iter().collect();
+            match lists.global(self.client.0, &senders) {
+                Some(crate::sender_lists::ListKind::Block) => {
+                    return Some(Failure::permanent("5.7.1", "Rejected by local policy"));
+                }
+                Some(crate::sender_lists::ListKind::Allow) => self.allowed = true,
+                None => {}
+            }
+        }
+        if self.checked.is_none()
+            && let (Some(checks), Some(ip), Some(runtime)) =
+                (self.checks.clone(), self.client.0, self.runtime.as_ref())
+        {
+            let helo = self.client.1.clone();
+            self.checked = Some(runtime.block_on(checks.evaluate(ip, &helo)).err());
+        }
+        self.checked.clone().flatten()
+    }
+}
+
 impl RecipientSink for MxSink {
     fn rcpt(&mut self, address: &str) -> RcptResult {
         // A bounce to one of our SRS addresses goes back to the original sender.
@@ -851,12 +896,9 @@ impl RecipientSink for MxSink {
         RcptResult::Accepted
     }
 
-    fn deliver(&mut self, _address: &str, _message: &[u8]) -> DeliveryResult {
-        // SMTP mode only uses `accept`.
-        DeliveryResult::Failed(Failure::temporary(
-            "4.3.0",
-            "Per-recipient delivery unsupported",
-        ))
+    fn deliver(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
+        // LMTP mode: one queue job per recipient, so each gets its own reply.
+        self.accept(&[address.to_owned()], message)
     }
 
     fn set_sender(&mut self, sender: Option<&str>) {
@@ -869,30 +911,32 @@ impl RecipientSink for MxSink {
     }
 
     fn check_mail(&mut self, sender: Option<&str>) -> Option<Failure> {
-        self.allowed = false;
-        if let Some(lists) = self.lists.as_ref() {
-            let senders: Vec<String> = sender.map(str::to_ascii_lowercase).into_iter().collect();
-            match lists.global(self.client.0, &senders) {
-                Some(crate::sender_lists::ListKind::Block) => {
-                    return Some(Failure::permanent("5.7.1", "Rejected by local policy"));
-                }
-                Some(crate::sender_lists::ListKind::Allow) => self.allowed = true,
-                None => {}
-            }
-        }
-        if self.checked.is_none()
-            && let (Some(checks), Some(ip), Some(runtime)) =
-                (self.checks.clone(), self.client.0, self.runtime.as_ref())
-        {
-            let helo = self.client.1.clone();
-            self.checked = Some(runtime.block_on(checks.evaluate(ip, &helo)).err());
-        }
-        self.checked.clone().flatten()
+        let failure = self.check_mail_inner(sender)?;
+        // MAIL-time refusals (block list, DNSBL, HELO) show in the message trace.
+        crate::message_trace::record(self.trace.as_ref(), || crate::message_trace::Event {
+            direction: crate::message_trace::Direction::Inbound,
+            event: "rejected",
+            sender: sender.unwrap_or("<>").chars().take(320).collect(),
+            recipients: Vec::new(),
+            subject: String::new(),
+            message_id: String::new(),
+            client_ip: self.client.0,
+            detail: format!(
+                "at MAIL from {}: {} {} {}",
+                self.client
+                    .0
+                    .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string()),
+                failure.code,
+                failure.status,
+                failure.text
+            ),
+        });
+        Some(failure)
     }
 
     fn check_data(&mut self, recipients: &[String]) -> Option<Failure> {
-        // Allow-listed senders skip greylisting.
-        if self.allowed {
+        // Allow-listed senders, and people our users wrote to, skip greylisting.
+        if self.allowed || self.sender_is_known() {
             return None;
         }
         let (greylist, ip) = (self.greylist.as_ref()?, self.client.0?);
@@ -923,6 +967,7 @@ impl RecipientSink for MxSink {
                 message,
                 &detail,
             )
+            .with_client(self.client.0)
         });
         result
     }
@@ -1062,6 +1107,7 @@ pub struct MxServices {
     pub stats: Option<crate::stats::StatsRecorder>,
     pub trace: Option<crate::message_trace::Tracer>,
     pub greylist: Option<Arc<crate::greylist::Greylist>>,
+    pub known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
     pub urls: Option<Arc<crate::url_policy::UrlPolicy>>,
 }
 
@@ -1087,6 +1133,7 @@ impl MxServices {
             .with_stats(self.stats.clone())
             .with_trace(self.trace.clone())
             .with_greylist(self.greylist.clone())
+            .with_known_senders(self.known.clone())
             .with_url_policy(self.urls.clone())
         }
     }
@@ -1495,6 +1542,7 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
     if let Some(checks) = checks {
         if let Some(failure) = checks.connect(peer) {
             let line = format!("{} {} {}\r\n", failure.code, failure.status, failure.text);
+            eprintln!("smtp: refused {peer} at connect: {}", line.trim_end());
             let _ = stream.write_all(line.as_bytes()).await;
             return Ok(());
         }
@@ -1507,6 +1555,7 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
                 && read > 0
             {
                 checks.record(peer, crate::connection_checks::KARMA_REJECTED);
+                eprintln!("smtp: refused {peer} at connect: early talker");
                 let _ = stream
                     .write_all(b"554 5.7.1 Protocol violation: talking before the greeting\r\n")
                     .await;
@@ -1719,6 +1768,57 @@ mod tests {
     }
 
     #[test]
+    fn lmtp_accepts_each_recipient_into_its_own_queue_job() {
+        let queue = Arc::new(Queue::default());
+        let sink = MxSink::new(
+            Arc::new(Directory),
+            queue.clone(),
+            Arc::new(Notify::new()),
+            "mx.test",
+        );
+        let mut s = Session::new(Config::new("mx.test"), sink).unwrap();
+        s.feed(b"LHLO client.example\r\n");
+        assert!(text(s.feed(b"MAIL FROM:<x@sender.example>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<alice@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<list@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<nobody@example.test>\r\n")).starts_with("550 5.1.1"));
+        assert!(text(s.feed(b"DATA\r\n")).starts_with("354"));
+        let replies = text(s.feed(b"Subject: hi\r\n\r\nbody\r\n.\r\n"));
+        // LMTP: one final reply per accepted recipient.
+        assert_eq!(replies.matches("250 ").count(), 2, "{replies}");
+        let jobs = queue.0.lock().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].1, ["alice@example.test"]);
+        assert_eq!(jobs[1].1, ["alice@example.test", "bob@remote.example"]);
+        assert!(String::from_utf8_lossy(&jobs[0].2).ends_with("Subject: hi\r\n\r\nbody\r\n"));
+    }
+
+    #[test]
+    fn people_our_users_wrote_to_are_known_senders() {
+        let known = Arc::new(std::sync::Mutex::new(
+            crate::reputation_store::KnownSenders::new(16, 3600).unwrap(),
+        ));
+        known
+            .lock()
+            .unwrap()
+            .add("Partner@Example.org", crate::reputation_store::unix_now())
+            .unwrap();
+        let mut sink = MxSink::new(
+            Arc::new(Directory),
+            Arc::new(Queue::default()),
+            Arc::new(Notify::new()),
+            "mx.test",
+        )
+        .with_known_senders(Some(known));
+        sink.set_sender(Some("partner@example.org"));
+        assert!(sink.sender_is_known());
+        sink.set_sender(Some("stranger@example.org"));
+        assert!(!sink.sender_is_known());
+        sink.set_sender(None);
+        assert!(!sink.sender_is_known());
+    }
+
+    #[test]
     fn accepts_local_mail_into_one_queue_job_with_a_received_header() {
         let queue = Arc::new(Queue::default());
         let mut s = session(queue.clone(), true);
@@ -1852,6 +1952,7 @@ mod tests {
                 stats: None,
                 trace: None,
                 greylist: None,
+                known: None,
                 urls: None,
             }
             .sink_factory("mx.test".into()),

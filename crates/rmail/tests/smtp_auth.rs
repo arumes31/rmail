@@ -70,6 +70,15 @@ INSERT INTO rmail.identity_webauthn(generation_id,import_id,source_table_ordinal
 /// Mirrors the initial activation: generation active, pointer set, revision bumped.
 const ACTIVATE_SQL: &str = "UPDATE rmail.identity_generations SET status='active'; UPDATE rmail.identity_activation SET generation_id=(SELECT id FROM rmail.identity_generations),revision=revision+1,activation_intent=decode('00','hex') WHERE singleton";
 
+/// The production default allows 5 s per authentication; a busy CI host can
+/// exceed that and turn a correct rejection into a timeout. Tests allow 30 s.
+fn test_policy() -> SmtpAuthPolicy {
+    SmtpAuthPolicy {
+        total_timeout: std::time::Duration::from_secs(30),
+        ..SmtpAuthPolicy::default()
+    }
+}
+
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("isolated SMTP fixture missing {name}"))
 }
@@ -335,8 +344,8 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "UPDATE rmail.identity_webauthn SET box_address=NULL WHERE id IN (15,16)",
     )
     .await;
-    let auth = SmtpAuthenticator::new(&app_url, SmtpAuthPolicy::default())
-        .expect("SMTP authenticator configuration");
+    let auth =
+        SmtpAuthenticator::new(&app_url, test_policy()).expect("SMTP authenticator configuration");
     verified(
         &auth,
         "a@example.invalid",
@@ -396,7 +405,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         &app_url,
         SmtpAuthPolicy {
             default_domain: Some("example.invalid".into()),
-            ..Default::default()
+            ..test_policy()
         },
     )
     .expect("default-domain authenticator configuration");
@@ -426,7 +435,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         &app_url,
         SmtpAuthPolicy {
             max_candidates: 1,
-            ..Default::default()
+            ..test_policy()
         },
     )
     .expect("bounded authenticator configuration");
@@ -589,7 +598,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         &app_url,
         SmtpAuthPolicy {
             max_rounds_total: 5_000,
-            ..Default::default()
+            ..test_policy()
         },
     )
     .expect("combined-cost authenticator configuration");

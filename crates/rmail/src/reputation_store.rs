@@ -1,9 +1,9 @@
 //! Bounded reputation state: karma, known senders and guard counters.
 //!
 //! All state is in-memory and caller-owned; time is an explicit `u64` second
-//! value so decay, TTL expiry and notice windows are deterministic. Nothing
-//! here authenticates a message, delivers mail or emits notices — it only
-//! tracks bounded counts for a future SMTP hook.
+//! value so decay, TTL expiry and notice windows are deterministic. The MX
+//! session uses karma (via connection checks) and known senders (replies to
+//! our users skip greylisting); nothing here delivers mail.
 //!
 //! - [`KarmaStore`] keeps one integer score per key with half-life decay and a
 //!   hard TTL; expired entries are dropped and the map is capped.
@@ -16,6 +16,13 @@ use std::fmt;
 
 pub const MAX_ENTRIES_CEILING: usize = 100_000;
 pub const MAX_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Seconds since the Unix epoch, the clock these stores are fed with.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 pub const MAX_KEY_BYTES: usize = 320;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +144,46 @@ impl KarmaStore {
         let ttl = self.limits.ttl_secs;
         self.entries
             .retain(|_, entry| now.saturating_sub(entry.updated) < ttl);
+    }
+
+    /// Every entry as `(key, raw score, last update)`, for a snapshot.
+    pub fn entries(&self) -> Vec<(String, i64, u64)> {
+        self.entries
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.score, entry.updated))
+            .collect()
+    }
+
+    /// Load snapshot entries. Invalid keys, expired entries and entries past
+    /// the size limit are skipped, so a damaged snapshot cannot grow the table.
+    pub fn restore(&mut self, entries: impl IntoIterator<Item = (String, i64, u64)>, now: u64) {
+        for (key, score, updated) in entries {
+            if validate_key(&key).is_err()
+                || now.saturating_sub(updated) >= self.limits.ttl_secs
+                || updated > now
+                || self.entries.len() >= self.limits.max_entries
+            {
+                continue;
+            }
+            self.entries.insert(key, KarmaEntry { score, updated });
+        }
+    }
+
+    /// Live (unexpired) decayed scores, lowest first, at most `limit`.
+    pub fn live_entries(&self, now: u64, limit: usize) -> Vec<(String, i64)> {
+        let mut live: Vec<(String, i64)> = self
+            .entries
+            .keys()
+            .filter_map(|key| Some((key.clone(), self.score(key, now)?)))
+            .collect();
+        live.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        live.truncate(limit);
+        live
+    }
+
+    /// Forget `key`; `true` when it had an entry.
+    pub fn remove(&mut self, key: &str) -> bool {
+        self.entries.remove(key).is_some()
     }
 }
 
@@ -389,6 +436,23 @@ mod tests {
         assert!(karma.score("a", 3).is_none());
         assert!(karma.score("b", 3).is_some());
         assert!(karma.score("c", 3).is_some());
+    }
+
+    #[test]
+    fn karma_entries_list_live_scores_and_remove_clears_one() {
+        let mut karma = KarmaStore::new(limits()).unwrap();
+        karma.record("a", -4, 0).unwrap();
+        karma.record("b", 3, 50).unwrap();
+        // "a" decayed to -1 by t=20 and expires at t=100.
+        assert_eq!(
+            karma.live_entries(20, 10),
+            [("a".to_owned(), -1), ("b".to_owned(), 3)]
+        );
+        assert_eq!(karma.live_entries(20, 1), [("a".to_owned(), -1)]);
+        assert_eq!(karma.live_entries(100, 10), [("b".to_owned(), 0)]);
+        assert!(karma.remove("b"));
+        assert!(!karma.remove("b"));
+        assert_eq!(karma.score("b", 50), None);
     }
 
     #[test]

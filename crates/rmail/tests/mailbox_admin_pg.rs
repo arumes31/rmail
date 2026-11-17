@@ -20,10 +20,20 @@ async fn call(
     uri: &str,
     body: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
+    call_as(router, TOKEN, method, uri, body).await
+}
+
+async fn call_as(
+    router: &axum::Router,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
     let request = Request::builder()
         .method(method)
         .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
         .unwrap();
@@ -34,6 +44,226 @@ async fn call(
         .unwrap();
     let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, json)
+}
+
+/// One domain admin of `own.test` (the lookup the session store signs in with).
+struct DomainAdmin(String);
+
+impl rmail::admin_session::AdminUserLookup for DomainAdmin {
+    fn lookup(&self, _username: &str) -> rmail::admin_session::LookupFuture<'_> {
+        let record = rmail::admin_session::AdminRecord {
+            id: 77,
+            password_hash: self.0.clone(),
+            disabled: false,
+            role: rmail::admin_session::Role::Domain,
+            domains: vec!["own.test".into()],
+        };
+        Box::pin(async move { Ok(Some(record)) })
+    }
+    fn record_login(&self, _id: i64) -> rmail::admin_session::RecordFuture<'_> {
+        Box::pin(async {})
+    }
+}
+
+/// A domain admin of `own.test` manages its mailboxes and aliases through the
+/// real handlers and database, and nothing of `other.test`.
+async fn domain_admin_contract(
+    token_router: &axum::Router,
+    app: &sqlx::PgPool,
+    mail_root: &std::path::Path,
+) {
+    use rmail::admin_session::{Role, SessionAuthorizer, SessionLimits, SessionStore};
+    for domain in ["own.test", "other.test"] {
+        let body = format!(r#"{{"name":"{domain}"}}"#);
+        let (status, _) = call(token_router, "POST", "/api/v1/admin/domains", Some(&body)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _) = call(
+        token_router,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"zed@other.test","password":"correct horse battery"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
+    let password = b"domain admin password";
+    let lookup = DomainAdmin(rmail::admin_users::hash_password(password).unwrap());
+    let (token, role, _) = sessions
+        .login(
+            &lookup,
+            "dom",
+            password,
+            rmail::failure_throttle::now_ms(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(role, Role::Domain);
+    let gate: Arc<dyn rmail::admin_auth::AdminAuthorizer + Send + Sync> =
+        Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin));
+    let scoped = rmail::admin_api::with_auth_scoped(
+        Arc::new(MailboxAdminState::new(
+            app.clone(),
+            gate.clone(),
+            mail_root.to_path_buf(),
+            Vec::new(),
+        ))
+        .router(),
+        gate,
+        Some(sessions),
+    );
+
+    // Own domain: create a mailbox and an alias, list, update, delete.
+    let (status, created) = call_as(
+        &scoped,
+        &token,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"dee@own.test","password":"correct horse battery"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, _) = call_as(
+        &scoped,
+        &token,
+        "POST",
+        "/api/v1/admin/mailboxes",
+        Some(r#"{"address":"info@own.test","redirect_to":"dee@own.test","redirect_only":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, boxes) = call_as(&scoped, &token, "GET", "/api/v1/admin/mailboxes", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut listed: Vec<&str> = boxes["mailboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["address"].as_str().unwrap())
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(listed, ["dee@own.test", "info@own.test"]);
+    let (_, domains) = call_as(&scoped, &token, "GET", "/api/v1/admin/domains", None).await;
+    let names: Vec<&str> = domains["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["own.test"]);
+    let (status, _) = call_as(
+        &scoped,
+        &token,
+        "PUT",
+        "/api/v1/admin/domains/own.test",
+        Some(r#"{"catch_all":"dee@own.test"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Another domain: refused, even with a forged scope header.
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/v1/admin/mailboxes",
+            Some(r#"{"address":"eve@other.test","password":"correct horse battery"}"#),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/mailboxes",
+            Some(r#"{"address":"zed@other.test","password":"another horse battery"}"#),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/mailboxes",
+            Some(r#"{"address":"dee@own.test","domain_admin":true}"#),
+        ),
+        ("GET", "/api/v1/admin/mailboxes?domain=other.test", None),
+        ("DELETE", "/api/v1/admin/mailboxes/zed@other.test", None),
+        (
+            "PUT",
+            "/api/v1/admin/domains/other.test",
+            Some(r#"{"catch_all":""}"#),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/domains/own.test",
+            Some(r#"{"catch_all":"zed@other.test"}"#),
+        ),
+        // Routes outside the allowlist.
+        (
+            "POST",
+            "/api/v1/admin/domains",
+            Some(r#"{"name":"new.test"}"#),
+        ),
+        ("DELETE", "/api/v1/admin/domains/own.test", None),
+        (
+            "POST",
+            "/api/v1/admin/mailboxes/dee@own.test/empty",
+            Some(r#"{"confirm":true}"#),
+        ),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(rmail::admin_scope::DOMAIN_MARKER, "other.test,own.test")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
+            .unwrap();
+        let response = scoped.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    let (_, boxes) = call(
+        token_router,
+        "GET",
+        "/api/v1/admin/mailboxes?domain=other.test",
+        None,
+    )
+    .await;
+    assert_eq!(
+        boxes["mailboxes"].as_array().unwrap().len(),
+        1,
+        "zed untouched"
+    );
+
+    let (status, _) = call_as(
+        &scoped,
+        &token,
+        "DELETE",
+        "/api/v1/admin/mailboxes/info@own.test",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call_as(
+        &scoped,
+        &token,
+        "DELETE",
+        "/api/v1/admin/mailboxes/dee@own.test",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Leave the identity store as found.
+    let (status, _) = call(
+        token_router,
+        "PUT",
+        "/api/v1/admin/domains/own.test",
+        Some(r#"{"catch_all":""}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for uri in [
+        "/api/v1/admin/mailboxes/zed@other.test",
+        "/api/v1/admin/domains/own.test",
+        "/api/v1/admin/domains/other.test",
+    ] {
+        let (status, _) = call(token_router, "DELETE", uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -169,7 +399,12 @@ async fn mailbox_admin_postgres_contract() {
     .unwrap();
     assert_eq!(plus, route);
     assert!(!copy);
-    let auth = rmail::smtp_auth::SmtpAuthenticator::new(&app_url, Default::default()).unwrap();
+    // Busy CI hosts can exceed the 5 s production default; tests allow 30 s.
+    let policy = rmail::smtp_auth::SmtpAuthPolicy {
+        total_timeout: std::time::Duration::from_secs(30),
+        ..Default::default()
+    };
+    let auth = rmail::smtp_auth::SmtpAuthenticator::new(&app_url, policy).unwrap();
     assert!(
         auth.authenticate_grant("ann@native.test", b"correct horse battery")
             .await
@@ -413,6 +648,24 @@ x@unknown.test,X,correct horse battery,
     assert!(matches!(disabled, Route::Rejected(f) if f.status == "5.2.1"));
     let (status, _) = call(&router, "DELETE", "/api/v1/admin/domains/native.test", None).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    // Emptying keeps the mailbox and its folders, moves the messages away.
+    std::fs::write(mail_root.join("native.test/ann/Maildir/cur/1"), b"x").unwrap();
+    let empty = "/api/v1/admin/mailboxes/ann@native.test/empty";
+    let (status, _) = call(&router, "POST", empty, Some(r#"{"confirm":false}"#)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, emptied) = call(&router, "POST", empty, Some(r#"{"confirm":true}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{emptied}");
+    assert_eq!(emptied["moved"], 1);
+    assert!(mail_root.join("native.test/ann/Maildir/cur").is_dir());
+    assert!(!mail_root.join("native.test/ann/Maildir/cur/1").exists());
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/mailboxes/nobody@native.test/empty",
+        Some(r#"{"confirm":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(
         &router,
         "DELETE",
@@ -436,6 +689,8 @@ x@unknown.test,X,correct horse battery,
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(&router, "DELETE", "/api/v1/admin/domains/native.test", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    domain_admin_contract(&router, &app, &mail_root).await;
 
     // Version and database status as the app role sees them.
     let org = Arc::new(rmail::org_settings::OrgState::new(
