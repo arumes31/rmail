@@ -1131,11 +1131,10 @@ async fn create_event(
         None => None,
     };
     let uid = new_uid();
-    let stamp = ics_time(&crate::queue_dsn::rfc5322_date(0), false).unwrap_or_default();
-    let _ = stamp;
     let mut ics = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
-SUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
+DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
+        crate::itip::stamp_now(),
         escape(event.summary.trim())
     );
     if let Some(end) = end {
@@ -1371,7 +1370,8 @@ struct NewTask {
 
 fn task_ics(uid: &str, summary: &str, due: Option<&str>, notes: &str, completed: bool) -> String {
     let mut ics = format!(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:{}\r\n",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VTODO\r\nUID:{uid}\r\nDTSTAMP:{}\r\nSUMMARY:{}\r\n",
+        crate::itip::stamp_now(),
         escape(summary)
     );
     if let Some(due) = due {

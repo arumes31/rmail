@@ -308,6 +308,14 @@ fn ended_before(lines: &[String], today: &str) -> bool {
 }
 
 /// `YYYYMMDDTHHMMSSZ` for a Unix time.
+/// DTSTAMP for an object written now (required in VEVENT and VTODO).
+pub(crate) fn stamp_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    stamp(now)
+}
+
 fn stamp(now: u64) -> String {
     let (year, month, day) = crate::queue_dsn::civil_from_days((now / 86_400) as i64);
     let rem = now % 86_400;
