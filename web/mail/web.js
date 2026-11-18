@@ -1659,6 +1659,65 @@ ${state.signature}${draft.text}` : draft.text;
 
   const reminderValue = (select) => (select.value === "" ? null : Number(select.value));
 
+  function addOptions(select, list) {
+    for (const [value, label] of list) {
+      const option = node("option", "", label);
+      option.value = value;
+      select.appendChild(option);
+    }
+  }
+
+  // Repeat and end of a series ({freq, until, count} from the server). A rule
+  // the form cannot show is "custom" and only replaced when the user changes it.
+  function repeatControls(repeat) {
+    const current = repeat || { freq: "none" };
+    const freq = node("select", "mt-input");
+    addOptions(freq, [["none", "Does not repeat"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["yearly", "Yearly"]]);
+    if (current.freq === "custom") addOptions(freq, [["custom", "Custom (set in another app)"]]);
+    freq.value = current.freq;
+    const ends = node("select", "mt-input");
+    ends.setAttribute("aria-label", "Ends");
+    addOptions(ends, [["never", "Never"], ["until", "On date"], ["count", "After a number of times"]]);
+    ends.value = current.until ? "until" : current.count ? "count" : "never";
+    const until = node("input", "mt-input");
+    until.type = "date";
+    until.value = current.until || "";
+    until.setAttribute("aria-label", "Last day");
+    const count = node("input", "mt-input");
+    count.type = "number";
+    count.min = "1";
+    count.max = "1000";
+    count.value = String(current.count || 10);
+    count.setAttribute("aria-label", "Number of times");
+    const end = node("span", "web-event__repeat-end");
+    end.append(ends, until, count);
+    const controls = {
+      rows: [labelled("Repeat ", freq), labelled("Ends ", end)],
+      changed: false,
+      // null for an unchanged custom rule (keep it).
+      value() {
+        if (freq.value === "custom") return null;
+        const value = { freq: freq.value };
+        if (freq.value !== "none" && ends.value === "until") value.until = until.value;
+        if (freq.value !== "none" && ends.value === "count") value.count = Number(count.value);
+        return value;
+      },
+    };
+    const sync = () => {
+      controls.rows[1].hidden = freq.value === "none" || freq.value === "custom";
+      until.hidden = ends.value !== "until";
+      count.hidden = ends.value !== "count";
+    };
+    for (const control of [freq, ends, until, count]) {
+      control.addEventListener("change", () => {
+        controls.changed = true;
+        sync();
+      });
+    }
+    sync();
+    return controls;
+  }
+
   async function openCalendar() {
     const view = showView("calendar");
     view.appendChild(node("h1", "web-view__title", "Calendar"));
@@ -1696,6 +1755,45 @@ ${state.signature}${draft.text}` : draft.text;
             }
           });
           row.appendChild(reminder);
+          // Every occurrence carries the series uid, so this edits the one file.
+          const repeatButton = node("button", "mt-icon-btn");
+          repeatButton.type = "button";
+          repeatButton.title = "Change repeat";
+          repeatButton.setAttribute("aria-label", "Change repeat");
+          repeatButton.setAttribute("aria-expanded", "false");
+          repeatButton.appendChild(icon("Sync"));
+          repeatButton.addEventListener("click", () => {
+            const open = row.querySelector(".web-event__edit");
+            repeatButton.setAttribute("aria-expanded", String(!open));
+            if (open) {
+              open.remove();
+              return;
+            }
+            const edit = node("div", "web-event__edit");
+            const repeat = repeatControls(event.repeat);
+            edit.append(...repeat.rows);
+            if (event.repeat) edit.appendChild(node("p", "web-setting__hint", "Changes apply to every occurrence in the series."));
+            const save = node("button", "mt-btn mt-btn--primary", "Save repeat");
+            save.type = "button";
+            save.addEventListener("click", async () => {
+              const value = repeat.value();
+              if (!repeat.changed || !value) {
+                edit.remove();
+                repeatButton.setAttribute("aria-expanded", "false");
+                return;
+              }
+              try {
+                await api(`/calendar/events/${encodeURIComponent(event.uid)}`, { method: "PUT", body: { repeat: value } });
+                toast("Repeat saved.");
+                openCalendar();
+              } catch (error) {
+                toast(error.message, "error");
+              }
+            });
+            edit.appendChild(save);
+            row.appendChild(edit);
+          });
+          row.appendChild(repeatButton);
           const remove = node("button", "mt-icon-btn");
           remove.type = "button";
           remove.title = "Delete event";
@@ -1730,6 +1828,7 @@ ${state.signature}${draft.text}` : draft.text;
     end.type = "datetime-local";
     const location = node("input", "mt-input");
     const reminder = reminderSelect(null);
+    const repeat = repeatControls(null);
     allDay.addEventListener("change", () => {
       start.type = allDay.checked ? "date" : "datetime-local";
       end.type = allDay.checked ? "date" : "datetime-local";
@@ -1740,7 +1839,8 @@ ${state.signature}${draft.text}` : draft.text;
       labelled("Starts ", start),
       labelled("Ends ", end),
       labelled("Location ", location),
-      labelled("Reminder ", reminder)
+      labelled("Reminder ", reminder),
+      ...repeat.rows
     );
     const add = node("button", "mt-btn mt-btn--primary", "Add event");
     add.type = "button";
@@ -1760,6 +1860,7 @@ ${state.signature}${draft.text}` : draft.text;
             all_day: allDay.checked,
             location: location.value.trim(),
             reminder: reminderValue(reminder),
+            repeat: repeat.value(),
           },
         });
         toast("Event added.");
