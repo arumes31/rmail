@@ -682,7 +682,7 @@ fn write_shares(
 }
 
 /// Replace `dir/name` atomically (the directory must exist).
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !dir.is_dir() {
         return Err(std::io::ErrorKind::NotFound.into());
