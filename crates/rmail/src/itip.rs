@@ -1289,7 +1289,9 @@ fn cancel_copy(stored: Vec<String>, mail: &[String]) -> Vec<String> {
                         "END" => nested = nested.saturating_sub(1),
                         _ => {}
                     }
-                    let restamped = master && (name == "SEQUENCE" || name == "DTSTAMP");
+                    // DTSTAMP only when the mail brings one (it is required).
+                    let restamped =
+                        master && (name == "SEQUENCE" || (name == "DTSTAMP" && stamps.len() > 1));
                     !(nested == 1 && (name == "STATUS" || restamped))
                 });
                 let mut added = vec!["STATUS:CANCELLED".to_owned()];
@@ -1412,7 +1414,8 @@ pub fn invite_path(
     if organizer_address(&stored).as_deref() != Some(organizer.as_str()) {
         return Err(Error::from(ErrorKind::AlreadyExists));
     }
-    match older(&lines, &stored) {
+    // SEQUENCE only: calendar apps rewrite DTSTAMP whenever they save the copy.
+    match sequence(&stored) > sequence(&lines) {
         true => Err(Error::from(ErrorKind::InvalidData)),
         false => Ok(path),
     }
