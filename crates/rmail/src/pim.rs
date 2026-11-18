@@ -465,12 +465,15 @@ fn with_vtimezone(text: String, params: &str, start: &str) -> String {
     let Some(zone) = params.strip_prefix(";TZID=") else {
         return text;
     };
+    let lf_only = !text.contains("\r\n");
     let block = crate::ical_tz::instant(start, Some(zone))
-        .and_then(|at| crate::ical_tz::vtimezone(zone, at));
-    let event = match text.starts_with("BEGIN:VEVENT") {
+        .and_then(|at| crate::ical_tz::vtimezone(zone, at))
+        .map(|b| if lf_only { b.replace("\r\n", "\n") } else { b });
+    let component = |name: &str| match text.starts_with(name) {
         true => Some(0),
-        false => text.find("\nBEGIN:VEVENT").map(|at| at + 1),
+        false => text.find(&format!("\n{name}")).map(|at| at + 1),
     };
+    let event = component("BEGIN:VEVENT").or_else(|| component("BEGIN:VTODO"));
     let upper = text.to_ascii_uppercase();
     let line = format!("\nTZID:{}", zone.to_ascii_uppercase());
     let known = [format!("{line}\r"), format!("{line}\n")]
@@ -482,6 +485,35 @@ fn with_vtimezone(text: String, params: &str, start: &str) -> String {
         }
         _ => text,
     }
+}
+
+/// `text` with a VTIMEZONE for every known TZID its properties use that has
+/// none yet, for events stored before webmail wrote them; the rest unchanged.
+pub(crate) fn add_missing_vtimezones(text: &str) -> String {
+    let mut zones: Vec<(String, String)> = Vec::new();
+    for line in text.split('\n').map(|l| l.trim_end_matches('\r')) {
+        let Some((head, value)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(at) = head.to_ascii_uppercase().find(";TZID=") else {
+            continue;
+        };
+        let zone = head[at + 6..]
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        let start = value.split(',').next().unwrap_or("");
+        let parses = crate::ical_tz::instant(start, Some(zone)).is_some();
+        if parses && zone_ok(zone) && !zones.iter().any(|(z, _)| z == zone) {
+            zones.push((zone.to_owned(), start.to_owned()));
+        }
+    }
+    zones
+        .into_iter()
+        .fold(text.to_owned(), |text, (zone, start)| {
+            with_vtimezone(text, &format!(";TZID={zone}"), &start)
+        })
 }
 
 /// The `RRULE` value for `repeat` of an event starting `start` (DTSTART value
@@ -2588,5 +2620,34 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
         assert_eq!(weekdays[0].0, m("20261102").0);
         // COUNT ends inside the range: 2025-06-01 + 529 days = 2026-11-12.
         assert_eq!(ranged("FREQ=DAILY;COUNT=530", "20250601").len(), 13);
+    }
+
+    #[test]
+    fn old_events_gain_missing_vtimezones() {
+        let old = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T100000\r\nDTEND;TZID=\"America/New_York\":20261102T060000\r\n\
+EXDATE;TZID=Europe/Vienna:20261109T100000,20261116T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let fixed = add_missing_vtimezones(old);
+        assert_eq!(fixed.matches("BEGIN:VTIMEZONE").count(), 2);
+        assert_eq!(fixed.matches("TZID:Europe/Vienna\r\n").count(), 1);
+        assert_eq!(fixed.matches("TZID:America/New_York\r\n").count(), 1);
+        // Only the blocks are added, before the event.
+        let (head, event) = fixed.split_at(fixed.find("BEGIN:VEVENT").unwrap());
+        assert!(head.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\n"));
+        assert_eq!(event, &old[old.find("BEGIN:VEVENT").unwrap()..]);
+        assert_eq!(add_missing_vtimezones(&fixed), fixed);
+        // An existing block and an unknown zone are left alone.
+        assert_eq!(add_missing_vtimezones(SERIES), SERIES);
+        let unknown = old
+            .replace("Europe/Vienna", "Mars/Olympus")
+            .replace("\"America/New_York\"", "Nowhere");
+        assert_eq!(add_missing_vtimezones(&unknown), unknown);
+        // A task-only file with LF line ends gets an LF block before the task.
+        let task = "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:t\nDUE;TZID=Europe/Vienna:20261102T100000\nEND:VTODO\nEND:VCALENDAR\n";
+        let fixed = add_missing_vtimezones(task);
+        assert!(fixed.starts_with("BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Europe/Vienna\n"));
+        assert!(!fixed.contains('\r'));
+        assert!(fixed.ends_with(&task["BEGIN:VCALENDAR\n".len()..]));
+        assert_eq!(add_missing_vtimezones(&fixed), fixed);
     }
 }
