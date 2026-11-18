@@ -1667,10 +1667,21 @@ ${state.signature}${draft.text}` : draft.text;
     }
   }
 
+  // Browser-local wall clock: "2026-11-02T10:00:00".
+  function wallTime(date) {
+    const two = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+  }
+
+  const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+
   // Repeat and end of a series ({freq, until, count} from the server). A rule
   // the form cannot show is "custom" and only replaced when the user changes it.
   function repeatControls(repeat) {
-    const current = repeat || { freq: "none" };
+    const current = Object.assign({ freq: "none" }, repeat);
+    // A UTC UNTIL is shown as the local day.
+    if (current.until && current.until.endsWith("Z")) current.until = wallTime(new Date(current.until));
+    if (current.until) current.until = current.until.slice(0, 10);
     const freq = node("select", "mt-input");
     addOptions(freq, [["none", "Does not repeat"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["yearly", "Yearly"]]);
     if (current.freq === "custom") addOptions(freq, [["custom", "Custom (set in another app)"]]);
@@ -1694,11 +1705,17 @@ ${state.signature}${draft.text}` : draft.text;
     const controls = {
       rows: [labelled("Repeat ", freq), labelled("Ends ", end)],
       changed: false,
-      // null for an unchanged custom rule (keep it).
-      value() {
+      // null for a custom rule (keep it). `clock` ("10:00:00", local) is the
+      // start time of a timed event: UNTIL is then the last day's occurrence
+      // as a UTC instant.
+      value(clock) {
         if (freq.value === "custom") return null;
         const value = { freq: freq.value };
-        if (freq.value !== "none" && ends.value === "until") value.until = until.value;
+        if (freq.value !== "none" && ends.value === "until") {
+          value.until = until.value;
+          const last = new Date(`${until.value}T${clock}`);
+          if (clock && !Number.isNaN(last.getTime())) value.until_utc = last.toISOString();
+        }
         if (freq.value !== "none" && ends.value === "count") value.count = Number(count.value);
         return value;
       },
@@ -1756,6 +1773,7 @@ ${state.signature}${draft.text}` : draft.text;
           });
           row.appendChild(reminder);
           // Every occurrence carries the series uid, so this edits the one file.
+          // Meetings change through their organiser (iTIP), not here.
           const repeatButton = node("button", "mt-icon-btn");
           repeatButton.type = "button";
           repeatButton.title = "Change repeat";
@@ -1776,14 +1794,20 @@ ${state.signature}${draft.text}` : draft.text;
             const save = node("button", "mt-btn mt-btn--primary", "Save repeat");
             save.type = "button";
             save.addEventListener("click", async () => {
-              const value = repeat.value();
+              const begins = new Date(event.all_day ? `${event.start}T00:00:00` : event.start);
+              const value = repeat.value(event.all_day ? null : wallTime(begins).slice(11));
               if (!repeat.changed || !value) {
                 edit.remove();
                 repeatButton.setAttribute("aria-expanded", "false");
                 return;
               }
               try {
-                await api(`/calendar/events/${encodeURIComponent(event.uid)}`, { method: "PUT", body: { repeat: value } });
+                const body = { repeat: value };
+                // A one-off stored in UTC moves to this browser's zone when it starts repeating.
+                if (!event.all_day && event.start.endsWith("Z") && browserZone()) {
+                  Object.assign(body, { zone: browserZone(), start: wallTime(begins), end: event.end ? wallTime(new Date(event.end)) : undefined });
+                }
+                await api(`/calendar/events/${encodeURIComponent(event.uid)}`, { method: "PUT", body });
                 toast("Repeat saved.");
                 openCalendar();
               } catch (error) {
@@ -1793,7 +1817,7 @@ ${state.signature}${draft.text}` : draft.text;
             edit.appendChild(save);
             row.appendChild(edit);
           });
-          row.appendChild(repeatButton);
+          if (!event.scheduled) row.appendChild(repeatButton);
           const remove = node("button", "mt-icon-btn");
           remove.type = "button";
           remove.title = "Delete event";
@@ -1849,7 +1873,11 @@ ${state.signature}${draft.text}` : draft.text;
         toast("Enter a title and a start.", "error");
         return;
       }
-      const iso = (value) => (allDay.checked ? value : new Date(value).toISOString());
+      const series = repeat.value(allDay.checked ? null : `${start.value.slice(11, 16)}:00`);
+      // A timed series is stored in this browser's zone (wall-clock times), so
+      // it keeps its local time across daylight saving changes.
+      const zone = !allDay.checked && series.freq !== "none" ? browserZone() : "";
+      const iso = (value) => (allDay.checked || zone ? value : new Date(value).toISOString());
       try {
         await api("/calendar/events", {
           method: "POST",
@@ -1860,7 +1888,8 @@ ${state.signature}${draft.text}` : draft.text;
             all_day: allDay.checked,
             location: location.value.trim(),
             reminder: reminderValue(reminder),
-            repeat: repeat.value(),
+            repeat: series,
+            zone: zone || undefined,
           },
         });
         toast("Event added.");
