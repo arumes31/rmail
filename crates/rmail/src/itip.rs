@@ -1019,10 +1019,13 @@ fn rule_until(rule: &str) -> Option<&str> {
 
 /// An UNTIL as an instant (local values in `zone`); a DATE: its last second.
 fn until_instant(until: &str, zone: Option<&str>) -> Option<jiff::Timestamp> {
-    let at = crate::ical_tz::instant(until, zone.filter(|_| !until.ends_with('Z')))?;
+    let zone = zone.filter(|_| !until.ends_with('Z'));
     match until.len() {
-        8 => at.checked_add(jiff::SignedDuration::from_secs(86_399)).ok(),
-        _ => Some(at),
+        8 => {
+            let next = crate::ical_tz::instant(&crate::ical_tz::shift_date(until, 1)?, zone)?;
+            next.checked_sub(jiff::SignedDuration::from_secs(1)).ok()
+        }
+        _ => crate::ical_tz::instant(until, zone),
     }
 }
 
@@ -1048,13 +1051,17 @@ fn fits_rule(rule: &str, start: &str, rid: &str) -> bool {
             .to_ascii_uppercase();
         k.starts_with("BY") && k != "BYDAY"
     });
-    let sub_daily = matches!(
-        value("FREQ").as_deref(),
-        Some("HOURLY" | "MINUTELY" | "SECONDLY")
-    ) || ["BYHOUR", "BYMINUTE", "BYSECOND"]
-        .iter()
-        .any(|k| value(k).is_some());
-    if !sub_daily && rid.get(8..) != start.get(8..) {
+    // From where the time must match DTSTART's: all of it, or the minutes
+    // and seconds of an hourly rule, the seconds of a minutely one.
+    let freq = value("FREQ");
+    let varies = |unit: &str, by: &str| freq.as_deref() == Some(unit) || value(by).is_some();
+    let fixed_from = match () {
+        _ if varies("SECONDLY", "BYSECOND") => None,
+        _ if varies("MINUTELY", "BYMINUTE") => Some(13),
+        _ if varies("HOURLY", "BYHOUR") => Some(11),
+        _ => Some(8),
+    };
+    if fixed_from.is_some_and(|at| rid.get(at..) != start.get(at..)) {
         return false;
     }
     let weekday = crate::ical_tz::weekday(rid);
@@ -1483,7 +1490,8 @@ pub fn apply_update(
         let (_, params, value) = split_line(l);
         instance(&stored, params, value.trim())
     });
-    let range = rid_line(&lines).is_some_and(|l| param(split_line(l).1, "RANGE").is_some());
+    let range = method == Method::Cancel
+        && rid_line(&lines).is_some_and(|l| param(split_line(l).1, "RANGE").is_some());
     let compared = match range {
         true => &stored,
         false => base.as_deref().unwrap_or(&stored),
@@ -1713,6 +1721,10 @@ fn organiser_confirms(
         .as_ref()
         .is_some_and(|(params, _)| param(params, "RANGE").is_some());
     if range && sequence(&theirs) < sequence(mail) {
+        return false;
+    }
+    // A whole-event CANCEL restamps the master too; ours sends theirs + 1.
+    if rid_line.is_none() && sequence(mail) > sequence(&theirs).saturating_add(1) {
         return false;
     }
     if cancelled(&theirs) || !attendees(&theirs).iter().any(|a| owns(a)) {
@@ -3021,6 +3033,9 @@ ORGANIZER:mailto:ann@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             "RRULE:FREQ=WEEKLY\r\nRDATE:20270210T150000Z\r\n",
         );
         assert!(with_instance(&extra, "RECURRENCE-ID:20270210T150000Z").is_some());
+        let hourly = event(&["bob@y.test"], "RRULE:FREQ=HOURLY\r\n");
+        assert!(with_instance(&hourly, "RECURRENCE-ID:20270201T130000Z").is_some());
+        assert!(with_instance(&hourly, "RECURRENCE-ID:20270201T131733Z").is_none());
         // A DTSTAMP more than a day ahead is refused outright.
         let (bob, path) = bob_calendar();
         std::fs::write(&path, event(&["bob@y.test"], "SEQUENCE:1\r\n")).unwrap();
