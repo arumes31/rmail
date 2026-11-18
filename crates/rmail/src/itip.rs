@@ -1051,7 +1051,8 @@ fn count_before(
         match k.trim().to_ascii_uppercase().as_str() {
             "FREQ" => freq = v,
             "COUNT" => count = Some(v.parse::<u32>().ok()?),
-            "INTERVAL" => interval = v.parse().ok().filter(|i| *i > 0)?,
+            // Bounded so `12 * interval` cannot overflow (as in pim.rs).
+            "INTERVAL" => interval = v.parse().ok().filter(|i| (1..=1000).contains(i))?,
             "WKST" => wkst = v,
             "BYDAY" => days = Some(v),
             _ => return None,
@@ -1296,30 +1297,33 @@ fn cut_series(stored: Vec<String>, mail: &[String]) -> Option<Vec<String>> {
         true => Some(count_before(rule.as_deref()?, start_params, &start, cut)?),
         false => None,
     };
-    let until = match start.len() {
-        8 => crate::ical_tz::shift_date(rid.get(..8)?, -1)?,
-        _ if start.ends_with('Z') || zone.is_some() => {
-            crate::ical_tz::utc_value(cut - jiff::SignedDuration::from_secs(1))
-        }
-        _ => crate::ical_tz::shift_local(&rid, -1)?,
-    };
     let earlier = rule
         .as_deref()
         .and_then(rule_until)
         .and_then(|old| until_instant(old, zone.as_deref()))
         .is_some_and(|old| old < cut)
         || counted.is_some_and(|(before, count)| before >= count);
-    let rule = rule.as_deref().map(|rule| match (earlier, counted) {
-        (true, _) => rule.to_owned(),
-        (false, Some((before, _))) => parts
-            .iter()
-            .map(|p| match key(p) == "COUNT" {
-                true => format!("COUNT={before}"),
-                false => (*p).to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        (false, None) => {
+    let rule = match (rule.as_deref(), earlier, counted) {
+        (None, ..) => None,
+        (Some(rule), true, _) => Some(rule.to_owned()),
+        (Some(_), false, Some((before, _))) => Some(
+            parts
+                .iter()
+                .map(|p| match key(p) == "COUNT" {
+                    true => format!("COUNT={before}"),
+                    false => (*p).to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        ),
+        (Some(_), false, None) => {
+            let until = match start.len() {
+                8 => crate::ical_tz::shift_date(rid.get(..8)?, -1)?,
+                _ if start.ends_with('Z') || zone.is_some() => {
+                    crate::ical_tz::utc_value(cut - jiff::SignedDuration::from_secs(1))
+                }
+                _ => crate::ical_tz::shift_local(&rid, -1)?,
+            };
             let mut kept: Vec<&str> = parts
                 .iter()
                 .copied()
@@ -1327,9 +1331,9 @@ fn cut_series(stored: Vec<String>, mail: &[String]) -> Option<Vec<String>> {
                 .collect();
             let until = format!("UNTIL={until}");
             kept.push(&until);
-            kept.join(";")
+            Some(kept.join(";"))
         }
-    });
+    };
     // Never lower: the check before compared the mail with the master.
     let seq = sequence(mail).max(sequence(&stored));
     let mut stamps = vec![format!("SEQUENCE:{seq}")];
@@ -1829,21 +1833,21 @@ fn organiser_confirms(
             _ => false,
         }
     });
-    let start = prop(&theirs, "DTSTART");
-    let ends_before = !left_after
-        && prop(&theirs, "RRULE").is_some_and(|(_, rule)| {
-            let counted = start
-                .as_ref()
-                .zip(cut)
-                .and_then(|((params, start), cut)| count_before(&rule, params, start, cut));
-            rule_until(&rule)
-                .and_then(|u| until_instant(u, zone.as_deref()))
-                .zip(cut)
-                .is_some_and(|(until, cut)| until < cut)
-                || counted.is_some_and(|(before, count)| before >= count)
-        });
     if range {
-        return ends_before;
+        let start = prop(&theirs, "DTSTART");
+        // The COUNT walk only runs when UNTIL does not already prove the cut.
+        return !left_after
+            && prop(&theirs, "RRULE").is_some_and(|(_, rule)| {
+                rule_until(&rule)
+                    .and_then(|u| until_instant(u, zone.as_deref()))
+                    .zip(cut)
+                    .is_some_and(|(until, cut)| until < cut)
+                    || start
+                        .as_ref()
+                        .zip(cut)
+                        .and_then(|((params, start), cut)| count_before(&rule, params, start, cut))
+                        .is_some_and(|(before, count)| before >= count)
+            });
     }
     let mut instance_cancelled = false;
     let excluded = excludes(master_lines(&theirs), &rid);
@@ -2989,6 +2993,27 @@ RECURRENCE-ID;RANGE=THISANDFUTURE:20270531T100000Z\r\nEND:VEVENT\r\nEND:VCALENDA
         // A rule this cannot count is refused.
         assert!(cut("FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=5", "20270315T100000Z").is_none());
         assert!(cut("FREQ=MONTHLY;BYDAY=1MO;COUNT=5", "20270315T100000Z").is_none());
+        // A huge INTERVAL is refused, not an overflow.
+        assert!(
+            cut(
+                "FREQ=YEARLY;INTERVAL=4611686018427387904;COUNT=5",
+                "20270315T100000Z"
+            )
+            .is_none()
+        );
+        // A floating series cut by a UTC instance still lowers COUNT.
+        let floating = unfold(
+            &event(&["bob@y.test"], "RRULE:FREQ=DAILY;COUNT=9\r\n")
+                .replace("DTSTART:20270201T100000Z", "DTSTART:20270201T100000"),
+        );
+        let mail = unfold(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meet-1\r\n\
+RECURRENCE-ID;RANGE=THISANDFUTURE:20270204T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(
+            rule(cut_series(floating, &mail).map(|c| fold_join(&c))),
+            "RRULE:FREQ=DAILY;COUNT=3"
+        );
     }
 
     #[test]
