@@ -46,6 +46,7 @@ pub mod header_parse;
 pub mod heartbeat;
 pub mod http_guard;
 pub mod http_rate_limit;
+pub mod ical_tz;
 pub mod imap;
 pub mod imap_migration;
 pub mod imap_mime;
