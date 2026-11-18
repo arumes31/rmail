@@ -202,6 +202,12 @@ async fn submission_limits_store_postgres_contract() {
         .await
         .expect("actual store migrations");
     let mut owner = connect("RMAIL_TEST_MIGRATOR_URL").await;
+    // The first pg_timezone_names access can exceed the generic 5 s test budget
+    // on a fresh cluster while PostgreSQL loads the timezone catalog.
+    sqlx::query("SET statement_timeout='30000'")
+        .execute(&mut owner)
+        .await
+        .expect("owner statement timeout");
     let mut bootstrap = connect("RMAIL_TEST_BOOTSTRAP_URL").await;
     let mut app = connect("RMAIL_TEST_APP_URL").await;
 
