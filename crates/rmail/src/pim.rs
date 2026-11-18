@@ -484,6 +484,34 @@ fn with_vtimezone(text: String, params: &str, start: &str) -> String {
     }
 }
 
+/// `text` with a VTIMEZONE for every known TZID its properties use that has
+/// none yet, for events stored before webmail wrote them; the rest unchanged.
+pub(crate) fn add_missing_vtimezones(text: &str) -> String {
+    let mut zones: Vec<(String, String)> = Vec::new();
+    for line in text.split('\n').map(|l| l.trim_end_matches('\r')) {
+        let Some((head, value)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(at) = head.to_ascii_uppercase().find(";TZID=") else {
+            continue;
+        };
+        let zone = head[at + 6..]
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        let start = value.split(',').next().unwrap_or("");
+        if zone_ok(zone) && !zones.iter().any(|(z, _)| z == zone) {
+            zones.push((zone.to_owned(), start.to_owned()));
+        }
+    }
+    zones
+        .into_iter()
+        .fold(text.to_owned(), |text, (zone, start)| {
+            with_vtimezone(text, &format!(";TZID={zone}"), &start)
+        })
+}
+
 /// The `RRULE` value for `repeat` of an event starting `start` (DTSTART value
 /// and params), none for no repeat. UNTIL takes DTSTART's value type (RFC
 /// 5545 3.3.10): a date, a floating local time, or UTC for a zoned or UTC
@@ -2588,5 +2616,27 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
         assert_eq!(weekdays[0].0, m("20261102").0);
         // COUNT ends inside the range: 2025-06-01 + 529 days = 2026-11-12.
         assert_eq!(ranged("FREQ=DAILY;COUNT=530", "20250601").len(), 13);
+    }
+
+    #[test]
+    fn old_events_gain_missing_vtimezones() {
+        let old = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T100000\r\nDTEND;TZID=\"America/New_York\":20261102T060000\r\n\
+EXDATE;TZID=Europe/Vienna:20261109T100000,20261116T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let fixed = add_missing_vtimezones(old);
+        assert_eq!(fixed.matches("BEGIN:VTIMEZONE").count(), 2);
+        assert_eq!(fixed.matches("TZID:Europe/Vienna\r\n").count(), 1);
+        assert_eq!(fixed.matches("TZID:America/New_York\r\n").count(), 1);
+        // Only the blocks are added, before the event.
+        let (head, event) = fixed.split_at(fixed.find("BEGIN:VEVENT").unwrap());
+        assert!(head.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\n"));
+        assert_eq!(event, &old[old.find("BEGIN:VEVENT").unwrap()..]);
+        assert_eq!(add_missing_vtimezones(&fixed), fixed);
+        // An existing block and an unknown zone are left alone.
+        assert_eq!(add_missing_vtimezones(SERIES), SERIES);
+        let unknown = old
+            .replace("Europe/Vienna", "Mars/Olympus")
+            .replace("\"America/New_York\"", "Nowhere");
+        assert_eq!(add_missing_vtimezones(&unknown), unknown);
     }
 }
