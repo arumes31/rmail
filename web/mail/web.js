@@ -229,7 +229,7 @@
     const section = node("section", "web-settings__section");
     section.appendChild(node("h3", "", "Passkeys"));
     section.appendChild(
-      node("p", "web-setting__hint", "Sign in with your device's screen lock or a security key instead of your password. Changing your password keeps your passkeys.")
+      node("p", "web-setting__hint", "Sign in with your device's screen lock or a security key instead of your password. Changing your password removes your passkeys.")
     );
     const list = node("div", "");
     section.appendChild(list);
@@ -1197,12 +1197,13 @@ ${state.signature}${draft.text}` : draft.text;
 
   async function openSettings() {
     closeSettings();
-    let data;
+    // Without filter settings (no Sieve store) the account part still opens.
+    let data = null;
+    let filterError = "";
     try {
       data = await api("/mail/settings");
     } catch (error) {
-      toast(error.message, "error");
-      return;
+      filterError = error.message;
     }
     const panel = node("aside", "web-settings");
     panel.id = "web-settings";
@@ -1335,6 +1336,13 @@ ${state.signature}${draft.text}` : draft.text;
     personal.appendChild(changePassword);
     body.appendChild(personal);
     body.appendChild(await passkeySection());
+
+    if (!data) {
+      body.appendChild(node("p", "web-setting__hint", `Automatic replies and filters are not available: ${filterError}`));
+      panel.appendChild(body);
+      document.body.appendChild(panel);
+      return;
+    }
 
     if (data.custom_script) {
       body.appendChild(
