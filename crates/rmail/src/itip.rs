@@ -434,7 +434,8 @@ fn own_answer(lines: &[String], owns: impl Fn(&str) -> bool) -> Option<(String, 
 /// attendees (attendees the user owns are skipped; an unchanged
 /// [`signature`] sends nothing). Someone else's event gets a REPLY when the
 /// user's own PARTSTAT changed, or DECLINED when it is deleted before it
-/// ended and was neither declined nor cancelled.
+/// ended and was neither declined nor cancelled; an instance it answers or
+/// deletes (EXDATE) gets an instance REPLY.
 pub fn plan(
     old: Option<&str>,
     new: Option<&str>,
@@ -487,10 +488,13 @@ pub fn plan(
                 .map(|(organizer, me, _)| (lines, (organizer, me, "DECLINED".to_owned()))),
             _ => None,
         };
+        let deleted = match (&old, &new, &before) {
+            (Some(old), Some(new), Some(was)) => deleted_instances(old, new, was, now, &owns),
+            _ => Vec::new(),
+        };
         let Some((lines, (organizer, me, partstat))) = reply else {
             // Answers to single instances: an override whose own answer is
             // not what it was (its old override, else the old master's).
-            // shortcut: an instance the attendee deletes (EXDATE) sends nothing.
             let (Some(old), Some(new), Some((_, _, was))) = (&old, &new, &before) else {
                 return Vec::new();
             };
@@ -506,7 +510,7 @@ pub fn plan(
                         .and_then(|(_, c)| own_answer(c, &owns))
                         .map_or(was.clone(), |(_, _, p)| p);
                     (before != partstat).then_some(())?;
-                    let (ics, _) = reply_lines(&calendar, &me, &partstat, now)?;
+                    let (ics, _) = reply_lines(&calendar, new, &me, &partstat, now)?;
                     Some(Outgoing {
                         method: Method::Reply,
                         from: me,
@@ -514,10 +518,11 @@ pub fn plan(
                         ics,
                     })
                 })
+                .chain(deleted)
                 .take(MAX_ATTENDEES)
                 .collect();
         };
-        return reply_lines(lines, &me, &partstat, now)
+        return reply_lines(lines, lines, &me, &partstat, now)
             .map(|(ics, _)| Outgoing {
                 method: Method::Reply,
                 from: me,
@@ -525,6 +530,8 @@ pub fn plan(
                 ics,
             })
             .into_iter()
+            .chain(deleted)
+            .take(MAX_ATTENDEES)
             .collect();
     }
     match (scheduled(&old), scheduled(&new)) {
@@ -560,6 +567,92 @@ pub fn plan(
             push(Method::Cancel, &old, &organizer, to);
         }
         _ => {}
+    }
+    out
+}
+
+/// DECLINED replies for the future instances of someone else's series the
+/// attendee deleted: EXDATE values (as instants) new in `new`, each named in
+/// DTSTART's form. A stored override (dropped along with it: still one
+/// answer) answers with its own state; otherwise the instance must be one
+/// [`with_instance`] can make from the old master, whose answer `was` is.
+fn deleted_instances(
+    old: &[String],
+    new: &[String],
+    was: &(String, String, String),
+    now: u64,
+    owns: impl Fn(&str) -> bool,
+) -> Vec<Outgoing> {
+    let Some((start_params, start)) = prop(old, "DTSTART").filter(|_| !cancelled(new)) else {
+        return Vec::new();
+    };
+    let zone = param(start_params, "TZID");
+    let exdates = |lines: &[String]| -> Vec<jiff::Timestamp> {
+        master_lines(lines)
+            .into_iter()
+            .filter_map(|l| {
+                let (name, params, value) = split_line(l);
+                (name == "EXDATE").then_some((params, value))
+            })
+            .flat_map(|(params, value)| {
+                value
+                    .split(',')
+                    .filter_map(|v| instant_of(params, v.trim(), zone.as_deref()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let excluded = exdates(old);
+    let now_at = jiff::Timestamp::from_second(now as i64).ok();
+    let mut todo: Vec<jiff::Timestamp> = Vec::new();
+    for at in exdates(new) {
+        if todo.len() == MAX_ATTENDEES {
+            break;
+        }
+        if now_at.is_some_and(|now| at > now) && !excluded.contains(&at) && !todo.contains(&at) {
+            todo.push(at);
+        }
+    }
+    let old_text = fold_join(old);
+    let mut out = Vec::new();
+    for at in todo {
+        let rid = match () {
+            _ if start.len() == 8 => at.strftime("%Y%m%d").to_string(),
+            _ if start.ends_with('Z') => crate::ical_tz::utc_value(at),
+            _ => match crate::ical_tz::local_value(at, zone.as_deref()) {
+                Some(rid) => rid,
+                None => continue,
+            },
+        };
+        let (organizer, me, partstat, calendar) = match instance(old, start_params, &rid) {
+            Some(calendar) if !cancelled(&calendar) => match own_answer(&calendar, &owns) {
+                Some((organizer, me, partstat)) => (organizer, me, partstat, calendar),
+                None => continue,
+            },
+            Some(_) => continue,
+            None => {
+                let rid_line = match start_params {
+                    "" => format!("RECURRENCE-ID:{rid}"),
+                    p => format!("RECURRENCE-ID;{p}:{rid}"),
+                };
+                let made = with_instance(&old_text, &rid_line)
+                    .and_then(|text| instance(&unfold(&text), start_params, &rid));
+                let Some(calendar) = made else { continue };
+                let (organizer, me, partstat) = was.clone();
+                (organizer, me, partstat, calendar)
+            }
+        };
+        if partstat == "DECLINED" {
+            continue;
+        }
+        if let Some((ics, _)) = reply_lines(&calendar, old, &me, "DECLINED", now) {
+            out.push(Outgoing {
+                method: Method::Reply,
+                from: me,
+                recipients: vec![organizer],
+                ics,
+            });
+        }
     }
     out
 }
@@ -1961,11 +2054,67 @@ pub fn invited_as(ics: &str, identities: &[String]) -> Option<String> {
 /// The attendee's REPLY to the REQUEST `ics` and the organiser to send it
 /// to. None for an unknown answer or an invitation without organiser.
 pub fn reply_for(ics: &str, attendee: &str, partstat: &str, now: u64) -> Option<(String, String)> {
-    reply_lines(&unfold(ics), attendee, partstat, now)
+    let lines = unfold(ics);
+    reply_lines(&lines, &lines, attendee, partstat, now)
 }
 
+/// The VTIMEZONE block of `tzid` in `lines`, verbatim, when it holds only
+/// zone rules: a crafted block must not relay an event (UID, ATTENDEE...)
+/// into our REPLY.
+fn vtimezone_block<'a>(lines: &'a [String], tzid: &str) -> Option<&'a [String]> {
+    let mut start = None;
+    for (at, line) in lines.iter().enumerate() {
+        let (name, _, value) = split_line(line);
+        let vtimezone = value.trim().eq_ignore_ascii_case("VTIMEZONE");
+        match name.as_str() {
+            "BEGIN" if vtimezone => start = Some(at),
+            "END" if vtimezone => {
+                let Some(begin) = start.take() else { continue };
+                let block = &lines[begin..=at];
+                let inner = &block[1..block.len() - 1];
+                let rules_only = inner.iter().all(|l| {
+                    let (n, _, v) = split_line(l);
+                    match n.as_str() {
+                        "BEGIN" | "END" => {
+                            let v = v.trim();
+                            v.eq_ignore_ascii_case("STANDARD") || v.eq_ignore_ascii_case("DAYLIGHT")
+                        }
+                        n => {
+                            n.starts_with("X-")
+                                || matches!(
+                                    n,
+                                    "TZID"
+                                        | "TZOFFSETFROM"
+                                        | "TZOFFSETTO"
+                                        | "TZNAME"
+                                        | "DTSTART"
+                                        | "RRULE"
+                                        | "RDATE"
+                                        | "COMMENT"
+                                        | "TZURL"
+                                        | "LAST-MODIFIED"
+                                )
+                        }
+                    }
+                });
+                let named = inner.iter().any(|l| {
+                    let (n, _, v) = split_line(l);
+                    n == "TZID" && crate::pim::unescape(v.trim()) == tzid
+                });
+                if rules_only && named {
+                    return Some(block);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `zones_from` is the whole calendar, for its VTIMEZONE blocks.
 fn reply_lines(
     lines: &[String],
+    zones_from: &[String],
     attendee: &str,
     partstat: &str,
     now: u64,
@@ -2011,9 +2160,13 @@ fn reply_lines(
             zones.push((tzid, value.trim().to_owned()));
         }
     }
+    // The sender's own block first: it covers names the tz database lacks.
     let blocks: Vec<String> = zones
         .iter()
         .filter_map(|(tzid, value)| {
+            if let Some(block) = vtimezone_block(zones_from, tzid) {
+                return Some(block.join("\r\n"));
+            }
             let at = crate::ical_tz::instant(value, Some(tzid))?;
             crate::ical_tz::vtimezone(tzid, at)
         })
@@ -3112,8 +3265,99 @@ TRIGGER:-PT1H\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         assert!(with_instance(&big, &rid("20270208T100000Z")).is_none());
         // A REPLY in a zone carries the zone's VTIMEZONE.
-        let (reply, _) = reply_lines(&unfold(&zoned), "bob@y.test", "ACCEPTED", NOW).unwrap();
+        let zoned = unfold(&zoned);
+        let (reply, _) = reply_lines(&zoned, &zoned, "bob@y.test", "ACCEPTED", NOW).unwrap();
         assert!(reply.find("BEGIN:VTIMEZONE").unwrap() < reply.find("BEGIN:VEVENT").unwrap());
+        // Outlook's zone names: its own block is copied, else one is made
+        // under the same name; an unknown name without block gets none.
+        let windows = text
+            .replace(
+                "DTSTART:20270201T100000Z",
+                "DTSTART;TZID=W. Europe Standard Time:20270201T100000",
+            )
+            .replace(
+                "BEGIN:VCALENDAR\r\n",
+                "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:W. Europe Standard Time\r\n\
+BEGIN:STANDARD\r\nDTSTART:16010101T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n\
+X-OUTLOOK:1\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+            );
+        let reply_of = |ics: &str| {
+            let lines = unfold(ics);
+            reply_lines(&lines, &lines, "bob@y.test", "ACCEPTED", NOW)
+                .unwrap()
+                .0
+        };
+        let copied = reply_of(&windows);
+        assert!(
+            copied.contains("TZID:W. Europe Standard Time\r\n"),
+            "{copied}"
+        );
+        assert!(copied.contains("X-OUTLOOK:1\r\n"), "{copied}");
+        assert_eq!(copied.matches("BEGIN:VTIMEZONE").count(), 1, "{copied}");
+        let bare = windows.replace("TZID:W. Europe Standard Time\r\n", "TZID:Other\r\n");
+        let made = reply_of(&bare);
+        assert!(made.contains("TZID:W. Europe Standard Time\r\n"), "{made}");
+        assert!(made.contains("TZNAME:CEST\r\n"), "{made}");
+        assert!(!made.contains("X-OUTLOOK"), "{made}");
+        let unknown = reply_of(&bare.replace("W. Europe Standard Time", "Mars Standard Time"));
+        assert!(!unknown.contains("VTIMEZONE"), "{unknown}");
+        // A block hiding an event is not relayed: the generated one is used.
+        let smuggled = windows.replace(
+            "BEGIN:STANDARD\r\n",
+            // (an override, so the invite's own master stays meet-1)
+            "BEGIN:VEVENT\r\nUID:other\r\nRECURRENCE-ID:20270208T100000Z\r\nEND:VEVENT\r\n\
+BEGIN:STANDARD\r\n",
+        );
+        let safe = reply_of(&smuggled);
+        assert!(
+            !safe.contains("UID:other") && !safe.contains("X-OUTLOOK"),
+            "{safe}"
+        );
+        assert!(safe.contains("TZID:W. Europe Standard Time\r\n"), "{safe}");
+        let attendee = windows.replace("X-OUTLOOK:1\r\n", "ATTENDEE:mailto:eve@z.test\r\n");
+        assert!(!reply_of(&attendee).contains("eve@z.test"));
+        // Escaped display-name TZIDs match their block; a stray END is skipped.
+        let named = windows
+            .replace("TZID=W. Europe Standard Time", "TZID=\"Amsterdam, Berlin\"")
+            .replace("TZID:W. Europe Standard Time", "TZID:Amsterdam\\, Berlin")
+            .replace(
+                "BEGIN:VCALENDAR\r\n",
+                "BEGIN:VCALENDAR\r\nEND:VTIMEZONE\r\n",
+            );
+        let copied = reply_of(&named);
+        assert!(copied.contains("X-OUTLOOK:1\r\n"), "{copied}");
+        // Mozilla-prefixed names get a block under the same name.
+        let mozilla = bare.replace(
+            "W. Europe Standard Time",
+            "/mozilla.org/20050126_1/Europe/Vienna",
+        );
+        let made = reply_of(&mozilla);
+        assert!(
+            made.contains("TZID:/mozilla.org/20050126_1/Europe/Vienna\r\n"),
+            "{made}"
+        );
+        assert!(made.contains("TZNAME:CEST\r\n"), "{made}");
+        // Instances of a Windows-zoned series are found in either form.
+        let series = text
+            .replace(
+                "DTSTART:20270201T100000Z",
+                "DTSTART;TZID=W. Europe Standard Time:20270201T100000",
+            )
+            .replace(
+                "DTEND:20270201T110000Z",
+                "DTEND;TZID=W. Europe Standard Time:20270201T110000",
+            );
+        let added = with_instance(&series, "RECURRENCE-ID:20270208T100000").unwrap();
+        assert!(
+            added.contains("RECURRENCE-ID;TZID=W. Europe Standard Time:20270208T100000\r\n"),
+            "{added}"
+        );
+        assert!(with_instance(&added, "RECURRENCE-ID:20270208T090000Z").is_none());
+        let lines = unfold(&added);
+        assert_eq!(
+            stored_rid(&lines, "", "20270208T090000Z").as_deref(),
+            Some("20270208T100000")
+        );
     }
 
     #[test]
@@ -3294,6 +3538,117 @@ DTSTART:20270208T100000Z\r\nATTENDEE;PARTSTAT=DECLINED:mailto:bob@y.test\r\nEND:
         );
         // The same answer again changes nothing.
         assert!(!answer(dir.path(), &message));
+    }
+
+    #[test]
+    fn deleting_an_instance_declines_it() {
+        let series = |extra: &str| {
+            event(&["bob@y.test"], &format!("RRULE:FREQ=WEEKLY\r\n{extra}"))
+                .replace("PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED")
+        };
+        let old = series("");
+        let new = series("EXDATE:20270208T100000Z\r\n");
+        let sent = plan(Some(&old), Some(&new), NOW, bob_owns);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].method, sent[0].recipients.as_slice()),
+            (Method::Reply, ["ann@x.test".to_owned()].as_slice())
+        );
+        let ics = sent[0].ics.replace("\r\n ", "");
+        assert!(ics.contains("RECURRENCE-ID:20270208T100000Z"), "{ics}");
+        assert!(ics.contains("ATTENDEE;PARTSTAT=DECLINED:mailto:bob@y.test"));
+        // Unchanged EXDATE, a past instance, no instance of the series.
+        assert!(plan(Some(&new), Some(&new), NOW, bob_owns).is_empty());
+        assert!(plan(Some(&old), Some(&new), 1_810_000_000, bob_owns).is_empty());
+        let tuesday = series("EXDATE:20270209T100000Z\r\n");
+        assert!(plan(Some(&old), Some(&tuesday), NOW, bob_owns).is_empty());
+        // The organiser's own edit sends no reply.
+        assert!(
+            plan(Some(&old), Some(&new), NOW, ann)
+                .iter()
+                .all(|m| m.method != Method::Reply)
+        );
+        // A cancelled series sends nothing.
+        let cancelled = new.replace("SUMMARY:", "STATUS:CANCELLED\r\nSUMMARY:");
+        assert!(plan(Some(&old), Some(&cancelled), NOW, bob_owns).is_empty());
+
+        // An override dropped with its EXDATE: one decline; none when that
+        // instance was declined already.
+        let with_override = |partstat: &str| {
+            old.replace(
+                "END:VCALENDAR",
+                &format!(
+                    "BEGIN:VEVENT\r\nUID:meet-1\r\nRECURRENCE-ID:20270208T100000Z\r\n\
+DTSTART:20270208T120000Z\r\nORGANIZER:mailto:ann@x.test\r\n\
+ATTENDEE;PARTSTAT={partstat}:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
+                ),
+            )
+        };
+        let sent = plan(Some(&with_override("ACCEPTED")), Some(&new), NOW, bob_owns);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].ics.contains("RECURRENCE-ID:20270208T100000Z"));
+        assert!(plan(Some(&with_override("DECLINED")), Some(&new), NOW, bob_owns).is_empty());
+        // An instance the organiser cancelled: deleting it is clean-up.
+        let cancelled_one = with_override("ACCEPTED").replace(
+            "DTSTART:20270208T120000Z",
+            "DTSTART:20270208T120000Z\r\nSTATUS:CANCELLED",
+        );
+        assert!(plan(Some(&cancelled_one), Some(&new), NOW, bob_owns).is_empty());
+
+        // Duplicates answer once; a master answer changed in the same save
+        // still declines the instance.
+        let two = series("EXDATE:20270208T100000Z,20270215T100000Z\r\nEXDATE:20270208T100000Z\r\n");
+        assert_eq!(plan(Some(&old), Some(&two), NOW, bob_owns).len(), 2);
+        let tentative = new.replace("PARTSTAT=ACCEPTED", "PARTSTAT=TENTATIVE");
+        let sent = plan(Some(&old), Some(&tentative), NOW, bob_owns);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].ics.contains("RECURRENCE-ID:20270208T100000Z"));
+    }
+
+    #[test]
+    fn deleted_instances_are_named_like_the_series_start() {
+        let zoned = |extra: &str| {
+            event(&["bob@y.test"], &format!("RRULE:FREQ=WEEKLY\r\n{extra}")).replace(
+                "DTSTART:20270201T100000Z\r\nDTEND:20270201T110000Z",
+                "DTSTART;TZID=Europe/Vienna:20270201T100000\r\nDTEND;TZID=Europe/Vienna:20270201T110000",
+            )
+        };
+        let old = zoned("");
+        for exdate in [
+            "EXDATE;TZID=Europe/Vienna:20270208T100000\r\n",
+            "EXDATE:20270208T090000Z\r\n",
+        ] {
+            let sent = plan(Some(&old), Some(&zoned(exdate)), NOW, bob_owns);
+            assert_eq!(sent.len(), 1, "{exdate}");
+            let ics = sent[0].ics.replace("\r\n ", "");
+            assert!(
+                ics.contains("RECURRENCE-ID;TZID=Europe/Vienna:20270208T100000\r\n"),
+                "{ics}"
+            );
+        }
+        // The same instant excluded before, written differently: not new.
+        let before = zoned("EXDATE:20270215T090000Z\r\n");
+        let after = zoned("EXDATE;TZID=Europe/Vienna:20270215T100000\r\n");
+        assert!(plan(Some(&before), Some(&after), NOW, bob_owns).is_empty());
+
+        let dated = |extra: &str| {
+            event(&["bob@y.test"], &format!("RRULE:FREQ=WEEKLY\r\n{extra}")).replace(
+                "DTSTART:20270201T100000Z\r\nDTEND:20270201T110000Z",
+                "DTSTART;VALUE=DATE:20270201\r\nDTEND;VALUE=DATE:20270202",
+            )
+        };
+        let sent = plan(
+            Some(&dated("")),
+            Some(&dated("EXDATE;VALUE=DATE:20270208\r\n")),
+            NOW,
+            bob_owns,
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0]
+                .ics
+                .contains("RECURRENCE-ID;VALUE=DATE:20270208\r\n")
+        );
     }
 
     #[test]

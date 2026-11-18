@@ -111,7 +111,14 @@ fn write_new(path: &Path, data: &[u8]) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, data)?;
+    // Temp file + rename, so readers (rmail's startup pass) never see half a file.
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+    let temp = path.with_file_name(format!(".{name}.{}.import.tmp", std::process::id()));
+    let written = std::fs::write(&temp, data).and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
     Ok(true)
 }
 

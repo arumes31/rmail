@@ -9,9 +9,120 @@ use jiff::{
 
 const LOCAL: &str = "%Y%m%dT%H%M%S";
 
-/// The zone named `name`, when the tz database knows it.
+/// Windows zone names (Outlook, Exchange) and their IANA zones: the CLDR
+/// windowsZones "001" mappings of the zones in common use.
+/// shortcut: rarer Windows zones are missing; the sender's own VTIMEZONE
+/// still covers them in replies, add rows when a client sends one bare.
+const WINDOWS: &[(&str, &str)] = &[
+    ("Dateline Standard Time", "Etc/GMT+12"),
+    ("UTC", "Etc/UTC"),
+    ("Samoa Standard Time", "Pacific/Apia"),
+    ("Hawaiian Standard Time", "Pacific/Honolulu"),
+    ("Alaskan Standard Time", "America/Anchorage"),
+    ("Pacific Standard Time", "America/Los_Angeles"),
+    ("Pacific Standard Time (Mexico)", "America/Tijuana"),
+    ("US Mountain Standard Time", "America/Phoenix"),
+    ("Mountain Standard Time", "America/Denver"),
+    ("Mountain Standard Time (Mexico)", "America/Mazatlan"),
+    ("Central Standard Time", "America/Chicago"),
+    ("Central Standard Time (Mexico)", "America/Mexico_City"),
+    ("Canada Central Standard Time", "America/Regina"),
+    ("Central America Standard Time", "America/Guatemala"),
+    ("Eastern Standard Time", "America/New_York"),
+    ("US Eastern Standard Time", "America/Indiana/Indianapolis"),
+    ("SA Pacific Standard Time", "America/Bogota"),
+    ("Venezuela Standard Time", "America/Caracas"),
+    ("Atlantic Standard Time", "America/Halifax"),
+    ("SA Western Standard Time", "America/La_Paz"),
+    ("Pacific SA Standard Time", "America/Santiago"),
+    ("Newfoundland Standard Time", "America/St_Johns"),
+    ("E. South America Standard Time", "America/Sao_Paulo"),
+    ("Argentina Standard Time", "America/Argentina/Buenos_Aires"),
+    ("SA Eastern Standard Time", "America/Cayenne"),
+    ("Azores Standard Time", "Atlantic/Azores"),
+    ("Cape Verde Standard Time", "Atlantic/Cape_Verde"),
+    ("GMT Standard Time", "Europe/London"),
+    ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+    ("Morocco Standard Time", "Africa/Casablanca"),
+    ("W. Europe Standard Time", "Europe/Berlin"),
+    ("Central Europe Standard Time", "Europe/Budapest"),
+    ("Romance Standard Time", "Europe/Paris"),
+    ("Central European Standard Time", "Europe/Warsaw"),
+    ("W. Central Africa Standard Time", "Africa/Lagos"),
+    ("GTB Standard Time", "Europe/Bucharest"),
+    ("E. Europe Standard Time", "Europe/Chisinau"),
+    ("FLE Standard Time", "Europe/Kiev"),
+    ("Kaliningrad Standard Time", "Europe/Kaliningrad"),
+    ("Turkey Standard Time", "Europe/Istanbul"),
+    ("Belarus Standard Time", "Europe/Minsk"),
+    ("Russian Standard Time", "Europe/Moscow"),
+    ("Volgograd Standard Time", "Europe/Volgograd"),
+    ("Astrakhan Standard Time", "Europe/Astrakhan"),
+    ("Saratov Standard Time", "Europe/Saratov"),
+    ("Russia Time Zone 3", "Europe/Samara"),
+    ("Egypt Standard Time", "Africa/Cairo"),
+    ("South Africa Standard Time", "Africa/Johannesburg"),
+    ("E. Africa Standard Time", "Africa/Nairobi"),
+    ("Israel Standard Time", "Asia/Jerusalem"),
+    ("Jordan Standard Time", "Asia/Amman"),
+    ("Middle East Standard Time", "Asia/Beirut"),
+    ("Arabic Standard Time", "Asia/Baghdad"),
+    ("Arab Standard Time", "Asia/Riyadh"),
+    ("Iran Standard Time", "Asia/Tehran"),
+    ("Arabian Standard Time", "Asia/Dubai"),
+    ("Azerbaijan Standard Time", "Asia/Baku"),
+    ("Georgian Standard Time", "Asia/Tbilisi"),
+    ("Caucasus Standard Time", "Asia/Yerevan"),
+    ("Afghanistan Standard Time", "Asia/Kabul"),
+    ("West Asia Standard Time", "Asia/Tashkent"),
+    ("Ekaterinburg Standard Time", "Asia/Yekaterinburg"),
+    ("Pakistan Standard Time", "Asia/Karachi"),
+    ("India Standard Time", "Asia/Kolkata"),
+    ("Sri Lanka Standard Time", "Asia/Colombo"),
+    ("Nepal Standard Time", "Asia/Kathmandu"),
+    ("Central Asia Standard Time", "Asia/Bishkek"),
+    ("Bangladesh Standard Time", "Asia/Dhaka"),
+    ("Myanmar Standard Time", "Asia/Yangon"),
+    ("SE Asia Standard Time", "Asia/Bangkok"),
+    ("N. Central Asia Standard Time", "Asia/Novosibirsk"),
+    ("North Asia Standard Time", "Asia/Krasnoyarsk"),
+    ("China Standard Time", "Asia/Shanghai"),
+    ("North Asia East Standard Time", "Asia/Irkutsk"),
+    ("Singapore Standard Time", "Asia/Singapore"),
+    ("W. Australia Standard Time", "Australia/Perth"),
+    ("Taipei Standard Time", "Asia/Taipei"),
+    ("Ulaanbaatar Standard Time", "Asia/Ulaanbaatar"),
+    ("Tokyo Standard Time", "Asia/Tokyo"),
+    ("Korea Standard Time", "Asia/Seoul"),
+    ("Yakutsk Standard Time", "Asia/Yakutsk"),
+    ("Cen. Australia Standard Time", "Australia/Adelaide"),
+    ("AUS Central Standard Time", "Australia/Darwin"),
+    ("E. Australia Standard Time", "Australia/Brisbane"),
+    ("AUS Eastern Standard Time", "Australia/Sydney"),
+    ("West Pacific Standard Time", "Pacific/Port_Moresby"),
+    ("Tasmania Standard Time", "Australia/Hobart"),
+    ("Vladivostok Standard Time", "Asia/Vladivostok"),
+    ("Magadan Standard Time", "Asia/Magadan"),
+    ("New Zealand Standard Time", "Pacific/Auckland"),
+    ("Fiji Standard Time", "Pacific/Fiji"),
+    ("Tonga Standard Time", "Pacific/Tongatapu"),
+];
+
+/// The zone named `name`, when the tz database knows it: also Windows names
+/// and prefixed ones (`/Europe/Vienna`, `/mozilla.org/20050126_1/Europe/Vienna`).
 pub fn zone(name: &str) -> Option<TimeZone> {
-    TimeZone::get(name).ok()
+    if let Ok(tz) = TimeZone::get(name) {
+        return Some(tz);
+    }
+    if let Some(rest) = name.strip_prefix('/') {
+        return std::iter::once(rest)
+            .chain(rest.match_indices('/').map(|(at, _)| &rest[at + 1..]))
+            .find_map(|tail| TimeZone::get(tail).ok());
+    }
+    let (_, iana) = WINDOWS
+        .iter()
+        .find(|(windows, _)| windows.eq_ignore_ascii_case(name.trim()))?;
+    TimeZone::get(iana).ok()
 }
 
 /// A DATE (`20261102`) or DATE-TIME (`20261102T090000[Z]`) value as an
@@ -39,6 +150,15 @@ pub fn instant(value: &str, tzid: Option<&str>) -> Option<Timestamp> {
 /// `20261102T090000Z`.
 pub fn utc_value(at: Timestamp) -> String {
     at.strftime("%Y%m%dT%H%M%SZ").to_string()
+}
+
+/// `20261102T090000`: `at` local in `tzid`, else (floating) in UTC.
+pub fn local_value(at: Timestamp, tzid: Option<&str>) -> Option<String> {
+    let tz = match tzid {
+        Some(name) => zone(name)?,
+        None => TimeZone::UTC,
+    };
+    Some(at.to_zoned(tz).strftime(LOCAL).to_string())
 }
 
 /// A local value `20261102T090000` moved by `seconds`.
@@ -191,6 +311,18 @@ mod tests {
             "20261102T000000Z"
         );
         assert!(instant("20261102T090000", Some("Mars/Base")).is_none());
+        for name in [
+            "W. Europe Standard Time",
+            "/Europe/Vienna",
+            "/mozilla.org/20050126_1/Europe/Vienna",
+        ] {
+            assert_eq!(
+                utc_value(instant("20261102T090000", Some(name)).unwrap()),
+                "20261102T080000Z"
+            );
+        }
+        assert!(WINDOWS.iter().all(|(_, iana)| TimeZone::get(iana).is_ok()));
+        assert!(zone("Mars Standard Time").is_none() && zone("/Mars/Base").is_none());
         assert_eq!(
             shift_local("20261102T000000", -1).unwrap(),
             "20261101T235959"
