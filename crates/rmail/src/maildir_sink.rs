@@ -617,7 +617,16 @@ impl MaildirSink {
                         .as_ref()
                         .is_some_and(|d| matches!(d.may_send_as(a, &owner), Ok(true)))
             };
-            crate::itip::apply_update(&root, &owner, owns, authserv, message);
+            // A hosted organiser with a mailbox here: its own calendar decides.
+            let organiser_home = |from: &str| {
+                let (_, domain) = from.rsplit_once('@')?;
+                self.hosted(domain)
+                    .then(|| self.resolve(from).ok())
+                    .flatten()
+                    .filter(|(_, maildir)| maildir.is_dir())
+                    .map(|(home, _)| home)
+            };
+            crate::itip::apply_update(&root, &owner, owns, organiser_home, authserv, message);
         }
         let Some(scripts) = self.sieve.clone() else {
             return self.keep(address, junk, message);

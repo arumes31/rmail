@@ -23,10 +23,10 @@
 //! (`ITIP_CLIENT_AGENTS`, see the DAV server) or per SCHEDULE-AGENT=CLIENT.
 //! Answers are read from the master VEVENT only (no per-instance REPLY); an
 //! updated REQUEST must carry the master event and replaces the copy whole
-//! (the recipient's alarms and per-instance answers go). Updates need
-//! rspamd's DMARC pass, so organisers on this server update copies only
-//! once the queue records submission origin; RANGE=THISANDFUTURE cancels
-//! are left to the user. Implement the RFC 6638 outbox if clients need full
+//! (the recipient's alarms and per-instance answers go). An update from an
+//! organiser on this server counts only when that organiser's own calendar
+//! here matches it (an alias or a calendar kept elsewhere is refused);
+//! RANGE=THISANDFUTURE cancels are left to the user. Implement the RFC 6638 outbox if clients need full
 //! server-side scheduling.
 
 use std::path::{Path, PathBuf};
@@ -959,10 +959,12 @@ fn proven_from(
 }
 
 /// Apply an organiser's METHOD:CANCEL or updated METHOD:REQUEST in `message`
-/// to `owner`'s existing copy of the event (same UID). Only with rspamd
-/// (`authserv_id`) and DMARC passed per our own `Authentication-Results`:
-/// unlike a REPLY, a From in a hosted domain is not enough, as the queue does
-/// not record whether mail came through submission. The From must be the
+/// to `owner`'s existing copy of the event (same UID). The From is proven
+/// by the organiser's own calendar here when `organiser_home` maps it to a
+/// local mailbox (see [`organiser_confirms`]; a hosted From alone is not
+/// enough, as the queue does not record whether mail came through
+/// submission), else by DMARC passed per our own `Authentication-Results`
+/// (`authserv_id`; none refuses). The From must be the
 /// ORGANIZER of both the mail and the stored copy and not an address the
 /// owner `owns`, the copy must invite one the owner owns, and the mail must
 /// not be older (SEQUENCE, then DTSTAMP). CANCEL marks the copy (or, with
@@ -974,12 +976,10 @@ pub fn apply_update(
     dav_root: &Path,
     owner: &str,
     owns: impl Fn(&str) -> bool,
+    organiser_home: impl Fn(&str) -> Option<String>,
     authserv_id: Option<&str>,
     message: &[u8],
 ) -> bool {
-    let Some(authserv_id) = authserv_id else {
-        return false;
-    };
     let Some((method, ics)) = [Method::Cancel, Method::Request]
         .into_iter()
         .find_map(|m| calendar_part(message, m).map(|ics| (m, ics)))
@@ -992,10 +992,12 @@ pub fn apply_update(
         return false;
     };
     // Trust before the calendar scan, so forged mail costs no file reads.
-    if crate::dkim::from_address(message).as_deref() != Some(organizer.as_str())
-        || owns(&organizer)
-        || !dmarc_pass(message, authserv_id)
+    if crate::dkim::from_address(message).as_deref() != Some(organizer.as_str()) || owns(&organizer)
     {
+        return false;
+    }
+    let home = organiser_home(&organizer);
+    if home.is_none() && !authserv_id.is_some_and(|id| dmarc_pass(message, id)) {
         return false;
     }
     let Some(path) = find_event(dav_root, owner, &uid, None) else {
@@ -1018,7 +1020,12 @@ pub fn apply_update(
     let (seq, stored_seq) = (sequence(&lines), sequence(&stored));
     let older = seq < stored_seq
         || (seq == stored_seq && event_value(&lines, "DTSTAMP") < event_value(&stored, "DTSTAMP"));
-    if own.is_empty() || older || organizer_address(&stored).as_deref() != Some(organizer.as_str())
+    if own.is_empty()
+        || older
+        || organizer_address(&stored).as_deref() != Some(organizer.as_str())
+        || home.is_some_and(|home| {
+            !organiser_confirms(dav_root, &home, method, &uid, &organizer, &lines, &owns)
+        })
     {
         return false;
     }
@@ -1071,6 +1078,55 @@ pub fn apply_update(
         }
     };
     updated != text && write_atomic(&path, &updated).is_ok()
+}
+
+/// The local organiser's own calendar (`home`, which a forger cannot write)
+/// agrees with the mail: for a REQUEST its event `uid` has the same
+/// SEQUENCE and [`signature`]; for a CANCEL the event is gone, cancelled,
+/// no longer invites the recipient (`owns`), or excludes / cancels the
+/// instance the mail names.
+fn organiser_confirms(
+    dav_root: &Path,
+    home: &str,
+    method: Method,
+    uid: &str,
+    organizer: &str,
+    mail: &[String],
+    owns: impl Fn(&str) -> bool,
+) -> bool {
+    if !dav_root.join(home).join("calendars").is_dir() {
+        return false;
+    }
+    let theirs = find_event(dav_root, home, uid, None)
+        .and_then(|path| read_capped(&path))
+        .map(|text| unfold(&text))
+        .filter(|t| organizer_address(t).as_deref() == Some(organizer));
+    if method == Method::Request {
+        return theirs
+            .is_some_and(|t| sequence(&t) == sequence(mail) && signature(&t) == signature(mail));
+    }
+    let Some(theirs) = theirs else {
+        return true;
+    };
+    if cancelled(&theirs) || !attendees(&theirs).iter().any(|a| owns(a)) {
+        return true;
+    }
+    let Some(rid) = event_lines(mail).into_iter().find_map(|l| {
+        let (name, _, value) = split_line(l);
+        (name == "RECURRENCE-ID").then(|| value.trim().to_owned())
+    }) else {
+        return false;
+    };
+    let excluded = master_lines(&theirs).into_iter().any(|l| {
+        let (name, _, value) = split_line(l);
+        name == "EXDATE" && value.split(',').any(|v| v.trim() == rid)
+    });
+    let mut instance_cancelled = false;
+    map_events(theirs, |r, event| {
+        instance_cancelled |= r == Some(rid.as_str()) && cancelled(&event);
+        event
+    });
+    excluded || instance_cancelled
 }
 
 /// The calendar with only its VTIMEZONEs and the VEVENTs of `uid`.
@@ -1752,7 +1808,14 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
 
     /// `apply_update` for Bob's mailbox with rspamd.
     fn update(root: &Path, message: &[u8]) -> bool {
-        apply_update(root, "bob@y.test", bob_owns, Some("mx.y.test"), message)
+        apply_update(
+            root,
+            "bob@y.test",
+            bob_owns,
+            |_| None,
+            Some("mx.y.test"),
+            message,
+        )
     }
 
     fn bob_calendar() -> (tempfile::TempDir, PathBuf) {
@@ -1773,12 +1836,13 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
                 .replace("SUMMARY:Planning", "SUMMARY:Planning v2")
         };
         let request = organiser_mail("ann@x.test", Method::Request, &renamed(2));
-        // Without rspamd, without our DMARC pass, or a From in a hosted
-        // domain alone: nothing proves the organiser.
+        // Without rspamd or without our DMARC pass nothing proves an
+        // organiser from outside.
         assert!(!apply_update(
             dir.path(),
             "bob@y.test",
             bob_owns,
+            |_| None,
             None,
             &request
         ));
@@ -1890,6 +1954,88 @@ SUMMARY:Other\r\nEND:VEVENT\r\nEND:VCALENDAR",
             &organiser_mail("ann@x.test", Method::Request, &other)
         ));
         assert!(!path.with_file_name("meet-2.ics").exists());
+    }
+
+    #[test]
+    fn local_organiser_is_proven_by_its_own_calendar() {
+        let (dir, path) = bob_calendar();
+        let ann_cal = dir.path().join("ann@x.test/calendars/work");
+        std::fs::create_dir_all(&ann_cal).unwrap();
+        let ann_path = ann_cal.join("meet-1.ics");
+        let stored = event(
+            &["bob@y.test"],
+            "SEQUENCE:1
+",
+        );
+        std::fs::write(&path, &stored).unwrap();
+        std::fs::write(&ann_path, &stored).unwrap();
+        // No rspamd, no DMARC: Ann is a mailbox here.
+        let local = |message: &[u8]| {
+            apply_update(
+                dir.path(),
+                "bob@y.test",
+                bob_owns,
+                |from| (from == "ann@x.test").then(|| from.to_owned()),
+                None,
+                message,
+            )
+        };
+        let mail = |method: Method, ics: &str| {
+            let ics = ics.replace(
+                "VERSION:2.0",
+                &format!(
+                    "VERSION:2.0
+METHOD:{}",
+                    method.as_str()
+                ),
+            );
+            compose("ann@x.test", &["bob@y.test".into()], method, &ics, NOW)
+        };
+        let renamed = event(
+            &["bob@y.test"],
+            "SEQUENCE:2
+",
+        )
+        .replace("SUMMARY:Planning", "SUMMARY:Planning v2");
+        // Forged: Ann's calendar still has the old version.
+        assert!(!local(&mail(Method::Request, &renamed)));
+        let cancel = event(
+            &["bob@y.test"],
+            "SEQUENCE:2
+STATUS:CANCELLED
+",
+        );
+        assert!(
+            !local(&mail(Method::Cancel, &cancel)),
+            "Ann still invites Bob"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        // Genuine: Ann saved the change (alarms and DTSTAMP may differ).
+        std::fs::write(
+            &ann_path,
+            renamed.replace("DTSTAMP:20270101T000000Z", "DTSTAMP:20270102T000000Z"),
+        )
+        .unwrap();
+        assert!(local(&mail(Method::Request, &renamed)));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("SUMMARY:Planning v2")
+        );
+        // Genuine cancel: Ann deleted the meeting.
+        std::fs::remove_file(&ann_path).unwrap();
+        let cancel = event(
+            &["bob@y.test"],
+            "SEQUENCE:3
+STATUS:CANCELLED
+",
+        );
+        assert!(local(&mail(Method::Cancel, &cancel)));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("STATUS:CANCELLED")
+        );
     }
 
     #[test]
