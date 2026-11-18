@@ -54,7 +54,7 @@ up)
   echo "Server: ${RMAIL_DEVICE_HOST} (HTTPS 8443, IMAPS 9993, SMTPS 9465, submission 9587)"
   ;;
 down)
-  $COMPOSE down -v
+  $COMPOSE down -v --remove-orphans   # also the passkey test browsers
   rm -f .device.env
   ;;
 *)
