@@ -555,6 +555,15 @@ async fn serve() -> Result<(), String> {
         // Calendars and contacts (CalDAV/CardDAV) with the mailbox password.
         let dav_root = layout.root.join("dav");
         std::fs::create_dir_all(&dav_root).map_err(|_| "cannot create the DAV data directory")?;
+        let backfill = dav_root.clone();
+        let fixed = tokio::task::spawn_blocking(move || {
+            rmail::dav_server::add_missing_vtimezones(&backfill)
+        })
+        .await
+        .unwrap_or(0);
+        if fixed > 0 {
+            eprintln!("rmail: added time zone definitions to {fixed} calendar events");
+        }
         let dav = std::sync::Arc::new(rmail::dav_server::DavState::new(
             dav_root,
             users.authenticator().clone(),

@@ -690,12 +690,65 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Res
     // Unique per writer, so two processes never share (and tear) one temp file.
     let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
-    let written =
-        std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, dir.join(name)));
+    // Synced before the rename, so a crash never leaves an empty item.
+    let written = std::fs::File::create(&temp)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, dir.join(name)));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     written
+}
+
+/// Adds the missing VTIMEZONE blocks ([`crate::pim::add_missing_vtimezones`])
+/// to the calendar items under `root`, rewriting only changed files (their
+/// content ETag changes, so clients fetch them again). Returns how many.
+/// Run before serving, so no client write races the rewrite.
+/// shortcut: reads every item on each start; mark the store as done if large
+/// stores make startup slow.
+pub fn add_missing_vtimezones(root: &Path) -> usize {
+    let dirs = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|read| read.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default()
+    };
+    let mut changed = 0;
+    for owner in dirs(root) {
+        for collection in dirs(&owner.join(Kind::Calendar.dir())) {
+            for path in dirs(&collection) {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !segment_ok(name) || !name.ends_with(".ics") {
+                    continue;
+                }
+                let fits = std::fs::metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_ITEM_BYTES as u64);
+                let Some(text) = fits
+                    .then(|| std::fs::read(&path).ok())
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok())
+                else {
+                    continue;
+                };
+                let fixed = crate::pim::add_missing_vtimezones(&text);
+                // shortcut: re-checks just before the rename, so an outside
+                // writer (an import) racing in the last instant can still lose;
+                // lock items if a writer runs beside rmail routinely.
+                let unchanged = || std::fs::read(&path).is_ok_and(|b| b == text.as_bytes());
+                if fixed != text
+                    && unchanged()
+                    && write_atomic(&collection, name, fixed.as_bytes()).is_ok()
+                {
+                    changed += 1;
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// Collections of `owner` (creating the default one on first use).
@@ -1843,5 +1896,24 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
             assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT, "{uri}");
             assert_eq!(response.headers()[header::LOCATION], location, "{uri}");
         }
+    }
+
+    #[test]
+    fn startup_adds_missing_vtimezones_once() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a@x.test/calendars/default");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(dir.join("a.ics"), old).unwrap();
+        let unknown = old.replace("Europe/Vienna", "Nowhere");
+        std::fs::write(dir.join("b.ics"), &unknown).unwrap();
+        assert_eq!(add_missing_vtimezones(root.path()), 1);
+        let fixed = std::fs::read_to_string(dir.join("a.ics")).unwrap();
+        assert_eq!(fixed.matches("BEGIN:VTIMEZONE").count(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join("b.ics")).unwrap(), unknown);
+        assert_eq!(add_missing_vtimezones(root.path()), 0);
+        // No temp files left behind.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     }
 }
