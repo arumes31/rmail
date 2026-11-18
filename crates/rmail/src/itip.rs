@@ -1078,7 +1078,9 @@ pub fn apply_update(
         || older(&lines, &stored)
         || organizer_address(&stored).as_deref() != Some(organizer.as_str())
         || home.is_some_and(|home| {
-            !organiser_confirms(dav_root, &home, method, &uid, &organizer, &lines, &owns, absent_ok)
+            !organiser_confirms(
+                dav_root, &home, method, &uid, &organizer, &lines, &owns, absent_ok,
+            )
         })
     {
         return false;
@@ -2024,7 +2026,10 @@ SUMMARY:Other\r\nEND:VEVENT\r\nEND:VCALENDAR",
             "{text}"
         );
         // Bob's reminder stays, Ann's is not his.
-        assert!(text.contains("TRIGGER:-PT30M") && !text.contains("TRIGGER:-PT5M"), "{text}");
+        assert!(
+            text.contains("TRIGGER:-PT30M") && !text.contains("TRIGGER:-PT5M"),
+            "{text}"
+        );
         // The same update again changes nothing.
         assert!(!update(dir.path(), &request));
         // Re-serialised parameters are not a new time.
@@ -2094,14 +2099,21 @@ SUMMARY:Other\r\nEND:VEVENT\r\nEND:VCALENDAR",
         };
         // In over the MX without DMARC pass.
         let via_mx = |message: Vec<u8>| {
-            [b"Authentication-Results: mx.y.test; dmarc=fail\r\n".as_slice(), &message].concat()
+            [
+                b"Authentication-Results: mx.y.test; dmarc=fail\r\n".as_slice(),
+                &message,
+            ]
+            .concat()
         };
-        let renamed =
-            event(&["bob@y.test"], "SEQUENCE:2\r\n").replace("SUMMARY:Planning", "SUMMARY:Planning v2");
+        let renamed = event(&["bob@y.test"], "SEQUENCE:2\r\n")
+            .replace("SUMMARY:Planning", "SUMMARY:Planning v2");
         // Forged: Ann's calendar still has the old version.
         assert!(!local(&mail(Method::Request, &renamed)));
         let cancel = event(&["bob@y.test"], "SEQUENCE:2\r\nSTATUS:CANCELLED\r\n");
-        assert!(!local(&mail(Method::Cancel, &cancel)), "Ann still invites Bob");
+        assert!(
+            !local(&mail(Method::Cancel, &cancel)),
+            "Ann still invites Bob"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
         // Genuine: Ann saved the change (alarms and DTSTAMP may differ), also
         // without rspamd.
@@ -2111,16 +2123,20 @@ SUMMARY:Other\r\nEND:VEVENT\r\nEND:VCALENDAR",
         )
         .unwrap();
         assert!(apply(None, &mail(Method::Request, &renamed)));
-        assert!(std::fs::read_to_string(&path).unwrap().contains("SUMMARY:Planning v2"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("SUMMARY:Planning v2")
+        );
 
         // Ann's calendar cannot be scanned to the end: nothing is proven.
         let cancel = event(&["bob@y.test"], "SEQUENCE:3\r\nSTATUS:CANCELLED\r\n");
         std::fs::remove_file(&ann_path).unwrap();
-        for n in 0..MAX_SCAN_FILES {
+        for n in 0..=MAX_SCAN_FILES {
             std::fs::write(ann_cal.join(format!("{n}.ics")), "BEGIN:VCALENDAR\r\n").unwrap();
         }
         assert!(!local(&mail(Method::Cancel, &cancel)));
-        for n in 0..MAX_SCAN_FILES {
+        for n in 0..=MAX_SCAN_FILES {
             std::fs::remove_file(ann_cal.join(format!("{n}.ics"))).unwrap();
         }
         // Ann deleted the meeting: a CANCEL counts when submitted here, not
@@ -2128,7 +2144,11 @@ SUMMARY:Other\r\nEND:VEVENT\r\nEND:VCALENDAR",
         assert!(!local(&via_mx(mail(Method::Cancel, &cancel))));
         assert!(!apply(None, &mail(Method::Cancel, &cancel)));
         assert!(local(&mail(Method::Cancel, &cancel)));
-        assert!(std::fs::read_to_string(&path).unwrap().contains("STATUS:CANCELLED"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("STATUS:CANCELLED")
+        );
     }
 
     #[test]
@@ -2196,11 +2216,18 @@ END:VEVENT\r\nEND:VCALENDAR"
         std::fs::write(&path, &stored).unwrap();
         // The server's own CANCEL keeps the master and its overrides.
         let cancel = series(2, "STATUS:CANCELLED\r\n");
-        assert!(update(dir.path(), &organiser_mail("ann@x.test", Method::Cancel, &cancel)));
+        assert!(update(
+            dir.path(),
+            &organiser_mail("ann@x.test", Method::Cancel, &cancel)
+        ));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("STATUS:CANCELLED").count(), 2, "{text}");
         let lines = unfold(&text);
-        assert_eq!(sequence(&lines), 2, "the master takes the CANCEL's SEQUENCE");
+        assert_eq!(
+            sequence(&lines),
+            2,
+            "the master takes the CANCEL's SEQUENCE"
+        );
         // A late REQUEST, or answering the old invitation, does not revive it.
         let late = organiser_mail("ann@x.test", Method::Request, &stored);
         assert!(!update(dir.path(), &late));
