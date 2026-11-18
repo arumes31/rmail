@@ -465,12 +465,15 @@ fn with_vtimezone(text: String, params: &str, start: &str) -> String {
     let Some(zone) = params.strip_prefix(";TZID=") else {
         return text;
     };
+    let lf_only = !text.contains("\r\n");
     let block = crate::ical_tz::instant(start, Some(zone))
-        .and_then(|at| crate::ical_tz::vtimezone(zone, at));
-    let event = match text.starts_with("BEGIN:VEVENT") {
+        .and_then(|at| crate::ical_tz::vtimezone(zone, at))
+        .map(|b| if lf_only { b.replace("\r\n", "\n") } else { b });
+    let component = |name: &str| match text.starts_with(name) {
         true => Some(0),
-        false => text.find("\nBEGIN:VEVENT").map(|at| at + 1),
+        false => text.find(&format!("\n{name}")).map(|at| at + 1),
     };
+    let event = component("BEGIN:VEVENT").or_else(|| component("BEGIN:VTODO"));
     let upper = text.to_ascii_uppercase();
     let line = format!("\nTZID:{}", zone.to_ascii_uppercase());
     let known = [format!("{line}\r"), format!("{line}\n")]
@@ -501,7 +504,8 @@ pub(crate) fn add_missing_vtimezones(text: &str) -> String {
             .unwrap_or("")
             .trim_matches('"');
         let start = value.split(',').next().unwrap_or("");
-        if zone_ok(zone) && !zones.iter().any(|(z, _)| z == zone) {
+        let parses = crate::ical_tz::instant(start, Some(zone)).is_some();
+        if parses && zone_ok(zone) && !zones.iter().any(|(z, _)| z == zone) {
             zones.push((zone.to_owned(), start.to_owned()));
         }
     }
@@ -2638,5 +2642,12 @@ EXDATE;TZID=Europe/Vienna:20261109T100000,20261116T100000\r\nEND:VEVENT\r\nEND:V
             .replace("Europe/Vienna", "Mars/Olympus")
             .replace("\"America/New_York\"", "Nowhere");
         assert_eq!(add_missing_vtimezones(&unknown), unknown);
+        // A task-only file with LF line ends gets an LF block before the task.
+        let task = "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:t\nDUE;TZID=Europe/Vienna:20261102T100000\nEND:VTODO\nEND:VCALENDAR\n";
+        let fixed = add_missing_vtimezones(task);
+        assert!(fixed.starts_with("BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Europe/Vienna\n"));
+        assert!(!fixed.contains('\r'));
+        assert!(fixed.ends_with(&task["BEGIN:VCALENDAR\n".len()..]));
+        assert_eq!(add_missing_vtimezones(&fixed), fixed);
     }
 }

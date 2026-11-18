@@ -690,8 +690,13 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Res
     // Unique per writer, so two processes never share (and tear) one temp file.
     let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
-    let written =
-        std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, dir.join(name)));
+    // Synced before the rename, so a crash never leaves an empty item.
+    let written = std::fs::File::create(&temp)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, dir.join(name)));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -730,7 +735,14 @@ pub fn add_missing_vtimezones(root: &Path) -> usize {
                     continue;
                 };
                 let fixed = crate::pim::add_missing_vtimezones(&text);
-                if fixed != text && write_atomic(&collection, name, fixed.as_bytes()).is_ok() {
+                // shortcut: re-checks just before the rename, so an outside
+                // writer (an import) racing in the last instant can still lose;
+                // lock items if a writer runs beside rmail routinely.
+                let unchanged = || std::fs::read(&path).is_ok_and(|b| b == text.as_bytes());
+                if fixed != text
+                    && unchanged()
+                    && write_atomic(&collection, name, fixed.as_bytes()).is_ok()
+                {
                     changed += 1;
                 }
             }
