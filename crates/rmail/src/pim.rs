@@ -154,7 +154,7 @@ fn raw_lines(text: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-fn unescape(value: &str) -> String {
+pub(crate) fn unescape(value: &str) -> String {
     value
         .replace("\\n", "\n")
         .replace("\\N", "\n")

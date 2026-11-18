@@ -1878,7 +1878,9 @@ pub fn reply_for(ics: &str, attendee: &str, partstat: &str, now: u64) -> Option<
     reply_lines(&lines, &lines, attendee, partstat, now)
 }
 
-/// The VTIMEZONE block of `tzid` in `lines`, verbatim.
+/// The VTIMEZONE block of `tzid` in `lines`, verbatim, when it holds only
+/// zone rules: a crafted block must not relay an event (UID, ATTENDEE...)
+/// into our REPLY.
 fn vtimezone_block<'a>(lines: &'a [String], tzid: &str) -> Option<&'a [String]> {
     let mut start = None;
     for (at, line) in lines.iter().enumerate() {
@@ -1887,11 +1889,39 @@ fn vtimezone_block<'a>(lines: &'a [String], tzid: &str) -> Option<&'a [String]> 
         match name.as_str() {
             "BEGIN" if vtimezone => start = Some(at),
             "END" if vtimezone => {
-                let block = &lines[start.take()?..=at];
-                if block.iter().any(|l| {
+                let Some(begin) = start.take() else { continue };
+                let block = &lines[begin..=at];
+                let inner = &block[1..block.len() - 1];
+                let rules_only = inner.iter().all(|l| {
                     let (n, _, v) = split_line(l);
-                    n == "TZID" && v.trim() == tzid
-                }) {
+                    match n.as_str() {
+                        "BEGIN" | "END" => {
+                            let v = v.trim();
+                            v.eq_ignore_ascii_case("STANDARD") || v.eq_ignore_ascii_case("DAYLIGHT")
+                        }
+                        n => {
+                            n.starts_with("X-")
+                                || matches!(
+                                    n,
+                                    "TZID"
+                                        | "TZOFFSETFROM"
+                                        | "TZOFFSETTO"
+                                        | "TZNAME"
+                                        | "DTSTART"
+                                        | "RRULE"
+                                        | "RDATE"
+                                        | "COMMENT"
+                                        | "TZURL"
+                                        | "LAST-MODIFIED"
+                                )
+                        }
+                    }
+                });
+                let named = inner.iter().any(|l| {
+                    let (n, _, v) = split_line(l);
+                    n == "TZID" && crate::pim::unescape(v.trim()) == tzid
+                });
+                if rules_only && named {
                     return Some(block);
                 }
             }
@@ -3010,6 +3040,63 @@ X-OUTLOOK:1\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
         assert!(!made.contains("X-OUTLOOK"), "{made}");
         let unknown = reply_of(&bare.replace("W. Europe Standard Time", "Mars Standard Time"));
         assert!(!unknown.contains("VTIMEZONE"), "{unknown}");
+        // A block hiding an event is not relayed: the generated one is used.
+        let smuggled = windows.replace(
+            "BEGIN:STANDARD\r\n",
+            // (an override, so the invite's own master stays meet-1)
+            "BEGIN:VEVENT\r\nUID:other\r\nRECURRENCE-ID:20270208T100000Z\r\nEND:VEVENT\r\n\
+BEGIN:STANDARD\r\n",
+        );
+        let safe = reply_of(&smuggled);
+        assert!(
+            !safe.contains("UID:other") && !safe.contains("X-OUTLOOK"),
+            "{safe}"
+        );
+        assert!(safe.contains("TZID:W. Europe Standard Time\r\n"), "{safe}");
+        let attendee = windows.replace("X-OUTLOOK:1\r\n", "ATTENDEE:mailto:eve@z.test\r\n");
+        assert!(!reply_of(&attendee).contains("eve@z.test"));
+        // Escaped display-name TZIDs match their block; a stray END is skipped.
+        let named = windows
+            .replace("TZID=W. Europe Standard Time", "TZID=\"Amsterdam, Berlin\"")
+            .replace("TZID:W. Europe Standard Time", "TZID:Amsterdam\\, Berlin")
+            .replace(
+                "BEGIN:VCALENDAR\r\n",
+                "BEGIN:VCALENDAR\r\nEND:VTIMEZONE\r\n",
+            );
+        let copied = reply_of(&named);
+        assert!(copied.contains("X-OUTLOOK:1\r\n"), "{copied}");
+        // Mozilla-prefixed names get a block under the same name.
+        let mozilla = bare.replace(
+            "W. Europe Standard Time",
+            "/mozilla.org/20050126_1/Europe/Vienna",
+        );
+        let made = reply_of(&mozilla);
+        assert!(
+            made.contains("TZID:/mozilla.org/20050126_1/Europe/Vienna\r\n"),
+            "{made}"
+        );
+        assert!(made.contains("TZNAME:CEST\r\n"), "{made}");
+        // Instances of a Windows-zoned series are found in either form.
+        let series = text
+            .replace(
+                "DTSTART:20270201T100000Z",
+                "DTSTART;TZID=W. Europe Standard Time:20270201T100000",
+            )
+            .replace(
+                "DTEND:20270201T110000Z",
+                "DTEND;TZID=W. Europe Standard Time:20270201T110000",
+            );
+        let added = with_instance(&series, "RECURRENCE-ID:20270208T100000").unwrap();
+        assert!(
+            added.contains("RECURRENCE-ID;TZID=W. Europe Standard Time:20270208T100000\r\n"),
+            "{added}"
+        );
+        assert!(with_instance(&added, "RECURRENCE-ID:20270208T090000Z").is_none());
+        let lines = unfold(&added);
+        assert_eq!(
+            stored_rid(&lines, "", "20270208T090000Z").as_deref(),
+            Some("20270208T100000")
+        );
     }
 
     #[test]

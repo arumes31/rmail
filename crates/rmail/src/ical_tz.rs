@@ -80,7 +80,7 @@ const WINDOWS: &[(&str, &str)] = &[
     ("India Standard Time", "Asia/Kolkata"),
     ("Sri Lanka Standard Time", "Asia/Colombo"),
     ("Nepal Standard Time", "Asia/Kathmandu"),
-    ("Central Asia Standard Time", "Asia/Almaty"),
+    ("Central Asia Standard Time", "Asia/Bishkek"),
     ("Bangladesh Standard Time", "Asia/Dhaka"),
     ("Myanmar Standard Time", "Asia/Yangon"),
     ("SE Asia Standard Time", "Asia/Bangkok"),
