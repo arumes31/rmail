@@ -421,7 +421,14 @@ pwsh -NoProfile -File scripts/test-smtp-recovery.ps1  # SMTP contract test on a 
 
 - **Device lab**: `compose.device.yaml` with `scripts/device-lab.sh up|down`
   tests phones and mail clients against synthetic accounts; outbound delivery
-  stays off.
+  stays off. A throwaway CA signs the lab certificate: install `ca.pem` from
+  the `rmail-device_device-tls` volume on a test device to try passkeys there.
+- **Passkey browser test**: `sh scripts/test-passkeys.sh` starts a fresh
+  device lab (`compose.device.yaml` plus `compose.passkeys.yaml`) and, in
+  Chromium and Firefox with WebDriver virtual authenticators, signs in to the
+  webmail with a password, adds a passkey, signs out and signs in with it.
+  It deletes the lab afterwards and is not part of CI. Safari and real devices
+  still need a manual check (WebKit has no virtual authenticator on Linux).
 - **Antispam lab**: `compose.antispam.yaml` builds the optional Laya and
   llama.cpp sidecars on an internal network without egress, and
   `compose.antispam-tls*.yaml` add an mTLS proxy. See `lab/antispam/README.md`.
