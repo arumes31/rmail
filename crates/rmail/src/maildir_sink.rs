@@ -626,7 +626,10 @@ impl MaildirSink {
                     .filter(|(_, maildir)| maildir.is_dir())
                     .map(|(home, _)| home)
             };
-            crate::itip::apply_update(&root, &owner, owns, organiser_home, authserv, message);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            crate::itip::apply_update(&root, &owner, owns, organiser_home, authserv, message, now);
         }
         let Some(scripts) = self.sieve.clone() else {
             return self.keep(address, junk, message);

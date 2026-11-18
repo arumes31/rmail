@@ -471,9 +471,11 @@ fn with_vtimezone(text: String, params: &str, start: &str) -> String {
         true => Some(0),
         false => text.find("\nBEGIN:VEVENT").map(|at| at + 1),
     };
-    let known = text
-        .to_ascii_uppercase()
-        .contains(&format!("\nTZID:{}", zone.to_ascii_uppercase()));
+    let upper = text.to_ascii_uppercase();
+    let line = format!("\nTZID:{}", zone.to_ascii_uppercase());
+    let known = [format!("{line}\r"), format!("{line}\n")]
+        .iter()
+        .any(|l| upper.contains(l.as_str()));
     match (block, event) {
         (Some(block), Some(at)) if !known => {
             format!("{}{block}{}", &text[..at], &text[at..])

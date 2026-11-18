@@ -1017,11 +1017,11 @@ fn rule_until(rule: &str) -> Option<&str> {
     })
 }
 
-/// An UNTIL as an instant (local values in `zone`); a DATE lasts the day.
+/// An UNTIL as an instant (local values in `zone`); a DATE: its last second.
 fn until_instant(until: &str, zone: Option<&str>) -> Option<jiff::Timestamp> {
     let at = crate::ical_tz::instant(until, zone.filter(|_| !until.ends_with('Z')))?;
     match until.len() {
-        8 => at.checked_add(jiff::SignedDuration::from_hours(24)).ok(),
+        8 => at.checked_add(jiff::SignedDuration::from_secs(86_399)).ok(),
         _ => Some(at),
     }
 }
@@ -1048,7 +1048,13 @@ fn fits_rule(rule: &str, start: &str, rid: &str) -> bool {
             .to_ascii_uppercase();
         k.starts_with("BY") && k != "BYDAY"
     });
-    if rid.get(8..) != start.get(8..) {
+    let sub_daily = matches!(
+        value("FREQ").as_deref(),
+        Some("HOURLY" | "MINUTELY" | "SECONDLY")
+    ) || ["BYHOUR", "BYMINUTE", "BYSECOND"]
+        .iter()
+        .any(|k| value(k).is_some());
+    if !sub_daily && rid.get(8..) != start.get(8..) {
         return false;
     }
     let weekday = crate::ical_tz::weekday(rid);
@@ -1105,19 +1111,20 @@ fn with_instance(text: &str, rid_line: &str) -> Option<String> {
         && (rid_zone.is_none() || rid_zone == zone);
     let begins = instant_of(start_params, &start, None)?;
     let at = instant_of(params, rid, zone.as_deref())?;
-    let in_series = match &rule {
-        Some(rule) => {
-            fits_rule(rule, &start, rid)
-                && rule_until(rule)
-                    .and_then(|u| until_instant(u, zone.as_deref()))
-                    .is_none_or(|until| at <= until)
-        }
-        // Only an RDATE series: one of its dates.
-        None => master_lines(&lines).into_iter().any(|l| {
-            let (name, _, value) = split_line(l);
-            name == "RDATE" && value.split(',').any(|v| v.trim() == rid)
-        }),
-    };
+    let listed = master_lines(&lines).into_iter().any(|l| {
+        let (name, _, value) = split_line(l);
+        name == "RDATE" && value.split(',').any(|v| v.trim() == rid)
+    });
+    let in_series = listed
+        || match &rule {
+            Some(rule) => {
+                fits_rule(rule, &start, rid)
+                    && rule_until(rule)
+                        .and_then(|u| until_instant(u, zone.as_deref()))
+                        .is_none_or(|until| at <= until)
+            }
+            None => false,
+        };
     if !same_type || !in_series || at < begins || excludes(master_lines(&lines), rid) {
         return None;
     }
@@ -1182,7 +1189,8 @@ fn with_instance(text: &str, rid_line: &str) -> Option<String> {
         both.extend(copy);
         both
     });
-    Some(fold_join(&out))
+    let out = fold_join(&out);
+    (out.len() <= MAX_ICS_BYTES).then_some(out)
 }
 
 /// `stored` with a RANGE=THISANDFUTURE CANCEL `mail` applied: the series
@@ -1417,6 +1425,7 @@ pub fn apply_update(
     organiser_home: impl Fn(&str) -> Option<String>,
     authserv_id: Option<&str>,
     message: &[u8],
+    now: u64,
 ) -> bool {
     let Some((method, ics)) = [Method::Cancel, Method::Request]
         .into_iter()
@@ -1432,6 +1441,14 @@ pub fn apply_update(
     // Trust before the calendar scan, so forged mail costs no file reads.
     if crate::dkim::from_address(message).as_deref() != Some(organizer.as_str()) || owns(&organizer)
     {
+        return false;
+    }
+    // A DTSTAMP more than a day ahead would make every later mail "older".
+    let ahead = now + 86_400;
+    if event_lines(&lines).into_iter().any(|l| {
+        let (name, _, value) = split_line(l);
+        name == "DTSTAMP" && value.trim() > stamp(ahead).as_str()
+    }) {
         return false;
     }
     let dmarc = authserv_id.is_some_and(|id| dmarc_pass(message, id));
@@ -1460,15 +1477,16 @@ pub fn apply_update(
     // submission (no MX results of ours) or passed DMARC; never without rspamd.
     let absent_ok = authserv_id.is_some_and(|id| dmarc || !own_results(message, id, |_| true));
     // An instance-only mail is checked against that instance's override.
-    // (A CANCEL is compared with the master, which it restamps.)
+    // (A RANGE cancel is compared with the master, which it restamps.)
     let rid = rid_line(&lines).map(|l| split_line(l).2.trim().to_owned());
     let base = rid_line(&lines).and_then(|l| {
         let (_, params, value) = split_line(l);
         instance(&stored, params, value.trim())
     });
-    let compared = match method {
-        Method::Request => base.as_deref().unwrap_or(&stored),
-        _ => &stored,
+    let range = rid_line(&lines).is_some_and(|l| param(split_line(l).1, "RANGE").is_some());
+    let compared = match range {
+        true => &stored,
+        false => base.as_deref().unwrap_or(&stored),
     };
     if own.is_empty()
         || older(&lines, compared)
@@ -1690,6 +1708,13 @@ fn organiser_confirms(
     let Some(theirs) = theirs else {
         return absent_ok;
     };
+    // A RANGE mail rewrites the master: never at a SEQUENCE above theirs.
+    let range = rid_line
+        .as_ref()
+        .is_some_and(|(params, _)| param(params, "RANGE").is_some());
+    if range && sequence(&theirs) < sequence(mail) {
+        return false;
+    }
     if cancelled(&theirs) || !attendees(&theirs).iter().any(|a| owns(a)) {
         return true;
     }
@@ -1715,17 +1740,15 @@ fn organiser_confirms(
             _ => false,
         }
     });
-    let ends_before = param(&rid_params, "RANGE").is_some()
-        && sequence(&theirs) >= sequence(mail)
-        && !left_after
+    let ends_before = !left_after
         && prop(&theirs, "RRULE").is_some_and(|(_, rule)| {
             rule_until(&rule)
                 .and_then(|u| until_instant(u, zone.as_deref()))
                 .zip(cut)
                 .is_some_and(|(until, cut)| until < cut)
         });
-    if ends_before {
-        return true;
+    if range {
+        return ends_before;
     }
     let mut instance_cancelled = false;
     let excluded = excludes(master_lines(&theirs), &rid);
@@ -1877,29 +1900,34 @@ fn reply_lines(
     out.push("END:VEVENT".into());
     out.push("END:VCALENDAR".into());
     // A TZID needs its VTIMEZONE (RFC 5545 3.2.19), before the event.
-    let zoned = out.iter().find_map(|line| {
-        let (name, params, value) = split_line(line);
+    let mut zones: Vec<(String, String)> = Vec::new();
+    for line in &out {
+        let (_, params, value) = split_line(line);
         let tzid = raw_params(params).into_iter().find_map(|p| {
             let (k, v) = p.split_once('=')?;
             k.eq_ignore_ascii_case("TZID")
                 .then(|| v.trim_matches('"').to_owned())
         });
-        matches!(name.as_str(), "DTSTART" | "RECURRENCE-ID")
-            .then_some(())
-            .and(tzid)
-            .map(|tzid| (tzid, value.trim().to_owned()))
-    });
-    if let Some(block) = zoned.and_then(|(tzid, value)| {
-        let at = crate::ical_tz::instant(&value, Some(&tzid))?;
-        crate::ical_tz::vtimezone(&tzid, at)
-    }) {
-        let at = out.iter().position(|l| l == "BEGIN:VEVENT").unwrap_or(4);
-        let lines = block
-            .split("\r\n")
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned);
-        out.splice(at..at, lines);
+        if let Some(tzid) = tzid.filter(|t| !zones.iter().any(|(z, _)| z == t)) {
+            zones.push((tzid, value.trim().to_owned()));
+        }
     }
+    let blocks: Vec<String> = zones
+        .iter()
+        .filter_map(|(tzid, value)| {
+            let at = crate::ical_tz::instant(value, Some(tzid))?;
+            crate::ical_tz::vtimezone(tzid, at)
+        })
+        .flat_map(|block| {
+            block
+                .split("\r\n")
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let at = out.iter().position(|l| l == "BEGIN:VEVENT").unwrap_or(4);
+    out.splice(at..at, blocks);
     Some((fold_join(&out), organizer_address))
 }
 
@@ -2463,6 +2491,7 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
             |_| None,
             Some("mx.y.test"),
             message,
+            NOW,
         )
     }
 
@@ -2492,7 +2521,8 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
             bob_owns,
             |_| None,
             None,
-            &request
+            &request,
+            NOW
         ));
         let plain = compose(
             "ann@x.test",
@@ -2628,6 +2658,7 @@ SUMMARY:Other\r\nEND:VEVENT\r\nEND:VCALENDAR",
                 |from| (from == "ann@x.test").then(|| from.to_owned()),
                 authserv,
                 message,
+                NOW,
             )
         };
         let local = |message: &[u8]| apply(Some("mx.y.test"), message);
@@ -2941,6 +2972,64 @@ ORGANIZER:mailto:ann@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         assert!(!confirms(3));
         std::fs::write(cal.join("meet-1.ics"), theirs("RDATE:20270412T100000Z\r\n")).unwrap();
         assert!(!confirms(2));
+        // An excluded instance or a cancelled / no longer inviting event is
+        // no proof for a RANGE mail with a higher SEQUENCE; the exclusion
+        // alone proves no series cut.
+        std::fs::write(
+            cal.join("meet-1.ics"),
+            theirs("EXDATE:20270405T100000Z\r\n"),
+        )
+        .unwrap();
+        assert!(!confirms(3));
+        let open_ended = event(
+            &["bob@y.test"],
+            "SEQUENCE:2\r\nRRULE:FREQ=WEEKLY\r\nEXDATE:20270405T100000Z\r\n",
+        );
+        std::fs::write(cal.join("meet-1.ics"), &open_ended).unwrap();
+        assert!(!confirms(2));
+        let dropped = open_ended.replace("ATTENDEE", "X-ATTENDEE");
+        std::fs::write(cal.join("meet-1.ics"), &dropped).unwrap();
+        assert!(confirms(2) && !confirms(3));
+        // An all-day series ending 31 March is cut at 1 April.
+        let day = event(
+            &["bob@y.test"],
+            "SEQUENCE:2\r\nRRULE:FREQ=DAILY;UNTIL=20270331\r\n",
+        )
+        .replace("DTSTART:20270201T100000Z", "DTSTART;VALUE=DATE:20270201")
+        .replace("DTEND:20270201T110000Z", "DTEND;VALUE=DATE:20270202");
+        std::fs::write(cal.join("meet-1.ics"), &day).unwrap();
+        let all_day = unfold(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meet-1\r\n\
+RECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20270401\r\nSEQUENCE:2\r\n\
+ORGANIZER:mailto:ann@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert!(organiser_confirms(
+            dir.path(),
+            "ann@x.test",
+            Method::Cancel,
+            "meet-1",
+            "ann@x.test",
+            &all_day,
+            bob_owns,
+            false,
+        ));
+        // ...and takes no REPLY for 1 April; an RDATE instance at another time does.
+        assert!(with_instance(&day, "RECURRENCE-ID;VALUE=DATE:20270401").is_none());
+        assert!(with_instance(&day, "RECURRENCE-ID;VALUE=DATE:20270331").is_some());
+        let extra = event(
+            &["bob@y.test"],
+            "RRULE:FREQ=WEEKLY\r\nRDATE:20270210T150000Z\r\n",
+        );
+        assert!(with_instance(&extra, "RECURRENCE-ID:20270210T150000Z").is_some());
+        // A DTSTAMP more than a day ahead is refused outright.
+        let (bob, path) = bob_calendar();
+        std::fs::write(&path, event(&["bob@y.test"], "SEQUENCE:1\r\n")).unwrap();
+        let ahead = event(&["bob@y.test"], "SEQUENCE:2\r\nSUMMARY:Moved\r\n")
+            .replace("DTSTAMP:20270101T000000Z", "DTSTAMP:99991231T235959Z");
+        assert!(!update(
+            bob.path(),
+            &organiser_mail("ann@x.test", Method::Request, &ahead)
+        ));
         // The cut never lowers the stored SEQUENCE.
         let stored = unfold(&event(
             &["bob@y.test"],
