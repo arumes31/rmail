@@ -40,8 +40,7 @@ fn open(path: &Path) -> Result<Option<Connection>, String> {
     }
     // immutable=1 never reads the -wal file, so changes still in it would be
     // missed, and never rolls back a hot -journal, so a copy taken mid
-    // transaction would be read torn (it also keeps SQLite's WAL code,
-    // RUSTSEC-2026-0459, out of reach). The import image has no sqlite3.
+    // transaction would be read torn. The import image has no sqlite3.
     for suffix in ["-wal", "-journal"] {
         let mut side = path.as_os_str().to_owned();
         side.push(suffix);

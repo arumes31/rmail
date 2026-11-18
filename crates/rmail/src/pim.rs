@@ -456,6 +456,32 @@ fn zone_ok(zone: &str) -> bool {
         && zone
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_+/-".contains(c))
+        && crate::ical_tz::zone(zone).is_some()
+}
+
+/// `text` with a VTIMEZONE for the TZID in `params` (`;TZID=<zone>`) of the
+/// local time `start`, unless the calendar already has one.
+fn with_vtimezone(text: String, params: &str, start: &str) -> String {
+    let Some(zone) = params.strip_prefix(";TZID=") else {
+        return text;
+    };
+    let block = crate::ical_tz::instant(start, Some(zone))
+        .and_then(|at| crate::ical_tz::vtimezone(zone, at));
+    let event = match text.starts_with("BEGIN:VEVENT") {
+        true => Some(0),
+        false => text.find("\nBEGIN:VEVENT").map(|at| at + 1),
+    };
+    let upper = text.to_ascii_uppercase();
+    let line = format!("\nTZID:{}", zone.to_ascii_uppercase());
+    let known = [format!("{line}\r"), format!("{line}\n")]
+        .iter()
+        .any(|l| upper.contains(l.as_str()));
+    match (block, event) {
+        (Some(block), Some(at)) if !known => {
+            format!("{}{block}{}", &text[..at], &text[at..])
+        }
+        _ => text,
+    }
 }
 
 /// The `RRULE` value for `repeat` of an event starting `start` (DTSTART value
@@ -1083,8 +1109,7 @@ struct NewEvent {
 
 /// Wall-clock start / end in the browser's zone -> `;TZID=` params and
 /// values, so a series keeps its local time across daylight saving changes.
-/// shortcut: no VTIMEZONE is written (IANA names by reference, RFC 7809);
-/// add one if a client needs it.
+/// The calendar gets the zone's VTIMEZONE ([`with_vtimezone`]).
 fn zoned(zone: &str, start: &str, end: Option<&str>) -> Option<(String, String, Option<String>)> {
     let end = match end {
         Some(end) => Some(wall_time(end)?),
@@ -1156,6 +1181,7 @@ DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
         ics.push_str(&alarm_block(minutes));
     }
     ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    let ics = with_vtimezone(ics, &kind, &start);
     let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
     match std::fs::write(path, ics) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
@@ -1207,6 +1233,9 @@ fn changed_repeat(
         Some((params, start, _)) => build_rrule(repeat, params, start)?,
         None => build_rrule(repeat, params, start)?,
     };
+    let zone = times
+        .as_ref()
+        .map(|(params, start, _)| (params.clone(), start.clone()));
     let times = match times {
         Some((params, start, end)) => {
             let end = match (end, master.get("DTEND")) {
@@ -1220,7 +1249,11 @@ fn changed_repeat(
     };
     // Overrides and exception dates no longer match a removed or new rule.
     let drop = rule.is_none() || old.and_then(rule_freq) != rule.as_deref().and_then(rule_freq);
-    with_rrule(text, rule.as_deref(), drop, times.as_deref()).ok_or("not an event")
+    let text = with_rrule(text, rule.as_deref(), drop, times.as_deref()).ok_or("not an event")?;
+    Ok(match zone {
+        Some((params, start)) => with_vtimezone(text, &params, &start),
+        None => text,
+    })
 }
 
 /// Tells a JSON null (`Some(None)`) from an absent field (`None`).
@@ -2283,7 +2316,13 @@ DTSTART:20261104T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             "2026-11-02T10:00",
             Some("2026-11-02T11:00"),
         );
-        let moved = changed_repeat(one, &weekly, zone).unwrap();
+        let moved = changed_repeat(one, &weekly, zone.clone()).unwrap();
+        // The zone's definition goes before the event, once.
+        let (timezone, moved) = moved.split_at(moved.find("BEGIN:VEVENT").unwrap());
+        assert!(timezone.starts_with("BEGIN:VTIMEZONE\r\nTZID:Europe/Vienna\r\n"));
+        assert!(timezone.contains("RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU"));
+        let again = changed_repeat(&format!("{timezone}{one}"), &weekly, zone.clone()).unwrap();
+        assert_eq!(again.matches("BEGIN:VTIMEZONE").count(), 1);
         assert_eq!(
             moved,
             "BEGIN:VEVENT\r\nUID:o\r\nDTSTART;TZID=Europe/Vienna:20261102T100000\r\n\
