@@ -644,7 +644,7 @@ fn deleted_instances(
         if partstat == "DECLINED" {
             continue;
         }
-        if let Some((ics, _)) = reply_lines(&calendar, &me, "DECLINED", now) {
+        if let Some((ics, _)) = reply_lines(&calendar, old, &me, "DECLINED", now) {
             out.push(Outgoing {
                 method: Method::Reply,
                 from: me,
