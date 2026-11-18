@@ -596,15 +596,12 @@ impl MaildirSink {
             && let Ok((owner, _)) = self.resolve(address)
         {
             // The recipient address (maybe an alias) and the mailbox count as
-            // the organiser's identities.
-            crate::itip::apply_reply(
-                &root,
-                &owner,
-                &[owner.as_str(), address],
-                self.reply_authserv.as_deref(),
-                |domain| self.hosted(domain),
-                message,
-            );
+            // the recipient's identities.
+            let identities = [owner.as_str(), address];
+            let authserv = self.reply_authserv.as_deref();
+            let hosted = |domain: &str| self.hosted(domain);
+            crate::itip::apply_reply(&root, &owner, &identities, authserv, hosted, message);
+            crate::itip::apply_update(&root, &owner, &identities, authserv, hosted, message);
         }
         let Some(scripts) = self.sieve.clone() else {
             return self.keep(address, junk, message);
