@@ -160,6 +160,13 @@ fn mailto(value: &str) -> Option<String> {
     .then_some(address)
 }
 
+/// Whether `stack` ends in a VEVENT that sits only inside VCALENDARs: an
+/// event smuggled into a VTIMEZONE or another component is not one.
+fn in_vevent(stack: &[String]) -> bool {
+    matches!(stack.split_last(), Some((last, rest))
+        if last == "VEVENT" && rest.iter().all(|c| c == "VCALENDAR"))
+}
+
 /// Lines whose innermost component is a VEVENT (alarms excluded).
 fn event_lines(lines: &[String]) -> Vec<&str> {
     let mut stack: Vec<String> = Vec::new();
@@ -171,7 +178,7 @@ fn event_lines(lines: &[String]) -> Vec<&str> {
             "END" => {
                 stack.pop();
             }
-            _ if stack.last().map(String::as_str) == Some("VEVENT") => out.push(line.as_str()),
+            _ if in_vevent(&stack) => out.push(line.as_str()),
             _ => {}
         }
     }
@@ -188,14 +195,14 @@ fn master_lines(lines: &[String]) -> Vec<&str> {
         match name.as_str() {
             "BEGIN" => {
                 stack.push(value.trim().to_ascii_uppercase());
-                if stack.last().map(String::as_str) == Some("VEVENT") {
+                if in_vevent(&stack) {
                     events.push(Vec::new());
                 }
             }
             "END" => {
                 stack.pop();
             }
-            _ if stack.last().map(String::as_str) == Some("VEVENT") => {
+            _ if in_vevent(&stack) => {
                 if let Some(event) = events.last_mut() {
                     event.push(line.as_str());
                 }
@@ -367,9 +374,15 @@ fn itip_ics(lines: &[String], method: Method, now: u64) -> String {
         if name == "BEGIN" {
             stack.push(value.trim().to_ascii_uppercase());
         }
-        let keep = stack.len() >= 2
-            && matches!(stack[1].as_str(), "VEVENT" | "VTIMEZONE")
-            && !stack.iter().any(|c| c == "VALARM");
+        // The event itself, and time zones with only their own observances.
+        let keep = match stack.get(1).map(String::as_str) {
+            Some("VEVENT") => stack.len() == 2,
+            Some("VTIMEZONE") => {
+                stack.len() == 2
+                    || (stack.len() == 3 && matches!(stack[2].as_str(), "STANDARD" | "DAYLIGHT"))
+            }
+            _ => false,
+        };
         let in_event = stack.len() == 2 && stack[1] == "VEVENT";
         if name == "END" {
             stack.pop();
@@ -1611,10 +1624,11 @@ pub fn apply_update(
         },
         _ => {
             let lines = only_event(lines, &uid);
-            let events = lines
-                .iter()
-                .filter(|l| l.eq_ignore_ascii_case("BEGIN:VEVENT"))
-                .count();
+            let mut events = 0;
+            let lines = map_events(lines, |_, event| {
+                events += 1;
+                event
+            });
             let overrides = event_lines(&lines)
                 .into_iter()
                 .filter(|l| split_line(l).0 == "RECURRENCE-ID")
@@ -3428,5 +3442,20 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
         let folded = fold_join(std::slice::from_ref(&long));
         assert!(folded.split("\r\n").all(|l| l.len() <= 75));
         assert_eq!(unfold(&folded), vec![long]);
+    }
+
+    #[test]
+    fn events_hidden_in_other_components_are_ignored() {
+        let lines = unfold(
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\nBEGIN:VEVENT\r\nUID:smuggled\r\n\
+ATTENDEE:mailto:eve@z.test\r\nEND:VEVENT\r\nBEGIN:STANDARD\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n\
+END:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:real\r\nBEGIN:VEVENT\r\nUID:inner\r\nEND:VEVENT\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(event_value(&lines, "UID").as_deref(), Some("real"));
+        assert_eq!(event_lines(&lines), vec!["UID:real"]);
+        let ics = itip_ics(&lines, Method::Request, NOW);
+        assert!(ics.contains("UID:real") && ics.contains("TZOFFSETTO:+0100"));
+        assert!(!ics.contains("smuggled") && !ics.contains("inner") && !ics.contains("eve@"));
     }
 }
