@@ -610,7 +610,13 @@ Content-Disposition: attachment; filename=\"invite.ics\"\r\nContent-Transfer-Enc
 
 /// The text of the first calendar part with `method`, within the size caps.
 pub fn calendar_part(message: &[u8], method: Method) -> Option<String> {
-    if message.len() > MAX_MESSAGE_BYTES {
+    // Byte scan first: most mail has no calendar part, so skip the MIME parse.
+    let has = |needle: &[u8]| {
+        message
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    if message.len() > MAX_MESSAGE_BYTES || !(has(b"text/calendar") || has(b"application/ics")) {
         return None;
     }
     crate::mime::parts(message).into_iter().find_map(|part| {
