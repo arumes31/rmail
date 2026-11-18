@@ -26,8 +26,9 @@
 //! updated REQUEST for the whole series replaces the copy whole (only the
 //! recipient's master alarms stay; per-instance answers go); one for a
 //! single instance replaces or adds that override. A RANGE=THISANDFUTURE
-//! CANCEL ends the series before the instance (RRULE UNTIL; a COUNT rule
-//! is left to the user). An update from an organiser on this server counts
+//! CANCEL ends the series before the instance (RRULE UNTIL, or COUNT
+//! lowered to the instances before it for a rule simple enough to count).
+//! An update from an organiser on this server counts
 //! only when that organiser's own calendar here matches it (an alias or a
 //! calendar kept elsewhere is refused; a CANCEL for an event no longer
 //! there needs mail submitted here or DMARC pass, and rspamd). Implement
@@ -1147,6 +1148,72 @@ fn until_instant(until: &str, zone: Option<&str>) -> Option<jiff::Timestamp> {
     }
 }
 
+/// For a COUNT rule: (instances starting before `cut`, COUNT). DTSTART is
+/// the first; EXDATEs still count (RFC 5545), RDATEs do not. None for a
+/// rule this cannot count exactly.
+/// shortcut: only DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, WKST and
+/// (weekly) plain BYDAY, cut within ~100 years; expand other BY* parts if
+/// clients send them.
+fn count_before(
+    rule: &str,
+    start_params: &str,
+    start: &str,
+    cut: jiff::Timestamp,
+) -> Option<(u32, u32)> {
+    const WEEK: [&str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+    let (mut freq, mut count, mut interval) = (String::new(), None, 1i64);
+    let (mut days, mut wkst) = (None, "MO".to_owned());
+    for part in rule.split(';') {
+        let (k, v) = part.split_once('=')?;
+        let v = v.trim().to_ascii_uppercase();
+        match k.trim().to_ascii_uppercase().as_str() {
+            "FREQ" => freq = v,
+            "COUNT" => count = Some(v.parse::<u32>().ok()?),
+            // Bounded so `12 * interval` cannot overflow (as in pim.rs).
+            "INTERVAL" => interval = v.parse().ok().filter(|i| (1..=1000).contains(i))?,
+            "WKST" => wkst = v,
+            "BYDAY" => days = Some(v),
+            _ => return None,
+        }
+    }
+    let count = count?;
+    let first = jiff::civil::Date::strptime("%Y%m%d", start.get(..8)?).ok()?;
+    let time = start.get(8..)?;
+    let pos = |code: &str| WEEK.iter().position(|w| *w == code);
+    let day_pos = |d: jiff::civil::Date| d.weekday().to_monday_zero_offset() as usize;
+    let days: Vec<usize> = match (freq.as_str(), days) {
+        ("DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY", None) => vec![day_pos(first)],
+        ("WEEKLY", Some(d)) => d.split(',').map(|c| pos(c.trim())).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    // Days from the week start (WKST) to DTSTART: weeks are counted from there.
+    let lead = ((day_pos(first) + 7 - pos(&wkst)?) % 7) as i64;
+    let (mut before, mut date) = (0u32, first);
+    for n in 0..36_600i64 {
+        if before == count {
+            return Some((before, count));
+        }
+        let months =
+            i64::from(date.year() - first.year()) * 12 + i64::from(date.month() - first.month());
+        let fits = n == 0
+            || match freq.as_str() {
+                "DAILY" => n % interval == 0,
+                "WEEKLY" => days.contains(&day_pos(date)) && (n + lead) / 7 % interval == 0,
+                "MONTHLY" => date.day() == first.day() && months % interval == 0,
+                _ => months % (12 * interval) == 0 && date.day() == first.day(),
+            };
+        if fits {
+            let value = format!("{}{time}", date.strftime("%Y%m%d"));
+            if instant_of(start_params, &value, None)? >= cut {
+                return Some((before, count));
+            }
+            before += 1;
+        }
+        date = date.tomorrow().ok()?;
+    }
+    None
+}
+
 /// A RECURRENCE-ID value `rid` can be an instance of the master's `rule`
 /// starting `start`: the same time of day, and for a simple weekly /
 /// monthly / yearly rule the same weekday (or one of BYDAY) / day / date.
@@ -1321,9 +1388,10 @@ fn with_instance(text: &str, rid_line: &str) -> Option<String> {
 /// `stored` with a RANGE=THISANDFUTURE CANCEL `mail` applied: the series
 /// ends before the named instance (RRULE UNTIL in DTSTART's value type),
 /// later overrides and RDATEs go, and the master takes the mail's SEQUENCE
-/// and DTSTAMP. From the first instance on, the whole event is cancelled.
-/// None for a rule with COUNT or values that cannot be read.
-/// shortcut: a COUNT rule would need expanding to cut; left to the user.
+/// and DTSTAMP. A COUNT rule keeps COUNT, lowered to the instances before
+/// the cut ([`count_before`]). From the first instance on, the whole event
+/// is cancelled. None for a COUNT rule that cannot be counted or values
+/// that cannot be read.
 fn cut_series(stored: Vec<String>, mail: &[String]) -> Option<Vec<String>> {
     let (_, params, rid) = split_line(rid_line(mail)?);
     let rid = rid.trim().to_owned();
@@ -1343,24 +1411,37 @@ fn cut_series(stored: Vec<String>, mail: &[String]) -> Option<Vec<String>> {
         .as_deref()
         .map_or(Vec::new(), |r| r.split(';').collect());
     let key = |p: &&str| p.split('=').next().unwrap_or("").to_ascii_uppercase();
-    if parts.iter().any(|p| key(p) == "COUNT") {
-        return None;
-    }
-    let until = match start.len() {
-        8 => crate::ical_tz::shift_date(rid.get(..8)?, -1)?,
-        _ if start.ends_with('Z') || zone.is_some() => {
-            crate::ical_tz::utc_value(cut - jiff::SignedDuration::from_secs(1))
-        }
-        _ => crate::ical_tz::shift_local(&rid, -1)?,
+    let counted = match parts.iter().any(|p| key(p) == "COUNT") {
+        true => Some(count_before(rule.as_deref()?, start_params, &start, cut)?),
+        false => None,
     };
     let earlier = rule
         .as_deref()
         .and_then(rule_until)
         .and_then(|old| until_instant(old, zone.as_deref()))
-        .is_some_and(|old| old < cut);
-    let rule = rule.as_deref().map(|rule| match earlier {
-        true => rule.to_owned(),
-        false => {
+        .is_some_and(|old| old < cut)
+        || counted.is_some_and(|(before, count)| before >= count);
+    let rule = match (rule.as_deref(), earlier, counted) {
+        (None, ..) => None,
+        (Some(rule), true, _) => Some(rule.to_owned()),
+        (Some(_), false, Some((before, _))) => Some(
+            parts
+                .iter()
+                .map(|p| match key(p) == "COUNT" {
+                    true => format!("COUNT={before}"),
+                    false => (*p).to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        ),
+        (Some(_), false, None) => {
+            let until = match start.len() {
+                8 => crate::ical_tz::shift_date(rid.get(..8)?, -1)?,
+                _ if start.ends_with('Z') || zone.is_some() => {
+                    crate::ical_tz::utc_value(cut - jiff::SignedDuration::from_secs(1))
+                }
+                _ => crate::ical_tz::shift_local(&rid, -1)?,
+            };
             let mut kept: Vec<&str> = parts
                 .iter()
                 .copied()
@@ -1368,9 +1449,9 @@ fn cut_series(stored: Vec<String>, mail: &[String]) -> Option<Vec<String>> {
                 .collect();
             let until = format!("UNTIL={until}");
             kept.push(&until);
-            kept.join(";")
+            Some(kept.join(";"))
         }
-    });
+    };
     // Never lower: the check before compared the mail with the master.
     let seq = sequence(mail).max(sequence(&stored));
     let mut stamps = vec![format!("SEQUENCE:{seq}")];
@@ -1871,15 +1952,21 @@ fn organiser_confirms(
             _ => false,
         }
     });
-    let ends_before = !left_after
-        && prop(&theirs, "RRULE").is_some_and(|(_, rule)| {
-            rule_until(&rule)
-                .and_then(|u| until_instant(u, zone.as_deref()))
-                .zip(cut)
-                .is_some_and(|(until, cut)| until < cut)
-        });
     if range {
-        return ends_before;
+        let start = prop(&theirs, "DTSTART");
+        // The COUNT walk only runs when UNTIL does not already prove the cut.
+        return !left_after
+            && prop(&theirs, "RRULE").is_some_and(|(_, rule)| {
+                rule_until(&rule)
+                    .and_then(|u| until_instant(u, zone.as_deref()))
+                    .zip(cut)
+                    .is_some_and(|(until, cut)| until < cut)
+                    || start
+                        .as_ref()
+                        .zip(cut)
+                        .and_then(|((params, start), cut)| count_before(&rule, params, start, cut))
+                        .is_some_and(|(before, count)| before >= count)
+            });
     }
     let mut instance_cancelled = false;
     let excluded = excludes(master_lines(&theirs), &rid);
@@ -3040,9 +3127,14 @@ ORGANIZER:mailto:ann@x.test\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\nEND:VCALENDAR\r
         );
         // The same mail again changes nothing.
         assert!(!update(dir.path(), &future("20270215T100000Z")));
-        // A COUNT rule is left to the user; from the first instance on, all.
+        // A COUNT rule keeps the instances before the cut; from the first
+        // instance on, all.
         std::fs::write(&path, series("FREQ=WEEKLY;COUNT=9")).unwrap();
-        assert!(!update(dir.path(), &future("20270215T100000Z")));
+        assert!(update(dir.path(), &future("20270215T100000Z")));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\n"), "{text}");
+        assert!(!text.contains("20270222T100000Z") && !text.contains("20270301T100000Z"));
+        std::fs::write(&path, series("FREQ=WEEKLY;COUNT=9")).unwrap();
         assert!(update(dir.path(), &future("20270201T100000Z")));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("STATUS:CANCELLED").count(), 3, "{text}");
@@ -3059,6 +3151,82 @@ RECURRENCE-ID;TZID=Europe/Vienna;RANGE=THISANDFUTURE:20270405T100000\r\nEND:VEVE
         assert!(
             cut.contains("RRULE:FREQ=WEEKLY;UNTIL=20270405T075959Z\r\n"),
             "{cut}"
+        );
+    }
+
+    #[test]
+    fn this_and_future_cut_lowers_count() {
+        let cut = |rule: &str, rid: &str| {
+            let stored = unfold(&event(&["bob@y.test"], &format!("RRULE:{rule}\r\n")));
+            let mail = unfold(&format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meet-1\r\n\
+RECURRENCE-ID;RANGE=THISANDFUTURE:{rid}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            ));
+            cut_series(stored, &mail).map(|c| fold_join(&c))
+        };
+        let rule = |text: Option<String>| {
+            let text = text.unwrap();
+            let at = text.find("RRULE:").unwrap();
+            text[at..at + text[at..].find("\r\n").unwrap()].to_owned()
+        };
+        // Weekly Mon/Wed from Mon 1 Feb: 1, 3, 8, 10 Feb before the 15th.
+        assert_eq!(
+            rule(cut("FREQ=WEEKLY;BYDAY=MO,WE;COUNT=10", "20270215T100000Z")),
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4"
+        );
+        // Fortnightly from a week starting Sunday: 1 Feb (Mon), then 14 and 15 Feb.
+        assert_eq!(
+            rule(cut(
+                "FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=SU,MO;COUNT=9",
+                "20270228T100000Z"
+            )),
+            "RRULE:FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=SU,MO;COUNT=3"
+        );
+        // Every third day: 1, 4, 7 Feb; the cut instance itself is not kept.
+        assert_eq!(
+            rule(cut("FREQ=DAILY;INTERVAL=3;COUNT=20", "20270210T100000Z")),
+            "RRULE:FREQ=DAILY;INTERVAL=3;COUNT=3"
+        );
+        // Monthly on the 31st skips short months (they generate nothing).
+        let stored = |rule: &str| {
+            event(&["bob@y.test"], &format!("RRULE:{rule}\r\n")).replace("20270201T", "20270131T")
+        };
+        let mail = unfold(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meet-1\r\n\
+RECURRENCE-ID;RANGE=THISANDFUTURE:20270531T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(
+            rule(cut_series(unfold(&stored("FREQ=MONTHLY;COUNT=6")), &mail).map(|c| fold_join(&c))),
+            "RRULE:FREQ=MONTHLY;COUNT=2"
+        );
+        // A series already over before the cut stays as it is.
+        assert_eq!(
+            rule(cut("FREQ=DAILY;COUNT=2", "20270215T100000Z")),
+            "RRULE:FREQ=DAILY;COUNT=2"
+        );
+        // A rule this cannot count is refused.
+        assert!(cut("FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=5", "20270315T100000Z").is_none());
+        assert!(cut("FREQ=MONTHLY;BYDAY=1MO;COUNT=5", "20270315T100000Z").is_none());
+        // A huge INTERVAL is refused, not an overflow.
+        assert!(
+            cut(
+                "FREQ=YEARLY;INTERVAL=4611686018427387904;COUNT=5",
+                "20270315T100000Z"
+            )
+            .is_none()
+        );
+        // A floating series cut by a UTC instance still lowers COUNT.
+        let floating = unfold(
+            &event(&["bob@y.test"], "RRULE:FREQ=DAILY;COUNT=9\r\n")
+                .replace("DTSTART:20270201T100000Z", "DTSTART:20270201T100000"),
+        );
+        let mail = unfold(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meet-1\r\n\
+RECURRENCE-ID;RANGE=THISANDFUTURE:20270204T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(
+            rule(cut_series(floating, &mail).map(|c| fold_join(&c))),
+            "RRULE:FREQ=DAILY;COUNT=3"
         );
     }
 
@@ -3285,6 +3453,20 @@ ORGANIZER:mailto:ann@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         };
         std::fs::write(cal.join("meet-1.ics"), theirs("")).unwrap();
         assert!(confirms(2));
+        // A COUNT series of nine Mondays ends on 29 March; ten reach 5 April.
+        let counted = |count: u32| {
+            event(
+                &["bob@y.test"],
+                &format!(
+                    "SEQUENCE:2\r\nRRULE:FREQ=WEEKLY;COUNT={count}\r\nEXDATE:20270208T100000Z\r\n"
+                ),
+            )
+        };
+        std::fs::write(cal.join("meet-1.ics"), counted(9)).unwrap();
+        assert!(confirms(2));
+        std::fs::write(cal.join("meet-1.ics"), counted(10)).unwrap();
+        assert!(!confirms(2));
+        std::fs::write(cal.join("meet-1.ics"), theirs("")).unwrap();
         // A higher SEQUENCE than Ann's own, or a later date left: forged.
         assert!(!confirms(3));
         std::fs::write(cal.join("meet-1.ics"), theirs("RDATE:20270412T100000Z\r\n")).unwrap();
