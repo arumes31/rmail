@@ -99,6 +99,8 @@ pub struct MaildirSink {
     /// authserv-id of the MX's own `Authentication-Results` when rspamd
     /// checks DMARC: a REPLY from outside must carry `dmarc=pass` there.
     reply_authserv: Option<String>,
+    /// Addresses a mailbox may send as count as its identities for iTIP.
+    directory: Option<Arc<dyn crate::mx::RecipientDirectory>>,
 }
 
 /// Current used bytes for one recipient domain, supplied by the caller.
@@ -243,12 +245,19 @@ impl MaildirSink {
             srs: None,
             dav_root: None,
             reply_authserv: None,
+            directory: None,
         })
     }
 
     /// Apply incoming iTIP REPLY mails to the organiser's events ([`crate::itip`]).
     pub fn with_dav_root(mut self, dav_root: Option<PathBuf>) -> Self {
         self.dav_root = dav_root;
+        self
+    }
+
+    /// Addresses the recipient may send as count as its own for iTIP updates.
+    pub fn with_directory(mut self, directory: Arc<dyn crate::mx::RecipientDirectory>) -> Self {
+        self.directory = Some(directory);
         self
     }
 
@@ -596,15 +605,28 @@ impl MaildirSink {
             && let Ok((owner, _)) = self.resolve(address)
         {
             // The recipient address (maybe an alias) and the mailbox count as
-            // the organiser's identities.
-            crate::itip::apply_reply(
-                &root,
-                &owner,
-                &[owner.as_str(), address],
-                self.reply_authserv.as_deref(),
-                |domain| self.hosted(domain),
-                message,
-            );
+            // the recipient's identities.
+            let identities = [owner.as_str(), address];
+            let authserv = self.reply_authserv.as_deref();
+            let hosted = |domain: &str| self.hosted(domain);
+            crate::itip::apply_reply(&root, &owner, &identities, authserv, hosted, message);
+            let owns = |a: &str| {
+                identities.iter().any(|i| i.eq_ignore_ascii_case(a))
+                    || self
+                        .directory
+                        .as_ref()
+                        .is_some_and(|d| matches!(d.may_send_as(a, &owner), Ok(true)))
+            };
+            // A hosted organiser with a mailbox here: its own calendar decides.
+            let organiser_home = |from: &str| {
+                let (_, domain) = from.rsplit_once('@')?;
+                self.hosted(domain)
+                    .then(|| self.resolve(from).ok())
+                    .flatten()
+                    .filter(|(_, maildir)| maildir.is_dir())
+                    .map(|(home, _)| home)
+            };
+            crate::itip::apply_update(&root, &owner, owns, organiser_home, authserv, message);
         }
         let Some(scripts) = self.sieve.clone() else {
             return self.keep(address, junk, message);

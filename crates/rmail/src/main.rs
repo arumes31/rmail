@@ -1209,7 +1209,8 @@ async fn serve() -> Result<(), String> {
                     directory: route.directory.clone(),
                     queue: forwarder.clone(),
                     wake: queue.wake(),
-                    filter: rmail::mx::ContentFilter::default(),
+                    filter: rmail::mx::ContentFilter::default()
+                        .with_authserv_id(&config.mail_hostname),
                     quarantine: None,
                     scan_hold: None,
                     lists: None,

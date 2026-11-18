@@ -294,6 +294,12 @@ impl ContentFilter {
         self
     }
 
+    /// The authserv-id our `Authentication-Results` carry (`MAIL_HOSTNAME`).
+    pub fn with_authserv_id(mut self, id: &str) -> Self {
+        self.authserv_id = id.to_owned();
+        self
+    }
+
     /// `RSPAMD_HOST`/`RSPAMD_PORT` and `CLAMAV_HOST`/`CLAMAV_PORT` enable a
     /// scanner; `DISABLE_RSPAMD`/`DISABLE_CLAMAV` switch it off again.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, &'static str> {
@@ -1061,7 +1067,16 @@ impl MxSink {
     fn accept_inner(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
         // Planted spam markers are never trusted, nor results claiming to be ours.
         let stripped = crate::spam_policy::strip_spam_headers(message);
-        let stripped = strip_own_authentication_results(&stripped, &self.filter.authserv_id);
+        let mut stripped = strip_own_authentication_results(&stripped, &self.filter.authserv_id);
+        // Unscanned mail (LMTP) still gets our results, so delivery never
+        // mistakes it for mail submitted here (see `itip::apply_update`).
+        if self.filter.rspamd.is_none() && !self.filter.authserv_id.is_empty() {
+            let header = format!(
+                "Authentication-Results: {}; none\r\n",
+                self.filter.authserv_id
+            );
+            stripped.splice(0..0, header.into_bytes());
+        }
         let mut filtered;
         let mut message = stripped.as_slice();
         let mut spam_quarantine = false;
@@ -1833,6 +1848,35 @@ mod tests {
             ));
             Ok(())
         }
+    }
+
+    #[test]
+    fn unscanned_mail_gets_our_results_and_planted_ones_are_dropped() {
+        let queue = Arc::new(Queue::default());
+        let mut sink = MxSink::new(
+            Arc::new(Directory),
+            queue.clone(),
+            Arc::new(Notify::new()),
+            "mx.test",
+        );
+        sink.filter = ContentFilter::default().with_authserv_id("mx.test");
+        let mut s = Session::new(Config::smtp("mx.test", false), sink)
+            .unwrap()
+            .with_peer("192.0.2.7".parse().unwrap());
+        s.feed(b"EHLO client.example\r\n");
+        s.feed(b"MAIL FROM:<x@sender.example>\r\n");
+        assert!(text(s.feed(b"RCPT TO:<alice@example.test>\r\n")).starts_with("250 "));
+        s.feed(b"DATA\r\n");
+        let done = text(s.feed(
+            b"Authentication-Results: mx.test; dmarc=pass\r\nFrom: a@b.example\r\n\r\nhi\r\n.\r\n",
+        ));
+        assert_eq!(done, "250 2.0.0 Ok: queued\r\n");
+        let queued = String::from_utf8(queue.0.lock().unwrap()[0].2.clone()).unwrap();
+        assert!(
+            queued.contains("Authentication-Results: mx.test; none\r\n"),
+            "{queued}"
+        );
+        assert!(!queued.contains("dmarc=pass"), "{queued}");
     }
 
     fn session(queue: Arc<Queue>, starttls: bool) -> Session<MxSink> {

@@ -944,6 +944,7 @@ async fn admin_login_finish(
             )
             .await;
             Json(json!({
+                "domains": state.sessions.domain_scope(&session, now).unwrap_or_default(),
                 "token": token,
                 "role": role.as_str(),
                 "username": username,

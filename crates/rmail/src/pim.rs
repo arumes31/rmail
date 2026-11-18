@@ -4,8 +4,9 @@
 //!
 //! ```text
 //! GET    /api/v1/user/calendar/events?from=2026-11-01&to=2026-12-01
-//! POST   /api/v1/user/calendar/events     {"summary","start","end","all_day","location","description","reminder"}
-//! PUT    /api/v1/user/calendar/events/{uid}  {"reminder": minutes before start | null}
+//! POST   /api/v1/user/calendar/events     {"summary","start","end","all_day","location","description","reminder","repeat"}
+//! PUT    /api/v1/user/calendar/events/{uid}  {"reminder": minutes before start | null, "repeat"} (fields optional)
+//!        repeat: {"freq": none|daily|weekly|monthly|yearly, "until": "2026-12-31", "count": 1..=1000}
 //! DELETE /api/v1/user/calendar/events/{uid}
 //! GET    /api/v1/user/calendar/shares     {"shares":[{"address","write"}]}
 //! PUT    /api/v1/user/calendar/shares     share the default calendar
@@ -387,6 +388,301 @@ fn with_reminder(text: &str, minutes: Option<i64>) -> Option<String> {
     (events > 0).then_some(out)
 }
 
+/// Repeat choices of the web form; the `RRULE` is built from these fields,
+/// never from client text.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Freq {
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+#[derive(Deserialize)]
+struct Repeat {
+    freq: Freq,
+    /// Last day of the series (`2026-12-31`).
+    #[serde(default)]
+    until: Option<String>,
+    /// For a timed series: the UTC instant of the last day's occurrence in
+    /// the user's zone (`2026-12-31T09:00:00.000Z`), the UNTIL of a zoned or
+    /// UTC start (RFC 5545 3.3.10).
+    #[serde(default)]
+    until_utc: Option<String>,
+    /// Number of occurrences, 1..=1000.
+    #[serde(default)]
+    count: Option<u32>,
+}
+
+const MAX_COUNT: u32 = 1000;
+
+/// A client's wall-clock time `2026-11-13T10:00[:00]` -> `20261113T100000`.
+fn wall_time(value: &str) -> Option<String> {
+    let v = value.trim();
+    let shape = matches!(v.len(), 16 | 19)
+        && v.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            _ => b.is_ascii_digit(),
+        });
+    if !shape {
+        return None;
+    }
+    let d: String = v.chars().filter(char::is_ascii_digit).collect();
+    let t = format!("{}T{}{}", &d[..8], &d[8..12], d.get(12..14).unwrap_or("00"));
+    parse_ics(&t).is_some().then_some(t)
+}
+
+/// A UTC instant `2026-12-31T09:00:00[.000]Z` -> `20261231T090000Z`.
+fn utc_instant(value: &str) -> Option<String> {
+    let v = value.trim().strip_suffix('Z')?;
+    let v = match v.split_once('.') {
+        Some((v, ms)) if (1..=3).contains(&ms.len()) && ms.bytes().all(|b| b.is_ascii_digit()) => v,
+        Some(_) => return None,
+        None => v,
+    };
+    if v.len() != 19 {
+        return None;
+    }
+    wall_time(v).map(|t| t + "Z")
+}
+
+/// An IANA zone name from the browser (`Europe/Vienna`), used as TZID.
+fn zone_ok(zone: &str) -> bool {
+    (1..=64).contains(&zone.len())
+        && zone
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_+/-".contains(c))
+}
+
+/// The `RRULE` value for `repeat` of an event starting `start` (DTSTART value
+/// and params), none for no repeat. UNTIL takes DTSTART's value type (RFC
+/// 5545 3.3.10): a date, a floating local time, or UTC for a zoned or UTC
+/// start.
+fn build_rrule(repeat: &Repeat, params: &str, start: &str) -> Result<Option<String>, &'static str> {
+    let freq = match repeat.freq {
+        Freq::None => return Ok(None),
+        Freq::Daily => "DAILY",
+        Freq::Weekly => "WEEKLY",
+        Freq::Monthly => "MONTHLY",
+        Freq::Yearly => "YEARLY",
+    };
+    let until = repeat.until.as_deref().map(str::trim);
+    match (until, repeat.count) {
+        (None, None) => Ok(Some(format!("FREQ={freq}"))),
+        (Some(_), Some(_)) => Err("choose an end date or a number of times"),
+        (None, Some(count)) if (1..=MAX_COUNT).contains(&count) => {
+            Ok(Some(format!("FREQ={freq};COUNT={count}")))
+        }
+        (None, Some(_)) => Err("repeat 1 to 1000 times"),
+        (Some(until), None) => {
+            let shape = until.len() == 10
+                && until.bytes().enumerate().all(|(i, b)| match i {
+                    4 | 7 => b == b'-',
+                    _ => b.is_ascii_digit(),
+                });
+            let day = until.replace('-', "");
+            if !shape || parse_ics(&day).is_none() {
+                return Err("check the end date");
+            }
+            let start = start.trim();
+            let before = "the end date is before the start";
+            let day_before = start.get(..8).is_none_or(|first| day.as_str() < first);
+            let utc = start.ends_with('Z');
+            if start.len() == 8 || (!utc && !params.to_ascii_uppercase().contains("TZID=")) {
+                // A date or a floating start: UNTIL is a date or floating too.
+                let time = if start.len() == 8 { "" } else { "T235959" };
+                return if day_before {
+                    Err(before)
+                } else {
+                    Ok(Some(format!("FREQ={freq};UNTIL={day}{time}")))
+                };
+            }
+            let Some(instant) = repeat.until_utc.as_deref().and_then(utc_instant) else {
+                return Err("check the end date");
+            };
+            // A zoned start compares wall-clock dates, a UTC one instants.
+            if (utc && instant.as_str() < start) || (!utc && day_before) {
+                return Err(before);
+            }
+            Ok(Some(format!("FREQ={freq};UNTIL={instant}")))
+        }
+    }
+}
+
+/// `FREQ` of an RRULE value, upper case.
+fn rule_freq(rule: &str) -> Option<String> {
+    rule.split(';').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("FREQ")
+            .then(|| value.trim().to_ascii_uppercase())
+    })
+}
+
+/// The web form's view of an RRULE: `{"freq","until","count"}` (until as an
+/// ISO date or date-time), or freq `custom` for rules the form cannot show
+/// (kept unless the user changes it).
+fn repeat_json(rule: Option<&str>) -> Value {
+    let Some(rule) = rule else {
+        return Value::Null;
+    };
+    let custom = json!({ "freq": "custom" });
+    let (mut freq, mut until, mut count) = (None, Value::Null, Value::Null);
+    for part in rule.trim().split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            return custom;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_uppercase().as_str() {
+            "FREQ" if freq.is_none() => {
+                let Some(name) = ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"]
+                    .iter()
+                    .find(|f| f.eq_ignore_ascii_case(value))
+                else {
+                    return custom;
+                };
+                freq = Some(name.to_ascii_lowercase());
+            }
+            "INTERVAL" if value == "1" => {}
+            "UNTIL" if until.is_null() && parse_ics(value).is_some() => {
+                until = json!(iso(value));
+            }
+            "COUNT" if count.is_null() => match value.parse::<u32>() {
+                Ok(n) if (1..=MAX_COUNT).contains(&n) => count = json!(n),
+                _ => return custom,
+            },
+            _ => return custom,
+        }
+    }
+    match freq {
+        Some(freq) if until.is_null() || count.is_null() => {
+            json!({ "freq": freq, "until": until, "count": count })
+        }
+        _ => custom,
+    }
+}
+
+/// An event [`with_rrule`] is reading: kept lines, where its first nested
+/// component starts, moved lines, and whether it is an override.
+type OpenEvent = (String, Option<usize>, Vec<(Slot, String)>, bool);
+
+/// Own properties of an event that [`with_rrule`] moves or replaces.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Keep,
+    Times,
+    Rule,
+    Exceptions,
+}
+
+/// The calendar text with the series event's `RRULE` replaced by `rule` (or
+/// removed), placed before its alarms. `drop_exceptions` also removes the
+/// overrides (`RECURRENCE-ID`) and the series' EXDATE / RDATE, which no
+/// longer match a new or removed rule; `times` (DTSTART / DTEND lines)
+/// replaces the series' start and end. Time zones and all other lines stay.
+/// None without a series event.
+fn with_rrule(
+    text: &str,
+    rule: Option<&str>,
+    drop_exceptions: bool,
+    times: Option<&str>,
+) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 60);
+    let mut event: Option<OpenEvent> = None;
+    let (mut depth, mut slot, mut masters) = (0usize, Slot::Keep, 0);
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        // Folded continuation lines (leading space or tab) belong to the
+        // property before them.
+        let folded = line.starts_with([' ', '\t']);
+        let upper = if folded {
+            String::new()
+        } else {
+            line.trim_end().to_ascii_uppercase()
+        };
+        if event.is_none() && upper == "BEGIN:VEVENT" {
+            event = Some((String::new(), None, Vec::new(), false));
+            depth = 0;
+        }
+        let Some((lines, nested, moved, recurrence)) = event.as_mut() else {
+            out.push_str(line);
+            out.push_str("\r\n");
+            continue;
+        };
+        if upper.starts_with("BEGIN:") {
+            depth += 1;
+            if depth == 2 && nested.is_none() {
+                *nested = Some(lines.len());
+            }
+        }
+        let property = |name: &str| {
+            upper
+                .strip_prefix(name)
+                .is_some_and(|r| r.starts_with([':', ';']))
+        };
+        if !folded {
+            slot = match depth {
+                1 if property("RRULE") => Slot::Rule,
+                1 if property("EXDATE") || property("RDATE") => Slot::Exceptions,
+                1 if property("DTSTART") || property("DTEND") => Slot::Times,
+                _ => Slot::Keep,
+            };
+            *recurrence |= depth == 1 && property("RECURRENCE-ID");
+        }
+        if upper == "END:VEVENT" && depth == 1 {
+            let original = |wanted: Option<Slot>| -> String {
+                moved
+                    .iter()
+                    .filter(|(s, _)| wanted.is_none_or(|w| w == *s))
+                    .map(|(_, l)| l.as_str())
+                    .collect()
+            };
+            let insert = if *recurrence {
+                if drop_exceptions {
+                    event = None;
+                    continue;
+                }
+                original(None)
+            } else {
+                masters += 1;
+                let mut insert = times.map_or_else(|| original(Some(Slot::Times)), str::to_owned);
+                if let Some(rule) = rule {
+                    insert.push_str(&format!("RRULE:{rule}\r\n"));
+                }
+                if !drop_exceptions {
+                    insert.push_str(&original(Some(Slot::Exceptions)));
+                }
+                insert
+            };
+            lines.insert_str(nested.unwrap_or(lines.len()), &insert);
+            out.push_str(lines);
+            out.push_str(line);
+            out.push_str("\r\n");
+            event = None;
+            continue;
+        }
+        if upper.starts_with("END:") {
+            depth = depth.saturating_sub(1);
+        }
+        let text = format!("{line}\r\n");
+        match (slot, moved.last_mut()) {
+            (Slot::Keep, _) => lines.push_str(&text),
+            (s, Some((last, l))) if folded && *last == s => l.push_str(&text),
+            (s, _) => moved.push((s, text)),
+        }
+    }
+    // An unterminated event stays (its moved lines at the end).
+    if let Some((lines, _, moved, _)) = event {
+        out.push_str(&lines);
+        moved.iter().for_each(|(_, l)| out.push_str(l));
+    }
+    (masters > 0).then_some(out)
+}
+
 /// The series (master) event of a calendar file.
 #[cfg(test)]
 fn event_json(text: &str, owner: &str, file: &str) -> Option<Value> {
@@ -412,6 +708,9 @@ fn event_value(event: &Vevent, owner: &str, file: &str) -> Option<Value> {
         "end": get("DTEND").map(|f| iso(&f.2)).unwrap_or_default(),
         "all_day": all_day,
         "recurring": get("RRULE").is_some() || get("RECURRENCE-ID").is_some(),
+        "repeat": repeat_json(get("RRULE").map(|f| f.2.as_str())),
+        // A meeting: changes go through the organiser (iTIP).
+        "scheduled": get("ORGANIZER").is_some() || get("ATTENDEE").is_some(),
         "reminder": reminder,
         "owner": owner,
     }))
@@ -591,12 +890,24 @@ fn expand(
         }
         for date in dates {
             let moment = (date, clock);
-            // shortcut: UNTIL in UTC with a DTSTART in a zone (or floating)
-            // compares dates only, so the last day's occurrence is kept;
-            // EXDATE in another zone compares as wall-clock values.
+            // shortcut: the zone's UTC offset is unknown here. A UTC UNTIL
+            // at the last occurrence's start (as web mail and most clients
+            // write it: same seconds, minutes a whole quarter hour apart)
+            // allows wall-clock times up to 13 hours past it, exact for zones
+            // UTC-10..UTC+13; other UTC UNTILs with a zoned (or floating)
+            // DTSTART compare dates only. EXDATE in another zone compares as
+            // wall-clock values.
             let past_until =
                 until.is_some_and(|(end, end_utc): (Moment, bool)| match (end.1, clock) {
                     (Some(_), Some(_)) if end_utc == utc => moment > end,
+                    (Some(e), Some(c))
+                        if e.second() == c.second()
+                            && (i16::from(e.minute()) - i16::from(c.minute())) % 15 == 0 =>
+                    {
+                        at_time(end)
+                            .checked_add(Duration::hours(13))
+                            .is_some_and(|limit| at_time(moment) > limit)
+                    }
                     _ => date > end.0,
                 });
             if past_until
@@ -628,11 +939,19 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
         .iter()
         .filter_map(|e| parse_ics(&e.get("RECURRENCE-ID")?.2).map(|(m, _)| m))
         .collect();
+    // Overrides show the series' repeat, which editing changes.
+    let series_repeat = events
+        .iter()
+        .find(|e| e.get("RECURRENCE-ID").is_none())
+        .map(|e| repeat_json(e.get("RRULE").map(|f| f.2.as_str())));
     let mut out = Vec::new();
     for event in &events {
-        let Some(value) = event_value(event, owner, file) else {
+        let Some(mut value) = event_value(event, owner, file) else {
             continue;
         };
+        if let Some(repeat) = &series_repeat {
+            value["repeat"] = repeat.clone();
+        }
         let rule = event
             .get("RRULE")
             .filter(|_| event.get("RECURRENCE-ID").is_none());
@@ -755,6 +1074,24 @@ struct NewEvent {
     description: String,
     /// Minutes before start; none for no reminder.
     reminder: Option<i64>,
+    #[serde(default)]
+    repeat: Option<Repeat>,
+    /// The browser's IANA zone: start and end are then wall-clock times.
+    #[serde(default)]
+    zone: Option<String>,
+}
+
+/// Wall-clock start / end in the browser's zone -> `;TZID=` params and
+/// values, so a series keeps its local time across daylight saving changes.
+/// shortcut: no VTIMEZONE is written (IANA names by reference, RFC 7809);
+/// add one if a client needs it.
+fn zoned(zone: &str, start: &str, end: Option<&str>) -> Option<(String, String, Option<String>)> {
+    let end = match end {
+        Some(end) => Some(wall_time(end)?),
+        None => None,
+    };
+    zone_ok(zone).then_some(())?;
+    Some((format!(";TZID={zone}"), wall_time(start)?, end))
 }
 
 async fn create_event(
@@ -765,13 +1102,18 @@ async fn create_event(
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    let (Some(start), end) = (
-        ics_time(&event.start, event.all_day),
-        event
-            .end
-            .as_deref()
-            .and_then(|e| ics_time(e, event.all_day)),
-    ) else {
+    let times = match event.zone.as_deref().filter(|_| !event.all_day) {
+        Some(zone) => zoned(zone, &event.start, event.end.as_deref()),
+        None => ics_time(&event.start, event.all_day).map(|start| {
+            let kind = if event.all_day { ";VALUE=DATE" } else { "" };
+            let end = event
+                .end
+                .as_deref()
+                .and_then(|e| ics_time(e, event.all_day));
+            (kind.to_owned(), start, end)
+        }),
+    };
+    let Some((kind, start, end)) = times else {
         return reply(StatusCode::BAD_REQUEST, "check the start time");
     };
     if event.summary.trim().is_empty() {
@@ -783,17 +1125,23 @@ async fn create_event(
     {
         return reply(StatusCode::BAD_REQUEST, "check the reminder");
     }
+    let rule = match event.repeat.as_ref().map(|r| build_rrule(r, &kind, &start)) {
+        Some(Err(message)) => return reply(StatusCode::BAD_REQUEST, message),
+        Some(Ok(rule)) => rule,
+        None => None,
+    };
     let uid = new_uid();
-    let kind = if event.all_day { ";VALUE=DATE" } else { "" };
-    let stamp = ics_time(&crate::queue_dsn::rfc5322_date(0), false).unwrap_or_default();
-    let _ = stamp;
     let mut ics = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
-SUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
+DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
+        crate::itip::stamp_now(),
         escape(event.summary.trim())
     );
     if let Some(end) = end {
         ics.push_str(&format!("DTEND{kind}:{end}\r\n"));
+    }
+    if let Some(rule) = rule {
+        ics.push_str(&format!("RRULE:{rule}\r\n"));
     }
     if !event.location.trim().is_empty() {
         ics.push_str(&format!("LOCATION:{}\r\n", escape(event.location.trim())));
@@ -817,12 +1165,72 @@ SUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
 
 #[derive(Deserialize)]
 struct EventChange {
-    /// Minutes before start; null removes the reminder.
-    reminder: Option<i64>,
+    /// Minutes before start; null removes the reminder, absent keeps it.
+    #[serde(default, deserialize_with = "present")]
+    reminder: Option<Option<i64>>,
+    /// The new repeat of the whole series; absent keeps the RRULE as it is.
+    #[serde(default)]
+    repeat: Option<Repeat>,
+    /// With `repeat` on an event stored in UTC: the browser's zone and the
+    /// event's wall-clock start / end in it, so the new series is zoned.
+    #[serde(default)]
+    zone: Option<String>,
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
 }
 
-/// Sets or removes the reminder of one of the user's own events; the rest of
-/// the event (written by any client) stays unchanged.
+/// The calendar text with the series' repeat set to `repeat`. A one-off
+/// event stored in UTC that starts repeating moves to `zone` (TZID params,
+/// wall-clock start / end). Meetings are refused: their organiser sends
+/// changes (iTIP).
+fn changed_repeat(
+    text: &str,
+    repeat: &Repeat,
+    zone: Option<(String, String, Option<String>)>,
+) -> Result<String, &'static str> {
+    let events = vevents(text);
+    let master = events
+        .iter()
+        .find(|e| e.get("RECURRENCE-ID").is_none())
+        .ok_or("not an event")?;
+    if master.get("ORGANIZER").is_some() || master.get("ATTENDEE").is_some() {
+        return Err("this is a meeting: change it in the organiser's calendar app");
+    }
+    let (_, params, start) = master.get("DTSTART").ok_or("not an event")?;
+    let old = master.get("RRULE").map(|f| f.2.as_str());
+    let times = zone.filter(|_| {
+        old.is_none() && start.trim().ends_with('Z') && !matches!(repeat.freq, Freq::None)
+    });
+    let rule = match &times {
+        Some((params, start, _)) => build_rrule(repeat, params, start)?,
+        None => build_rrule(repeat, params, start)?,
+    };
+    let times = match times {
+        Some((params, start, end)) => {
+            let end = match (end, master.get("DTEND")) {
+                (Some(end), _) => format!("DTEND{params}:{end}\r\n"),
+                (None, None) => String::new(),
+                (None, Some(_)) => return Err("check the end time"),
+            };
+            Some(format!("DTSTART{params}:{start}\r\n{end}"))
+        }
+        None => None,
+    };
+    // Overrides and exception dates no longer match a removed or new rule.
+    let drop = rule.is_none() || old.and_then(rule_freq) != rule.as_deref().and_then(rule_freq);
+    with_rrule(text, rule.as_deref(), drop, times.as_deref()).ok_or("not an event")
+}
+
+/// Tells a JSON null (`Some(None)`) from an absent field (`None`).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
+}
+
+/// Sets or removes the reminder or the repeat (the whole series) of one of
+/// the user's own events; the rest of the event (written by any client)
+/// stays unchanged.
 async fn update_event(
     State(state): State<Arc<PimState>>,
     headers: HeaderMap,
@@ -837,18 +1245,39 @@ async fn update_event(
     }
     if change
         .reminder
+        .flatten()
         .is_some_and(|m| !(0..=MAX_REMINDER).contains(&m))
     {
         return reply(StatusCode::BAD_REQUEST, "check the reminder");
     }
     let dir = state.dir(&user, Kind::Calendar);
     let path = dir.join(format!("{uid}.ics"));
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(mut updated) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
-    let Some(updated) = with_reminder(&text, change.reminder) else {
-        return reply(StatusCode::BAD_REQUEST, "not an event");
-    };
+    if let Some(reminder) = change.reminder {
+        let Some(text) = with_reminder(&updated, reminder) else {
+            return reply(StatusCode::BAD_REQUEST, "not an event");
+        };
+        updated = text;
+    }
+    if let Some(repeat) = &change.repeat {
+        let zone = match change.zone.as_deref() {
+            Some(zone) => match zoned(
+                zone,
+                change.start.as_deref().unwrap_or(""),
+                change.end.as_deref(),
+            ) {
+                Some(times) => Some(times),
+                None => return reply(StatusCode::BAD_REQUEST, "check the start time"),
+            },
+            None => None,
+        };
+        match changed_repeat(&updated, repeat, zone) {
+            Ok(text) => updated = text,
+            Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+        }
+    }
     // A hidden temporary file renamed over the event, so a failed write never
     // leaves a cut-off event behind.
     // A unique name, so concurrent updates never write the same file.
@@ -941,7 +1370,8 @@ struct NewTask {
 
 fn task_ics(uid: &str, summary: &str, due: Option<&str>, notes: &str, completed: bool) -> String {
     let mut ics = format!(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:{}\r\n",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VTODO\r\nUID:{uid}\r\nDTSTAMP:{}\r\nSUMMARY:{}\r\n",
+        crate::itip::stamp_now(),
         escape(summary)
     );
     if let Some(due) = due {
@@ -1643,6 +2073,251 @@ DTEND;TZID=Europe/Vienna:20261116T101500\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         );
         assert!(removed.contains("EXDATE;TZID=Europe/Vienna:20261109T090000\r\n"));
         assert!(with_reminder("BEGIN:VCARD\r\nEND:VCARD\r\n", Some(5)).is_none());
+    }
+
+    #[test]
+    fn rrule_built_from_validated_fields() {
+        let rule = |json: Value, params: &str, start: &str| {
+            build_rrule(&serde_json::from_value(json).unwrap(), params, start)
+        };
+        let utc = "20261102T090000Z";
+        assert_eq!(rule(json!({"freq": "none"}), "", utc), Ok(None));
+        assert_eq!(
+            rule(json!({"freq": "weekly"}), "", utc).unwrap().as_deref(),
+            Some("FREQ=WEEKLY")
+        );
+        assert_eq!(
+            rule(json!({"freq": "daily", "count": 5}), "", utc)
+                .unwrap()
+                .as_deref(),
+            Some("FREQ=DAILY;COUNT=5")
+        );
+        // UNTIL has DTSTART's value type: the client's UTC instant for a
+        // zoned or UTC start, a date or floating time otherwise.
+        let until = json!({"freq": "monthly", "until": "2026-12-31",
+            "until_utc": "2026-12-31T08:00:00.000Z"});
+        assert_eq!(
+            rule(until.clone(), "", utc).unwrap().as_deref(),
+            Some("FREQ=MONTHLY;UNTIL=20261231T080000Z")
+        );
+        assert_eq!(
+            rule(until.clone(), ";TZID=Europe/Vienna", "20261102T090000")
+                .unwrap()
+                .as_deref(),
+            Some("FREQ=MONTHLY;UNTIL=20261231T080000Z")
+        );
+        assert_eq!(
+            rule(until.clone(), ";VALUE=DATE", "20261102")
+                .unwrap()
+                .as_deref(),
+            Some("FREQ=MONTHLY;UNTIL=20261231")
+        );
+        assert_eq!(
+            rule(until, "", "20261102T090000").unwrap().as_deref(),
+            Some("FREQ=MONTHLY;UNTIL=20261231T235959")
+        );
+        // A zoned start compares wall-clock dates: Tokyo 08:00 on the 2nd
+        // is 23:00 UTC on the 1st, and the 2nd is a valid last day.
+        assert!(
+            rule(
+                json!({"freq": "daily", "until": "2026-11-02", "until_utc": "2026-11-01T23:00:00Z"}),
+                ";TZID=Asia/Tokyo",
+                "20261102T080000"
+            )
+            .is_ok()
+        );
+        for bad in [
+            json!({"freq": "yearly", "count": 0}),
+            json!({"freq": "yearly", "count": 1001}),
+            json!({"freq": "yearly", "count": 2, "until": "2027-01-01", "until_utc": "2027-01-01T09:00:00Z"}),
+            json!({"freq": "yearly", "until": "2026-11-01", "until_utc": "2026-11-01T09:00:00Z"}),
+            json!({"freq": "yearly", "until": "2026-02-30", "until_utc": "2027-01-01T09:00:00Z"}),
+            json!({"freq": "yearly", "until": "+026-11-01"}),
+            json!({"freq": "yearly", "until": ""}),
+            json!({"freq": "yearly", "until": "2027-01-01;BYDAY=MO"}),
+            json!({"freq": "yearly", "until": "2027-01-01"}),
+            json!({"freq": "yearly", "until": "2027-01-01", "until_utc": "2027-01-01T09:00:00"}),
+            json!({"freq": "yearly", "until": "2027-01-01", "until_utc": "2027-01-01T09:00:00Z;X=1"}),
+        ] {
+            assert!(rule(bad.clone(), "", utc).is_err(), "{bad}");
+        }
+        // Only the listed frequencies deserialize.
+        assert!(serde_json::from_value::<Repeat>(json!({"freq": "WEEKLY;BYDAY=MO"})).is_err());
+        assert_eq!(
+            wall_time("2026-11-13T10:00").as_deref(),
+            Some("20261113T100000")
+        );
+        assert_eq!(
+            wall_time("2026-11-13T10:00:30").as_deref(),
+            Some("20261113T100030")
+        );
+        assert_eq!(wall_time("2026-11-13T10:00Z"), None);
+        assert_eq!(wall_time("2026-11-13T25:00"), None);
+        assert!(zone_ok("America/Argentina/Buenos_Aires") && zone_ok("Etc/GMT+5"));
+        assert!(
+            !zone_ok("Europe/Vienna:X")
+                && !zone_ok("a;b")
+                && !zone_ok("")
+                && !zone_ok(&"a".repeat(65))
+        );
+    }
+
+    #[test]
+    fn zoned_series_keeps_local_time_and_until() {
+        // Weekly 10:00 Vienna from November: still 10:00 local after the
+        // March change, last occurrence on the until day.
+        let (params, start, end) = zoned(
+            "Europe/Vienna",
+            "2026-11-02T10:00",
+            Some("2026-11-02T11:00"),
+        )
+        .unwrap();
+        let repeat: Repeat = serde_json::from_value(json!({"freq": "weekly",
+            "until": "2027-04-05", "until_utc": "2027-04-05T08:00:00.000Z"}))
+        .unwrap();
+        let rule = build_rrule(&repeat, &params, &start).unwrap().unwrap();
+        let text = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:z\r\nSUMMARY:Z\r\nDTSTART{params}:{start}\r\n\
+DTEND{params}:{}\r\nRRULE:{rule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            end.unwrap()
+        );
+        let listed = file_events(&text, "a", "z.ics", "2027-03-20", "2027-05-01");
+        let starts: Vec<&str> = listed.iter().filter_map(|e| e["start"].as_str()).collect();
+        assert_eq!(
+            starts,
+            [
+                "2027-03-22T10:00:00",
+                "2027-03-29T10:00:00",
+                "2027-04-05T10:00:00"
+            ]
+        );
+        // Los Angeles 18:00 ends at 02:00 UTC the next day: the until day is
+        // still listed, the day after is not.
+        let la = |until_utc: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nDTSTART;TZID=America/Los_Angeles:20261228T180000\r\n\
+RRULE:FREQ=DAILY;UNTIL={until_utc}\r\nEND:VEVENT\r\n"
+            )
+        };
+        let listed = file_events(
+            &la("20270101T020000Z"),
+            "a",
+            "l.ics",
+            "2026-12-30",
+            "2027-01-05",
+        );
+        let last = listed.last().unwrap()["start"].as_str().unwrap().to_owned();
+        assert_eq!(last, "2026-12-31T18:00:00");
+        assert!(zoned("Europe/Vienna;X", "2026-11-02T10:00", None).is_none());
+        assert!(zoned("Europe/Vienna", "2026-11-02T10:00:00Z", None).is_none());
+    }
+
+    #[test]
+    fn repeat_shown_and_custom_rules_kept() {
+        assert_eq!(repeat_json(None), Value::Null);
+        assert_eq!(
+            repeat_json(Some("FREQ=WEEKLY;COUNT=3")),
+            json!({"freq": "weekly", "until": null, "count": 3})
+        );
+        assert_eq!(
+            repeat_json(Some("FREQ=DAILY;INTERVAL=1;UNTIL=20261231T080000Z")),
+            json!({"freq": "daily", "until": "2026-12-31T08:00:00Z", "count": null})
+        );
+        for custom in [
+            "FREQ=WEEKLY;BYDAY=MO,WE",
+            "FREQ=DAILY;INTERVAL=2",
+            "FREQ=HOURLY",
+            "FREQ=DAILY;COUNT=3;UNTIL=20261231",
+        ] {
+            assert_eq!(
+                repeat_json(Some(custom)),
+                json!({"freq": "custom"}),
+                "{custom}"
+            );
+        }
+        // Overrides show the series' repeat.
+        let listed = file_events(SERIES, "a", "w.ics", "2026-11-01", "2026-12-01");
+        assert!(
+            !listed.is_empty() && listed.iter().all(|e| e["repeat"]["count"] == 3),
+            "{listed:?}"
+        );
+
+        // A custom rule (folded) of the series is replaced before the alarm;
+        // the override and EXDATE stay with the same FREQ, the time zone's
+        // rule always.
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nBEGIN:DAYLIGHT\r\nRRULE:FREQ=YEARLY;BYMONTH=3\r\n\
+END:DAYLIGHT\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:c\r\nDTSTART:20261102T090000Z\r\n\
+RRULE:FREQ=WEEKLY;\r\n BYDAY=MO,WE\r\nEXDATE:20261109T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+SUMMARY:after\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:c\r\nRECURRENCE-ID:20261104T090000Z\r\n\
+DTSTART:20261104T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let weekly: Repeat = serde_json::from_value(json!({"freq": "weekly", "count": 4})).unwrap();
+        let changed = changed_repeat(text, &weekly, None).unwrap();
+        assert!(!changed.contains("BYDAY"), "{changed}");
+        assert!(changed.contains("RRULE:FREQ=YEARLY;BYMONTH=3\r\n"));
+        assert!(
+            changed.contains(
+                "RRULE:FREQ=WEEKLY;COUNT=4\r\nEXDATE:20261109T090000Z\r\nBEGIN:VALARM\r\n"
+            ),
+            "{changed}"
+        );
+        let events = vevents(&changed);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].triggers.len(), 1);
+        assert_eq!(events[0].get("SUMMARY").unwrap().2, "after");
+        // Another FREQ or none drops the override and the exception dates.
+        let daily: Repeat = serde_json::from_value(json!({"freq": "daily"})).unwrap();
+        let changed = changed_repeat(text, &daily, None).unwrap();
+        assert_eq!(vevents(&changed).len(), 1);
+        assert!(!changed.contains("EXDATE") && changed.contains("RRULE:FREQ=DAILY\r\n"));
+        let none: Repeat = serde_json::from_value(json!({"freq": "none"})).unwrap();
+        let removed = changed_repeat(text, &none, None).unwrap();
+        let events = vevents(&removed);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].get("RRULE").is_none() && events[0].get("EXDATE").is_none());
+        assert!(removed.contains("RRULE:FREQ=YEARLY;BYMONTH=3\r\n"));
+        assert!(with_rrule("BEGIN:VCARD\r\nEND:VCARD\r\n", None, false, None).is_none());
+        // A one-off UTC event that starts repeating moves to the zone.
+        let one = "BEGIN:VEVENT\r\nUID:o\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\nEND:VEVENT\r\n";
+        let zone = zoned(
+            "Europe/Vienna",
+            "2026-11-02T10:00",
+            Some("2026-11-02T11:00"),
+        );
+        let moved = changed_repeat(one, &weekly, zone).unwrap();
+        assert_eq!(
+            moved,
+            "BEGIN:VEVENT\r\nUID:o\r\nDTSTART;TZID=Europe/Vienna:20261102T100000\r\n\
+DTEND;TZID=Europe/Vienna:20261102T110000\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n"
+        );
+        assert_eq!(
+            changed_repeat(
+                one,
+                &weekly,
+                zoned("Europe/Vienna", "2026-11-02T10:00", None)
+            ),
+            Err("check the end time")
+        );
+        // Meetings change through their organiser.
+        let meeting = one.replace("UID:o\r\n", "UID:o\r\nORGANIZER:mailto:bob@example.org\r\n");
+        assert!(
+            changed_repeat(&meeting, &weekly, None)
+                .unwrap_err()
+                .contains("organiser")
+        );
+        assert_eq!(
+            event_json(&meeting, "a", "o.ics").unwrap()["scheduled"],
+            true
+        );
+        assert_eq!(event_json(one, "a", "o.ics").unwrap()["scheduled"], false);
+        // Changing only the reminder leaves the custom rule alone.
+        let reminded = with_reminder(text, Some(30)).unwrap();
+        assert!(reminded.contains(" BYDAY=MO,WE\r\n"));
+        // Absent fields keep, null removes the reminder.
+        let change: EventChange = serde_json::from_value(json!({"reminder": null})).unwrap();
+        assert!(matches!(change.reminder, Some(None)) && change.repeat.is_none());
+        let change: EventChange =
+            serde_json::from_value(json!({"repeat": {"freq": "none"}})).unwrap();
+        assert!(change.reminder.is_none() && change.repeat.is_some());
     }
 
     #[test]

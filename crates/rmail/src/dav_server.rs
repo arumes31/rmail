@@ -88,7 +88,7 @@ pub struct DavState {
     root: PathBuf,
     auth: SmtpAuthenticator,
     throttle: Arc<crate::failure_throttle::FailureThrottle>,
-    /// Sends iTIP invitations / cancellations for organisers ([`crate::itip`]).
+    /// Sends iTIP mail for organisers and attendees ([`crate::itip`]).
     submit: std::sync::OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
     /// Lower-case User-Agent substrings of clients that mail invitations
     /// themselves (`ITIP_CLIENT_AGENTS`); the server does not schedule for them.
@@ -682,7 +682,7 @@ fn write_shares(
 }
 
 /// Replace `dir/name` atomically (the directory must exist).
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !dir.is_dir() {
         return Err(std::io::ErrorKind::NotFound.into());
@@ -1223,7 +1223,7 @@ fn scheduled_item(
     })
 }
 
-/// iMIP for the organiser's change of the item at `path` (see
+/// iMIP for the user's change, as organiser or attendee, of the item at `path` (see
 /// [`crate::itip::plan`]), sent through submission like any mail of the user
 /// after the DAV response. Best effort: a refused send is logged (and traced
 /// by submission) and never fails the DAV request.
@@ -1253,18 +1253,13 @@ fn schedule(
     let handle = runtime.clone();
     drop(handle.spawn_blocking(move || {
         for mail in mails {
-            let message = crate::itip::compose(
-                &mail.organizer,
-                &mail.recipients,
-                mail.method,
-                &mail.ics,
-                now,
-            );
+            let message =
+                crate::itip::compose(&mail.from, &mail.recipients, mail.method, &mail.ics, now);
             let sent = send_with_retry(ITIP_RETRY_DELAY, || {
                 services.submit_as(
                     runtime.clone(),
                     grant.clone(),
-                    &mail.organizer,
+                    &mail.from,
                     &mail.recipients,
                     &message,
                 )

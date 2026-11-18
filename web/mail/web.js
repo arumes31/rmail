@@ -229,7 +229,7 @@
     const section = node("section", "web-settings__section");
     section.appendChild(node("h3", "", "Passkeys"));
     section.appendChild(
-      node("p", "web-setting__hint", "Sign in with your device's screen lock or a security key instead of your password. Changing your password keeps your passkeys.")
+      node("p", "web-setting__hint", "Sign in with your device's screen lock or a security key instead of your password. Changing your password removes your passkeys.")
     );
     const list = node("div", "");
     section.appendChild(list);
@@ -1197,12 +1197,13 @@ ${state.signature}${draft.text}` : draft.text;
 
   async function openSettings() {
     closeSettings();
-    let data;
+    // Without filter settings (no Sieve store) the account part still opens.
+    let data = null;
+    let filterError = "";
     try {
       data = await api("/mail/settings");
     } catch (error) {
-      toast(error.message, "error");
-      return;
+      filterError = error.message;
     }
     const panel = node("aside", "web-settings");
     panel.id = "web-settings";
@@ -1335,6 +1336,13 @@ ${state.signature}${draft.text}` : draft.text;
     personal.appendChild(changePassword);
     body.appendChild(personal);
     body.appendChild(await passkeySection());
+
+    if (!data) {
+      body.appendChild(node("p", "web-setting__hint", `Automatic replies and filters are not available: ${filterError}`));
+      panel.appendChild(body);
+      document.body.appendChild(panel);
+      return;
+    }
 
     if (data.custom_script) {
       body.appendChild(
@@ -1659,6 +1667,82 @@ ${state.signature}${draft.text}` : draft.text;
 
   const reminderValue = (select) => (select.value === "" ? null : Number(select.value));
 
+  function addOptions(select, list) {
+    for (const [value, label] of list) {
+      const option = node("option", "", label);
+      option.value = value;
+      select.appendChild(option);
+    }
+  }
+
+  // Browser-local wall clock: "2026-11-02T10:00:00".
+  function wallTime(date) {
+    const two = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+  }
+
+  const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+
+  // Repeat and end of a series ({freq, until, count} from the server). A rule
+  // the form cannot show is "custom" and only replaced when the user changes it.
+  function repeatControls(repeat) {
+    const current = Object.assign({ freq: "none" }, repeat);
+    // A UTC UNTIL is shown as the local day.
+    if (current.until && current.until.endsWith("Z")) current.until = wallTime(new Date(current.until));
+    if (current.until) current.until = current.until.slice(0, 10);
+    const freq = node("select", "mt-input");
+    addOptions(freq, [["none", "Does not repeat"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["yearly", "Yearly"]]);
+    if (current.freq === "custom") addOptions(freq, [["custom", "Custom (set in another app)"]]);
+    freq.value = current.freq;
+    const ends = node("select", "mt-input");
+    ends.setAttribute("aria-label", "Repeat ends");
+    addOptions(ends, [["never", "Never"], ["until", "On date"], ["count", "After a number of times"]]);
+    ends.value = current.until ? "until" : current.count ? "count" : "never";
+    const until = node("input", "mt-input");
+    until.type = "date";
+    until.value = current.until || "";
+    until.setAttribute("aria-label", "Last day");
+    const count = node("input", "mt-input");
+    count.type = "number";
+    count.min = "1";
+    count.max = "1000";
+    count.value = String(current.count || 10);
+    count.setAttribute("aria-label", "Number of times");
+    const end = node("span", "web-event__repeat-end");
+    end.append(ends, until, count);
+    const controls = {
+      rows: [labelled("Repeat ", freq), labelled("Repeat ends ", end)],
+      changed: false,
+      // null for a custom rule (keep it). `clock` ("10:00:00", local) is the
+      // start time of a timed event: UNTIL is then the last day's occurrence
+      // as a UTC instant.
+      value(clock) {
+        if (freq.value === "custom") return null;
+        const value = { freq: freq.value };
+        if (freq.value !== "none" && ends.value === "until") {
+          value.until = until.value;
+          const last = new Date(`${until.value}T${clock}`);
+          if (clock && !Number.isNaN(last.getTime())) value.until_utc = last.toISOString();
+        }
+        if (freq.value !== "none" && ends.value === "count") value.count = Number(count.value);
+        return value;
+      },
+    };
+    const sync = () => {
+      controls.rows[1].hidden = freq.value === "none" || freq.value === "custom";
+      until.hidden = ends.value !== "until";
+      count.hidden = ends.value !== "count";
+    };
+    for (const control of [freq, ends, until, count]) {
+      control.addEventListener("change", () => {
+        controls.changed = true;
+        sync();
+      });
+    }
+    sync();
+    return controls;
+  }
+
   async function openCalendar() {
     const view = showView("calendar");
     view.appendChild(node("h1", "web-view__title", "Calendar"));
@@ -1696,6 +1780,52 @@ ${state.signature}${draft.text}` : draft.text;
             }
           });
           row.appendChild(reminder);
+          // Every occurrence carries the series uid, so this edits the one file.
+          // Meetings change through their organiser (iTIP), not here.
+          const repeatButton = node("button", "mt-icon-btn");
+          repeatButton.type = "button";
+          repeatButton.title = "Change repeat";
+          repeatButton.setAttribute("aria-label", "Change repeat");
+          repeatButton.setAttribute("aria-expanded", "false");
+          repeatButton.appendChild(icon("Sync"));
+          repeatButton.addEventListener("click", () => {
+            const open = row.querySelector(".web-event__edit");
+            repeatButton.setAttribute("aria-expanded", String(!open));
+            if (open) {
+              open.remove();
+              return;
+            }
+            const edit = node("div", "web-event__edit");
+            const repeat = repeatControls(event.repeat);
+            edit.append(...repeat.rows);
+            if (event.repeat) edit.appendChild(node("p", "web-setting__hint", "Changes apply to every occurrence in the series."));
+            const save = node("button", "mt-btn mt-btn--primary", "Save repeat");
+            save.type = "button";
+            save.addEventListener("click", async () => {
+              const begins = new Date(event.all_day ? `${event.start}T00:00:00` : event.start);
+              const value = repeat.value(event.all_day ? null : wallTime(begins).slice(11));
+              if (!repeat.changed || !value) {
+                edit.remove();
+                repeatButton.setAttribute("aria-expanded", "false");
+                return;
+              }
+              try {
+                const body = { repeat: value };
+                // A one-off stored in UTC moves to this browser's zone when it starts repeating.
+                if (!event.all_day && event.start.endsWith("Z") && browserZone()) {
+                  Object.assign(body, { zone: browserZone(), start: wallTime(begins), end: event.end ? wallTime(new Date(event.end)) : undefined });
+                }
+                await api(`/calendar/events/${encodeURIComponent(event.uid)}`, { method: "PUT", body });
+                toast("Repeat saved.");
+                openCalendar();
+              } catch (error) {
+                toast(error.message, "error");
+              }
+            });
+            edit.appendChild(save);
+            row.appendChild(edit);
+          });
+          if (!event.scheduled) row.appendChild(repeatButton);
           const remove = node("button", "mt-icon-btn");
           remove.type = "button";
           remove.title = "Delete event";
@@ -1730,6 +1860,7 @@ ${state.signature}${draft.text}` : draft.text;
     end.type = "datetime-local";
     const location = node("input", "mt-input");
     const reminder = reminderSelect(null);
+    const repeat = repeatControls(null);
     allDay.addEventListener("change", () => {
       start.type = allDay.checked ? "date" : "datetime-local";
       end.type = allDay.checked ? "date" : "datetime-local";
@@ -1740,7 +1871,8 @@ ${state.signature}${draft.text}` : draft.text;
       labelled("Starts ", start),
       labelled("Ends ", end),
       labelled("Location ", location),
-      labelled("Reminder ", reminder)
+      labelled("Reminder ", reminder),
+      ...repeat.rows
     );
     const add = node("button", "mt-btn mt-btn--primary", "Add event");
     add.type = "button";
@@ -1749,7 +1881,11 @@ ${state.signature}${draft.text}` : draft.text;
         toast("Enter a title and a start.", "error");
         return;
       }
-      const iso = (value) => (allDay.checked ? value : new Date(value).toISOString());
+      const series = repeat.value(allDay.checked ? null : `${start.value.slice(11, 16)}:00`);
+      // A timed series is stored in this browser's zone (wall-clock times), so
+      // it keeps its local time across daylight saving changes.
+      const zone = !allDay.checked && series.freq !== "none" ? browserZone() : "";
+      const iso = (value) => (allDay.checked || zone ? value : new Date(value).toISOString());
       try {
         await api("/calendar/events", {
           method: "POST",
@@ -1760,6 +1896,8 @@ ${state.signature}${draft.text}` : draft.text;
             all_day: allDay.checked,
             location: location.value.trim(),
             reminder: reminderValue(reminder),
+            repeat: series,
+            zone: zone || undefined,
           },
         });
         toast("Event added.");
