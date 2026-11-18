@@ -161,6 +161,13 @@ fn mailto(value: &str) -> Option<String> {
     .then_some(address)
 }
 
+/// Whether `stack` ends in a VEVENT that sits only inside VCALENDARs: an
+/// event smuggled into a VTIMEZONE or another component is not one.
+fn in_vevent(stack: &[String]) -> bool {
+    matches!(stack.split_last(), Some((last, rest))
+        if last == "VEVENT" && rest.iter().all(|c| c == "VCALENDAR"))
+}
+
 /// Lines whose innermost component is a VEVENT (alarms excluded).
 fn event_lines(lines: &[String]) -> Vec<&str> {
     let mut stack: Vec<String> = Vec::new();
@@ -172,7 +179,7 @@ fn event_lines(lines: &[String]) -> Vec<&str> {
             "END" => {
                 stack.pop();
             }
-            _ if stack.last().map(String::as_str) == Some("VEVENT") => out.push(line.as_str()),
+            _ if in_vevent(&stack) => out.push(line.as_str()),
             _ => {}
         }
     }
@@ -189,14 +196,14 @@ fn master_lines(lines: &[String]) -> Vec<&str> {
         match name.as_str() {
             "BEGIN" => {
                 stack.push(value.trim().to_ascii_uppercase());
-                if stack.last().map(String::as_str) == Some("VEVENT") {
+                if in_vevent(&stack) {
                     events.push(Vec::new());
                 }
             }
             "END" => {
                 stack.pop();
             }
-            _ if stack.last().map(String::as_str) == Some("VEVENT") => {
+            _ if in_vevent(&stack) => {
                 if let Some(event) = events.last_mut() {
                     event.push(line.as_str());
                 }
@@ -368,9 +375,15 @@ fn itip_ics(lines: &[String], method: Method, now: u64) -> String {
         if name == "BEGIN" {
             stack.push(value.trim().to_ascii_uppercase());
         }
-        let keep = stack.len() >= 2
-            && matches!(stack[1].as_str(), "VEVENT" | "VTIMEZONE")
-            && !stack.iter().any(|c| c == "VALARM");
+        // The event itself, and time zones with only their own observances.
+        let keep = match stack.get(1).map(String::as_str) {
+            Some("VEVENT") => !stack[2..].iter().any(|c| c == "VALARM" || c == "VEVENT"),
+            Some("VTIMEZONE") => {
+                stack.len() == 2
+                    || (stack.len() == 3 && matches!(stack[2].as_str(), "STANDARD" | "DAYLIGHT"))
+            }
+            _ => false,
+        };
         let in_event = stack.len() == 2 && stack[1] == "VEVENT";
         if name == "END" {
             stack.pop();
@@ -667,9 +680,17 @@ fn wrap_base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The master VEVENT's lines, for the flat display scan.
+fn master_text(ics: &str) -> String {
+    master_lines(&unfold(ics)).join(
+        "
+",
+    )
+}
+
 /// Unescaped VEVENT value for display.
 fn shown(ics: &str, key: &str) -> String {
-    crate::pim::lines(ics)
+    crate::pim::lines(&master_text(ics))
         .into_iter()
         .find(|(name, _, _)| name == key)
         .map(|(_, _, value)| value.chars().filter(|c| !c.is_control()).collect())
@@ -679,7 +700,7 @@ fn shown(ics: &str, key: &str) -> String {
 /// DTSTART for people: `2026-11-19 10:00 UTC`, `2026-11-19 10:00 (Europe/Vienna)`
 /// or `2026-11-19` for a whole day; anything else as written.
 fn when(ics: &str) -> String {
-    let Some((_, params, value)) = crate::pim::lines(ics)
+    let Some((_, params, value)) = crate::pim::lines(&master_text(ics))
         .into_iter()
         .find(|(name, _, _)| name == "DTSTART")
     else {
@@ -869,6 +890,7 @@ fn map_events(
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut event: Option<Vec<String>> = None;
     let mut depth = 0usize;
+    let mut in_calendar = false;
     for line in lines {
         let (name, _, value) = split_line(&line);
         let vevent = value.trim().eq_ignore_ascii_case("VEVENT");
@@ -877,7 +899,10 @@ fn map_events(
             "END" => depth = depth.saturating_sub(1),
             _ => {}
         }
-        if name == "BEGIN" && vevent && depth == 2 {
+        if name == "BEGIN" && depth == 1 {
+            in_calendar = value.trim().eq_ignore_ascii_case("VCALENDAR");
+        }
+        if name == "BEGIN" && vevent && depth == 2 && in_calendar {
             event = Some(vec![line]);
             continue;
         }
@@ -1692,10 +1717,11 @@ pub fn apply_update(
         },
         _ => {
             let lines = only_event(lines, &uid);
-            let events = lines
-                .iter()
-                .filter(|l| l.eq_ignore_ascii_case("BEGIN:VEVENT"))
-                .count();
+            let mut events = 0;
+            let lines = map_events(lines, |_, event| {
+                events += 1;
+                event
+            });
             let overrides = event_lines(&lines)
                 .into_iter()
                 .filter(|l| split_line(l).0 == "RECURRENCE-ID")
@@ -1951,6 +1977,41 @@ fn organiser_confirms(
     excluded || instance_cancelled
 }
 
+/// `component` without nested components it may not hold: a VTIMEZONE keeps
+/// only its STANDARD/DAYLIGHT observances, an event no VEVENT or VTIMEZONE.
+fn without_smuggled(component: Vec<String>) -> Vec<String> {
+    let kind = component
+        .first()
+        .map(|l| split_line(l).2.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let (mut out, mut depth, mut skip) = (Vec::with_capacity(component.len()), 0usize, 0usize);
+    for line in component {
+        let (name, _, value) = split_line(&line);
+        if name == "BEGIN" {
+            depth += 1;
+            let sub = value.trim().to_ascii_uppercase();
+            let allowed = match kind.as_str() {
+                "VTIMEZONE" => depth == 2 && matches!(sub.as_str(), "STANDARD" | "DAYLIGHT"),
+                _ => !matches!(sub.as_str(), "VEVENT" | "VTIMEZONE"),
+            };
+            if skip == 0 && depth >= 2 && !allowed {
+                skip = depth;
+            }
+        }
+        let hidden = skip > 0;
+        if name == "END" {
+            if skip == depth {
+                skip = 0;
+            }
+            depth = depth.saturating_sub(1);
+        }
+        if !hidden {
+            out.push(line);
+        }
+    }
+    out
+}
+
 /// The calendar with only its VTIMEZONEs and the VEVENTs of `uid`.
 fn only_event(lines: Vec<String>, uid: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
@@ -1972,7 +2033,7 @@ fn only_event(lines: Vec<String>, uid: &str) -> Vec<String> {
                 let keep = kind == "VTIMEZONE"
                     || (kind == "VEVENT" && event_value(&component, "UID").as_deref() == Some(uid));
                 if keep {
-                    out.append(&mut component);
+                    out.extend(without_smuggled(std::mem::take(&mut component)));
                 }
                 component.clear();
             }
@@ -3761,5 +3822,43 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
         let folded = fold_join(std::slice::from_ref(&long));
         assert!(folded.split("\r\n").all(|l| l.len() <= 75));
         assert_eq!(unfold(&folded), vec![long]);
+    }
+
+    #[test]
+    fn events_hidden_in_other_components_are_ignored() {
+        let lines = unfold(
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\nBEGIN:VEVENT\r\nUID:smuggled\r\n\
+ATTENDEE:mailto:eve@z.test\r\nEND:VEVENT\r\nBEGIN:STANDARD\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n\
+END:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:real\r\nBEGIN:VEVENT\r\nUID:inner\r\nEND:VEVENT\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(event_value(&lines, "UID").as_deref(), Some("real"));
+        assert_eq!(event_lines(&lines), vec!["UID:real"]);
+        let ics = itip_ics(&lines, Method::Request, NOW);
+        assert!(ics.contains("UID:real") && ics.contains("TZOFFSETTO:+0100"));
+        assert!(!ics.contains("smuggled") && !ics.contains("inner") && !ics.contains("eve@"));
+        let kept = only_event(lines, "real").join(
+            "
+",
+        );
+        assert!(kept.contains("TZOFFSETTO:+0100") && kept.contains("UID:real"));
+        assert!(!kept.contains("smuggled") && !kept.contains("inner"));
+        // Display reads the event, not the time zone's observances before it.
+        let zoned = "BEGIN:VCALENDAR
+BEGIN:VTIMEZONE
+TZID:Europe/Vienna
+BEGIN:STANDARD
+DTSTART:19701025T030000
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:z
+SUMMARY:Lunch
+DTSTART;TZID=Europe/Vienna:20270201T120000
+END:VEVENT
+END:VCALENDAR
+";
+        assert_eq!(when(zoned), "2027-02-01 12:00 (Europe/Vienna)");
+        assert_eq!(shown(zoned, "SUMMARY"), "Lunch");
     }
 }
