@@ -1695,7 +1695,7 @@ ${state.signature}${draft.text}` : draft.text;
     if (current.freq === "custom") addOptions(freq, [["custom", "Custom (set in another app)"]]);
     freq.value = current.freq;
     const ends = node("select", "mt-input");
-    ends.setAttribute("aria-label", "Ends");
+    ends.setAttribute("aria-label", "Repeat ends");
     addOptions(ends, [["never", "Never"], ["until", "On date"], ["count", "After a number of times"]]);
     ends.value = current.until ? "until" : current.count ? "count" : "never";
     const until = node("input", "mt-input");
@@ -1711,7 +1711,7 @@ ${state.signature}${draft.text}` : draft.text;
     const end = node("span", "web-event__repeat-end");
     end.append(ends, until, count);
     const controls = {
-      rows: [labelled("Repeat ", freq), labelled("Ends ", end)],
+      rows: [labelled("Repeat ", freq), labelled("Repeat ends ", end)],
       changed: false,
       // null for a custom rule (keep it). `clock` ("10:00:00", local) is the
       // start time of a timed event: UNTIL is then the last day's occurrence
