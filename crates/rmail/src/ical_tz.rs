@@ -41,6 +41,15 @@ pub fn utc_value(at: Timestamp) -> String {
     at.strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
+/// `20261102T090000`: `at` local in `tzid`, else (floating) in UTC.
+pub fn local_value(at: Timestamp, tzid: Option<&str>) -> Option<String> {
+    let tz = match tzid {
+        Some(name) => zone(name)?,
+        None => TimeZone::UTC,
+    };
+    Some(at.to_zoned(tz).strftime(LOCAL).to_string())
+}
+
 /// A local value `20261102T090000` moved by `seconds`.
 pub fn shift_local(value: &str, seconds: i64) -> Option<String> {
     let civil = DateTime::strptime(LOCAL, value.trim()).ok()?;
