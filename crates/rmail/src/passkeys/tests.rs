@@ -912,6 +912,7 @@ async fn a_domain_admin_signed_in_by_passkey_is_scoped_to_its_domains() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(session["role"], "domain");
+    assert_eq!(session["domains"], json!(["own.test"]));
     let token = session["token"].as_str().unwrap();
     let (status, body) = call(&app, "GET", "/api/v1/admin/mailboxes", Some(token), None).await;
     assert_eq!(status, StatusCode::OK);

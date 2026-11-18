@@ -3970,6 +3970,7 @@
       const result = await api("/session/passkey", "POST", { request: start.request, credential });
       session.token = result.token;
       session.role = result.role || "";
+      session.domains = result.domains || [];
       el("adm-login-code-box").hidden = true;
       enterApp(result.username);
     } catch (failure) {
