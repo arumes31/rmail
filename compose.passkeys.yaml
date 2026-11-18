@@ -1,0 +1,49 @@
+# Passkey browser test on top of compose.device.yaml (synthetic data only).
+# Run it through scripts/test-passkeys.sh, which starts and deletes the lab.
+services:
+  rmail:
+    networks:
+      device:
+        aliases: [mail.lab.test]
+
+  # Both browsers refuse WebAuthn on certificate errors, so they trust the lab
+  # CA instead of skipping verification.
+  firefox:
+    image: selenium/standalone-firefox:4.52.0-20261101
+    shm_size: 2g
+    networks: [device]
+    configs:
+      - source: firefox-policies
+        target: /etc/firefox/policies/policies.json
+    volumes:
+      - device-tls:/tls:ro
+
+  chromium:
+    image: selenium/standalone-chromium:4.52.0-20261101
+    shm_size: 2g
+    networks: [device]
+    command:
+      - sh
+      - -c
+      - certutil -d sql:$$HOME/.pki/nssdb -A -t C,, -n rmail-lab -i /tls/ca.pem && exec /opt/bin/entry_point.sh
+    volumes:
+      - device-tls:/tls:ro
+
+  passkeys:
+    image: python:3.13-slim
+    profiles: [test]
+    command:
+      - sh
+      - -c
+      - pip install -q --root-user-action=ignore selenium==4.38.0 && python /test/test-passkeys.py
+    environment:
+      RMAIL_TEST_USER: phone@lab.test
+      RMAIL_TEST_PASSWORD: "${RMAIL_DEVICE_USER_PASSWORD:?}"
+    depends_on: [firefox, chromium]
+    networks: [device]
+    volumes:
+      - ./scripts/test-passkeys.py:/test/test-passkeys.py:ro
+
+configs:
+  firefox-policies:
+    content: '{"policies": {"Certificates": {"Install": ["/tls/ca.pem"]}}}'

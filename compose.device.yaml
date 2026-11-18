@@ -8,6 +8,8 @@
 name: rmail-device
 
 services:
+  # A throwaway CA (tls/ca.pem in the device-tls volume) signs the server
+  # certificate; trust it on test devices, passkeys need a trusted certificate.
   certs:
     image: alpine:3.22
     command:
@@ -16,9 +18,12 @@ services:
       - >
         apk add --no-cache openssl >/dev/null &&
         [ -s /tls/cert.pem ] ||
-        (openssl req -x509 -newkey rsa:2048 -nodes -days 30
+        (openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=rmail device lab CA"
+        -keyout /tmp/ca-key.pem -out /tls/ca.pem 2>/dev/null &&
+        openssl req -x509 -newkey rsa:2048 -nodes -days 30 -CA /tls/ca.pem -CAkey /tmp/ca-key.pem
         -keyout /tls/key.pem -out /tls/cert.pem -subj "/CN=${RMAIL_DEVICE_HOST:?set RMAIL_DEVICE_HOST}"
-        -addext "subjectAltName=${RMAIL_DEVICE_SANS:?set RMAIL_DEVICE_SANS}" &&
+        -addext "subjectAltName=${RMAIL_DEVICE_SANS:?set RMAIL_DEVICE_SANS}"
+        -addext "basicConstraints=critical,CA:FALSE" 2>/dev/null &&
         chown 10001:10001 /tls/key.pem /tls/cert.pem && chmod 600 /tls/key.pem)
     volumes:
       - device-tls:/tls
@@ -35,7 +40,8 @@ services:
       RMAIL_LAB_DOVECOT_PASSWORD: "${RMAIL_LAB_DOVECOT_PASSWORD:?}"
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rmail_bootstrap -d rmail"]
+      # TCP, not the socket: the temporary init server is socket-only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U rmail_bootstrap -d rmail"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -73,6 +79,8 @@ services:
       # IMAP/POP3 passwords are checked through the separate Dovecot role.
       DOVECOT_DATABASE_URL: "postgresql://rmail_dovecot:${RMAIL_LAB_DOVECOT_PASSWORD:?}@postgres:5432/rmail"
       MAIL_HOSTNAME: "${RMAIL_DEVICE_HOST:?}"
+      # Browsers open the web UI on port 8443, so passkeys need that origin.
+      WEBAUTHN_ORIGIN: "https://${RMAIL_DEVICE_HOST:?}:8443"
       HTTP_BIND: "0.0.0.0:8443"
       HEALTH_BIND: "127.0.0.1:8081"
       IMAPS_BIND: "0.0.0.0:993"

@@ -154,7 +154,7 @@ fn raw_lines(text: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-fn unescape(value: &str) -> String {
+pub(crate) fn unescape(value: &str) -> String {
     value
         .replace("\\n", "\n")
         .replace("\\N", "\n")
@@ -453,6 +453,8 @@ fn utc_instant(value: &str) -> Option<String> {
 /// An IANA zone name from the browser (`Europe/Vienna`), used as TZID.
 fn zone_ok(zone: &str) -> bool {
     (1..=64).contains(&zone.len())
+        // Only IANA names for settings; zone() also reads foreign TZIDs.
+        && !zone.starts_with('/')
         && zone
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_+/-".contains(c))
