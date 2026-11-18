@@ -73,7 +73,13 @@ fn offset_value(offset: Offset) -> String {
     }
 }
 
-fn weekday(day: Weekday) -> &'static str {
+/// The weekday (`MO`..`SU`) of a DATE or DATE-TIME value.
+pub fn weekday(value: &str) -> Option<&'static str> {
+    let date = Date::strptime("%Y%m%d", value.get(..8)?).ok()?;
+    Some(weekday_code(date.weekday()))
+}
+
+fn weekday_code(day: Weekday) -> &'static str {
     ["MO", "TU", "WE", "TH", "FR", "SA", "SU"][usize::from(day.to_monday_zero_offset() as u8)]
 }
 
@@ -136,7 +142,7 @@ pub fn vtimezone(name: &str, at: Timestamp) -> Option<String> {
         let start = DateTime::constant(1970, 1, 1, 0, 0, 0, 0);
         block(&(false, offset, offset, abbr, start), None)
     } else if changes.len() >= 4
-        && (0..2).all(|i| {
+        && (0..changes.len() - 2).all(|i| {
             let (a, b) = (&changes[i], &changes[i + 2]);
             a.0 == b.0
                 && a.1 == b.1
@@ -153,7 +159,7 @@ pub fn vtimezone(name: &str, at: Timestamp) -> Option<String> {
                     c,
                     Some(format!(
                         "FREQ=YEARLY;BYMONTH={month};BYDAY={nth}{}",
-                        weekday(day)
+                        weekday_code(day)
                     )),
                 )
             })
@@ -225,5 +231,9 @@ mod tests {
         );
         assert!(!tokyo.contains("RRULE"), "{tokyo}");
         assert!(vtimezone("Mars/Base", at).is_none());
+        // "Sunday on or after the 2nd" is no nth-weekday rule: dated changes.
+        let santiago = vtimezone("America/Santiago", at).unwrap();
+        assert!(!santiago.contains("RRULE"), "{santiago}");
+        assert_eq!(weekday("20261102T090000"), Some("MO"));
     }
 }

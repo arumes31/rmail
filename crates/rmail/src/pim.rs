@@ -467,8 +467,15 @@ fn with_vtimezone(text: String, params: &str, start: &str) -> String {
     };
     let block = crate::ical_tz::instant(start, Some(zone))
         .and_then(|at| crate::ical_tz::vtimezone(zone, at));
-    match (block, text.find("BEGIN:VEVENT")) {
-        (Some(block), Some(at)) if !text.contains(&format!("\nTZID:{zone}\r")) => {
+    let event = match text.starts_with("BEGIN:VEVENT") {
+        true => Some(0),
+        false => text.find("\nBEGIN:VEVENT").map(|at| at + 1),
+    };
+    let known = text
+        .to_ascii_uppercase()
+        .contains(&format!("\nTZID:{}", zone.to_ascii_uppercase()));
+    match (block, event) {
+        (Some(block), Some(at)) if !known => {
             format!("{}{block}{}", &text[..at], &text[at..])
         }
         _ => text,
