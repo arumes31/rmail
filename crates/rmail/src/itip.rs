@@ -433,7 +433,8 @@ fn own_answer(lines: &[String], owns: impl Fn(&str) -> bool) -> Option<(String, 
 /// attendees (attendees the user owns are skipped; an unchanged
 /// [`signature`] sends nothing). Someone else's event gets a REPLY when the
 /// user's own PARTSTAT changed, or DECLINED when it is deleted before it
-/// ended and was neither declined nor cancelled.
+/// ended and was neither declined nor cancelled; an instance it answers or
+/// deletes (EXDATE) gets an instance REPLY.
 pub fn plan(
     old: Option<&str>,
     new: Option<&str>,
@@ -489,10 +490,10 @@ pub fn plan(
         let Some((lines, (organizer, me, partstat))) = reply else {
             // Answers to single instances: an override whose own answer is
             // not what it was (its old override, else the old master's).
-            // shortcut: an instance the attendee deletes (EXDATE) sends nothing.
             let (Some(old), Some(new), Some((_, _, was))) = (&old, &new, &before) else {
                 return Vec::new();
             };
+            let deleted = deleted_instances(old, new, now, &owns);
             let old = split_events(old);
             return split_events(new)
                 .into_iter()
@@ -513,6 +514,7 @@ pub fn plan(
                         ics,
                     })
                 })
+                .chain(deleted)
                 .take(MAX_ATTENDEES)
                 .collect();
         };
@@ -559,6 +561,60 @@ pub fn plan(
             push(Method::Cancel, &old, &organizer, to);
         }
         _ => {}
+    }
+    out
+}
+
+/// DECLINED replies for the future instances of someone else's series the
+/// attendee deleted: EXDATE values new in `new`. The instance is the old
+/// override (dropped along with it: still one answer), else one made from
+/// the old master, so only real, not yet declined instances are answered.
+fn deleted_instances(
+    old: &[String],
+    new: &[String],
+    now: u64,
+    owns: impl Fn(&str) -> bool,
+) -> Vec<Outgoing> {
+    if cancelled(new) {
+        return Vec::new();
+    }
+    let zone = prop(new, "DTSTART").and_then(|(p, _)| param(p, "TZID"));
+    let now_at = jiff::Timestamp::from_second(now as i64).ok();
+    let old_text = fold_join(old);
+    let mut out = Vec::new();
+    for line in master_lines(new) {
+        let (name, params, value) = split_line(line);
+        if name != "EXDATE" {
+            continue;
+        }
+        for rid in value.split(',').map(str::trim) {
+            let future = instant_of(params, rid, zone.as_deref())
+                .zip(now_at)
+                .is_some_and(|(at, now)| at > now);
+            if !future || excludes(master_lines(old), rid) {
+                continue;
+            }
+            let rid_line = match params {
+                "" => format!("RECURRENCE-ID:{rid}"),
+                p => format!("RECURRENCE-ID;{p}:{rid}"),
+            };
+            let calendar = instance(old, params, rid).or_else(|| {
+                let lines = unfold(&with_instance(&old_text, &rid_line)?);
+                instance(&lines, params, rid)
+            });
+            let reply = calendar.and_then(|calendar| {
+                let (organizer, me, was) = own_answer(&calendar, &owns)?;
+                (was != "DECLINED").then_some(())?;
+                let (ics, _) = reply_lines(&calendar, &me, "DECLINED", now)?;
+                Some(Outgoing {
+                    method: Method::Reply,
+                    from: me,
+                    recipients: vec![organizer],
+                    ics,
+                })
+            });
+            out.extend(reply);
+        }
     }
     out
 }
@@ -3112,6 +3168,56 @@ DTSTART:20270208T100000Z\r\nATTENDEE;PARTSTAT=DECLINED:mailto:bob@y.test\r\nEND:
         );
         // The same answer again changes nothing.
         assert!(!answer(dir.path(), &message));
+    }
+
+    #[test]
+    fn deleting_an_instance_declines_it() {
+        let series = |extra: &str| {
+            event(&["bob@y.test"], &format!("RRULE:FREQ=WEEKLY\r\n{extra}"))
+                .replace("PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED")
+        };
+        let old = series("");
+        let new = series("EXDATE:20270208T100000Z\r\n");
+        let sent = plan(Some(&old), Some(&new), NOW, bob_owns);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].method, sent[0].recipients.as_slice()),
+            (Method::Reply, ["ann@x.test".to_owned()].as_slice())
+        );
+        let ics = sent[0].ics.replace("\r\n ", "");
+        assert!(ics.contains("RECURRENCE-ID:20270208T100000Z"), "{ics}");
+        assert!(ics.contains("ATTENDEE;PARTSTAT=DECLINED:mailto:bob@y.test"));
+        // Unchanged EXDATE, a past instance, no instance of the series.
+        assert!(plan(Some(&new), Some(&new), NOW, bob_owns).is_empty());
+        assert!(plan(Some(&old), Some(&new), 1_810_000_000, bob_owns).is_empty());
+        let tuesday = series("EXDATE:20270209T100000Z\r\n");
+        assert!(plan(Some(&old), Some(&tuesday), NOW, bob_owns).is_empty());
+        // The organiser's own edit sends no reply.
+        assert!(
+            plan(Some(&old), Some(&new), NOW, ann)
+                .iter()
+                .all(|m| m.method != Method::Reply)
+        );
+        // A cancelled series sends nothing.
+        let cancelled = new.replace("SUMMARY:", "STATUS:CANCELLED\r\nSUMMARY:");
+        assert!(plan(Some(&old), Some(&cancelled), NOW, bob_owns).is_empty());
+
+        // An override dropped with its EXDATE: one decline; none when that
+        // instance was declined already.
+        let with_override = |partstat: &str| {
+            old.replace(
+                "END:VCALENDAR",
+                &format!(
+                    "BEGIN:VEVENT\r\nUID:meet-1\r\nRECURRENCE-ID:20270208T100000Z\r\n\
+DTSTART:20270208T120000Z\r\nORGANIZER:mailto:ann@x.test\r\n\
+ATTENDEE;PARTSTAT={partstat}:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
+                ),
+            )
+        };
+        let sent = plan(Some(&with_override("ACCEPTED")), Some(&new), NOW, bob_owns);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].ics.contains("RECURRENCE-ID:20270208T100000Z"));
+        assert!(plan(Some(&with_override("DECLINED")), Some(&new), NOW, bob_owns).is_empty());
     }
 
     #[test]
