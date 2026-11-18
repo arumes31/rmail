@@ -1551,3 +1551,19 @@ body.web.is-dark .web-reading__frame {
 .web-security { margin: 8px 0; padding: 8px 12px; background: var(--mt-surface-alt, #f3f2f1); border-left: 3px solid #0078d4; font-size: 13px; }
 .web-invite { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .web-invite__info { flex: 1 1 100%; }
+
+.web-event__repeat-end {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.web-event__repeat-end > .mt-input {
+  flex: 1 1 140px;
+  width: auto;
+}
+
+.web-event__edit {
+  flex: 1 1 100%;
+}
