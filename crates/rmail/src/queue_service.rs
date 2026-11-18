@@ -104,7 +104,11 @@ impl LocalRoute {
     fn deliver(&self, job: &QueueJob, pending: &[usize]) -> (Vec<RecipientResult>, Vec<usize>) {
         let mut results = Vec::new();
         let mut remote = Vec::new();
-        let mut sink = self.delivery.sink().ok();
+        let mut sink = self
+            .delivery
+            .sink()
+            .ok()
+            .map(|sink| sink.with_directory(self.directory.clone()));
         if let Some(sink) = sink.as_mut() {
             sink.set_sender(Some(job.sender.as_str()).filter(|sender| *sender != "<>"));
         }

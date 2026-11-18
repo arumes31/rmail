@@ -2230,6 +2230,10 @@ async fn answer_invite(
                         StatusCode::CONFLICT,
                         "another event in your calendar has this invitation's ID",
                     ),
+                    std::io::ErrorKind::InvalidData => reply(
+                        StatusCode::CONFLICT,
+                        "your calendar has a newer version of this invitation",
+                    ),
                     _ => reply(StatusCode::BAD_REQUEST, "cannot answer this invitation"),
                 }
             })?;
