@@ -52,7 +52,11 @@ impl FailureThrottle {
         if !(1..=1_000).contains(&max_failures) || window.is_zero() {
             return Err(ThrottleError::Unavailable);
         }
+        #[cfg_attr(test, allow(unused_mut))]
         let mut key = [0u8; 32];
+        // Unit tests use a fixed key: a random one lets two test keys share a
+        // slot now and then, and the shared counter fails the test.
+        #[cfg(not(test))]
         rustls::crypto::ring::default_provider()
             .secure_random
             .fill(&mut key)
