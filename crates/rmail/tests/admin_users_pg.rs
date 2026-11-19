@@ -422,6 +422,35 @@ async fn admin_users_postgres_contract() {
                 .await
                 .unwrap();
         assert_eq!(lookup_row, ("viewer".to_owned(), Vec::new()));
+        // API tokens work only while their owner is a full admin (migration 46).
+        let (full_hash, demoted_hash) = ("a".repeat(64), "b".repeat(64));
+        for (hash, owner_name) in [(&full_hash, "mbox"), (&demoted_hash, "dom-admin")] {
+            sqlx::query(
+                "INSERT INTO rmail.admin_api_tokens(name,token_hash,owner) VALUES('role test',$1,$2)",
+            )
+            .bind(hash)
+            .bind(owner_name)
+            .execute(&mut app_conn)
+            .await
+            .unwrap();
+        }
+        let valid: Vec<String> =
+            sqlx::query_scalar("SELECT token_hash FROM rmail.admin_api_tokens_valid()")
+                .fetch_all(&mut app_conn)
+                .await
+                .unwrap();
+        assert!(
+            valid.contains(&full_hash),
+            "a full admin's token stays valid"
+        );
+        assert!(
+            !valid.contains(&demoted_hash),
+            "a demoted owner's token is suspended"
+        );
+        sqlx::query("DELETE FROM rmail.admin_api_tokens WHERE name='role test'")
+            .execute(&mut app_conn)
+            .await
+            .unwrap();
         let error = sqlx::query("SELECT rmail.admin_users_set_role('dom-admin','viewer')")
             .execute(&mut dovecot)
             .await
