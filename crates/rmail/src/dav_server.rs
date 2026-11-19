@@ -1358,9 +1358,7 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
             if !Usage::of(&dir, kind.extension()).admit(old, body.len()) {
                 return StatusCode::INSUFFICIENT_STORAGE.into_response();
             }
-            let temp = dir.join(format!(".{item}.tmp"));
-            if std::fs::write(&temp, body).is_err() || std::fs::rename(&temp, &path).is_err() {
-                let _ = std::fs::remove_file(&temp);
+            if write_atomic(&dir, item, body).is_err() {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
             let mut response = if current.is_some() {

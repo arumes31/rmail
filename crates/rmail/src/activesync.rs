@@ -61,6 +61,8 @@ const WBXML: &str = "application/vnd.ms-sync.wbxml";
 const MAX_REQUEST: usize = 60 * 1024 * 1024; // 50 MiB SendMail plus WBXML framing
 const MAX_WINDOW: usize = 200;
 const PING_CHECK: Duration = Duration::from_secs(20);
+/// Partnerships per user; each one is a state directory on disk.
+const MAX_DEVICES: usize = 50;
 
 pub struct ActiveSync {
     mail_root: PathBuf,
@@ -71,6 +73,8 @@ pub struct ActiveSync {
     stop: tokio::sync::watch::Receiver<bool>,
     /// CalDAV/CardDAV data, synced as the Contacts and Calendar folders.
     dav_root: Option<PathBuf>,
+    /// Trains rspamd on moves into and out of Junk, like IMAP and webmail.
+    learner: Option<crate::spam_learn::Learner>,
 }
 
 impl ActiveSync {
@@ -89,7 +93,13 @@ impl ActiveSync {
             submit: OnceLock::new(),
             stop,
             dav_root: None,
+            learner: None,
         }
+    }
+
+    pub fn with_learner(mut self, learner: Option<crate::spam_learn::Learner>) -> Self {
+        self.learner = learner;
+        self
     }
 
     /// Sync contacts and the default calendar from the DAV store.
@@ -334,7 +344,7 @@ async fn endpoint(
     let Some(device_dir) = state.device_dir(&address, &query.device_id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if device_dir.join("blocked").exists() {
+    if device_dir.join("blocked").exists() || !device_admitted(&device_dir) {
         return StatusCode::FORBIDDEN.into_response();
     }
     // Pending wipe or a policy the device has not accepted: provision first.
@@ -453,21 +463,35 @@ fn touch_device(dir: &Path, query: &EasQuery, user_agent: &str) {
     let _ = write_json(&path, &record);
 }
 
+/// Known devices always; a new one only while the user has fewer than
+/// [`MAX_DEVICES`] partnerships.
+fn device_admitted(device_dir: &Path) -> bool {
+    device_dir.is_dir()
+        || device_dir.parent().is_none_or(|user| {
+            std::fs::read_dir(user).map_or(true, |entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|e| e.path().is_dir())
+                    .take(MAX_DEVICES)
+                    .count()
+                    < MAX_DEVICES
+            })
+        })
+}
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Atomic write (temp file + rename).
+/// Atomic write (unique temp file, fsync, rename).
 fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temp = path.with_extension("tmp");
-    std::fs::write(
-        &temp,
-        serde_json::to_vec(value).map_err(std::io::Error::other)?,
-    )?;
-    std::fs::rename(temp, path)
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    std::fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    crate::dav_server::write_atomic(parent, name, &bytes)
 }
 
 /// Sync state of one folder: what the phone holds after `key`.
@@ -949,13 +973,23 @@ impl Session {
                 (None, _) => "1",       // invalid source
                 (_, None) => "2",       // invalid destination
                 _ if from == to => "4", // same folder
-                (Some(uid), Some(next)) => match mailbox.copy(from, &[uid], to, true) {
-                    Ok(moved) if moved.contains(&uid) => {
-                        response.push(Element::text("Move:DstMsgId", server_id(to, next)));
-                        "3"
+                (Some(uid), Some(next)) => {
+                    // Body read before the move, as webmail's move_and_learn does.
+                    let learn = self.state.learner.as_ref().and_then(|learner| {
+                        let spam = crate::spam_learn::learn_class(from, to)?;
+                        Some((learner, spam, load_message(&mailbox, from, uid)?.raw))
+                    });
+                    match mailbox.copy(from, &[uid], to, true) {
+                        Ok(moved) if moved.contains(&uid) => {
+                            if let Some((learner, spam, raw)) = learn {
+                                learner.offer(spam, &raw);
+                            }
+                            response.push(Element::text("Move:DstMsgId", server_id(to, next)));
+                            "3"
+                        }
+                        _ => "5",
                     }
-                    _ => "5",
-                },
+                }
             };
             response
                 .children
@@ -1852,9 +1886,13 @@ impl Session {
                             .filter(|t| usage.admit(None, t.len()));
                         let mut added = Element::new("AirSync:Add")
                             .with(Element::text("AirSync:ClientId", client_id));
-                        match text
-                            .map(|t| (std::fs::write(dir.join(format!("{uid}{extension}")), &t), t))
-                        {
+                        match text.map(|t| {
+                            let name = format!("{uid}{extension}");
+                            (
+                                crate::dav_server::write_atomic(&dir, &name, t.as_bytes()),
+                                t,
+                            )
+                        }) {
                             Some((Ok(()), text)) => {
                                 held.insert(uid.clone(), content_hash(&text));
                                 added.push(Element::text(
@@ -1881,7 +1919,12 @@ impl Session {
                             vcard_from(data, &stem)
                         };
                         if usage.admit(old_len(&stem), text.len())
-                            && std::fs::write(dir.join(format!("{stem}{extension}")), &text).is_ok()
+                            && crate::dav_server::write_atomic(
+                                &dir,
+                                &format!("{stem}{extension}"),
+                                text.as_bytes(),
+                            )
+                            .is_ok()
                         {
                             held.insert(stem, content_hash(&text));
                         } else {
@@ -2136,7 +2179,13 @@ impl Session {
                             .collect();
                         let old = std::fs::metadata(&path).ok().map(|m| m.len());
                         if crate::dav_server::Usage::of(dir, extension).admit(old, event.len()) {
-                            std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, event))
+                            std::fs::create_dir_all(dir).and_then(|()| {
+                                crate::dav_server::write_atomic(
+                                    dir,
+                                    &format!("{stem}{extension}"),
+                                    event.as_bytes(),
+                                )
+                            })
                         } else {
                             Err(std::io::Error::other("calendar full"))
                         }
@@ -3116,6 +3165,101 @@ mod tests {
         let bad = decoded(session.sync(Some(&sync_request("99", None)))).await;
         assert_eq!(collection(&bad).child_text("AirSync:Status"), Some("3"));
         assert!(session.changed_folders(&["INBOX".into()]).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_into_junk_trains_rspamd() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.ends_with(b"cheap pills\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"success\":true}")
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let (learner, worker) = crate::spam_learn::from_lookup(|key| match key {
+            "RSPAMD_HOST" => Some("127.0.0.1".into()),
+            "RSPAMD_CONTROLLER_PORT" => Some(port.clone()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        tokio::spawn(worker.run(stop.clone()));
+
+        let root = tempfile::tempdir().unwrap();
+        let mail_root = root.path().join("mail");
+        crate::maildir::Maildir::create(mail_root.join("example.test/ann/Maildir"))
+            .unwrap()
+            .deliver(
+                b"Subject: offer\r\n\r\ncheap pills\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        let state = Arc::new(
+            ActiveSync::new(
+                mail_root,
+                root.path().join("activesync"),
+                SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+                crate::submit::default_throttle(),
+                stop,
+            )
+            .with_learner(Some(learner)),
+        );
+        let session = Session {
+            state,
+            address: "ann@example.test".into(),
+            device_dir: root.path().join("activesync/ann@example.test/dev1"),
+        };
+        let mut mailbox = session.mailbox().unwrap();
+        mailbox.create_mailbox("Junk").unwrap();
+        let uid = mailbox.snapshot("INBOX").unwrap().unwrap().messages[0].uid;
+        let request = Element::new("Move:MoveItems").with(
+            Element::new("Move:Move")
+                .with(Element::text("Move:SrcMsgId", server_id("INBOX", uid)))
+                .with(Element::text("Move:SrcFldId", "INBOX"))
+                .with(Element::text("Move:DstFldId", "Junk")),
+        );
+        let moved = tokio::task::spawn_blocking(move || session.move_items(Some(&request)))
+            .await
+            .unwrap();
+        let moved = decoded(moved).await;
+        assert_eq!(
+            moved
+                .child("Move:Response")
+                .unwrap()
+                .child_text("Move:Status"),
+            Some("3")
+        );
+        let request = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("learned")
+            .unwrap();
+        assert!(request.starts_with("POST /learnspam "), "{request}");
+    }
+
+    #[test]
+    fn new_devices_beyond_the_cap_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("ann@example.test");
+        for n in 0..MAX_DEVICES {
+            std::fs::create_dir_all(user.join(format!("dev{n}"))).unwrap();
+        }
+        assert!(device_admitted(&user.join("dev0")), "known device");
+        assert!(!device_admitted(&user.join("new")), "over the cap");
+        std::fs::remove_dir(user.join("dev1")).unwrap();
+        assert!(device_admitted(&user.join("new")));
+        assert!(device_admitted(&root.path().join("bob@example.test/first")));
     }
 
     #[tokio::test]

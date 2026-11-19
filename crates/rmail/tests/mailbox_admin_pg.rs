@@ -847,14 +847,15 @@ x@unknown.test,X,correct horse battery,
         let rules = rules.clone();
         move || {
             (
-                rules.for_direction(true).len(),
-                rules.for_direction(false).len(),
+                rules.for_direction(true).map(|r| r.len()),
+                rules.for_direction(false).map(|r| r.len()),
             )
         }
     })
     .await
     .unwrap();
-    assert_eq!((inbound, outbound), (0, 1));
+    // Inbound: the two attachment rules migration 48 seeds.
+    assert_eq!((inbound, outbound), (Some(2), Some(1)));
     let (status, _) = call(
         &rules_router,
         "DELETE",

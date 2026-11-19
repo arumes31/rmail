@@ -843,7 +843,7 @@ impl SubmitSink {
         let mut message = message;
         if let Some(rules) = &self.services.rules {
             let outcome = crate::mail_rules::evaluate(
-                &rules.for_direction(false),
+                &rules.for_direction(false).unwrap_or_default(),
                 &crate::mail_rules::MessageFacts {
                     sender: self.sender.as_deref(),
                     recipients,

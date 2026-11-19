@@ -1196,8 +1196,15 @@ impl MxSink {
         let mut targets = self.targets(recipients);
         let mut ruled;
         if let Some(rules) = &self.rules {
+            // Never loaded (database down since start): defer, do not skip the policy.
+            let Some(rules) = rules.for_direction(true) else {
+                return DeliveryResult::Failed(Failure::temporary(
+                    "4.3.0",
+                    "Mail rules unavailable",
+                ));
+            };
             let outcome = crate::mail_rules::evaluate(
-                &rules.for_direction(true),
+                &rules,
                 &crate::mail_rules::MessageFacts {
                     sender: self.sender.as_deref(),
                     recipients,

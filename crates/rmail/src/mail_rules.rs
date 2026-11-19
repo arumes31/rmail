@@ -29,6 +29,8 @@ use crate::admin_auth::AdminAuthorizer;
 use crate::lmtp::Failure;
 
 const CACHE_TTL: Duration = Duration::from_secs(30);
+/// Wait before retrying a failed load.
+const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_RULES: i64 = 500;
 const MAX_ITEMS: usize = 20;
 const MAX_TEXT: usize = 500;
@@ -410,8 +412,11 @@ pub fn evaluate(rules: &[Rule], facts: &MessageFacts<'_>) -> Outcome {
 pub struct MailRules {
     pool: PgPool,
     runtime: tokio::runtime::Handle,
-    cache: Mutex<(Option<Instant>, Arc<Vec<Rule>>)>,
+    /// (refresh due at, rules; `None` until the first successful load).
+    cache: Mutex<(Option<Instant>, Option<Rules>)>,
 }
+
+type Rules = Arc<Vec<Rule>>;
 
 impl MailRules {
     /// Must be called inside the Tokio runtime that serves lookups.
@@ -419,14 +424,16 @@ impl MailRules {
         Arc::new(Self {
             pool,
             runtime: tokio::runtime::Handle::current(),
-            cache: Mutex::new((None, Arc::new(Vec::new()))),
+            cache: Mutex::new((None, None)),
         })
     }
 
     /// Enabled rules for one direction, in priority order (blocking).
-    pub fn for_direction(&self, inbound: bool) -> Vec<Rule> {
-        let all = self.all();
-        all.iter()
+    /// `None` while the rules have never been loaded (database down).
+    pub fn for_direction(&self, inbound: bool) -> Option<Vec<Rule>> {
+        let all = self.all()?;
+        let rules = all
+            .iter()
             .filter(|r| {
                 r.enabled
                     && match r.applies_to {
@@ -436,12 +443,13 @@ impl MailRules {
                     }
             })
             .cloned()
-            .collect()
+            .collect();
+        Some(rules)
     }
 
-    fn all(&self) -> Arc<Vec<Rule>> {
+    fn all(&self) -> Option<Rules> {
         if let Ok(cache) = self.cache.lock()
-            && cache.0.is_some_and(|at| at.elapsed() < CACHE_TTL)
+            && cache.0.is_some_and(|due| Instant::now() < due)
         {
             return cache.1.clone();
         }
@@ -452,9 +460,11 @@ impl MailRules {
             Ok(cache) => cache,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // On a database error keep the last good rules.
-        if let Ok(Ok(rules)) = loaded {
-            *cache = (Some(Instant::now()), Arc::new(rules));
+        match loaded {
+            Ok(Ok(rules)) => *cache = (Some(Instant::now() + CACHE_TTL), Some(Arc::new(rules))),
+            // Keep the last good rules and retry later, so a database outage
+            // does not stall every message for the load timeout.
+            _ => cache.0 = Some(Instant::now() + ERROR_BACKOFF),
         }
         cache.1.clone()
     }
@@ -765,5 +775,72 @@ mod tests {
         let broken: &[u8] = b"From: ok@fine.example\r\nContent-Type: multipart/mixed\r\n\r\n\
 Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
         assert!(evaluate(&rules, &facts(broken)).junk);
+    }
+
+    #[test]
+    fn seeded_attachment_rules_are_valid_and_match() {
+        let sql = include_str!("../migrations/0048_default_attachment_rules.sql");
+        let arrays: Vec<&str> = sql
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('\'')?.split_once("]'"))
+            .map(|(json, _)| json)
+            .collect();
+        let rules: Vec<Rule> = arrays
+            .chunks(2)
+            .map(|pair| Rule {
+                id: 0,
+                name: "seeded".into(),
+                priority: 10,
+                enabled: true,
+                applies_to: Direction::Inbound,
+                conditions: serde_json::from_str(&format!("{}]", pair[0])).unwrap(),
+                actions: serde_json::from_str(&format!("{}]", pair[1])).unwrap(),
+                stop: false,
+            })
+            .collect();
+        assert_eq!(rules.len(), 2);
+        rules.iter().for_each(|r| r.validate().unwrap());
+        let recipients = vec!["boss@example.test".to_owned()];
+        let attached = |name: &str| {
+            let message = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\nx\r\n--b--\r\n"
+            );
+            let outcome = evaluate(
+                &rules,
+                &MessageFacts {
+                    sender: None,
+                    recipients: &recipients,
+                    message: message.as_bytes(),
+                },
+            );
+            (outcome.quarantine, outcome.junk)
+        };
+        assert_eq!(attached("Invoice.EXE"), (true, false));
+        assert_eq!(attached("report.docm"), (true, false));
+        assert_eq!(attached("page.html"), (false, true));
+        assert_eq!(attached("report.pdf"), (false, false));
+    }
+
+    #[test]
+    fn a_failed_load_backs_off_and_reports_never_loaded() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rules = {
+            let _entered = runtime.enter();
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(200))
+                .connect_lazy("postgres://rmail@127.0.0.1:1/rmail")
+                .unwrap();
+            MailRules::new(pool)
+        };
+        assert!(rules.for_direction(true).is_none());
+        // The next call within the backoff does not touch the database.
+        let started = Instant::now();
+        assert!(rules.for_direction(true).is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        let due = rules.cache.lock().unwrap().0.unwrap();
+        assert!(due <= Instant::now() + ERROR_BACKOFF);
     }
 }

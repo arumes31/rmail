@@ -333,6 +333,20 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0046_admin_tokens_follow_owner_role.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            47,
+            "default sending limits".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0047_default_sending_limits.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            48,
+            "default attachment rules".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0048_default_attachment_rules.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
@@ -381,6 +395,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=46).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=48).collect::<Vec<_>>());
     }
 }

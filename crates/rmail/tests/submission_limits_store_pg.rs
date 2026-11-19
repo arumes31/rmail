@@ -208,6 +208,51 @@ async fn submission_limits_store_postgres_contract() {
         .execute(&mut owner)
         .await
         .expect("owner statement timeout");
+    // Migration 47 seeds an enabled profile whose `*` rules the service's
+    // box/domain lookups (same queries as check_scope) select for anyone.
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT enabled FROM rmail.smtp_submission_limits_settings WHERE singleton",
+    )
+    .fetch_one(&mut owner)
+    .await
+    .expect("seeded profile");
+    assert!(enabled);
+    let (selector, limit, block, admin): (String, Option<i64>, bool, bool) = sqlx::query_as(
+        "SELECT identifier,day_limit,block,notify_admin
+         FROM rmail.smtp_submission_box_limits_settings
+         WHERE identifier=$1 OR identifier=$2 OR identifier='*'
+         ORDER BY CASE WHEN identifier=$1 THEN 0 WHEN identifier=$2 THEN 1 ELSE 2 END LIMIT 1",
+    )
+    .bind("anyone@example.test")
+    .bind("*@example.test")
+    .fetch_one(&mut owner)
+    .await
+    .expect("seeded box rule");
+    assert_eq!(
+        (selector.as_str(), limit, block, admin),
+        ("*", Some(500), true, true)
+    );
+    let (selector, limit): (String, Option<i64>) = sqlx::query_as(
+        "SELECT identifier,day_limit FROM rmail.smtp_submission_domain_limits_settings
+         WHERE identifier=$1 OR identifier='*'
+         ORDER BY CASE WHEN identifier=$1 THEN 0 ELSE 1 END LIMIT 1",
+    )
+    .bind("example.test")
+    .fetch_one(&mut owner)
+    .await
+    .expect("seeded domain rule");
+    assert_eq!((selector.as_str(), limit), ("*", Some(2000)));
+    // This contract starts from no profile, not the seeded defaults.
+    for sql in [
+        "DELETE FROM rmail.smtp_submission_box_limits",
+        "DELETE FROM rmail.smtp_submission_domain_limits",
+        "DELETE FROM rmail.smtp_submission_limits_profile",
+    ] {
+        sqlx::query(sql)
+            .execute(&mut owner)
+            .await
+            .expect("drop seeded limits");
+    }
     let mut bootstrap = connect("RMAIL_TEST_BOOTSTRAP_URL").await;
     let mut app = connect("RMAIL_TEST_APP_URL").await;
 
