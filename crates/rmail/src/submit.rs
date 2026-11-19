@@ -432,18 +432,7 @@ impl SubmitSink {
         {
             return;
         }
-        let Some((user, domain)) = account.address.split_once('@') else {
-            return;
-        };
-        let home = crate::user_mailbox::user_maildir_path(
-            root,
-            &crate::imap::AuthenticatedUser {
-                username: user.to_owned(),
-                domain: Some(domain.to_owned()),
-            },
-        );
-        let filed = home.map(|home| crate::webmail::file_copy(&home, "Sent", message, &['S']));
-        if !matches!(filed, Ok(Ok(()))) {
+        if crate::webmail::file_copy(root, &account.address, "Sent", message, &['S']).is_err() {
             eprintln!(
                 "submission: could not file the Sent copy for {}",
                 account.address

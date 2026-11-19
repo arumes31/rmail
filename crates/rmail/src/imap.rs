@@ -210,6 +210,8 @@ pub enum MailboxError {
     NotFound,
     ReadOnly,
     Limit,
+    /// The user's or domain's storage quota would be exceeded (RFC 9208).
+    OverQuota,
     Unavailable,
 }
 
@@ -220,6 +222,7 @@ impl fmt::Display for MailboxError {
             Self::Exists => f.write_str("mailbox already exists"),
             Self::ReadOnly => f.write_str("mailbox is read-only"),
             Self::Limit => f.write_str("mailbox limit exceeded"),
+            Self::OverQuota => f.write_str("quota exceeded"),
             Self::Unavailable => f.write_str("mailbox is unavailable"),
         }
     }
@@ -4369,6 +4372,7 @@ fn mailbox_error_text(error: MailboxError) -> &'static str {
         MailboxError::Exists => "[ALREADYEXISTS] Mailbox already exists",
         MailboxError::ReadOnly => "[READ-ONLY] Mailbox is read-only",
         MailboxError::Limit => "[LIMIT] Mailbox limit exceeded",
+        MailboxError::OverQuota => "[OVERQUOTA] Quota exceeded",
         MailboxError::Unavailable => "[UNAVAILABLE] Mailbox is temporarily unavailable",
     }
 }

@@ -25,6 +25,8 @@ pub struct UserMailbox {
     mail_root: Option<PathBuf>,
     limits: MaildirMailboxLimits,
     active: Option<MaildirMailbox>,
+    /// Login address and Maildir root the operator quota is charged to.
+    owner: Option<(String, PathBuf)>,
     overrides: HomeOverrides,
     allowed_home_roots: Vec<PathBuf>,
 }
@@ -44,6 +46,7 @@ impl UserMailbox {
             mail_root: Some(mail_root.clone()),
             limits,
             active: None,
+            owner: None,
             overrides: HomeOverrides::new(),
             allowed_home_roots: vec![mail_root],
         })
@@ -55,6 +58,7 @@ impl UserMailbox {
             mail_root: None,
             limits: MaildirMailboxLimits::default(),
             active: None,
+            owner: None,
             overrides: HomeOverrides::new(),
             allowed_home_roots: Vec::new(),
         }
@@ -93,6 +97,16 @@ impl UserMailbox {
         )
         .map_err(|_| MailboxError::Unavailable)
     }
+
+    /// Operator quota check for user writes (APPEND, COPY).
+    fn reserve(&self, bytes: u64) -> Result<(), MailboxError> {
+        match (&self.mail_root, &self.owner) {
+            (Some(root), Some((address, maildir))) => {
+                crate::maildir_sink::reserve_store_quota(root, address, maildir, bytes)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Validate a verified identity and return the legacy Maildir path below `root`.
@@ -122,6 +136,10 @@ impl Mailbox for UserMailbox {
         crate::maildir::Maildir::create(&path).map_err(|_| MailboxError::Unavailable)?;
         let maildir = MaildirMailbox::open(&path, self.limits)?;
         self.active = Some(maildir);
+        self.owner = user
+            .domain
+            .as_deref()
+            .map(|domain| (format!("{}@{domain}", user.username), path));
         Ok(())
     }
 
@@ -242,6 +260,19 @@ impl Mailbox for UserMailbox {
         to: &str,
         remove: bool,
     ) -> Result<Vec<u32>, MailboxError> {
+        // A move stays in the same Maildir and adds nothing to the usage.
+        if !remove && let Some(maildir) = &self.active {
+            let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
+            let bytes = maildir.snapshot(from)?.map_or(0, |snapshot| {
+                snapshot
+                    .messages
+                    .iter()
+                    .filter(|message| wanted.contains(&message.uid))
+                    .map(|message| message.size)
+                    .sum()
+            });
+            self.reserve(bytes)?;
+        }
         match &mut self.active {
             Some(maildir) => maildir.copy(from, uids, to, remove),
             None => Err(MailboxError::NotFound),
@@ -254,6 +285,7 @@ impl Mailbox for UserMailbox {
         message: &[u8],
         flags: &[String],
     ) -> Result<u32, MailboxError> {
+        self.reserve(message.len() as u64)?;
         match &mut self.active {
             Some(maildir) => maildir.append(mailbox, message, flags),
             None => Err(MailboxError::NotFound),
@@ -434,5 +466,44 @@ mod tests {
             Err(MailboxError::Unavailable)
         );
         assert!(!rejected.is_active());
+    }
+
+    #[test]
+    fn append_and_copy_respect_the_operator_quota() {
+        let message = [b'x'; 400];
+        for config in [
+            crate::quota_report::QuotaConfig {
+                users: vec![("alice@example.test".into(), 700)],
+                ..Default::default()
+            },
+            crate::quota_report::QuotaConfig {
+                domains: vec![("example.test".into(), 700)],
+                ..Default::default()
+            },
+        ] {
+            let directory = root();
+            let mail_root = directory.path().join("mail");
+            crate::maildir_sink::install_store_quota(&mail_root, std::sync::Arc::new(config));
+            let mut mailbox =
+                UserMailbox::new(&mail_root, MaildirMailboxLimits::default()).unwrap();
+            mailbox
+                .activate(&user(Some("example.test"), "alice"))
+                .unwrap();
+            let uid = mailbox.append("INBOX", &message, &[]).unwrap();
+            assert_eq!(
+                mailbox.append("INBOX", &message, &[]),
+                Err(MailboxError::OverQuota)
+            );
+            assert_eq!(
+                mailbox.copy("INBOX", &[uid], "INBOX", false),
+                Err(MailboxError::OverQuota)
+            );
+            // A move adds nothing to the usage.
+            mailbox.create_mailbox("Archive").unwrap();
+            assert_eq!(
+                mailbox.copy("INBOX", &[uid], "Archive", true).unwrap(),
+                vec![uid]
+            );
+        }
     }
 }

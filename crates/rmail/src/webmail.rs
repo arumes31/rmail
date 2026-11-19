@@ -194,6 +194,10 @@ fn mailbox_error(error: MailboxError) -> Response {
         MailboxError::Exists => reply(StatusCode::CONFLICT, "a folder with that name exists"),
         MailboxError::ReadOnly => reply(StatusCode::FORBIDDEN, "folder is read-only"),
         MailboxError::Limit => reply(StatusCode::PAYLOAD_TOO_LARGE, "folder or message too large"),
+        MailboxError::OverQuota => reply(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "mailbox is full (quota exceeded)",
+        ),
         MailboxError::Unavailable => reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"),
     }
 }
@@ -1416,13 +1420,30 @@ Content-Disposition: attachment; filename=\"{0}\"\r\nContent-Transfer-Encoding: 
     Ok((message, recipients))
 }
 
-/// Store a copy in `folder` (created if missing) with `flags` letters.
+/// Store a copy in `address`'s `folder` (created if missing) with `flags`
+/// letters, within the operator quota.
 pub(crate) fn file_copy(
-    mailbox_root: &std::path::Path,
+    mail_root: &std::path::Path,
+    address: &str,
     folder: &str,
     message: &[u8],
     flags: &[char],
 ) -> Result<(), MailboxError> {
+    let (user, domain) = address.split_once('@').ok_or(MailboxError::Unavailable)?;
+    let mailbox_root = crate::user_mailbox::user_maildir_path(
+        mail_root,
+        &AuthenticatedUser {
+            username: user.to_owned(),
+            domain: Some(domain.to_owned()),
+        },
+    )
+    .map_err(|_| MailboxError::Unavailable)?;
+    crate::maildir_sink::reserve_store_quota(
+        mail_root,
+        address,
+        &mailbox_root,
+        message.len() as u64,
+    )?;
     let path = mailbox_root.join(format!(".{folder}"));
     let maildir = if path.is_dir() {
         crate::maildir::Maildir::open(&path)
@@ -1438,20 +1459,6 @@ pub(crate) fn file_copy(
         .set_flags(&entry, flags, limits)
         .map_err(|_| MailboxError::Unavailable)?;
     Ok(())
-}
-
-impl WebmailState {
-    fn maildir_root(&self, address: &str) -> Option<PathBuf> {
-        let (user, domain) = address.split_once('@')?;
-        crate::user_mailbox::user_maildir_path(
-            &self.mail_root,
-            &AuthenticatedUser {
-                username: user.to_owned(),
-                domain: Some(domain.to_owned()),
-            },
-        )
-        .ok()
-    }
 }
 
 fn now_secs() -> u64 {
@@ -1507,7 +1514,7 @@ async fn send(
         },
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
-    let root = state.maildir_root(&address);
+    let mail_root = state.mail_root.clone();
     blocking(move || {
         services
             .submit_as(runtime, grant, &sender, &recipients, &message)
@@ -1520,9 +1527,7 @@ async fn send(
                 reply(status, &failure.text)
             })?;
         // The mail is queued; a failed Sent copy must not report failure.
-        if let Some(root) = root
-            && file_copy(&root, "Sent", &message, &['S']).is_err()
-        {
+        if file_copy(&mail_root, &address, "Sent", &message, &['S']).is_err() {
             eprintln!("webmail: could not file the Sent copy");
         }
         Ok(Json(json!({ "sent": true })).into_response())
@@ -1545,11 +1550,9 @@ async fn draft(
         Ok(built) => built,
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
-    let Some(root) = state.maildir_root(&address) else {
-        return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable");
-    };
+    let mail_root = state.mail_root.clone();
     blocking(move || {
-        file_copy(&root, "Drafts", &message, &['D', 'S']).map_err(mailbox_error)?;
+        file_copy(&mail_root, &address, "Drafts", &message, &['D', 'S']).map_err(mailbox_error)?;
         Ok(Json(json!({ "saved": true })).into_response())
     })
     .await
@@ -2266,6 +2269,26 @@ async fn answer_invite(
 mod tests {
     use super::*;
     use crate::maildir::{Maildir, MaildirLimits};
+
+    #[test]
+    fn sent_and_draft_copies_respect_the_operator_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let mail_root = dir.path().join("mail");
+        std::fs::create_dir(&mail_root).unwrap();
+        let config = crate::quota_report::QuotaConfig {
+            users: vec![("ann@example.test".into(), 700)],
+            ..Default::default()
+        };
+        crate::maildir_sink::install_store_quota(&mail_root, Arc::new(config));
+        let message = [b'x'; 400];
+        file_copy(&mail_root, "ann@example.test", "Drafts", &message, &['D']).unwrap();
+        assert_eq!(
+            file_copy(&mail_root, "ann@example.test", "Sent", &message, &['S']),
+            Err(MailboxError::OverQuota)
+        );
+        // Another mailbox is not affected.
+        file_copy(&mail_root, "bob@example.test", "Sent", &message, &['S']).unwrap();
+    }
 
     #[test]
     fn pgp_keys_autocrypt_and_security_detection() {
