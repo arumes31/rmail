@@ -1001,8 +1001,17 @@ pub fn import(
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let (imported, skipped) =
-            rmail::quarantine_store::import_legacy(&legacy_quarantine, quarantine_dir, now)?;
+        // The server's authserv-id: held mail is stamped as MX mail.
+        let authserv = std::env::var("MAIL_HOSTNAME")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let (imported, skipped) = rmail::quarantine_store::import_legacy(
+            &legacy_quarantine,
+            quarantine_dir,
+            &authserv,
+            now,
+        )?;
         summary.quarantined += imported;
         summary.skipped += skipped;
     }

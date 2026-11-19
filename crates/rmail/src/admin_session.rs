@@ -943,6 +943,19 @@ async fn totp_enable(
         let uri = crate::totp::otpauth_uri("Rmail", &username, &secret);
         return Json(json!({ "secret": secret, "uri": uri })).into_response();
     };
+    // Replacing an enrolled factor must cost the current one: turn it off
+    // first, which needs a code from the stored secret.
+    match state.lookup.totp(&username).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "two-factor sign-in is already on; turn it off first" })),
+            )
+                .into_response();
+        }
+        Err(()) => return error_response(SessionError::Verifier),
+    }
     let password = request.password.map(zeroize::Zeroizing::new);
     if let Err(error) =
         confirm_password(&state, &username, password.as_ref().map(|p| p.as_bytes())).await
@@ -1782,6 +1795,34 @@ mod tests {
         assert_eq!(Role::from_stored("viewer"), Role::Viewer);
         assert_eq!(Role::from_stored("superuser"), Role::Viewer);
         assert_eq!(Role::from_stored("admin"), Role::Admin);
+    }
+
+    #[tokio::test]
+    async fn totp_enable_refuses_to_replace_an_enrolled_secret() {
+        let (store, lookup) = store(SessionLimits::default());
+        let (token, _, _) = store
+            .login(lookup.as_ref(), ADMIN, PASSWORD, unix_ms(), None)
+            .await
+            .unwrap();
+        const ENROLLED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        *lookup.totp.lock().unwrap() = Some(ENROLLED.into());
+        let new_secret = crate::totp::generate_secret().unwrap();
+        let body = json!({ "secret": new_secret, "code": "000000",
+            "password": "correct horse battery" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/admin/session/totp")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = Arc::new(SessionWebState::new(store, lookup.clone()))
+            .router()
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(lookup.totp.lock().unwrap().as_deref(), Some(ENROLLED));
     }
 
     #[tokio::test]

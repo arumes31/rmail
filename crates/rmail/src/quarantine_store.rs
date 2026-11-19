@@ -235,9 +235,19 @@ impl QuarantineStore {
 /// `rmail_root`. The hold time is the file's modification time, so the
 /// 30-day retention continues; entries already past it are skipped. Imported
 /// ids are listed in `<rmail_root>/legacy-imported`, so a rerun skips them even
-/// after they were released or deleted.
+/// after they were released or deleted. Each message gets our
+/// `Authentication-Results: <authserv_id>; none` (forged ones dropped), as
+/// MX mail does, so a release is never taken for submitted mail.
 /// Returns (imported, skipped).
-pub fn import_legacy(legacy: &Path, rmail_root: &Path, now: u64) -> Result<(usize, usize), String> {
+pub fn import_legacy(
+    legacy: &Path,
+    rmail_root: &Path,
+    authserv_id: &str,
+    now: u64,
+) -> Result<(usize, usize), String> {
+    if authserv_id.is_empty() {
+        return Err("MAIL_HOSTNAME is needed to import the quarantine".into());
+    }
     #[derive(Deserialize)]
     struct Meta {
         from: Option<String>,
@@ -321,7 +331,14 @@ pub fn import_legacy(legacy: &Path, rmail_root: &Path, now: u64) -> Result<(usiz
                             .filter(|s| !s.is_empty())
                             .unwrap_or("<>"),
                         recipients,
-                        crlf(&message),
+                        [
+                            format!("Authentication-Results: {authserv_id}; none\r\n").as_bytes(),
+                            &crate::mx::strip_own_authentication_results(
+                                &crlf(&message),
+                                authserv_id,
+                            ),
+                        ]
+                        .concat(),
                         held_at,
                         policy,
                     )
@@ -647,7 +664,7 @@ mod tests {
         std::fs::create_dir_all(legacy.path().join("tmp")).unwrap();
         std::fs::write(
             day.join("35AA-C836.1"),
-            "Subject: =?UTF-8?Q?Cheap_pills?=\nX-Spam-Score: 12.1\n\nbody\n",
+            "Authentication-Results:\n mx.example.com; dmarc=pass\nSubject: =?UTF-8?Q?Cheap_pills?=\nX-Spam-Score: 12.1\n\nbody\n",
         )
         .unwrap();
         std::fs::write(
@@ -664,11 +681,15 @@ mod tests {
             .unwrap()
             .as_secs();
         let now = held_at + 60;
+        assert!(import_legacy(legacy.path(), rmail.path(), "", now).is_err());
         assert_eq!(
-            import_legacy(legacy.path(), rmail.path(), now).unwrap(),
+            import_legacy(legacy.path(), rmail.path(), "mx.example.com", now).unwrap(),
             (1, 1)
         );
         let store = QuarantineStore::open(rmail.path(), Arc::new(Queue::default())).unwrap();
+        // Stamped as MX mail, the planted verdict gone: never taken for submission.
+        let raw = store.message("legacy-35aa-c836.1").unwrap().message;
+        assert!(raw.starts_with(b"Authentication-Results: mx.example.com; none\r\nSubject:"));
         let held = store.list(Some("ann@example.com")).unwrap();
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].id, "legacy-35aa-c836.1");
@@ -679,7 +700,7 @@ mod tests {
         // A rerun imports nothing new, even after a release removed the entry.
         store.release("legacy-35aa-c836.1", None).unwrap();
         assert_eq!(
-            import_legacy(legacy.path(), rmail.path(), now).unwrap(),
+            import_legacy(legacy.path(), rmail.path(), "mx.example.com", now).unwrap(),
             (0, 2)
         );
         assert!(store.list(None).unwrap().is_empty());
@@ -687,7 +708,7 @@ mod tests {
         let later = tempfile::tempdir().unwrap();
         let expired = held_at + RETENTION_SECS;
         assert_eq!(
-            import_legacy(legacy.path(), later.path(), expired).unwrap(),
+            import_legacy(legacy.path(), later.path(), "mx.example.com", expired).unwrap(),
             (0, 2)
         );
     }

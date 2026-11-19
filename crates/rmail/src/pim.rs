@@ -92,6 +92,10 @@ impl PimState {
                 axum::routing::put(complete_task).delete(delete_task),
             )
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+            .route_layer(axum::middleware::from_fn_with_state(
+                self.users.clone(),
+                crate::user_quarantine::require_session,
+            ))
             .with_state(self)
     }
 
@@ -2025,6 +2029,48 @@ async fn export_contacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn anonymous_request_is_refused_before_the_body_is_read() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(
+            crate::alias_forward::QueueForwarder::new(
+                crate::queue_spool::QueueSpool::create(dir.path().join("queue")).unwrap(),
+                crate::queue_spool::QueuePolicy::default(),
+            )
+            .unwrap(),
+        );
+        let users = Arc::new(UserQuarantineState::new(
+            Arc::new(
+                crate::quarantine_store::QuarantineStore::open(&dir.path().join("q"), queue)
+                    .unwrap(),
+            ),
+            crate::smtp_auth::SmtpAuthenticator::new(
+                "postgres://u:p@127.0.0.1:1/x",
+                crate::smtp_auth::SmtpAuthPolicy::default(),
+            )
+            .unwrap(),
+            crate::submit::default_throttle(),
+        ));
+        let router = Arc::new(PimState::new(users, dir.path().join("dav"))).router();
+        // A body that never arrives: reading it would hang the request.
+        let body = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/user/contacts/import")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(5), router.oneshot(request))
+                .await
+                .expect("refused without reading the body")
+                .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
 
     #[test]
     fn tasks_round_trip() {
