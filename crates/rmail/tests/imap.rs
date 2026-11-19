@@ -1357,3 +1357,52 @@ fn create_rename_subscribe_and_delete_mailboxes() {
         "{response}"
     );
 }
+
+#[test]
+fn pipelined_fetches_pause_at_the_response_budget_and_resume_in_order() {
+    let mut session = session_with(ImapLimits {
+        max_response_bytes: 1024,
+        ..ImapLimits::default()
+    });
+    login(&mut session);
+    select_inbox(&mut session);
+    let input: String = (0..10)
+        .map(|i| format!("p{i} FETCH 1 RFC822\r\n"))
+        .collect();
+    let first = reply(&mut session, &input);
+    assert!(first.len() < 1024 + 512, "{}", first.len());
+    assert!(first.contains("p0 OK"), "{first}");
+    assert!(!first.contains("p9 OK"), "{first}");
+    let mut all = first;
+    while session.take_output_paused() {
+        let more = reply(&mut session, "");
+        assert!(more.len() < 1024 + 512, "{}", more.len());
+        all.push_str(&more);
+    }
+    let positions: Vec<usize> = (0..10)
+        .map(|i| {
+            all.find(&format!("p{i} OK"))
+                .expect("every command answered")
+        })
+        .collect();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]), "{all}");
+}
+
+#[test]
+fn search_strings_longer_than_one_kib_are_rejected() {
+    let mut session = session();
+    login(&mut session);
+    select_inbox(&mut session);
+    let long = "a".repeat(1025);
+    let response = reply(
+        &mut session,
+        &format!("x1 SEARCH BODY {{1025+}}\r\n{long}\r\n"),
+    );
+    assert!(response.contains("x1 BAD"), "{response}");
+    let ok = "a".repeat(1024);
+    let response = reply(
+        &mut session,
+        &format!("x2 SEARCH TEXT {{1024+}}\r\n{ok}\r\n"),
+    );
+    assert!(response.contains("x2 OK"), "{response}");
+}

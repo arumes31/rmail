@@ -128,6 +128,9 @@ impl ImapLimits {
     }
 }
 
+/// Longest SEARCH text operand (HEADER/FROM/.../BODY/TEXT).
+const MAX_SEARCH_STRING_BYTES: usize = 1024;
+
 /// Extensions offered after sign-in.
 const AUTHENTICATED_CAPABILITIES: &str =
     "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE CHILDREN";
@@ -1767,6 +1770,15 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// SEARCH text operand, capped so a literal cannot become a huge needle.
+    fn search_string(&mut self) -> Result<Vec<u8>, ParseError> {
+        let value = self.astring()?;
+        if value.len() > MAX_SEARCH_STRING_BYTES {
+            return Err(ParseError::invalid("Search string too long"));
+        }
+        Ok(value)
+    }
+
     fn mailbox_name(&mut self) -> Result<String, ParseError> {
         let value = self.astring()?;
         let name = String::from_utf8(value)
@@ -1976,7 +1988,7 @@ impl<'a> Cursor<'a> {
                     "HEADER" => {
                         let field = self.atom()?.to_owned();
                         validate_header_field(&field)?;
-                        let needle = self.astring()?;
+                        let needle = self.search_string()?;
                         Ok(SearchKey::Header {
                             field: field.to_ascii_uppercase(),
                             needle,
@@ -1984,10 +1996,10 @@ impl<'a> Cursor<'a> {
                     }
                     "FROM" | "TO" | "CC" | "BCC" | "SUBJECT" => Ok(SearchKey::Header {
                         field: upper,
-                        needle: self.astring()?,
+                        needle: self.search_string()?,
                     }),
                     "BODY" | "TEXT" => Ok(SearchKey::Body {
-                        needle: self.astring()?,
+                        needle: self.search_string()?,
                         whole: upper == "TEXT",
                     }),
                     "BEFORE" | "ON" | "SINCE" | "SENTBEFORE" | "SENTON" | "SENTSINCE" => {
@@ -2425,16 +2437,39 @@ fn header_value<'a>(header: &'a [u8], field: &str) -> Option<&'a [u8]> {
     None
 }
 
+/// ASCII case-insensitive substring test in O(haystack + needle) (KMP), so a
+/// crafted needle cannot force a quadratic scan of a large message.
 fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if needle.len() > haystack.len() {
-        return false;
+    let lower = |b: &u8| b.to_ascii_lowercase();
+    let needle: Vec<u8> = needle.iter().map(lower).collect();
+    // fail[i]: length of the longest proper border of needle[..=i].
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = fail[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        fail[i] = k;
     }
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    let mut k = 0;
+    for byte in haystack.iter().map(lower) {
+        while k > 0 && byte != needle[k] {
+            k = fail[k - 1];
+        }
+        if byte == needle[k] {
+            k += 1;
+            if k == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -2473,6 +2508,9 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     deferred_login: Option<DeferredLogin>,
     /// A deferred login awaits its passdb result; later input stays buffered.
     auth_in_flight: bool,
+    /// receive() stopped decoding pipelined commands at the response budget;
+    /// the listener writes what it has and calls receive(&[]) to resume.
+    output_paused: bool,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     learner: Option<crate::spam_learn::Learner>,
 }
@@ -2534,6 +2572,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             defer_auth: false,
             deferred_login: None,
             auth_in_flight: false,
+            output_paused: false,
             stats: None,
             learner: None,
         })
@@ -2597,6 +2636,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         self.secure = true;
         self.starttls_available = false;
         self.starttls_pending = false;
+    }
+
+    /// True once when receive() paused at the response budget with pipelined
+    /// input left; call receive(&[]) after writing to continue.
+    pub fn take_output_paused(&mut self) -> bool {
+        std::mem::take(&mut self.output_paused)
     }
 
     /// Take the login that is waiting for an asynchronous passdb decision.
@@ -2733,8 +2778,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             bytes = &bytes[end + 1..];
         }
         self.decoder.push(bytes);
+        let (mut used, mut counted) = (0usize, 0usize);
         loop {
             if self.auth_in_flight {
+                break;
+            }
+            // Pipelined commands must not pile up more than one command's
+            // response budget in memory before the listener writes it out.
+            used += responses[counted..].iter().map(Vec::len).sum::<usize>();
+            counted = responses.len();
+            if used >= self.limits.max_response_bytes {
+                self.output_paused = true;
                 break;
             }
             let limits = self.limits;
@@ -4725,7 +4779,25 @@ where
                 .map_err(|_| "imap write failed")?;
         }
         // Resumed pipelined input can surface the next deferred login.
-        while let Some(login) = session.take_deferred_login() {
+        loop {
+            while session.take_output_paused() {
+                let (returned, responses) = tokio::task::spawn_blocking(move || {
+                    let responses = session.receive(&[]);
+                    (session, responses)
+                })
+                .await
+                .map_err(|_| "imap session worker failed")?;
+                session = returned;
+                for resp in responses {
+                    stream
+                        .write_all(&resp)
+                        .await
+                        .map_err(|_| "imap write failed")?;
+                }
+            }
+            let Some(login) = session.take_deferred_login() else {
+                break;
+            };
             let username = login.username().to_owned();
             let secure = session.is_secure();
             let result = match passdb {
@@ -4812,6 +4884,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contains_ci_is_case_insensitive_and_handles_partial_matches() {
+        assert!(contains_ci(b"xxAAAB", b"aab"));
+        assert!(contains_ci(b"abcABD", b"abd"));
+        assert!(contains_ci(b"anything", b""));
+        assert!(!contains_ci(b"aaaa", b"aab"));
+        assert!(!contains_ci(b"ab", b"abc"));
+        assert!(contains_ci(b"abababca", b"ABABCA"));
+    }
 
     #[test]
     fn search_day_rejects_days_beyond_the_month() {
