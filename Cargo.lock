@@ -2263,6 +2263,7 @@ dependencies = [
  "jiff",
  "libc",
  "md-5",
+ "memchr",
  "rcgen",
  "ring",
  "rmail-config",

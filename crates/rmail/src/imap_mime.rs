@@ -98,37 +98,28 @@ fn parse_entity<'a>(
 
 /// Raw bodies between `--boundary` lines (preamble and epilogue dropped).
 fn multipart_bodies<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
-    let delimiter = format!("--{boundary}");
     let mut parts = Vec::new();
     let mut start: Option<usize> = None;
-    let mut offset = 0;
-    for line in body.split_inclusive(|b| *b == b'\n') {
-        let text = line.strip_suffix(b"\n").unwrap_or(line);
-        let text = text.strip_suffix(b"\r").unwrap_or(text);
-        let trimmed = trim_end_spaces(text);
-        let is_close = trimmed == format!("{delimiter}--").as_bytes();
-        if trimmed == delimiter.as_bytes() || is_close {
-            if let Some(begin) = start {
-                // The line break before the delimiter belongs to it.
-                let mut end = offset;
-                if end > begin && body[end - 1] == b'\n' {
+    for (offset, next, is_close) in delimiter_lines(body, boundary) {
+        if let Some(begin) = start {
+            // The line break before the delimiter belongs to it.
+            let mut end = offset;
+            if end > begin && body[end - 1] == b'\n' {
+                end -= 1;
+                if end > begin && body[end - 1] == b'\r' {
                     end -= 1;
-                    if end > begin && body[end - 1] == b'\r' {
-                        end -= 1;
-                    }
-                }
-                parts.push(&body[begin..end.max(begin)]);
-                // parse_entity never uses more than MAX_PARTS: stop enumerating.
-                if parts.len() >= MAX_PARTS {
-                    return parts;
                 }
             }
-            if is_close {
+            parts.push(&body[begin..end.max(begin)]);
+            // parse_entity never uses more than MAX_PARTS: stop enumerating.
+            if parts.len() >= MAX_PARTS {
                 return parts;
             }
-            start = Some(offset + line.len());
         }
-        offset += line.len();
+        if is_close {
+            return parts;
+        }
+        start = Some(next);
     }
     // Missing close delimiter: keep the last part.
     if let Some(begin) = start
@@ -137,6 +128,40 @@ fn multipart_bodies<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
         parts.push(&body[begin..]);
     }
     parts
+}
+
+/// `(line start, next line start, is close)` of each `--boundary` line.
+/// A byte search finds the candidates, so ordinary lines cost no per-line
+/// work and nested levels stay linear in the body size.
+fn delimiter_lines<'b>(
+    body: &'b [u8],
+    boundary: &str,
+) -> impl Iterator<Item = (usize, usize, bool)> + 'b {
+    let needle = format!("\n--{boundary}").into_bytes();
+    let finder = memchr::memmem::Finder::new(&needle).into_owned();
+    let delimiter_len = needle.len() - 1;
+    let mut at = 0;
+    let mut first = true;
+    std::iter::from_fn(move || {
+        loop {
+            let line = if std::mem::take(&mut first) && body.starts_with(&needle[1..]) {
+                0
+            } else {
+                at + finder.find(body.get(at..)?)? + 1
+            };
+            let after = line + delimiter_len;
+            let next = memchr::memchr(b'\n', &body[after..]).map_or(body.len(), |p| after + p + 1);
+            // The next delimiter's leading `\n` ends this line.
+            at = next - 1;
+            let tail = &body[after..next];
+            let tail = tail.strip_suffix(b"\n").unwrap_or(tail);
+            let tail = tail.strip_suffix(b"\r").unwrap_or(tail);
+            let tail = trim_end_spaces(tail);
+            if tail.is_empty() || tail == b"--" {
+                return Some((line, next, tail == b"--"));
+            }
+        }
+    })
 }
 
 fn trim_end_spaces(text: &[u8]) -> &[u8] {
@@ -456,6 +481,35 @@ mod tests {
     fn delimiter_floods_stop_at_the_part_budget() {
         let body = b"--x\r\n".repeat(10_000);
         assert_eq!(multipart_bodies(&body, "x").len(), MAX_PARTS);
+    }
+
+    #[test]
+    fn only_delimiter_lines_are_candidates() {
+        // Ordinary and look-alike lines are skipped by the byte search; only
+        // real delimiter lines come out, CRLF or LF, close marked.
+        let body = b"--b\r\na\n--bx\n --b\n--b \t\r\n\n\n--b--\r\n";
+        let lines: Vec<_> = delimiter_lines(body, "b").collect();
+        assert_eq!(lines, [(0, 5, false), (17, 24, false), (26, 33, true)]);
+        // 16 nested levels over many bare lines: every level is found.
+        let mut message = b"Content-Type: multipart/mixed; boundary=b0\r\n\r\n".to_vec();
+        for level in 0..15 {
+            message.extend_from_slice(
+                format!(
+                    "--b{level}\r\nContent-Type: multipart/mixed; boundary=b{}\r\n\r\n",
+                    level + 1
+                )
+                .as_bytes(),
+            );
+        }
+        message.extend_from_slice(b"--b15\r\nContent-Type: text/plain\r\n\r\nx\r\n");
+        message.extend(std::iter::repeat_n(b'\n', 1 << 20));
+        let mut node = &parse(&message);
+        let mut depth = 0;
+        while let Some(child) = node.children.first() {
+            depth += 1;
+            node = child;
+        }
+        assert_eq!(depth, 16);
     }
 
     #[test]

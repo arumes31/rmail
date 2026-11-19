@@ -66,6 +66,8 @@ pub fn header<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str>
 /// A header parameter (`name=value`, quoted, or RFC 2231 `name*=charset''pct`).
 pub fn parameter(value: &str, name: &str) -> Option<String> {
     let mut extended = None;
+    // RFC 2231 continuations: (index, percent-encoded, value) of `name*N[*]`.
+    let mut sections: Vec<(usize, bool, &str)> = Vec::new();
     for piece in value.split(';').skip(1) {
         let Some((key, raw)) = piece.split_once('=') else {
             continue;
@@ -81,9 +83,34 @@ pub fn parameter(value: &str, name: &str) -> Option<String> {
         }
         if key.eq_ignore_ascii_case(&format!("{name}*")) && extended.is_none() {
             extended = decode_rfc2231(unquoted);
+        } else if let Some(section) = key
+            .get(..name.len() + 1)
+            .filter(|prefix| prefix.eq_ignore_ascii_case(&format!("{name}*")))
+            .map(|_| &key[name.len() + 1..])
+        {
+            let encoded = section.ends_with('*');
+            if let Ok(index) = section.trim_end_matches('*').parse() {
+                sections.push((index, encoded, unquoted));
+            }
         }
     }
-    extended
+    if extended.is_some() || sections.is_empty() {
+        return extended;
+    }
+    sections.sort_by_key(|s| s.0);
+    // Rebuild one extended value; plain sections get their `%` escaped.
+    let mut joined = String::new();
+    for (position, (_, encoded, text)) in sections.into_iter().enumerate() {
+        if position == 0 && !encoded {
+            joined.push_str("''");
+        }
+        if encoded {
+            joined.push_str(text);
+        } else {
+            joined.push_str(&text.replace('%', "%25"));
+        }
+    }
+    decode_rfc2231(&joined)
 }
 
 fn decode_rfc2231(value: &str) -> Option<String> {
@@ -266,7 +293,7 @@ fn walk(headers: &[(String, String)], body: &[u8], depth: usize, out: &mut Vec<P
         }
         return;
     }
-    out.push(leaf(headers, body));
+    out.push(leaf(headers, media_type, body));
 }
 
 /// File name of a part, decoded as the reader sees it (RFC 2231 / 2047).
@@ -276,20 +303,21 @@ pub fn filename(headers: &[(String, String)]) -> Option<String> {
     parameter(disposition, "filename").or_else(|| parameter(content_type, "name"))
 }
 
-/// One leaf part from its header fields and raw body.
-pub fn leaf(headers: &[(String, String)], body: &[u8]) -> Part {
-    let content_type = header(headers, "content-type").unwrap_or("");
-    let media_type = content_type
-        .split(';')
-        .next()
+/// Whether a part with these headers and media type is an attachment.
+pub fn is_attachment(headers: &[(String, String)], media_type: &str) -> bool {
+    let disposition = header(headers, "content-disposition")
         .unwrap_or("")
-        .trim()
         .to_ascii_lowercase();
-    let disposition = header(headers, "content-disposition").unwrap_or("");
+    disposition.starts_with("attachment")
+        || (!disposition.starts_with("inline") && filename(headers).is_some())
+        || media_type == "message/rfc822"
+}
+
+/// One leaf part from its header fields, lowercase media type and raw body.
+pub fn leaf(headers: &[(String, String)], media_type: String, body: &[u8]) -> Part {
+    let content_type = header(headers, "content-type").unwrap_or("");
     let filename = filename(headers);
-    let attachment = disposition.to_ascii_lowercase().starts_with("attachment")
-        || (filename.is_some() && !disposition.to_ascii_lowercase().starts_with("inline"))
-        || media_type == "message/rfc822";
+    let attachment = is_attachment(headers, &media_type);
     Part {
         media_type: if media_type.is_empty() {
             "text/plain".into()
@@ -313,15 +341,20 @@ pub fn leaf(headers: &[(String, String)], body: &[u8]) -> Part {
 /// POP3 clients can show, so filters see at least that much.
 /// shortcut: content past the IMAP view's own depth/node budget is skipped;
 /// fail closed there if raw-fetching clients matter.
-pub fn deep_leaves<'a>(message: &'a [u8], f: &mut impl FnMut(&[(String, String)], &'a [u8])) {
+/// `f` gets the header fields, the media type IMAP reports and the raw body.
+pub fn deep_leaves<'a>(
+    message: &'a [u8],
+    f: &mut impl FnMut(&[(String, String)], String, &'a [u8]),
+) {
     fn visit<'a>(
         node: &crate::imap_mime::Node<'a>,
-        f: &mut impl FnMut(&[(String, String)], &'a [u8]),
+        f: &mut impl FnMut(&[(String, String)], String, &'a [u8]),
     ) {
         if !node.children.is_empty() {
             node.children.iter().for_each(|child| visit(child, f));
         } else if node.media_type != "multipart" {
-            f(&header_fields(node.header), node.body);
+            let media_type = format!("{}/{}", node.media_type, node.subtype);
+            f(&header_fields(node.header), media_type, node.body);
             if let Some(inner) = &node.message {
                 visit(inner, f);
             }
@@ -335,10 +368,8 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     let delimiter = delimiter.as_bytes();
     let mut starts = Vec::new();
     let mut at = 0;
-    while let Some(found) = body[at..]
-        .windows(delimiter.len())
-        .position(|w| w == delimiter)
-    {
+    let finder = memchr::memmem::Finder::new(delimiter);
+    while let Some(found) = finder.find(&body[at..]) {
         let start = at + found;
         if start == 0 || body[start - 1] == b'\n' {
             starts.push(start);
@@ -445,6 +476,18 @@ mod tests {
             )
             .as_deref(),
             Some("Rechnung März.pdf")
+        );
+        assert_eq!(
+            parameter(
+                "attachment; filename*1*=%2Eexe; filename*0*=UTF-8''x; filename*2=%",
+                "filename"
+            )
+            .as_deref(),
+            Some("x.exe%")
+        );
+        assert_eq!(
+            parameter("attachment; name*0=\"a b\"; name*1=.js", "name").as_deref(),
+            Some("a b.js")
         );
     }
 

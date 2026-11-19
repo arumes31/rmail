@@ -72,9 +72,11 @@ fn link_hosts(text: &str, out: &mut Vec<String>) {
 
 /// `text` with what HTML and URL parsers undo before following a link:
 /// numeric and a few named character references, `%XX` escapes, and ASCII
-/// tab/newline (dropped anywhere in a URL by WHATWG parsers).
+/// tab/newline inside quoted attribute values (WHATWG URL parsers drop them;
+/// outside attributes they still end a link).
 fn deobfuscate(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         let mut decoded = None;
@@ -111,12 +113,30 @@ fn deobfuscate(text: &str) -> String {
             decoded = Some((char::from(byte), 3));
         }
         let (ch, used) = decoded.unwrap_or((c, c.len_utf8()));
-        if !matches!(ch, '\t' | '\n' | '\r') {
+        if matches!(ch, '"' | '\'') {
+            if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_none() && out.ends_with('=') {
+                quote = Some(ch);
+            }
+        }
+        if quote.is_none() || !matches!(ch, '\t' | '\n' | '\r') {
             out.push(ch);
         }
         rest = &rest[used..];
     }
     out
+}
+
+/// Link hosts of `text` (plain and deobfuscated) within the `MAX_TEXT` budget.
+fn scan(text: &str, scanned: &mut usize, hosts: &mut Vec<String>) {
+    let mut end = text.len().min(MAX_TEXT.saturating_sub(*scanned));
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    *scanned += end;
+    link_hosts(&text[..end], hosts);
+    link_hosts(&deobfuscate(&text[..end]), hosts);
 }
 
 impl UrlPolicy {
@@ -149,25 +169,24 @@ impl UrlPolicy {
             return None;
         }
         let mut hosts = Vec::new();
+        // Both views, each with its own budget: the webmail/ActiveSync one
+        // and the deeper IMAP one, so content any client shows is scanned.
         let mut scanned = 0;
-        // The IMAP view: at least as deep as what any client of the recipient shows.
-        crate::mime::deep_leaves(message, &mut |headers, body| {
-            if scanned >= MAX_TEXT {
-                return;
+        for part in crate::mime::parts(message) {
+            if scanned < MAX_TEXT && !part.attachment && part.media_type.starts_with("text/") {
+                scan(&part.text(), &mut scanned, &mut hosts);
             }
-            let part = crate::mime::leaf(headers, body);
-            if part.attachment || !part.media_type.starts_with("text/") {
-                return;
+        }
+        let mut scanned = 0;
+        crate::mime::deep_leaves(message, &mut |headers, media_type, body| {
+            // Decide before decoding, so skipped parts cost nothing.
+            if scanned < MAX_TEXT
+                && media_type.starts_with("text/")
+                && !crate::mime::is_attachment(headers, &media_type)
+            {
+                let text = crate::mime::leaf(headers, media_type, body).text();
+                scan(&text, &mut scanned, &mut hosts);
             }
-            let text = part.text();
-            let take = text.len().min(MAX_TEXT - scanned);
-            let mut end = take;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            scanned += end;
-            link_hosts(&text[..end], &mut hosts);
-            link_hosts(&deobfuscate(&text[..end]), &mut hosts);
         });
         hosts.iter().find_map(|host| {
             rules
@@ -316,6 +335,26 @@ Subject: in\r\n\r\nhttps://bad.example/\r\n--b--\r\n";
                 .all(|p| p.attachment || !p.text().contains("bad"))
         );
         assert_eq!(policy.verdict(forwarded), hit);
+        // Delimiters with trailing text: only the webmail view splits them.
+        let loose = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b x\r\n\
+Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b-- x\r\n";
+        assert_eq!(policy.verdict(loose), hit);
+        // A multipart IMAP shows as text/plain (no boundary).
+        assert_eq!(
+            policy.verdict(b"Content-Type: multipart/mixed\r\n\r\nhttps://bad.example/\r\n"),
+            hit
+        );
+        // A line break outside an attribute still ends a link.
+        *policy.rules.write().unwrap() = UrlRules {
+            domains: vec!["partner.example".into()],
+            action: UrlAction::Junk,
+        };
+        assert_eq!(
+            policy
+                .verdict(b"Subject: x\r\n\r\nhttps://www.acme.example\r\ninfo@partner.example\r\n"),
+            None
+        );
         assert_eq!(
             policy.verdict(b"Subject: x\r\n\r\n100% fine &amp; https://ok.example/"),
             None

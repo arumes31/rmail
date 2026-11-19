@@ -211,17 +211,20 @@ pub struct MessageFacts<'a> {
 }
 
 /// Attachment file names, lowercase: the decoded names (RFC 2231 / 2047) of
-/// every part in the IMAP view, plus raw `filename=` / `name=` values found
+/// every part in the webmail and the (deeper) IMAP view, bounded by their
+/// part budgets, plus up to 200 raw `filename=` / `name=` values found
 /// anywhere in the message.
 fn attachment_names(message: &[u8]) -> Vec<String> {
-    let mut names = Vec::new();
-    crate::mime::deep_leaves(message, &mut |headers, _| {
-        if let Some(name) = crate::mime::filename(headers)
-            && names.len() < 200
-        {
+    let mut names: Vec<String> = crate::mime::parts(message)
+        .into_iter()
+        .filter_map(|part| part.filename.map(|name| name.to_lowercase()))
+        .collect();
+    crate::mime::deep_leaves(message, &mut |headers, _, _| {
+        if let Some(name) = crate::mime::filename(headers) {
             names.push(name.to_lowercase());
         }
     });
+    let raw_limit = names.len() + 200;
     let text = String::from_utf8_lossy(message).to_ascii_lowercase();
     for key in ["filename=", "name="] {
         let mut rest = text.as_str();
@@ -235,7 +238,7 @@ fn attachment_names(message: &[u8]) -> Vec<String> {
                     .take_while(|c| !c.is_whitespace() && *c != ';')
                     .collect()
             };
-            if !value.is_empty() && names.len() < 400 {
+            if !value.is_empty() && names.len() < raw_limit {
                 names.push(value);
             }
             rest = after;
