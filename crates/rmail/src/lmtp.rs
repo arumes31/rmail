@@ -14,6 +14,7 @@
 //! message-level failures return one failure reply per accepted recipient.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_MAX_COMMAND_LINE_BYTES: usize = 510;
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 52_428_800; // 50 MiB, SMTP SIZE
@@ -986,15 +987,34 @@ where
     /// statvfs is one cheap syscall, so it is not cached. An unreadable
     /// filesystem (or a non-Unix build) is not treated as full.
     fn storage_low(&self) -> bool {
-        self.config
-            .storage_reserve
-            .as_ref()
-            .is_some_and(|(dir, reserve)| {
-                crate::ops_checks::free_space(dir).is_ok_and(|free| {
-                    free.available_bytes
-                        < reserve.saturating_add(self.config.limits.max_message_bytes as u64)
-                })
-            })
+        let Some((dir, reserve)) = self.config.storage_reserve.as_ref() else {
+            return false;
+        };
+        let needed = reserve.saturating_add(self.config.limits.max_message_bytes as u64);
+        let Ok(free) = crate::ops_checks::free_space(dir) else {
+            return false;
+        };
+        if free.available_bytes >= needed {
+            return false;
+        }
+        // At most one log line a minute across all sessions.
+        static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let last = LAST_LOG.load(Ordering::Relaxed);
+        if now >= last.saturating_add(60)
+            && LAST_LOG
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            eprintln!(
+                "rmail: refusing new mail with 452 4.3.1: {} has {} bytes free, below the {needed} byte reserve",
+                dir.display(),
+                free.available_bytes,
+            );
+        }
+        true
     }
 
     fn received_header(&self) -> String {

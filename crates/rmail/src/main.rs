@@ -1240,7 +1240,7 @@ async fn serve() -> Result<(), String> {
                     listener,
                     rmail::lmtp::Config {
                         storage_reserve: Some((
-                            layout.mail.clone(),
+                            layout.queue.clone(),
                             rmail::lmtp::STORAGE_RESERVE_BYTES,
                         )),
                         ..rmail::lmtp::Config::new(config.mail_hostname.clone())

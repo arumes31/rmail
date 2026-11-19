@@ -65,7 +65,10 @@ All base images are pinned by digest.
   serving role, `rmail_dovecot` may read only the login views, and
   `rmail_backup` is a read-only dump role. `serve` never migrates.
 - **Storage**: mailboxes under `/data/domains/<domain>/<user>/Maildir`, with
-  queue, quarantine, Sieve scripts and DAV data under `/data`.
+  queue, quarantine, Sieve scripts and DAV data under `/data`. SMTP, submission
+  and LMTP refuse new mail with `452 4.3.1` (logged at most once a minute)
+  while the queue filesystem has less than 256 MiB plus one maximum-size
+  message free, so intake never fills the volume.
 - **TLS** material is read from files and reloaded on change without a
   restart; ACME and an optional certificate-copy helper are available.
 

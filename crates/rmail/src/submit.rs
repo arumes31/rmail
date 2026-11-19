@@ -356,7 +356,12 @@ fn check_from(
         return Err(Failure::new(550, "5.7.1", "Multiple From addresses"));
     }
     let Some(from) = crate::dkim::from_address(message) else {
-        return Err(Failure::new(550, "5.7.1", "Missing From header"));
+        let text = if crate::dkim::from_count(message) == 0 {
+            "Missing From header"
+        } else {
+            "Invalid From header"
+        };
+        return Err(Failure::new(550, "5.7.1", text));
     };
     let owned = from.eq_ignore_ascii_case(account)
         || owns(&from).map_err(|()| Failure::temporary("4.3.0", "Sender lookup unavailable"))?;
@@ -1139,6 +1144,15 @@ mod tests {
                 alias
             )),
             "Missing From header"
+        );
+        assert_eq!(
+            status(check_from(
+                "alice@example.test",
+                true,
+                b"From: Alice alice@example.test\r\n\r\nx",
+                alias
+            )),
+            "Invalid From header"
         );
         assert_eq!(
             status(check_from(
