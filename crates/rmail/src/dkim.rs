@@ -318,7 +318,7 @@ pub(crate) fn relaxed_body(body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Lower-case domain of the (last) `From:` header address, only when it is a
+/// Lower-case domain of the (first) `From:` header address, only when it is a
 /// valid hostname (it becomes a key directory name).
 pub(crate) fn from_domain(message: &[u8]) -> Option<String> {
     let address = from_address(message)?;
@@ -337,22 +337,22 @@ pub(crate) fn from_count(message: &[u8]) -> usize {
     })
 }
 
-/// Unfolded value of the (last) `From:` header.
-fn last_from_value(message: &[u8]) -> Option<String> {
+/// Unfolded value of the (first) `From:` header: the one webmail and IMAP
+/// display, so policy checks act on the sender the reader sees.
+fn first_from_value(message: &[u8]) -> Option<String> {
     let (headers, _) = split_message(message)?;
     let field = headers
         .iter()
-        .rev()
         .find(|field| field_name(field).eq_ignore_ascii_case("from"))?;
     Some(field.split_once(':')?.1.replace("\r\n", ""))
 }
 
-/// True when the (last) `From:` names more than one mailbox or a group: a `,`
+/// True when the (first) `From:` names more than one mailbox or a group: a `,`
 /// or `:` outside quoted strings, comments and angle brackets, or an
 /// unterminated quote, comment or angle bracket. Such a From could show one
 /// address to the reader while another one is checked or signed.
 pub(crate) fn from_has_multiple_mailboxes(message: &[u8]) -> bool {
-    last_from_value(message).is_some_and(|value| !single_mailbox(&value))
+    first_from_value(message).is_some_and(|value| !single_mailbox(&value))
 }
 
 fn single_mailbox(value: &str) -> bool {
@@ -376,10 +376,10 @@ fn single_mailbox(value: &str) -> bool {
     !quoted && comment == 0 && !angle
 }
 
-/// Lower-case address of the (last) `From:` header, if it names exactly one
+/// Lower-case address of the (first) `From:` header, if it names exactly one
 /// mailbox (see [`from_has_multiple_mailboxes`]).
 pub(crate) fn from_address(message: &[u8]) -> Option<String> {
-    let value = last_from_value(message)?;
+    let value = first_from_value(message)?;
     if !single_mailbox(&value) {
         return None;
     }

@@ -63,9 +63,14 @@ pub fn header<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str>
         .map(|(_, value)| value.as_str())
 }
 
-/// A header parameter (`name=value`, quoted, or RFC 2231 `name*=charset''pct`).
+/// A header parameter (`name=value`, quoted, or RFC 2231 `name*=charset''pct`
+/// and `name*0*=` continuations). Like mail clients, an RFC 2231 value wins
+/// over a plain one wherever it appears.
 pub fn parameter(value: &str, name: &str) -> Option<String> {
+    let mut plain = None;
     let mut extended = None;
+    // RFC 2231 continuations: (index, percent-encoded, value) of `name*N[*]`.
+    let mut sections: Vec<(usize, bool, &str)> = Vec::new();
     for piece in value.split(';').skip(1) {
         let Some((key, raw)) = piece.split_once('=') else {
             continue;
@@ -77,20 +82,49 @@ pub fn parameter(value: &str, name: &str) -> Option<String> {
             .and_then(|r| r.strip_suffix('"'))
             .unwrap_or(raw);
         if key.eq_ignore_ascii_case(name) {
-            return Some(decode_words(unquoted)).filter(|v| !v.is_empty());
-        }
-        if key.eq_ignore_ascii_case(&format!("{name}*")) && extended.is_none() {
+            plain = plain.or(Some(unquoted));
+        } else if key.eq_ignore_ascii_case(&format!("{name}*")) && extended.is_none() {
             extended = decode_rfc2231(unquoted);
+        } else if let Some(section) = key
+            .get(..name.len() + 1)
+            .filter(|prefix| prefix.eq_ignore_ascii_case(&format!("{name}*")))
+            .map(|_| &key[name.len() + 1..])
+        {
+            let encoded = section.ends_with('*');
+            if let Ok(index) = section.trim_end_matches('*').parse() {
+                sections.push((index, encoded, unquoted));
+            }
         }
     }
-    extended
+    let plain = || plain.map(decode_words).filter(|v| !v.is_empty());
+    if extended.is_some() || sections.is_empty() {
+        return extended.or_else(plain);
+    }
+    sections.sort_by_key(|s| s.0);
+    // Rebuild one extended value; plain sections get their `%` escaped.
+    let mut joined = String::new();
+    for (position, (_, encoded, text)) in sections.into_iter().enumerate() {
+        // Only an encoded first section may carry `charset'lang'`.
+        if position == 0 && !(encoded && text.matches('\'').count() >= 2) {
+            joined.push_str("''");
+        }
+        if encoded {
+            joined.push_str(text);
+        } else {
+            joined.push_str(&text.replace('%', "%25"));
+        }
+    }
+    decode_rfc2231(&joined).or_else(plain)
 }
 
+/// `charset'lang'pct-encoded`; without the two quotes the whole value is
+/// read as percent-encoded, as clients do.
 fn decode_rfc2231(value: &str) -> Option<String> {
     let mut pieces = value.splitn(3, '\'');
-    let charset = pieces.next()?;
-    let _language = pieces.next()?;
-    let encoded = pieces.next()?;
+    let (charset, encoded) = match (pieces.next(), pieces.next(), pieces.next()) {
+        (Some(charset), Some(_language), Some(encoded)) => (charset, encoded),
+        _ => ("", value),
+    };
     let mut bytes = Vec::with_capacity(encoded.len());
     let raw = encoded.as_bytes();
     let mut i = 0;
@@ -266,12 +300,32 @@ fn walk(headers: &[(String, String)], body: &[u8], depth: usize, out: &mut Vec<P
         }
         return;
     }
+    out.push(leaf(headers, media_type, body));
+}
+
+/// File name of a part, decoded as the reader sees it (RFC 2231 / 2047).
+pub fn filename(headers: &[(String, String)]) -> Option<String> {
     let disposition = header(headers, "content-disposition").unwrap_or("");
-    let filename = parameter(disposition, "filename").or_else(|| parameter(content_type, "name"));
-    let attachment = disposition.to_ascii_lowercase().starts_with("attachment")
-        || (filename.is_some() && !disposition.to_ascii_lowercase().starts_with("inline"))
-        || media_type == "message/rfc822";
-    out.push(Part {
+    let content_type = header(headers, "content-type").unwrap_or("");
+    parameter(disposition, "filename").or_else(|| parameter(content_type, "name"))
+}
+
+/// Whether a part with these headers and media type is an attachment.
+fn is_attachment(headers: &[(String, String)], media_type: &str) -> bool {
+    let disposition = header(headers, "content-disposition")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    disposition.starts_with("attachment")
+        || (!disposition.starts_with("inline") && filename(headers).is_some())
+        || media_type == "message/rfc822"
+}
+
+/// One leaf part from its header fields, lowercase media type and raw body.
+pub fn leaf(headers: &[(String, String)], media_type: String, body: &[u8]) -> Part {
+    let content_type = header(headers, "content-type").unwrap_or("");
+    let filename = filename(headers);
+    let attachment = is_attachment(headers, &media_type);
+    Part {
         media_type: if media_type.is_empty() {
             "text/plain".into()
         } else {
@@ -286,7 +340,34 @@ fn walk(headers: &[(String, String)], body: &[u8], depth: usize, out: &mut Vec<P
             body,
             header(headers, "content-transfer-encoding").unwrap_or(""),
         ),
-    });
+    }
+}
+
+/// Every leaf of the IMAP view of a message (deeper than [`parts`], and
+/// recursing into `message/rfc822`, which is reported too): what IMAP and
+/// POP3 clients can show, so filters see at least that much.
+/// shortcut: content past the IMAP view's own depth/node budget is skipped;
+/// fail closed there if raw-fetching clients matter.
+/// `f` gets the header fields, the media type IMAP reports and the raw body.
+pub fn deep_leaves<'a>(
+    message: &'a [u8],
+    f: &mut impl FnMut(&[(String, String)], String, &'a [u8]),
+) {
+    fn visit<'a>(
+        node: &crate::imap_mime::Node<'a>,
+        f: &mut impl FnMut(&[(String, String)], String, &'a [u8]),
+    ) {
+        if !node.children.is_empty() {
+            node.children.iter().for_each(|child| visit(child, f));
+        } else if node.media_type != "multipart" {
+            let media_type = format!("{}/{}", node.media_type, node.subtype);
+            f(&header_fields(node.header), media_type, node.body);
+            if let Some(inner) = &node.message {
+                visit(inner, f);
+            }
+        }
+    }
+    visit(&crate::imap_mime::parse(message), f);
 }
 
 fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
@@ -294,13 +375,15 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     let delimiter = delimiter.as_bytes();
     let mut starts = Vec::new();
     let mut at = 0;
-    while let Some(found) = body[at..]
-        .windows(delimiter.len())
-        .position(|w| w == delimiter)
-    {
+    let finder = memchr::memmem::Finder::new(delimiter);
+    while let Some(found) = finder.find(&body[at..]) {
         let start = at + found;
         if start == 0 || body[start - 1] == b'\n' {
             starts.push(start);
+            // walk() never uses more than MAX_PARTS children: stop enumerating.
+            if starts.len() > MAX_PARTS {
+                break;
+            }
         }
         at = start + delimiter.len();
     }
@@ -401,6 +484,34 @@ mod tests {
             .as_deref(),
             Some("Rechnung März.pdf")
         );
+        assert_eq!(
+            parameter(
+                "attachment; filename*1*=%2Eexe; filename*0*=UTF-8''x; filename*2=%",
+                "filename"
+            )
+            .as_deref(),
+            Some("x.exe%")
+        );
+        assert_eq!(
+            parameter("attachment; name*0=\"a b\"; name*1=.js", "name").as_deref(),
+            Some("a b.js")
+        );
+        assert_eq!(
+            parameter(
+                "attachment; filename=\"safe.txt\"; filename*=UTF-8''evil.exe",
+                "filename"
+            )
+            .as_deref(),
+            Some("evil.exe")
+        );
+        assert_eq!(
+            parameter("attachment; filename*0*=abc; filename*1*=.exe", "filename").as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(
+            parameter("attachment; filename*=evil%2Eexe", "filename").as_deref(),
+            Some("evil.exe")
+        );
     }
 
     #[test]
@@ -417,5 +528,11 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n";
         assert!(parts[1].attachment);
         assert_eq!(parts[1].filename.as_deref(), Some("x.pdf"));
         assert_eq!(parts[1].body, b"hello");
+    }
+
+    #[test]
+    fn delimiter_floods_stop_at_the_part_budget() {
+        let body = b"--x\r\n".repeat(10_000);
+        assert_eq!(split_multipart(&body, "x").len(), MAX_PARTS);
     }
 }
