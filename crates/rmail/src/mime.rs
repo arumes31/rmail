@@ -266,12 +266,31 @@ fn walk(headers: &[(String, String)], body: &[u8], depth: usize, out: &mut Vec<P
         }
         return;
     }
+    out.push(leaf(headers, body));
+}
+
+/// File name of a part, decoded as the reader sees it (RFC 2231 / 2047).
+pub fn filename(headers: &[(String, String)]) -> Option<String> {
     let disposition = header(headers, "content-disposition").unwrap_or("");
-    let filename = parameter(disposition, "filename").or_else(|| parameter(content_type, "name"));
+    let content_type = header(headers, "content-type").unwrap_or("");
+    parameter(disposition, "filename").or_else(|| parameter(content_type, "name"))
+}
+
+/// One leaf part from its header fields and raw body.
+pub fn leaf(headers: &[(String, String)], body: &[u8]) -> Part {
+    let content_type = header(headers, "content-type").unwrap_or("");
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let disposition = header(headers, "content-disposition").unwrap_or("");
+    let filename = filename(headers);
     let attachment = disposition.to_ascii_lowercase().starts_with("attachment")
         || (filename.is_some() && !disposition.to_ascii_lowercase().starts_with("inline"))
         || media_type == "message/rfc822";
-    out.push(Part {
+    Part {
         media_type: if media_type.is_empty() {
             "text/plain".into()
         } else {
@@ -286,7 +305,29 @@ fn walk(headers: &[(String, String)], body: &[u8], depth: usize, out: &mut Vec<P
             body,
             header(headers, "content-transfer-encoding").unwrap_or(""),
         ),
-    });
+    }
+}
+
+/// Every leaf of the IMAP view of a message (deeper than [`parts`], and
+/// recursing into `message/rfc822`, which is reported too): what IMAP and
+/// POP3 clients can show, so filters see at least that much.
+/// shortcut: content past the IMAP view's own depth/node budget is skipped;
+/// fail closed there if raw-fetching clients matter.
+pub fn deep_leaves<'a>(message: &'a [u8], f: &mut impl FnMut(&[(String, String)], &'a [u8])) {
+    fn visit<'a>(
+        node: &crate::imap_mime::Node<'a>,
+        f: &mut impl FnMut(&[(String, String)], &'a [u8]),
+    ) {
+        if !node.children.is_empty() {
+            node.children.iter().for_each(|child| visit(child, f));
+        } else if node.media_type != "multipart" {
+            f(&header_fields(node.header), node.body);
+            if let Some(inner) = &node.message {
+                visit(inner, f);
+            }
+        }
+    }
+    visit(&crate::imap_mime::parse(message), f);
 }
 
 fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
@@ -301,6 +342,10 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
         let start = at + found;
         if start == 0 || body[start - 1] == b'\n' {
             starts.push(start);
+            // walk() never uses more than MAX_PARTS children: stop enumerating.
+            if starts.len() > MAX_PARTS {
+                break;
+            }
         }
         at = start + delimiter.len();
     }
@@ -417,5 +462,11 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n";
         assert!(parts[1].attachment);
         assert_eq!(parts[1].filename.as_deref(), Some("x.pdf"));
         assert_eq!(parts[1].body, b"hello");
+    }
+
+    #[test]
+    fn delimiter_floods_stop_at_the_part_budget() {
+        let body = b"--x\r\n".repeat(10_000);
+        assert_eq!(split_multipart(&body, "x").len(), MAX_PARTS);
     }
 }

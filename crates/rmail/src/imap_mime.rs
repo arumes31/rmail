@@ -118,6 +118,10 @@ fn multipart_bodies<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
                     }
                 }
                 parts.push(&body[begin..end.max(begin)]);
+                // parse_entity never uses more than MAX_PARTS: stop enumerating.
+                if parts.len() >= MAX_PARTS {
+                    return parts;
+                }
             }
             if is_close {
                 return parts;
@@ -447,6 +451,12 @@ mod tests {
     use super::*;
 
     const MIXED: &[u8] = b"From: \"Ann B\" <ann@example.com>\r\nTo: bob@example.org, \"C, D\" <cd@example.net>\r\nSubject: Hi\r\nMessage-ID: <m1@example.com>\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\npreamble\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\nthere\r\n--b1\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nUERG\r\n--b1\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nContent-Type: text/plain\r\n\r\ninner body\r\n--b1--\r\nepilogue\r\n";
+
+    #[test]
+    fn delimiter_floods_stop_at_the_part_budget() {
+        let body = b"--x\r\n".repeat(10_000);
+        assert_eq!(multipart_bodies(&body, "x").len(), MAX_PARTS);
+    }
 
     #[test]
     fn tree_sections_and_structure() {

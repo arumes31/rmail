@@ -70,6 +70,55 @@ fn link_hosts(text: &str, out: &mut Vec<String>) {
     }
 }
 
+/// `text` with what HTML and URL parsers undo before following a link:
+/// numeric and a few named character references, `%XX` escapes, and ASCII
+/// tab/newline (dropped anywhere in a URL by WHATWG parsers).
+fn deobfuscate(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let mut decoded = None;
+        if c == '&' {
+            let body = &rest[1..];
+            let end = body
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '#')
+                .unwrap_or(body.len());
+            let name = &body[..end];
+            let code = match name.strip_prefix('#') {
+                Some(n) => match n.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => n.parse().ok(),
+                },
+                None => match name.to_ascii_lowercase().as_str() {
+                    "colon" => Some(u32::from(':')),
+                    "sol" => Some(u32::from('/')),
+                    "period" => Some(u32::from('.')),
+                    "commat" => Some(u32::from('@')),
+                    "amp" => Some(u32::from('&')),
+                    _ => None,
+                },
+            };
+            if let Some(ch) = code.and_then(char::from_u32) {
+                let used = 1 + end + usize::from(body[end..].starts_with(';'));
+                decoded = Some((ch, used));
+            }
+        } else if c == '%'
+            && let Some(byte) = rest
+                .get(1..3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .filter(u8::is_ascii)
+        {
+            decoded = Some((char::from(byte), 3));
+        }
+        let (ch, used) = decoded.unwrap_or((c, c.len_utf8()));
+        if !matches!(ch, '\t' | '\n' | '\r') {
+            out.push(ch);
+        }
+        rest = &rest[used..];
+    }
+    out
+}
+
 impl UrlPolicy {
     pub fn new(pool: PgPool) -> Arc<Self> {
         Arc::new(Self {
@@ -101,9 +150,14 @@ impl UrlPolicy {
         }
         let mut hosts = Vec::new();
         let mut scanned = 0;
-        for part in crate::mime::parts(message) {
-            if part.attachment || !part.media_type.starts_with("text/") || scanned >= MAX_TEXT {
-                continue;
+        // The IMAP view: at least as deep as what any client of the recipient shows.
+        crate::mime::deep_leaves(message, &mut |headers, body| {
+            if scanned >= MAX_TEXT {
+                return;
+            }
+            let part = crate::mime::leaf(headers, body);
+            if part.attachment || !part.media_type.starts_with("text/") {
+                return;
             }
             let text = part.text();
             let take = text.len().min(MAX_TEXT - scanned);
@@ -113,7 +167,8 @@ impl UrlPolicy {
             }
             scanned += end;
             link_hosts(&text[..end], &mut hosts);
-        }
+            link_hosts(&deobfuscate(&text[..end]), &mut hosts);
+        });
         hosts.iter().find_map(|host| {
             rules
                 .domains
@@ -228,5 +283,42 @@ mod tests {
             &mut hosts,
         );
         assert_eq!(hosts, vec!["b.example", "a.example"]);
+    }
+
+    #[tokio::test]
+    async fn hidden_and_obfuscated_links_match() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let policy = UrlPolicy::new(pool);
+        *policy.rules.write().unwrap() = UrlRules {
+            domains: vec!["bad.example".into()],
+            action: UrlAction::Junk,
+        };
+        let hit = Some((UrlAction::Junk, "bad.example".to_owned()));
+        for body in [
+            "<a href=\"https&#x3a;&#x2f;&#x2f;bad.example&#x2f;\">x</a>",
+            "<a href=\"https&colon;&sol;&sol;bad&period;example/\">x</a>",
+            "<a href=\"https://%62ad.example/\">x</a>",
+            "<a href=\"ht\ttps://bad\t.example/\">x</a>",
+            "<a href=\"https://bad\r\n.example/\">x</a>",
+        ] {
+            let message = format!("Content-Type: text/html\r\n\r\n{body}");
+            assert_eq!(policy.verdict(message.as_bytes()), hit, "{body}");
+        }
+        // Inside a forwarded message/rfc822 part, which the shallow view skips.
+        let forwarded = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+Content-Type: text/plain\r\n\r\nhello\r\n--b\r\nContent-Type: message/rfc822\r\n\r\n\
+Subject: in\r\n\r\nhttps://bad.example/\r\n--b--\r\n";
+        assert!(
+            crate::mime::parts(forwarded)
+                .iter()
+                .all(|p| p.attachment || !p.text().contains("bad"))
+        );
+        assert_eq!(policy.verdict(forwarded), hit);
+        assert_eq!(
+            policy.verdict(b"Subject: x\r\n\r\n100% fine &amp; https://ok.example/"),
+            None
+        );
     }
 }
