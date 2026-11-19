@@ -213,7 +213,8 @@ pub struct MessageFacts<'a> {
 /// Attachment file names, lowercase: the decoded names (RFC 2231 / 2047) of
 /// every part in the webmail and the (deeper) IMAP view, bounded by their
 /// part budgets, plus up to 200 raw `filename=` / `name=` values found
-/// anywhere in the message.
+/// anywhere in the message (RFC 2231 `name*=` forms come from the decoded
+/// names only).
 fn attachment_names(message: &[u8]) -> Vec<String> {
     let mut names: Vec<String> = crate::mime::parts(message)
         .into_iter()
@@ -700,6 +701,7 @@ mod tests {
         for message in [
             &b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename*=UTF-8''x%2Eexe\r\n\r\nMZ\r\n--b--\r\n"[..],
             b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"=?UTF-8?B?eC5leGU=?=\"\r\n\r\nMZ\r\n--b--\r\n",
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"safe.txt\"; filename*=UTF-8''evil.exe\r\n\r\nMZ\r\n--b--\r\n",
             // Inside a forwarded message, which IMAP clients open.
             b"Content-Type: message/rfc822\r\n\r\nContent-Type: application/octet-stream; name*=''x%2eexe\r\n\r\nMZ\r\n",
         ] {

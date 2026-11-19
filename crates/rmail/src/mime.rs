@@ -63,8 +63,11 @@ pub fn header<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str>
         .map(|(_, value)| value.as_str())
 }
 
-/// A header parameter (`name=value`, quoted, or RFC 2231 `name*=charset''pct`).
+/// A header parameter (`name=value`, quoted, or RFC 2231 `name*=charset''pct`
+/// and `name*0*=` continuations). Like mail clients, an RFC 2231 value wins
+/// over a plain one wherever it appears.
 pub fn parameter(value: &str, name: &str) -> Option<String> {
+    let mut plain = None;
     let mut extended = None;
     // RFC 2231 continuations: (index, percent-encoded, value) of `name*N[*]`.
     let mut sections: Vec<(usize, bool, &str)> = Vec::new();
@@ -79,9 +82,8 @@ pub fn parameter(value: &str, name: &str) -> Option<String> {
             .and_then(|r| r.strip_suffix('"'))
             .unwrap_or(raw);
         if key.eq_ignore_ascii_case(name) {
-            return Some(decode_words(unquoted)).filter(|v| !v.is_empty());
-        }
-        if key.eq_ignore_ascii_case(&format!("{name}*")) && extended.is_none() {
+            plain = plain.or(Some(unquoted));
+        } else if key.eq_ignore_ascii_case(&format!("{name}*")) && extended.is_none() {
             extended = decode_rfc2231(unquoted);
         } else if let Some(section) = key
             .get(..name.len() + 1)
@@ -94,14 +96,16 @@ pub fn parameter(value: &str, name: &str) -> Option<String> {
             }
         }
     }
+    let plain = || plain.map(decode_words).filter(|v| !v.is_empty());
     if extended.is_some() || sections.is_empty() {
-        return extended;
+        return extended.or_else(plain);
     }
     sections.sort_by_key(|s| s.0);
     // Rebuild one extended value; plain sections get their `%` escaped.
     let mut joined = String::new();
     for (position, (_, encoded, text)) in sections.into_iter().enumerate() {
-        if position == 0 && !encoded {
+        // Only an encoded first section may carry `charset'lang'`.
+        if position == 0 && !(encoded && text.matches('\'').count() >= 2) {
             joined.push_str("''");
         }
         if encoded {
@@ -110,14 +114,17 @@ pub fn parameter(value: &str, name: &str) -> Option<String> {
             joined.push_str(&text.replace('%', "%25"));
         }
     }
-    decode_rfc2231(&joined)
+    decode_rfc2231(&joined).or_else(plain)
 }
 
+/// `charset'lang'pct-encoded`; without the two quotes the whole value is
+/// read as percent-encoded, as clients do.
 fn decode_rfc2231(value: &str) -> Option<String> {
     let mut pieces = value.splitn(3, '\'');
-    let charset = pieces.next()?;
-    let _language = pieces.next()?;
-    let encoded = pieces.next()?;
+    let (charset, encoded) = match (pieces.next(), pieces.next(), pieces.next()) {
+        (Some(charset), Some(_language), Some(encoded)) => (charset, encoded),
+        _ => ("", value),
+    };
     let mut bytes = Vec::with_capacity(encoded.len());
     let raw = encoded.as_bytes();
     let mut i = 0;
@@ -304,7 +311,7 @@ pub fn filename(headers: &[(String, String)]) -> Option<String> {
 }
 
 /// Whether a part with these headers and media type is an attachment.
-pub fn is_attachment(headers: &[(String, String)], media_type: &str) -> bool {
+fn is_attachment(headers: &[(String, String)], media_type: &str) -> bool {
     let disposition = header(headers, "content-disposition")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -488,6 +495,22 @@ mod tests {
         assert_eq!(
             parameter("attachment; name*0=\"a b\"; name*1=.js", "name").as_deref(),
             Some("a b.js")
+        );
+        assert_eq!(
+            parameter(
+                "attachment; filename=\"safe.txt\"; filename*=UTF-8''evil.exe",
+                "filename"
+            )
+            .as_deref(),
+            Some("evil.exe")
+        );
+        assert_eq!(
+            parameter("attachment; filename*0*=abc; filename*1*=.exe", "filename").as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(
+            parameter("attachment; filename*=evil%2Eexe", "filename").as_deref(),
+            Some("evil.exe")
         );
     }
 

@@ -116,7 +116,11 @@ fn deobfuscate(text: &str) -> String {
         if matches!(ch, '"' | '\'') {
             if quote == Some(ch) {
                 quote = None;
-            } else if quote.is_none() && out.ends_with('=') {
+            } else if quote.is_none()
+                && out
+                    .trim_end_matches([' ', '\t', '\n', '\r', '\u{c}'])
+                    .ends_with('=')
+            {
                 quote = Some(ch);
             }
         }
@@ -171,19 +175,17 @@ impl UrlPolicy {
         let mut hosts = Vec::new();
         // Both views, each with its own budget: the webmail/ActiveSync one
         // and the deeper IMAP one, so content any client shows is scanned.
+        // Named text parts count too: clients show a lone one as the body.
         let mut scanned = 0;
         for part in crate::mime::parts(message) {
-            if scanned < MAX_TEXT && !part.attachment && part.media_type.starts_with("text/") {
+            if scanned < MAX_TEXT && part.media_type.starts_with("text/") {
                 scan(&part.text(), &mut scanned, &mut hosts);
             }
         }
         let mut scanned = 0;
         crate::mime::deep_leaves(message, &mut |headers, media_type, body| {
             // Decide before decoding, so skipped parts cost nothing.
-            if scanned < MAX_TEXT
-                && media_type.starts_with("text/")
-                && !crate::mime::is_attachment(headers, &media_type)
-            {
+            if scanned < MAX_TEXT && media_type.starts_with("text/") {
                 let text = crate::mime::leaf(headers, media_type, body).text();
                 scan(&text, &mut scanned, &mut hosts);
             }
@@ -321,6 +323,9 @@ mod tests {
             "<a href=\"https://%62ad.example/\">x</a>",
             "<a href=\"ht\ttps://bad\t.example/\">x</a>",
             "<a href=\"https://bad\r\n.example/\">x</a>",
+            "<a href = \"https://ba\td.example/\">x</a>",
+            "<a href=\n\"https://ba\nd.example/\">x</a>",
+            "<a href = 'https://ba&#9;d.example/'>x</a>",
         ] {
             let message = format!("Content-Type: text/html\r\n\r\n{body}");
             assert_eq!(policy.verdict(message.as_bytes()), hit, "{body}");
@@ -343,6 +348,13 @@ aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b-- x\r\n";
         // A multipart IMAP shows as text/plain (no boundary).
         assert_eq!(
             policy.verdict(b"Content-Type: multipart/mixed\r\n\r\nhttps://bad.example/\r\n"),
+            hit
+        );
+        // A lone named text part is shown as the body.
+        assert_eq!(
+            policy.verdict(
+                b"Content-Type: text/html; name=\"page.html\"\r\n\r\n<a href=\"https://bad.example/\">x</a>"
+            ),
             hit
         );
         // A line break outside an attribute still ends a link.
