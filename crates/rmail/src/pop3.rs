@@ -230,7 +230,7 @@ impl Reply {
         self.bytes
     }
 
-    /// True only for a successful `QUIT`.
+    /// True for a successful `QUIT` and after too many failed logins.
     pub fn closes(&self) -> bool {
         self.closes
     }
@@ -272,7 +272,11 @@ pub struct Pop3Session<'a, S: MessageStore> {
     defer_auth: bool,
     deferred_login: Option<DeferredPop3Login>,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
+    auth_failures: u32,
 }
+
+/// Failed logins after which the connection is closed (IMAP does the same).
+const MAX_AUTH_FAILURES: u32 = 3;
 
 /// One POP3 login waiting for an asynchronous passdb decision.
 pub struct DeferredPop3Login {
@@ -323,6 +327,7 @@ impl<'a, S: MessageStore> Pop3Session<'a, S> {
             defer_auth: false,
             deferred_login: None,
             stats: None,
+            auth_failures: 0,
         })
     }
 
@@ -386,8 +391,7 @@ impl<'a, S: MessageStore> Pop3Session<'a, S> {
             }
             DeferredPop3Result::Rejected => {
                 self.record_login(crate::dovecot_stats::AuthOutcome::Failure);
-                self.username = None;
-                self.error("authentication failed")
+                self.authentication_failure()
             }
             DeferredPop3Result::Unavailable => {
                 self.record_login(crate::dovecot_stats::AuthOutcome::Unavailable);
@@ -604,12 +608,20 @@ impl<'a, S: MessageStore> Pop3Session<'a, S> {
         let authenticated = matches!(self.store.authenticate(&username, password), Ok(true));
         if !authenticated {
             self.record_login(crate::dovecot_stats::AuthOutcome::Failure);
-            self.username = None;
-            return self.error("authentication failed");
+            return self.authentication_failure();
         }
         self.record_login(crate::dovecot_stats::AuthOutcome::Success);
 
         self.begin_maildrop(&username)
+    }
+
+    fn authentication_failure(&mut self) -> Reply {
+        self.username = None;
+        self.auth_failures = self.auth_failures.saturating_add(1);
+        if self.auth_failures >= MAX_AUTH_FAILURES {
+            return self.error("too many failed logins").closing();
+        }
+        self.error("authentication failed")
     }
 
     fn begin_maildrop(&mut self, username: &str) -> Reply {
@@ -1597,10 +1609,12 @@ pub async fn serve(
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
+    throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let mut sessions = tokio::task::JoinSet::new();
     let permits = session_permits();
+    let peer_slots = std::sync::Arc::new(crate::mx::PeerSlots::default());
 
     loop {
         if *stop.borrow() {
@@ -1634,6 +1648,9 @@ pub async fn serve(
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     continue;
                 };
+                let Some(peer_slot) = peer_slots.acquire(peer.ip(), crate::mx::MAX_CONNECTIONS_PER_IP) else {
+                    continue;
+                };
                 let tls = tls.clone();
                 let passdb = passdb.clone();
                 let mail_root = mail_root.clone();
@@ -1641,10 +1658,12 @@ pub async fn serve(
                 let home_lookup = home_lookup.clone();
                 let stats = stats.clone();
                 let registry = registry.clone();
+                let throttle = throttle.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
+                    let _peer_slot = peer_slot;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-                    let _ = tokio::time::timeout_at(deadline, handle_pop3_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, deadline)).await;
+                    let _ = tokio::time::timeout_at(deadline, handle_pop3_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, throttle, deadline)).await;
                 });
             }
         }
@@ -1675,6 +1694,7 @@ async fn handle_pop3_session(
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
+    throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
     let _stats_guard = stats.as_ref().map(|stats| {
@@ -1741,6 +1761,7 @@ async fn handle_pop3_session(
             home_lookup.as_deref(),
             registry_guard.as_ref(),
             auditor.as_deref(),
+            throttle.as_deref(),
         )
         .await?;
         return Ok(());
@@ -1758,6 +1779,7 @@ async fn handle_pop3_session(
         home_lookup.as_deref(),
         registry_guard.as_ref(),
         auditor.as_deref(),
+        throttle.as_deref(),
     )
     .await?;
     let Pop3LoopEnd::StartTls = outcome else {
@@ -1782,6 +1804,7 @@ async fn handle_pop3_session(
         home_lookup.as_deref(),
         registry_guard.as_ref(),
         auditor.as_deref(),
+        throttle.as_deref(),
     )
     .await?;
     Ok(())
@@ -1810,6 +1833,7 @@ async fn run_pop3_session<T>(
     home_lookup: Option<&crate::mail_home_db::HomeLookup>,
     tracked: Option<&crate::connection_registry::TrackedConnection>,
     auditor: Option<&crate::login_audit::LoginAuditor>,
+    throttle: Option<&crate::failure_throttle::FailureThrottle>,
 ) -> Result<Pop3LoopEnd, &'static str>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1875,47 +1899,73 @@ where
                 if let Some(login) = session.take_deferred_login() {
                     let username = login.username().to_owned();
                     let secure = session.is_secure();
-                    let result = match passdb {
-                        Some(passdb) => match passdb
-                            .authenticate(login.username(), login.password(), session.is_secure())
-                            .await
-                        {
-                            Ok(crate::login_passdb::LoginCheck::Verified { username, domain }) => {
-                                if let Some(tracked) = tracked {
-                                    let name = match domain.as_deref() {
-                                        Some(domain) => format!("{username}@{domain}"),
-                                        None => username.clone(),
-                                    };
-                                    tracked.set_user(&name);
-                                }
-                                let user = crate::imap::AuthenticatedUser { username, domain };
-                                match home_lookup {
-                                    Some(lookup) => match lookup.lookup(&user).await {
-                                        Ok(home) => {
-                                            if session
-                                                .set_home_override(&user, home.as_deref())
-                                                .is_err()
-                                            {
-                                                DeferredPop3Result::Unavailable
-                                            } else {
-                                                DeferredPop3Result::Approved(user)
+                    // Same shared failure budget as SMTP AUTH; a throttled attempt
+                    // fails without reaching the passdb.
+                    let keys = crate::failure_throttle::LoginKeys::new(Some(peer), &username);
+                    let check = async {
+                        match passdb {
+                            Some(passdb) => match passdb
+                                .authenticate(login.username(), login.password(), secure)
+                                .await
+                            {
+                                Ok(crate::login_passdb::LoginCheck::Verified {
+                                    username,
+                                    domain,
+                                }) => {
+                                    if let Some(tracked) = tracked {
+                                        let name = match domain.as_deref() {
+                                            Some(domain) => format!("{username}@{domain}"),
+                                            None => username.clone(),
+                                        };
+                                        tracked.set_user(&name);
+                                    }
+                                    let user = crate::imap::AuthenticatedUser { username, domain };
+                                    match home_lookup {
+                                        Some(lookup) => match lookup.lookup(&user).await {
+                                            Ok(home) => {
+                                                if session
+                                                    .set_home_override(&user, home.as_deref())
+                                                    .is_err()
+                                                {
+                                                    DeferredPop3Result::Unavailable
+                                                } else {
+                                                    DeferredPop3Result::Approved(user)
+                                                }
                                             }
-                                        }
-                                        Err(_) => DeferredPop3Result::Unavailable,
-                                    },
-                                    None => DeferredPop3Result::Approved(user),
+                                            Err(_) => DeferredPop3Result::Unavailable,
+                                        },
+                                        None => DeferredPop3Result::Approved(user),
+                                    }
                                 }
-                            }
-                            Ok(crate::login_passdb::LoginCheck::Rejected) => {
-                                DeferredPop3Result::Rejected
-                            }
-                            Err(crate::login_passdb::PassdbError::TlsRequired) => {
-                                DeferredPop3Result::Rejected
-                            }
-                            Err(_) => DeferredPop3Result::Unavailable,
-                        },
-                        None => DeferredPop3Result::Unavailable,
+                                Ok(crate::login_passdb::LoginCheck::Rejected) => {
+                                    DeferredPop3Result::Rejected
+                                }
+                                Err(crate::login_passdb::PassdbError::TlsRequired) => {
+                                    DeferredPop3Result::Rejected
+                                }
+                                Err(_) => DeferredPop3Result::Unavailable,
+                            },
+                            None => DeferredPop3Result::Unavailable,
+                        }
                     };
+                    let result = crate::failure_throttle::guarded_login(
+                        throttle,
+                        &keys,
+                        check,
+                        DeferredPop3Result::Rejected,
+                        |result| match result {
+                            DeferredPop3Result::Approved(_) => {
+                                crate::failure_throttle::Verdict::Success
+                            }
+                            DeferredPop3Result::Rejected => {
+                                crate::failure_throttle::Verdict::Failure
+                            }
+                            DeferredPop3Result::Unavailable => {
+                                crate::failure_throttle::Verdict::Unavailable
+                            }
+                        },
+                    )
+                    .await;
                     if let Some(auditor) = auditor {
                         let outcome = match &result {
                             DeferredPop3Result::Approved(_) => {
@@ -1964,4 +2014,26 @@ where
         }
     }
     Ok(Pop3LoopEnd::Closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_failed_logins_close_the_connection() {
+        let mut store = MemoryStore::new(MemoryStoreLimits::default()).unwrap();
+        store.add_account("alice", b"secret").unwrap();
+        let mut session = Pop3Session::new(&mut store, Pop3Limits::default()).unwrap();
+        for _ in 1..MAX_AUTH_FAILURES {
+            assert!(session.handle_command(b"USER alice").is_ok());
+            let reply = session.handle_command(b"PASS wrong");
+            assert_eq!(reply.bytes(), b"-ERR authentication failed\r\n");
+            assert!(!reply.closes());
+        }
+        assert!(session.handle_command(b"USER alice").is_ok());
+        let reply = session.handle_command(b"PASS wrong");
+        assert_eq!(reply.bytes(), b"-ERR too many failed logins\r\n");
+        assert!(reply.closes());
+    }
 }

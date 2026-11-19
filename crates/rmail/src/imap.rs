@@ -4427,6 +4427,10 @@ fn plain_credentials(decoded: &[u8]) -> Option<(String, &[u8])> {
 
 const INACTIVITY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(20);
+/// Time from connect to a successful login, TLS handshake included, so an
+/// unauthenticated client trickling bytes cannot hold a session slot (Dovecot
+/// uses the same 3 minutes).
+const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
     static SESSIONS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
@@ -4451,10 +4455,12 @@ pub async fn serve(
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
+    throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let mut sessions = tokio::task::JoinSet::new();
     let permits = session_permits();
+    let peer_slots = std::sync::Arc::new(crate::mx::PeerSlots::default());
 
     loop {
         if *stop.borrow() {
@@ -4488,6 +4494,9 @@ pub async fn serve(
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     continue;
                 };
+                let Some(peer_slot) = peer_slots.acquire(peer.ip(), crate::mx::MAX_CONNECTIONS_PER_IP) else {
+                    continue;
+                };
                 let tls = tls.clone();
                 let passdb = passdb.clone();
                 let mail_root = mail_root.clone();
@@ -4496,11 +4505,13 @@ pub async fn serve(
                 let stats = stats.clone();
                 let registry = registry.clone();
                 let learner = learner.clone();
+                let throttle = throttle.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
+                    let _peer_slot = peer_slot;
                     // Clients keep IMAP connections open; inactivity ends them.
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
-                    let _ = tokio::time::timeout_at(deadline, handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, learner, deadline)).await;
+                    let _ = tokio::time::timeout_at(deadline, handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, learner, throttle, deadline)).await;
                 });
             }
         }
@@ -4532,8 +4543,10 @@ async fn handle_imap_session(
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
+    throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
+    let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
     let _stats_guard = stats.as_ref().map(|stats| {
         crate::dovecot_stats::ConnectionGuard::open(
             stats.clone(),
@@ -4571,9 +4584,9 @@ async fn handle_imap_session(
 
     if implicit_tls {
         let acceptor = tokio_rustls::TlsAcceptor::from(tls.borrow().clone());
-        let tls_stream = acceptor
-            .accept(stream)
+        let tls_stream = tokio::time::timeout_at(login_deadline, acceptor.accept(stream))
             .await
+            .map_err(|_| "imap tls handshake timed out")?
             .map_err(|_| "imap tls handshake failed")?;
         if let Some(tracked) = &registry_guard {
             tracked.set_tls(true);
@@ -4588,6 +4601,8 @@ async fn handle_imap_session(
             home_lookup.as_deref(),
             registry_guard.as_ref(),
             auditor.as_deref(),
+            throttle.as_deref(),
+            login_deadline,
         )
         .await?;
         return Ok(());
@@ -4605,15 +4620,17 @@ async fn handle_imap_session(
         home_lookup.as_deref(),
         registry_guard.as_ref(),
         auditor.as_deref(),
+        throttle.as_deref(),
+        login_deadline,
     )
     .await?;
     let ImapLoopEnd::StartTls = outcome else {
         return Ok(());
     };
     let acceptor = tokio_rustls::TlsAcceptor::from(tls.borrow().clone());
-    let tls_stream = acceptor
-        .accept(stream)
+    let tls_stream = tokio::time::timeout_at(login_deadline, acceptor.accept(stream))
         .await
+        .map_err(|_| "imap starttls handshake timed out")?
         .map_err(|_| "imap starttls handshake failed")?;
     if let Some(tracked) = &registry_guard {
         tracked.set_tls(true);
@@ -4629,6 +4646,8 @@ async fn handle_imap_session(
         home_lookup.as_deref(),
         registry_guard.as_ref(),
         auditor.as_deref(),
+        throttle.as_deref(),
+        login_deadline,
     )
     .await?;
     Ok(())
@@ -4645,6 +4664,8 @@ async fn run_imap_session<T>(
     home_lookup: Option<&crate::mail_home_db::HomeLookup>,
     tracked: Option<&crate::connection_registry::TrackedConnection>,
     auditor: Option<&crate::login_audit::LoginAuditor>,
+    throttle: Option<&crate::failure_throttle::FailureThrottle>,
+    login_deadline: tokio::time::Instant,
 ) -> Result<
     (
         ImapSession<crate::user_mailbox::UserMailbox, InMemoryAuthenticator>,
@@ -4680,6 +4701,8 @@ where
         // While idling, wake every 20 s to report mailbox changes.
         let wait = if session.is_idling() {
             IDLE_POLL
+        } else if session.state() == SessionState::NotAuthenticated {
+            login_deadline.saturating_duration_since(tokio::time::Instant::now())
         } else {
             INACTIVITY_LIMIT.saturating_sub(last_activity.elapsed())
         };
@@ -4728,42 +4751,66 @@ where
         while let Some(login) = session.take_deferred_login() {
             let username = login.username().to_owned();
             let secure = session.is_secure();
-            let result = match passdb {
-                Some(passdb) => match passdb
-                    .authenticate(login.username(), login.password(), session.is_secure())
-                    .await
-                {
-                    Ok(crate::login_passdb::LoginCheck::Verified { username, domain }) => {
-                        if let Some(tracked) = tracked {
-                            let name = match domain.as_deref() {
-                                Some(domain) => format!("{username}@{domain}"),
-                                None => username.clone(),
-                            };
-                            tracked.set_user(&name);
-                        }
-                        let user = AuthenticatedUser { username, domain };
-                        match home_lookup {
-                            Some(lookup) => match lookup.lookup(&user).await {
-                                Ok(home) => {
-                                    if session.set_home_override(&user, home.as_deref()).is_err() {
-                                        DeferredLoginResult::Unavailable
-                                    } else {
-                                        DeferredLoginResult::Approved(user)
+            // Same shared failure budget as SMTP AUTH; a throttled attempt
+            // fails without reaching the passdb.
+            let keys = crate::failure_throttle::LoginKeys::new(Some(peer), &username);
+            let check = async {
+                match passdb {
+                    Some(passdb) => match passdb
+                        .authenticate(login.username(), login.password(), secure)
+                        .await
+                    {
+                        Ok(crate::login_passdb::LoginCheck::Verified { username, domain }) => {
+                            if let Some(tracked) = tracked {
+                                let name = match domain.as_deref() {
+                                    Some(domain) => format!("{username}@{domain}"),
+                                    None => username.clone(),
+                                };
+                                tracked.set_user(&name);
+                            }
+                            let user = AuthenticatedUser { username, domain };
+                            match home_lookup {
+                                Some(lookup) => match lookup.lookup(&user).await {
+                                    Ok(home) => {
+                                        if session
+                                            .set_home_override(&user, home.as_deref())
+                                            .is_err()
+                                        {
+                                            DeferredLoginResult::Unavailable
+                                        } else {
+                                            DeferredLoginResult::Approved(user)
+                                        }
                                     }
-                                }
-                                Err(_) => DeferredLoginResult::Unavailable,
-                            },
-                            None => DeferredLoginResult::Approved(user),
+                                    Err(_) => DeferredLoginResult::Unavailable,
+                                },
+                                None => DeferredLoginResult::Approved(user),
+                            }
                         }
-                    }
-                    Ok(crate::login_passdb::LoginCheck::Rejected) => DeferredLoginResult::Rejected,
-                    Err(crate::login_passdb::PassdbError::TlsRequired) => {
-                        DeferredLoginResult::Rejected
-                    }
-                    Err(_) => DeferredLoginResult::Unavailable,
-                },
-                None => DeferredLoginResult::Unavailable,
+                        Ok(crate::login_passdb::LoginCheck::Rejected) => {
+                            DeferredLoginResult::Rejected
+                        }
+                        Err(crate::login_passdb::PassdbError::TlsRequired) => {
+                            DeferredLoginResult::Rejected
+                        }
+                        Err(_) => DeferredLoginResult::Unavailable,
+                    },
+                    None => DeferredLoginResult::Unavailable,
+                }
             };
+            let result = crate::failure_throttle::guarded_login(
+                throttle,
+                &keys,
+                check,
+                DeferredLoginResult::Rejected,
+                |result| match result {
+                    DeferredLoginResult::Approved(_) => crate::failure_throttle::Verdict::Success,
+                    DeferredLoginResult::Rejected => crate::failure_throttle::Verdict::Failure,
+                    DeferredLoginResult::Unavailable => {
+                        crate::failure_throttle::Verdict::Unavailable
+                    }
+                },
+            )
+            .await;
             if let Some(auditor) = auditor {
                 let outcome = match &result {
                     DeferredLoginResult::Approved(_) => crate::login_audit::LoginOutcome::Success,
@@ -4812,6 +4859,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unauthenticated_sessions_end_at_the_login_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let session = ImapSession::new(
+            crate::user_mailbox::UserMailbox::disabled(),
+            InMemoryAuthenticator::new(),
+            ImapLimits::default(),
+        )
+        .unwrap();
+        // Activity before the login deadline does not extend it.
+        client.write_all(b"a1 NOOP\r\n").await.unwrap();
+        let now = tokio::time::Instant::now();
+        let run = run_imap_session(
+            server,
+            session,
+            now + std::time::Duration::from_secs(3600),
+            true,
+            None,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            None,
+            None,
+            None,
+            None,
+            now + std::time::Duration::from_millis(200),
+        );
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), run).await;
+        assert!(matches!(ended, Ok(Ok((_, ImapLoopEnd::Closed)))));
+        drop(client);
+    }
 
     #[test]
     fn search_day_rejects_days_beyond_the_month() {

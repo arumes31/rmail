@@ -793,7 +793,7 @@ async fn greets_and_responds(mail_root: Option<std::path::PathBuf>) {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(test_tls_config());
 
     let server_handle = tokio::spawn(rmail::pop3::serve(
-        listener, false, false, None, mail_root, None, None, None, None, tls_rx, stop_rx,
+        listener, false, false, None, mail_root, None, None, None, None, tls_rx, None, stop_rx,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -934,7 +934,7 @@ async fn live_pop3_stls_upgrades_and_allows_user_after_handshake() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(server_config);
 
     let server_handle = tokio::spawn(rmail::pop3::serve(
-        listener, false, true, None, None, None, None, None, None, tls_rx, stop_rx,
+        listener, false, true, None, None, None, None, None, None, tls_rx, None, stop_rx,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();

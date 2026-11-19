@@ -505,7 +505,7 @@ async fn serve() -> Result<(), String> {
         }
         let mut router = rmail::http_router(pool.clone(), http_settings.clone())
             .merge(rmail::org_settings::public_router(pool.clone()));
-        // One failure budget for SMTP AUTH and the quarantine sign-in.
+        // One failure budget for SMTP AUTH, IMAP, POP3, ManageSieve and the quarantine sign-in.
         let auth_throttle = rmail::submit::default_throttle();
         // End-user quarantine page API (mailbox sign-in), rate-limited per client IP.
         let user_guard = std::sync::Arc::new(
@@ -1046,6 +1046,7 @@ async fn serve() -> Result<(), String> {
                 Some(connections.clone()),
                 certificates.clone(),
                 spam_learner.clone(),
+                Some(auth_throttle.clone()),
                 stop.subscribe(),
             ));
         }
@@ -1062,6 +1063,7 @@ async fn serve() -> Result<(), String> {
                 Some(connections.clone()),
                 certificates.clone(),
                 spam_learner.clone(),
+                Some(auth_throttle.clone()),
                 stop.subscribe(),
             ));
         }
@@ -1077,6 +1079,7 @@ async fn serve() -> Result<(), String> {
                 Some(dovecot_stats.clone()),
                 Some(connections.clone()),
                 certificates.clone(),
+                Some(auth_throttle.clone()),
                 stop.subscribe(),
             ));
         }
@@ -1092,6 +1095,7 @@ async fn serve() -> Result<(), String> {
                 Some(dovecot_stats.clone()),
                 Some(connections.clone()),
                 certificates.clone(),
+                Some(auth_throttle.clone()),
                 stop.subscribe(),
             ));
         }

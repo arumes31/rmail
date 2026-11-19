@@ -53,9 +53,11 @@ All base images are pinned by digest.
 - **Listeners** are enabled per environment variable (`SMTP_BIND`,
   `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`, `POP3_BIND`,
   `POP3S_BIND`, `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
-  and checked for address collisions at start-up. For authenticated senders the
-  `Received` header leaves out the client's name and IP
-  (`SUBMISSION_HIDE_CLIENT_IP=false` keeps them).
+  and checked for address collisions at start-up. LMTP has no authentication
+  and delivers to any local mailbox: bind it to loopback or an internal network
+  only. One client IP may hold at most 16 connections per mail listener.
+  For authenticated senders the `Received` header leaves out the client's name
+  and IP (`SUBMISSION_HIDE_CLIENT_IP=false` keeps them).
 - **HTTP** serves webmail (`/web/`), the admin center and its API (`/adm/`,
   `/api/`), CalDAV/CardDAV (`/dav/`, `/.well-known/caldav|carddav`),
   ActiveSync (`/Microsoft-Server-ActiveSync`) and autodiscover/autoconfig.
@@ -395,7 +397,8 @@ Never point these variables at a database or scanner that holds real data.
   outbound requests.
 - Secrets are never logged or echoed: database URLs, passwords and keys are
   kept out of errors and `Debug` output, and password buffers are zeroized.
-- Logins are checked in constant time and failed attempts are throttled.
+- Logins are checked in constant time and failed attempts are throttled with
+  one shared budget across SMTP AUTH, IMAP, POP3, ManageSieve, DAV and webmail.
 - Service roles get only the privileges they need; migrations run under a
   separate role.
 - Dependencies are locked in `Cargo.lock`; container images are pinned by

@@ -1472,22 +1472,26 @@ fn merge_classifier(verdict: &mut crate::spam_policy::Verdict, outcome: crate::a
 pub const ALLOW_SCORE_BONUS: f64 = 5.0;
 
 pub const MAX_CONNECTIONS: usize = 128;
-/// Concurrent MX (port 25) connections one client IP may hold, so a single
-/// host cannot take every [`MAX_CONNECTIONS`] slot.
+/// Concurrent connections one client IP may hold on one listener (MX, IMAP,
+/// POP3, ManageSieve, LMTP), so a single host cannot take every session slot.
 // shortcut: keyed by exact IP; an IPv6 client can rotate within its /64, key by prefix if that is abused.
 pub const MAX_CONNECTIONS_PER_IP: usize = 16;
 
 /// Open connections per client IP; a [`PeerSlot`] gives its slot back on drop.
 #[derive(Default)]
-struct PeerSlots(std::sync::Mutex<HashMap<std::net::IpAddr, usize>>);
+pub(crate) struct PeerSlots(std::sync::Mutex<HashMap<std::net::IpAddr, usize>>);
 
-struct PeerSlot {
+pub(crate) struct PeerSlot {
     slots: Arc<PeerSlots>,
     ip: std::net::IpAddr,
 }
 
 impl PeerSlots {
-    fn acquire(self: &Arc<Self>, ip: std::net::IpAddr, limit: usize) -> Option<PeerSlot> {
+    pub(crate) fn acquire(
+        self: &Arc<Self>,
+        ip: std::net::IpAddr,
+        limit: usize,
+    ) -> Option<PeerSlot> {
         let mut open = self
             .0
             .lock()
