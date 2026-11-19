@@ -273,6 +273,28 @@ fn wbxml_reply(root: &Element) -> Response {
         .into_response()
 }
 
+/// The request body, at most `limit` bytes: 413 when it is (or declares
+/// itself) larger, 400 when it breaks off.
+async fn read_body(
+    headers: &HeaderMap,
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<Bytes, StatusCode> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > limit as u64) {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    use http_body_util::BodyExt;
+    match http_body_util::Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn endpoint(
     State(state): State<Arc<ActiveSync>>,
     method: Method,
@@ -288,8 +310,9 @@ async fn endpoint(
         return unauthorized();
     };
     // Read the body only after sign-in: anonymous peers never get it buffered.
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match read_body(&headers, body, MAX_REQUEST).await {
+        Ok(body) => body,
+        Err(status) => return status.into_response(),
     };
     if method == Method::OPTIONS {
         return with_eas_headers(StatusCode::OK.into_response());
@@ -2888,6 +2911,34 @@ mod tests {
             .expect("refused without reading the body")
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn body_read_errors_map_to_413_or_400() {
+        use axum::body::Body;
+        let none = HeaderMap::new();
+        assert_eq!(
+            read_body(&none, Body::from("abc"), 3).await.unwrap(),
+            Bytes::from("abc")
+        );
+        let too_big = read_body(&none, Body::from("abcd"), 3).await;
+        assert_eq!(too_big.unwrap_err(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut declared = HeaderMap::new();
+        declared.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+        // Refused from the header alone: the body is never polled.
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        assert_eq!(
+            read_body(&declared, pending, 3).await.unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let broken = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+            std::io::Error::other("aborted"),
+        )]));
+        assert_eq!(
+            read_body(&none, broken, 3).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     async fn decoded(response: Response) -> Element {
