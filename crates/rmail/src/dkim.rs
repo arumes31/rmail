@@ -357,6 +357,7 @@ pub(crate) fn from_has_multiple_mailboxes(message: &[u8]) -> bool {
 
 fn single_mailbox(value: &str) -> bool {
     let (mut quoted, mut escaped, mut comment, mut angle) = (false, false, 0usize, false);
+    let mut closed = false;
     for c in value.chars() {
         if escaped {
             escaped = false;
@@ -367,7 +368,13 @@ fn single_mailbox(value: &str) -> bool {
             '"' if comment == 0 => quoted = !quoted,
             '(' if !quoted => comment += 1,
             ')' if !quoted && comment > 0 => comment -= 1,
+            // A second angle-addr (`A <a@x> B <b@y>`) is a second mailbox.
+            '<' if !quoted && comment == 0 && closed => return false,
             '<' if !quoted && comment == 0 => angle = true,
+            '>' if !quoted && comment == 0 && angle => {
+                angle = false;
+                closed = true;
+            }
             '>' if !quoted && comment == 0 => angle = false,
             ',' | ':' if !quoted && comment == 0 && !angle => return false,
             _ => {}
@@ -423,6 +430,9 @@ fn addr_spec(value: &str) -> Option<String> {
         if keep {
             match angle.as_mut() {
                 Some(inner) if in_angle => inner.push(c),
+                // Text after the angle-addr (`<a@ok.example> b@victim.example`)
+                // is not part of one mailbox, and a reader may show it.
+                Some(_) if !c.is_whitespace() => return None,
                 _ => bare.push(c),
             }
         }
@@ -449,6 +459,30 @@ pub(crate) fn from_address(message: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_with_text_after_the_angle_addr_or_two_angle_addrs_is_refused() {
+        let from = |value: &str| format!("From: {value}\r\nSubject: s\r\n\r\nb\r\n").into_bytes();
+        assert_eq!(
+            from_address(&from("Alice <alice@ok.example>")).as_deref(),
+            Some("alice@ok.example")
+        );
+        assert_eq!(
+            from_address(&from("<alice@ok.example> (comment)  ")).as_deref(),
+            Some("alice@ok.example")
+        );
+        assert_eq!(
+            from_address(&from("<alice@ok.example> admin@victim.example")),
+            None
+        );
+        assert_eq!(from_address(&from("<alice@ok.example> \"x\"")), None);
+        assert!(from_has_multiple_mailboxes(&from(
+            "A <a@ok.example> B <b@victim.example>"
+        )));
+        assert!(!from_has_multiple_mailboxes(&from(
+            "\"A <x@y>\" <a@ok.example>"
+        )));
+    }
 
     #[test]
     fn check_all_reports_each_key_directory() {

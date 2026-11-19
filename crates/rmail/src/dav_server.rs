@@ -285,6 +285,16 @@ pub struct Usage {
     largest: u64,
 }
 
+/// `name` ends in `.<extension>` (given with or without the dot), the rule
+/// webmail PIM and ActiveSync use: `itemics` or `analytics` are no items.
+fn has_extension(name: &str, extension: &str) -> bool {
+    let extension = extension.trim_start_matches('.');
+    name.len() > extension.len() + 1
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext == extension)
+}
+
 impl Usage {
     pub fn of(dir: &Path, extension: &str) -> Self {
         let mut usage = Self::default();
@@ -294,7 +304,7 @@ impl Usage {
                 .filter(|e| {
                     e.file_name()
                         .to_str()
-                        .is_some_and(|n| segment_ok(n) && n.ends_with(extension))
+                        .is_some_and(|n| segment_ok(n) && has_extension(n, extension))
                 })
                 .take(MAX_ITEMS + 1)
             {
@@ -942,7 +952,7 @@ pub(crate) fn read_collection(dir: &Path, extension: &str) -> Option<Vec<(String
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !(segment_ok(&name) && name.ends_with(extension)) {
+        if !(segment_ok(&name) && has_extension(&name, extension)) {
             continue;
         }
         if entries.len() == MAX_ITEMS {
@@ -1306,7 +1316,7 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
             if access(state, user, owner, *kind, name) != Some(true) {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            if !item.ends_with(kind.extension()) {
+            if !has_extension(item, kind.extension()) {
                 return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
             }
             let marker = match kind {
@@ -1592,6 +1602,20 @@ mod tests {
             (usage.items, usage.bytes),
             (2, MAX_COLLECTION_BYTES + 1 + 15)
         );
+    }
+
+    #[test]
+    fn items_need_a_dotted_extension() {
+        for (name, ok) in [
+            ("a.ics", true),
+            ("analytics", false),
+            ("item_ics", false),
+            (".ics", false),
+            ("a.vcf", false),
+        ] {
+            assert_eq!(has_extension(name, "ics"), ok, "{name}");
+            assert_eq!(has_extension(name, ".ics"), ok, "{name}");
+        }
     }
 
     #[test]

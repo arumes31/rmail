@@ -281,8 +281,15 @@ where
                     continue;
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    // Bounded: refuse excess clients instead of queueing.
+                    // Bounded: refuse excess clients instead of queueing, with
+                    // a proper 4xx so the client defers instead of seeing a
+                    // reset (like the MX listener).
                     let _ = stream.set_nodelay(true);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        stream.write_all(b"421 4.3.2 Too many connections\r\n"),
+                    )
+                    .await;
                     continue;
                 };
                 let peer_slot = match trusted_network(peer.ip()) {

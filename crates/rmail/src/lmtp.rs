@@ -480,12 +480,30 @@ where
             b'\r' => self.line_cr = true,
             b'\n' => self.fail_and_close(out, "Bare LF in command line."),
             _ => {
-                if self.line.len() >= self.config.limits.max_command_line_bytes {
+                if self.line.len() >= self.command_line_limit() {
                     self.fail_and_close(out, "Command line too long.");
                     return;
                 }
                 self.line.push(byte);
             }
+        }
+    }
+
+    /// RFC 4954 4: an `AUTH` command and the responses to its challenges may
+    /// be up to 12288 octets (a long password in base64); other commands keep
+    /// the configured limit.
+    fn command_line_limit(&self) -> usize {
+        const AUTH_LINE_BYTES: usize = 12_288;
+        let auth = self.config.smtp
+            && (self.auth_step.is_some()
+                || self
+                    .line
+                    .get(..5)
+                    .is_some_and(|verb| verb.eq_ignore_ascii_case(b"AUTH ")));
+        if auth {
+            AUTH_LINE_BYTES.max(self.config.limits.max_command_line_bytes)
+        } else {
+            self.config.limits.max_command_line_bytes
         }
     }
 
@@ -1219,4 +1237,65 @@ fn write_message_failure(out: &mut Vec<u8>, recipient: &str, code_status: &str, 
         )
         .as_bytes(),
     );
+}
+
+#[cfg(test)]
+mod auth_line_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// Accepts one login with any password of the right length.
+    struct LongPassword(usize);
+
+    impl RecipientSink for LongPassword {
+        fn rcpt(&mut self, _: &str) -> RcptResult {
+            RcptResult::Accepted
+        }
+        fn deliver(&mut self, _: &str, _: &[u8]) -> DeliveryResult {
+            DeliveryResult::Delivered
+        }
+        fn auth_offered(&self) -> bool {
+            true
+        }
+        fn authenticate(&mut self, login: &str, password: &[u8]) -> AuthResult {
+            if login == "ann@example.test" && password.len() == self.0 {
+                AuthResult::Accepted
+            } else {
+                AuthResult::Rejected
+            }
+        }
+    }
+
+    #[test]
+    fn auth_lines_carry_a_1024_byte_password_but_other_commands_stay_bounded() {
+        let config = Config {
+            auth_requires_tls: false,
+            ..Config::smtp("mx.test", false)
+        };
+        let password = "p".repeat(1024);
+        let plain = base64::engine::general_purpose::STANDARD
+            .encode(format!("\0ann@example.test\0{password}"));
+        let mut session = Session::new(config.clone(), LongPassword(1024)).unwrap();
+        session.feed(b"EHLO c.example\r\n");
+        let reply = session.feed(format!("AUTH PLAIN {plain}\r\n").as_bytes());
+        assert_eq!(
+            String::from_utf8(reply).unwrap(),
+            "235 2.7.0 Authentication successful\r\n"
+        );
+
+        // Same via the 334 continuation line.
+        let mut session = Session::new(config.clone(), LongPassword(1024)).unwrap();
+        session.feed(b"EHLO c.example\r\nAUTH PLAIN\r\n");
+        let reply = session.feed(format!("{plain}\r\n").as_bytes());
+        assert!(String::from_utf8(reply).unwrap().starts_with("235 "));
+
+        let mut session = Session::new(config, LongPassword(1024)).unwrap();
+        session.feed(b"EHLO c.example\r\n");
+        let reply = session.feed(format!("NOOP {}\r\n", "x".repeat(600)).as_bytes());
+        assert!(
+            String::from_utf8(reply)
+                .unwrap()
+                .starts_with("500 5.5.2 Command line too long")
+        );
+    }
 }

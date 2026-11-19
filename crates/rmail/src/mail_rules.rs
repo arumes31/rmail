@@ -212,9 +212,11 @@ pub struct MessageFacts<'a> {
 
 /// Attachment file names, lowercase: the decoded names (RFC 2231 / 2047) of
 /// every part in the webmail and the (deeper) IMAP view, bounded by their
-/// part budgets, plus up to 200 raw `filename=` / `name=` values found
-/// anywhere in the message (RFC 2231 `name*=` forms come from the decoded
-/// names only).
+/// part budgets, plus up to 200 raw `filename=` / `name=` values from any
+/// `Content-*` header line (or its continuation) in the message, so names in
+/// MIME too broken for the parsers still count while body text such as
+/// "set filename=x.exe" does not (RFC 2231 `name*=` forms come from the
+/// decoded names only).
 fn attachment_names(message: &[u8]) -> Vec<String> {
     let mut names: Vec<String> = crate::mime::parts(message)
         .into_iter()
@@ -226,29 +228,41 @@ fn attachment_names(message: &[u8]) -> Vec<String> {
         }
     });
     let raw_limit = names.len() + 200;
-    let text = String::from_utf8_lossy(message).to_ascii_lowercase();
-    for key in ["filename=", "name="] {
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find(key) {
-            let after = &rest[at + key.len()..];
-            // Names are at most 255 characters; this also bounds the work
-            // per match on a body full of `name=` runs.
-            let value: String = if let Some(quoted) = after.strip_prefix('"') {
-                quoted.chars().take_while(|c| *c != '"').take(255).collect()
-            } else {
-                after
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && *c != ';')
-                    .take(255)
-                    .collect()
-            };
-            if !value.is_empty() {
-                names.push(value);
-                if names.len() >= raw_limit {
-                    break;
+    // Line by line, so the message is never copied whole. Base64 bodies never
+    // hold `content-` (`-` is not in the alphabet).
+    let mut in_content_header = false;
+    'lines: for line in message.split(|&byte| byte == b'\n') {
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            in_content_header = line
+                .get(..8)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"content-"));
+        }
+        if !in_content_header {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line[..line.len().min(4096)]).to_ascii_lowercase();
+        for key in ["filename=", "name="] {
+            let mut rest = line.as_str();
+            while let Some(at) = rest.find(key) {
+                let after = &rest[at + key.len()..];
+                // Names are at most 255 characters.
+                let value: String = if let Some(quoted) = after.strip_prefix('"') {
+                    quoted.chars().take_while(|c| *c != '"').take(255).collect()
+                } else {
+                    after
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && *c != ';')
+                        .take(255)
+                        .collect()
+                };
+                if !value.is_empty() {
+                    names.push(value);
+                    if names.len() >= raw_limit {
+                        break 'lines;
+                    }
                 }
+                rest = after;
             }
-            rest = after;
         }
     }
     names
@@ -724,5 +738,13 @@ mod tests {
         let two_from: &[u8] =
             b"From: x@blocked.example\r\nFrom: ok@fine.example\r\nSubject: s\r\n\r\nbody\r\n";
         assert!(evaluate(&rules, &facts(two_from)).reject.is_some());
+        // Body text naming a file is no attachment.
+        let prose: &[u8] =
+            b"From: ok@fine.example\r\nSubject: s\r\n\r\nRun it with filename=setup.exe or name=\"x.exe\"\r\n";
+        assert!(!evaluate(&rules, &facts(prose)).junk);
+        // A header the MIME parsers cannot place still counts.
+        let broken: &[u8] = b"From: ok@fine.example\r\nContent-Type: multipart/mixed\r\n\r\n\
+Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
+        assert!(evaluate(&rules, &facts(broken)).junk);
     }
 }

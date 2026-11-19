@@ -60,7 +60,8 @@ pub struct Pop3Limits {
 impl Default for Pop3Limits {
     fn default() -> Self {
         Self {
-            max_command_line_bytes: 510,
+            // Room for `PASS`/`AUTH PLAIN` with a 1024-byte password.
+            max_command_line_bytes: 2048,
             max_username_bytes: 255,
             max_password_bytes: 1024,
             // Match delivery/IMAP: a listed message must also be retrievable.

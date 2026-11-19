@@ -627,6 +627,13 @@ async fn empty_mailbox(
         return reply(StatusCode::BAD_REQUEST, "confirm must be true");
     }
     let address = address.trim().to_ascii_lowercase();
+    // A domain-scoped admin may only empty mailboxes of its own domains,
+    // like delete/create/list.
+    if let Some(scope) = domain_scope(&headers)
+        && !address_allowed(&scope, &address)
+    {
+        return outside();
+    }
     let Some((_, domain)) = address.rsplit_once('@') else {
         return reply(StatusCode::BAD_REQUEST, "invalid address");
     };

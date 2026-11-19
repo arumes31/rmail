@@ -1534,7 +1534,13 @@ fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
     for line in text.split_inclusive('\n') {
         let continuation = line.starts_with([' ', '\t']);
         if !continuation {
-            skipping = line.len() >= 4 && line[..4].eq_ignore_ascii_case("bcc:");
+            // Same name rule as `header_fields` (which collected the Bcc
+            // recipients above): `Bcc :` is a Bcc field too, and so is
+            // `Resent-Bcc`. Never slice by bytes: the line may be non-ASCII.
+            skipping = line.split_once(':').is_some_and(|(name, _)| {
+                let name = name.trim();
+                name.eq_ignore_ascii_case("bcc") || name.eq_ignore_ascii_case("resent-bcc")
+            });
         }
         if !skipping {
             kept.push_str(line);
@@ -3551,6 +3557,19 @@ mod tests {
         let text = String::from_utf8(message).unwrap();
         assert!(!text.to_ascii_lowercase().contains("hidden"));
         assert!(text.contains("Subject: s\r\n\r\nbody"));
+
+        // Odd spacing, Resent-Bcc and a non-ASCII header must not leak or panic.
+        let (message, recipients) = strip_bcc(
+            "X-N\u{e4}me\u{20ac}: v\r\nTo: b@example.com\r\nBcc : hidden@example.com\r\nResent-Bcc: r@example.com\r\n\r\nbody"
+                .as_bytes(),
+        );
+        assert!(recipients.contains(&"hidden@example.com".to_owned()));
+        let text = String::from_utf8(message).unwrap().to_ascii_lowercase();
+        assert!(
+            !text.contains("hidden") && !text.contains("r@example.com"),
+            "{text}"
+        );
+        assert!(text.contains("to: b@example.com"));
     }
 
     #[test]

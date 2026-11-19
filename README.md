@@ -344,7 +344,10 @@ dependency/            Dependency inventory and CVE audit
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.
 - **Mail access**: IMAP and POP3 over Maildir, ManageSieve, LMTP, per-user and
-  per-domain quotas.
+  per-domain quotas. ManageSieve keeps inactive scripts too (under
+  `SIEVE_STORE_DIR/managesieve/`); only the active one runs at delivery. A
+  stored script that no longer validates is skipped with a log line (that
+  mailbox gets plain delivery) instead of stopping the server.
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
   attachments, all attachments as one ZIP, folder subscriptions shared with
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard

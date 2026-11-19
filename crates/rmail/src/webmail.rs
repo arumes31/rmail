@@ -975,6 +975,39 @@ fn zip_store(files: &[(String, &[u8])]) -> Vec<u8> {
     out
 }
 
+/// RFC 2231 `key*=UTF-8''…` for a non-ASCII parameter value, split into
+/// folded `key*N*=` continuations so no header line gets long.
+fn rfc2231_parameter(key: &str, value: &str) -> String {
+    const CHUNK: usize = 60;
+    let mut chunks: Vec<String> = vec![String::new()];
+    for character in value.chars() {
+        let mut bytes = [0u8; 4];
+        let encoded = percent_encode(character.encode_utf8(&mut bytes));
+        // Never split one character's %XX sequence across two chunks.
+        if chunks
+            .last()
+            .is_some_and(|c| c.len() + encoded.len() > CHUNK)
+        {
+            chunks.push(String::new());
+        }
+        if let Some(last) = chunks.last_mut() {
+            last.push_str(&encoded);
+        }
+    }
+    if chunks.len() == 1 {
+        return format!("{key}*=UTF-8''{}", chunks[0]);
+    }
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| match index {
+            0 => format!("\r\n {key}*0*=UTF-8''{chunk}"),
+            _ => format!("\r\n {key}*{index}*={chunk}"),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -1311,9 +1344,26 @@ pub(crate) fn encode_header(value: &str) -> String {
 
 fn random_token() -> String {
     let mut raw = [0u8; 16];
-    let _ = rustls::crypto::ring::default_provider()
+    if rustls::crypto::ring::default_provider()
         .secure_random
-        .fill(&mut raw);
+        .fill(&mut raw)
+        .is_err()
+    {
+        // Message-IDs and boundaries need uniqueness, not secrecy: never fall
+        // back to sixteen zero bytes shared by every message.
+        use std::hash::{BuildHasher, Hasher};
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(now);
+        hasher.write_u64(count);
+        hasher.write_u32(std::process::id());
+        raw[..8].copy_from_slice(&hasher.finish().to_le_bytes());
+        raw[8..].copy_from_slice(&count.to_le_bytes());
+    }
     raw.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1410,11 +1460,22 @@ fn compose(
                         .all(|c| c.is_ascii_alphanumeric() || "/.+-".contains(c))
             })
             .unwrap_or("application/octet-stream");
+        // RFC 2047 forbids encoded words in quoted parameters (section 5), so
+        // a non-ASCII file name goes out as RFC 2231 `filename*=`; the
+        // encoded-word `name=` stays on Content-Type for older readers
+        // (Outlook), as Thunderbird sends it.
+        let (name_parameter, filename_parameter) = if name.is_ascii() {
+            (format!("name=\"{name}\""), format!("filename=\"{name}\""))
+        } else {
+            (
+                format!("name=\"{}\"", encode_header(&name)),
+                rfc2231_parameter("filename", &name),
+            )
+        };
         message.extend_from_slice(
             format!(
-                "\r\n--{boundary}\r\nContent-Type: {media_type}; name=\"{0}\"\r\n\
-Content-Disposition: attachment; filename=\"{0}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{1}",
-                encode_header(&name),
+                "\r\n--{boundary}\r\nContent-Type: {media_type}; {name_parameter}\r\n\
+Content-Disposition: attachment; {filename_parameter}\r\nContent-Transfer-Encoding: base64\r\n\r\n{0}",
                 base64_lines(&bytes)
             )
             .as_bytes(),
@@ -2646,6 +2707,26 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
 
         let bad: SendRequest = serde_json::from_str(r#"{"to":["not an address"]}"#).unwrap();
         assert!(compose("alice@example.test", &bad, 0).is_err());
+    }
+
+    #[test]
+    fn non_ascii_attachment_names_use_rfc2231() {
+        let long = format!("Rechnung_März_{}.pdf", "ü".repeat(40));
+        for name in ["Rechnung_März.pdf", long.as_str()] {
+            let request: SendRequest = serde_json::from_value(serde_json::json!({
+                "to": ["bob@example.org"],
+                "text": "hi",
+                "attachments": [{"name": name, "type": "application/pdf", "data": "aGk="}]
+            }))
+            .unwrap();
+            let (message, _) = compose("alice@example.test", &request, 0).unwrap();
+            let text = String::from_utf8(message).unwrap();
+            assert!(!text.contains("filename=\"=?"), "{text}");
+            assert!(text.contains("filename*"), "{text}");
+            assert!(text.lines().all(|line| line.len() <= 998));
+            let parts = crate::mime::parts(text.as_bytes());
+            assert_eq!(parts[1].filename.as_deref(), Some(name));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

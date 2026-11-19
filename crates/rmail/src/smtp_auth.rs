@@ -42,7 +42,8 @@ impl Default for SmtpAuthPolicy {
             default_domain: None,
             max_inflight: 4,
             max_candidates: 32,
-            max_password_bytes: 256,
+            // Every password an admin may set (`admin_users::MAX_PASSWORD_BYTES`).
+            max_password_bytes: crate::admin_users::MAX_PASSWORD_BYTES,
             max_rounds_total: 1_000_000,
             total_timeout: Duration::from_secs(5),
         }
@@ -1505,7 +1506,11 @@ mod tests {
             Err(SmtpAuthError::InvalidInput)
         ));
         assert!(matches!(
-            auth.authenticate("a@b", &vec![b'x'; 257]).await,
+            auth.authenticate(
+                "a@b",
+                &vec![b'x'; crate::admin_users::MAX_PASSWORD_BYTES + 1]
+            )
+            .await,
             Err(SmtpAuthError::LimitExceeded)
         ));
     }
