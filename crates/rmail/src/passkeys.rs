@@ -532,6 +532,9 @@ impl PasskeyService {
     }
 
     /// Request options for a discoverable sign-in (no user name involved).
+    /// webauthn-rs 0.6 requests user verification (`Required`) here and its
+    /// finish step refuses an assertion without the UV flag, which is why a
+    /// passkey sign-in counts as both factors. Recheck on a major upgrade.
     pub fn login_start(&self, kind: Kind, now_ms: u64) -> Result<(String, Value), PasskeyError> {
         let (options, state) = self
             .webauthn
