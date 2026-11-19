@@ -1450,7 +1450,7 @@ pub async fn serve(
     let _ = tls; // Available for ManageSieve STARTTLS capability
     let mut sessions = tokio::task::JoinSet::new();
     let permits = session_permits();
-    let peer_slots = std::sync::Arc::new(crate::mx::PeerSlots::default());
+    let slots = std::sync::Arc::new(crate::imap::ConnectionSlots::default());
 
     loop {
         if *stop.borrow() {
@@ -1484,7 +1484,10 @@ pub async fn serve(
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     continue;
                 };
-                let Some(peer_slot) = peer_slots.acquire(peer.ip(), crate::mx::MAX_CONNECTIONS_PER_IP) else {
+                // shortcut: logged-in sessions keep their per-IP slot (sessions end after 300 s).
+                let Some(slot) = crate::imap::LoginSlot::acquire(&slots, peer.ip()) else {
+                    let mut stream = stream;
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"BYE \"Too many connections from your address\"\r\n").await;
                     continue;
                 };
                 let tls = tls.clone();
@@ -1499,7 +1502,7 @@ pub async fn serve(
                 };
                 sessions.spawn(async move {
                     let _permit = permit;
-                    let _peer_slot = peer_slot;
+                    let _slot = slot;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
                     let _ = tokio::time::timeout_at(deadline, handle_sieve_session(stream, tls, require_tls, stats, passdb, library, guard, deadline)).await;
                 });

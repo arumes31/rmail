@@ -1474,51 +1474,55 @@ pub const ALLOW_SCORE_BONUS: f64 = 5.0;
 pub const MAX_CONNECTIONS: usize = 128;
 /// Concurrent connections one client IP may hold on one listener (MX, IMAP,
 /// POP3, ManageSieve, LMTP), so a single host cannot take every session slot.
+/// IMAP and POP3 count only connections not yet logged in (see
+/// `imap::LoginSlot`).
 // shortcut: keyed by exact IP; an IPv6 client can rotate within its /64, key by prefix if that is abused.
 pub const MAX_CONNECTIONS_PER_IP: usize = 16;
 
-/// Open connections per client IP; a [`PeerSlot`] gives its slot back on drop.
-#[derive(Default)]
-pub(crate) struct PeerSlots(std::sync::Mutex<HashMap<std::net::IpAddr, usize>>);
+/// Open connections per key (client IP, or user and IP); a [`PeerSlot`]
+/// gives its slot back on drop.
+pub(crate) struct PeerSlots<K = std::net::IpAddr>(std::sync::Mutex<HashMap<K, usize>>);
 
-pub(crate) struct PeerSlot {
-    slots: Arc<PeerSlots>,
-    ip: std::net::IpAddr,
+impl<K> Default for PeerSlots<K> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(HashMap::new()))
+    }
 }
 
-impl PeerSlots {
-    pub(crate) fn acquire(
-        self: &Arc<Self>,
-        ip: std::net::IpAddr,
-        limit: usize,
-    ) -> Option<PeerSlot> {
+pub(crate) struct PeerSlot<K: std::hash::Hash + Eq = std::net::IpAddr> {
+    slots: Arc<PeerSlots<K>>,
+    key: K,
+}
+
+impl<K: std::hash::Hash + Eq + Clone> PeerSlots<K> {
+    pub(crate) fn acquire(self: &Arc<Self>, key: K, limit: usize) -> Option<PeerSlot<K>> {
         let mut open = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = open.entry(ip).or_insert(0);
+        let count = open.entry(key.clone()).or_insert(0);
         if *count >= limit {
             return None;
         }
         *count += 1;
         Some(PeerSlot {
             slots: self.clone(),
-            ip,
+            key,
         })
     }
 }
 
-impl Drop for PeerSlot {
+impl<K: std::hash::Hash + Eq> Drop for PeerSlot<K> {
     fn drop(&mut self) {
         let mut open = self
             .slots
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = open.get_mut(&self.ip) {
+        if let Some(count) = open.get_mut(&self.key) {
             *count -= 1;
             if *count == 0 {
-                open.remove(&self.ip);
+                open.remove(&self.key);
             }
         }
     }

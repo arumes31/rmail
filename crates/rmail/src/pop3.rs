@@ -275,7 +275,7 @@ pub struct Pop3Session<'a, S: MessageStore> {
     auth_failures: u32,
 }
 
-/// Failed logins after which the connection is closed (IMAP does the same).
+/// Failed logins after which the connection is closed (IMAP allows 10).
 const MAX_AUTH_FAILURES: u32 = 3;
 
 /// One POP3 login waiting for an asynchronous passdb decision.
@@ -309,6 +309,8 @@ pub enum DeferredPop3Result {
     Approved(crate::imap::AuthenticatedUser),
     Rejected,
     Unavailable,
+    /// Valid login, but the user has too many connections from this IP.
+    TooManyConnections,
 }
 
 impl<'a, S: MessageStore> Pop3Session<'a, S> {
@@ -397,6 +399,11 @@ impl<'a, S: MessageStore> Pop3Session<'a, S> {
                 self.record_login(crate::dovecot_stats::AuthOutcome::Unavailable);
                 self.username = None;
                 self.error("authentication unavailable")
+            }
+            DeferredPop3Result::TooManyConnections => {
+                self.record_login(crate::dovecot_stats::AuthOutcome::Unavailable);
+                self.username = None;
+                self.error("[SYS/TEMP] too many connections for this user from your address")
             }
         }
     }
@@ -1614,7 +1621,7 @@ pub async fn serve(
 ) -> Result<(), &'static str> {
     let mut sessions = tokio::task::JoinSet::new();
     let permits = session_permits();
-    let peer_slots = std::sync::Arc::new(crate::mx::PeerSlots::default());
+    let slots = std::sync::Arc::new(crate::imap::ConnectionSlots::default());
 
     loop {
         if *stop.borrow() {
@@ -1648,7 +1655,11 @@ pub async fn serve(
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     continue;
                 };
-                let Some(peer_slot) = peer_slots.acquire(peer.ip(), crate::mx::MAX_CONNECTIONS_PER_IP) else {
+                let Some(slot) = crate::imap::LoginSlot::acquire(&slots, peer.ip()) else {
+                    if !implicit_tls {
+                        let mut stream = stream;
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"-ERR [SYS/TEMP] too many connections from your address\r\n").await;
+                    }
                     continue;
                 };
                 let tls = tls.clone();
@@ -1661,9 +1672,8 @@ pub async fn serve(
                 let throttle = throttle.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
-                    let _peer_slot = peer_slot;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-                    let _ = tokio::time::timeout_at(deadline, handle_pop3_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, throttle, deadline)).await;
+                    let _ = tokio::time::timeout_at(deadline, handle_pop3_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, throttle, slot, deadline)).await;
                 });
             }
         }
@@ -1695,6 +1705,7 @@ async fn handle_pop3_session(
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
+    mut slot: crate::imap::LoginSlot,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
     let _stats_guard = stats.as_ref().map(|stats| {
@@ -1762,6 +1773,7 @@ async fn handle_pop3_session(
             registry_guard.as_ref(),
             auditor.as_deref(),
             throttle.as_deref(),
+            &mut slot,
         )
         .await?;
         return Ok(());
@@ -1780,6 +1792,7 @@ async fn handle_pop3_session(
         registry_guard.as_ref(),
         auditor.as_deref(),
         throttle.as_deref(),
+        &mut slot,
     )
     .await?;
     let Pop3LoopEnd::StartTls = outcome else {
@@ -1805,6 +1818,7 @@ async fn handle_pop3_session(
         registry_guard.as_ref(),
         auditor.as_deref(),
         throttle.as_deref(),
+        &mut slot,
     )
     .await?;
     Ok(())
@@ -1834,6 +1848,7 @@ async fn run_pop3_session<T>(
     tracked: Option<&crate::connection_registry::TrackedConnection>,
     auditor: Option<&crate::login_audit::LoginAuditor>,
     throttle: Option<&crate::failure_throttle::FailureThrottle>,
+    slot: &mut crate::imap::LoginSlot,
 ) -> Result<Pop3LoopEnd, &'static str>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1960,12 +1975,19 @@ where
                             DeferredPop3Result::Rejected => {
                                 crate::failure_throttle::Verdict::Failure
                             }
-                            DeferredPop3Result::Unavailable => {
+                            DeferredPop3Result::Unavailable
+                            | DeferredPop3Result::TooManyConnections => {
                                 crate::failure_throttle::Verdict::Unavailable
                             }
                         },
                     )
                     .await;
+                    let result = match result {
+                        DeferredPop3Result::Approved(user) if !slot.login(&user) => {
+                            DeferredPop3Result::TooManyConnections
+                        }
+                        result => result,
+                    };
                     if let Some(auditor) = auditor {
                         let outcome = match &result {
                             DeferredPop3Result::Approved(_) => {
@@ -1974,7 +1996,8 @@ where
                             DeferredPop3Result::Rejected => {
                                 crate::login_audit::LoginOutcome::Failure
                             }
-                            DeferredPop3Result::Unavailable => {
+                            DeferredPop3Result::Unavailable
+                            | DeferredPop3Result::TooManyConnections => {
                                 crate::login_audit::LoginOutcome::Unavailable
                             }
                         };
