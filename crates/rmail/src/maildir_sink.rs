@@ -282,14 +282,14 @@ pub fn install_store_quota(mail_root: &Path, config: Arc<crate::quota_report::Qu
         .insert(mail_root.to_path_buf(), config);
 }
 
-/// Admit a user write of `bytes` into `maildir_root` (the Maildir of
-/// `address`) under the same quotas and usage totals as delivery, and charge
-/// it. A write that then fails stays charged until the cache expires.
-pub fn reserve_store_quota(
+/// Admit a user write into `maildir_root` (the Maildir of `address`) under
+/// the same quotas and usage totals as delivery. `bytes` is only computed
+/// when a limit applies. Call [`charge_store_quota`] once the write succeeded.
+pub fn check_store_quota(
     mail_root: &Path,
     address: &str,
     maildir_root: &Path,
-    bytes: u64,
+    bytes: impl FnOnce() -> Result<u64, crate::imap::MailboxError>,
 ) -> Result<(), crate::imap::MailboxError> {
     let config = STORE_QUOTAS
         .lock()
@@ -299,10 +299,7 @@ pub fn reserve_store_quota(
     let Some(config) = config else {
         return Ok(());
     };
-    let (_, domain) = address
-        .rsplit_once('@')
-        .ok_or(crate::imap::MailboxError::Unavailable)?;
-    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let domain = store_domain(address).ok_or(crate::imap::MailboxError::Unavailable)?;
     let user_limit = config
         .users
         .iter()
@@ -313,6 +310,9 @@ pub fn reserve_store_quota(
         .iter()
         .find(|(known, _)| known.trim_end_matches('.').eq_ignore_ascii_case(&domain))
         .map(|(_, limit)| (domain.as_str(), *limit));
+    if user_limit.is_none() && domain_limit.is_none() {
+        return Ok(());
+    }
     let usage_limits = UsageLimits {
         max_entries: DELIVERY_SCAN_ENTRIES,
         ..UsageLimits::default()
@@ -327,15 +327,27 @@ pub fn reserve_store_quota(
         Some(&view),
         maildir_root,
         usage_limits,
-        bytes,
+        bytes()?,
     ) {
         Some(failure) if failure.code == 452 => Err(crate::imap::MailboxError::OverQuota),
         Some(_) => Err(crate::imap::MailboxError::Unavailable),
-        None => {
-            charge_usage(mail_root, Some(&domain), maildir_root, bytes);
-            Ok(())
-        }
+        None => Ok(()),
     }
+}
+
+/// Add a successful user write to the cached usage totals.
+pub fn charge_store_quota(mail_root: &Path, address: &str, maildir_root: &Path, bytes: u64) {
+    charge_usage(
+        mail_root,
+        store_domain(address).as_deref(),
+        maildir_root,
+        bytes,
+    );
+}
+
+fn store_domain(address: &str) -> Option<String> {
+    let (_, domain) = address.rsplit_once('@')?;
+    Some(domain.trim().trim_end_matches('.').to_ascii_lowercase())
 }
 
 impl MaildirSink {

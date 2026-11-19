@@ -61,7 +61,7 @@ async fn mx_directory_postgres_contract() {
         &mut owner,
         "INSERT INTO rmail.identity_imports
             (source_key,codec_version,descriptor,fingerprint,table_count,row_count)
-         VALUES('mx-contract',1,decode('00','hex'),decode(repeat('00',32),'hex'),2,9)",
+         VALUES('mx-contract',1,decode('00','hex'),decode(repeat('00',32),'hex'),2,10)",
     )
     .await;
     exec(
@@ -76,7 +76,7 @@ async fn mx_directory_postgres_contract() {
         &mut owner,
         "INSERT INTO rmail.identity_generations
             (import_id,mapping,projection_version,domain_count,user_count,status)
-         SELECT id,decode('00','hex'),1,4,5,'active'
+         SELECT id,decode('00','hex'),1,5,5,'active'
             FROM rmail.identity_imports WHERE source_key='mx-contract'",
     )
     .await;
@@ -92,7 +92,8 @@ async fn mx_directory_postgres_contract() {
                 (0,'example.test',false,false,NULL,false,NULL),
                 (1,'bin.test',NULL::boolean,true,'catch@example.test',NULL::boolean,NULL),
                 (2,'old.test',false,false,NULL,true,'new.example'),
-                (3,'off.test',true,false,NULL,false,NULL)
+                (3,'off.test',true,false,NULL,false,NULL),
+                (4,'alias.test',false,false,NULL,true,'example.test')
             ) d(n,name,disabled,bin,bin_address,fwd,fwd_domain)",
     )
     .await;
@@ -174,6 +175,15 @@ async fn mx_directory_postgres_contract() {
         Route::Deliver(vec!["who@new.example".into()])
     );
     assert_eq!(rejected(route("x@off.test").await), "5.1.2");
+    // A domain alias onto a local domain resolves at RCPT: unknown users are refused.
+    assert_eq!(
+        route("Alice@alias.test").await,
+        Route::Deliver(vec![
+            "alice@example.test".into(),
+            "copy@remote.example".into()
+        ])
+    );
+    assert_eq!(rejected(route("nobody@alias.test").await), "5.1.1");
     assert_eq!(rejected(route("x@elsewhere.example").await), "5.7.1");
 
     let local = |domain: &'static str| {

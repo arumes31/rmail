@@ -1438,12 +1438,8 @@ pub(crate) fn file_copy(
         },
     )
     .map_err(|_| MailboxError::Unavailable)?;
-    crate::maildir_sink::reserve_store_quota(
-        mail_root,
-        address,
-        &mailbox_root,
-        message.len() as u64,
-    )?;
+    let bytes = message.len() as u64;
+    crate::maildir_sink::check_store_quota(mail_root, address, &mailbox_root, || Ok(bytes))?;
     let path = mailbox_root.join(format!(".{folder}"));
     let maildir = if path.is_dir() {
         crate::maildir::Maildir::open(&path)
@@ -1455,6 +1451,7 @@ pub(crate) fn file_copy(
     let entry = maildir
         .deliver(message, limits)
         .map_err(|_| MailboxError::Limit)?;
+    crate::maildir_sink::charge_store_quota(mail_root, address, &mailbox_root, bytes);
     maildir
         .set_flags(&entry, flags, limits)
         .map_err(|_| MailboxError::Unavailable)?;

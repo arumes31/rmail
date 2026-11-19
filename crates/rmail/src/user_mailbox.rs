@@ -99,12 +99,21 @@ impl UserMailbox {
     }
 
     /// Operator quota check for user writes (APPEND, COPY).
-    fn reserve(&self, bytes: u64) -> Result<(), MailboxError> {
+    fn check_quota(
+        &self,
+        bytes: impl FnOnce() -> Result<u64, MailboxError>,
+    ) -> Result<(), MailboxError> {
         match (&self.mail_root, &self.owner) {
             (Some(root), Some((address, maildir))) => {
-                crate::maildir_sink::reserve_store_quota(root, address, maildir, bytes)
+                crate::maildir_sink::check_store_quota(root, address, maildir, bytes)
             }
             _ => Ok(()),
+        }
+    }
+
+    fn charge_quota(&self, bytes: u64) {
+        if let (Some(root), Some((address, maildir))) = (&self.mail_root, &self.owner) {
+            crate::maildir_sink::charge_store_quota(root, address, maildir, bytes);
         }
     }
 }
@@ -261,22 +270,35 @@ impl Mailbox for UserMailbox {
         remove: bool,
     ) -> Result<Vec<u32>, MailboxError> {
         // A move stays in the same Maildir and adds nothing to the usage.
-        if !remove && let Some(maildir) = &self.active {
-            let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
-            let bytes = maildir.snapshot(from)?.map_or(0, |snapshot| {
-                snapshot
-                    .messages
-                    .iter()
-                    .filter(|message| wanted.contains(&message.uid))
-                    .map(|message| message.size)
-                    .sum()
-            });
-            self.reserve(bytes)?;
+        // Copies into Trash stay free so an over-quota user can still delete
+        // with COPY + EXPUNGE (Dovecot's usual `Trash:ignore`).
+        let mut charged = None;
+        if !remove
+            && !is_trash(to)
+            && let Some(maildir) = &self.active
+        {
+            self.check_quota(|| {
+                let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
+                let bytes = maildir.snapshot(from)?.map_or(0, |snapshot| {
+                    snapshot
+                        .messages
+                        .iter()
+                        .filter(|message| wanted.contains(&message.uid))
+                        .map(|message| message.size)
+                        .sum()
+                });
+                charged = Some(bytes);
+                Ok(bytes)
+            })?;
         }
-        match &mut self.active {
-            Some(maildir) => maildir.copy(from, uids, to, remove),
-            None => Err(MailboxError::NotFound),
+        let copied = match &mut self.active {
+            Some(maildir) => maildir.copy(from, uids, to, remove)?,
+            None => return Err(MailboxError::NotFound),
+        };
+        if let Some(bytes) = charged {
+            self.charge_quota(bytes);
         }
+        Ok(copied)
     }
 
     fn append(
@@ -285,11 +307,13 @@ impl Mailbox for UserMailbox {
         message: &[u8],
         flags: &[String],
     ) -> Result<u32, MailboxError> {
-        self.reserve(message.len() as u64)?;
-        match &mut self.active {
-            Some(maildir) => maildir.append(mailbox, message, flags),
-            None => Err(MailboxError::NotFound),
-        }
+        self.check_quota(|| Ok(message.len() as u64))?;
+        let uid = match &mut self.active {
+            Some(maildir) => maildir.append(mailbox, message, flags)?,
+            None => return Err(MailboxError::NotFound),
+        };
+        self.charge_quota(message.len() as u64);
+        Ok(uid)
     }
 
     fn set_internal_date(
@@ -303,6 +327,14 @@ impl Mailbox for UserMailbox {
             None => Err(MailboxError::NotFound),
         }
     }
+}
+
+/// The conventional Trash names IMAP LIST marks as `\Trash`.
+fn is_trash(mailbox: &str) -> bool {
+    matches!(
+        mailbox.to_ascii_lowercase().as_str(),
+        "trash" | "deleted items" | "deleted messages"
+    )
 }
 
 pub(crate) fn valid_user(value: &str) -> bool {
@@ -497,6 +529,12 @@ mod tests {
             assert_eq!(
                 mailbox.copy("INBOX", &[uid], "INBOX", false),
                 Err(MailboxError::OverQuota)
+            );
+            // Deleting via COPY into Trash still works.
+            mailbox.create_mailbox("Trash").unwrap();
+            assert_eq!(
+                mailbox.copy("INBOX", &[uid], "Trash", false).unwrap(),
+                vec![uid]
             );
             // A move adds nothing to the usage.
             mailbox.create_mailbox("Archive").unwrap();
