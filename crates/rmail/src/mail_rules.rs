@@ -231,16 +231,22 @@ fn attachment_names(message: &[u8]) -> Vec<String> {
         let mut rest = text.as_str();
         while let Some(at) = rest.find(key) {
             let after = &rest[at + key.len()..];
+            // Names are at most 255 characters; this also bounds the work
+            // per match on a body full of `name=` runs.
             let value: String = if let Some(quoted) = after.strip_prefix('"') {
-                quoted.chars().take_while(|c| *c != '"').collect()
+                quoted.chars().take_while(|c| *c != '"').take(255).collect()
             } else {
                 after
                     .chars()
                     .take_while(|c| !c.is_whitespace() && *c != ';')
+                    .take(255)
                     .collect()
             };
-            if !value.is_empty() && names.len() < raw_limit {
+            if !value.is_empty() {
                 names.push(value);
+                if names.len() >= raw_limit {
+                    break;
+                }
             }
             rest = after;
         }
@@ -250,7 +256,7 @@ fn attachment_names(message: &[u8]) -> Vec<String> {
 
 fn address_matches(pattern: &str, address: &str) -> bool {
     let pattern = pattern.trim().to_ascii_lowercase();
-    let address = address.trim().to_ascii_lowercase();
+    let address = address.trim().trim_end_matches('.').to_ascii_lowercase();
     if let Some(domain) = pattern.strip_prefix('@') {
         return address
             .rsplit_once('@')
@@ -323,7 +329,10 @@ fn condition_matches(condition: &Condition, view: &View<'_>) -> bool {
             let names = view.names.get_or_init(|| attachment_names(facts.message));
             extensions.iter().any(|ext| {
                 let ext = format!(".{}", ext.trim_start_matches('.').to_ascii_lowercase());
-                names.iter().any(|n| n.ends_with(&ext))
+                // Windows drops trailing dots and spaces: `x.exe.` saves as `x.exe`.
+                names
+                    .iter()
+                    .any(|n| n.trim_end_matches(['.', ' ']).ends_with(&ext))
             })
         }
         Condition::SizeOver { bytes } => facts.message.len() as u64 > *bytes,
@@ -704,6 +713,9 @@ mod tests {
             b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"safe.txt\"; filename*=UTF-8''evil.exe\r\n\r\nMZ\r\n--b--\r\n",
             // Inside a forwarded message, which IMAP clients open.
             b"Content-Type: message/rfc822\r\n\r\nContent-Type: application/octet-stream; name*=''x%2eexe\r\n\r\nMZ\r\n",
+            // Windows saves `x.exe.` and `x.exe ` as `x.exe`.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"x.exe.\"\r\n\r\nMZ\r\n--b--\r\n",
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"x.exe \"\r\n\r\nMZ\r\n--b--\r\n",
         ] {
             let outcome = evaluate(&rules, &facts(message));
             assert!(outcome.junk, "{}", String::from_utf8_lossy(message));

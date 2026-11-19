@@ -16,7 +16,7 @@ const CLASSIFIER_WEIGHT: f32 = 0.70;
 const LLM_WEIGHT: f32 = 0.30;
 /// LLM spam score at risk level zero.
 const LLM_SPAM_BASE: f32 = 0.55;
-/// LLM clean score at risk level zero.
+/// LLM score of every "not spam" answer.
 const LLM_CLEAN_BASE: f32 = 0.45;
 /// LLM score step per risk level.
 const LLM_RISK_STEP: f32 = 0.15;
@@ -191,7 +191,11 @@ fn llm_spam_score(answer: &LlmAnswer) -> f32 {
     if answer.is_spam {
         (LLM_SPAM_BASE + LLM_RISK_STEP * risk).min(1.0)
     } else {
-        (LLM_CLEAN_BASE - LLM_RISK_STEP * risk).max(0.0)
+        // Risk is "0 benign .. 3 severe" in the prompt, so it must never make a
+        // "not spam" answer clear harder: a contradictory "not spam, severe
+        // risk" (or one steered by text in the message) scores like any other
+        // "not spam" answer.
+        LLM_CLEAN_BASE
     }
 }
 
@@ -346,9 +350,18 @@ mod tests {
 
     #[test]
     fn llm_can_downgrade_to_suspect() {
-        let answer = llm(false, false, 3);
-        assert_eq!(decide_default(0.90, 0.0), Verdict::Spam);
-        assert_eq!(decide_with_llm(0.90, 0.0, &answer), Verdict::Suspect);
+        let answer = llm(false, false, 0);
+        assert_eq!(decide_default(0.70, 0.0), Verdict::Spam);
+        assert_eq!(decide_with_llm(0.70, 0.0, &answer), Verdict::Suspect);
+        // A "not spam" answer claiming severe risk clears no harder.
+        assert_eq!(
+            decide_with_llm(0.70, 0.0, &llm(false, false, 3)),
+            Verdict::Suspect
+        );
+        assert_eq!(
+            decide_with_llm(0.90, 0.0, &llm(false, false, 3)),
+            Verdict::Spam
+        );
     }
 
     #[test]
@@ -486,15 +499,15 @@ mod tests {
     fn llm_score_follows_risk_levels() {
         for (risk, spam_score, clean_score) in [
             (0, 0.55_f32, 0.45_f32),
-            (1, 0.70, 0.30),
-            (2, 0.85, 0.15),
-            (3, 1.00, 0.00),
+            (1, 0.70, 0.45),
+            (2, 0.85, 0.45),
+            (3, 1.00, 0.45),
         ] {
             assert_close(llm_spam_score(&llm(true, false, risk)), spam_score);
             assert_close(llm_spam_score(&llm(false, false, risk)), clean_score);
         }
         assert_close(llm_spam_score(&llm(true, false, 255)), 1.0);
-        assert_close(llm_spam_score(&llm(false, false, 255)), 0.0);
+        assert_close(llm_spam_score(&llm(false, false, 255)), 0.45);
     }
 
     #[test]

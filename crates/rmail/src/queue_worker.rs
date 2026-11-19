@@ -152,10 +152,16 @@ where
             } else if state == QueueState::Failed
                 && let Some(dsn) = dsn
             {
-                let generated = enqueue_dsns(spool, &job, now, policy, dsn)?;
-                summary.dsns_enqueued += generated.enqueued;
-                summary.dsn_duplicates += generated.duplicates;
-                spool.remove(&job.id)?;
+                // One job whose DSN cannot be built must not stop the cycle
+                // for every other job; it stays and is retried next cycle.
+                match enqueue_dsns(spool, &job, now, policy, dsn) {
+                    Ok(generated) => {
+                        summary.dsns_enqueued += generated.enqueued;
+                        summary.dsn_duplicates += generated.duplicates;
+                        spool.remove(&job.id)?;
+                    }
+                    Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
+                }
             } else if state == QueueState::Failed && failed_retention_over(&job, now) {
                 spool.remove(&job.id)?;
             }
@@ -210,10 +216,14 @@ where
             } else {
                 summary.failed += 1;
                 if let Some(dsn) = dsn {
-                    let generated = enqueue_dsns(spool, &job, now, policy, dsn)?;
-                    summary.dsns_enqueued += generated.enqueued;
-                    summary.dsn_duplicates += generated.duplicates;
-                    spool.remove(&job.id)?;
+                    match enqueue_dsns(spool, &job, now, policy, dsn) {
+                        Ok(generated) => {
+                            summary.dsns_enqueued += generated.enqueued;
+                            summary.dsn_duplicates += generated.duplicates;
+                            spool.remove(&job.id)?;
+                        }
+                        Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
+                    }
                 }
             }
         }

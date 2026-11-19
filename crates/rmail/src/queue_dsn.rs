@@ -189,7 +189,16 @@ pub fn enqueue_dsns(
     };
     for (index, report) in reports.into_iter().enumerate() {
         let id = dsn_job_id(&job.id, index);
-        let recipient = RecipientState::new(&job.sender)?;
+        // The sender rules allow `/` (SRS hashes), the recipient rules do not:
+        // such a sender cannot be a queue recipient, so its DSN is dropped
+        // rather than failing (and blocking) the queue worker.
+        let Ok(recipient) = RecipientState::new(&job.sender) else {
+            eprintln!(
+                "rmail: DSN for job {} dropped: sender is not deliverable",
+                job.id
+            );
+            continue;
+        };
         // Null reverse-path: a failed DSN must not generate another DSN.
         let dsn_job = QueueJob::new(id, "<>", vec![recipient], report, now, queue_policy)?;
         match spool.publish(&dsn_job) {
@@ -468,6 +477,19 @@ mod tests {
             }
         );
         assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+    }
+
+    #[test]
+    fn sender_with_slash_drops_the_dsn_instead_of_failing() {
+        // `/` is allowed in a queue sender (SRS hashes) but not in a recipient.
+        let root = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        let mut job = failed_job();
+        job.sender = "SRS0=ab/c=XY=example.org=user@mx.example.test".into();
+        let summary = enqueue_dsns(&spool, &job, 1_700_000_000, policy(), &dsn()).unwrap();
+        assert_eq!(summary.generated, 1);
+        assert_eq!(summary.enqueued, 0);
+        assert!(spool.list(10).unwrap().jobs.is_empty());
     }
 
     #[test]

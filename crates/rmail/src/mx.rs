@@ -122,7 +122,8 @@ pub fn route_from(address: &str, domain: Option<&DomainRow>, user: Option<&UserR
         if !user.redirect_only {
             targets.insert(0, user.address.to_ascii_lowercase());
         }
-        targets.dedup();
+        let mut seen = std::collections::HashSet::new();
+        targets.retain(|target| seen.insert(target.clone()));
         if targets.is_empty() || targets.len() > MAX_TARGETS {
             return Route::Rejected(Failure::permanent("5.1.1", "No such user here"));
         }
@@ -444,7 +445,7 @@ impl ContentFilter {
             },
         };
         if let Some(config) = &self.antispam {
-            let parts = crate::antispam::mime::parts_from_message(
+            let mut parts = crate::antispam::mime::parts_from_message(
                 message,
                 &crate::antispam::mime::Envelope {
                     helo,
@@ -453,9 +454,17 @@ impl ContentFilter {
                     rcpt_count: recipients.len(),
                 },
             );
+            // Our own SPF/DKIM/DMARC results (from rspamd) are trustworthy.
+            parts.auth_results = own_auth_results(verdict.headers.as_bytes(), &self.authserv_id);
+            parts.auth_results_trusted = !parts.auth_results.is_empty();
             // No verdict: the sink holds the message and the scan is retried.
             match crate::antispam::evaluate_parts(config, parts).await {
                 Ok(outcome) => match outcome.verdict {
+                    // A retry can never scan this message: Junk it now
+                    // instead of holding it for 24 hours.
+                    crate::antispam::Verdict::Unavailable { reason, .. } if unscannable(reason) => {
+                        mark_unscanned(&mut verdict);
+                    }
                     crate::antispam::Verdict::Unavailable { tier, reason }
                         if reason != crate::antispam::UnavailableReason::Disabled =>
                     {
@@ -504,10 +513,14 @@ impl ContentFilter {
             None => crate::spam_policy::SpamThresholds::default(),
         };
         match result.effective_policy() {
-            // rspamd's own reject/greylist stand; otherwise the admin tiers
+            // rspamd's own reject/soft reject stand; otherwise the admin tiers
             // decide tag / Junk / reject from the score.
+            // `greylist` is only rspamd's score band (4 by default): rmail
+            // keeps no rspamd greylist state and greylists itself (see
+            // `check_data`), so answering it with 451 would defer such mail on
+            // every retry until the sender gives up.
             // An allow entry can be spoofed, so it only lowers the score.
-            RspamdPolicy::Accept | RspamdPolicy::AddHeader => {
+            RspamdPolicy::Accept | RspamdPolicy::AddHeader | RspamdPolicy::Greylist => {
                 let bonus = if allowed { ALLOW_SCORE_BONUS } else { 0.0 };
                 let mut verdict = thresholds.apply(result.score - bonus, result.required_score)?;
                 if !self.authserv_id.is_empty() {
@@ -518,11 +531,6 @@ impl ContentFilter {
                 }
                 Ok(verdict)
             }
-            RspamdPolicy::Greylist => Err(Failure::new(
-                451,
-                "4.7.1",
-                "Greylisted, please try again later",
-            )),
             RspamdPolicy::SoftReject => Err(Failure::new(451, "4.7.1", "Try again later")),
             RspamdPolicy::Reject => Err(Failure::new(554, "5.7.1", "Message rejected as spam")),
             RspamdPolicy::Unavailable => {
@@ -678,6 +686,9 @@ impl SrsRewriter {
             .map_err(|_| ())
     }
 }
+
+/// Delivery targets grouped by the envelope sender they are published with.
+type SenderGroups = Vec<(Option<String>, Vec<String>)>;
 
 /// Session sink: validates recipients, then publishes one queue job.
 pub struct MxSink {
@@ -854,12 +865,11 @@ impl MxSink {
         targets
     }
 
-    fn publish_targets(&self, targets: Vec<String>, message: &[u8]) -> DeliveryResult {
-        if targets.is_empty() {
-            return DeliveryResult::Delivered;
-        }
-        // External targets get the SRS-rewritten sender so SPF passes at the
-        // receiver; local targets keep the original sender.
+    /// `targets` grouped by envelope sender: external targets get the
+    /// SRS-rewritten sender so SPF passes at the receiver; local targets keep
+    /// the original sender. Holds store these groups too, so a later release
+    /// (which republishes the stored sender as is) still forwards with SRS.
+    fn sender_groups(&self, targets: Vec<String>) -> Result<SenderGroups, Failure> {
         let mut jobs: Vec<(Option<String>, Vec<String>)> = vec![(self.sender.clone(), targets)];
         if let (Some(srs), Some(sender)) = (&self.srs, self.sender.as_deref()) {
             let mut local = Vec::new();
@@ -870,27 +880,33 @@ impl MxSink {
                     Ok(true) => local.push(target),
                     Ok(false) => remote.push(target),
                     Err(_) => {
-                        return DeliveryResult::Failed(Failure::temporary(
-                            "4.3.0",
-                            "Recipient lookup unavailable",
-                        ));
+                        return Err(Failure::temporary("4.3.0", "Recipient lookup unavailable"));
                     }
                 }
             }
             jobs[0].1 = local;
             if !remote.is_empty() {
                 let Ok(rewritten) = srs.forward(sender) else {
-                    return DeliveryResult::Failed(Failure::temporary(
-                        "4.3.0",
-                        "SRS rewrite failed",
-                    ));
+                    return Err(Failure::temporary("4.3.0", "SRS rewrite failed"));
                 };
                 jobs.push((Some(rewritten), remote));
             }
         }
+        jobs.retain(|(_, targets)| !targets.is_empty());
+        Ok(jobs)
+    }
+
+    fn publish_targets(&self, targets: Vec<String>, message: &[u8]) -> DeliveryResult {
+        if targets.is_empty() {
+            return DeliveryResult::Delivered;
+        }
+        let jobs = match self.sender_groups(targets) {
+            Ok(jobs) => jobs,
+            Err(failure) => return DeliveryResult::Failed(failure),
+        };
         // shortcut: two jobs are not atomic; a failure on the second makes the
         // client retry and the first set may receive a duplicate (rare, local disk).
-        for (sender, targets) in jobs.iter().filter(|(_, targets)| !targets.is_empty()) {
+        for (sender, targets) in &jobs {
             if self
                 .queue
                 .publish(sender.as_deref(), targets, message)
@@ -912,13 +928,28 @@ impl MxSink {
             junk.extend_from_slice(message);
             return self.publish_targets(targets, &junk);
         };
-        match store.hold(self.sender.as_deref(), &targets, message) {
-            Ok(_) => DeliveryResult::Delivered,
-            Err(crate::quarantine_store::QuarantineError::Invalid) if targets.is_empty() => {
-                DeliveryResult::Delivered
-            }
-            Err(_) => DeliveryResult::Failed(Failure::temporary("4.3.0", "Quarantine unavailable")),
+        match self.hold_in(store, targets, message) {
+            Ok(()) => DeliveryResult::Delivered,
+            Err(failure) => DeliveryResult::Failed(failure),
         }
+    }
+
+    /// Hold `message` in `store`, one entry per sender group (see
+    /// [`Self::sender_groups`]). No targets (discard only) holds nothing.
+    fn hold_in(
+        &self,
+        store: &crate::quarantine_store::QuarantineStore,
+        targets: Vec<String>,
+        message: &[u8],
+    ) -> Result<(), Failure> {
+        // shortcut: like publish_targets, two holds are not atomic; a failure
+        // on the second makes the client retry and may hold the first twice.
+        for (sender, targets) in self.sender_groups(targets)? {
+            store
+                .hold(sender.as_deref(), &targets, message)
+                .map_err(|_| Failure::temporary("4.3.0", "Quarantine unavailable"))?;
+        }
+        Ok(())
     }
 }
 
@@ -1193,12 +1224,9 @@ impl MxSink {
                     "Spam filter unavailable",
                 ));
             };
-            return match store.hold(self.sender.as_deref(), &targets, message) {
-                Ok(_) => {
+            return match self.hold_in(store, targets, message) {
+                Ok(()) => {
                     self.outcome = "scan pending";
-                    DeliveryResult::Delivered
-                }
-                Err(crate::quarantine_store::QuarantineError::Invalid) if targets.is_empty() => {
                     DeliveryResult::Delivered
                 }
                 Err(_) => {
@@ -1293,64 +1321,139 @@ pub async fn scan_retry_pass(
     let mut classifier_down = false;
     let mut released = 0;
     for item in held {
-        if now.saturating_sub(item.held_at) >= max_age {
-            let prefix = format!("{junk}X-Rmail-Antispam: unscanned\r\n");
-            scan.release_prefixed(&item.id, prefix.as_bytes())?;
-            released += 1;
-            continue;
+        // One entry that fails (deleted meanwhile, publish error) must not
+        // stop the round for every newer entry.
+        let retried = scan_retry_one(
+            filter,
+            scan,
+            quarantine,
+            &item,
+            (now, max_age),
+            &junk,
+            &mut classifier_down,
+        )
+        .await;
+        match retried {
+            Ok(true) => released += 1,
+            Ok(false) => {}
+            Err(error) => eprintln!("antispam scan hold: {} failed: {error:?}", item.id),
         }
-        let Some(config) = filter.antispam.as_ref().filter(|_| !classifier_down) else {
-            continue;
-        };
-        let crate::quarantine_store::HeldMail {
-            sender,
-            recipients,
-            message: payload,
-        } = scan.message(&item.id)?;
-        let parts = crate::antispam::mime::parts_from_message(
-            &payload,
-            &crate::antispam::mime::Envelope {
-                helo: None,
-                peer_ip: None,
-                mail_from: sender.as_deref(),
-                rcpt_count: recipients.len(),
-            },
-        );
-        let outcome = match crate::antispam::evaluate_parts(config, parts).await {
-            Ok(outcome)
-                if !matches!(
-                    outcome.verdict,
-                    crate::antispam::Verdict::Unavailable { .. }
-                ) =>
-            {
-                outcome.verdict
-            }
-            _ => {
-                classifier_down = true;
-                continue;
-            }
-        };
-        let mut verdict = crate::spam_policy::Verdict {
-            headers: String::new(),
-            quarantine: false,
-            scan_pending: false,
-        };
-        merge_classifier(&mut verdict, outcome);
-        match (verdict.quarantine, quarantine) {
-            (true, Some(store)) => {
-                let message = [verdict.headers.as_bytes(), &payload].concat();
-                store.hold(sender.as_deref(), &recipients, &message)?;
-                scan.delete(&item.id, None)?;
-            }
-            (true, None) => {
-                let prefix = format!("{junk}{}", verdict.headers);
-                scan.release_prefixed(&item.id, prefix.as_bytes())?;
-            }
-            (false, _) => scan.release_prefixed(&item.id, verdict.headers.as_bytes())?,
-        }
-        released += 1;
     }
     Ok(released)
+}
+
+/// One held entry; `Ok(true)` when it left the hold. `clock` is
+/// `(now, max_age)`.
+async fn scan_retry_one(
+    filter: &ContentFilter,
+    scan: &crate::quarantine_store::QuarantineStore,
+    quarantine: Option<&crate::quarantine_store::QuarantineStore>,
+    item: &crate::quarantine_store::HeldMessage,
+    (now, max_age): (u64, u64),
+    junk: &str,
+    classifier_down: &mut bool,
+) -> Result<bool, crate::quarantine_store::QuarantineError> {
+    let unscanned = format!("{junk}X-Rmail-Antispam: unscanned\r\n");
+    if now.saturating_sub(item.held_at) >= max_age {
+        scan.release_prefixed(&item.id, unscanned.as_bytes())?;
+        return Ok(true);
+    }
+    let Some(config) = filter.antispam.as_ref().filter(|_| !*classifier_down) else {
+        return Ok(false);
+    };
+    let crate::quarantine_store::HeldMail {
+        sender,
+        recipients,
+        message: payload,
+    } = scan.message(&item.id)?;
+    let mut parts = crate::antispam::mime::parts_from_message(
+        &payload,
+        &crate::antispam::mime::Envelope {
+            helo: None,
+            peer_ip: None,
+            mail_from: sender.as_deref(),
+            rcpt_count: recipients.len(),
+        },
+    );
+    // Forged results carrying our authserv-id were stripped before the hold.
+    parts.auth_results = own_auth_results(crate::mime::split(&payload).0, &filter.authserv_id);
+    parts.auth_results_trusted = !parts.auth_results.is_empty();
+    let outcome = match crate::antispam::evaluate_parts(config, parts).await {
+        Ok(outcome) => match outcome.verdict {
+            crate::antispam::Verdict::Unavailable { reason, .. } if unscannable(reason) => {
+                // This message can never be scanned; the classifier is fine.
+                scan.release_prefixed(&item.id, unscanned.as_bytes())?;
+                return Ok(true);
+            }
+            crate::antispam::Verdict::Unavailable { .. } => {
+                *classifier_down = true;
+                return Ok(false);
+            }
+            verdict => verdict,
+        },
+        Err(_) => {
+            *classifier_down = true;
+            return Ok(false);
+        }
+    };
+    let mut verdict = crate::spam_policy::Verdict {
+        headers: String::new(),
+        quarantine: false,
+        scan_pending: false,
+    };
+    merge_classifier(&mut verdict, outcome);
+    match (verdict.quarantine, quarantine) {
+        (true, Some(store)) => {
+            let message = [verdict.headers.as_bytes(), &payload].concat();
+            store.hold(sender.as_deref(), &recipients, &message)?;
+            scan.delete(&item.id, None)?;
+        }
+        (true, None) => {
+            let prefix = format!("{junk}{}", verdict.headers);
+            scan.release_prefixed(&item.id, prefix.as_bytes())?;
+        }
+        (false, _) => scan.release_prefixed(&item.id, verdict.headers.as_bytes())?,
+    }
+    Ok(true)
+}
+
+/// Values of our own `Authentication-Results` fields in `head` that carry
+/// method results (not a bare `none`). Only meaningful where forged fields
+/// with our authserv-id were already removed.
+fn own_auth_results(head: &[u8], authserv_id: &str) -> Vec<String> {
+    if authserv_id.is_empty() {
+        return Vec::new();
+    }
+    crate::mime::header_fields(head)
+        .into_iter()
+        .filter(|(name, value)| {
+            name == "authentication-results"
+                && value.contains('=')
+                && value
+                    .split(';')
+                    .next()
+                    .is_some_and(|id| id.trim().eq_ignore_ascii_case(authserv_id))
+        })
+        .map(|(_, value)| value)
+        .collect()
+}
+
+/// The classifier cannot scan this one message (its snapshot exceeds the
+/// limits); a retry would fail the same way.
+fn unscannable(reason: crate::antispam::UnavailableReason) -> bool {
+    reason == crate::antispam::UnavailableReason::TooLarge
+}
+
+/// No classifier verdict will ever come: Junk, marked unscanned (rspamd and
+/// ClamAV have already passed it). A quarantine verdict stays as it is.
+fn mark_unscanned(verdict: &mut crate::spam_policy::Verdict) {
+    let junk = format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER);
+    verdict
+        .headers
+        .insert_str(0, "X-Rmail-Antispam: unscanned\r\n");
+    if !verdict.quarantine && !verdict.headers.contains(&junk) {
+        verdict.headers.insert_str(0, &junk);
+    }
 }
 
 /// Retry held scans every five minutes until `stop`.
@@ -1596,10 +1699,14 @@ where
                 }
             }
             accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else {
+                let Ok((stream, mut peer)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
+                // An IPv4 client on a dual-stack `[::]` listener arrives as
+                // `::ffff:a.b.c.d`; greylisting, DNSBL, per-IP slots and the
+                // private-network exemptions all need the IPv4 address.
+                peer.set_ip(peer.ip().to_canonical());
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     // Bounded: refuse excess clients instead of queueing.
                     if mode == TlsMode::StartTls {
@@ -2503,6 +2610,44 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rspamd_greylist_band_is_tagged_not_deferred() {
+        // rspamd's default `greylist = 4` band: no rspamd greylist state is
+        // kept, so a 451 here would repeat on every retry.
+        let port = fake_rspamd(vec![
+            r#"{"score": 4.5, "required_score": 15.0, "action": "greylist"}"#,
+        ]);
+        let runtime = tokio::runtime::Handle::current();
+        let queue = Arc::new(Queue::default());
+        let reply = {
+            let queue = queue.clone();
+            tokio::task::spawn_blocking(move || {
+                let sink = MxSink::new(
+                    Arc::new(Directory),
+                    queue,
+                    Arc::new(Notify::new()),
+                    "mx.test",
+                )
+                .with_filter(rspamd_filter(port), runtime);
+                let mut s = Session::new(Config::smtp("mx.test", false), sink)
+                    .unwrap()
+                    .with_peer("192.0.2.9".parse().unwrap());
+                s.feed(b"EHLO c.example\r\nMAIL FROM:<a@b.example>\r\n");
+                s.feed(b"RCPT TO:<alice@example.test>\r\nDATA\r\n");
+                String::from_utf8(s.feed(b"hi\r\n.\r\n")).unwrap()
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(reply, "250 2.0.0 Ok: queued\r\n");
+        let message = String::from_utf8(queue.0.lock().unwrap()[0].2.clone()).unwrap();
+        assert!(
+            message
+                .starts_with("X-Spam: Yes\r\nX-Spam-Flag: YES\r\nX-Spam-Score: 4.50 / 15.00\r\n"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn srs_rewrites_external_forwards_and_reverses_bounces() {
         let queue = Arc::new(Queue::default());
@@ -2552,6 +2697,75 @@ mod tests {
         assert!(
             text(s.feed(b"RCPT TO:<SRS0=AAAA=AA=evil.example=x@mx.test>\r\n"))
                 .starts_with("550 5.1.1")
+        );
+    }
+
+    #[test]
+    fn quarantine_holds_keep_srs_for_external_forwards() {
+        // A release republishes the stored sender as is, so the hold itself
+        // must already carry the SRS sender for remote targets.
+        let root = tempfile::tempdir().unwrap();
+        let released = Arc::new(Queue::default());
+        let store = Arc::new(
+            crate::quarantine_store::QuarantineStore::open(root.path(), released.clone()).unwrap(),
+        );
+        let srs = SrsRewriter::new(
+            crate::srs::Srs::new("secret-one-for-tests").unwrap(),
+            "mx.test",
+        );
+        let mut sink = MxSink::new(
+            Arc::new(Directory),
+            Arc::new(Queue::default()),
+            Arc::new(Notify::new()),
+            "mx.test",
+        )
+        .with_srs(Some(srs))
+        .with_quarantine(Some(store.clone()));
+        sink.set_sender(Some("x@sender.example"));
+        let targets = vec!["alice@example.test".into(), "bob@remote.example".into()];
+        assert_eq!(
+            sink.hold(targets, b"Subject: s\r\n\r\nb\r\n"),
+            DeliveryResult::Delivered
+        );
+        for item in store.list(None).unwrap() {
+            store.release(&item.id, None).unwrap();
+        }
+        let mut jobs = released.0.lock().unwrap().clone();
+        jobs.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].0.as_deref(), Some("x@sender.example"));
+        assert_eq!(jobs[0].1, ["alice@example.test"]);
+        assert!(jobs[1].0.as_deref().unwrap().starts_with("SRS0="));
+        assert_eq!(jobs[1].1, ["bob@remote.example"]);
+        // Discard-only (no targets) holds nothing and succeeds.
+        assert_eq!(
+            sink.hold(Vec::new(), b"x\r\n\r\n"),
+            DeliveryResult::Delivered
+        );
+    }
+
+    #[test]
+    fn only_our_result_fields_with_methods_feed_the_classifier() {
+        let head = b"Authentication-Results: mx.test;\r\n\tspf=pass;\r\n\tdkim=pass\r\n\
+Authentication-Results: mx.test; none\r\n\
+Authentication-Results: other.example; dmarc=pass\r\nSubject: s";
+        assert_eq!(
+            own_auth_results(head, "mx.test"),
+            ["mx.test; spf=pass; dkim=pass"]
+        );
+        assert!(own_auth_results(head, "").is_empty());
+    }
+
+    #[test]
+    fn route_targets_drop_non_adjacent_duplicates() {
+        let user = UserRow {
+            address: "a@example.test".into(),
+            redirect_to: Some("b@x.example, A@example.test, b@x.example".into()),
+            ..UserRow::default()
+        };
+        assert_eq!(
+            route_from("a@example.test", Some(&DomainRow::default()), Some(&user)),
+            Route::Deliver(vec!["a@example.test".into(), "b@x.example".into()])
         );
     }
 

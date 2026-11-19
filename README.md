@@ -335,7 +335,11 @@ dependency/            Dependency inventory and CVE audit
   and admin release. When rspamd or ClamAV give no verdict the message is
   deferred with `451`. When the classifier gives none, the message is accepted
   and held; the scan is retried every 5 minutes for up to 24 hours, then the
-  message goes to Junk marked `X-Rmail-Antispam: unscanned`.
+  message goes to Junk marked `X-Rmail-Antispam: unscanned`. A message the
+  classifier can never scan (it exceeds the snapshot limits) goes to Junk
+  marked `unscanned` right away. The classifier judges the HTML part when
+  there is one (what mail clients show), and it sees rmail's own
+  SPF/DKIM/DMARC results.
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.

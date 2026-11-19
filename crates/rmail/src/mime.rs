@@ -387,6 +387,13 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
         }
         at = start + delimiter.len();
     }
+    // A last part without a closing delimiter still counts (clients show it).
+    if starts.len() <= MAX_PARTS
+        && let Some(&last) = starts.last()
+        && !body[last + delimiter.len()..].starts_with(b"--")
+    {
+        starts.push(body.len());
+    }
     let mut parts = Vec::new();
     for pair in starts.windows(2) {
         let part = &body[pair[0] + delimiter.len()..pair[1]];
@@ -411,14 +418,26 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
 pub fn decode(body: &[u8], encoding: &str) -> Vec<u8> {
     match encoding.trim().to_ascii_lowercase().as_str() {
         "base64" => {
-            let compact: Vec<u8> = body
+            // Lenient like mail clients: skip bytes outside the alphabet,
+            // ignore padding, drop a dangling sextet. A strict decoder turns
+            // one stray byte or missing `=` into an empty body, which filters
+            // would then judge instead of the text the reader sees.
+            use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+            const LENIENT: GeneralPurpose = GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                GeneralPurposeConfig::new()
+                    .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+                    .with_decode_allow_trailing_bits(true),
+            );
+            let mut compact: Vec<u8> = body
                 .iter()
                 .copied()
-                .filter(|b| !b.is_ascii_whitespace())
+                .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
                 .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(&compact)
-                .unwrap_or_default()
+            if compact.len() % 4 == 1 {
+                compact.pop();
+            }
+            LENIENT.decode(&compact).unwrap_or_default()
         }
         "quoted-printable" => decode_qp(body),
         _ => body.to_vec(),
