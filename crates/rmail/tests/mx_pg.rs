@@ -57,6 +57,18 @@ async fn mx_directory_postgres_contract() {
     let migrator = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("migrator URL");
     rmail::migration::run(&migrator).await.expect("migrations");
     let mut owner = PgConnection::connect(&migrator).await.expect("owner");
+    // This contract configures its own limits instead of the seeded defaults.
+    exec(&mut owner, "DELETE FROM rmail.smtp_submission_box_limits").await;
+    exec(
+        &mut owner,
+        "DELETE FROM rmail.smtp_submission_domain_limits",
+    )
+    .await;
+    exec(
+        &mut owner,
+        "DELETE FROM rmail.smtp_submission_limits_profile",
+    )
+    .await;
     exec(
         &mut owner,
         "INSERT INTO rmail.identity_imports

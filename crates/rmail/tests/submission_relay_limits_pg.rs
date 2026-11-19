@@ -60,6 +60,17 @@ async fn submission_relay_limits_postgres_contract() {
         .execute(&mut owner)
         .await
         .expect("owner statement timeout");
+    // This contract configures its own limits instead of the seeded defaults.
+    for sql in [
+        "DELETE FROM rmail.smtp_submission_box_limits",
+        "DELETE FROM rmail.smtp_submission_domain_limits",
+        "DELETE FROM rmail.smtp_submission_limits_profile",
+    ] {
+        sqlx::query(sql)
+            .execute(&mut owner)
+            .await
+            .expect("drop seeded limits");
+    }
     let app_url = std::env::var("RMAIL_TEST_APP_URL").expect("app URL");
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
