@@ -4,6 +4,9 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
 fn main() -> ExitCode {
+    // New mail, state and key files are private unless a site sets a wider mode explicitly.
+    #[cfg(target_os = "linux")]
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

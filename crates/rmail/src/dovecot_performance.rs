@@ -120,6 +120,19 @@ pub fn enable(path: &Path, cpu_count: u32) -> Result<(), PerformanceError> {
         options.mode(0o644);
     }
     let mut file: File = options.open(&temp).map_err(|_| PerformanceError::Io)?;
+    // The process umask (0o077) narrows the open mode; Dovecot must read this file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(PerformanceError::Io);
+        }
+    }
     let outcome = (|| -> Result<(), PerformanceError> {
         file.write_all(text.as_bytes())
             .map_err(|_| PerformanceError::Io)?;

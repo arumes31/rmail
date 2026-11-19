@@ -69,6 +69,8 @@ pub struct ImapLimits {
     pub max_header_fields: usize,
     /// Failed authentication attempts before the session is closed.
     pub max_auth_failures: u32,
+    /// Message bytes one SEARCH may read before it answers `NO [LIMIT]`.
+    pub max_search_bytes: usize,
 }
 
 impl Default for ImapLimits {
@@ -93,6 +95,7 @@ impl Default for ImapLimits {
             max_status_items: 16,
             max_header_fields: 64,
             max_auth_failures: 10,
+            max_search_bytes: 1_073_741_824,
         }
     }
 }
@@ -119,6 +122,7 @@ impl ImapLimits {
             || !in_range(self.max_status_items, 1, 64)
             || !in_range(self.max_header_fields, 1, 256)
             || !(1..=10_000).contains(&self.max_auth_failures)
+            || self.max_search_bytes == 0
             || self.max_command_bytes < self.max_command_line_bytes
             || self.max_literal_bytes > self.max_command_bytes
         {
@@ -265,6 +269,11 @@ pub trait Mailbox {
     /// Fill `message.raw` when the snapshot left it unloaded.
     fn load_body(&self, _mailbox: &str, _message: &mut Message) -> Result<(), MailboxError> {
         Ok(())
+    }
+    /// Fill `message.raw` with at least the header block (SEARCH on header
+    /// keys); `message.size` stays the full size.
+    fn load_header(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
+        self.load_body(mailbox, message)
     }
     /// Return the resulting flags, or `None` if the message no longer exists.
     fn store_flags(
@@ -4006,19 +4015,31 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let count = self.star(false, &view);
         let max_uid = self.star(true, &view);
         let mut numbers = Vec::new();
-        let needs_body = search_needs_body(criteria);
+        let load = search_load(criteria);
+        // Bounds the disk reads of one SEARCH (it also runs on after a disconnect).
+        let mut budget = self.limits.max_search_bytes;
         for (sequence, message) in view {
             let loaded;
-            let message = if needs_body {
-                match self.with_body(&selected.name, message) {
-                    Ok(full) => {
-                        loaded = full;
-                        &loaded
-                    }
-                    Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
-                }
-            } else {
+            let message = if load == SearchLoad::Nothing {
                 message
+            } else {
+                let mut copy = message.clone();
+                let result = if load == SearchLoad::Body {
+                    self.mailbox.load_body(&selected.name, &mut copy)
+                } else {
+                    self.mailbox.load_header(&selected.name, &mut copy)
+                };
+                // A vanished, unreadable or oversize message just does not match.
+                if result.is_err() {
+                    continue;
+                }
+                let Some(left) = budget.checked_sub(copy.raw.len()) else {
+                    out.push(tagged_no(&tag, "[LIMIT] Search reads too much mail"));
+                    return out;
+                };
+                budget = left;
+                loaded = copy;
+                &loaded
             };
             if search_matches(criteria, message, sequence, count, max_uid) {
                 numbers.push(if uid { message.uid } else { sequence });
@@ -4038,19 +4059,32 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 }
 
-fn search_needs_body(key: &SearchKey) -> bool {
+/// How much of each message a SEARCH must read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SearchLoad {
+    Nothing,
+    Header,
+    Body,
+}
+
+fn search_load(key: &SearchKey) -> SearchLoad {
     match key {
-        SearchKey::Header { .. } | SearchKey::Body { .. } => true,
-        SearchKey::Date { sent, .. } => *sent,
-        SearchKey::Not(inner) => search_needs_body(inner),
-        SearchKey::Or(left, right) => search_needs_body(left) || search_needs_body(right),
-        SearchKey::And(keys) => keys.iter().any(search_needs_body),
+        SearchKey::Body { .. } => SearchLoad::Body,
+        SearchKey::Header { .. } | SearchKey::Date { sent: true, .. } => SearchLoad::Header,
+        SearchKey::Not(inner) => search_load(inner),
+        SearchKey::Or(left, right) => search_load(left).max(search_load(right)),
+        SearchKey::And(keys) => keys
+            .iter()
+            .map(search_load)
+            .max()
+            .unwrap_or(SearchLoad::Nothing),
         SearchKey::All
         | SearchKey::Flag { .. }
         | SearchKey::Sequence(_)
         | SearchKey::Uid(_)
+        | SearchKey::Date { sent: false, .. }
         | SearchKey::Size { .. }
-        | SearchKey::Nothing => false,
+        | SearchKey::Nothing => SearchLoad::Nothing,
     }
 }
 

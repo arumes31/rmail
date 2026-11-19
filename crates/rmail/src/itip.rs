@@ -1047,7 +1047,7 @@ fn dmarc_pass(message: &[u8], authserv_id: &str) -> bool {
 /// (lower case) that `ok` accepts. With rspamd the MX puts one on every
 /// message it accepts (a scan failure refuses the mail), so mail without one
 /// did not come in over the MX.
-fn own_results(message: &[u8], authserv_id: &str, ok: impl Fn(&str) -> bool) -> bool {
+pub(crate) fn own_results(message: &[u8], authserv_id: &str, ok: impl Fn(&str) -> bool) -> bool {
     let (head, _) = crate::mime::split(message);
     crate::mime::header_fields(head)
         .iter()

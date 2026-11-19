@@ -199,6 +199,13 @@ impl Mailbox for UserMailbox {
         }
     }
 
+    fn load_header(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.load_header(mailbox, message),
+            None => Err(MailboxError::Unavailable),
+        }
+    }
+
     fn store_flags(
         &mut self,
         mailbox: &str,
