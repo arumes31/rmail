@@ -1344,6 +1344,11 @@ async fn serve() -> Result<(), String> {
                         |key| std::env::var(key).ok(),
                         &config.mail_hostname,
                     )?),
+                    authserv_id: rmail::mx::ContentFilter::from_lookup(|key| {
+                        std::env::var(key).ok()
+                    })?
+                    .authserv_id()
+                    .unwrap_or_default(),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());

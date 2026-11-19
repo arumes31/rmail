@@ -1598,8 +1598,10 @@ pub fn apply_reply(
 /// hosted here (`is_local`) and the mail carries no results of ours. MX and
 /// LMTP stamp our results on everything they accept (forged copies are
 /// stripped), so none means it came through submission, which checks the
-/// From; a hosted From over the MX is just a claim. Without an authserv-id
-/// nothing can be told apart, so nothing is proven.
+/// From unless strict-from is disabled for the account (an admin choice to
+/// let it send as anyone, so it is trusted here too); a hosted From over the
+/// MX is just a claim. Without an authserv-id nothing can be told apart, so
+/// nothing is proven.
 fn proven_from(
     message: &[u8],
     authserv_id: Option<&str>,

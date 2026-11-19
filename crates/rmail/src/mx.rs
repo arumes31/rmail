@@ -1365,7 +1365,7 @@ pub async fn scan_retry_loop(
 /// pipeline is an optional second opinion, rspamd stays the gate.
 /// Drop incoming `Authentication-Results` that carry our authserv-id: only
 /// this server may claim them (RFC 8601 section 5); others' results stay.
-fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8> {
+pub(crate) fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8> {
     if authserv_id.is_empty() {
         return message.to_vec();
     }
