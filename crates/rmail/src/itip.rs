@@ -937,6 +937,10 @@ const PARTSTATS: [&str; 3] = ["ACCEPTED", "TENTATIVE", "DECLINED"];
 /// The DAV server's atomic write (unique temp names, as its PUT uses).
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        // The shared collection caps: refuse growth past them.
+        (Some(_), Some(_)) if !crate::dav_server::fits(path, text.len()) => {
+            Err(std::io::Error::other("calendar over its limits"))
+        }
         (Some(dir), Some(name)) => crate::dav_server::write_atomic(dir, name, text.as_bytes()),
         _ => Err(std::io::ErrorKind::InvalidInput.into()),
     }

@@ -17,7 +17,8 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags};
 
 use rmail::dav_server::{
-    Kind, LegacyItem, LegacyShares, LegacyState, Share, write_legacy_shares, write_legacy_state,
+    Kind, LegacyItem, LegacyShares, LegacyState, Share, Usage, write_legacy_shares,
+    write_legacy_state,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -31,6 +32,9 @@ pub struct ImportSummary {
     pub sieve_scripts: usize,
     pub quarantined: usize,
     pub skipped: usize,
+    /// Items left out because rmail could not list their collection with
+    /// them (item size, item count or collection size limit).
+    pub over_limits: usize,
 }
 
 /// Open a legacy SQLite copy (None when the file does not exist).
@@ -101,6 +105,45 @@ fn safe_name(name: &str) -> Option<String> {
         && !name.contains(['/', '\\'])
         && name.chars().all(|c| !c.is_control());
     ok.then(|| name.to_owned())
+}
+
+/// An item file name every rmail reader lists: characters outside rmail's
+/// safe set become `-` and the extension is added when missing (the UID
+/// inside the file is unchanged). The flag says whether it was renamed.
+fn item_name(uri: &str, extension: &str) -> Option<(String, bool)> {
+    let original = safe_name(uri)?;
+    let mut name: String = original
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "@._+-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if !name.ends_with(extension) {
+        name.push_str(extension);
+    }
+    rmail::dav_server::valid_segment(&name).then(|| {
+        let renamed = name != original;
+        (name, renamed)
+    })
+}
+
+/// Whether `data` may be written as `path` under `usage` (the collection's
+/// rmail limits); warns and counts it in `over` when not.
+fn within_limits(usage: &mut Usage, path: &Path, data: &[u8], over: &mut usize) -> bool {
+    let old = std::fs::metadata(path).ok().map(|m| m.len());
+    if usage.admit(old, data.len()) {
+        return true;
+    }
+    eprintln!(
+        "rmail-import: warning: not imported {}: over rmail's item size, item count or collection size limit",
+        path.display()
+    );
+    *over += 1;
+    false
 }
 
 /// Write `data` unless the file exists already.
@@ -217,21 +260,32 @@ fn item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Vec<u8>, Option<
 fn import_items(
     rows: impl Iterator<Item = rusqlite::Result<(String, Vec<u8>, Option<String>)>>,
     dir: &Path,
+    extension: &str,
     imported: &mut usize,
     skipped: &mut usize,
+    over: &mut usize,
 ) -> (std::collections::BTreeMap<String, LegacyItem>, bool) {
     let mut items = std::collections::BTreeMap::new();
     let mut exact = true;
+    let mut usage = Usage::of(dir, extension);
     for row in rows {
-        let Some((name, data, etag)) = row
+        let Some(((name, renamed), data, etag)) = row
             .ok()
-            .and_then(|(uri, data, etag)| Some((safe_name(&uri)?, data, etag)))
+            .and_then(|(uri, data, etag)| Some((item_name(&uri, extension)?, data, etag)))
         else {
             *skipped += 1;
             exact = false;
             continue;
         };
+        // A client of the legacy server knows the item by its old name.
+        exact &= !renamed;
         let path = dir.join(&name);
+        // rmail refuses to list a collection over its limits, so such items
+        // stay in the legacy copy (with a warning) instead.
+        if !within_limits(&mut usage, &path, &data, over) {
+            exact = false;
+            continue;
+        }
         if write_new(&path, &data).unwrap_or(false) {
             *imported += 1;
         } else {
@@ -288,7 +342,14 @@ fn import_dav(
             "SELECT uri, carddata, {card_etag} FROM cards WHERE addressbookid = ?1"
         ))?;
         let rows = cards.query_map([id], item_row)?;
-        let (items, exact) = import_items(rows, &dir, &mut summary.cards, &mut summary.skipped);
+        let (items, exact) = import_items(
+            rows,
+            &dir,
+            ".vcf",
+            &mut summary.cards,
+            &mut summary.skipped,
+            &mut summary.over_limits,
+        );
         let (sync_token, floor, changes) = legacy_sync(
             db,
             "addressbooks",
@@ -341,7 +402,14 @@ fn import_dav(
             "SELECT uri, calendardata, {object_etag} FROM calendarobjects WHERE calendarid = ?1"
         ))?;
         let rows = objects.query_map([calendar], item_row)?;
-        let (items, exact) = import_items(rows, &dir, &mut summary.events, &mut summary.skipped);
+        let (items, exact) = import_items(
+            rows,
+            &dir,
+            ".ics",
+            &mut summary.events,
+            &mut summary.skipped,
+            &mut summary.over_limits,
+        );
         let (sync_token, floor, changes) =
             legacy_sync(db, "calendars", "calendarchanges", "calendarid", *calendar);
         let _ = write_legacy_state(
@@ -413,6 +481,9 @@ fn import_webmail_contacts(
             r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         ))
     })?;
+    // Per address book, counted together with the cards imported before.
+    let mut books: std::collections::HashMap<std::path::PathBuf, Usage> =
+        std::collections::HashMap::new();
     for (id, user, vcard, name, email) in rows.filter_map(Result::ok) {
         let owner = user.trim().to_ascii_lowercase();
         if !valid_address(&owner) {
@@ -434,13 +505,26 @@ fn import_webmail_contacts(
                 rmail::pim::escape(&email)
             )
         };
-        let path = dav_root
-            .join(&owner)
-            .join("addressbooks")
-            .join("default")
-            .join(format!("contact-{id}.vcf"));
+        let dir = dav_root.join(&owner).join("addressbooks").join("default");
+        let path = dir.join(format!("contact-{id}.vcf"));
+        let usage = books
+            .entry(dir.clone())
+            .or_insert_with(|| Usage::of(&dir, ".vcf"));
+        if !within_limits(usage, &path, card.as_bytes(), &mut summary.over_limits) {
+            continue;
+        }
         match write_new(&path, card.as_bytes()) {
-            Ok(true) => summary.webmail_contacts += 1,
+            Ok(true) => {
+                summary.webmail_contacts += 1;
+                // The legacy sync token of an imported "default" book does
+                // not know this contact: clients must resync to get it.
+                if let Some(mut state) = rmail::dav_server::read_legacy_state(&dir)
+                    && state.sync_token != 0
+                {
+                    state.sync_token = 0;
+                    let _ = write_legacy_state(&dir, &state);
+                }
+            }
             _ => summary.skipped += 1,
         }
     }
@@ -937,6 +1021,17 @@ pub fn import(
 /// `rmail-import import-legacy <legacy-data-copy> <dav-root> <sieve-dir> <quarantine-dir>`;
 /// with DATABASE_URL also the webmail settings.
 pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let over_limits = import_cli(args).await?;
+    if over_limits > 0 {
+        return Err(format!(
+            "{over_limits} items over size limits not imported (see the warnings above); the rest of the import completed"
+        ));
+    }
+    Ok(())
+}
+
+/// The import; returns how many items were left out over rmail's limits.
+async fn import_cli(args: &[std::ffi::OsString]) -> Result<usize, String> {
     let [_, data, dav, sieve, quarantine] = args else {
         return Err(
             "usage: rmail-import import-legacy <legacy-data-copy> <rmail-dav-root> <sieve-store-dir> <rmail-quarantine-dir>".into(),
@@ -949,7 +1044,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         Path::new(quarantine),
     )?;
     println!(
-        "calendars {} (events {}, shares {}), address books {} (cards {}), webmail contacts {}, Sieve scripts {}, quarantined messages {}, skipped {}",
+        "calendars {} (events {}, shares {}), address books {} (cards {}), webmail contacts {}, Sieve scripts {}, quarantined messages {}, skipped {}, over size limits not imported {}",
         summary.calendars,
         summary.events,
         summary.shares,
@@ -958,10 +1053,12 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         summary.webmail_contacts,
         summary.sieve_scripts,
         summary.quarantined,
-        summary.skipped
+        summary.skipped,
+        summary.over_limits
     );
+    let over_limits = summary.over_limits;
     let Some(db) = open(&Path::new(data).join("roundcube").join("roundcube.db"))? else {
-        return Ok(());
+        return Ok(over_limits);
     };
     let (settings, dropped) =
         read_webmail_settings(&db).map_err(|e| format!("roundcube.db: {e}"))?;
@@ -970,7 +1067,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
             "  note: webmail settings of {} users not imported (set DATABASE_URL)",
             settings.len()
         );
-        return Ok(());
+        return Ok(over_limits);
     };
     let (changed, failed) = store_webmail_settings(&settings, &app_url).await?;
     println!(
@@ -991,7 +1088,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         println!("  preferences not imported: {}", names.join(", "));
     }
     if failed.is_empty() {
-        Ok(())
+        Ok(over_limits)
     } else {
         Err("some webmail settings were not imported".into())
     }
@@ -1281,44 +1378,54 @@ mod tests {
                 Some("\"e\"".to_owned()),
             ))
         };
-        let (mut imported, mut skipped) = (0, 0);
+        let (mut imported, mut skipped, mut over) = (0, 0, 0);
         let (items, exact) = import_items(
             [row("a.ics", "A")].into_iter(),
             dir.path(),
+            ".ics",
             &mut imported,
             &mut skipped,
+            &mut over,
         );
         assert!(exact && items.contains_key("a.ics") && imported == 1);
         // The same rows again (a repeated import) stay exact.
         let (_, exact) = import_items(
             [row("a.ics", "A")].into_iter(),
             dir.path(),
+            ".ics",
             &mut imported,
             &mut skipped,
+            &mut over,
         );
         assert!(exact);
         // Changed on the old server since: the folder keeps the old content.
         let (_, exact) = import_items(
             [row("a.ics", "A2")].into_iter(),
             dir.path(),
+            ".ics",
             &mut imported,
             &mut skipped,
+            &mut over,
         );
         assert!(!exact);
         // An unsafe name or an unreadable row is missing from the folder.
         let (_, exact) = import_items(
             [row("../x.ics", "X")].into_iter(),
             dir.path(),
+            ".ics",
             &mut imported,
             &mut skipped,
+            &mut over,
         );
         assert!(!exact);
         let unreadable = Err(rusqlite::Error::InvalidQuery);
         let (_, exact) = import_items(
             [unreadable].into_iter(),
             dir.path(),
+            ".ics",
             &mut imported,
             &mut skipped,
+            &mut over,
         );
         assert!(!exact && skipped == 4);
     }
@@ -1579,6 +1686,54 @@ mod tests {
                 changes: vec![(4, "gone.ics".to_owned()), (3, "e1.ics".to_owned())],
             }
         );
+    }
+
+    #[test]
+    fn import_leaves_items_rmail_could_not_list_in_the_legacy_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = vec![b'x'; rmail::dav_server::MAX_ITEM_BYTES + 1];
+        let rows = [
+            Ok(("a.ics".to_owned(), b"BEGIN:VCALENDAR".to_vec(), None)),
+            Ok(("big.ics".to_owned(), big, None)),
+        ];
+        let (mut imported, mut skipped, mut over) = (0, 0, 0);
+        let (_, exact) = import_items(
+            rows.into_iter(),
+            dir.path(),
+            ".ics",
+            &mut imported,
+            &mut skipped,
+            &mut over,
+        );
+        assert_eq!((imported, skipped, over, exact), (1, 0, 1, false));
+        assert!(!dir.path().join("big.ics").exists());
+
+        // Names every rmail reader lists; the rename disables legacy tokens.
+        assert_eq!(item_name("ok.ics", ".ics"), Some(("ok.ics".into(), false)));
+        assert_eq!(
+            item_name("my event!.ics", ".ics"),
+            Some(("my-event-.ics".into(), true))
+        );
+        assert_eq!(item_name("abc", ".vcf"), Some(("abc.vcf".into(), true)));
+        assert_eq!(
+            item_name("100%.ics", ".ics"),
+            Some(("100-.ics".into(), true))
+        );
+        let rows = [Ok((
+            "a b.ics".to_owned(),
+            b"BEGIN:VCALENDAR".to_vec(),
+            None,
+        ))];
+        let (_, exact) = import_items(
+            rows.into_iter(),
+            dir.path(),
+            ".ics",
+            &mut imported,
+            &mut skipped,
+            &mut over,
+        );
+        assert!(!exact);
+        assert!(dir.path().join("a-b.ics").exists());
     }
 
     #[test]
