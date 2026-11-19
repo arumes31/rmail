@@ -4453,6 +4453,9 @@ pub(crate) type ConnectionSlots = crate::mx::PeerSlots<SlotKey>;
 /// ([`crate::mx::MAX_CONNECTIONS_PER_IP`] unauthenticated connections), after
 /// login against (user, IP) ([`MAX_USER_IP_CONNECTIONS`]), so many logged-in
 /// users behind one NAT do not share 16 slots. Loopback clients are not counted.
+/// A reserved (user, IP) slot; see [`LoginSlot::reserve`].
+pub(crate) struct UserSlot(Option<crate::mx::PeerSlot<SlotKey>>);
+
 pub(crate) struct LoginSlot {
     slots: std::sync::Arc<ConnectionSlots>,
     peer: std::net::IpAddr,
@@ -4479,23 +4482,37 @@ impl LoginSlot {
         })
     }
 
-    /// Move to a (user, IP) slot after a successful login, freeing the
-    /// pre-login slot; false when the user has too many connections from here.
-    pub(crate) fn login(&mut self, user: &AuthenticatedUser) -> bool {
-        if !self.peer.is_loopback() {
-            let name = match &user.domain {
-                Some(domain) => format!("{}@{domain}", user.username),
-                None => user.username.clone(),
-            };
-            let key = (Some(name.to_ascii_lowercase()), self.peer);
-            match self.slots.acquire(key, MAX_USER_IP_CONNECTIONS) {
-                Some(slot) => self._held = Some(slot),
-                None => return false,
-            }
+    /// Reserve a (user, IP) slot for a verified login; None when the user has
+    /// too many connections from here. [`Self::commit`] it once the login
+    /// completed; dropping it gives it back.
+    pub(crate) fn reserve(&self, user: &AuthenticatedUser) -> Option<UserSlot> {
+        if self.peer.is_loopback() {
+            return Some(UserSlot(None));
+        }
+        let name = match &user.domain {
+            Some(domain) => format!("{}@{domain}", user.username),
+            None => user.username.clone(),
+        };
+        let key = (Some(name.to_ascii_lowercase()), self.peer);
+        Some(UserSlot(Some(
+            self.slots.acquire(key, MAX_USER_IP_CONNECTIONS)?,
+        )))
+    }
+
+    /// The login completed: hold the (user, IP) slot instead of the pre-login one.
+    pub(crate) fn commit(&mut self, reserved: UserSlot) {
+        if let Some(slot) = reserved.0 {
+            self._held = Some(slot);
         }
         self.authenticated
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        true
+    }
+
+    #[cfg(test)]
+    fn login(&mut self, user: &AuthenticatedUser) -> bool {
+        self.reserve(user)
+            .map(|reserved| self.commit(reserved))
+            .is_some()
     }
 
     /// Set once [`Self::login`] succeeds; see [`until_login`].
@@ -4905,11 +4922,12 @@ where
                 },
             )
             .await;
-            let result = match result {
-                DeferredLoginResult::Approved(user) if !slot.login(&user) => {
-                    DeferredLoginResult::TooManyConnections
-                }
-                result => result,
+            let (result, reserved) = match result {
+                DeferredLoginResult::Approved(user) => match slot.reserve(&user) {
+                    Some(reserved) => (DeferredLoginResult::Approved(user), Some(reserved)),
+                    None => (DeferredLoginResult::TooManyConnections, None),
+                },
+                result => (result, None),
             };
             if let Some(auditor) = auditor {
                 let outcome = match &result {
@@ -4941,6 +4959,12 @@ where
             .await
             .map_err(|_| "imap session worker failed")?;
             session = returned;
+            // Activation can still fail (NO [UNAVAILABLE]): only a completed login moves the slot.
+            if let Some(reserved) = reserved
+                && session.state() != SessionState::NotAuthenticated
+            {
+                slot.commit(reserved);
+            }
             for resp in responses {
                 stream
                     .write_all(&resp)
@@ -4980,6 +5004,14 @@ mod tests {
             assert!(slot.login(&user("ANN")));
             logged_in.push(slot);
         }
+        // A reservation for a login that then fails (dropped, not committed)
+        // keeps the pre-login slot and gives the user slot back.
+        let reserved: Vec<_> = (0..MAX_USER_IP_CONNECTIONS)
+            .map(|_| logged_in[0].reserve(&user("carol")).unwrap())
+            .collect();
+        assert!(logged_in[0].reserve(&user("carol")).is_none());
+        drop(reserved);
+        assert!(logged_in[0].reserve(&user("carol")).is_some());
         // The next login of that user from that IP is refused; another user is fine.
         let mut refused = acquire(ip).unwrap();
         assert!(!refused.login(&user("ann")));

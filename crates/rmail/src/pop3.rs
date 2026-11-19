@@ -1982,11 +1982,12 @@ where
                         },
                     )
                     .await;
-                    let result = match result {
-                        DeferredPop3Result::Approved(user) if !slot.login(&user) => {
-                            DeferredPop3Result::TooManyConnections
-                        }
-                        result => result,
+                    let (result, reserved) = match result {
+                        DeferredPop3Result::Approved(user) => match slot.reserve(&user) {
+                            Some(reserved) => (DeferredPop3Result::Approved(user), Some(reserved)),
+                            None => (DeferredPop3Result::TooManyConnections, None),
+                        },
+                        result => (result, None),
                     };
                     if let Some(auditor) = auditor {
                         let outcome = match &result {
@@ -2016,6 +2017,12 @@ where
                         eprintln!("{line}");
                     }
                     let reply = blocking_io(|| session.complete_deferred_login(result));
+                    // A locked or unavailable maildrop fails the login: the slot moves only on success.
+                    if let Some(reserved) = reserved
+                        && session.state() == SessionState::Transaction
+                    {
+                        slot.commit(reserved);
+                    }
                     let closes = reply.closes();
                     stream
                         .write_all(reply.bytes())
