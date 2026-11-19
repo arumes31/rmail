@@ -28,6 +28,8 @@ pub enum SecretError {
     /// Bad key, bad encoding, wrong key or tampered value.
     Invalid,
     Random,
+    /// The key file is readable or writable by group or others.
+    Permissive,
 }
 
 impl std::fmt::Display for SecretError {
@@ -36,6 +38,7 @@ impl std::fmt::Display for SecretError {
             Self::NoKey => "secret key file missing or unreadable",
             Self::Invalid => "secret value or key is invalid",
             Self::Random => "random number generator failed",
+            Self::Permissive => "secret key file is accessible by group or others (chmod 600)",
         })
     }
 }
@@ -55,7 +58,22 @@ impl SecretBox {
     }
 
     pub fn from_key_file(path: &Path) -> Result<Self, SecretError> {
-        let raw = Zeroizing::new(std::fs::read(path).map_err(|_| SecretError::NoKey)?);
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path).map_err(|_| SecretError::NoKey)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = file
+                .metadata()
+                .map_err(|_| SecretError::NoKey)?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(SecretError::Permissive);
+            }
+        }
+        let mut raw = Zeroizing::new(Vec::new());
+        file.read_to_end(&mut raw).map_err(|_| SecretError::NoKey)?;
         if raw.len() == 32 {
             return Self::from_key_bytes(&raw);
         }
@@ -200,6 +218,20 @@ mod tests {
         std::fs::write(&raw, [9u8; 32]).unwrap();
         let encoded = dir.path().join("b64");
         std::fs::write(&encoded, format!("{}\n", STANDARD.encode([9u8; 32]))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &Path, mode| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            mode(&raw, 0o640);
+            assert_eq!(
+                SecretBox::from_key_file(&raw).err(),
+                Some(SecretError::Permissive)
+            );
+            mode(&raw, 0o400);
+            mode(&encoded, 0o600);
+        }
         let sealed = SecretBox::from_key_file(&raw)
             .unwrap()
             .seal("x", "v")

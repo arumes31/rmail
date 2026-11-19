@@ -4,7 +4,7 @@ use std::{
     cell::Cell,
     ffi::OsString,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Component, PathBuf},
 };
 
@@ -413,6 +413,24 @@ impl Config {
         let pop3_bind = optional_bind(&lookup, "POP3_BIND")?;
         let pop3s_bind = optional_bind(&lookup, "POP3S_BIND")?;
         let lmtp_bind = optional_bind(&lookup, "LMTP_BIND")?;
+        // LMTP delivers to local mailboxes without authentication.
+        let lmtp_allow_public = match lookup("LMTP_ALLOW_PUBLIC").as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(error("LMTP_ALLOW_PUBLIC", "must be true or false")),
+        };
+        if let Some(bind) = lmtp_bind
+            && !lmtp_allow_public
+            && !match bind.ip() {
+                IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+                IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+            }
+        {
+            return Err(error(
+                "LMTP_BIND",
+                "must be a loopback or private address unless LMTP_ALLOW_PUBLIC=true",
+            ));
+        }
         let sieve_bind = match optional_bind(&lookup, "SIEVE_BIND")? {
             Some(bind) => Some(bind),
             None => optional_bind(&lookup, "MANAGESIEVE_BIND")?,

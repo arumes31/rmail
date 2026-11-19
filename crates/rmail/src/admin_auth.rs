@@ -10,6 +10,8 @@ use std::sync::Arc;
 use axum::http::{HeaderMap, header};
 
 pub const MIN_TOKEN_BYTES: usize = 16;
+/// Floor for the operator-set `ADMIN_API_TOKEN` (checked at startup).
+pub const MIN_CONFIGURED_TOKEN_BYTES: usize = 32;
 pub const MAX_TOKEN_BYTES: usize = 512;
 
 pub trait AdminAuthorizer {

@@ -74,6 +74,9 @@ pub fn resolve(
     policy: &ClientIpPolicy,
 ) -> Result<ClientIp, ClientIpError> {
     if !policy.trusted.contains(peer) {
+        if forwarded_for.is_some_and(|value| !value.trim().is_empty()) && is_private(peer) {
+            warn_untrusted_proxy(peer);
+        }
         return Ok(ClientIp {
             address: peer,
             from_forwarded_header: false,
@@ -111,6 +114,30 @@ pub fn resolve(
     })
 }
 
+/// A private peer sending `X-Forwarded-For` is most likely a reverse proxy
+/// missing from `HTTP_TRUSTED_PROXIES`: every client then shares its IP (and
+/// its login throttle). Said once per process.
+fn warn_untrusted_proxy(peer: IpAddr) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "rmail: WARNING: {peer} sent X-Forwarded-For but is not in HTTP_TRUSTED_PROXIES; \
+             all clients behind it share one IP for rate limits, login throttling and logs"
+        );
+    });
+}
+
+fn is_private(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_private() || v4.is_link_local(),
+            // fc00::/7 unique local, fe80::/10 link local.
+            None => (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        },
+    }
+}
+
 fn parse_hop(token: &str) -> Result<IpAddr, ClientIpError> {
     if token.eq_ignore_ascii_case("unknown") || token.starts_with('_') {
         return Err(ClientIpError::InvalidHeader);
@@ -146,6 +173,23 @@ mod tests {
 
     fn policy() -> ClientIpPolicy {
         ClientIpPolicy::new(RelayAcl::parse("10.0.0.0/8, 192.0.2.0/24").unwrap(), 16).unwrap()
+    }
+
+    #[test]
+    fn private_peers_are_the_ones_that_look_like_proxies() {
+        for private in [
+            "172.18.0.2",
+            "10.1.2.3",
+            "192.168.1.1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:172.17.0.1",
+        ] {
+            assert!(is_private(ip(private)), "{private}");
+        }
+        for public in ["203.0.113.9", "2001:db8::1", "127.0.0.1"] {
+            assert!(!is_private(ip(public)), "{public}");
+        }
     }
 
     #[test]

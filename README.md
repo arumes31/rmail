@@ -54,9 +54,10 @@ All base images are pinned by digest.
   `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`, `POP3_BIND`,
   `POP3S_BIND`, `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
   and checked for address collisions at start-up. LMTP has no authentication
-  and delivers to any local mailbox: bind it to loopback or an internal network
-  only. MX, submission, IMAP, POP3, ManageSieve and LMTP accept at most 16
-  connections per client IP. On IMAP and POP3 that counts only connections not
+  and delivers to any local mailbox: it must bind to loopback or a private
+  network unless `LMTP_ALLOW_PUBLIC=true`. MX, submission, IMAP, POP3,
+  ManageSieve and LMTP accept at most 16 connections per client IP. On IMAP
+  and POP3 that counts only connections not
   yet logged in; after login the limit is 20 per user and IP. Loopback clients
   are exempt, and LMTP and submission also exempt private networks.
   For authenticated senders the `Received` header leaves out the client's name
@@ -97,6 +98,8 @@ docker build -t rmail:latest .
 cp rmail.compose.env.example rmail.compose.env   # fill in secrets, chmod 600
 mkdir -p data backups/files backups/db certs postgres
 sudo chown 10001:10001 data backups/files         # = RMAIL_UID:RMAIL_GID
+openssl rand -base64 32 > secret.key              # RMAIL_SECRET_KEY
+sudo chown 10001:10001 secret.key && chmod 400 secret.key
 cp /path/to/fullchain.pem /path/to/privkey.pem certs/
 docker compose -f compose.example.yaml --env-file rmail.compose.env up -d --build
 ```
@@ -105,7 +108,98 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env up -d --buil
 rspamd, Redis, ClamAV and a daily `pg_dump`. Database and Redis sit on an
 internal network. The web listener is published on `127.0.0.1:8443` for a
 reverse proxy (`RMAIL_HTTP_PUBLISH`). Every variable the compose file uses is
-documented in `rmail.compose.env.example`.
+documented in `rmail.compose.env.example`. All services drop capabilities and
+set `no-new-privileges`; rmail, rspamd, Redis and pg-backup also run with a
+read-only root filesystem. rspamd and ClamAV stay on the `front` network
+because they need DNS and signature downloads.
+
+### Production settings
+
+- **`OUTBOUND_DNS_SERVER`** (required): resolver for outbound MX lookups,
+  FCrDNS, MTA-STS and DNS health. Without it the outbound queue does not start.
+  Prefer a local DNSSEC-validating resolver (for example unbound).
+- **`HTTP_TRUSTED_PROXIES`** (required in the compose example): the reverse
+  proxy's address as rmail sees it. Without it every web client shares the
+  proxy's IP, so one attacker's failed logins lock everybody out of webmail,
+  admin and DAV. rmail logs a warning the first time a private address sends
+  `X-Forwarded-For` without being trusted. With the proxy on the host, use the
+  gateway of the compose network (`docker network inspect rmail_front`).
+- **`RMAIL_SECRET_KEY_FILE`**: the compose example mounts `./secret.key` as a
+  secret. rmail refuses to start when the file is accessible by group or
+  others. The key is in no backup; keep a copy off the host together with
+  `rmail.compose.env`, or the sealed values in every database dump are lost.
+- **`ADMIN_REQUIRE_MFA`** (default `true`): an admin who signs in with a
+  password and has no TOTP gets a session that can only turn on TOTP or add a
+  passkey; after that they sign in again (with the code, or the passkey). Admins
+  with TOTP and passkey sign-ins are unchanged. `false` restores password-only
+  admin sessions.
+- **rspamd is required for inbound authentication.** rmail itself does not
+  check SPF, DKIM or DMARC on inbound mail; without `RSPAMD_HOST` (startup
+  warning) spoofed sender domains, including your own, are accepted and DMARC
+  `p=reject` is not enforced. `lab/rspamd/local.d/ratelimit.conf` caps each
+  authenticated user at 100 messages per hour (each recipient counts; over it
+  submission answers 451). Redis needs `REDIS_PASSWORD` and uses
+  `noeviction`, so Bayes data is never dropped silently: watch its memory.
+- **ClamAV** reports files over its scan limits and password-protected
+  archives; rmail rejects those with 554. Encrypted PDFs still pass.
+- **`LMTP_BIND`** must be a loopback or private address; set
+  `LMTP_ALLOW_PUBLIC=true` to bind anything else (LMTP has no authentication).
+- **Message trace** keeps sender, recipients and status for 30 days. The
+  compose example sets `MESSAGE_TRACE_SUBJECTS=false` (the binary's default is
+  `true`). Login audit lines with user names and IPs go to the container log,
+  which is rotated (5 x 20 MB per service).
+
+### Reverse proxy, MTA-STS and TLS-RPT
+
+- Let the proxy accept large bodies and stream them: ActiveSync sends up to
+  60 MiB, webmail attachments up to 52 MiB (only on send and draft; other
+  webmail routes take 1 MiB). With nginx: `client_max_body_size 64m;` and, for
+  `/Microsoft-Server-ActiveSync` and `/dav/`, `proxy_request_buffering off;`.
+  Nginx Proxy Manager defaults to 1 MiB: add both to the host's custom config.
+- Always pass `X-Forwarded-For` (`proxy_set_header X-Forwarded-For
+  $remote_addr;`) and list the proxy in `HTTP_TRUSTED_PROXIES`.
+- MTA-STS for your domains: publish `_mta-sts.example.com. TXT "v=STSv1;
+  id=20261120"` and serve `https://mta-sts.example.com/.well-known/mta-sts.txt`
+  from the proxy (a static file, valid certificate for `mta-sts.<domain>`):
+
+  ```text
+  version: STSv1
+  mode: testing
+  mx: mail.example.com
+  max_age: 604800
+  ```
+
+  Switch to `mode: enforce` once TLS-RPT reports are clean, and change the
+  `id` whenever the file changes.
+- TLS-RPT: `_smtp._tls.example.com. TXT "v=TLSRPTv1;
+  rua=mailto:tlsrpt@example.com"`.
+
+### Backups and monitoring
+
+- **Database**: `pg-backup` dumps daily and prunes dumps older than 14 days
+  only after a successful dump, so failing dumps never delete good ones. Each
+  good dump touches `backups/db/.last-ok`; the container turns unhealthy when it
+  is older than 26 hours. Alert on that (or on the file's age from the host).
+- **Files**: with `BACKUP_INTERVAL_HOURS` (compose default 24) rmail backs up
+  mail, DKIM keys, DAV, Sieve, TLS files and quarantine into
+  `backups/files/rmail-<time>` whenever the newest backup is that old, keeping
+  `BACKUP_KEEP` (default 7). These are not encrypted and the directory is
+  writable by rmail, so a compromised host reaches them: copy `backups/` off
+  the host with separate credentials (for example `restic` or `age` +
+  `rclone` from cron), together with `secret.key` and `rmail.compose.env`.
+  Restore-test them regularly (`rmail backup restore`).
+- **Health**: the rmail container's healthcheck runs `rmail healthcheck` and
+  `rmail healthcheck disk`, which fails below `MIN_FREE_BYTES` free on `/data`
+  (compose default 2 GiB) or below 1% free inodes.
+- **Push alerts**: set `HEARTBEAT_URL` to an external dead-man's switch (for
+  example a healthchecks.io check); rmail pings it every `HEARTBEAT_INTERVAL`
+  seconds (default 60) and the service alerts when the pings stop.
+- **Pull alerts**: with `MONITORING_ENABLED=true` and `MONITORING_TOKEN`, poll
+  `/api/v1/monitoring/health` and `/api/v1/monitoring/metrics`; the admin API
+  `GET /api/v1/admin/status/thresholds` reports breaches of the queue
+  thresholds (defaults: 1000 active, oldest 24 h, 100 failed, 500 deferred,
+  0 skipped, 1000 SMTP rejections today). Also watch certificate expiry and
+  RBL listings (`rmail healthcheck dnsbl`).
 
 ### Run migrations
 
@@ -153,6 +247,14 @@ before the 2026-11-18 stamping change carries no stamp of ours and counts as
 submitted when delivered; let the queue drain before upgrading if that
 matters. `import-legacy` stamps imported quarantine and needs `MAIL_HOSTNAME`
 (set in `compose.example.yaml`).
+
+Upgrade note (hardening, 2026-11): the compose example now requires
+`OUTBOUND_DNS_SERVER`, `HTTP_TRUSTED_PROXIES`, `REDIS_PASSWORD` and the
+`secret.key` file (see "Production settings"). rmail refuses a key file that
+group or others can access (`chmod 400`), an `ADMIN_API_TOKEN` shorter than 32
+characters, and a public `LMTP_BIND` without `LMTP_ALLOW_PUBLIC=true`. Admins
+without TOTP get an enrolment-only session until they add TOTP or a passkey
+(`ADMIN_REQUIRE_MFA=false` turns that off).
 
 `scripts/test-update.sh` exercises both paths against a real PostgreSQL in a
 throwaway compose project (needs Docker; removes everything afterwards): a

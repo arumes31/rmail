@@ -147,8 +147,8 @@ impl WebmailState {
             .route("/api/v1/user/mail/move", post(move_messages))
             .route("/api/v1/user/mail/copy", post(copy_messages))
             .route("/api/v1/user/mail/delete", post(delete))
-            .route("/api/v1/user/mail/send", post(send))
-            .route("/api/v1/user/mail/draft", post(draft))
+            .route("/api/v1/user/mail/send", large_body(post(send)))
+            .route("/api/v1/user/mail/draft", large_body(post(draft)))
             .route(
                 "/api/v1/user/mail/settings",
                 get(get_settings).put(put_settings),
@@ -158,8 +158,8 @@ impl WebmailState {
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/password", post(change_password))
             .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
-            // Base64 attachments: 25 MiB of files is about 34 MiB of JSON.
-            .layer(axum::extract::DefaultBodyLimit::max(52 * 1024 * 1024))
+            // Only send and draft carry attachments (see `large_body`).
+            .layer(axum::extract::DefaultBodyLimit::max(SMALL_BODY_BYTES))
             .route_layer(axum::middleware::from_fn_with_state(
                 self.users.clone(),
                 crate::user_quarantine::require_session,
@@ -186,6 +186,35 @@ impl WebmailState {
             .map_err(mailbox_error)?;
         Ok(mailbox)
     }
+}
+
+/// Body cap for every route except send and draft.
+const SMALL_BODY_BYTES: usize = 1024 * 1024;
+/// Base64 attachments: 25 MiB of files is about 34 MiB of JSON.
+const LARGE_BODY_BYTES: usize = 52 * 1024 * 1024;
+/// Send/draft requests buffered at once; each holds its body about three
+/// times over while the message is composed.
+const LARGE_BODY_PERMITS: usize = 8;
+
+/// The large body limit plus a process-wide cap on concurrent large bodies.
+/// The permit is taken before the `Json` extractor reads the body.
+fn large_body(
+    route: axum::routing::MethodRouter<Arc<WebmailState>>,
+) -> axum::routing::MethodRouter<Arc<WebmailState>> {
+    static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LARGE_BODY_PERMITS);
+    route
+        .layer::<_, std::convert::Infallible>(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let Ok(_permit) = PERMITS.try_acquire() else {
+                    return reply(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the server is busy sending other messages; try again",
+                    );
+                };
+                next.run(request).await
+            },
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(LARGE_BODY_BYTES))
 }
 
 fn reply(status: StatusCode, message: &str) -> Response {
@@ -2484,6 +2513,30 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
                 .expect("refused without reading the body")
                 .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn only_send_and_draft_accept_large_bodies() {
+        let (_dir, router, token, _) = setup();
+        let big = format!("{{\"pad\":\"{}\"}}", "a".repeat(2 * SMALL_BODY_BYTES));
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/flags",
+            Some(&token),
+            Some(&big),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/draft",
+            Some(&token),
+            Some(&big),
+        )
+        .await;
+        assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     fn json_of(bytes: &[u8]) -> Value {

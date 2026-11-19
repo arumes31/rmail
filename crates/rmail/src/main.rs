@@ -69,6 +69,9 @@ async fn serve() -> Result<(), String> {
         eprintln!("rmail: log capture unavailable; the admin log viewer stays empty");
     }
     let config = Config::from_env().map_err(|e| e.to_string())?;
+    if let Some(domain) = &config.auth_default_domain {
+        rmail::failure_throttle::set_default_domain(domain);
+    }
     // These configured the removed legacy submission parser; refuse
     // them instead of silently ignoring a setting the operator relies on.
     if std::env::var_os("QUARANTINE_MAINTENANCE_URL").is_some() {
@@ -473,10 +476,19 @@ async fn serve() -> Result<(), String> {
         );
         services.spawn(trace_writer.run(stop.subscribe()));
         // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
-        if !rmail::secret_box::configured().map_err(|_| "RMAIL_SECRET_KEY_FILE is unusable")? {
+        if !rmail::secret_box::configured()
+            .map_err(|error| format!("RMAIL_SECRET_KEY_FILE is unusable: {error}"))?
+        {
             eprintln!(
                 "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
                  passwords are stored in the database (and its backups) as plaintext"
+            );
+        }
+        // spf.rs/dmarc.rs are not wired into the MX path; rspamd is the only checker.
+        if std::env::var_os("RSPAMD_HOST").is_none_or(|host| host.is_empty()) {
+            eprintln!(
+                "rmail: WARNING: RSPAMD_HOST is not set; inbound mail gets no SPF, DKIM or \
+                 DMARC checks and spoofed sender domains are accepted"
             );
         }
         services.spawn(rmail::mailbox_admin::purge_deleted_mail_loop(
@@ -675,9 +687,12 @@ async fn serve() -> Result<(), String> {
                 let token = raw
                     .to_str()
                     .ok_or("ADMIN_API_TOKEN must be valid Unicode")?;
+                if token.len() < rmail::admin_auth::MIN_CONFIGURED_TOKEN_BYTES {
+                    return Err("ADMIN_API_TOKEN must be 32 to 512 printable characters".into());
+                }
                 Some(std::sync::Arc::new(
                     rmail::admin_auth::StaticToken::new(token)
-                        .map_err(|_| "invalid ADMIN_API_TOKEN")?,
+                        .map_err(|_| "ADMIN_API_TOKEN must be 32 to 512 printable characters")?,
                 ))
             }
             None => None,
@@ -733,9 +748,14 @@ async fn serve() -> Result<(), String> {
         // always available; ADMIN_API_TOKEN stays an optional machine credential.
         {
             let store = std::sync::Arc::new(
-                rmail::admin_session::SessionStore::new(
-                    rmail::admin_session::SessionLimits::default(),
-                )
+                rmail::admin_session::SessionStore::new(rmail::admin_session::SessionLimits {
+                    require_mfa: match std::env::var("ADMIN_REQUIRE_MFA").as_deref() {
+                        Err(_) | Ok("true") => true,
+                        Ok("false") => false,
+                        Ok(_) => return Err("ADMIN_REQUIRE_MFA must be true or false".into()),
+                    },
+                    ..rmail::admin_session::SessionLimits::default()
+                })
                 .map_err(|_| "invalid admin session configuration")?,
             );
             let admin_lookup: std::sync::Arc<dyn rmail::admin_session::AdminUserLookup> =
@@ -982,6 +1002,20 @@ async fn serve() -> Result<(), String> {
                 login_audit.clone(),
                 gate_authorizer.clone(),
             ));
+            // Optional scheduled file backups into BACKUP_DIR (BACKUP_KEEP retention).
+            let backup_interval = match std::env::var("BACKUP_INTERVAL_HOURS") {
+                Err(_) => None,
+                Ok(hours) => match hours.trim().parse::<u64>() {
+                    Ok(hours @ 1..=720) if std::env::var_os("BACKUP_DIR").is_some() => {
+                        Some(Duration::from_secs(hours * 3600))
+                    }
+                    _ => {
+                        return Err(
+                            "BACKUP_INTERVAL_HOURS must be 1 to 720 and needs BACKUP_DIR".into(),
+                        );
+                    }
+                },
+            };
             let admin_router = admin_router
                 .merge(api_tokens.clone().router(gate_authorizer.clone()))
                 .merge(rmail::dmarc_report::admin_router(gate_authorizer.clone()))
@@ -999,7 +1033,14 @@ async fn serve() -> Result<(), String> {
                                 gate_authorizer.clone(),
                             )
                         })
-                        .map(|backups| std::sync::Arc::new(backups).router())
+                        .map(|backups| {
+                            let backups = std::sync::Arc::new(backups);
+                            if let Some(interval) = backup_interval {
+                                services
+                                    .spawn(backups.clone().schedule(interval, stop.subscribe()));
+                            }
+                            backups.router()
+                        })
                         .unwrap_or_default(),
                 )
                 .merge(
