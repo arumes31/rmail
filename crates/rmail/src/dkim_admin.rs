@@ -255,6 +255,13 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8], secret: bool) -> Result<()
     #[cfg(not(unix))]
     let _ = secret;
     let mut file = options.open(&tmp).map_err(|_| DkimAdminError::Io)?;
+    // The process umask (0o077) narrows the open mode; keep the public key readable.
+    #[cfg(unix)]
+    if !secret {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(|_| DkimAdminError::Io)?;
+    }
     file.write_all(bytes).map_err(|_| DkimAdminError::Io)?;
     file.sync_all().map_err(|_| DkimAdminError::Io)?;
     std::fs::rename(&tmp, dir.join(name)).map_err(|_| DkimAdminError::Io)

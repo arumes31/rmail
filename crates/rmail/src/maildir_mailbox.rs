@@ -160,6 +160,23 @@ impl MaildirMailbox {
             .map(|(_, entry)| (folder.maildir, entry)))
     }
 
+    /// Read a snapshot message's file with `read`.
+    fn read_file(
+        &self,
+        mailbox: &str,
+        message: &Message,
+        read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Vec<u8>, MailboxError> {
+        if let Some(raw) = message.source.as_deref().and_then(|path| read(path).ok()) {
+            return Ok(raw);
+        }
+        // A flag change renames the file; then look it up by UID again.
+        let (_, entry) = self
+            .find_entry(mailbox, message.uid)?
+            .ok_or(MailboxError::Unavailable)?;
+        read(&entry.path).map_err(|_| MailboxError::Unavailable)
+    }
+
     fn apply_flags(
         &self,
         maildir: &Maildir,
@@ -191,6 +208,26 @@ impl MaildirMailbox {
             .map_err(|_| MailboxError::Unavailable)?;
         Ok(letters_to_flags(&updated.flags))
     }
+}
+
+/// Longest header block SEARCH reads; a longer one is searched truncated.
+const MAX_HEADER_BYTES: u64 = 256 * 1024;
+
+/// The header block of a message file, through its blank line.
+fn read_header(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(fs::File::open(path)?.take(MAX_HEADER_BYTES));
+    let mut raw = Vec::new();
+    loop {
+        let start = raw.len();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
+            break;
+        }
+        if matches!(&raw[start..], b"\r\n" | b"\n") {
+            break;
+        }
+    }
+    Ok(raw)
 }
 
 fn uidlist_error(error: crate::uidlist::UidListError) -> MailboxError {
@@ -297,22 +334,20 @@ impl Mailbox for MaildirMailbox {
         if message.size > self.limits.max_message_bytes {
             return Err(MailboxError::Limit);
         }
-        let read = |path: &Path| fs::read(path).ok();
-        // A flag change renames the file; then look it up by UID again.
-        let raw = match message.source.as_deref().and_then(read) {
-            Some(raw) => raw,
-            None => {
-                let (_, entry) = self
-                    .find_entry(mailbox, message.uid)?
-                    .ok_or(MailboxError::Unavailable)?;
-                read(&entry.path).ok_or(MailboxError::Unavailable)?
-            }
-        };
+        let raw = self.read_file(mailbox, message, |path| fs::read(path))?;
         if raw.len() as u64 > self.limits.max_message_bytes {
             return Err(MailboxError::Limit);
         }
         message.size = raw.len() as u64;
         message.raw = raw;
+        Ok(())
+    }
+
+    fn load_header(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
+        if !message.raw.is_empty() || message.size == 0 {
+            return Ok(());
+        }
+        message.raw = self.read_file(mailbox, message, read_header)?;
         Ok(())
     }
 
@@ -1112,5 +1147,72 @@ mod tests {
         assert_eq!(mailbox.change_token("INBOX"), token);
         maildir.deliver(b"two", MaildirLimits::default()).unwrap();
         assert_ne!(mailbox.change_token("INBOX"), token);
+    }
+
+    #[test]
+    fn search_reads_headers_only_skips_oversize_mail_and_keeps_a_budget() {
+        use crate::imap::{ImapLimits, ImapSession, InMemoryAuthenticator};
+        let (root, mailbox, maildir) = mailbox();
+        let limits = MaildirLimits::default();
+        let body = "x".repeat(10_000);
+        maildir
+            .deliver(format!("Subject: one\r\n\r\n{body}").as_bytes(), limits)
+            .unwrap();
+        maildir
+            .deliver(b"Subject: two\r\n\r\nneedle\r\n", limits)
+            .unwrap();
+        let snapshot = mailbox.snapshot("INBOX").unwrap().unwrap();
+        let mut big = snapshot
+            .messages
+            .iter()
+            .find(|m| m.size > 10_000)
+            .unwrap()
+            .clone();
+        let size = big.size;
+        mailbox.load_header("INBOX", &mut big).unwrap();
+        assert_eq!(big.raw, b"Subject: one\r\n\r\n");
+        assert_eq!(big.size, size, "SIZE keys still see the whole message");
+
+        let session = |mailbox, max_search_bytes| {
+            let mut users = InMemoryAuthenticator::new();
+            users.add_user("alice", b"secret".to_vec());
+            let limits = ImapLimits {
+                max_search_bytes,
+                ..ImapLimits::default()
+            };
+            let mut session = ImapSession::new(mailbox, users, limits).unwrap();
+            session.receive(b"a LOGIN alice secret\r\n");
+            session.receive(b"b SELECT INBOX\r\n");
+            session
+        };
+        let text = |units: Vec<Vec<u8>>| -> String {
+            units
+                .iter()
+                .map(|unit| String::from_utf8_lossy(unit).into_owned())
+                .collect()
+        };
+        // Header keys fit a budget smaller than one body; BODY does not.
+        let mut small = session(mailbox, 1_000);
+        let found = text(small.receive(b"c SEARCH SUBJECT two\r\n"));
+        assert!(found.contains("c OK"), "{found}");
+        let line = found.lines().find(|l| l.starts_with("* SEARCH")).unwrap();
+        assert_eq!(line.split(' ').count(), 3, "one header match: {line}");
+        let over = text(small.receive(b"d SEARCH BODY needle\r\n"));
+        assert!(over.contains("d NO [LIMIT]"), "{over}");
+
+        // An oversize message is non-matching instead of failing the search.
+        let capped = MaildirMailbox::open(
+            root.path().join("Maildir"),
+            MaildirMailboxLimits {
+                max_message_bytes: 1_000,
+                ..MaildirMailboxLimits::default()
+            },
+        )
+        .unwrap();
+        let mut session = session(capped, 1 << 20);
+        let found = text(session.receive(b"e SEARCH NOT BODY zzz\r\n"));
+        assert!(found.contains("e OK"), "{found}");
+        let line = found.lines().find(|l| l.starts_with("* SEARCH")).unwrap();
+        assert_eq!(line.split(' ').count(), 3, "only the small message: {line}");
     }
 }

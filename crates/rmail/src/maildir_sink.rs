@@ -28,6 +28,8 @@ use sha2::{Digest, Sha256};
 
 /// Distinct Sieve `redirect` targets published per delivery (Dovecot default).
 const MAX_SIEVE_REDIRECTS: usize = 4;
+/// Vacation auto-replies one mailbox sends per day at most.
+const MAX_VACATION_REPLIES_PER_DAY: usize = 100;
 /// Carries a Sieve `reject` reason on the copy filed in Junk instead of a DSN.
 const SIEVE_REJECT_HEADER: &str = "X-Rmail-Sieve-Reject";
 
@@ -148,7 +150,6 @@ impl DomainUsageView for MaildirDomainUsage {
     fn used_bytes(&self, domain: &str) -> Result<u64, DomainUsageError> {
         let path = self.mail_root.join(domain);
         match USAGE_CACHE.usage(&path, self.limits, Instant::now()) {
-            Ok(summary) if summary.truncated => Err(DomainUsageError),
             Ok(summary) => Ok(summary.bytes),
             Err(_) if !path.exists() => Ok(0),
             Err(_) => Err(DomainUsageError),
@@ -187,6 +188,16 @@ impl UsageCache {
         }
         // Scan without the lock held; parallel scans of one root are harmless.
         let summary = directory_usage(root, limits)?;
+        if summary.truncated {
+            // Fail open on the partial (lower-bound) total: deferring every
+            // delivery to a huge tree would bounce its mail after days. The
+            // cache TTL limits this line to one per root per minute.
+            eprintln!(
+                "quota: usage scan of {} stopped at {} entries; enforcing on a partial total",
+                root.display(),
+                summary.entries
+            );
+        }
         let mut entries = self.lock();
         if entries.len() >= USAGE_CACHE_MAX {
             entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < USAGE_CACHE_TTL);
@@ -224,12 +235,6 @@ fn quota_failure(
 ) -> Option<Failure> {
     if let Some(limit) = user_limit {
         let used = match USAGE_CACHE.usage(usage_root, usage_limits, Instant::now()) {
-            Ok(summary) if summary.truncated => {
-                return Some(Failure::temporary(
-                    "4.2.0",
-                    "Mailbox usage is temporarily unavailable",
-                ));
-            }
             Ok(summary) => summary.bytes,
             Err(_) if !usage_root.exists() => 0,
             Err(_) => {
@@ -654,26 +659,37 @@ fn sweep_stale_markers(mail_root: &Path) {
     {
         return;
     }
-    sweep_markers(&mail_root.join(DELIVERED_MARKERS), now);
+    sweep_markers(
+        &mail_root.join(DELIVERED_MARKERS),
+        now,
+        DELIVERED_MARKER_TTL,
+    );
 }
 
-fn sweep_markers(dir: &Path, now: std::time::SystemTime) -> usize {
+/// Remove markers in `dir` at least `ttl` old; returns (removed, kept
+/// markers written within the last day).
+fn sweep_markers(dir: &Path, now: std::time::SystemTime, ttl: Duration) -> (usize, usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return (0, 0);
     };
-    let mut removed = 0;
+    let (mut removed, mut last_day) = (0, 0);
     for entry in entries.take(MARKER_SWEEP_ENTRIES).flatten() {
-        let stale = entry
+        let age = entry
             .metadata()
             .and_then(|metadata| metadata.modified())
             .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= DELIVERED_MARKER_TTL);
-        if stale && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+            .and_then(|modified| now.duration_since(modified).ok());
+        match age {
+            Some(age) if age >= ttl => {
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+            Some(age) if age < Duration::from_secs(86_400) => last_day += 1,
+            _ => {}
         }
     }
-    removed
+    (removed, last_day)
 }
 
 impl MaildirSink {
@@ -802,6 +818,12 @@ impl MaildirSink {
         let mut redirected: Vec<String> = Vec::new();
         // A forward the remote-domain policy refuses keeps the mail here.
         let mut forward_refused = false;
+        // Addresses this message already passed through: redirecting there again loops.
+        let delivered_to: Vec<String> = crate::mime::header_fields(crate::mime::split(message).0)
+            .into_iter()
+            .filter(|(name, _)| name == "delivered-to")
+            .map(|(_, value)| value.trim_matches(['<', '>', ' ']).to_owned())
+            .collect();
         for action in &outcome.actions {
             let mailbox = match action {
                 SieveAction::Keep => Some("INBOX"),
@@ -809,11 +831,15 @@ impl MaildirSink {
                 // Spam is never forwarded: it would cost our sending IP its
                 // reputation. File the copy in Junk instead.
                 SieveAction::Redirect { .. } if junk => Some("Junk"),
-                // A redirect to the recipient itself (or beyond the cap) would
-                // loop or amplify; keep the message locally instead.
+                // A redirect to the recipient itself, to an address already in
+                // Delivered-To (or beyond the cap) would loop or amplify; keep
+                // the message locally instead.
                 SieveAction::Redirect {
                     address: target, ..
                 } if target.trim().eq_ignore_ascii_case(&address)
+                    || delivered_to
+                        .iter()
+                        .any(|seen| seen.eq_ignore_ascii_case(target.trim()))
                     || (redirected.len() >= MAX_SIEVE_REDIRECTS
                         && !redirected
                             .iter()
@@ -1000,6 +1026,14 @@ impl MaildirSink {
         if !mine.iter().any(|own| visible.contains(own.as_str())) {
             return;
         }
+        // Our own MX says the sender is forged: no reply (backscatter).
+        if let Some(authserv) = self.reply_authserv.as_deref()
+            && crate::itip::own_results(message, authserv, |part| {
+                part.starts_with("spf=fail") || part.starts_with("dmarc=fail")
+            })
+        {
+            return;
+        }
         // One marker per correspondent (and handle/reason) in the Maildir.
         let marker_dir = maildir_path.join(".rmail-vacation");
         let key = {
@@ -1014,12 +1048,20 @@ impl MaildirSink {
                 .collect::<String>()
         };
         let marker = marker_dir.join(key);
+        let window = Duration::from_secs(reply.days.saturating_mul(86_400));
         let recent = std::fs::metadata(&marker)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age.as_secs() < reply.days.saturating_mul(86_400));
-        if recent
+            .is_some_and(|age| age < window);
+        if recent {
+            return;
+        }
+        // Expired markers go (they count toward quota); a reply rewrites its
+        // marker, so markers from the last day count the replies sent today.
+        let keep = window.max(Duration::from_secs(86_400));
+        let (_, today) = sweep_markers(&marker_dir, std::time::SystemTime::now(), keep);
+        if today >= MAX_VACATION_REPLIES_PER_DAY
             || std::fs::create_dir_all(&marker_dir).is_err()
             || std::fs::write(&marker, b"").is_err()
         {
@@ -1388,6 +1430,26 @@ mod tests {
         // Charging an unknown root does not create an entry.
         cache.charge(&mail_root.join("other"), 7);
         assert!(cache.lock().get(&mail_root.join("other")).is_none());
+    }
+
+    #[test]
+    fn truncated_usage_scan_enforces_the_partial_total_instead_of_deferring() {
+        let (_root, mail_root) = root();
+        std::fs::write(mail_root.join("a"), [0u8; 10]).unwrap();
+        std::fs::write(mail_root.join("b"), [0u8; 10]).unwrap();
+        let limits = UsageLimits {
+            max_entries: 1,
+            ..UsageLimits::default()
+        };
+        assert_eq!(
+            quota_failure(Some(100), None, None, &mail_root, limits, 5),
+            None
+        );
+        // The partial total is a lower bound: provably over quota is still full.
+        assert_eq!(
+            quota_failure(Some(12), None, None, &mail_root, limits, 5),
+            Some(Failure::new(452, "4.2.2", "Mailbox full"))
+        );
     }
 
     fn root() -> (tempfile::TempDir, PathBuf) {
@@ -1891,10 +1953,13 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
             .unwrap()
             .set_modified(now - DELIVERED_MARKER_TTL - std::time::Duration::from_secs(60))
             .unwrap();
-        assert_eq!(sweep_markers(dir.path(), now), 1);
+        assert_eq!(sweep_markers(dir.path(), now, DELIVERED_MARKER_TTL), (1, 1));
         assert!(!stale.exists());
         assert!(fresh.exists());
-        assert_eq!(sweep_markers(&dir.path().join("missing"), now), 0);
+        assert_eq!(
+            sweep_markers(&dir.path().join("missing"), now, DELIVERED_MARKER_TTL),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -2107,6 +2172,19 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
             ),
             1
         );
+        // A target already in Delivered-To is a loop: kept here, not redirected.
+        assert_eq!(
+            redirecting.deliver(
+                "alice@example.test",
+                b"Delivered-To: <Outside@example.org>\r\nSubject: l\r\n\r\nloop\r\n"
+            ),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+        assert_eq!(
+            files(&mail_root.join("example.test").join("alice").join("Maildir")),
+            1
+        );
 
         let mut missing_forwarder = MaildirSink::new(&mail_root, MaildirLimits::default())
             .unwrap()
@@ -2145,7 +2223,8 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
         let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
             .unwrap()
             .with_sieve(sieve)
-            .with_alias_forwarder(forwarder);
+            .with_alias_forwarder(forwarder)
+            .with_reply_authserv(Some("mx.example.test".into()));
         sink.set_sender(Some("bob@example.org"));
         let mail = b"From: bob@example.org\r\nTo: alice@example.test\r\nSubject: Hi\r\nMessage-ID: <m1@example.org>\r\n\r\nhello\r\n";
         assert_eq!(
@@ -2188,6 +2267,41 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
             1,
             "no reply to lists or Bcc copies"
         );
+
+        // Our own Authentication-Results says the sender is forged.
+        sink.set_sender(Some("forged@example.org"));
+        let forged = b"Authentication-Results: mx.example.test; spf=fail smtp.mailfrom=example.org\r\nFrom: forged@example.org\r\nTo: alice@example.test\r\nSubject: F\r\n\r\nx\r\n";
+        assert_eq!(
+            sink.deliver("alice@example.test", forged),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 1, "no reply to forged");
+
+        // Markers past :days are pruned; 100 replies today stop further ones.
+        let markers = mail_root
+            .join("example.test")
+            .join("alice")
+            .join("Maildir")
+            .join(".rmail-vacation");
+        let old = markers.join("old");
+        std::fs::write(&old, b"").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(4 * 86_400))
+            .unwrap();
+        for i in 0..MAX_VACATION_REPLIES_PER_DAY {
+            std::fs::write(markers.join(format!("m{i}")), b"").unwrap();
+        }
+        sink.set_sender(Some("dave@example.org"));
+        let dave = b"From: dave@example.org\r\nTo: alice@example.test\r\nSubject: D\r\n\r\nx\r\n";
+        assert_eq!(
+            sink.deliver("alice@example.test", dave),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 1, "daily cap reached");
+        assert!(!old.exists());
     }
 
     #[test]

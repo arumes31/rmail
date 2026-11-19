@@ -27,7 +27,7 @@ impl Default for MaildirStoreLimits {
     fn default() -> Self {
         Self {
             max_messages: 100_000,
-            max_message_bytes: 50 * 1024 * 1024,
+            max_message_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -227,12 +227,13 @@ impl MessageStore for MaildirMessageStore {
                 if cache.contains_key(&uidl) {
                     continue; // Same message briefly in new/ and cur/.
                 }
+                // One oversize message is left out instead of failing the whole drop.
+                if entry.bytes > self.limits.max_message_bytes {
+                    continue;
+                }
                 let octets = match virtual_size(&entry.unique) {
                     Some(size) => size,
                     None => {
-                        if entry.bytes > self.limits.max_message_bytes {
-                            return Err(MaildirStoreError::Limit);
-                        }
                         let raw = std::fs::read(&entry.path)
                             .map_err(|_| MaildirStoreError::Unavailable)?;
                         canonical_len(&raw)
@@ -609,6 +610,25 @@ mod tests {
                 .enumerate()
                 .any(|(index, byte)| *byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r'))
         }
+    }
+
+    #[test]
+    fn oversize_message_is_left_out_of_the_listing() {
+        let (_root, mail_root, _, maildir) = setup();
+        let mut store = MaildirMessageStore::new(
+            &mail_root,
+            MaildirStoreLimits {
+                max_message_bytes: 10,
+                ..MaildirStoreLimits::default()
+            },
+        )
+        .unwrap();
+        maildir.deliver(b"small", MaildirLimits::default()).unwrap();
+        maildir
+            .deliver(b"far too large message", MaildirLimits::default())
+            .unwrap();
+        store.activate(&user()).unwrap();
+        assert_eq!(store.list_messages("alice", 10).unwrap().len(), 1);
     }
 
     #[test]
