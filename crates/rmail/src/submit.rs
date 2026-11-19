@@ -238,7 +238,11 @@ impl SubmitServices {
         recipients: &[String],
         message: &[u8],
     ) -> Result<(), Failure> {
-        let mut sink = match self.prepared_sink(runtime, grant, sender, recipients, message.len()) {
+        let prepared = line_ending_failure(message).map_or_else(
+            || self.prepared_sink(runtime, grant, sender, recipients, message.len()),
+            Err,
+        );
+        let mut sink = match prepared {
             Ok(sink) => sink,
             Err(failure) => {
                 crate::message_trace::record(self.trace.as_ref(), || {
@@ -321,6 +325,30 @@ impl SubmitServices {
             scan_note: None,
         }
     }
+}
+
+/// The SMTP session refuses bare CR/LF; API-submitted MIME must not carry
+/// them either, or a lenient remote MTA may see a smuggled second message.
+fn line_ending_failure(message: &[u8]) -> Option<Failure> {
+    let bare = message.iter().enumerate().any(|(i, &byte)| match byte {
+        b'\r' => message.get(i + 1) != Some(&b'\n'),
+        b'\n' => i == 0 || message[i - 1] != b'\r',
+        _ => false,
+    });
+    bare.then(|| Failure::permanent("5.6.0", "Message contains a bare CR or LF"))
+}
+
+/// The null sender is for automatic mail only (RFC 3834 `Auto-Submitted`).
+fn null_sender_allowed(message: &[u8]) -> bool {
+    let (head, _) = crate::mime::split(message);
+    let fields = crate::mime::header_fields(head);
+    crate::mime::header(&fields, "auto-submitted")
+        .and_then(|value| {
+            value
+                .split([' ', '\t', '(', ';'])
+                .find(|token| !token.is_empty())
+        })
+        .is_some_and(|keyword| !keyword.eq_ignore_ascii_case("no"))
 }
 
 /// Webmail and ActiveSync messages get the limits SMTP submission enforces in
@@ -800,6 +828,14 @@ impl SubmitSink {
         let Some(account) = self.account.as_ref() else {
             return DeliveryResult::Failed(Failure::new(530, "5.7.0", "Authentication required"));
         };
+        // MAIL FROM:<> skips the ownership check, so only automatic mail may use it.
+        if self.sender.is_none() && !null_sender_allowed(message) {
+            return DeliveryResult::Failed(Failure::new(
+                553,
+                "5.7.1",
+                "Null sender is only allowed with an Auto-Submitted header",
+            ));
+        }
         let may_sign = match check_from(&account.address, account.any_sender, message, |from| {
             self.services
                 .directory
@@ -885,17 +921,29 @@ impl SubmitSink {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        // A broken key must not stop mail: it goes out unsigned and is logged.
+        // A broken key goes out unsigned (noted in the message trace) unless
+        // DKIM_REQUIRED, which defers instead. A domain without a key is no failure.
         let signed = match self
             .services
             .dkim
             .as_ref()
             .filter(|_| may_sign)
-            .map(|dkim| dkim.sign(message, now))
+            .map(|dkim| (dkim.is_required(), dkim.sign(message, now)))
         {
-            Some(Ok(Some(signed))) => Some(signed),
-            Some(Err(error)) => {
-                eprintln!("DKIM signing skipped: {error}");
+            Some((_, Ok(Some(signed)))) => Some(signed),
+            Some((required, Err(error))) => {
+                eprintln!("DKIM signing failed: {error}");
+                if required {
+                    return DeliveryResult::Failed(Failure::temporary(
+                        "4.7.5",
+                        "DKIM signing failed, try again later",
+                    ));
+                }
+                let note = format!("DKIM signing failed ({error}), sent unsigned");
+                self.scan_note = Some(match self.scan_note.take() {
+                    Some(scan) => format!("{scan}; {note}"),
+                    None => note,
+                });
                 None
             }
             _ => None,
@@ -1240,6 +1288,39 @@ mod tests {
             ),
             Err(Failure::temporary("4.3.0", "Sender lookup unavailable"))
         );
+    }
+
+    #[test]
+    fn api_messages_with_bare_cr_or_lf_are_refused() {
+        use super::line_ending_failure;
+        assert_eq!(line_ending_failure(b"Subject: x\r\n\r\nbody\r\n"), None);
+        for bad in [
+            &b"Subject: x\r\n\r\na\r.\r\nMAIL FROM:<x@y>\r\n"[..],
+            b"Subject: x\n\nbody\n",
+            b"Subject: x\r\n\r\nbody\r",
+            b"\nSubject: x\r\n\r\n",
+        ] {
+            let failure = line_ending_failure(bad).unwrap();
+            assert_eq!((failure.code, failure.status.as_str()), (550, "5.6.0"));
+        }
+    }
+
+    #[test]
+    fn null_sender_needs_an_auto_submitted_header() {
+        use super::null_sender_allowed;
+        assert!(null_sender_allowed(
+            b"Auto-Submitted: auto-replied\r\n\r\nx"
+        ));
+        assert!(null_sender_allowed(
+            b"auto-submitted: auto-generated (notice)\r\n\r\nx"
+        ));
+        assert!(!null_sender_allowed(b"Auto-Submitted: no\r\n\r\nx"));
+        assert!(!null_sender_allowed(
+            b"Auto-Submitted: No (comment)\r\n\r\nx"
+        ));
+        assert!(!null_sender_allowed(
+            b"Subject: x\r\n\r\nAuto-Submitted: auto-replied\r\n"
+        ));
     }
 
     #[test]

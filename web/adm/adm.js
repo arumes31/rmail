@@ -2582,7 +2582,7 @@
     domain.readOnly = Boolean(row);
     const bits = document.createElement("select");
     bits.className = "mt-select";
-    for (const value of ["2048", "1024", "4096"]) {
+    for (const value of ["2048", "4096"]) {
       const option = node("option", "", `RSA ${value} bit`);
       option.value = value;
       bits.appendChild(option);

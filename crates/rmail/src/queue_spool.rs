@@ -188,6 +188,8 @@ pub struct QueueJob {
     pub sender: String,
     pub recipients: Vec<RecipientState>,
     pub payload: Vec<u8>,
+    /// A "delayed" DSN was already sent for this job (at most one per job).
+    pub delay_warned: bool,
 }
 
 impl QueueJob {
@@ -209,6 +211,7 @@ impl QueueJob {
             sender: sender.into(),
             recipients,
             payload,
+            delay_warned: false,
         };
         job.validate(policy)?;
         Ok(job)
@@ -733,6 +736,10 @@ fn serialize(job: &QueueJob) -> Result<Vec<u8>, QueueError> {
             );
         }
     }
+    // Optional line, written only once set (older files stay readable).
+    if job.delay_warned {
+        out.extend_from_slice(b"warned\n");
+    }
     out.extend_from_slice(format!("payload {}\n", job.payload.len()).as_bytes());
     out.push(b'\n');
     out.extend_from_slice(&job.payload);
@@ -793,6 +800,7 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
     let sender = field(lines.next(), "sender ")?.to_owned();
     validate_sender(&sender)?;
     let mut recipients: Vec<RecipientState> = Vec::new();
+    let mut delay_warned = false;
     loop {
         let Some(line) = lines.next() else {
             return Err(QueueError::Corrupt);
@@ -807,6 +815,13 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
                 return Err(QueueError::Corrupt);
             }
             break;
+        }
+        if line == "warned" {
+            if delay_warned || recipients.is_empty() {
+                return Err(QueueError::Corrupt);
+            }
+            delay_warned = true;
+            continue;
         }
         if let Some(rest) = line.strip_prefix("tls ") {
             let count = number(rest)?;
@@ -854,6 +869,7 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
         sender,
         recipients,
         payload: payload.to_vec(),
+        delay_warned,
     };
     if job.expires_at < job.created_at {
         return Err(QueueError::InvalidJob);
@@ -1079,6 +1095,20 @@ mod tests {
         assert_eq!(listing.jobs[0].1, original);
         assert!(!listing.truncated);
         assert_eq!(listing.skipped, 0);
+    }
+
+    #[test]
+    fn delay_warned_flag_round_trips_and_defaults_to_false() {
+        let (_root, spool) = spool();
+        let mut job = make_job("warned", b"x");
+        assert!(!job.delay_warned);
+        job.delay_warned = true;
+        spool.publish(&job).unwrap();
+        assert_eq!(spool.load("warned").unwrap(), job);
+        let old = b"rmail-queue 1\nid old\ncreated 0\nexpires 100\nattempts 1\nnext 10\nsender s@example.org\nrecipient deferred - a@example.test\npayload 1\n\nx";
+        assert!(!parse(old).unwrap().delay_warned);
+        let twice = b"rmail-queue 1\nid b\ncreated 0\nexpires 100\nattempts 0\nnext 0\nsender s@example.org\nrecipient pending - a@example.test\nwarned\nwarned\npayload 0\n\n";
+        assert_eq!(parse(twice), Err(QueueError::Corrupt));
     }
 
     #[test]

@@ -1203,7 +1203,7 @@ async fn serve() -> Result<(), String> {
             };
         let outbound =
             rmail::queue_service::QueueService::from_env(&layout.queue, &config.mail_hostname)
-                .map_err(|_| "invalid outbound queue configuration".to_string())?;
+                .map_err(|error| format!("invalid outbound queue configuration: {error}"))?;
         let outbound = outbound.map(|service| service.with_smtp_routes(smtp_routes.clone()));
         let queue = match (outbound, local_route.clone()) {
             (Some(service), Some(route)) => Some(service.with_local(route)),
@@ -1219,12 +1219,19 @@ async fn serve() -> Result<(), String> {
             ),
             (None, None) => None,
         };
-        // Bounces of mail we forwarded with SRS reach the original sender.
+        // Bounces of mail we forwarded with SRS reach the original sender;
+        // bounces to foreign senders carry no original headers.
         let queue = match queue {
-            Some(queue) => Some(queue.with_dsn_srs(rmail::mx::SrsRewriter::from_lookup(
-                |key| std::env::var(key).ok(),
-                &config.mail_hostname,
-            )?)),
+            Some(queue) => Some(
+                queue
+                    .with_dsn_srs(rmail::mx::SrsRewriter::from_lookup(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    )?)
+                    .with_dsn_local_domains(
+                        local_route.as_ref().map(|route| route.directory.clone()),
+                    ),
+            ),
             None => None,
         };
         if let (Some(route), Some(queue)) = (local_route, &queue) {
@@ -1359,14 +1366,23 @@ async fn serve() -> Result<(), String> {
                 Ok("false") | Ok("0") => false,
                 Ok(_) => return Err("SUBMISSION_HIDE_CLIENT_IP must be true or false".into()),
             };
+            // Defer (451 4.7.5) instead of sending unsigned when a key is broken.
+            let dkim_required = match std::env::var("DKIM_REQUIRED").as_deref() {
+                Err(_) | Ok("false") => false,
+                Ok("true") => true,
+                Ok(_) => return Err("DKIM_REQUIRED must be true or false".into()),
+            };
             if let Some(auth) = auth {
                 let submit = rmail::submit::SubmitServices {
                     auth: auth.clone(),
                     directory: route.directory.clone(),
                     queue: forwarder.clone(),
                     wake: queue.wake(),
-                    dkim: std::env::var_os("DKIM_KEY_DIR")
-                        .map(|dir| std::sync::Arc::new(rmail::dkim::DkimSigner::new(dir))),
+                    dkim: std::env::var_os("DKIM_KEY_DIR").map(|dir| {
+                        std::sync::Arc::new(
+                            rmail::dkim::DkimSigner::new(dir).with_required(dkim_required),
+                        )
+                    }),
                     throttle: auth_throttle.clone(),
                     rules: Some(mail_rules.clone()),
                     quarantine: Some(quarantine_store.clone()),

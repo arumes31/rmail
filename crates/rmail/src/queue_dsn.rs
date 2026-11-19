@@ -31,7 +31,33 @@ pub struct DsnPolicy {
     /// Our SRS rewriter: a DSN for forwarded mail goes to the original sender
     /// behind our SRS address, not back to that address.
     pub srs: DsnSrs,
+    /// Hosted-domain check for the DSN's return address: a DSN to any other
+    /// domain carries only the DSN fields, never the original headers
+    /// (backscatter to forged senders). `None` copies them for everyone.
+    pub local_domains: DsnLocalDomains,
 }
+
+/// Predicate type of [`DsnLocalDomains`]: is this domain hosted here?
+pub type LocalDomainCheck = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Optional hosted-domain predicate of a [`DsnPolicy`] (compared and printed
+/// by presence only).
+#[derive(Clone, Default)]
+pub struct DsnLocalDomains(pub Option<LocalDomainCheck>);
+
+impl std::fmt::Debug for DsnLocalDomains {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "DsnLocalDomains({})", self.0.is_some())
+    }
+}
+
+impl PartialEq for DsnLocalDomains {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+impl Eq for DsnLocalDomains {}
 
 /// Optional SRS rewriter of a [`DsnPolicy`] (compared and printed by
 /// presence only).
@@ -60,12 +86,28 @@ impl DsnPolicy {
             max_original_headers: 32,
             bounce_limits: BounceLimits::default(),
             srs: DsnSrs::default(),
+            local_domains: DsnLocalDomains::default(),
         }
     }
 
     pub fn with_srs(mut self, srs: Option<crate::mx::SrsRewriter>) -> Self {
         self.srs = DsnSrs(srs);
         self
+    }
+
+    /// The predicate may block (directory lookup): DSNs are built on a
+    /// blocking thread by the queue worker.
+    pub fn with_local_domains(mut self, check: Option<LocalDomainCheck>) -> Self {
+        self.local_domains = DsnLocalDomains(check);
+        self
+    }
+
+    fn hosted(&self, address: &str) -> bool {
+        let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
+        self.local_domains
+            .0
+            .as_ref()
+            .is_none_or(|check| check(domain))
     }
 
     /// Where the DSN for `sender` goes: the sender itself, or the original
@@ -147,36 +189,78 @@ pub fn build_dsns(
     dsn: &DsnPolicy,
 ) -> Result<Vec<Vec<u8>>, DsnError> {
     dsn.validate()?;
-    if job.sender == "<>" {
-        // A null reverse-path must not receive a bounce (RFC 5321).
+    if job.state(now, queue_policy) != QueueState::Failed {
         return Ok(Vec::new());
     }
-    if job.state(now, queue_policy) != QueueState::Failed {
+    reports(job, now, dsn, BounceAction::Failed)
+}
+
+/// Render one "delayed" DSN (RFC 3464 `Action: delayed`, not final) per
+/// still-open recipient of a job that keeps being retried.
+pub fn build_delay_dsns(
+    job: &QueueJob,
+    now: u64,
+    dsn: &DsnPolicy,
+) -> Result<Vec<Vec<u8>>, DsnError> {
+    dsn.validate()?;
+    reports(job, now, dsn, BounceAction::Delayed)
+}
+
+fn reports(
+    job: &QueueJob,
+    now: u64,
+    dsn: &DsnPolicy,
+    action: BounceAction,
+) -> Result<Vec<Vec<u8>>, DsnError> {
+    if job.sender == "<>" {
+        // A null reverse-path must not receive a bounce (RFC 5321).
         return Ok(Vec::new());
     }
     let Some(return_to) = dsn.return_to(&job.sender) else {
         return Ok(Vec::new());
     };
-    let headers = original_headers(job, dsn.max_original_headers);
+    let headers = if dsn.hosted(&return_to) {
+        original_headers(job, dsn.max_original_headers)
+    } else {
+        Vec::new()
+    };
+    let template = match action {
+        BounceAction::Failed => BounceTemplate::default(),
+        BounceAction::Delayed => BounceTemplate {
+            subject: "Delayed Mail (still being retried)".into(),
+            body: concat!(
+                "This is the mail system at {reporting_mta}.\n\n",
+                "Your message to {recipient} has not been delivered yet.\n",
+                "It is still queued and will be retried; you do not need to resend it.\n",
+                "Status: {status}\n",
+                "Diagnostic: {diagnostic}\n"
+            )
+            .into(),
+        },
+    };
     let date = rfc5322_date(now);
     let mut reports = Vec::new();
     for recipient in &job.recipients {
-        if recipient.outcome == RecipientOutcome::Delivered {
-            continue;
-        }
-        let expired = recipient.outcome != RecipientOutcome::Failed;
-        let status = if expired {
-            "4.4.7".to_owned()
-        } else {
-            enhanced_status(recipient.status.as_deref())
-        };
-        let diagnostic = if expired {
-            "delivery time expired".to_owned()
-        } else {
-            recipient
-                .status
-                .clone()
-                .unwrap_or_else(|| "delivery failed".to_owned())
+        let (status, diagnostic) = match action {
+            BounceAction::Delayed if recipient.outcome.is_open() => (
+                "4.4.7".to_owned(),
+                recipient
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| "delivery delayed".to_owned()),
+            ),
+            BounceAction::Delayed => continue,
+            BounceAction::Failed if recipient.outcome == RecipientOutcome::Delivered => continue,
+            BounceAction::Failed if recipient.outcome != RecipientOutcome::Failed => {
+                ("4.4.7".to_owned(), "delivery time expired".to_owned())
+            }
+            BounceAction::Failed => (
+                enhanced_status(recipient.status.as_deref()),
+                recipient
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| "delivery failed".to_owned()),
+            ),
         };
         let context = BounceContext {
             recipient: &recipient.address,
@@ -187,13 +271,13 @@ pub fn build_dsns(
             date: &date,
             status: &status,
             diagnostic: &diagnostic,
-            action: BounceAction::Failed,
+            action,
             original_headers: &headers,
         };
         // Unfolded original headers can exceed the renderer's per-field/total
         // limits or contain tabs; a render error would abort every worker cycle,
         // so fall back to a report without the original headers.
-        let report = render(&context, &BounceTemplate::default(), dsn.bounce_limits)
+        let report = render(&context, &template, dsn.bounce_limits)
             .or_else(|error| match error {
                 BounceError::InvalidLimits => Err(error),
                 _ => render(
@@ -201,7 +285,7 @@ pub fn build_dsns(
                         original_headers: &[],
                         ..context.clone()
                     },
-                    &BounceTemplate::default(),
+                    &template,
                     dsn.bounce_limits,
                 ),
             })
@@ -224,13 +308,37 @@ pub fn enqueue_dsns(
     dsn: &DsnPolicy,
 ) -> Result<DsnSummary, DsnError> {
     let reports = build_dsns(job, now, queue_policy, dsn)?;
+    publish(spool, job, reports, "dsn", now, queue_policy, dsn)
+}
+
+/// Publish the "delayed" DSNs of `job` (ids `delay-...`, idempotent).
+pub fn enqueue_delay_dsns(
+    spool: &QueueSpool,
+    job: &QueueJob,
+    now: u64,
+    queue_policy: QueuePolicy,
+    dsn: &DsnPolicy,
+) -> Result<DsnSummary, DsnError> {
+    let reports = build_delay_dsns(job, now, dsn)?;
+    publish(spool, job, reports, "delay", now, queue_policy, dsn)
+}
+
+fn publish(
+    spool: &QueueSpool,
+    job: &QueueJob,
+    reports: Vec<Vec<u8>>,
+    kind: &str,
+    now: u64,
+    queue_policy: QueuePolicy,
+    dsn: &DsnPolicy,
+) -> Result<DsnSummary, DsnError> {
     let mut summary = DsnSummary {
         generated: reports.len(),
         enqueued: 0,
         duplicates: 0,
     };
     for (index, report) in reports.into_iter().enumerate() {
-        let id = dsn_job_id(&job.id, index);
+        let id = dsn_job_id(kind, &job.id, index);
         // Our own SRS senders were reversed to the original sender above.
         // Any other sender with `/` (allowed for senders, not recipients)
         // cannot be a queue recipient, so its DSN is dropped rather than
@@ -256,9 +364,9 @@ pub fn enqueue_dsns(
     Ok(summary)
 }
 
-fn dsn_job_id(job_id: &str, index: usize) -> String {
+fn dsn_job_id(kind: &str, job_id: &str, index: usize) -> String {
     let prefix: String = job_id.chars().take(90).collect();
-    format!("dsn-{prefix}-{index}")
+    format!("{kind}-{prefix}-{index}")
 }
 
 fn original_headers(job: &QueueJob, max_headers: usize) -> Vec<(String, String)> {
@@ -569,6 +677,54 @@ mod tests {
         assert_eq!(summary.generated, 1);
         assert_eq!(summary.enqueued, 0);
         assert!(spool.list(10).unwrap().jobs.is_empty());
+    }
+
+    #[test]
+    fn dsns_to_foreign_domains_carry_no_original_headers() {
+        let hosted = |domain: &str| domain == "example.org";
+        let local = dsn().with_local_domains(Some(std::sync::Arc::new(hosted)));
+        let report = String::from_utf8(
+            build_dsns(&failed_job(), 0, policy(), &local)
+                .unwrap()
+                .remove(0),
+        )
+        .unwrap();
+        assert!(report.contains("text/rfc822-headers"), "{report}");
+
+        let mut forged = failed_job();
+        forged.sender = "victim@elsewhere.example".into();
+        let report =
+            String::from_utf8(build_dsns(&forged, 0, policy(), &local).unwrap().remove(0)).unwrap();
+        assert!(!report.contains("text/rfc822-headers"), "{report}");
+        assert!(!report.contains("Subject: original"), "{report}");
+        assert!(report.contains("Final-Recipient: rfc822; bob@example.test\r\n"));
+    }
+
+    #[test]
+    fn delay_dsns_report_open_recipients_once_per_id() {
+        let mut job = failed_job();
+        job.recipients[1].outcome = RecipientOutcome::Deferred;
+        job.recipients[1].status = Some("451 4.4.1 try later".into());
+        job.attempts = 1;
+        let reports = build_delay_dsns(&job, 0, &dsn()).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = String::from_utf8(reports[0].clone()).unwrap();
+        assert!(report.contains("Action: delayed\r\n"), "{report}");
+        assert!(report.contains("Status: 4.4.7\r\n"), "{report}");
+        assert!(report.contains("Final-Recipient: rfc822; bob@example.test\r\n"));
+        assert!(!report.contains("X-Failed-Recipients"), "{report}");
+        assert!(report.contains("Subject: Delayed Mail"), "{report}");
+
+        let root = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        let first = enqueue_delay_dsns(&spool, &job, 0, policy(), &dsn()).unwrap();
+        assert_eq!(first.enqueued, 1);
+        let listing = spool.list(10).unwrap();
+        assert!(listing.jobs[0].1.id.starts_with("delay-job-1-"));
+        assert_eq!(listing.jobs[0].1.sender, "<>");
+
+        job.sender = "<>".into();
+        assert!(build_delay_dsns(&job, 0, &dsn()).unwrap().is_empty());
     }
 
     #[test]
