@@ -222,6 +222,7 @@ fn import_items(
 ) -> (std::collections::BTreeMap<String, LegacyItem>, bool) {
     let mut items = std::collections::BTreeMap::new();
     let mut exact = true;
+    let (mut count, mut bytes) = (0usize, 0u64);
     for row in rows {
         let Some((name, data, etag)) = row
             .ok()
@@ -231,6 +232,23 @@ fn import_items(
             exact = false;
             continue;
         };
+        // rmail refuses to list a collection over its limits, so such items
+        // are left in the legacy copy (with a warning) instead.
+        if data.len() > rmail::dav_server::MAX_ITEM_BYTES
+            || count >= rmail::dav_server::MAX_ITEMS
+            || bytes + data.len() as u64 > rmail::dav_server::MAX_COLLECTION_BYTES
+        {
+            eprintln!(
+                "rmail-import: warning: skipped {} in {}: over the item size, count or collection size limit",
+                name,
+                dir.display()
+            );
+            *skipped += 1;
+            exact = false;
+            continue;
+        }
+        count += 1;
+        bytes += data.len() as u64;
         let path = dir.join(&name);
         if write_new(&path, &data).unwrap_or(false) {
             *imported += 1;
@@ -1570,6 +1588,20 @@ mod tests {
                 changes: vec![(4, "gone.ics".to_owned()), (3, "e1.ics".to_owned())],
             }
         );
+    }
+
+    #[test]
+    fn import_leaves_items_rmail_could_not_list_in_the_legacy_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = vec![b'x'; rmail::dav_server::MAX_ITEM_BYTES + 1];
+        let rows = [
+            Ok(("a.ics".to_owned(), b"BEGIN:VCALENDAR".to_vec(), None)),
+            Ok(("big.ics".to_owned(), big, None)),
+        ];
+        let (mut imported, mut skipped) = (0, 0);
+        let (_, exact) = import_items(rows.into_iter(), dir.path(), &mut imported, &mut skipped);
+        assert_eq!((imported, skipped, exact), (1, 1, false));
+        assert!(!dir.path().join("big.ics").exists());
     }
 
     #[test]

@@ -1045,30 +1045,21 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
     out
 }
 
-pub(crate) fn files(dir: &Path, extension: &str) -> Vec<(String, String)> {
-    // Same per-request byte bound as the DAV collection reads.
-    let mut budget = crate::dav_server::MAX_COLLECTION_BYTES;
-    let mut out: Vec<(String, String)> = std::fs::read_dir(dir)
-        .map(|read| {
-            read.filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let name = e.file_name().into_string().ok()?;
-                    if !name.ends_with(extension) || name.starts_with('.') {
-                        return None;
-                    }
-                    let len = e.metadata().ok()?.len();
-                    if len > budget.min(crate::dav_server::MAX_ITEM_BYTES as u64) {
-                        return None;
-                    }
-                    budget -= len;
-                    Some((name, std::fs::read_to_string(e.path()).ok()?))
-                })
-                .take(20_000)
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort();
-    out
+/// A DAV collection's items as text, or `None` when it is over the read
+/// limits (see [`crate::dav_server::read_collection`]): callers fail the
+/// request rather than show a partial list.
+pub(crate) fn files(dir: &Path, extension: &str) -> Option<Vec<(String, String)>> {
+    Some(
+        crate::dav_server::read_collection(dir, extension)?
+            .into_iter()
+            .map(|(name, bytes)| (name, String::from_utf8_lossy(&bytes).into_owned()))
+            .collect(),
+    )
+}
+
+/// Whether a new item of `len` bytes fits the shared DAV collection caps.
+fn admits(dir: &Path, extension: &str, len: usize) -> bool {
+    crate::dav_server::Usage::of(dir, extension).admit(None, len)
 }
 
 #[derive(Deserialize)]
@@ -1108,7 +1099,8 @@ async fn list_events(
         }
         let mut events: Vec<Value> = Vec::new();
         for (owner, dir) in calendars {
-            for (file, text) in files(&dir, ".ics") {
+            let list = files(&dir, ".ics")?;
+            for (file, text) in list {
                 for event in file_events(&text, &owner, &file, &from, &to) {
                     let start = event["start"].as_str().unwrap_or_default().to_owned();
                     let end = event["end"].as_str().unwrap_or(&start).to_owned();
@@ -1121,10 +1113,17 @@ async fn list_events(
             }
         }
         events.sort_by(|a, b| a["start"].as_str().cmp(&b["start"].as_str()));
-        events
+        Some(events)
     })
     .await
-    .unwrap_or_default();
+    .ok()
+    .flatten();
+    let Some(events) = events else {
+        return reply(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "calendar too large to show",
+        );
+    };
     Json(json!({ "events": events })).into_response()
 }
 
@@ -1223,8 +1222,11 @@ DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
     }
     ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
     let ics = with_vtimezone(ics, &kind, &start);
-    let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
-    match std::fs::write(path, ics) {
+    let dir = state.dir(&user, Kind::Calendar);
+    if !admits(&dir, "ics", ics.len()) {
+        return reply(StatusCode::INSUFFICIENT_STORAGE, "the calendar is full");
+    }
+    match std::fs::write(dir.join(format!("{uid}.ics")), ics) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
@@ -1417,7 +1419,10 @@ async fn list_tasks(State(state): State<Arc<PimState>>, headers: HeaderMap) -> R
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    let mut tasks: Vec<Value> = files(&state.tasks_dir(&user), ".ics")
+    let Some(list) = files(&state.tasks_dir(&user), ".ics") else {
+        return reply(StatusCode::INSUFFICIENT_STORAGE, "tasks too large to show");
+    };
+    let mut tasks: Vec<Value> = list
         .iter()
         .filter_map(|(file, text)| task_json(text, file))
         .collect();
@@ -1484,7 +1489,11 @@ async fn create_task(
     };
     let uid = new_uid();
     let ics = task_ics(&uid, summary, due.as_deref(), task.notes.trim(), false);
-    match std::fs::write(state.tasks_dir(&user).join(format!("{uid}.ics")), ics) {
+    let dir = state.tasks_dir(&user);
+    if !admits(&dir, "ics", ics.len()) {
+        return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
+    }
+    match std::fs::write(dir.join(format!("{uid}.ics")), ics) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
     }
@@ -1613,31 +1622,40 @@ async fn list_contacts(State(state): State<Arc<PimState>>, headers: HeaderMap) -
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
     let dir = state.dir(&user, Kind::Contacts);
-    let contacts: Vec<Value> = tokio::task::spawn_blocking(move || {
-        files(&dir, ".vcf")
-            .into_iter()
-            .map(|(file, text)| {
-                let fields = lines(&text);
-                let get = |name: &str| {
-                    fields
-                        .iter()
-                        .find(|(n, _, _)| n == name)
-                        .map(|f| f.2.clone())
-                        .unwrap_or_default()
-                };
-                json!({
-                    "uid": file.trim_end_matches(".vcf"),
-                    "name": get("FN"),
-                    "email": get("EMAIL"),
-                    "phone": get("TEL"),
-                    "org": get("ORG").replace(';', " ").trim().to_owned(),
-                    "groups": groups_of(&text),
+    let contacts: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
+        Some(
+            files(&dir, ".vcf")?
+                .into_iter()
+                .map(|(file, text)| {
+                    let fields = lines(&text);
+                    let get = |name: &str| {
+                        fields
+                            .iter()
+                            .find(|(n, _, _)| n == name)
+                            .map(|f| f.2.clone())
+                            .unwrap_or_default()
+                    };
+                    json!({
+                        "uid": file.trim_end_matches(".vcf"),
+                        "name": get("FN"),
+                        "email": get("EMAIL"),
+                        "phone": get("TEL"),
+                        "org": get("ORG").replace(';', " ").trim().to_owned(),
+                        "groups": groups_of(&text),
+                    })
                 })
-            })
-            .collect()
+                .collect(),
+        )
     })
     .await
-    .unwrap_or_default();
+    .ok()
+    .flatten();
+    let Some(contacts) = contacts else {
+        return reply(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "contacts too large to show",
+        );
+    };
     Json(json!({ "contacts": contacts })).into_response()
 }
 
@@ -1732,10 +1750,11 @@ async fn create_contact(
     }
     vcf.push_str(&categories);
     vcf.push_str("END:VCARD\r\n");
-    match std::fs::write(
-        state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf")),
-        vcf,
-    ) {
+    let dir = state.dir(&user, Kind::Contacts);
+    if !admits(&dir, "vcf", vcf.len()) {
+        return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
+    }
+    match std::fs::write(dir.join(format!("{uid}.vcf")), vcf) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
     }
@@ -1903,8 +1922,10 @@ async fn import_contacts(
     let dir = state.dir(&user, Kind::Contacts);
     let counts = tokio::task::spawn_blocking(move || {
         let (mut imported, mut skipped) = (0usize, 0usize);
+        let mut usage = crate::dav_server::Usage::of(&dir, "vcf");
         for card in cards {
-            let Some((uid, text)) = import_card(&card) else {
+            let Some((uid, text)) = import_card(&card).filter(|(_, t)| usage.admit(None, t.len()))
+            else {
                 skipped += 1;
                 continue;
             };
@@ -1950,7 +1971,7 @@ async fn export_contacts(
     let group = query.group.filter(|g| !g.trim().is_empty());
     let text = tokio::task::spawn_blocking(move || {
         let mut out = String::new();
-        for (_, card) in files(&dir, ".vcf") {
+        for (_, card) in files(&dir, ".vcf")? {
             let in_group = group.as_deref().is_none_or(|wanted| {
                 groups_of(&card)
                     .iter()
@@ -1961,10 +1982,17 @@ async fn export_contacts(
                 out.push_str("\r\n");
             }
         }
-        out
+        Some(out)
     })
     .await
-    .unwrap_or_default();
+    .ok()
+    .flatten();
+    let Some(text) = text else {
+        return reply(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "contacts too large to export",
+        );
+    };
     (
         [
             (

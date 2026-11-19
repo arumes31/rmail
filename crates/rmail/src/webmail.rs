@@ -2237,6 +2237,17 @@ async fn answer_invite(
                     _ => reply(StatusCode::BAD_REQUEST, "cannot answer this invitation"),
                 }
             })?;
+        // The shared DAV collection caps, before the answer goes out.
+        if answer.partstat != "DECLINED"
+            && let Some(dir) = path.parent()
+            && !crate::dav_server::Usage::of(dir, "ics")
+                .admit(std::fs::metadata(&path).ok().map(|m| m.len()), ics.len())
+        {
+            return Err(reply(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "your calendar is full",
+            ));
+        }
         let now = now_secs();
         let (ics_reply, organizer) = crate::itip::reply_for(&ics, &me, &answer.partstat, now)
             .ok_or_else(|| reply(StatusCode::BAD_REQUEST, "cannot answer this invitation"))?;

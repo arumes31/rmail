@@ -35,15 +35,15 @@ use sha2::{Digest, Sha256};
 
 use crate::smtp_auth::SmtpAuthenticator;
 
-pub(crate) const MAX_ITEM_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ITEMS: usize = 20_000;
+pub const MAX_ITEM_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ITEMS: usize = 20_000;
 const MAX_COLLECTIONS: usize = 100;
 /// Total item bytes per collection. Every read of a collection (PROPFIND,
 /// REPORT, ActiveSync Sync) holds all its items at once, so this bounds one
 /// request's memory: a no-filter REPORT peaks near 3x this (bytes, escaped
 /// copies, joined body), well under the 2 GiB process limit. Real calendars
 /// stay far below (20,000 events at ~6 KiB each).
-pub(crate) const MAX_COLLECTION_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_COLLECTION_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -278,15 +278,16 @@ fn legacy_share_path(root: &Path, path: &str) -> Option<(String, String)> {
 
 /// Item count and bytes one collection holds, for the write caps shared by
 /// every writer of the DAV tree (DAV PUT, ActiveSync).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Usage {
     items: usize,
     bytes: u64,
+    largest: u64,
 }
 
 impl Usage {
     pub(crate) fn of(dir: &Path, extension: &str) -> Self {
-        let mut usage = Self { items: 0, bytes: 0 };
+        let mut usage = Self::default();
         if let Ok(read) = std::fs::read_dir(dir) {
             for entry in read
                 .filter_map(|e| e.ok())
@@ -297,11 +298,21 @@ impl Usage {
                 })
                 .take(MAX_ITEMS + 1)
             {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 usage.items += 1;
-                usage.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                usage.bytes += len;
+                usage.largest = usage.largest.max(len);
             }
         }
         usage
+    }
+
+    /// Whether [`read_collection`] can list the collection (checked from
+    /// metadata, so a writer can refuse before changing anything).
+    pub(crate) fn readable(&self) -> bool {
+        self.items <= MAX_ITEMS
+            && self.bytes <= MAX_COLLECTION_BYTES
+            && self.largest <= MAX_ITEM_BYTES as u64
     }
 
     /// Whether writing `len` bytes over an item of `old` bytes (`None`: a new
@@ -314,6 +325,7 @@ impl Usage {
         let next = Self {
             items: self.items + usize::from(old.is_none()),
             bytes: self.bytes.saturating_sub(old.unwrap_or(0)) + len,
+            largest: self.largest.max(len),
         };
         let fits = match old {
             // An over-cap collection (e.g. a legacy import) may still shrink.
@@ -869,43 +881,74 @@ struct Item {
     imported: bool,
 }
 
-fn items(dir: &Path, kind: Kind) -> Vec<Item> {
-    let legacy = read_legacy_state(dir);
+/// A collection's items (name, bytes), sorted by name, or `None` when it is
+/// over the read limits (more than [`MAX_ITEMS`] items, an item over
+/// [`MAX_ITEM_BYTES`] or more than [`MAX_COLLECTION_BYTES`] in total). Every
+/// reader fails the request then: a partial listing reads as deletions to
+/// sync clients. Shared by DAV, ActiveSync and webmail.
+pub(crate) fn read_collection(dir: &Path, extension: &str) -> Option<Vec<(String, Vec<u8>)>> {
+    let over = |why: &str| {
+        eprintln!(
+            "rmail: collection {} {why}; refusing to list it",
+            dir.display()
+        );
+        None
+    };
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Some(Vec::new());
+    };
+    let mut entries: Vec<(String, PathBuf)> = read
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .filter(|(name, _)| segment_ok(name) && name.ends_with(extension))
+        .take(MAX_ITEMS + 1)
+        .collect();
+    if entries.len() > MAX_ITEMS {
+        return over("holds more than MAX_ITEMS items");
+    }
+    entries.sort();
     let mut budget = MAX_COLLECTION_BYTES;
-    let mut items: Vec<Item> = std::fs::read_dir(dir)
-        .map(|read| {
-            read.filter_map(|entry| entry.ok())
-                .filter_map(|entry| {
-                    entry
-                        .file_name()
-                        .into_string()
-                        .ok()
-                        .map(|n| (n, entry.path()))
-                })
-                .filter(|(name, _)| segment_ok(name) && name.ends_with(kind.extension()))
-                .take(MAX_ITEMS)
-                .filter_map(|(name, path)| {
-                    // shortcut: items past the byte budget are left out, like
-                    // the MAX_ITEMS cut; stream responses if that ever bites.
-                    let len = std::fs::metadata(&path).ok().filter(|m| m.is_file())?.len();
-                    if len > MAX_ITEM_BYTES as u64 || len > budget {
-                        return None;
-                    }
-                    budget -= len;
-                    let bytes = std::fs::read(path).ok()?;
-                    let (etag, imported) = served_etag(legacy.as_ref(), &name, &bytes);
-                    Some(Item {
-                        name,
-                        etag,
-                        bytes,
-                        imported,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    items.sort_by(|a, b| a.name.cmp(&b.name));
-    items
+    let mut out = Vec::with_capacity(entries.len());
+    for (name, path) in entries {
+        // Gone or not a file since the listing: not an item.
+        let Some(meta) = std::fs::metadata(&path).ok().filter(|m| m.is_file()) else {
+            continue;
+        };
+        if meta.len() > MAX_ITEM_BYTES as u64 {
+            return over(&format!("has item {name} over MAX_ITEM_BYTES"));
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        // Re-checked on the bytes read, in case the file grew.
+        if bytes.len() > MAX_ITEM_BYTES {
+            return over(&format!("has item {name} over MAX_ITEM_BYTES"));
+        }
+        let Some(left) = budget.checked_sub(bytes.len() as u64) else {
+            return over("is over MAX_COLLECTION_BYTES");
+        };
+        budget = left;
+        out.push((name, bytes));
+    }
+    Some(out)
+}
+
+fn items(dir: &Path, kind: Kind) -> Option<Vec<Item>> {
+    let legacy = read_legacy_state(dir);
+    Some(
+        read_collection(dir, kind.extension())?
+            .into_iter()
+            .map(|(name, bytes)| {
+                let (etag, imported) = served_etag(legacy.as_ref(), &name, &bytes);
+                Item {
+                    name,
+                    etag,
+                    bytes,
+                    imported,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Collection tag / sync token: changes whenever any item changes.
@@ -1058,20 +1101,26 @@ fn dispatch(
             if depth_one {
                 for name in collections(state, user, *kind) {
                     let dir = state.collection_dir(user, *kind, &name);
+                    let Some(list) = items(&dir, *kind) else {
+                        return StatusCode::INSUFFICIENT_STORAGE.into_response();
+                    };
                     responses.push(prop_response(
                         &format!("{home}{name}/"),
-                        &collection_props(*kind, &name, &items(&dir, *kind), true),
+                        &collection_props(*kind, &name, &list, true),
                     ));
                 }
                 if *kind == Kind::Calendar {
                     for (owner, name, write) in shared_with(state, user) {
                         let dir = state.collection_dir(&owner, Kind::Calendar, &name);
+                        let Some(list) = items(&dir, Kind::Calendar) else {
+                            return StatusCode::INSUFFICIENT_STORAGE.into_response();
+                        };
                         responses.push(prop_response(
                             &format!("/dav/calendars/{owner}/{name}/"),
                             &collection_props(
                                 Kind::Calendar,
                                 &format!("{name} ({owner})"),
-                                &items(&dir, Kind::Calendar),
+                                &list,
                                 write,
                             ),
                         ));
@@ -1088,7 +1137,9 @@ fn dispatch(
             if !dir.is_dir() {
                 return StatusCode::NOT_FOUND.into_response();
             }
-            let list = items(&dir, *kind);
+            let Some(list) = items(&dir, *kind) else {
+                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            };
             let href = format!("/dav/{}/{owner}/{name}/", kind.dir());
             let mut responses = vec![prop_response(
                 &href,
@@ -1118,7 +1169,9 @@ fn dispatch(
             if !dir.is_dir() {
                 return StatusCode::NOT_FOUND.into_response();
             }
-            let list = items(&dir, *kind);
+            let Some(list) = items(&dir, *kind) else {
+                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            };
             let base = format!("/dav/{}/{owner}/{name}/", kind.dir());
             let names_of = |hrefs: &[String]| -> Vec<String> {
                 hrefs
@@ -1448,13 +1501,14 @@ mod tests {
     fn collection_caps_bound_writes_and_reads() {
         let mut full = Usage {
             items: MAX_ITEMS,
-            bytes: 0,
+            ..Default::default()
         };
         assert!(!full.admit(None, 1), "no new item past MAX_ITEMS");
         assert!(full.admit(Some(10), 20), "edits still fit");
         let mut usage = Usage {
             items: 1,
             bytes: MAX_COLLECTION_BYTES - 10,
+            ..Default::default()
         };
         assert!(!usage.admit(None, MAX_ITEM_BYTES + 1), "item too big");
         assert!(!usage.admit(None, 11), "collection would overflow");
@@ -1463,6 +1517,7 @@ mod tests {
         let mut over = Usage {
             items: 1,
             bytes: MAX_COLLECTION_BYTES + 500,
+            ..Default::default()
         };
         assert!(
             over.admit(Some(100), 50),
@@ -1470,18 +1525,22 @@ mod tests {
         );
         assert!(!over.admit(Some(50), 60), "but not grow");
 
-        // Reads skip an over-size item (e.g. written before the caps).
+        // Reads list everything or refuse: never a partial listing.
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.ics"), "BEGIN:VCALENDAR").unwrap();
         std::fs::write(dir.path().join("a.ics"), "BEGIN:VCALENDAR").unwrap();
+        let names = |list: Vec<Item>| list.into_iter().map(|i| i.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(items(dir.path(), Kind::Calendar).unwrap()),
+            ["a.ics", "b.ics"]
+        );
         std::fs::File::create(dir.path().join("big.ics"))
             .unwrap()
             .set_len(MAX_COLLECTION_BYTES + 1)
             .unwrap();
-        let list = items(dir.path(), Kind::Calendar);
-        assert_eq!(
-            list.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
-            ["a.ics"]
-        );
+        assert!(items(dir.path(), Kind::Calendar).is_none());
+        assert!(!Usage::of(dir.path(), "ics").readable());
+        std::fs::remove_file(dir.path().join("b.ics")).unwrap();
         let usage = Usage::of(dir.path(), "ics");
         assert_eq!(
             (usage.items, usage.bytes),
@@ -1833,10 +1892,13 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
         // rmail's current token is incremental too; unknown tokens are refused.
         let token = format!(
             "{SYNC_PREFIX}{}",
-            ctag(&items(
-                &state.collection_dir(user, Kind::Calendar, "work"),
-                Kind::Calendar
-            ))
+            ctag(
+                &items(
+                    &state.collection_dir(user, Kind::Calendar, "work"),
+                    Kind::Calendar
+                )
+                .unwrap()
+            )
         );
         assert!(!body_text(sync(&token)).contains("<d:response>"));
         assert_eq!(sync("http://rmail/sync/0").status(), StatusCode::FORBIDDEN);

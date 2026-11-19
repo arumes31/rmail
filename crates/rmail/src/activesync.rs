@@ -1740,12 +1740,14 @@ impl Session {
         }
     }
 
-    /// Stem -> (hash, text) of the folder's items.
+    /// Stem -> (hash, text) of the folder's items; `None` when it is no PIM
+    /// folder or over the read limits (never a partial list: missing items
+    /// would go to the phone as deletions).
     fn pim_items(&self, folder: &str) -> Option<BTreeMap<String, (String, String)>> {
         let (dir, extension) = self.pim_dir(folder)?;
         let _ = std::fs::create_dir_all(&dir);
         Some(
-            crate::pim::files(&dir, extension)
+            crate::pim::files(&dir, extension)?
                 .into_iter()
                 .filter_map(|(file, text)| {
                     let stem = file.strip_suffix(extension)?.to_owned();
@@ -1799,9 +1801,13 @@ impl Session {
                 .filter(|stem| safe_stem(stem))
                 .map(str::to_owned)
         };
+        // The DAV route's caps on the same collection; scanned once per request.
+        let mut usage = crate::dav_server::Usage::of(&dir, extension);
+        if !usage.readable() {
+            // Refuse before applying commands the reply could not report.
+            return reply(key, "5");
+        }
         if let Some(commands) = request.child("AirSync:Commands") {
-            // The DAV route's caps on the same collection; scanned once per request.
-            let mut usage = crate::dav_server::Usage::of(&dir, extension);
             let old_len = |stem: &str| {
                 std::fs::metadata(dir.join(format!("{stem}{extension}")))
                     .ok()
@@ -1856,6 +1862,15 @@ impl Session {
                             && std::fs::write(dir.join(format!("{stem}{extension}")), &text).is_ok()
                         {
                             held.insert(stem, content_hash(&text));
+                        } else {
+                            responses.push(
+                                Element::new("AirSync:Change")
+                                    .with(Element::text(
+                                        "AirSync:ServerId",
+                                        server_pim_id(folder, &stem),
+                                    ))
+                                    .with(Element::text("AirSync:Status", "6")),
+                            );
                         }
                     }
                     "AirSync:Delete" => {
@@ -1885,7 +1900,9 @@ impl Session {
                 }
             }
         }
-        let present = self.pim_items(folder).unwrap_or_default();
+        let Some(present) = self.pim_items(folder) else {
+            return reply(key, "5");
+        };
         let window = window.unwrap_or(100).clamp(1, MAX_WINDOW);
         let mut commands = Element::new("AirSync:Commands");
         let mut more = false;
@@ -1953,7 +1970,9 @@ impl Session {
     /// Items not yet on the phone, changed or gone (DAV folders).
     fn pim_pending(&self, folder: &str) -> usize {
         let state: PimCollection = read_json(&self.collection_path(folder)).unwrap_or_default();
-        let present = self.pim_items(folder).unwrap_or_default();
+        let Some(present) = self.pim_items(folder) else {
+            return 0;
+        };
         present
             .iter()
             .filter(|(stem, (hash, _))| state.current.items.get(*stem) != Some(hash))
@@ -2516,7 +2535,11 @@ fn ics_from(data: &Element, uid: &str) -> String {
         } else {
             "REQ-PARTICIPANT"
         };
-        let cn = crate::pim::escape(&name.replace(['"', ';', ':', ','], " "));
+        let cn: String = name
+            .replace(['"', ';', ':', ','], " ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
         ics.push_str(&format!(
             "ATTENDEE;ROLE={role};CN=\"{}\":mailto:{}\r\n",
             cn.trim(),
@@ -3090,7 +3113,7 @@ mod tests {
             .child("AirSync:Add")
             .unwrap();
         assert_eq!(response.child_text("AirSync:Status"), Some("1"));
-        let cards = crate::pim::files(&book, ".vcf");
+        let cards = crate::pim::files(&book, ".vcf").unwrap();
         assert_eq!(cards.len(), 2);
         assert!(cards.iter().any(
             |(_, text)| text.contains("EMAIL;TYPE=INTERNET:cid@example.org")
@@ -3098,8 +3121,9 @@ mod tests {
         ));
         assert_eq!(session.pim_pending(CONTACTS_ID), 0);
 
-        // A full address book (the DAV caps) refuses phone adds, and the
-        // over-size file is never read into memory.
+        // An address book over the read limits (e.g. an item written before
+        // the caps) fails the Sync with a server error: no partial list, so no
+        // Delete commands, and the phone's Add is not applied either.
         let big = book.join("big.vcf");
         std::fs::File::create(&big)
             .unwrap()
@@ -3122,10 +3146,19 @@ mod tests {
             ),
             None,
         );
-        let response = refused.child("AirSync:Responses").unwrap();
-        let added = response.child("AirSync:Add").unwrap();
-        assert_eq!(added.child_text("AirSync:Status"), Some("6"));
-        assert_eq!(crate::pim::files(&book, ".vcf").len(), 2);
+        assert_eq!(refused.child_text("AirSync:Status"), Some("5"));
+        assert!(refused.child("AirSync:Commands").is_none());
+        assert_eq!(
+            crate::pim::files(&book, ".vcf"),
+            None,
+            "never a partial list"
+        );
+        assert_eq!(session.pim_pending(CONTACTS_ID), 0);
+        assert_eq!(
+            std::fs::read_dir(&book).unwrap().count(),
+            3,
+            "Add not applied"
+        );
         std::fs::remove_file(big).unwrap();
 
         // Calendar: a phone event becomes an .ics in the default calendar.
@@ -3150,7 +3183,8 @@ mod tests {
         let events = crate::pim::files(
             &root.path().join("dav/ann@example.test/calendars/default"),
             ".ics",
-        );
+        )
+        .unwrap();
         assert_eq!(events.len(), 1);
         assert!(
             events[0].1.contains("DTSTART:20261120T090000Z")
