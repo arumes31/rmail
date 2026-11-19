@@ -1057,11 +1057,6 @@ pub(crate) fn files(dir: &Path, extension: &str) -> Option<Vec<(String, String)>
     )
 }
 
-/// Whether a new item of `len` bytes fits the shared DAV collection caps.
-fn admits(dir: &Path, extension: &str, len: usize) -> bool {
-    crate::dav_server::Usage::of(dir, extension).admit(None, len)
-}
-
 #[derive(Deserialize)]
 struct RangeQuery {
     from: Option<String>,
@@ -1098,8 +1093,13 @@ async fn list_events(
             }
         }
         let mut events: Vec<Value> = Vec::new();
+        let mut too_large = Vec::new();
         for (owner, dir) in calendars {
-            let list = files(&dir, ".ics")?;
+            // One calendar over the read limits must not hide all the others.
+            let Some(list) = files(&dir, ".ics") else {
+                too_large.push(owner);
+                continue;
+            };
             for (file, text) in list {
                 for event in file_events(&text, &owner, &file, &from, &to) {
                     let start = event["start"].as_str().unwrap_or_default().to_owned();
@@ -1113,18 +1113,21 @@ async fn list_events(
             }
         }
         events.sort_by(|a, b| a["start"].as_str().cmp(&b["start"].as_str()));
-        Some(events)
+        (events, too_large)
     })
-    .await
-    .ok()
-    .flatten();
-    let Some(events) = events else {
-        return reply(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "calendar too large to show",
-        );
-    };
-    Json(json!({ "events": events })).into_response()
+    .await;
+    match events {
+        Ok((events, too_large)) if too_large.is_empty() => {
+            Json(json!({ "events": events })).into_response()
+        }
+        Ok((events, too_large)) => Json(json!({
+            "events": events,
+            "too_large": too_large,
+            "note": "some calendars are too large to show",
+        }))
+        .into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1222,11 +1225,11 @@ DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
     }
     ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
     let ics = with_vtimezone(ics, &kind, &start);
-    let dir = state.dir(&user, Kind::Calendar);
-    if !admits(&dir, "ics", ics.len()) {
+    let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
+    if !crate::dav_server::fits(&path, ics.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the calendar is full");
     }
-    match std::fs::write(dir.join(format!("{uid}.ics")), ics) {
+    match std::fs::write(path, ics) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
@@ -1357,6 +1360,9 @@ async fn update_event(
     // A hidden temporary file renamed over the event, so a failed write never
     // leaves a cut-off event behind.
     // A unique name, so concurrent updates never write the same file.
+    if !crate::dav_server::fits(&path, updated.len()) {
+        return reply(StatusCode::INSUFFICIENT_STORAGE, "the calendar is full");
+    }
     let temporary = dir.join(format!(".{uid}.{}.ics.tmp", new_uid()));
     match std::fs::write(&temporary, updated).and_then(|()| std::fs::rename(&temporary, &path)) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1489,11 +1495,11 @@ async fn create_task(
     };
     let uid = new_uid();
     let ics = task_ics(&uid, summary, due.as_deref(), task.notes.trim(), false);
-    let dir = state.tasks_dir(&user);
-    if !admits(&dir, "ics", ics.len()) {
+    let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
+    if !crate::dav_server::fits(&path, ics.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
     }
-    match std::fs::write(dir.join(format!("{uid}.ics")), ics) {
+    match std::fs::write(path, ics) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
     }
@@ -1539,6 +1545,9 @@ async fn complete_task(
             });
         }
         out.push_str(line);
+    }
+    if !crate::dav_server::fits(&path, out.len()) {
+        return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
     }
     match std::fs::write(&path, out) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1750,11 +1759,11 @@ async fn create_contact(
     }
     vcf.push_str(&categories);
     vcf.push_str("END:VCARD\r\n");
-    let dir = state.dir(&user, Kind::Contacts);
-    if !admits(&dir, "vcf", vcf.len()) {
+    let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
+    if !crate::dav_server::fits(&path, vcf.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
     }
-    match std::fs::write(dir.join(format!("{uid}.vcf")), vcf) {
+    match std::fs::write(path, vcf) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
     }
@@ -1824,7 +1833,11 @@ async fn update_contact(
     let Ok(card) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
-    match std::fs::write(&path, with_categories(&card, &categories)) {
+    let card = with_categories(&card, &categories);
+    if !crate::dav_server::fits(&path, card.len()) {
+        return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
+    }
+    match std::fs::write(&path, card) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
     }

@@ -279,14 +279,14 @@ fn legacy_share_path(root: &Path, path: &str) -> Option<(String, String)> {
 /// Item count and bytes one collection holds, for the write caps shared by
 /// every writer of the DAV tree (DAV PUT, ActiveSync).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Usage {
+pub struct Usage {
     items: usize,
     bytes: u64,
     largest: u64,
 }
 
 impl Usage {
-    pub(crate) fn of(dir: &Path, extension: &str) -> Self {
+    pub fn of(dir: &Path, extension: &str) -> Self {
         let mut usage = Self::default();
         if let Ok(read) = std::fs::read_dir(dir) {
             for entry in read
@@ -309,7 +309,7 @@ impl Usage {
 
     /// Whether [`read_collection`] can list the collection (checked from
     /// metadata, so a writer can refuse before changing anything).
-    pub(crate) fn readable(&self) -> bool {
+    pub fn readable(&self) -> bool {
         self.items <= MAX_ITEMS
             && self.bytes <= MAX_COLLECTION_BYTES
             && self.largest <= MAX_ITEM_BYTES as u64
@@ -317,7 +317,7 @@ impl Usage {
 
     /// Whether writing `len` bytes over an item of `old` bytes (`None`: a new
     /// item) stays within the caps; records the write when it does.
-    pub(crate) fn admit(&mut self, old: Option<u64>, len: usize) -> bool {
+    pub fn admit(&mut self, old: Option<u64>, len: usize) -> bool {
         let len = len as u64;
         if len > MAX_ITEM_BYTES as u64 {
             return false;
@@ -337,6 +337,20 @@ impl Usage {
         }
         fits
     }
+}
+
+/// Whether writing `len` bytes to the item at `path` keeps its collection
+/// within the caps (for single writes; batch writers keep a [`Usage`]).
+pub fn fits(path: &Path, len: usize) -> bool {
+    let (Some(dir), Some(extension)) = (path.parent(), path.extension().and_then(|e| e.to_str()))
+    else {
+        return false;
+    };
+    let old = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len());
+    Usage::of(dir, extension).admit(old, len)
 }
 
 /// Safe path segment (address, collection or item name).
@@ -415,7 +429,7 @@ pub fn write_legacy_state(dir: &Path, state: &LegacyState) -> std::io::Result<()
     write_atomic(dir, LEGACY_STATE_FILE, &bytes)
 }
 
-fn read_legacy_state(dir: &Path) -> Option<LegacyState> {
+pub fn read_legacy_state(dir: &Path) -> Option<LegacyState> {
     let path = dir.join(LEGACY_STATE_FILE);
     if std::fs::metadata(&path).ok()?.len() > MAX_LEGACY_STATE_BYTES {
         return None;
@@ -521,6 +535,22 @@ fn prop_response(href: &str, props: &str) -> String {
         "<d:response><d:href>{}</d:href><d:propstat><d:prop>{props}</d:prop>\
 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\n",
         xml_escape(href)
+    )
+}
+
+/// A home listing entry for a collection over the read limits: still a
+/// collection (so clients keep it), but no ctag or sync token (507).
+fn over_limit_response(kind: Kind, href: &str, name: &str) -> String {
+    let resource = match kind {
+        Kind::Calendar => "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>",
+        Kind::Contacts => "<d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>",
+    };
+    format!(
+        "<d:response><d:href>{}</d:href><d:propstat><d:prop>{resource}<d:displayname>{}</d:displayname></d:prop>\
+<d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><cs:getctag/><d:sync-token/></d:prop>\
+<d:status>HTTP/1.1 507 Insufficient Storage</d:status></d:propstat></d:response>\n",
+        xml_escape(href),
+        xml_escape(name)
     )
 }
 
@@ -894,31 +924,50 @@ pub(crate) fn read_collection(dir: &Path, extension: &str) -> Option<Vec<(String
         );
         None
     };
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return Some(Vec::new());
+    // Only an item that vanished mid-read is left out; any other error
+    // refuses the read, as a partial listing would.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(e) if gone(&e) => return Some(Vec::new()),
+        Err(e) => return over(&format!("is unreadable ({e})")),
     };
-    let mut entries: Vec<(String, PathBuf)> = read
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
-        .filter(|(name, _)| segment_ok(name) && name.ends_with(extension))
-        .take(MAX_ITEMS + 1)
-        .collect();
-    if entries.len() > MAX_ITEMS {
-        return over("holds more than MAX_ITEMS items");
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return over(&format!("is unreadable ({e})")),
+        };
+        // A name that is not UTF-8 never passes segment_ok: not an item.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !(segment_ok(&name) && name.ends_with(extension)) {
+            continue;
+        }
+        if entries.len() == MAX_ITEMS {
+            return over("holds more than MAX_ITEMS items");
+        }
+        entries.push((name, entry.path()));
     }
     entries.sort();
     let mut budget = MAX_COLLECTION_BYTES;
     let mut out = Vec::with_capacity(entries.len());
     for (name, path) in entries {
-        // Gone or not a file since the listing: not an item.
-        let Some(meta) = std::fs::metadata(&path).ok().filter(|m| m.is_file()) else {
-            continue;
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta,
+            // A directory named like an item is no item.
+            Ok(_) => continue,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return over(&format!("has unreadable item {name} ({e})")),
         };
         if meta.len() > MAX_ITEM_BYTES as u64 {
             return over(&format!("has item {name} over MAX_ITEM_BYTES"));
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return over(&format!("has unreadable item {name} ({e})")),
         };
         // Re-checked on the bytes read, in case the file grew.
         if bytes.len() > MAX_ITEM_BYTES {
@@ -1101,29 +1150,26 @@ fn dispatch(
             if depth_one {
                 for name in collections(state, user, *kind) {
                     let dir = state.collection_dir(user, *kind, &name);
-                    let Some(list) = items(&dir, *kind) else {
-                        return StatusCode::INSUFFICIENT_STORAGE.into_response();
-                    };
-                    responses.push(prop_response(
-                        &format!("{home}{name}/"),
-                        &collection_props(*kind, &name, &list, true),
-                    ));
+                    let href = format!("{home}{name}/");
+                    responses.push(match items(&dir, *kind) {
+                        Some(list) => {
+                            prop_response(&href, &collection_props(*kind, &name, &list, true))
+                        }
+                        None => over_limit_response(*kind, &href, &name),
+                    });
                 }
                 if *kind == Kind::Calendar {
                     for (owner, name, write) in shared_with(state, user) {
                         let dir = state.collection_dir(&owner, Kind::Calendar, &name);
-                        let Some(list) = items(&dir, Kind::Calendar) else {
-                            return StatusCode::INSUFFICIENT_STORAGE.into_response();
-                        };
-                        responses.push(prop_response(
-                            &format!("/dav/calendars/{owner}/{name}/"),
-                            &collection_props(
-                                Kind::Calendar,
-                                &format!("{name} ({owner})"),
-                                &list,
-                                write,
+                        let href = format!("/dav/calendars/{owner}/{name}/");
+                        let label = format!("{name} ({owner})");
+                        responses.push(match items(&dir, Kind::Calendar) {
+                            Some(list) => prop_response(
+                                &href,
+                                &collection_props(Kind::Calendar, &label, &list, write),
                             ),
-                        ));
+                            None => over_limit_response(Kind::Calendar, &href, &label),
+                        });
                     }
                 }
             }
@@ -1798,6 +1844,44 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
             .status(),
             StatusCode::NO_CONTENT
         );
+    }
+
+    #[test]
+    fn an_over_limit_collection_fails_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let ann = |name: &str| state.collection_dir("ann@x.test", Kind::Calendar, name);
+        for name in ["default", "big"] {
+            std::fs::create_dir_all(ann(name)).unwrap();
+            std::fs::write(ann(name).join("a.ics"), "BEGIN:VCALENDAR").unwrap();
+        }
+        std::fs::File::create(ann("big").join("huge.ics"))
+            .unwrap()
+            .set_len(MAX_ITEM_BYTES as u64 + 1)
+            .unwrap();
+        let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+        let mut depth = HeaderMap::new();
+        depth.insert("depth", HeaderValue::from_static("1"));
+        let home = Target::Home(Kind::Calendar, "ann@x.test".into());
+        let response = dispatch(
+            &state,
+            "ann@x.test",
+            &propfind,
+            &home,
+            &depth,
+            &Bytes::new(),
+        );
+        assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+        let body = body_text(response);
+        assert_eq!(body.matches("<cs:getctag>").count(), 1, "{body}");
+        assert_eq!(
+            body.matches("507 Insufficient Storage").count(),
+            1,
+            "{body}"
+        );
+        let big = Target::Collection(Kind::Calendar, "ann@x.test".into(), "big".into());
+        let response = dispatch(&state, "ann@x.test", &propfind, &big, &depth, &Bytes::new());
+        assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
     }
 
     fn body_text(response: Response) -> String {

@@ -1863,6 +1863,9 @@ impl Session {
                         {
                             held.insert(stem, content_hash(&text));
                         } else {
+                            // The phone keeps its edit; a stale hash makes the
+                            // next Sync send the server version back.
+                            held.insert(stem.clone(), String::new());
                             responses.push(
                                 Element::new("AirSync:Change")
                                     .with(Element::text(
