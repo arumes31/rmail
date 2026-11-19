@@ -33,6 +33,8 @@ const SIGNED_HEADERS: &[&str] = &[
     "content-type",
     "content-transfer-encoding",
 ];
+/// Listed once more in `h=` than they occur (RFC 6376 8.15).
+const OVERSIGNED_HEADERS: [&str; 4] = ["from", "reply-to", "cc", "subject"];
 const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,11 +107,26 @@ impl DkimKey {
 /// Signs with the key of the message's `From:` domain, when one exists.
 pub struct DkimSigner {
     dir: PathBuf,
+    required: bool,
 }
 
 impl DkimSigner {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            required: false,
+        }
+    }
+
+    /// `DKIM_REQUIRED`: a signing failure defers the message instead of
+    /// sending it unsigned.
+    pub fn with_required(mut self, required: bool) -> Self {
+        self.required = required;
+        self
+    }
+
+    pub fn is_required(&self) -> bool {
+        self.required
     }
 
     /// Returns the message with a `DKIM-Signature` prepended, or `None` when
@@ -204,7 +221,9 @@ pub fn signature_header(
     if !names.contains(&"from") {
         return Err(DkimError::InvalidMessage);
     }
-    names.push("from");
+    // Over-sign: one listing more than present, so a second From (or an
+    // added Reply-To/Cc/Subject when absent) breaks the signature.
+    names.extend(OVERSIGNED_HEADERS);
     let unsigned = format!(
         "DKIM-Signature: v=1; a={}; c=relaxed/relaxed; d={domain}; s={selector};\r\n\tt={now}; h={};\r\n\tbh={body_hash};\r\n\tb=",
         key.algorithm(),
@@ -634,12 +653,25 @@ mod tests {
             1,
         )
         .unwrap();
-        assert!(header.contains("h=from:to:subject:from;"), "{header}");
+        assert!(
+            header.contains("h=from:to:subject:from:reply-to:cc:subject;"),
+            "{header}"
+        );
         assert!(header.lines().all(|line| line.len() < 998));
         let signed = format!("{header}{message}");
         assert!(verify(signed.as_bytes(), &b64(RFC8463_ED25519_PUB), false));
         // Adding a second From header (an injection) breaks it.
         let injected = signed.replace("To: a@b.example", "To: a@b.example\r\nFrom: evil@x.example");
+        assert!(!verify(
+            injected.as_bytes(),
+            &b64(RFC8463_ED25519_PUB),
+            false
+        ));
+        // So does adding the absent Reply-To.
+        let injected = signed.replace(
+            "To: a@b.example",
+            "To: a@b.example\r\nReply-To: evil@x.example",
+        );
         assert!(!verify(
             injected.as_bytes(),
             &b64(RFC8463_ED25519_PUB),

@@ -156,7 +156,8 @@ impl DkimStore {
         if !valid_domain(&domain) {
             return Err(DkimAdminError::InvalidDomain);
         }
-        if !matches!(bits, 1024 | 2048 | 4096) || !valid_selector(selector) {
+        // 1024-bit RSA is too weak to generate (existing keys still sign).
+        if !matches!(bits, 2048 | 4096) || !valid_selector(selector) {
             return Err(DkimAdminError::InvalidRequest);
         }
         // rsa is used only to generate the key; signing stays on ring, so its
@@ -528,10 +529,12 @@ mod tests {
             store.generate("../etc", 2048, "s"),
             Err(DkimAdminError::InvalidDomain)
         );
-        assert_eq!(
-            store.generate("a.test", 512, "s"),
-            Err(DkimAdminError::InvalidRequest)
-        );
+        for bits in [512, 1024, 3072] {
+            assert_eq!(
+                store.generate("a.test", bits, "s"),
+                Err(DkimAdminError::InvalidRequest)
+            );
+        }
         assert_eq!(
             store.generate("a.test", 2048, "bad sel"),
             Err(DkimAdminError::InvalidRequest)

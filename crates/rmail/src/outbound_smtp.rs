@@ -18,14 +18,14 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
@@ -186,6 +186,26 @@ pub struct SmtpClient {
     routes: Arc<std::sync::RwLock<crate::smtp_routes::SmtpRoutes>>,
     /// MTA-STS policies of recipient domains (RFC 8461); `None` disables it.
     mta_sts: Option<Arc<crate::mta_sts::MtaSts>>,
+    source: SourceAddresses,
+}
+
+/// Outbound source addresses (`OUTBOUND_BIND_V4`/`_V6`) and whether IPv6
+/// targets are used at all (`OUTBOUND_IPV6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceAddresses {
+    pub v4: Option<Ipv4Addr>,
+    pub v6: Option<Ipv6Addr>,
+    pub ipv6: bool,
+}
+
+impl Default for SourceAddresses {
+    fn default() -> Self {
+        Self {
+            v4: None,
+            v6: None,
+            ipv6: true,
+        }
+    }
 }
 
 impl std::fmt::Debug for SmtpClient {
@@ -225,7 +245,30 @@ impl SmtpClient {
             pool_policy: PoolPolicy::default(),
             routes: Arc::default(),
             mta_sts: None,
+            source: SourceAddresses::default(),
         })
+    }
+
+    /// Bind outgoing connections to these source addresses; with
+    /// `ipv6 == false` IPv6 targets are skipped.
+    pub fn with_source(mut self, source: SourceAddresses) -> Self {
+        self.source = source;
+        self
+    }
+
+    async fn tcp_connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
+        let (socket, bind) = match address {
+            SocketAddr::V4(_) => match self.source.v4 {
+                Some(ip) => (TcpSocket::new_v4()?, IpAddr::V4(ip)),
+                None => return TcpStream::connect(address).await,
+            },
+            SocketAddr::V6(_) => match self.source.v6 {
+                Some(ip) => (TcpSocket::new_v6()?, IpAddr::V6(ip)),
+                None => return TcpStream::connect(address).await,
+            },
+        };
+        socket.bind(SocketAddr::new(bind, 0))?;
+        socket.connect(address).await
     }
 
     /// Apply recipient domains' MTA-STS policies to direct (non-relay) delivery.
@@ -353,6 +396,9 @@ impl SmtpClient {
         let mut last_reason = "4.4.1 no reachable target".to_owned();
         for target in &plan.targets[..usable] {
             for address in &target.addresses {
+                if address.is_ipv6() && !self.source.ipv6 {
+                    continue;
+                }
                 let key = self.pool_key(&target.host, port, auth, tls, cleartext_fallback);
                 if let Some(pool) = &self.pool {
                     let taken = pool
@@ -514,7 +560,7 @@ impl SmtpClient {
     ) -> Result<Box<dyn AsyncStream>, SessionFailure> {
         let mut tcp = io_timeout(
             self.limits.connect_timeout,
-            TcpStream::connect(address),
+            self.tcp_connect(address),
             "4.4.1 connect timeout",
         )
         .await
@@ -1082,7 +1128,8 @@ fn dot_stuffed(message: &[u8], limit: usize) -> Result<Vec<u8>, SessionFailure> 
             out.push(b'.');
         }
         out.push(byte);
-        line_start = byte == b'\n';
+        // A bare CR counts too: some MTAs end a line on it (SMTP smuggling).
+        line_start = byte == b'\n' || byte == b'\r';
     }
     if !message.ends_with(b"\r\n") {
         out.extend_from_slice(b"\r\n");
@@ -1872,6 +1919,52 @@ max_age: 600
                 .unwrap()
                 .as_slice(),
             b"..leading\r\nbody\r\n.\r\n".as_slice()
+        );
+        // A bare CR before a dot cannot end the data early on a lenient peer.
+        assert_eq!(
+            dot_stuffed(b"a\r.\r\nMAIL FROM:<x@y>\r\n", 1024)
+                .unwrap()
+                .as_slice(),
+            b"a\r..\r\nMAIL FROM:<x@y>\r\n.\r\n".as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_connections_use_the_configured_source_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bound = client(address.port()).with_source(SourceAddresses {
+            v4: Some(Ipv4Addr::new(127, 0, 0, 2)),
+            ..SourceAddresses::default()
+        });
+        let (connected, accepted) = tokio::join!(bound.tcp_connect(address), listener.accept());
+        connected.unwrap();
+        assert_eq!(
+            accepted.unwrap().1.ip(),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
+        );
+
+        // IPv6 off: an IPv6-only target is never dialled.
+        let no_v6 = client(address.port()).with_source(SourceAddresses {
+            ipv6: false,
+            ..SourceAddresses::default()
+        });
+        let delivery = no_v6
+            .deliver_domain(
+                &plan("mx.example.test", 10, "::1"),
+                TlsPolicy::None,
+                false,
+                "s@example.org",
+                &["r@example.test".to_owned()],
+                b"Subject: x\r\n\r\nx\r\n",
+            )
+            .await;
+        assert_eq!(delivery.target, None);
+        assert!(
+            delivery
+                .statuses
+                .iter()
+                .all(|status| status.outcome == RecipientOutcome::Deferred)
         );
     }
 
