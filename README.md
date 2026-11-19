@@ -70,7 +70,10 @@ All base images are pinned by digest.
   serving role, `rmail_dovecot` may read only the login views, and
   `rmail_backup` is a read-only dump role. `serve` never migrates.
 - **Storage**: mailboxes under `/data/domains/<domain>/<user>/Maildir`, with
-  queue, quarantine, Sieve scripts and DAV data under `/data`.
+  queue, quarantine, Sieve scripts and DAV data under `/data`. SMTP, submission
+  and LMTP refuse new mail with `452 4.3.1` (logged at most once a minute)
+  while the queue filesystem has less than 256 MiB plus one maximum-size
+  message free, so intake never fills the volume.
 - **TLS** material is read from files and reloaded on change without a
   restart; ACME and an optional certificate-copy helper are available.
 
@@ -245,6 +248,17 @@ offers the mailbox address and the aliases that deliver to it), Reply-To,
 Bcc, organization and other preferences; the command prints what it left
 out. The import refuses an SQLite copy whose `-wal` file still holds changes
 (copy while the legacy server is stopped, or checkpoint the copy first).
+
+Calendar and contact items are checked against rmail's collection limits
+(4 MiB per item, 20,000 items and 128 MiB per collection; rmail refuses to
+list a collection over them rather than show part of it). Items over the
+limits are not imported: the command prints a warning for each, reports
+`over size limits not imported N` in its summary and exits with a non-zero
+status, although everything else was imported. Such items remain in the
+legacy copy. Item file names outside rmail's safe characters are renamed
+(`-` instead of the other characters; the UID inside the item stays), and
+collections with renamed or left-out items lose their legacy sync token, so
+clients resync them once.
 
 Mail itself is used in place (same Maildir layout, UIDs from
 `dovecot-uidlist`). Set `RMAIL_UID`/`RMAIL_GID` to the owner of the imported

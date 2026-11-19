@@ -1254,7 +1254,13 @@ async fn serve() -> Result<(), String> {
                 .sink_factory(config.mail_hostname.clone());
                 services.spawn(rmail::lmtp_server::serve_with(
                     listener,
-                    rmail::lmtp::Config::new(config.mail_hostname.clone()),
+                    rmail::lmtp::Config {
+                        storage_reserve: Some((
+                            layout.queue.clone(),
+                            rmail::lmtp::STORAGE_RESERVE_BYTES,
+                        )),
+                        ..rmail::lmtp::Config::new(config.mail_hostname.clone())
+                    },
                     rmail::lmtp_server::ListenerLimits::default(),
                     move || Ok(make_sink()),
                     Some(dovecot_stats.clone()),
@@ -1288,7 +1294,13 @@ async fn serve() -> Result<(), String> {
                 };
                 services.spawn(rmail::mx::serve(
                     listener,
-                    rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true),
+                    rmail::lmtp::Config {
+                        storage_reserve: Some((
+                            layout.queue.clone(),
+                            rmail::lmtp::STORAGE_RESERVE_BYTES,
+                        )),
+                        ..rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true)
+                    },
                     rmail::mx::TlsMode::StartTls,
                     rmail::mx::MxServices {
                         directory: route.directory.clone(),
@@ -1374,6 +1386,8 @@ async fn serve() -> Result<(), String> {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;
                     session.hide_authenticated_client = hide_client_ip;
+                    session.storage_reserve =
+                        Some((layout.queue.clone(), rmail::lmtp::STORAGE_RESERVE_BYTES));
                     services.spawn(rmail::mx::serve(
                         listener,
                         session,

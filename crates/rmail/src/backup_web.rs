@@ -225,7 +225,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         Some("create") => {
             backup::create(from, to, &existing_includes(from), BackupLimits::default())
         }
-        Some("restore") => backup::restore(from, to, BackupLimits::default()),
+        Some("restore") => backup::restore(from, to, INCLUDES, BackupLimits::default()),
         _ => return Err(usage.into()),
     }
     .map_err(|error| error.to_string())?;

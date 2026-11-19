@@ -243,10 +243,13 @@ fn walk(
     Ok(())
 }
 
-/// Restore a backup into a destination that must not exist yet.
+/// Restore a backup into a destination that must not exist yet. Only entries
+/// under the top-level `includes` that `create` writes are accepted, so a
+/// crafted manifest cannot plant queue jobs or reputation state.
 pub fn restore(
     backup: &Path,
     destination: &Path,
+    includes: &[&str],
     limits: BackupLimits,
 ) -> Result<BackupSummary, BackupError> {
     limits.validate()?;
@@ -265,6 +268,12 @@ pub fn restore(
     }
     let text = fs::read_to_string(&manifest_path).map_err(|_| BackupError::Io)?;
     let (entries, expected) = parse_manifest(&text, limits)?;
+    if entries
+        .iter()
+        .any(|entry| !includes.contains(&entry.path.split('/').next().unwrap_or_default()))
+    {
+        return Err(BackupError::InvalidPath);
+    }
     let staging = staging_path(destination)?;
     fs::create_dir(&staging).map_err(|_| BackupError::Io)?;
     let outcome = (|| -> Result<BackupSummary, BackupError> {
@@ -616,7 +625,13 @@ mod tests {
         assert_eq!(summary.bytes, 29);
 
         let target = destination(root.path());
-        let restored = restore(&backup, &target, BackupLimits::default()).unwrap();
+        let restored = restore(
+            &backup,
+            &target,
+            &["mail", "queue", "empty"],
+            BackupLimits::default(),
+        )
+        .unwrap();
         assert_eq!(restored, summary);
         assert_eq!(
             fs::read(target.join("mail/example.test/alice/Maildir/new/message")).unwrap(),
@@ -659,9 +674,9 @@ mod tests {
             Err(BackupError::InvalidPath)
         );
         let target = destination(root.path());
-        restore(&backup, &target, BackupLimits::default()).unwrap();
+        restore(&backup, &target, &["mail"], BackupLimits::default()).unwrap();
         assert_eq!(
-            restore(&backup, &target, BackupLimits::default()),
+            restore(&backup, &target, &["mail"], BackupLimits::default()),
             Err(BackupError::Conflict)
         );
         assert_eq!(
@@ -701,7 +716,7 @@ mod tests {
         fs::write(&object, bytes).unwrap();
         let target = destination(root.path());
         assert_eq!(
-            restore(&backup, &target, BackupLimits::default()),
+            restore(&backup, &target, &["mail"], BackupLimits::default()),
             Err(BackupError::HashMismatch)
         );
         assert!(!target.exists());
@@ -736,10 +751,29 @@ mod tests {
         fs::write(&manifest, text).unwrap();
         let target = destination(root.path());
         assert_eq!(
-            restore(&backup, &target, BackupLimits::default()),
+            restore(&backup, &target, &["mail"], BackupLimits::default()),
             Err(BackupError::InvalidPath)
         );
         assert!(!target.exists());
         assert!(!root.path().join("escape").exists());
+    }
+
+    #[test]
+    fn entries_outside_the_restore_scope_are_rejected() {
+        let (root, source) = source();
+        let backup = root.path().join("backup");
+        create(
+            &source,
+            &backup,
+            &["mail", "queue"],
+            BackupLimits::default(),
+        )
+        .unwrap();
+        let target = destination(root.path());
+        assert_eq!(
+            restore(&backup, &target, &["mail"], BackupLimits::default()),
+            Err(BackupError::InvalidPath)
+        );
+        assert!(!target.exists());
     }
 }

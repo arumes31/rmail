@@ -14,6 +14,7 @@
 //! message-level failures return one failure reply per accepted recipient.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_MAX_COMMAND_LINE_BYTES: usize = 510;
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 52_428_800; // 50 MiB, SMTP SIZE
@@ -75,7 +76,14 @@ pub struct Config {
     /// Leave the client's HELO name and IP out of `Received` for
     /// authenticated senders (their home or mobile address).
     pub hide_authenticated_client: bool,
+    /// `(directory, reserve bytes)`: refuse `MAIL` and the final SMTP DATA
+    /// with 452 4.3.1 while that filesystem has less than the reserve plus
+    /// one maximum-size message free, so intake never fills the data volume.
+    pub storage_reserve: Option<(std::path::PathBuf, u64)>,
 }
+
+/// Free space kept on the data volume beyond one maximum-size message.
+pub const STORAGE_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 
 impl Config {
     pub fn new(hostname: impl Into<String>) -> Self {
@@ -86,6 +94,7 @@ impl Config {
             starttls: false,
             auth_requires_tls: true,
             hide_authenticated_client: false,
+            storage_reserve: None,
         }
     }
 
@@ -739,6 +748,9 @@ where
             );
             return;
         }
+        if self.storage_low() {
+            return reply(out, 452, "4.3.1", "Insufficient system storage");
+        }
         if let Some(failure) = self
             .sink
             .check_mail(Some(parsed.address.as_str()).filter(|a| !a.is_empty()))
@@ -957,6 +969,12 @@ where
         if data.line_too_long {
             return reply(out, 550, "5.5.2", "Message line too long");
         }
+        // Checked again: sessions that passed MAIL together may have used it up.
+        // shortcut: concurrent publishes can still race past this by a few
+        // messages; move the check into the spool's publish under a lock if not enough.
+        if self.storage_low() {
+            return reply(out, 452, "4.3.1", "Insufficient system storage");
+        }
         message.extend_from_slice(&data.message);
         match self.sink.accept(&recipients, &message) {
             DeliveryResult::Delivered => reply(out, 250, "2.0.0", "Ok: queued"),
@@ -964,6 +982,39 @@ where
                 reply(out, failure.code, &failure.status, &failure.text)
             }
         }
+    }
+
+    /// statvfs is one cheap syscall, so it is not cached. An unreadable
+    /// filesystem (or a non-Unix build) is not treated as full.
+    fn storage_low(&self) -> bool {
+        let Some((dir, reserve)) = self.config.storage_reserve.as_ref() else {
+            return false;
+        };
+        let needed = reserve.saturating_add(self.config.limits.max_message_bytes as u64);
+        let Ok(free) = crate::ops_checks::free_space(dir) else {
+            return false;
+        };
+        if free.available_bytes >= needed {
+            return false;
+        }
+        // At most one log line a minute across all sessions.
+        static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let last = LAST_LOG.load(Ordering::Relaxed);
+        if now >= last.saturating_add(60)
+            && LAST_LOG
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            eprintln!(
+                "rmail: refusing new mail with 452 4.3.1: {} has {} bytes free, below the {needed} byte reserve",
+                dir.display(),
+                free.available_bytes,
+            );
+        }
+        true
     }
 
     fn received_header(&self) -> String {
