@@ -245,34 +245,45 @@ pub fn strip_spam_headers(message: &[u8]) -> Vec<u8> {
 }
 
 /// Remove each header field (with its folded lines) for which
-/// `drop(name, value of the first line)` is true; the body is left untouched.
+/// `drop(name, unfolded value)` is true; the body is left untouched. Fields
+/// are cut exactly as [`crate::mime::header_fields`] reads them (any line
+/// ending, folded values, stray lines), so no field a reader sees survives.
 pub fn strip_headers(message: &[u8], drop: impl Fn(&str, &str) -> bool) -> Vec<u8> {
-    let head_end = message
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map_or(message.len(), |at| at + 2);
+    let head = crate::mime::split(message).0.len();
+    let rest = &message[head..];
+    let head_end = head
+        + match () {
+            _ if rest.starts_with(b"\r\n") => 2,
+            _ if rest.starts_with(b"\n") => 1,
+            _ => 0,
+        };
     let mut out = Vec::with_capacity(message.len());
-    let mut skipping = false;
-    let mut start = 0;
-    while start < head_end {
-        let end = message[start..head_end]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .map_or(head_end, |at| start + at + 2);
-        let line = &message[start..end];
-        if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
-            if !skipping {
-                out.extend_from_slice(line);
-            }
-        } else {
-            let text = String::from_utf8_lossy(line);
-            let (name, value) = text.split_once(':').unwrap_or((&text, ""));
-            skipping = drop(name, value.trim());
-            if !skipping {
-                out.extend_from_slice(line);
-            }
+    let keep = |out: &mut Vec<u8>, field: &[u8]| {
+        let fields = crate::mime::header_fields(field);
+        if !fields
+            .first()
+            .is_some_and(|(name, value)| drop(name, value))
+        {
+            out.extend_from_slice(field);
         }
-        start = end;
+    };
+    // Start of the field being collected; lines before the first field stay.
+    let mut field: Option<usize> = None;
+    let mut at = 0;
+    for line in message[..head_end].split_inclusive(|b| *b == b'\n') {
+        let starts = !line.starts_with(b" ") && !line.starts_with(b"\t") && line.contains(&b':');
+        match (starts, field) {
+            (true, Some(from)) => keep(&mut out, &message[from..at]),
+            (false, None) => out.extend_from_slice(line),
+            _ => {}
+        }
+        if starts {
+            field = Some(at);
+        }
+        at += line.len();
+    }
+    if let Some(from) = field {
+        keep(&mut out, &message[from..head_end]);
     }
     out.extend_from_slice(&message[head_end..]);
     out

@@ -615,7 +615,8 @@ fn deleted_instances(
             })
             .collect()
     };
-    let excluded = exdates(old);
+    // A set: both lists can hold tens of thousands of values.
+    let excluded: std::collections::BTreeSet<_> = exdates(old).into_iter().collect();
     let now_at = jiff::Timestamp::from_second(now as i64).ok();
     let mut todo: Vec<jiff::Timestamp> = Vec::new();
     for at in exdates(new) {
@@ -1521,10 +1522,7 @@ fn cut_series(stored: Vec<String>, mail: &[String]) -> Option<Vec<String>> {
 
 /// Apply an attendee's METHOD:REPLY in `message` to `owner`'s event with the
 /// same UID. Only the attendee that is the message's `From:` counts, and
-/// only when that From is proven: DMARC passed per our own
-/// `Authentication-Results` (`authserv_id`), or it is in a domain hosted here
-/// (`is_local`; submission enforces From ownership). Without rspamd
-/// (`authserv_id` None) the From alone counts. Only events organised by one
+/// only when that From is proven (see [`proven_from`]). Only events organised by one
 /// of `identities` (the owner's addresses) and ATTENDEE lines already in the
 /// event change. Returns whether the event was updated. Callers skip junk.
 pub fn apply_reply(
@@ -1595,19 +1593,25 @@ pub fn apply_reply(
     }
 }
 
-/// The message's From, when proven as [`apply_reply`] describes.
+/// The message's From, when proven: DMARC passed per our own
+/// `Authentication-Results` (`authserv_id`), or the From is in a domain
+/// hosted here (`is_local`) and the mail carries no results of ours. MX and
+/// LMTP stamp our results on everything they accept (forged copies are
+/// stripped), so none means it came through submission, which checks the
+/// From; a hosted From over the MX is just a claim. Without an authserv-id
+/// nothing can be told apart, so nothing is proven.
 fn proven_from(
     message: &[u8],
     authserv_id: Option<&str>,
     is_local: impl Fn(&str) -> bool,
 ) -> Option<String> {
+    let id = authserv_id?;
     let from = crate::dkim::from_address(message)?;
     let local = from
         .rsplit_once('@')
         .is_some_and(|(_, domain)| is_local(domain));
-    authserv_id
-        .is_none_or(|id| local || dmarc_pass(message, id))
-        .then_some(from)
+    let submitted = local && !own_results(message, id, |_| true);
+    (submitted || dmarc_pass(message, id)).then_some(from)
 }
 
 /// Apply an organiser's METHOD:CANCEL or updated METHOD:REQUEST in `message`
@@ -1680,7 +1684,7 @@ pub fn apply_update(
         })
         .collect();
     // A local organiser without the event: only mail that came through
-    // submission (no MX results of ours) or passed DMARC; never without rspamd.
+    // submission (no MX results of ours) or passed DMARC.
     let absent_ok = authserv_id.is_some_and(|id| dmarc || !own_results(message, id, |_| true));
     // An instance-only mail is checked against that instance's override.
     // (A RANGE cancel is compared with the master, which it restamps.)
@@ -2492,15 +2496,24 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         compose(from, &["ann@x.test".into()], Method::Reply, &ics, NOW)
     }
 
-    /// `apply_reply` for Ann's mailbox, without rspamd (From alone counts).
+    /// Our MX's results for a sender that passed DMARC.
+    fn dmarc_passed(message: &[u8]) -> Vec<u8> {
+        [
+            b"Authentication-Results: mx.x.test; dmarc=pass\r\n".as_slice(),
+            message,
+        ]
+        .concat()
+    }
+
+    /// `apply_reply` for Ann's mailbox, the From proven by DMARC.
     fn answer(root: &Path, message: &[u8]) -> bool {
         apply_reply(
             root,
             "ann@x.test",
             &["ann@x.test"],
-            None,
+            Some("mx.x.test"),
             |_| false,
-            message,
+            &dmarc_passed(message),
         )
     }
 
@@ -2586,11 +2599,19 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         .concat();
         assert!(with_rspamd(&proven));
         // A sender in a domain hosted here: submission checked the From.
-        assert!(with_rspamd(&reply_mail(
-            "lu@x.test",
-            "lu@x.test",
-            "TENTATIVE"
-        )));
+        let local = reply_mail("lu@x.test", "lu@x.test", "TENTATIVE");
+        // Over the MX (our results on it) a hosted From is only a claim.
+        let over_mx = [
+            b"Authentication-Results: mx.x.test; none\r\n".as_slice(),
+            &local,
+        ]
+        .concat();
+        assert!(!with_rspamd(&over_mx));
+        // Without an authserv-id nothing is proven.
+        let no_id =
+            |m: &[u8]| apply_reply(dir.path(), "ann@x.test", &["ann@x.test"], None, |_| true, m);
+        assert!(!no_id(&local));
+        assert!(with_rspamd(&local));
 
         // An event Ann was merely invited to: nobody else may change it.
         let invited = event(&["bob@y.test"], "").replace("ann@x.test", "zed@q.test");
@@ -2602,9 +2623,9 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
             dir.path(),
             "ann@x.test",
             &["ann@x.test", "zed@q.test"],
-            None,
+            Some("mx.x.test"),
             |_| false,
-            &reply
+            &dmarc_passed(&reply)
         ));
     }
 
