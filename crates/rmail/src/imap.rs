@@ -1036,6 +1036,11 @@ impl CommandDecoder {
         LineRead::Complete(line)
     }
 
+    /// Undecoded client bytes remain in the buffer.
+    fn has_buffered(&self) -> bool {
+        self.buf.len() > self.start
+    }
+
     fn clear_buffered_line(&mut self) {
         self.buf.clear();
         self.start = 0;
@@ -2788,7 +2793,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             used += responses[counted..].iter().map(Vec::len).sum::<usize>();
             counted = responses.len();
             if used >= self.limits.max_response_bytes {
-                self.output_paused = true;
+                self.output_paused = self.decoder.has_buffered();
                 break;
             }
             let limits = self.limits;
@@ -4781,6 +4786,9 @@ where
         // Resumed pipelined input can surface the next deferred login.
         loop {
             while session.take_output_paused() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok((session, ImapLoopEnd::Closed));
+                }
                 let (returned, responses) = tokio::task::spawn_blocking(move || {
                     let responses = session.receive(&[]);
                     (session, responses)
