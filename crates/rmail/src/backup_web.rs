@@ -165,35 +165,93 @@ async fn start(State(state): State<Arc<BackupWeb>>, headers: HeaderMap) -> Respo
     if !state.authorizer.authorize(&headers) {
         return reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if state.running.swap(true, Ordering::AcqRel) {
+    if !state.clone().spawn_backup() {
         return reply(StatusCode::CONFLICT, "a backup is already running");
     }
-    let name = format!("rmail-{}", utc_stamp());
-    let worker = state.clone();
-    tokio::task::spawn_blocking(move || {
-        let result = std::fs::create_dir_all(&worker.target)
-            .map_err(|_| "cannot create BACKUP_DIR".to_owned())
-            .and_then(|()| {
-                let includes = existing_includes(&worker.data);
-                backup::create(
-                    &worker.data,
-                    &worker.target.join(&name),
-                    &includes,
-                    BackupLimits::default(),
-                )
-                .map_err(|error| error.to_string())
-            })
-            .and_then(|_| {
-                prune(&worker.target, worker.keep)
-                    .map(|_| ())
-                    .map_err(|_| "backup done, but old backups could not be pruned".to_owned())
-            });
-        if let Ok(mut last) = worker.last_error.lock() {
-            *last = result.err();
-        }
-        worker.running.store(false, Ordering::Release);
-    });
     (StatusCode::ACCEPTED, Json(json!({ "started": true }))).into_response()
+}
+
+impl BackupWeb {
+    /// Start one backup in the background; `false` when one is running.
+    fn spawn_backup(self: Arc<Self>) -> bool {
+        if self.running.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let name = format!("rmail-{}", utc_stamp());
+        tokio::task::spawn_blocking(move || {
+            let result = std::fs::create_dir_all(&self.target)
+                .map_err(|_| "cannot create BACKUP_DIR".to_owned())
+                .and_then(|()| {
+                    let includes = existing_includes(&self.data);
+                    backup::create(
+                        &self.data,
+                        &self.target.join(&name),
+                        &includes,
+                        BackupLimits::default(),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .and_then(|_| {
+                    prune(&self.target, self.keep)
+                        .map(|_| ())
+                        .map_err(|_| "backup done, but old backups could not be pruned".to_owned())
+                });
+            match &result {
+                Ok(()) => eprintln!("rmail: file backup {name} done"),
+                Err(error) => eprintln!("rmail: file backup {name} FAILED: {error}"),
+            }
+            if let Ok(mut last) = self.last_error.lock() {
+                *last = result.err();
+            }
+            self.running.store(false, Ordering::Release);
+        });
+        true
+    }
+
+    /// `BACKUP_INTERVAL_HOURS`: back up whenever the newest complete backup
+    /// is that old. Going by the newest backup (not by uptime) means a
+    /// restart loop cannot rotate the good backups out.
+    pub async fn schedule(
+        self: Arc<Self>,
+        interval: std::time::Duration,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), &'static str> {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = async { let _ = stop.wait_for(|stop| *stop).await; } => return Ok(()),
+                _ = tick.tick() => {}
+            }
+            let target = self.target.clone();
+            let newest = tokio::task::spawn_blocking(move || newest_backup_age(&target))
+                .await
+                .ok()
+                .flatten();
+            if newest.is_none_or(|age| age >= interval) {
+                self.clone().spawn_backup();
+            }
+        }
+    }
+}
+
+/// Age of the newest complete backup (by its manifest's mtime).
+fn newest_backup_age(target: &Path) -> Option<std::time::Duration> {
+    std::fs::read_dir(target)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("rmail-"))
+        .filter_map(|entry| {
+            entry
+                .path()
+                .join("manifest")
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()
+        })
+        .max()
+        .map(|newest| newest.elapsed().unwrap_or_default())
 }
 
 /// Remove all but the newest `keep` complete backups (`rmail-<stamp>` with a
@@ -269,9 +327,22 @@ mod tests {
     }
 
     #[test]
+    fn schedule_goes_by_the_newest_complete_backup() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(newest_backup_age(root.path()), None);
+        // Incomplete runs (no manifest) do not count.
+        std::fs::create_dir_all(root.path().join("rmail-20261101-000000")).unwrap();
+        assert_eq!(newest_backup_age(root.path()), None);
+        std::fs::write(root.path().join("rmail-20261101-000000/manifest"), b"x").unwrap();
+        let age = newest_backup_age(root.path()).unwrap();
+        assert!(age < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
     fn backup_dir_must_be_outside_the_data_dir_and_cli_round_trips() {
-        let auth: Arc<dyn AdminAuthorizer + Send + Sync> =
-            Arc::new(crate::admin_auth::StaticToken::new("0123456789abcdef0123").unwrap());
+        let auth: Arc<dyn AdminAuthorizer + Send + Sync> = Arc::new(
+            crate::admin_auth::StaticToken::new("0123456789abcdef0123456789abcdef").unwrap(),
+        );
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         assert!(BackupWeb::new(data.clone(), data.join("backups"), auth.clone()).is_none());

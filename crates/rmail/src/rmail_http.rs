@@ -180,6 +180,11 @@ fn security_headers(headers: &mut HeaderMap, tls: bool, sensitive: bool) {
     let defaults = [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
+        // Passkey sign-in needs the publickey-credentials features (left at their default).
+        (
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        ),
     ];
     for (name, value) in defaults {
         headers
@@ -1109,6 +1114,12 @@ mod tests {
         let page = headers_for(false, "/").await;
         assert_eq!(page["x-content-type-options"], "nosniff");
         assert_eq!(page["referrer-policy"], "no-referrer");
+        assert!(
+            page["permissions-policy"]
+                .to_str()
+                .unwrap()
+                .contains("camera=()")
+        );
         assert!(page.get(header::STRICT_TRANSPORT_SECURITY).is_none());
         assert!(page.get(header::CACHE_CONTROL).is_none());
 

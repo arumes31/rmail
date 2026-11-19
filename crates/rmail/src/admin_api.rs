@@ -223,7 +223,13 @@ pub fn with_auth_scoped(
                 "/api/v1/admin/session"
                     | "/api/v1/admin/session/passkey/options"
                     | "/api/v1/admin/session/passkey"
-            ) || authorizer.authorize(request.headers());
+            ) || authorizer.authorize(request.headers())
+                // ADMIN_REQUIRE_MFA: a password-only session may enrol a second
+                // factor (those handlers re-check the session themselves).
+                || ((own_passkeys || request.uri().path() == "/api/v1/admin/session/totp")
+                    && sessions.as_ref().is_some_and(|sessions| {
+                        sessions.enroll_only(request.headers(), crate::failure_throttle::now_ms())
+                    }));
             async move {
                 if !allowed {
                     return if forbidden {
@@ -267,7 +273,7 @@ mod tests {
     use std::net::SocketAddr;
     use tower::ServiceExt;
 
-    const TOKEN: &str = "rmail-admin-token-0123456789";
+    const TOKEN: &str = "rmail-admin-token-0123456789abcdef";
 
     fn parts(root: &std::path::Path) -> AdminApiParts {
         let spool = QueueSpool::create(root.join("queue")).unwrap();

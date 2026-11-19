@@ -212,13 +212,31 @@ impl LoginKeys {
     /// `login` is trimmed and lower-cased; `client` is bucketed with
     /// [`client_bucket`]. Without a client only the login keys apply.
     pub fn new(client: Option<IpAddr>, login: &str) -> Self {
-        let login = login.trim().to_ascii_lowercase();
+        let login = account_login(login, DEFAULT_DOMAIN.get().map(String::as_str));
         let bucket = client.map(client_bucket);
         Self {
             client_login: format!("login:{}|{login}", bucket.as_deref().unwrap_or("-")),
             client: bucket.map(|bucket| format!("ip:{bucket}")),
             account: format!("account:{login}"),
         }
+    }
+}
+
+/// `AUTH_DEFAULT_DOMAIN`, set once at startup: `alice` and `alice@<domain>`
+/// are the same account, so they share one throttle bucket.
+static DEFAULT_DOMAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_default_domain(domain: &str) {
+    let _ = DEFAULT_DOMAIN.set(domain.trim().to_ascii_lowercase());
+}
+
+/// Trimmed, lower-cased login; a bare login gets the default domain, as in
+/// [`crate::login_passdb::normalized_login`].
+fn account_login(login: &str, default_domain: Option<&str>) -> String {
+    let login = login.trim().to_ascii_lowercase();
+    match default_domain {
+        Some(domain) if !login.contains('@') && !domain.is_empty() => format!("{login}@{domain}"),
+        _ => login,
     }
 }
 
@@ -317,6 +335,21 @@ mod tests {
             |v| *v,
         );
         assert_eq!(unguarded.await, Verdict::Success);
+    }
+
+    #[test]
+    fn bare_logins_share_the_bucket_of_the_default_domain_address() {
+        let domain = Some("example.test");
+        assert_eq!(account_login(" Alice ", domain), "alice@example.test");
+        assert_eq!(
+            account_login("alice@example.test", domain),
+            "alice@example.test"
+        );
+        assert_eq!(
+            account_login("alice@other.test", domain),
+            "alice@other.test"
+        );
+        assert_eq!(account_login("Alice", None), "alice");
     }
 
     #[test]

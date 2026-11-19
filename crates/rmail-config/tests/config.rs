@@ -954,3 +954,24 @@ fn lmtp_bind_is_optional_and_must_be_unique() {
         "LMTP_BIND"
     );
 }
+
+#[test]
+fn lmtp_bind_must_be_private_unless_explicitly_public() {
+    for private in ["127.0.0.1:24", "172.18.0.5:24", "[::1]:24", "[fd00::5]:24"] {
+        assert!(parse(&[DB, ("LMTP_BIND", private)]).is_ok(), "{private}");
+    }
+    for public in ["0.0.0.0:24", "203.0.113.5:24", "[::]:24"] {
+        assert_eq!(
+            parse(&[DB, ("LMTP_BIND", public)]).unwrap_err().field,
+            "LMTP_BIND",
+            "{public}"
+        );
+        assert!(parse(&[DB, ("LMTP_BIND", public), ("LMTP_ALLOW_PUBLIC", "true")]).is_ok());
+    }
+    assert_eq!(
+        parse(&[DB, ("LMTP_ALLOW_PUBLIC", "yes")])
+            .unwrap_err()
+            .field,
+        "LMTP_ALLOW_PUBLIC"
+    );
+}

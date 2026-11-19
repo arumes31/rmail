@@ -69,6 +69,33 @@ pub fn free_space(_path: &Path) -> Result<FreeSpace, OpsError> {
     Err(OpsError::Unsupported)
 }
 
+/// `(total, available)` inodes; Maildir uses one file per message, so inodes
+/// can run out long before bytes do.
+#[cfg(unix)]
+pub fn free_inodes(path: &Path) -> Result<(u64, u64), OpsError> {
+    let stat = rustix::fs::statvfs(path).map_err(|_| OpsError::Io)?;
+    Ok((stat.f_files, stat.f_favail))
+}
+
+#[cfg(not(unix))]
+pub fn free_inodes(_path: &Path) -> Result<(u64, u64), OpsError> {
+    Err(OpsError::Unsupported)
+}
+
+/// Critical below 1% free inodes, warning below 5%. Filesystems without a
+/// fixed inode table (btrfs, some overlays) report 0 total: unknown.
+pub fn evaluate_free_inodes(total: u64, available: u64) -> CheckStatus {
+    if total == 0 {
+        CheckStatus::Unknown
+    } else if available < total / 100 {
+        CheckStatus::Critical
+    } else if available < total / 20 {
+        CheckStatus::Warning
+    } else {
+        CheckStatus::Ok
+    }
+}
+
 pub fn evaluate_free_space(free: FreeSpace, minimum_available: u64) -> CheckStatus {
     if free.total_bytes == 0 {
         return CheckStatus::Unknown;
@@ -355,8 +382,17 @@ pub fn healthcheck_disk() -> Result<(), String> {
         minimum,
         status.as_str()
     );
+    let (total_inodes, free_inodes) =
+        free_inodes(Path::new(&root)).map_err(|error| error.to_string())?;
+    let inode_status = evaluate_free_inodes(total_inodes, free_inodes);
+    println!(
+        "inodes {root}: total={total_inodes} available={free_inodes} status={}",
+        inode_status.as_str()
+    );
     if status == CheckStatus::Critical {
         Err("free space below the configured minimum".into())
+    } else if inode_status == CheckStatus::Critical {
+        Err("free inodes below 1%".into())
     } else {
         Ok(())
     }
@@ -449,6 +485,14 @@ mod tests {
             ),
             CheckStatus::Ok
         );
+    }
+
+    #[test]
+    fn inode_thresholds_are_relative_and_zero_total_is_unknown() {
+        assert_eq!(evaluate_free_inodes(0, 0), CheckStatus::Unknown);
+        assert_eq!(evaluate_free_inodes(1000, 9), CheckStatus::Critical);
+        assert_eq!(evaluate_free_inodes(1000, 40), CheckStatus::Warning);
+        assert_eq!(evaluate_free_inodes(1000, 50), CheckStatus::Ok);
     }
 
     #[test]

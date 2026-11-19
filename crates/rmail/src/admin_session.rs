@@ -150,6 +150,10 @@ pub struct SessionLimits {
     pub ttl: Duration,
     pub max_failures: u32,
     pub failure_window: Duration,
+    /// `ADMIN_REQUIRE_MFA`: a password-only login (no TOTP on the account)
+    /// gets a session that can only enrol TOTP or a passkey. Off here so
+    /// library callers keep the old behavior; `serve` turns it on by default.
+    pub require_mfa: bool,
 }
 
 impl Default for SessionLimits {
@@ -159,6 +163,7 @@ impl Default for SessionLimits {
             ttl: Duration::from_secs(8 * 60 * 60),
             max_failures: 5,
             failure_window: Duration::from_secs(15 * 60),
+            require_mfa: false,
         }
     }
 }
@@ -216,6 +221,9 @@ struct Session {
     checked_at: u64,
     /// Last authorized request; [`IDLE_TIMEOUT`] after it the session ends.
     last_seen: u64,
+    /// Signed in with a password alone while MFA is required: only
+    /// [`SessionStore::recheck`] (whoami, TOTP and passkey enrolment) accepts it.
+    enroll_only: bool,
 }
 
 impl Session {
@@ -292,8 +300,8 @@ impl SessionStore {
         let release = || self.failures.release_login(&keys);
         match verify_admin(lookup, &username, password).await {
             Ok(Some(identity)) => {
-                match lookup.totp(&username).await {
-                    Ok(None) => {}
+                let enroll_only = match lookup.totp(&username).await {
+                    Ok(None) => self.limits.require_mfa,
                     Ok(Some(secret)) => {
                         let now = now_ms / 1000;
                         let step = match code {
@@ -318,16 +326,17 @@ impl SessionStore {
                                 return Err(SessionError::Verifier);
                             }
                         }
+                        false
                     }
                     Err(()) => {
                         release();
                         return Err(SessionError::Verifier);
                     }
-                }
+                };
                 self.failures.succeed_login(&keys);
                 lookup.record_login(identity.id).await;
                 let role = identity.role;
-                self.grant(role, Some(identity), now_ms)
+                self.grant_session(role, Some(identity), now_ms, enroll_only)
             }
             Ok(None) => Err(SessionError::InvalidCredentials),
             Err(error) => {
@@ -343,6 +352,16 @@ impl SessionStore {
         role: Role,
         user: Option<AdminIdentity>,
         now_ms: u64,
+    ) -> Result<(String, Role, u64), SessionError> {
+        self.grant_session(role, user, now_ms, false)
+    }
+
+    fn grant_session(
+        &self,
+        role: Role,
+        user: Option<AdminIdentity>,
+        now_ms: u64,
+        enroll_only: bool,
     ) -> Result<(String, Role, u64), SessionError> {
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
         state.sessions.retain(|_, session| session.live(now_ms));
@@ -367,6 +386,7 @@ impl SessionStore {
                 user,
                 checked_at: now_ms,
                 last_seen: now_ms,
+                enroll_only,
             },
         );
         Ok((encoded, role, expires_at))
@@ -478,6 +498,16 @@ impl SessionStore {
         minimum: Role,
         now_ms: u64,
     ) -> Result<Role, SessionError> {
+        self.authorize_session(headers, minimum, now_ms, false)
+    }
+
+    fn authorize_session(
+        &self,
+        headers: &HeaderMap,
+        minimum: Role,
+        now_ms: u64,
+        allow_enroll_only: bool,
+    ) -> Result<Role, SessionError> {
         let token = bearer(headers).ok_or(SessionError::Unauthorized)?;
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
         let key = hash(token);
@@ -488,11 +518,25 @@ impl SessionStore {
             state.sessions.remove(&key);
             return Err(SessionError::Unauthorized);
         }
-        if session.role < minimum {
+        if session.role < minimum || (session.enroll_only && !allow_enroll_only) {
             return Err(SessionError::Unauthorized);
         }
         session.last_seen = session.last_seen.max(now_ms);
         Ok(session.role)
+    }
+
+    /// True for a live session restricted to enrolling a second factor.
+    pub fn enroll_only(&self, headers: &HeaderMap, now_ms: u64) -> bool {
+        bearer(headers).is_some_and(|token| self.token_enroll_only(token, now_ms))
+    }
+
+    fn token_enroll_only(&self, token: &str, now_ms: u64) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .sessions
+                .get(&hash(token))
+                .is_some_and(|session| session.enroll_only && session.live(now_ms))
+        })
     }
 
     /// The account username of a live admin *session* (never a machine
@@ -526,7 +570,7 @@ impl SessionStore {
     fn token_domains(&self, token: &str, now_ms: u64) -> Option<Vec<String>> {
         let state = self.state.lock().ok()?;
         let session = state.sessions.get(&hash(token))?;
-        (session.role == Role::Domain && session.live(now_ms)).then(|| {
+        (session.role == Role::Domain && session.live(now_ms) && !session.enroll_only).then(|| {
             session
                 .user
                 .as_ref()
@@ -544,7 +588,7 @@ impl SessionStore {
         headers: &HeaderMap,
         now_ms: u64,
     ) -> Result<(Role, Option<String>), SessionError> {
-        let role = self.authorize(headers, Role::Viewer, now_ms)?;
+        let role = self.authorize_session(headers, Role::Viewer, now_ms, true)?;
         let key = hash(bearer(headers).ok_or(SessionError::Unauthorized)?);
         let user = {
             let state = self.state.lock().map_err(|_| SessionError::Verifier)?;
@@ -828,6 +872,7 @@ async fn login(
         .await
     {
         Ok((token, role, expires_at)) => Json(json!({
+            "mfa_enrollment_required": state.store.token_enroll_only(&token, now),
             "domains": state.store.token_domains(&token, now).unwrap_or_default(),
             "token": token,
             "role": role.as_str(),
@@ -846,6 +891,7 @@ async fn whoami(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -
         .await
     {
         Ok((role, username)) => Json(json!({
+            "mfa_enrollment_required": state.store.enroll_only(&headers, unix_ms()),
             "role": role.as_str(),
             "username": username,
             "domains": state.store.domain_scope(&headers, unix_ms()).unwrap_or_default(),
@@ -1323,6 +1369,81 @@ mod tests {
         assert_eq!(
             confirm(Some(PASSWORD), Some("287082")).await,
             Err(SessionError::InvalidCredentials)
+        );
+    }
+
+    #[tokio::test]
+    async fn required_mfa_limits_password_only_logins_to_enrolment() {
+        let limits = SessionLimits {
+            require_mfa: true,
+            ..SessionLimits::default()
+        };
+        let (store, lookup) = store(limits);
+        let (token, _, _) = store
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 1_000, None)
+            .await
+            .unwrap();
+        let headers = bearer_headers(&token);
+        assert!(store.enroll_only(&headers, 1_000));
+        // Every admin route goes through `authorize`: refused.
+        assert_eq!(
+            store.authorize(&headers, Role::Viewer, 1_000).unwrap_err(),
+            SessionError::Unauthorized
+        );
+        assert!(store.session_admin(&headers, 1_000).is_none());
+        assert!(!SessionAuthorizer::new(store.clone(), Role::Viewer).authorize_at(&headers, 1_000));
+        // whoami and the TOTP/passkey enrolment handlers (`recheck`) accept it.
+        assert_eq!(
+            store
+                .recheck(lookup.as_ref(), &headers, 1_000)
+                .await
+                .unwrap()
+                .1,
+            Some(ADMIN.to_owned())
+        );
+
+        // Password plus TOTP is a full session.
+        *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        let (token, _, _) = store
+            .login_with_code(
+                lookup.as_ref(),
+                ADMIN,
+                PASSWORD,
+                Some("287082"),
+                59_000,
+                None,
+            )
+            .await
+            .unwrap();
+        let headers = bearer_headers(&token);
+        assert!(!store.enroll_only(&headers, 59_000));
+        assert!(store.authorize(&headers, Role::Admin, 59_000).is_ok());
+
+        // A passkey sign-in is a full session.
+        *lookup.totp.lock().unwrap() = None;
+        let (token, _, _) = store
+            .grant_passkey(lookup.as_ref(), ADMIN, 60_000)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .authorize(&bearer_headers(&token), Role::Admin, 60_000)
+                .is_ok()
+        );
+
+        // Off: a password alone is a full session, as before.
+        let (plain, lookup) = (
+            SessionStore::new(SessionLimits::default()).unwrap(),
+            Fake::new(),
+        );
+        let (token, _, _) = plain
+            .login(lookup.as_ref(), ADMIN, PASSWORD, 1_000, None)
+            .await
+            .unwrap();
+        assert!(
+            plain
+                .authorize(&bearer_headers(&token), Role::Admin, 1_000)
+                .is_ok()
         );
     }
 

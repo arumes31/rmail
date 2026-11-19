@@ -3844,10 +3844,18 @@
     window.setTimeout(() => el("adm-login-username").focus(), 20);
   }
 
-  function enterApp(label) {
+  function enterApp(label, enrolOnly) {
     session.label = label;
     el("adm-login").hidden = true;
     renderChrome();
+    if (enrolOnly) {
+      // ADMIN_REQUIRE_MFA: this session may only add a second factor.
+      const main = el("adm-main");
+      main.textContent = "";
+      main.appendChild(emptyPanel("Lock", "Set up a second factor", "This server requires two-factor sign-in for admins. Turn on two-factor sign-in, or add a passkey from your account menu, then sign out and sign in again."));
+      twoFactorDialog();
+      return;
+    }
     if (!domainSession()) refreshAlerts();
     render();
   }
@@ -3874,7 +3882,7 @@
       el("adm-login-password").value = "";
       el("adm-login-code").value = "";
       codeBox.hidden = true;
-      enterApp(result.username || username);
+      enterApp(result.username || username, result.mfa_enrollment_required);
     } catch (failure) {
       if (failure.codeRequired) {
         el("adm-login-code-box").hidden = false;
