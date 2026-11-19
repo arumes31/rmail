@@ -1764,10 +1764,10 @@ impl Session {
                 .with(Element::text("AirSync:CollectionId", folder))
                 .with(Element::text("AirSync:Status", status))
         };
-        let (Some((dir, extension)), Some(_)) = (self.pim_dir(folder), self.pim_items(folder))
-        else {
+        let Some((dir, extension)) = self.pim_dir(folder) else {
             return reply(key, "8");
         };
+        let _ = std::fs::create_dir_all(&dir);
         let path = self.collection_path(folder);
         let mut state: PimCollection = read_json(&path).unwrap_or_default();
         if key == "0" {
@@ -1800,19 +1800,28 @@ impl Session {
                 .map(str::to_owned)
         };
         if let Some(commands) = request.child("AirSync:Commands") {
+            // The DAV route's caps on the same collection; scanned once per request.
+            let mut usage = crate::dav_server::Usage::of(&dir, extension);
+            let old_len = |stem: &str| {
+                std::fs::metadata(dir.join(format!("{stem}{extension}")))
+                    .ok()
+                    .map(|m| m.len())
+            };
             for command in &commands.children {
                 let data = command.child("AirSync:ApplicationData");
                 match command.name {
                     "AirSync:Add" => {
                         let client_id = command.child_text("AirSync:ClientId").unwrap_or("");
                         let uid = crate::pim::new_uid();
-                        let text = data.map(|d| {
-                            if calendar {
-                                ics_from(d, &uid)
-                            } else {
-                                vcard_from(d, &uid)
-                            }
-                        });
+                        let text = data
+                            .map(|d| {
+                                if calendar {
+                                    ics_from(d, &uid)
+                                } else {
+                                    vcard_from(d, &uid)
+                                }
+                            })
+                            .filter(|t| usage.admit(None, t.len()));
                         let mut added = Element::new("AirSync:Add")
                             .with(Element::text("AirSync:ClientId", client_id));
                         match text
@@ -1843,7 +1852,9 @@ impl Session {
                         } else {
                             vcard_from(data, &stem)
                         };
-                        if std::fs::write(dir.join(format!("{stem}{extension}")), &text).is_ok() {
+                        if usage.admit(old_len(&stem), text.len())
+                            && std::fs::write(dir.join(format!("{stem}{extension}")), &text).is_ok()
+                        {
                             held.insert(stem, content_hash(&text));
                         }
                     }
@@ -2079,7 +2090,12 @@ impl Session {
                             .filter(|l| !l.to_ascii_uppercase().starts_with("METHOD:"))
                             .map(|l| format!("{}\r\n", l.trim_end_matches('\r')))
                             .collect();
-                        std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, event))
+                        let old = std::fs::metadata(&path).ok().map(|m| m.len());
+                        if crate::dav_server::Usage::of(dir, extension).admit(old, event.len()) {
+                            std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, event))
+                        } else {
+                            Err(std::io::Error::other("calendar full"))
+                        }
                     };
                     match stored {
                         Ok(()) => {
@@ -2500,7 +2516,7 @@ fn ics_from(data: &Element, uid: &str) -> String {
         } else {
             "REQ-PARTICIPANT"
         };
-        let cn = name.replace(['"', ';', ':', ','], " ");
+        let cn = crate::pim::escape(&name.replace(['"', ';', ':', ','], " "));
         ics.push_str(&format!(
             "ATTENDEE;ROLE={role};CN=\"{}\":mailto:{}\r\n",
             cn.trim(),
@@ -3081,6 +3097,36 @@ mod tests {
                 && text.contains("FN:Cid Ng")
         ));
         assert_eq!(session.pim_pending(CONTACTS_ID), 0);
+
+        // A full address book (the DAV caps) refuses phone adds, and the
+        // over-size file is never read into memory.
+        let big = book.join("big.vcf");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(crate::dav_server::MAX_COLLECTION_BYTES)
+            .unwrap();
+        let refused = session.sync_pim(
+            &request(
+                CONTACTS_ID,
+                "3",
+                Some(
+                    Element::new("AirSync:Commands").with(
+                        Element::new("AirSync:Add")
+                            .with(Element::text("AirSync:ClientId", "c2"))
+                            .with(
+                                Element::new("AirSync:ApplicationData")
+                                    .with(Element::text("Contacts:FirstName", "Dee")),
+                            ),
+                    ),
+                ),
+            ),
+            None,
+        );
+        let response = refused.child("AirSync:Responses").unwrap();
+        let added = response.child("AirSync:Add").unwrap();
+        assert_eq!(added.child_text("AirSync:Status"), Some("6"));
+        assert_eq!(crate::pim::files(&book, ".vcf").len(), 2);
+        std::fs::remove_file(big).unwrap();
 
         // Calendar: a phone event becomes an .ics in the default calendar.
         assert_eq!(

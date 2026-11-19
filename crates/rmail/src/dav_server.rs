@@ -35,9 +35,15 @@ use sha2::{Digest, Sha256};
 
 use crate::smtp_auth::SmtpAuthenticator;
 
-const MAX_ITEM_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ITEM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ITEMS: usize = 20_000;
 const MAX_COLLECTIONS: usize = 100;
+/// Total item bytes per collection. Every read of a collection (PROPFIND,
+/// REPORT, ActiveSync Sync) holds all its items at once, so this bounds one
+/// request's memory: a no-filter REPORT peaks near 3x this (bytes, escaped
+/// copies, joined body), well under the 2 GiB process limit. Real calendars
+/// stay far below (20,000 events at ~6 KiB each).
+pub(crate) const MAX_COLLECTION_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -268,6 +274,57 @@ fn legacy_share_path(root: &Path, path: &str) -> Option<(String, String)> {
     let (owner, collection) = shares.get(&instance)?;
     (segment_ok(owner) && segment_ok(collection))
         .then(|| (sharee, format!("/calendars/{owner}/{collection}{rest}")))
+}
+
+/// Item count and bytes one collection holds, for the write caps shared by
+/// every writer of the DAV tree (DAV PUT, ActiveSync).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Usage {
+    items: usize,
+    bytes: u64,
+}
+
+impl Usage {
+    pub(crate) fn of(dir: &Path, extension: &str) -> Self {
+        let mut usage = Self { items: 0, bytes: 0 };
+        if let Ok(read) = std::fs::read_dir(dir) {
+            for entry in read
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| segment_ok(n) && n.ends_with(extension))
+                })
+                .take(MAX_ITEMS + 1)
+            {
+                usage.items += 1;
+                usage.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+        usage
+    }
+
+    /// Whether writing `len` bytes over an item of `old` bytes (`None`: a new
+    /// item) stays within the caps; records the write when it does.
+    pub(crate) fn admit(&mut self, old: Option<u64>, len: usize) -> bool {
+        let len = len as u64;
+        if len > MAX_ITEM_BYTES as u64 {
+            return false;
+        }
+        let next = Self {
+            items: self.items + usize::from(old.is_none()),
+            bytes: self.bytes.saturating_sub(old.unwrap_or(0)) + len,
+        };
+        let fits = match old {
+            // An over-cap collection (e.g. a legacy import) may still shrink.
+            Some(old) => next.bytes <= MAX_COLLECTION_BYTES || len <= old,
+            None => next.items <= MAX_ITEMS && next.bytes <= MAX_COLLECTION_BYTES,
+        };
+        if fits {
+            *self = next;
+        }
+        fits
+    }
 }
 
 /// Safe path segment (address, collection or item name).
@@ -814,6 +871,7 @@ struct Item {
 
 fn items(dir: &Path, kind: Kind) -> Vec<Item> {
     let legacy = read_legacy_state(dir);
+    let mut budget = MAX_COLLECTION_BYTES;
     let mut items: Vec<Item> = std::fs::read_dir(dir)
         .map(|read| {
             read.filter_map(|entry| entry.ok())
@@ -827,6 +885,13 @@ fn items(dir: &Path, kind: Kind) -> Vec<Item> {
                 .filter(|(name, _)| segment_ok(name) && name.ends_with(kind.extension()))
                 .take(MAX_ITEMS)
                 .filter_map(|(name, path)| {
+                    // shortcut: items past the byte budget are left out, like
+                    // the MAX_ITEMS cut; stream responses if that ever bites.
+                    let len = std::fs::metadata(&path).ok().filter(|m| m.is_file())?.len();
+                    if len > MAX_ITEM_BYTES as u64 || len > budget {
+                        return None;
+                    }
+                    budget -= len;
                     let bytes = std::fs::read(path).ok()?;
                     let (etag, imported) = served_etag(legacy.as_ref(), &name, &bytes);
                     Some(Item {
@@ -1178,7 +1243,10 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
             {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
-            if current.is_none() && items(&dir, *kind).len() >= MAX_ITEMS {
+            let old = current
+                .is_some()
+                .then(|| std::fs::metadata(&path).map_or(0, |m| m.len()));
+            if !Usage::of(&dir, kind.extension()).admit(old, body.len()) {
                 return StatusCode::INSUFFICIENT_STORAGE.into_response();
             }
             let temp = dir.join(format!(".{item}.tmp"));
@@ -1375,6 +1443,51 @@ fn send_with_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_caps_bound_writes_and_reads() {
+        let mut full = Usage {
+            items: MAX_ITEMS,
+            bytes: 0,
+        };
+        assert!(!full.admit(None, 1), "no new item past MAX_ITEMS");
+        assert!(full.admit(Some(10), 20), "edits still fit");
+        let mut usage = Usage {
+            items: 1,
+            bytes: MAX_COLLECTION_BYTES - 10,
+        };
+        assert!(!usage.admit(None, MAX_ITEM_BYTES + 1), "item too big");
+        assert!(!usage.admit(None, 11), "collection would overflow");
+        assert!(usage.admit(None, 10));
+        assert_eq!(usage.items, 2);
+        let mut over = Usage {
+            items: 1,
+            bytes: MAX_COLLECTION_BYTES + 500,
+        };
+        assert!(
+            over.admit(Some(100), 50),
+            "an over-cap collection may shrink"
+        );
+        assert!(!over.admit(Some(50), 60), "but not grow");
+
+        // Reads skip an over-size item (e.g. written before the caps).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.ics"), "BEGIN:VCALENDAR").unwrap();
+        std::fs::File::create(dir.path().join("big.ics"))
+            .unwrap()
+            .set_len(MAX_COLLECTION_BYTES + 1)
+            .unwrap();
+        let list = items(dir.path(), Kind::Calendar);
+        assert_eq!(
+            list.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["a.ics"]
+        );
+        let usage = Usage::of(dir.path(), "ics");
+        assert_eq!(
+            (usage.items, usage.bytes),
+            (2, MAX_COLLECTION_BYTES + 1 + 15)
+        );
+    }
 
     #[test]
     fn client_agents_list_and_retry() {

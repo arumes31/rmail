@@ -1046,6 +1046,8 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
 }
 
 pub(crate) fn files(dir: &Path, extension: &str) -> Vec<(String, String)> {
+    // Same per-request byte bound as the DAV collection reads.
+    let mut budget = crate::dav_server::MAX_COLLECTION_BYTES;
     let mut out: Vec<(String, String)> = std::fs::read_dir(dir)
         .map(|read| {
             read.filter_map(|e| e.ok())
@@ -1054,6 +1056,11 @@ pub(crate) fn files(dir: &Path, extension: &str) -> Vec<(String, String)> {
                     if !name.ends_with(extension) || name.starts_with('.') {
                         return None;
                     }
+                    let len = e.metadata().ok()?.len();
+                    if len > budget.min(crate::dav_server::MAX_ITEM_BYTES as u64) {
+                        return None;
+                    }
+                    budget -= len;
                     Some((name, std::fs::read_to_string(e.path()).ok()?))
                 })
                 .take(20_000)
