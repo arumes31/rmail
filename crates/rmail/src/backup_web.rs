@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn backup_dir_must_be_outside_the_data_dir_and_cli_round_trips() {
         let auth: Arc<dyn AdminAuthorizer + Send + Sync> = Arc::new(
-            crate::admin_auth::StaticToken::new("0123456789abcdef0123456789abcdef").unwrap(),
+            crate::admin_auth::StaticToken::new("0123456789abcdef0123").unwrap(),
         );
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");

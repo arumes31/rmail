@@ -273,7 +273,7 @@ mod tests {
     use std::net::SocketAddr;
     use tower::ServiceExt;
 
-    const TOKEN: &str = "rmail-admin-token-0123456789abcdef";
+    const TOKEN: &str = "rmail-admin-token-0123456789";
 
     fn parts(root: &std::path::Path) -> AdminApiParts {
         let spool = QueueSpool::create(root.join("queue")).unwrap();

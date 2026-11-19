@@ -505,7 +505,7 @@ mod tests {
     use crate::admin_auth::StaticToken;
     use tower::ServiceExt;
 
-    const TOKEN: &str = "rmail-admin-token-0123456789abcdef";
+    const TOKEN: &str = "rmail-admin-token-0123456789";
 
     fn env(key: &str) -> Option<String> {
         match key {

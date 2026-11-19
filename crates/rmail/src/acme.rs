@@ -799,7 +799,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let manager =
             AcmeManager::new(config(), files(directory.path(), false), directory.path()).unwrap();
-        let token = "acme-admin-token-0123456789abcdef";
+        let token = "acme-admin-token-0123456789";
         let router = manager
             .clone()
             .admin_router(Arc::new(StaticToken::new(token).unwrap()));

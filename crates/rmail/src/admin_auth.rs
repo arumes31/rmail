@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, header};
 
-pub const MIN_TOKEN_BYTES: usize = 32;
+pub const MIN_TOKEN_BYTES: usize = 16;
+/// Floor for the operator-set `ADMIN_API_TOKEN` (checked at startup).
+pub const MIN_CONFIGURED_TOKEN_BYTES: usize = 32;
 pub const MAX_TOKEN_BYTES: usize = 512;
 
 pub trait AdminAuthorizer {
@@ -103,7 +105,7 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
-    const TOKEN: &str = "rmail-admin-token-0123456789abcdef";
+    const TOKEN: &str = "rmail-admin-token-0123456789";
 
     fn headers(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -114,10 +116,10 @@ mod tests {
     #[test]
     fn any_authorizer_accepts_when_one_inner_accepts() {
         let first = Arc::new(StaticToken::new(TOKEN).unwrap());
-        let second = Arc::new(StaticToken::new("other-admin-token-9876543210fedcba").unwrap());
+        let second = Arc::new(StaticToken::new("other-admin-token-9876543210").unwrap());
         let any = AnyAuthorizer::new(vec![first, second]);
         assert!(any.authorize(&headers(&format!("Bearer {TOKEN}"))));
-        assert!(any.authorize(&headers("Bearer other-admin-token-9876543210fedcba")));
+        assert!(any.authorize(&headers("Bearer other-admin-token-9876543210")));
         assert!(!any.authorize(&headers("Bearer wrong-token-0123456789")));
         assert!(!any.authorize(&HeaderMap::new()));
     }

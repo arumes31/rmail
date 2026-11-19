@@ -687,6 +687,9 @@ async fn serve() -> Result<(), String> {
                 let token = raw
                     .to_str()
                     .ok_or("ADMIN_API_TOKEN must be valid Unicode")?;
+                if token.len() < rmail::admin_auth::MIN_CONFIGURED_TOKEN_BYTES {
+                    return Err("ADMIN_API_TOKEN must be 32 to 512 printable characters".into());
+                }
                 Some(std::sync::Arc::new(
                     rmail::admin_auth::StaticToken::new(token)
                         .map_err(|_| "ADMIN_API_TOKEN must be 32 to 512 printable characters")?,
