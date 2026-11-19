@@ -107,10 +107,7 @@ impl ActiveSync {
     }
 
     pub fn router(self: Arc<Self>) -> Router {
-        Router::new()
-            .route(PATH, any(endpoint))
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST))
-            .with_state(self)
+        Router::new().route(PATH, any(endpoint)).with_state(self)
     }
 
     pub fn admin_router(
@@ -276,19 +273,46 @@ fn wbxml_reply(root: &Element) -> Response {
         .into_response()
 }
 
+/// The request body, at most `limit` bytes: 413 when it is (or declares
+/// itself) larger, 400 when it breaks off.
+async fn read_body(
+    headers: &HeaderMap,
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<Bytes, StatusCode> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > limit as u64) {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    use http_body_util::BodyExt;
+    match http_body_util::Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn endpoint(
     State(state): State<Arc<ActiveSync>>,
     method: Method,
     uri: axum::http::Uri,
     headers: HeaderMap,
     client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let client = client.map(|axum::extract::Extension(addr)| addr.0);
     let Some((address, grant)) =
         crate::dav_server::basic_sign_in(&state.auth, &state.throttle, &headers, client).await
     else {
         return unauthorized();
+    };
+    // Read the body only after sign-in: anonymous peers never get it buffered.
+    let body = match read_body(&headers, body, MAX_REQUEST).await {
+        Ok(body) => body,
+        Err(status) => return status.into_response(),
     };
     if method == Method::OPTIONS {
         return with_eas_headers(StatusCode::OK.into_response());
@@ -1171,19 +1195,11 @@ impl Session {
             return status_reply("103");
         }
         let sender = self.address.clone();
-        let sent_root = crate::user_mailbox::user_maildir_path(
-            &self.state.mail_root,
-            &AuthenticatedUser {
-                username: sender.split('@').next().unwrap_or("").to_owned(),
-                domain: sender.split_once('@').map(|(_, d)| d.to_owned()),
-            },
-        )
-        .ok();
+        let mail_root = self.state.mail_root.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             services.submit_as(runtime, grant, &sender, &recipients, &message)?;
             if save
-                && let Some(root) = sent_root
-                && crate::webmail::file_copy(&root, "Sent", &message, &['S']).is_err()
+                && crate::webmail::file_copy(&mail_root, &sender, "Sent", &message, &['S']).is_err()
             {
                 eprintln!("activesync: could not file the Sent copy");
             }
@@ -2858,6 +2874,63 @@ mod tests {
             size: raw.len() as u64,
             source: None,
         }
+    }
+
+    #[tokio::test]
+    async fn anonymous_request_is_refused_before_the_body_is_read() {
+        use tower::ServiceExt;
+        let root = tempfile::tempdir().unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let router = Arc::new(ActiveSync::new(
+            root.path().join("mail"),
+            root.path().join("activesync"),
+            SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+            crate::submit::default_throttle(),
+            stop,
+        ))
+        .router();
+        // A body that never arrives: reading it would hang the request.
+        let body = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<Bytes, std::io::Error>,
+        >());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("{PATH}?Cmd=Sync&User=a&DeviceId=d&DeviceType=t"))
+            .body(body)
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), router.oneshot(request))
+            .await
+            .expect("refused without reading the body")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn body_read_errors_map_to_413_or_400() {
+        use axum::body::Body;
+        let none = HeaderMap::new();
+        assert_eq!(
+            read_body(&none, Body::from("abc"), 3).await.unwrap(),
+            Bytes::from("abc")
+        );
+        let too_big = read_body(&none, Body::from("abcd"), 3).await;
+        assert_eq!(too_big.unwrap_err(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut declared = HeaderMap::new();
+        declared.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+        // Refused from the header alone: the body is never polled.
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        assert_eq!(
+            read_body(&declared, pending, 3).await.unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let broken = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+            std::io::Error::other("aborted"),
+        )]));
+        assert_eq!(
+            read_body(&none, broken, 3).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     async fn decoded(response: Response) -> Element {

@@ -262,6 +262,19 @@ impl UserQuarantineState {
     }
 }
 
+/// Refuse a request without a live session before its body is read, so
+/// anonymous peers cannot make the large-body routers (webmail, PIM) buffer.
+pub(crate) async fn require_session(
+    State(state): State<Arc<UserQuarantineState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.signed_in(request.headers()).is_none() {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    }
+    next.run(request).await
+}
+
 /// Re-check a session's grant against the auth store at most every
 /// [`REVALIDATE_INTERVAL`]; an invalid grant ends the session before the
 /// handler sees it. An unavailable store keeps it (retried next request).

@@ -188,8 +188,9 @@ impl PgDirectory {
     }
 }
 
-impl RecipientDirectory for PgDirectory {
-    fn route(&self, address: &str) -> Result<Route, LookupError> {
+impl PgDirectory {
+    /// `hops`: how many domain aliases onto local domains are followed.
+    fn route_hop(&self, address: &str, hops: u8) -> Result<Route, LookupError> {
         let Some((_, domain)) = address.rsplit_once('@') else {
             return Ok(Route::Rejected(Failure::permanent(
                 "5.1.3",
@@ -225,7 +226,25 @@ impl RecipientDirectory for PgDirectory {
             discard: row.get::<Option<bool>, _>("discard").unwrap_or(false),
             internal_only: row.get::<Option<bool>, _>("internal_only").unwrap_or(false),
         });
+        // A domain alias onto another domain hosted here: refuse unknown
+        // local parts at RCPT instead of accepting and bouncing them later.
+        if hops > 0
+            && user.is_none()
+            && let Some(row) = domain.as_ref().filter(|row| !row.disabled)
+            && let Some(forward) = row.forward_domain.as_deref().filter(|d| !d.is_empty())
+            && self.domain(forward)?.is_some()
+        {
+            let local = address.rsplit_once('@').map_or(address, |(local, _)| local);
+            let target = format!("{local}@{forward}").to_ascii_lowercase();
+            return self.route_hop(&target, hops - 1);
+        }
         Ok(route_from(address, domain.as_ref(), user.as_ref()))
+    }
+}
+
+impl RecipientDirectory for PgDirectory {
+    fn route(&self, address: &str) -> Result<Route, LookupError> {
+        self.route_hop(address, 1)
     }
 
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {
@@ -345,10 +364,10 @@ impl ContentFilter {
         Ok(filter)
     }
 
-    /// The authserv-id under which this filter writes rspamd's DMARC result,
-    /// when it does (rspamd configured and `MAIL_HOSTNAME` valid).
-    pub fn dmarc_authserv_id(&self) -> Option<String> {
-        (self.rspamd.is_some() && !self.authserv_id.is_empty()).then(|| self.authserv_id.clone())
+    /// The authserv-id this filter stamps on every accepted message
+    /// (`MAIL_HOSTNAME`, when valid); DMARC results only with rspamd.
+    pub fn authserv_id(&self) -> Option<String> {
+        (!self.authserv_id.is_empty()).then(|| self.authserv_id.clone())
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1365,7 +1384,7 @@ pub async fn scan_retry_loop(
 /// pipeline is an optional second opinion, rspamd stays the gate.
 /// Drop incoming `Authentication-Results` that carry our authserv-id: only
 /// this server may claim them (RFC 8601 section 5); others' results stay.
-fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8> {
+pub(crate) fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8> {
     if authserv_id.is_empty() {
         return message.to_vec();
     }
@@ -1779,6 +1798,34 @@ mod tests {
             strip_own_authentication_results(message, ""),
             message.to_vec()
         );
+    }
+
+    #[test]
+    fn folded_or_smuggled_authentication_results_with_our_id_are_dropped() {
+        let ours = |message: &[u8]| {
+            crate::mime::header_fields(crate::mime::split(message).0)
+                .iter()
+                .any(|(name, value)| {
+                    name == "authentication-results"
+                        && value
+                            .split(';')
+                            .next()
+                            .is_some_and(|id| id.trim().eq_ignore_ascii_case("mx.example.com"))
+                })
+        };
+        for forged in [
+            b"Authentication-Results:\r\n\tmx.example.com; dmarc=pass\r\n".as_slice(),
+            b"aUTHENTICATION-rESULTS :  \r\n  MX.Example.Com ;\r\n dmarc=pass\r\n",
+            b"Authentication-Results:\r\nstray line\r\n mx.example.com; dmarc=pass\r\n",
+            b"X-A: b\nAuthentication-Results: mx.example.com; dmarc=pass\r\n",
+            b"X-A: b\n\nAuthentication-Results: mx.example.com; dmarc=pass\r\n",
+        ] {
+            let message = [forged, b"Subject: hi\r\n\r\nbody\r\n"].concat();
+            assert!(ours(&message), "the reader sees the forgery");
+            let cleaned = strip_own_authentication_results(&message, "mx.example.com");
+            assert!(!ours(&cleaned), "{}", String::from_utf8_lossy(forged));
+            assert!(cleaned.ends_with(b"\r\n\r\nbody\r\n"));
+        }
     }
 
     #[test]

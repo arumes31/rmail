@@ -118,6 +118,13 @@ async fn serve() -> Result<(), String> {
         )
         .map_err(|_| "cannot apply the Dovecot high-performance configuration".to_string())?;
     }
+    // User writes (IMAP APPEND/COPY, Sent/Drafts copies) obey the delivery quotas.
+    if let Some(dir) = std::env::var_os("QUOTA_STORE_DIR") {
+        let config = rmail::quota_store::QuotaStore::open(std::path::PathBuf::from(dir))
+            .and_then(|store| store.load_config())
+            .map_err(|_| "the quota configuration is invalid".to_string())?;
+        rmail::maildir_sink::install_store_quota(&layout.mail, std::sync::Arc::new(config));
+    }
     let http_settings = rmail::HttpSettings {
         version: format!("rmail {} {}", env!("CARGO_PKG_VERSION"), config.mode),
         hostname: config.mail_hostname.clone(),
@@ -466,7 +473,12 @@ async fn serve() -> Result<(), String> {
         );
         services.spawn(trace_writer.run(stop.subscribe()));
         // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
-        rmail::secret_box::configured().map_err(|_| "RMAIL_SECRET_KEY_FILE is unusable")?;
+        if !rmail::secret_box::configured().map_err(|_| "RMAIL_SECRET_KEY_FILE is unusable")? {
+            eprintln!(
+                "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
+                 passwords are stored in the database (and its backups) as plaintext"
+            );
+        }
         services.spawn(rmail::mailbox_admin::purge_deleted_mail_loop(
             layout.mail.clone(),
             stop.subscribe(),
@@ -1178,7 +1190,7 @@ async fn serve() -> Result<(), String> {
                         .with_dav_root(layout.root.join("dav"))
                         .with_reply_authserv(
                             rmail::mx::ContentFilter::from_lookup(|key| std::env::var(key).ok())?
-                                .dmarc_authserv_id(),
+                                .authserv_id(),
                         )
                         .with_srs(rmail::mx::SrsRewriter::from_lookup(
                             |key| std::env::var(key).ok(),
@@ -1348,6 +1360,11 @@ async fn serve() -> Result<(), String> {
                         |key| std::env::var(key).ok(),
                         &config.mail_hostname,
                     )?),
+                    authserv_id: rmail::mx::ContentFilter::from_lookup(|key| {
+                        std::env::var(key).ok()
+                    })?
+                    .authserv_id()
+                    .unwrap_or_default(),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());

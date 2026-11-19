@@ -47,6 +47,9 @@ pub struct SubmitServices {
     pub stats: Option<crate::stats::StatsRecorder>,
     /// Notice mails when a sending limit refuses a message.
     pub notices: Option<LimitNotices>,
+    /// The MX's authserv-id (`MAIL_HOSTNAME`): submitted copies claiming it
+    /// are dropped, so no account can forge our DMARC verdict.
+    pub authserv_id: String,
 }
 
 /// Outbound scanning with the inbound rspamd/ClamAV configuration.
@@ -432,18 +435,7 @@ impl SubmitSink {
         {
             return;
         }
-        let Some((user, domain)) = account.address.split_once('@') else {
-            return;
-        };
-        let home = crate::user_mailbox::user_maildir_path(
-            root,
-            &crate::imap::AuthenticatedUser {
-                username: user.to_owned(),
-                domain: Some(domain.to_owned()),
-            },
-        );
-        let filed = home.map(|home| crate::webmail::file_copy(&home, "Sent", message, &['S']));
-        if !matches!(filed, Ok(Ok(()))) {
+        if crate::webmail::file_copy(root, &account.address, "Sent", message, &['S']).is_err() {
             eprintln!(
                 "submission: could not file the Sent copy for {}",
                 account.address
@@ -797,6 +789,8 @@ impl SubmitSink {
     fn accept_inner(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
         // A user must not be able to route a colleague's copy into Junk.
         let stripped = crate::spam_policy::strip_spam_headers(message);
+        let stripped =
+            crate::mx::strip_own_authentication_results(&stripped, &self.services.authserv_id);
         let message = stripped.as_slice();
         let Some(account) = self.account.as_ref() else {
             return DeliveryResult::Failed(Failure::new(530, "5.7.0", "Authentication required"));

@@ -691,9 +691,15 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             let (target, local) = (target.clone(), local.clone());
             tokio::task::spawn_blocking(move || {
                 let mut mailbox = local.lock().map_err(|_| "lock")?;
-                let stored = mailbox
-                    .append(&target, &message, &flags)
-                    .map_err(|_| "cannot store a message locally")?;
+                let stored =
+                    mailbox
+                        .append(&target, &message, &flags)
+                        .map_err(|error| match error {
+                            crate::imap::MailboxError::OverQuota => {
+                                "the local mailbox quota is exceeded"
+                            }
+                            _ => "cannot store a message locally",
+                        })?;
                 if let Some(date) = date {
                     // Keep the original received date (INTERNALDATE).
                     let _ = mailbox.set_internal_date(&target, stored, date);

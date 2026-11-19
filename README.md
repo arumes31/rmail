@@ -140,6 +140,17 @@ to start without `age`); after a rollback the plaintext dump stays for manual
 use. Pre-update dumps are not pruned: delete them once the new version runs
 well.
 
+Upgrade note (calendar answers, 2026-11): a mail answer (iTIP REPLY) now updates
+the organiser's event only when our own `Authentication-Results` say
+`dmarc=pass`, or when it came through submission from a hosted address
+(no results of ours on it). Without rspamd there is no DMARC verdict, so
+external answers arriving over the MX or LMTP stay mail and are no longer
+applied to calendars. On installs without rspamd, MX mail queued or held
+before the 2026-11-18 stamping change carries no stamp of ours and counts as
+submitted when delivered; let the queue drain before upgrading if that
+matters. `import-legacy` stamps imported quarantine and needs `MAIL_HOSTNAME`
+(set in `compose.example.yaml`).
+
 `scripts/test-update.sh` exercises both paths against a real PostgreSQL in a
 throwaway compose project (needs Docker; removes everything afterwards): a
 successful update, and a broken image whose migration changes the schema and
@@ -165,7 +176,9 @@ nothing. A **domain admin** manages only the mailboxes, aliases, mailbox quotas,
 quarantine and message trace of its domains; every other admin route (settings,
 admins, API tokens, DKIM, queue, new domains, ...) refuses it. The admin center
 can set roles too; changing a role or domain list ends that account's open
-sessions.
+sessions, and an account that is no longer a full admin loses the use of its
+API tokens (legacy tokens without an owner, created before tokens had owners,
+are not tied to any role; delete them under API tokens if unused).
 
 ### Passkeys
 
@@ -338,7 +351,7 @@ dependency/            Dependency inventory and CVE audit
   nothing. Mails go out after the save; a temporary refusal is retried once,
   refusals show in the message trace. Attendee answers (REPLY) arriving by
   mail update their status in events you organise (only from the attendee's
-  own From address, proven by DMARC when rspamd is configured or sent from a
+  own From address, proven by DMARC (needs rspamd) or submitted from a
   domain hosted here; never from spam). Invitations you receive stay in the
   inbox; webmail offers Accept / Tentative / Decline, which answers the
   organiser and adds the event to your calendar (refused for invitations
@@ -353,7 +366,12 @@ dependency/            Dependency inventory and CVE audit
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
   left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
-  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
+  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). Encryption is
+  opt-in: without the key file, admin TOTP seeds and relay passwords are stored
+  (and backed up) as plaintext and rmail logs a warning at startup. Create one
+  with `openssl rand -base64 32`, mount it as in `compose.example.yaml` and keep
+  a copy apart from the database backups; existing plaintext values keep working
+  and are sealed the next time they are saved.
 
 ## Development workflow
 
