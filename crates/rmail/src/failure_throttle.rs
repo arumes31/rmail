@@ -199,7 +199,7 @@ impl FailureThrottle {
 }
 
 /// The throttle keys of one login attempt. Every login path (SMTP AUTH, DAV,
-/// ActiveSync, webmail, ManageSieve, admin) builds them here, so the key
+/// ActiveSync, webmail, IMAP, POP3, ManageSieve, admin) builds them here, so the key
 /// scheme lives in one place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginKeys {
@@ -237,6 +237,40 @@ pub fn client_bucket(ip: IpAddr) -> String {
     }
 }
 
+/// How one login attempt ended, for [`guarded_login`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Success,
+    Failure,
+    /// No verdict (backend unavailable): not held against the client.
+    Unavailable,
+}
+
+/// Run one login (`check`) under an optional throttle. A throttled attempt
+/// returns `refused` without awaiting `check`; otherwise `verdict` of the
+/// result settles the reservation.
+pub async fn guarded_login<T>(
+    throttle: Option<&FailureThrottle>,
+    keys: &LoginKeys,
+    check: impl std::future::Future<Output = T>,
+    refused: T,
+    verdict: impl FnOnce(&T) -> Verdict,
+) -> T {
+    let Some(throttle) = throttle else {
+        return check.await;
+    };
+    if throttle.reserve_login(keys, now_ms()).is_err() {
+        return refused;
+    }
+    let result = check.await;
+    match verdict(&result) {
+        Verdict::Success => throttle.succeed_login(keys),
+        Verdict::Unavailable => throttle.release_login(keys),
+        Verdict::Failure => {}
+    }
+    result
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -246,6 +280,44 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn guarded_login_refuses_before_the_check_and_ignores_unavailable() {
+        let throttle = FailureThrottle::new(2, Duration::from_secs(60)).unwrap();
+        let keys = LoginKeys::new(Some("192.0.2.9".parse().unwrap()), "ann");
+        let calls = &std::cell::Cell::new(0);
+        let run = |verdict: Verdict| {
+            guarded_login(
+                Some(&throttle),
+                &keys,
+                async move {
+                    calls.set(calls.get() + 1);
+                    verdict
+                },
+                Verdict::Failure,
+                |verdict| *verdict,
+            )
+        };
+        // No verdict is not held against the client.
+        for _ in 0..3 {
+            assert_eq!(run(Verdict::Unavailable).await, Verdict::Unavailable);
+        }
+        assert_eq!(run(Verdict::Failure).await, Verdict::Failure);
+        assert_eq!(run(Verdict::Failure).await, Verdict::Failure);
+        assert_eq!(calls.get(), 5);
+        // Throttled: refused without running the check, even with the right password.
+        assert_eq!(run(Verdict::Success).await, Verdict::Failure);
+        assert_eq!(calls.get(), 5);
+        // Without a throttle the check always runs.
+        let unguarded = guarded_login(
+            None,
+            &keys,
+            async { Verdict::Success },
+            Verdict::Failure,
+            |v| *v,
+        );
+        assert_eq!(unguarded.await, Verdict::Success);
+    }
 
     #[test]
     fn throttles_per_key_until_the_window_passes() {

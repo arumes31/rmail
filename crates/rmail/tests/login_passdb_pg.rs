@@ -311,6 +311,7 @@ async fn login_passdb_postgres_contract() {
         None,
         tls_rx,
         None,
+        None,
         stop_rx,
     ));
     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -420,6 +421,7 @@ async fn login_passdb_postgres_contract() {
         Some(stats.clone()),
         None,
         pop_tls_rx,
+        None,
         pop_stop_rx,
     ));
     let mut pop = tokio::net::TcpStream::connect(pop_address).await.unwrap();

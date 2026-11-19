@@ -977,7 +977,7 @@ async fn live_imap_server_greets_and_responds() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(test_tls_config());
 
     let server_handle = tokio::spawn(rmail::imap::serve(
-        listener, false, false, None, None, None, None, None, None, tls_rx, None, stop_rx,
+        listener, false, false, None, None, None, None, None, None, tls_rx, None, None, stop_rx,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1110,7 +1110,7 @@ async fn live_imap_starttls_upgrades_and_reports_secure_capabilities() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(server_config);
 
     let server_handle = tokio::spawn(rmail::imap::serve(
-        listener, false, true, None, None, None, None, None, None, tls_rx, None, stop_rx,
+        listener, false, true, None, None, None, None, None, None, tls_rx, None, None, stop_rx,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();

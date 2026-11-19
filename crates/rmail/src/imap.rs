@@ -2556,6 +2556,8 @@ pub enum DeferredLoginResult {
     Approved(AuthenticatedUser),
     Rejected,
     Unavailable,
+    /// Valid login, but the user has too many connections from this IP.
+    TooManyConnections,
 }
 
 impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
@@ -2717,6 +2719,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 vec![tagged_no(
                     &pending.tag,
                     "[UNAVAILABLE] Authentication temporarily unavailable",
+                )]
+            }
+            DeferredLoginResult::TooManyConnections => {
+                self.record_login(crate::dovecot_stats::AuthOutcome::Unavailable);
+                vec![tagged_no(
+                    &pending.tag,
+                    "[LIMIT] Too many connections for this user from your address",
                 )]
             }
         }
@@ -4490,6 +4499,107 @@ fn plain_credentials(decoded: &[u8]) -> Option<(String, &[u8])> {
 
 const INACTIVITY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(20);
+/// Time from connect to a successful login, TLS handshake included, so an
+/// unauthenticated client trickling bytes cannot hold a session slot (Dovecot
+/// uses the same 3 minutes).
+const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Logged-in connections one user may hold from one IP (Dovecot's
+/// `mail_max_userip_connections`).
+pub(crate) const MAX_USER_IP_CONNECTIONS: usize = 20;
+
+type SlotKey = (Option<String>, std::net::IpAddr);
+/// Per-listener connection counts, keyed by (None, IP) before login and by
+/// (user, IP) after it.
+pub(crate) type ConnectionSlots = crate::mx::PeerSlots<SlotKey>;
+
+/// One connection's slot: before login it counts against the client IP
+/// ([`crate::mx::MAX_CONNECTIONS_PER_IP`] unauthenticated connections), after
+/// login against (user, IP) ([`MAX_USER_IP_CONNECTIONS`]), so many logged-in
+/// users behind one NAT do not share 16 slots. Loopback clients are not counted.
+/// A reserved (user, IP) slot; see [`LoginSlot::reserve`].
+pub(crate) struct UserSlot(Option<crate::mx::PeerSlot<SlotKey>>);
+
+pub(crate) struct LoginSlot {
+    slots: std::sync::Arc<ConnectionSlots>,
+    peer: std::net::IpAddr,
+    _held: Option<crate::mx::PeerSlot<SlotKey>>,
+    authenticated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LoginSlot {
+    /// A pre-login slot, or None when this IP has too many unauthenticated connections.
+    pub(crate) fn acquire(
+        slots: &std::sync::Arc<ConnectionSlots>,
+        peer: std::net::IpAddr,
+    ) -> Option<Self> {
+        let peer = peer.to_canonical();
+        let held = match peer.is_loopback() {
+            true => None,
+            false => Some(slots.acquire((None, peer), crate::mx::MAX_CONNECTIONS_PER_IP)?),
+        };
+        Some(Self {
+            slots: slots.clone(),
+            peer,
+            _held: held,
+            authenticated: Default::default(),
+        })
+    }
+
+    /// Reserve a (user, IP) slot for a verified login; None when the user has
+    /// too many connections from here. [`Self::commit`] it once the login
+    /// completed; dropping it gives it back.
+    pub(crate) fn reserve(&self, user: &AuthenticatedUser) -> Option<UserSlot> {
+        if self.peer.is_loopback() {
+            return Some(UserSlot(None));
+        }
+        let name = match &user.domain {
+            Some(domain) => format!("{}@{domain}", user.username),
+            None => user.username.clone(),
+        };
+        let key = (Some(name.to_ascii_lowercase()), self.peer);
+        Some(UserSlot(Some(
+            self.slots.acquire(key, MAX_USER_IP_CONNECTIONS)?,
+        )))
+    }
+
+    /// The login completed: hold the (user, IP) slot instead of the pre-login one.
+    pub(crate) fn commit(&mut self, reserved: UserSlot) {
+        if let Some(slot) = reserved.0 {
+            self._held = Some(slot);
+        }
+        self.authenticated
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn login(&mut self, user: &AuthenticatedUser) -> bool {
+        self.reserve(user)
+            .map(|reserved| self.commit(reserved))
+            .is_some()
+    }
+
+    /// Set once [`Self::login`] succeeds; see [`until_login`].
+    pub(crate) fn authenticated(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.authenticated.clone()
+    }
+}
+
+/// Run `session`, cutting it off at `deadline` unless `authenticated` was set by then.
+pub(crate) async fn until_login<T>(
+    authenticated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: tokio::time::Instant,
+    session: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        result = session => Some(result),
+        () = async {
+            tokio::time::sleep_until(deadline).await;
+            if authenticated.load(std::sync::atomic::Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+        } => None,
+    }
+}
 
 fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
     static SESSIONS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
@@ -4514,10 +4624,12 @@ pub async fn serve(
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
+    throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let mut sessions = tokio::task::JoinSet::new();
     let permits = session_permits();
+    let slots = std::sync::Arc::new(ConnectionSlots::default());
 
     loop {
         if *stop.borrow() {
@@ -4551,6 +4663,13 @@ pub async fn serve(
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     continue;
                 };
+                let Some(slot) = LoginSlot::acquire(&slots, peer.ip()) else {
+                    if !implicit_tls {
+                        let mut stream = stream;
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"* BYE Too many connections from your address\r\n").await;
+                    }
+                    continue;
+                };
                 let tls = tls.clone();
                 let passdb = passdb.clone();
                 let mail_root = mail_root.clone();
@@ -4559,11 +4678,16 @@ pub async fn serve(
                 let stats = stats.clone();
                 let registry = registry.clone();
                 let learner = learner.clone();
+                let throttle = throttle.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
                     // Clients keep IMAP connections open; inactivity ends them.
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
-                    let _ = tokio::time::timeout_at(deadline, handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, learner, deadline)).await;
+                    let now = tokio::time::Instant::now();
+                    let deadline = now + std::time::Duration::from_secs(24 * 3600);
+                    // The whole pre-login phase (TLS handshake, writes, login) is bounded.
+                    let authenticated = slot.authenticated();
+                    let session = handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, learner, throttle, slot, deadline);
+                    let _ = tokio::time::timeout_at(deadline, until_login(authenticated, now + LOGIN_TIMEOUT, session)).await;
                 });
             }
         }
@@ -4595,6 +4719,8 @@ async fn handle_imap_session(
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
+    throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
+    mut slot: LoginSlot,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
     let _stats_guard = stats.as_ref().map(|stats| {
@@ -4651,6 +4777,8 @@ async fn handle_imap_session(
             home_lookup.as_deref(),
             registry_guard.as_ref(),
             auditor.as_deref(),
+            throttle.as_deref(),
+            &mut slot,
         )
         .await?;
         return Ok(());
@@ -4668,6 +4796,8 @@ async fn handle_imap_session(
         home_lookup.as_deref(),
         registry_guard.as_ref(),
         auditor.as_deref(),
+        throttle.as_deref(),
+        &mut slot,
     )
     .await?;
     let ImapLoopEnd::StartTls = outcome else {
@@ -4692,6 +4822,8 @@ async fn handle_imap_session(
         home_lookup.as_deref(),
         registry_guard.as_ref(),
         auditor.as_deref(),
+        throttle.as_deref(),
+        &mut slot,
     )
     .await?;
     Ok(())
@@ -4708,6 +4840,8 @@ async fn run_imap_session<T>(
     home_lookup: Option<&crate::mail_home_db::HomeLookup>,
     tracked: Option<&crate::connection_registry::TrackedConnection>,
     auditor: Option<&crate::login_audit::LoginAuditor>,
+    throttle: Option<&crate::failure_throttle::FailureThrottle>,
+    slot: &mut LoginSlot,
 ) -> Result<
     (
         ImapSession<crate::user_mailbox::UserMailbox, InMemoryAuthenticator>,
@@ -4812,47 +4946,78 @@ where
             };
             let username = login.username().to_owned();
             let secure = session.is_secure();
-            let result = match passdb {
-                Some(passdb) => match passdb
-                    .authenticate(login.username(), login.password(), session.is_secure())
-                    .await
-                {
-                    Ok(crate::login_passdb::LoginCheck::Verified { username, domain }) => {
-                        if let Some(tracked) = tracked {
-                            let name = match domain.as_deref() {
-                                Some(domain) => format!("{username}@{domain}"),
-                                None => username.clone(),
-                            };
-                            tracked.set_user(&name);
-                        }
-                        let user = AuthenticatedUser { username, domain };
-                        match home_lookup {
-                            Some(lookup) => match lookup.lookup(&user).await {
-                                Ok(home) => {
-                                    if session.set_home_override(&user, home.as_deref()).is_err() {
-                                        DeferredLoginResult::Unavailable
-                                    } else {
-                                        DeferredLoginResult::Approved(user)
+            // Same shared failure budget as SMTP AUTH; a throttled attempt
+            // fails without reaching the passdb.
+            let keys = crate::failure_throttle::LoginKeys::new(Some(peer), &username);
+            let check = async {
+                match passdb {
+                    Some(passdb) => match passdb
+                        .authenticate(login.username(), login.password(), secure)
+                        .await
+                    {
+                        Ok(crate::login_passdb::LoginCheck::Verified { username, domain }) => {
+                            if let Some(tracked) = tracked {
+                                let name = match domain.as_deref() {
+                                    Some(domain) => format!("{username}@{domain}"),
+                                    None => username.clone(),
+                                };
+                                tracked.set_user(&name);
+                            }
+                            let user = AuthenticatedUser { username, domain };
+                            match home_lookup {
+                                Some(lookup) => match lookup.lookup(&user).await {
+                                    Ok(home) => {
+                                        if session
+                                            .set_home_override(&user, home.as_deref())
+                                            .is_err()
+                                        {
+                                            DeferredLoginResult::Unavailable
+                                        } else {
+                                            DeferredLoginResult::Approved(user)
+                                        }
                                     }
-                                }
-                                Err(_) => DeferredLoginResult::Unavailable,
-                            },
-                            None => DeferredLoginResult::Approved(user),
+                                    Err(_) => DeferredLoginResult::Unavailable,
+                                },
+                                None => DeferredLoginResult::Approved(user),
+                            }
                         }
+                        Ok(crate::login_passdb::LoginCheck::Rejected) => {
+                            DeferredLoginResult::Rejected
+                        }
+                        Err(crate::login_passdb::PassdbError::TlsRequired) => {
+                            DeferredLoginResult::Rejected
+                        }
+                        Err(_) => DeferredLoginResult::Unavailable,
+                    },
+                    None => DeferredLoginResult::Unavailable,
+                }
+            };
+            let result = crate::failure_throttle::guarded_login(
+                throttle,
+                &keys,
+                check,
+                DeferredLoginResult::Rejected,
+                |result| match result {
+                    DeferredLoginResult::Approved(_) => crate::failure_throttle::Verdict::Success,
+                    DeferredLoginResult::Rejected => crate::failure_throttle::Verdict::Failure,
+                    DeferredLoginResult::Unavailable | DeferredLoginResult::TooManyConnections => {
+                        crate::failure_throttle::Verdict::Unavailable
                     }
-                    Ok(crate::login_passdb::LoginCheck::Rejected) => DeferredLoginResult::Rejected,
-                    Err(crate::login_passdb::PassdbError::TlsRequired) => {
-                        DeferredLoginResult::Rejected
-                    }
-                    Err(_) => DeferredLoginResult::Unavailable,
                 },
-                None => DeferredLoginResult::Unavailable,
+            )
+            .await;
+            let (result, reserved) = match result {
+                DeferredLoginResult::Approved(user) => match slot.reserve(&user) {
+                    Some(reserved) => (DeferredLoginResult::Approved(user), Some(reserved)),
+                    None => (DeferredLoginResult::TooManyConnections, None),
+                },
+                result => (result, None),
             };
             if let Some(auditor) = auditor {
                 let outcome = match &result {
                     DeferredLoginResult::Approved(_) => crate::login_audit::LoginOutcome::Success,
                     DeferredLoginResult::Rejected => crate::login_audit::LoginOutcome::Failure,
-                    DeferredLoginResult::Unavailable => {
+                    DeferredLoginResult::Unavailable | DeferredLoginResult::TooManyConnections => {
                         crate::login_audit::LoginOutcome::Unavailable
                     }
                 };
@@ -4878,6 +5043,12 @@ where
             .await
             .map_err(|_| "imap session worker failed")?;
             session = returned;
+            // Activation can still fail (NO [UNAVAILABLE]): only a completed login moves the slot.
+            if let Some(reserved) = reserved
+                && session.state() != SessionState::NotAuthenticated
+            {
+                slot.commit(reserved);
+            }
             for resp in responses {
                 stream
                     .write_all(&resp)
@@ -4896,6 +5067,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_cap_unauthenticated_per_ip_then_per_user_and_ip() {
+        let slots = std::sync::Arc::new(ConnectionSlots::default());
+        let ip: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let user = |name: &str| AuthenticatedUser {
+            username: name.into(),
+            domain: Some("example.test".into()),
+        };
+        let acquire = |ip| LoginSlot::acquire(&slots, ip);
+        let mut pending: Vec<_> = (0..crate::mx::MAX_CONNECTIONS_PER_IP)
+            .map(|_| acquire(ip).unwrap())
+            .collect();
+        assert!(acquire(ip).is_none());
+        // Each login frees its pre-login slot, so 20 logins fit through 16.
+        let mut logged_in = Vec::new();
+        for _ in 0..MAX_USER_IP_CONNECTIONS {
+            let mut slot = pending.pop().unwrap_or_else(|| acquire(ip).unwrap());
+            assert!(slot.login(&user("ANN")));
+            logged_in.push(slot);
+        }
+        // A reservation for a login that then fails (dropped, not committed)
+        // keeps the pre-login slot and gives the user slot back.
+        let reserved: Vec<_> = (0..MAX_USER_IP_CONNECTIONS)
+            .map(|_| logged_in[0].reserve(&user("carol")).unwrap())
+            .collect();
+        assert!(logged_in[0].reserve(&user("carol")).is_none());
+        drop(reserved);
+        assert!(logged_in[0].reserve(&user("carol")).is_some());
+        // The next login of that user from that IP is refused; another user is fine.
+        let mut refused = acquire(ip).unwrap();
+        assert!(!refused.login(&user("ann")));
+        assert!(refused.login(&user("bob")));
+        // Loopback clients are not counted.
+        let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let held: Vec<_> = (0..100).map(|_| acquire(local).unwrap()).collect();
+        let mut local_user = acquire(local).unwrap();
+        for _ in 0..100 {
+            assert!(local_user.login(&user("ann")));
+        }
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn pre_login_phase_is_cut_at_the_deadline_unless_logged_in() {
+        let slots = std::sync::Arc::new(ConnectionSlots::default());
+        let ip: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        let slot = LoginSlot::acquire(&slots, ip).unwrap();
+        // A client that never reads or writes: the session never finishes on its own.
+        let pending = std::future::pending::<()>();
+        assert!(
+            until_login(slot.authenticated(), deadline, pending)
+                .await
+                .is_none()
+        );
+        let mut slot = LoginSlot::acquire(&slots, ip).unwrap();
+        assert!(slot.login(&AuthenticatedUser {
+            username: "ann".into(),
+            domain: None
+        }));
+        let late = tokio::time::sleep_until(deadline + std::time::Duration::from_millis(200));
+        assert_eq!(
+            until_login(slot.authenticated(), deadline, late).await,
+            Some(())
+        );
+    }
 
     #[test]
     fn contains_ci_is_case_insensitive_and_handles_partial_matches() {

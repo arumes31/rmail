@@ -25,6 +25,9 @@ use crate::maildir_sink::MaildirSink;
 use crate::sieve_store::SieveLibrary;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Whole-session cap: a client trickling one byte per idle period would
+/// otherwise hold a connection slot forever (SMTP has the same cap).
+const SESSION_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListenerLimits {
@@ -250,6 +253,7 @@ where
     let make_sink = Arc::new(make_sink);
 
     let permits = Arc::new(Semaphore::new(limits.max_connections));
+    let peer_slots = Arc::new(crate::mx::PeerSlots::default());
     let mut sessions = tokio::task::JoinSet::new();
     loop {
         if *stop.borrow() {
@@ -272,7 +276,7 @@ where
             accepted = listener.accept() => {
                 // accept() also reports per-connection network errors and
                 // EMFILE; one bad client must not stop the listener.
-                let Ok((stream, _)) = accepted else {
+                let Ok((mut stream, peer)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
@@ -281,22 +285,36 @@ where
                     let _ = stream.set_nodelay(true);
                     continue;
                 };
+                let peer_slot = match trusted_network(peer.ip()) {
+                    true => None,
+                    false => match peer_slots.acquire(peer.ip(), crate::mx::MAX_CONNECTIONS_PER_IP) {
+                        Some(slot) => Some(slot),
+                        None => {
+                            let _ = stream.write_all(b"421 4.7.0 Too many connections from your host\r\n").await;
+                            continue;
+                        }
+                    },
+                };
                 let make_sink = make_sink.clone();
                 let config = config.clone();
                 let stats = stats.clone();
                 let registry = registry.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
+                    let _peer_slot = peer_slot;
                     let Ok(sink) = make_sink() else {
                         return;
                     };
-                    let _ = handle_connection(
-                        stream,
-                        sink,
-                        config,
-                        limits.idle_timeout,
-                        stats,
-                        registry,
+                    let _ = tokio::time::timeout(
+                        SESSION_DEADLINE,
+                        handle_connection(
+                            stream,
+                            sink,
+                            config,
+                            limits.idle_timeout,
+                            stats,
+                            registry,
+                        ),
                     )
                     .await;
                 });
@@ -309,6 +327,17 @@ where
     })
     .await;
     Ok(())
+}
+
+/// Loopback and private-network peers (the MTAs LMTP is meant for, e.g. on an
+/// internal Docker network) are not held to the per-IP cap.
+fn trusted_network(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+    }
 }
 
 async fn handle_connection<S: crate::lmtp::RecipientSink + Send + 'static>(
@@ -390,6 +419,24 @@ mod tests {
         let mail = directory.path().join("mail");
         std::fs::create_dir(&mail).unwrap();
         (directory, mail)
+    }
+
+    #[test]
+    fn only_public_peers_are_held_to_the_per_ip_cap() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.18.0.1",
+            "192.168.1.5",
+            "::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(trusted_network(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["192.0.2.7", "2001:db8::1", "::ffff:192.0.2.7"] {
+            assert!(!trusted_network(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     fn limits() -> ListenerLimits {
