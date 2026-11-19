@@ -219,7 +219,13 @@ impl ConnectionChecks {
         let dnsbl = if self.dnsbl_zones.is_empty() {
             Vec::new()
         } else {
-            crate::ops_checks::check_dnsbl(ip, &self.dnsbl_zones, DNS_TIMEOUT).await
+            crate::ops_checks::check_dnsbl(
+                ip,
+                &self.dnsbl_zones,
+                DNS_TIMEOUT,
+                self.resolver.as_deref(),
+            )
+            .await
         };
         let fcrdns = match &self.resolver {
             Some(resolver) => {

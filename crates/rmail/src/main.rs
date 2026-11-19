@@ -1235,6 +1235,8 @@ async fn serve() -> Result<(), String> {
                     rmail::alias_forward::QueueForwarder::new(spool, queue.config().queue_policy)
                         .map_err(|_| "invalid SMTP queue policy".to_string())?,
                 );
+            let (smtp_max_connections, smtp_max_connections_per_ip) =
+                rmail::mx::connection_caps(|key| std::env::var(key).ok())?;
             if let Some(listener) = lmtp_listener {
                 // Accept-then-queue: the queue worker's local route delivers, so
                 // an unavailable Maildir cannot lose accepted mail.
@@ -1300,6 +1302,29 @@ async fn serve() -> Result<(), String> {
                 } else {
                     None
                 };
+                let make_mx_sink = rmail::mx::MxServices {
+                    directory: route.directory.clone(),
+                    queue: forwarder.clone(),
+                    wake: queue.wake(),
+                    filter: mx_filter,
+                    quarantine: Some(quarantine_store.clone()),
+                    scan_hold,
+                    lists: Some(sender_lists.clone()),
+                    checks: Some(connection_checks.clone()),
+                    rules: Some(mail_rules.clone()),
+                    srs: rmail::mx::SrsRewriter::from_lookup(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    )?,
+                    stats: Some(stats_recorder.clone()),
+                    trace: Some(tracer.clone()),
+                    greylist: Some(greylist.clone()),
+                    known: Some(known_senders.clone()),
+                    urls: Some(url_policy.clone()),
+                }
+                .sink_factory(config.mail_hostname.clone());
+                // Full mailboxes are refused at RCPT (operator quotas).
+                let mail_root = layout.mail.clone();
                 services.spawn(rmail::mx::serve(
                     listener,
                     rmail::lmtp::Config {
@@ -1307,30 +1332,12 @@ async fn serve() -> Result<(), String> {
                             layout.queue.clone(),
                             rmail::lmtp::STORAGE_RESERVE_BYTES,
                         )),
+                        max_connections: smtp_max_connections,
+                        max_connections_per_ip: smtp_max_connections_per_ip,
                         ..rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true)
                     },
                     rmail::mx::TlsMode::StartTls,
-                    rmail::mx::MxServices {
-                        directory: route.directory.clone(),
-                        queue: forwarder.clone(),
-                        wake: queue.wake(),
-                        filter: mx_filter,
-                        quarantine: Some(quarantine_store.clone()),
-                        scan_hold,
-                        lists: Some(sender_lists.clone()),
-                        checks: Some(connection_checks.clone()),
-                        rules: Some(mail_rules.clone()),
-                        srs: rmail::mx::SrsRewriter::from_lookup(
-                            |key| std::env::var(key).ok(),
-                            &config.mail_hostname,
-                        )?,
-                        stats: Some(stats_recorder.clone()),
-                        trace: Some(tracer.clone()),
-                        greylist: Some(greylist.clone()),
-                        known: Some(known_senders.clone()),
-                        urls: Some(url_policy.clone()),
-                    }
-                    .sink_factory(config.mail_hostname.clone()),
+                    move || make_mx_sink().with_mail_root(Some(mail_root.clone())),
                     rmail::connection_diagnostics::Service::Smtp,
                     certificates.clone(),
                     Some(connections.clone()),
@@ -1374,7 +1381,12 @@ async fn serve() -> Result<(), String> {
                     mail_root: Some(layout.mail.clone()),
                     known: Some(known_senders.clone()),
                     routes: Some(smtp_routes.clone()),
-                    scan: rmail::submit::OutboundScan::from_lookup(|key| std::env::var(key).ok())?,
+                    // The admin reject tier also refuses outbound spam.
+                    scan: rmail::submit::OutboundScan::from_lookup(|key| std::env::var(key).ok())?
+                        .map(|mut scan| {
+                            scan.filter = scan.filter.with_settings(spam_settings.clone());
+                            scan
+                        }),
                     stats: Some(stats_recorder.clone()),
                     notices: Some(rmail::submit::LimitNotices::from_lookup(
                         |key| std::env::var(key).ok(),
@@ -1396,6 +1408,8 @@ async fn serve() -> Result<(), String> {
                     session.hide_authenticated_client = hide_client_ip;
                     session.storage_reserve =
                         Some((layout.queue.clone(), rmail::lmtp::STORAGE_RESERVE_BYTES));
+                    session.max_connections = smtp_max_connections;
+                    session.max_connections_per_ip = smtp_max_connections_per_ip;
                     services.spawn(rmail::mx::serve(
                         listener,
                         session,

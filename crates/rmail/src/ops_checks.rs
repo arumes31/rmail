@@ -283,29 +283,72 @@ pub fn evaluate_dnsbl(addresses: &[IpAddr]) -> DnsblResult {
     }
 }
 
-/// Query each operator-supplied zone via the system resolver. The caller owns
-/// the total time budget; one lookup failure is reported, not hidden.
+/// Query every operator-supplied zone at once, through `resolver` (the
+/// configured `OUTBOUND_DNS_SERVER`) or else the system resolver. `timeout`
+/// is one deadline for all zones; a zone that misses it is a lookup error,
+/// while the others keep their answers.
 pub async fn check_dnsbl(
     address: IpAddr,
     zones: &[String],
     timeout: Duration,
+    resolver: Option<&dyn crate::dns::DnsResolver>,
 ) -> Vec<(String, DnsblResult)> {
     let reversed = reverse_name(address);
-    let mut results = Vec::with_capacity(zones.len());
-    for zone in zones {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let lookups = zones.iter().map(|zone| {
         let host = format!("{reversed}.{zone}");
-        let lookup =
-            tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), 0))).await;
-        let result = match lookup {
-            Ok(Ok(addresses)) => {
-                let addresses: Vec<IpAddr> = addresses.map(|socket| socket.ip()).collect();
-                evaluate_dnsbl(&addresses)
-            }
-            _ => DnsblResult::LookupError,
+        async move {
+            let lookup = tokio::time::timeout_at(deadline, dnsbl_addresses(&host, resolver)).await;
+            let result = match lookup {
+                Ok(Ok(addresses)) => {
+                    warn_refused_once(zone, &addresses);
+                    evaluate_dnsbl(&addresses)
+                }
+                _ => DnsblResult::LookupError,
+            };
+            (zone.clone(), result)
+        }
+    });
+    futures_util::future::join_all(lookups).await
+}
+
+/// A records of one DNSBL name; NXDOMAIN or no data is "not listed".
+async fn dnsbl_addresses(
+    host: &str,
+    resolver: Option<&dyn crate::dns::DnsResolver>,
+) -> Result<Vec<IpAddr>, ()> {
+    let Some(resolver) = resolver else {
+        return match tokio::net::lookup_host((host, 0)).await {
+            Ok(addresses) => Ok(addresses.map(|socket| socket.ip()).collect()),
+            Err(_) => Err(()),
         };
-        results.push((zone.clone(), result));
+    };
+    match resolver.lookup(host, crate::dns::RecordType::A).await {
+        Ok(records) => Ok(records
+            .into_iter()
+            .filter_map(|record| match record {
+                crate::dns::Record::A(ip) => Some(IpAddr::V4(ip)),
+                _ => None,
+            })
+            .collect()),
+        Err(crate::dns::DnsError::NxDomain | crate::dns::DnsError::NoData) => Ok(Vec::new()),
+        Err(_) => Err(()),
     }
-    results
+}
+
+/// 127.255.255.x is the list operator refusing our resolver (for example
+/// Spamhaus behind a public resolver): the list then checks nothing, so say
+/// so once per process instead of failing open silently.
+fn warn_refused_once(zone: &str, addresses: &[IpAddr]) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let refused = addresses
+        .iter()
+        .any(|address| matches!(address, IpAddr::V4(v4) if v4.octets()[..3] == [127, 255, 255]));
+    if refused && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "rmail: DNSBL {zone} refused our resolver (127.255.255.x); set OUTBOUND_DNS_SERVER to a resolver the list accepts"
+        );
+    }
 }
 
 /// `rmail healthcheck dnsbl`. Requires DNSBL_CHECK_IP and DNSBL_ZONES.
@@ -324,7 +367,7 @@ pub async fn healthcheck_dnsbl() -> Result<(), String> {
     if zones.is_empty() {
         return Err("DNSBL_ZONES must contain at least one zone".into());
     }
-    let results = check_dnsbl(address, &zones, Duration::from_secs(5)).await;
+    let results = check_dnsbl(address, &zones, Duration::from_secs(5), None).await;
     let mut failed = false;
     for (zone, result) in results {
         println!("dnsbl {zone}: {:?}", result);
@@ -490,6 +533,61 @@ mod tests {
         assert_eq!(
             evaluate_dnsbl(&["192.0.2.1".parse().unwrap()]),
             DnsblResult::LookupError
+        );
+    }
+
+    /// Answers from a [`crate::dns::MemoryResolver`]; `slow.test` never answers.
+    struct Stalling(crate::dns::MemoryResolver);
+
+    impl crate::dns::DnsResolver for Stalling {
+        fn query<'a>(
+            &'a self,
+            name: &'a str,
+            record_type: crate::dns::RecordType,
+        ) -> crate::dns::DnsFuture<'a, crate::dns::Answer> {
+            if name.ends_with("slow.test") {
+                return Box::pin(std::future::pending());
+            }
+            self.0.query(name, record_type)
+        }
+    }
+
+    #[tokio::test]
+    async fn dnsbl_zones_resolve_concurrently_through_the_configured_resolver() {
+        use crate::dns::{Record, RecordType};
+        let mut memory = crate::dns::MemoryResolver::new();
+        let a = |ip: &str| vec![Record::A(ip.parse().unwrap())];
+        memory
+            .insert("2.0.0.127.listed.test", RecordType::A, a("127.0.0.2"))
+            .unwrap();
+        memory
+            .insert(
+                "2.0.0.127.refused.test",
+                RecordType::A,
+                a("127.255.255.254"),
+            )
+            .unwrap();
+        let zones: Vec<String> = ["listed.test", "clean.test", "slow.test", "refused.test"]
+            .map(str::to_owned)
+            .into();
+        let started = std::time::Instant::now();
+        let results = check_dnsbl(
+            "127.0.0.2".parse().unwrap(),
+            &zones,
+            Duration::from_millis(300),
+            Some(&Stalling(memory)),
+        )
+        .await;
+        // One deadline for all zones; the stalled zone keeps the others' answers.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            results,
+            vec![
+                ("listed.test".to_owned(), DnsblResult::Listed),
+                ("clean.test".to_owned(), DnsblResult::NotListed),
+                ("slow.test".to_owned(), DnsblResult::LookupError),
+                ("refused.test".to_owned(), DnsblResult::LookupError),
+            ]
         );
     }
 
