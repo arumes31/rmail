@@ -107,10 +107,7 @@ impl ActiveSync {
     }
 
     pub fn router(self: Arc<Self>) -> Router {
-        Router::new()
-            .route(PATH, any(endpoint))
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST))
-            .with_state(self)
+        Router::new().route(PATH, any(endpoint)).with_state(self)
     }
 
     pub fn admin_router(
@@ -282,13 +279,17 @@ async fn endpoint(
     uri: axum::http::Uri,
     headers: HeaderMap,
     client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let client = client.map(|axum::extract::Extension(addr)| addr.0);
     let Some((address, grant)) =
         crate::dav_server::basic_sign_in(&state.auth, &state.throttle, &headers, client).await
     else {
         return unauthorized();
+    };
+    // Read the body only after sign-in: anonymous peers never get it buffered.
+    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     if method == Method::OPTIONS {
         return with_eas_headers(StatusCode::OK.into_response());
@@ -2858,6 +2859,35 @@ mod tests {
             size: raw.len() as u64,
             source: None,
         }
+    }
+
+    #[tokio::test]
+    async fn anonymous_request_is_refused_before_the_body_is_read() {
+        use tower::ServiceExt;
+        let root = tempfile::tempdir().unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let router = Arc::new(ActiveSync::new(
+            root.path().join("mail"),
+            root.path().join("activesync"),
+            SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+            crate::submit::default_throttle(),
+            stop,
+        ))
+        .router();
+        // A body that never arrives: reading it would hang the request.
+        let body = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<Bytes, std::io::Error>,
+        >());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("{PATH}?Cmd=Sync&User=a&DeviceId=d&DeviceType=t"))
+            .body(body)
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), router.oneshot(request))
+            .await
+            .expect("refused without reading the body")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     async fn decoded(response: Response) -> Element {

@@ -92,6 +92,10 @@ impl PimState {
                 axum::routing::put(complete_task).delete(delete_task),
             )
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+            .route_layer(axum::middleware::from_fn_with_state(
+                self.users.clone(),
+                crate::user_quarantine::require_session,
+            ))
             .with_state(self)
     }
 
