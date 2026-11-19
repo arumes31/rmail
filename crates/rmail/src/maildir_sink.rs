@@ -96,8 +96,8 @@ pub struct MaildirSink {
     srs: Option<crate::mx::SrsRewriter>,
     /// CalDAV data root: attendee answers (iTIP REPLY) update the events.
     dav_root: Option<PathBuf>,
-    /// authserv-id of the MX's own `Authentication-Results` when rspamd
-    /// checks DMARC: a REPLY from outside must carry `dmarc=pass` there.
+    /// authserv-id of the MX's own `Authentication-Results`: a REPLY from
+    /// outside must carry `dmarc=pass` there.
     reply_authserv: Option<String>,
     /// Addresses a mailbox may send as count as its identities for iTIP.
     directory: Option<Arc<dyn crate::mx::RecipientDirectory>>,
@@ -427,8 +427,8 @@ impl MaildirSink {
             && self.mail_root.join(&domain).is_dir()
     }
 
-    /// Require DMARC (our `Authentication-Results: <id>`) for REPLY mail
-    /// from outside; None trusts the From alone (no rspamd).
+    /// The MX's authserv-id: REPLY mail needs DMARC passed under it, or a
+    /// hosted From without our results (submission); None trusts no REPLY.
     pub fn with_reply_authserv(mut self, authserv_id: Option<String>) -> Self {
         self.reply_authserv = authserv_id;
         self
@@ -1404,10 +1404,12 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALEND
         .unwrap();
         let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
             .unwrap()
-            .with_dav_root(Some(dav));
+            .with_dav_root(Some(dav))
+            .with_reply_authserv(Some("mx.example.test".into()));
         let reply = |partstat: &str| {
             format!(
-                "From: eve@else.test\r\nContent-Type: text/calendar; method=REPLY\r\n\r\n\
+                "Authentication-Results: mx.example.test; dmarc=pass\r\n\
+From: eve@else.test\r\nContent-Type: text/calendar; method=REPLY\r\n\r\n\
 BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:m1\r\n\
 ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             )

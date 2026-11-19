@@ -364,10 +364,10 @@ impl ContentFilter {
         Ok(filter)
     }
 
-    /// The authserv-id under which this filter writes rspamd's DMARC result,
-    /// when it does (rspamd configured and `MAIL_HOSTNAME` valid).
-    pub fn dmarc_authserv_id(&self) -> Option<String> {
-        (self.rspamd.is_some() && !self.authserv_id.is_empty()).then(|| self.authserv_id.clone())
+    /// The authserv-id this filter stamps on every accepted message
+    /// (`MAIL_HOSTNAME`, when valid); DMARC results only with rspamd.
+    pub fn authserv_id(&self) -> Option<String> {
+        (!self.authserv_id.is_empty()).then(|| self.authserv_id.clone())
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1384,7 +1384,7 @@ pub async fn scan_retry_loop(
 /// pipeline is an optional second opinion, rspamd stays the gate.
 /// Drop incoming `Authentication-Results` that carry our authserv-id: only
 /// this server may claim them (RFC 8601 section 5); others' results stay.
-fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8> {
+pub(crate) fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8> {
     if authserv_id.is_empty() {
         return message.to_vec();
     }
@@ -1790,6 +1790,34 @@ mod tests {
             strip_own_authentication_results(message, ""),
             message.to_vec()
         );
+    }
+
+    #[test]
+    fn folded_or_smuggled_authentication_results_with_our_id_are_dropped() {
+        let ours = |message: &[u8]| {
+            crate::mime::header_fields(crate::mime::split(message).0)
+                .iter()
+                .any(|(name, value)| {
+                    name == "authentication-results"
+                        && value
+                            .split(';')
+                            .next()
+                            .is_some_and(|id| id.trim().eq_ignore_ascii_case("mx.example.com"))
+                })
+        };
+        for forged in [
+            b"Authentication-Results:\r\n\tmx.example.com; dmarc=pass\r\n".as_slice(),
+            b"aUTHENTICATION-rESULTS :  \r\n  MX.Example.Com ;\r\n dmarc=pass\r\n",
+            b"Authentication-Results:\r\nstray line\r\n mx.example.com; dmarc=pass\r\n",
+            b"X-A: b\nAuthentication-Results: mx.example.com; dmarc=pass\r\n",
+            b"X-A: b\n\nAuthentication-Results: mx.example.com; dmarc=pass\r\n",
+        ] {
+            let message = [forged, b"Subject: hi\r\n\r\nbody\r\n"].concat();
+            assert!(ours(&message), "the reader sees the forgery");
+            let cleaned = strip_own_authentication_results(&message, "mx.example.com");
+            assert!(!ours(&cleaned), "{}", String::from_utf8_lossy(forged));
+            assert!(cleaned.ends_with(b"\r\n\r\nbody\r\n"));
+        }
     }
 
     #[test]

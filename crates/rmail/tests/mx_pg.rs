@@ -217,6 +217,7 @@ async fn mx_directory_postgres_contract() {
         scan: None,
         stats: None,
         notices: None,
+        authserv_id: String::new(),
     }
     .sink_factory();
     let transcript = tokio::task::spawn_blocking(move || {
@@ -299,6 +300,7 @@ async fn mx_directory_postgres_contract() {
             hostname: "mx.test".into(),
             admin: Some("admin@example.org".into()),
         }),
+        authserv_id: String::new(),
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -386,6 +388,7 @@ async fn mx_directory_postgres_contract() {
         scan: None,
         stats: None,
         notices: None,
+        authserv_id: String::new(),
     }
     .sink_factory();
     let replies = tokio::task::spawn_blocking(move || {
@@ -452,6 +455,7 @@ async fn mx_directory_postgres_contract() {
         scan: None,
         stats: None,
         notices: None,
+        authserv_id: String::new(),
     }
     .sink_factory();
     let codes = tokio::task::spawn_blocking(move || {

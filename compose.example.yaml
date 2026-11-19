@@ -177,6 +177,8 @@ services:
     environment:
       DATABASE_URL: "postgresql://rmail_app:${RMAIL_APP_PASSWORD:?}@postgres:5432/rmail"
       MIGRATION_DATABASE_URL: "postgresql://rmail_migrator:${RMAIL_MIGRATOR_PASSWORD:?}@postgres:5432/rmail"
+      # Imported quarantine is stamped with the server's authserv-id.
+      MAIL_HOSTNAME: "${MAIL_HOSTNAME:?}"
     depends_on:
       migrate:
         condition: service_completed_successfully
