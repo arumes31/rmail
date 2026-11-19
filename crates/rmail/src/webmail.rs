@@ -160,6 +160,10 @@ impl WebmailState {
             .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
             // Base64 attachments: 25 MiB of files is about 34 MiB of JSON.
             .layer(axum::extract::DefaultBodyLimit::max(52 * 1024 * 1024))
+            .route_layer(axum::middleware::from_fn_with_state(
+                self.users.clone(),
+                crate::user_quarantine::require_session,
+            ))
             .with_state(self)
     }
 
@@ -2371,6 +2375,27 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             .unwrap()
             .to_vec();
         (status, bytes, headers)
+    }
+
+    #[tokio::test]
+    async fn anonymous_request_is_refused_before_the_body_is_read() {
+        let (_dir, router, _token, _) = setup();
+        // A body that never arrives: reading it would hang the request.
+        let body = Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/user/mail/send")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(5), router.oneshot(request))
+                .await
+                .expect("refused without reading the body")
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     fn json_of(bytes: &[u8]) -> Value {

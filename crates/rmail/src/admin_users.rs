@@ -770,13 +770,21 @@ impl ApiTokens {
     }
 
     pub async fn reload(&self) {
-        if let Ok(rows) = sqlx::query_as::<_, (String, i64)>(
+        let rows = match sqlx::query_as::<_, (String, i64)>(
             "SELECT token_hash, expires_unix FROM rmail.admin_api_tokens_valid()",
         )
         .fetch_all(&self.pool)
         .await
-            && let Ok(mut set) = self.hashes.write()
         {
+            Ok(rows) => rows,
+            Err(_) => {
+                eprintln!(
+                    "rmail: WARNING: admin API token reload failed; keeping the previous set"
+                );
+                return;
+            }
+        };
+        if let Ok(mut set) = self.hashes.write() {
             *set = rows.into_iter().collect();
         }
     }

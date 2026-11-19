@@ -163,7 +163,9 @@ nothing. A **domain admin** manages only the mailboxes, aliases, mailbox quotas,
 quarantine and message trace of its domains; every other admin route (settings,
 admins, API tokens, DKIM, queue, new domains, ...) refuses it. The admin center
 can set roles too; changing a role or domain list ends that account's open
-sessions.
+sessions, and an account that is no longer a full admin loses the use of its
+API tokens (legacy tokens without an owner, created before tokens had owners,
+are not tied to any role; delete them under API tokens if unused).
 
 ### Passkeys
 
@@ -351,7 +353,12 @@ dependency/            Dependency inventory and CVE audit
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
   left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
-  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`).
+  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). Encryption is
+  opt-in: without the key file, admin TOTP seeds and relay passwords are stored
+  (and backed up) as plaintext and rmail logs a warning at startup. Create one
+  with `openssl rand -base64 32`, mount it as in `compose.example.yaml` and keep
+  a copy apart from the database backups; existing plaintext values keep working
+  and are sealed the next time they are saved.
 
 ## Development workflow
 

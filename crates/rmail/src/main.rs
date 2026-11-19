@@ -466,7 +466,12 @@ async fn serve() -> Result<(), String> {
         );
         services.spawn(trace_writer.run(stop.subscribe()));
         // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
-        rmail::secret_box::configured().map_err(|_| "RMAIL_SECRET_KEY_FILE is unusable")?;
+        if !rmail::secret_box::configured().map_err(|_| "RMAIL_SECRET_KEY_FILE is unusable")? {
+            eprintln!(
+                "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
+                 passwords are stored in the database (and its backups) as plaintext"
+            );
+        }
         services.spawn(rmail::mailbox_admin::purge_deleted_mail_loop(
             layout.mail.clone(),
             stop.subscribe(),

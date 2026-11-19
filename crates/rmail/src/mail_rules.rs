@@ -210,11 +210,23 @@ pub struct MessageFacts<'a> {
     pub message: &'a [u8],
 }
 
-/// File names from `filename=` / `name=` parameters anywhere in the message
-/// (MIME part headers included); good enough for extension matching.
+/// Attachment file names, lowercase: the decoded names (RFC 2231 / 2047) of
+/// every part in the webmail and the (deeper) IMAP view, bounded by their
+/// part budgets, plus up to 200 raw `filename=` / `name=` values found
+/// anywhere in the message (RFC 2231 `name*=` forms come from the decoded
+/// names only).
 fn attachment_names(message: &[u8]) -> Vec<String> {
+    let mut names: Vec<String> = crate::mime::parts(message)
+        .into_iter()
+        .filter_map(|part| part.filename.map(|name| name.to_lowercase()))
+        .collect();
+    crate::mime::deep_leaves(message, &mut |headers, _, _| {
+        if let Some(name) = crate::mime::filename(headers) {
+            names.push(name.to_lowercase());
+        }
+    });
+    let raw_limit = names.len() + 200;
     let text = String::from_utf8_lossy(message).to_ascii_lowercase();
-    let mut names = Vec::new();
     for key in ["filename=", "name="] {
         let mut rest = text.as_str();
         while let Some(at) = rest.find(key) {
@@ -227,7 +239,7 @@ fn attachment_names(message: &[u8]) -> Vec<String> {
                     .take_while(|c| !c.is_whitespace() && *c != ';')
                     .collect()
             };
-            if !value.is_empty() && names.len() < 200 {
+            if !value.is_empty() && names.len() < raw_limit {
                 names.push(value);
             }
             rest = after;
@@ -262,29 +274,53 @@ fn header_values<'a>(
         .map(|(_, v)| v.as_str())
 }
 
-fn condition_matches(
-    condition: &Condition,
-    facts: &MessageFacts<'_>,
-    fields: &[(String, String)],
-) -> bool {
+/// Views of one message the conditions share, each derived at most once per
+/// message however many rules and conditions read it.
+struct View<'a> {
+    facts: &'a MessageFacts<'a>,
+    fields: std::cell::OnceCell<Vec<(String, String)>>,
+    from: std::cell::OnceCell<Option<String>>,
+    names: std::cell::OnceCell<Vec<String>>,
+}
+
+impl View<'_> {
+    /// Header fields with lowercase values.
+    fn fields(&self) -> &[(String, String)] {
+        self.fields.get_or_init(|| {
+            crate::mime::header_fields(crate::mime::split(self.facts.message).0)
+                .into_iter()
+                .map(|(name, value)| (name, value.to_lowercase()))
+                .collect()
+        })
+    }
+}
+
+fn condition_matches(condition: &Condition, view: &View<'_>) -> bool {
+    let facts = view.facts;
     match condition {
-        Condition::Sender { value } => facts
-            .sender
-            .into_iter()
-            .map(str::to_owned)
-            .chain(crate::dkim::from_address(facts.message))
-            .any(|s| address_matches(value, &s)),
+        Condition::Sender { value } => {
+            let from = view
+                .from
+                .get_or_init(|| crate::dkim::from_address(facts.message));
+            facts
+                .sender
+                .into_iter()
+                .chain(from.as_deref())
+                .any(|s| address_matches(value, s))
+        }
         Condition::Recipient { value } => {
             facts.recipients.iter().any(|r| address_matches(value, r))
         }
-        Condition::SubjectContains { value } => header_values(fields, "subject")
-            .any(|s| s.to_lowercase().contains(&value.to_lowercase())),
+        Condition::SubjectContains { value } => {
+            let value = value.to_lowercase();
+            header_values(view.fields(), "subject").any(|s| s.contains(&value))
+        }
         Condition::HeaderContains { name, value } => {
-            header_values(fields, &name.to_ascii_lowercase())
-                .any(|v| v.to_lowercase().contains(&value.to_lowercase()))
+            let value = value.to_lowercase();
+            header_values(view.fields(), &name.to_ascii_lowercase()).any(|v| v.contains(&value))
         }
         Condition::AttachmentExtension { extensions } => {
-            let names = attachment_names(facts.message);
+            let names = view.names.get_or_init(|| attachment_names(facts.message));
             extensions.iter().any(|ext| {
                 let ext = format!(".{}", ext.trim_start_matches('.').to_ascii_lowercase());
                 names.iter().any(|n| n.ends_with(&ext))
@@ -296,14 +332,15 @@ fn condition_matches(
 
 /// Apply rules (already filtered by direction and sorted) to one message.
 pub fn evaluate(rules: &[Rule], facts: &MessageFacts<'_>) -> Outcome {
-    let fields = crate::mime::header_fields(crate::mime::split(facts.message).0);
+    let view = View {
+        facts,
+        fields: Default::default(),
+        from: Default::default(),
+        names: Default::default(),
+    };
     let mut outcome = Outcome::default();
     for rule in rules.iter().filter(|r| r.enabled) {
-        if !rule
-            .conditions
-            .iter()
-            .all(|c| condition_matches(c, facts, &fields))
-        {
+        if !rule.conditions.iter().all(|c| condition_matches(c, &view)) {
             continue;
         }
         outcome.matched.push(rule.name.clone());
@@ -643,5 +680,37 @@ mod tests {
             let rule: Rule = serde_json::from_str(bad).unwrap();
             assert!(rule.validate().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn encoded_names_and_the_displayed_from_are_matched() {
+        let rules = vec![
+            rule(
+                r#"{"name":"exe","conditions":[{"type":"attachment_extension","extensions":["exe"]}],"actions":[{"type":"junk"}]}"#,
+            ),
+            rule(
+                r#"{"name":"blocked","conditions":[{"type":"sender","value":"@blocked.example"}],"actions":[{"type":"reject","message":"no"}]}"#,
+            ),
+        ];
+        let recipients = vec!["boss@example.test".to_owned()];
+        let facts = |message: &'static [u8]| MessageFacts {
+            sender: Some("a@x.example"),
+            recipients: &recipients,
+            message,
+        };
+        for message in [
+            &b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename*=UTF-8''x%2Eexe\r\n\r\nMZ\r\n--b--\r\n"[..],
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"=?UTF-8?B?eC5leGU=?=\"\r\n\r\nMZ\r\n--b--\r\n",
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"safe.txt\"; filename*=UTF-8''evil.exe\r\n\r\nMZ\r\n--b--\r\n",
+            // Inside a forwarded message, which IMAP clients open.
+            b"Content-Type: message/rfc822\r\n\r\nContent-Type: application/octet-stream; name*=''x%2eexe\r\n\r\nMZ\r\n",
+        ] {
+            let outcome = evaluate(&rules, &facts(message));
+            assert!(outcome.junk, "{}", String::from_utf8_lossy(message));
+        }
+        // Two From headers: the first one is displayed, so it is the one checked.
+        let two_from: &[u8] =
+            b"From: x@blocked.example\r\nFrom: ok@fine.example\r\nSubject: s\r\n\r\nbody\r\n";
+        assert!(evaluate(&rules, &facts(two_from)).reject.is_some());
     }
 }
