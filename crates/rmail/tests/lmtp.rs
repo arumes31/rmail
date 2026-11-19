@@ -565,3 +565,31 @@ fn delivery_outcomes_are_recorded_in_service_stats() {
     assert_eq!(stats.get(Service::Lmtp, Counter::Deferred), 1);
     assert_eq!(stats.get(Service::Lmtp, Counter::Rejected), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn mail_is_refused_while_the_data_volume_is_below_its_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_for = |reserve: u64| {
+        Session::new(
+            Config {
+                storage_reserve: Some((dir.path().to_path_buf(), reserve)),
+                ..Config::new("mx.test")
+            },
+            sink(&["alice@example.com"]),
+        )
+        .unwrap()
+    };
+    let mut full = session_for(u64::MAX);
+    feed(&mut full, "LHLO client.test\r\n");
+    assert_eq!(
+        feed(&mut full, "MAIL FROM:<sender@example.org>\r\n"),
+        "452 4.3.1 Insufficient system storage\r\n"
+    );
+    let mut roomy = session_for(0);
+    feed(&mut roomy, "LHLO client.test\r\n");
+    assert_eq!(
+        feed(&mut roomy, "MAIL FROM:<sender@example.org>\r\n"),
+        "250 2.1.0 Ok\r\n"
+    );
+}

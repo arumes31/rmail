@@ -359,7 +359,12 @@ fn check_from(
         return Err(Failure::new(550, "5.7.1", "Multiple From addresses"));
     }
     let Some(from) = crate::dkim::from_address(message) else {
-        return Err(Failure::new(550, "5.7.1", "Missing From header"));
+        let text = if crate::dkim::from_count(message) == 0 {
+            "Missing From header"
+        } else {
+            "Invalid From header"
+        };
+        return Err(Failure::new(550, "5.7.1", text));
     };
     let owned = from.eq_ignore_ascii_case(account)
         || owns(&from).map_err(|()| Failure::temporary("4.3.0", "Sender lookup unavailable"))?;
@@ -1138,6 +1143,15 @@ mod tests {
             status(check_from(
                 "alice@example.test",
                 true,
+                b"From: Alice alice@example.test\r\n\r\nx",
+                alias
+            )),
+            "Invalid From header"
+        );
+        assert_eq!(
+            status(check_from(
+                "alice@example.test",
+                true,
                 b"From: alice@example.test\r\nFrom: ceo@bank.example\r\n\r\nx",
                 alias
             )),
@@ -1172,6 +1186,27 @@ mod tests {
                 "alice@example.test",
                 false,
                 b"From: alice@example.test (Doe, Alice)\r\n\r\nx",
+                alias
+            ),
+            Ok(true)
+        );
+        // An angle-addr inside a display name or comment is text, not the
+        // mailbox: the real addr-spec is foreign, so these are refused.
+        for from in [
+            &b"From: ceo@bank.example (Alice <alice@example.test>)\r\n\r\nx"[..],
+            b"From: \"Alice <alice@example.test>\" <ceo@bank.example>\r\n\r\nx",
+            b"From: ceo@bank.example (\"<alice@example.test>\")\r\n\r\nx",
+        ] {
+            assert_eq!(
+                status(check_from("alice@example.test", false, from, alias)),
+                "From header not owned by the authenticated user"
+            );
+        }
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                false,
+                b"From: alice@example.test (CEO <ceo@bank.example>)\r\n\r\nx",
                 alias
             ),
             Ok(true)
