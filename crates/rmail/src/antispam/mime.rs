@@ -96,9 +96,12 @@ pub fn parts_from_message(message: &[u8], envelope: &Envelope<'_>) -> SnapshotPa
     }
 }
 
-/// Visible text of an HTML part: tags dropped, `<style>`, `<script>`,
-/// `<head>` and comments dropped with their content, common character
-/// references decoded, runs of whitespace collapsed.
+/// Visible text of an HTML part: tags dropped, `<style>` and `<script>`
+/// (raw-text elements: unclosed, they swallow the rest, as in a browser) and
+/// comments dropped with their content, common character references
+/// decoded, runs of whitespace collapsed. `<head>` content is kept: a
+/// browser closes it implicitly at `<body>`, so dropping it could hide the
+/// whole visible message.
 fn strip_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 2);
     let lower = html.to_ascii_lowercase();
@@ -110,10 +113,14 @@ fn strip_tags(html: &str) -> String {
             out.push(' ');
             continue;
         }
-        if let Some(element) = ["<style", "<script", "<head"]
-            .into_iter()
-            .find(|open| rest.starts_with(open))
-        {
+        // The tag name must end here: `<styles>` or `<scripted>` are other tags.
+        if let Some(element) = ["<style", "<script"].into_iter().find(|open| {
+            rest.starts_with(open)
+                && rest[open.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c == '>' || c == '/' || c.is_ascii_whitespace())
+        }) {
             let close = format!("</{}", &element[1..]);
             at = match rest.find(&close) {
                 Some(end) => rest[end..]
@@ -143,7 +150,13 @@ fn decode_entities(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let decoded = rest.get(1..12).and_then(|window| {
+        // Look at most 11 bytes ahead (`&#x10FFFF;`), fewer near the end of
+        // the text, and never into the middle of a character.
+        let mut window_end = rest.len().min(12);
+        while !rest.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
+        let decoded = rest.get(1..window_end).and_then(|window| {
             let end = window.find(';')?;
             let name = &window[..end];
             let character =
@@ -280,6 +293,25 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b1--\r\n";
         let parts = parts_from_message(message, &envelope());
         assert_eq!(parts.body_text.as_deref(), Some("Verify your & account"));
         assert!(!parts.html_only);
+    }
+
+    #[test]
+    fn head_and_header_text_stays_visible_and_short_entities_decode() {
+        // No `</head>`: a browser closes it at `<body>`, the text is shown.
+        assert_eq!(
+            strip_tags("<html><head><title>t</title><body>Verify now</body>"),
+            "t Verify now"
+        );
+        assert_eq!(strip_tags("<header>Pay here</header>"), "Pay here");
+        assert_eq!(
+            strip_tags("<styles>shown</styles><style>p{}</style>x"),
+            "shown x"
+        );
+        assert_eq!(decode_entities("a &amp; b"), "a & b");
+        assert_eq!(decode_entities("x&#58;"), "x:");
+        assert_eq!(decode_entities("&"), "&");
+        assert_eq!(decode_entities("&am\u{e4}"), "&am\u{e4}");
+        assert_eq!(urls_in("http&#58;//a.io"), vec!["http://a.io".to_owned()]);
     }
 
     #[test]

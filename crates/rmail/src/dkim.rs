@@ -351,8 +351,14 @@ fn first_from_value(message: &[u8]) -> Option<String> {
 /// or `:` outside quoted strings, comments and angle brackets, or an
 /// unterminated quote, comment or angle bracket. Such a From could show one
 /// address to the reader while another one is checked or signed.
+///
+/// Text after the angle-addr (`<a@ok.example> b@victim.example`) counts too:
+/// it is no part of one mailbox and a reader may show it. Only submission
+/// refuses on this; inbound checks still match the angle-addr.
 pub(crate) fn from_has_multiple_mailboxes(message: &[u8]) -> bool {
-    first_from_value(message).is_some_and(|value| !single_mailbox(&value))
+    first_from_value(message).is_some_and(|value| {
+        !single_mailbox(&value) || addr_spec_parts(&value).is_some_and(|(_, trailing)| trailing)
+    })
 }
 
 fn single_mailbox(value: &str) -> bool {
@@ -388,6 +394,12 @@ fn single_mailbox(value: &str) -> bool {
 /// token. Brackets inside a display name or comment are text, so
 /// `"A <x@y>" <z@w>` and `z@w (A <x@y>)` both yield `z@w`.
 fn addr_spec(value: &str) -> Option<String> {
+    addr_spec_parts(value).map(|(address, _)| address)
+}
+
+/// [`addr_spec`] and whether non-comment text follows the angle-addr.
+fn addr_spec_parts(value: &str) -> Option<(String, bool)> {
+    let mut trailing = false;
     let (mut quoted, mut escaped, mut comment) = (false, false, 0usize);
     let (mut bare, mut angle, mut in_angle) = (String::new(), None::<String>, false);
     for c in value.chars() {
@@ -430,18 +442,19 @@ fn addr_spec(value: &str) -> Option<String> {
         if keep {
             match angle.as_mut() {
                 Some(inner) if in_angle => inner.push(c),
-                // Text after the angle-addr (`<a@ok.example> b@victim.example`)
-                // is not part of one mailbox, and a reader may show it.
-                Some(_) if !c.is_whitespace() => return None,
+                Some(_) if !c.is_whitespace() => {
+                    trailing = true;
+                    bare.push(c);
+                }
                 _ => bare.push(c),
             }
         }
     }
     if let Some(inner) = angle {
-        return Some(inner);
+        return Some((inner, trailing));
     }
     let bare = bare.trim();
-    (!bare.contains(char::is_whitespace)).then(|| bare.to_owned())
+    (!bare.contains(char::is_whitespace)).then(|| (bare.to_owned(), false))
 }
 
 /// Lower-case address of the (first) `From:` header, if it names exactly one
@@ -471,11 +484,22 @@ mod tests {
             from_address(&from("<alice@ok.example> (comment)  ")).as_deref(),
             Some("alice@ok.example")
         );
+        // Submission refuses text after the angle-addr ...
+        assert!(from_has_multiple_mailboxes(&from(
+            "<alice@ok.example> admin@victim.example"
+        )));
+        assert!(from_has_multiple_mailboxes(&from(
+            "<alice@ok.example> \"x\""
+        )));
+        assert!(!from_has_multiple_mailboxes(&from(
+            "<alice@ok.example> (c)"
+        )));
+        // ... while inbound checks (rules, block lists) still see the
+        // angle-addr, so a block on it cannot be dodged this way.
         assert_eq!(
-            from_address(&from("<alice@ok.example> admin@victim.example")),
-            None
+            from_address(&from("<spam@bad.example> x")).as_deref(),
+            Some("spam@bad.example")
         );
-        assert_eq!(from_address(&from("<alice@ok.example> \"x\"")), None);
         assert!(from_has_multiple_mailboxes(&from(
             "A <a@ok.example> B <b@victim.example>"
         )));

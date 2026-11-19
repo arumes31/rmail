@@ -1628,7 +1628,11 @@ impl LibrarySync {
             if saved.is_ok() {
                 self.synced = active;
             } else {
+                // Keep the stored state as it was too: otherwise the old
+                // active script would be in neither place. Both are retried
+                // after the next command.
                 eprintln!("managesieve: could not store the active script");
+                return;
             }
         }
         let state = session_state(session);

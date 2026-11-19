@@ -844,6 +844,15 @@ fn remove_address_data(cleanup: &Cleanup, address: &str) -> std::io::Result<()> 
                 }
             }
         }
+        // ManageSieve's inactive scripts of this mailbox go too, so a new
+        // mailbox with the same address does not inherit them.
+        let state = sieve_dir
+            .join("managesieve")
+            .join(format!("{}.json", address.to_ascii_lowercase()));
+        match std::fs::remove_file(state) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
         // Delivery uses the shared, cached scripts: drop the deleted one now.
         if crate::sieve_store::SieveLibrary::reload_shared(sieve_dir).is_err() {
             eprintln!(

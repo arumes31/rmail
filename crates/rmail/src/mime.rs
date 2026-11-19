@@ -490,6 +490,32 @@ mod tests {
     }
 
     #[test]
+    fn an_unterminated_last_part_is_kept() {
+        let message = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nfirst\r\n\
+--b\r\nContent-Type: text/html\r\n\r\n<p>last</p>\r\n";
+        let leaves = parts(message);
+        assert_eq!(leaves.len(), 2);
+        assert_eq!(leaves[1].media_type, "text/html");
+        assert_eq!(leaves[1].text(), "<p>last</p>");
+        // A closed multipart still ends at its closing delimiter.
+        let closed = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\n\r\nonly\r\n--b--\r\nepilogue\r\n";
+        assert_eq!(parts(closed).len(), 1);
+    }
+
+    #[test]
+    fn base64_is_decoded_leniently() {
+        assert_eq!(decode(b"aGVsbG8=", "base64"), b"hello");
+        // Missing padding, a stray byte, line breaks: still the text.
+        assert_eq!(decode(b"aGVsbG8", "base64"), b"hello");
+        assert_eq!(decode(b"aGV*sbG8=\r\n", "base64"), b"hello");
+        assert_eq!(decode(b"aGVs\r\nbG8=", "base64"), b"hello");
+        // A dangling sextet (length % 4 == 1) is dropped, not fatal.
+        assert_eq!(decode(b"aGVsbG8gd", "base64"), b"hello ");
+    }
+
+    #[test]
     fn parameters_including_rfc2231() {
         assert_eq!(
             parameter("attachment; filename=\"a b.pdf\"", "filename").as_deref(),

@@ -462,7 +462,7 @@ impl ContentFilter {
                 Ok(outcome) => match outcome.verdict {
                     // A retry can never scan this message: Junk it now
                     // instead of holding it for 24 hours.
-                    crate::antispam::Verdict::Unavailable { reason, .. } if unscannable(reason) => {
+                    crate::antispam::Verdict::Unavailable { .. } if unscannable(&outcome) => {
                         mark_unscanned(&mut verdict);
                     }
                     crate::antispam::Verdict::Unavailable { tier, reason }
@@ -1380,7 +1380,7 @@ async fn scan_retry_one(
     parts.auth_results_trusted = !parts.auth_results.is_empty();
     let outcome = match crate::antispam::evaluate_parts(config, parts).await {
         Ok(outcome) => match outcome.verdict {
-            crate::antispam::Verdict::Unavailable { reason, .. } if unscannable(reason) => {
+            crate::antispam::Verdict::Unavailable { .. } if unscannable(&outcome) => {
                 // This message can never be scanned; the classifier is fine.
                 scan.release_prefixed(&item.id, unscanned.as_bytes())?;
                 return Ok(true);
@@ -1438,10 +1438,19 @@ fn own_auth_results(head: &[u8], authserv_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The classifier cannot scan this one message (its snapshot exceeds the
-/// limits); a retry would fail the same way.
-fn unscannable(reason: crate::antispam::UnavailableReason) -> bool {
-    reason == crate::antispam::UnavailableReason::TooLarge
+/// The classifier cannot scan this one message: its snapshot exceeds the
+/// limits, so a retry would fail the same way. Only the snapshot build
+/// fails without building one (`snapshot_bytes == 0`); an oversized
+/// sidecar answer is also `TooLarge` but means the sidecar misbehaves, so
+/// that mail is held and retried like any other outage.
+fn unscannable(outcome: &crate::antispam::AntispamOutcome) -> bool {
+    matches!(
+        outcome.verdict,
+        crate::antispam::Verdict::Unavailable {
+            reason: crate::antispam::UnavailableReason::TooLarge,
+            ..
+        }
+    ) && outcome.evidence.snapshot_bytes == 0
 }
 
 /// No classifier verdict will ever come: Junk, marked unscanned (rspamd and
