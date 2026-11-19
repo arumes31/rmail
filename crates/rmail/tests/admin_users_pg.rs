@@ -423,8 +423,15 @@ async fn admin_users_postgres_contract() {
                 .unwrap();
         assert_eq!(lookup_row, ("viewer".to_owned(), Vec::new()));
         // API tokens work only while their owner is a full admin (migration 46).
+        // ADMIN is a full admin but was disabled above; owner NULL is a legacy token.
         let (full_hash, demoted_hash) = ("a".repeat(64), "b".repeat(64));
-        for (hash, owner_name) in [(&full_hash, "mbox"), (&demoted_hash, "dom-admin")] {
+        let (disabled_hash, legacy_hash) = ("c".repeat(64), "d".repeat(64));
+        for (hash, owner_name) in [
+            (&full_hash, Some("mbox")),
+            (&demoted_hash, Some("dom-admin")),
+            (&disabled_hash, Some(ADMIN)),
+            (&legacy_hash, None),
+        ] {
             sqlx::query(
                 "INSERT INTO rmail.admin_api_tokens(name,token_hash,owner) VALUES('role test',$1,$2)",
             )
@@ -446,6 +453,14 @@ async fn admin_users_postgres_contract() {
         assert!(
             !valid.contains(&demoted_hash),
             "a demoted owner's token is suspended"
+        );
+        assert!(
+            !valid.contains(&disabled_hash),
+            "a disabled owner's token is suspended"
+        );
+        assert!(
+            valid.contains(&legacy_hash),
+            "an ownerless legacy token is not tied to a role"
         );
         sqlx::query("DELETE FROM rmail.admin_api_tokens WHERE name='role test'")
             .execute(&mut app_conn)

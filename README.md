@@ -161,7 +161,8 @@ quarantine and message trace of its domains; every other admin route (settings,
 admins, API tokens, DKIM, queue, new domains, ...) refuses it. The admin center
 can set roles too; changing a role or domain list ends that account's open
 sessions, and an account that is no longer a full admin loses the use of its
-API tokens.
+API tokens (legacy tokens without an owner, created before tokens had owners,
+are not tied to any role; delete them under API tokens if unused).
 
 ### Passkeys
 

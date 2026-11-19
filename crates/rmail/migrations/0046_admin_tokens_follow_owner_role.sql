@@ -1,6 +1,8 @@
 -- An API token acts as a full admin, so it only works while its owner is
 -- still an enabled full admin: demoting the owner to viewer or domain admin
 -- suspends its tokens at the next accept-set reload (promotion restores them).
+-- Legacy ownerless tokens (owner NULL, from before migration 37) are not tied
+-- to any account or role and stay valid until they expire or are deleted.
 -- Same signature, guards and grants as migration 37.
 CREATE OR REPLACE FUNCTION rmail.admin_api_tokens_valid()
 RETURNS TABLE(token_hash text, expires_unix bigint)
