@@ -212,6 +212,144 @@ impl UsageCache {
     }
 }
 
+/// Refusal of a write of `bytes` that would exceed the user's or domain's
+/// quota, judged on the cached usage totals delivery also uses.
+fn quota_failure(
+    user_limit: Option<u64>,
+    domain_limit: Option<(&str, u64)>,
+    domain_usage: Option<&dyn DomainUsageView>,
+    usage_root: &Path,
+    usage_limits: UsageLimits,
+    bytes: u64,
+) -> Option<Failure> {
+    if let Some(limit) = user_limit {
+        let used = match USAGE_CACHE.usage(usage_root, usage_limits, Instant::now()) {
+            Ok(summary) if summary.truncated => {
+                return Some(Failure::temporary(
+                    "4.2.0",
+                    "Mailbox usage is temporarily unavailable",
+                ));
+            }
+            Ok(summary) => summary.bytes,
+            Err(_) if !usage_root.exists() => 0,
+            Err(_) => {
+                return Some(Failure::temporary(
+                    "4.2.0",
+                    "Mailbox is temporarily unavailable",
+                ));
+            }
+        };
+        if used.saturating_add(bytes) > limit {
+            return Some(Failure::new(452, "4.2.2", "Mailbox full"));
+        }
+    }
+    if let Some((domain, limit)) = domain_limit {
+        let Some(view) = domain_usage else {
+            return Some(Failure::temporary("4.2.0", "Domain usage is unavailable"));
+        };
+        let Ok(used) = view.used_bytes(domain) else {
+            return Some(Failure::temporary(
+                "4.2.0",
+                "Domain usage is temporarily unavailable",
+            ));
+        };
+        if used.saturating_add(bytes) > limit {
+            return Some(Failure::new(452, "4.2.2", "Domain full"));
+        }
+    }
+    None
+}
+
+/// Add written bytes to the cached mailbox and domain totals.
+fn charge_usage(mail_root: &Path, domain: Option<&str>, usage_root: &Path, bytes: u64) {
+    USAGE_CACHE.charge(usage_root, bytes);
+    if let Some(domain) = domain {
+        USAGE_CACHE.charge(&mail_root.join(domain), bytes);
+    }
+}
+
+type QuotaConfigs = HashMap<PathBuf, Arc<crate::quota_report::QuotaConfig>>;
+
+/// Operator quotas per mail root for writes outside delivery (IMAP
+/// APPEND/COPY, webmail and submission Sent/Drafts copies).
+static STORE_QUOTAS: LazyLock<Mutex<QuotaConfigs>> = LazyLock::new(Mutex::default);
+
+/// Apply `config` (the one local delivery loads) to user writes below `mail_root`.
+pub fn install_store_quota(mail_root: &Path, config: Arc<crate::quota_report::QuotaConfig>) {
+    STORE_QUOTAS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(mail_root.to_path_buf(), config);
+}
+
+/// Admit a user write into `maildir_root` (the Maildir of `address`) under
+/// the same quotas and usage totals as delivery. `bytes` is only computed
+/// when a limit applies. Call [`charge_store_quota`] once the write succeeded.
+pub fn check_store_quota(
+    mail_root: &Path,
+    address: &str,
+    maildir_root: &Path,
+    bytes: impl FnOnce() -> Result<u64, crate::imap::MailboxError>,
+) -> Result<(), crate::imap::MailboxError> {
+    let config = STORE_QUOTAS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(mail_root)
+        .cloned();
+    let Some(config) = config else {
+        return Ok(());
+    };
+    let domain = store_domain(address).ok_or(crate::imap::MailboxError::Unavailable)?;
+    let user_limit = config
+        .users
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(address))
+        .map(|(_, limit)| *limit);
+    let domain_limit = config
+        .domains
+        .iter()
+        .find(|(known, _)| known.trim_end_matches('.').eq_ignore_ascii_case(&domain))
+        .map(|(_, limit)| (domain.as_str(), *limit));
+    if user_limit.is_none() && domain_limit.is_none() {
+        return Ok(());
+    }
+    let usage_limits = UsageLimits {
+        max_entries: DELIVERY_SCAN_ENTRIES,
+        ..UsageLimits::default()
+    };
+    let view = MaildirDomainUsage {
+        mail_root: mail_root.to_path_buf(),
+        limits: usage_limits,
+    };
+    match quota_failure(
+        user_limit,
+        domain_limit,
+        Some(&view),
+        maildir_root,
+        usage_limits,
+        bytes()?,
+    ) {
+        Some(failure) if failure.code == 452 => Err(crate::imap::MailboxError::OverQuota),
+        Some(_) => Err(crate::imap::MailboxError::Unavailable),
+        None => Ok(()),
+    }
+}
+
+/// Add a successful user write to the cached usage totals.
+pub fn charge_store_quota(mail_root: &Path, address: &str, maildir_root: &Path, bytes: u64) {
+    charge_usage(
+        mail_root,
+        store_domain(address).as_deref(),
+        maildir_root,
+        bytes,
+    );
+}
+
+fn store_domain(address: &str) -> Option<String> {
+    let (_, domain) = address.rsplit_once('@')?;
+    Some(domain.trim().trim_end_matches('.').to_ascii_lowercase())
+}
+
 impl MaildirSink {
     pub fn new(
         mail_root: impl Into<PathBuf>,
@@ -966,50 +1104,20 @@ impl MaildirSink {
             return DeliveryResult::Failed(Failure::permanent("5.2.3", "Message too large"));
         }
         let usage_root = usage_root.unwrap_or(maildir_path);
-        if let Some(limit) = self.quota(address) {
-            let used = match USAGE_CACHE.usage(usage_root, self.usage_limits, Instant::now()) {
-                Ok(summary) if summary.truncated => {
-                    return DeliveryResult::Failed(Failure::temporary(
-                        "4.2.0",
-                        "Mailbox usage is temporarily unavailable",
-                    ));
-                }
-                Ok(summary) => summary.bytes,
-                Err(_) if !usage_root.exists() => 0,
-                Err(_) => {
-                    return DeliveryResult::Failed(Failure::temporary(
-                        "4.2.0",
-                        "Mailbox is temporarily unavailable",
-                    ));
-                }
-            };
-            if used.saturating_add(message.len() as u64) > limit {
-                return DeliveryResult::Failed(Failure::new(452, "4.2.2", "Mailbox full"));
-            }
-        }
-        if let Some((_, domain)) = address.rsplit_once('@')
-            && let Some(limit) = self.domain_quota(domain)
-        {
-            let used = match self.domain_usage.as_ref() {
-                Some(view) => match view.used_bytes(domain) {
-                    Ok(used) => used,
-                    Err(_) => {
-                        return DeliveryResult::Failed(Failure::temporary(
-                            "4.2.0",
-                            "Domain usage is temporarily unavailable",
-                        ));
-                    }
-                },
-                None => {
-                    return DeliveryResult::Failed(Failure::temporary(
-                        "4.2.0",
-                        "Domain usage is unavailable",
-                    ));
-                }
-            };
-            if used.saturating_add(message.len() as u64) > limit {
-                return DeliveryResult::Failed(Failure::new(452, "4.2.2", "Domain full"));
-            }
+        let domain_limit = address
+            .rsplit_once('@')
+            .and_then(|(_, domain)| Some((domain, self.domain_quota(domain)?)));
+        if let Some(failure) = quota_failure(
+            self.quota(address),
+            domain_limit,
+            self.domain_usage
+                .as_deref()
+                .map(|view| view as &dyn DomainUsageView),
+            usage_root,
+            self.usage_limits,
+            message.len() as u64,
+        ) {
+            return DeliveryResult::Failed(failure);
         }
         let maildir = if maildir_path.is_dir() {
             Maildir::open(maildir_path).or_else(|_| Maildir::create(maildir_path))
@@ -1024,11 +1132,8 @@ impl MaildirSink {
         };
         match maildir.deliver(message, self.limits) {
             Ok(_) => {
-                let bytes = message.len() as u64;
-                USAGE_CACHE.charge(usage_root, bytes);
-                if let Some((_, domain)) = address.rsplit_once('@') {
-                    USAGE_CACHE.charge(&self.mail_root.join(domain), bytes);
-                }
+                let domain = address.rsplit_once('@').map(|(_, domain)| domain);
+                charge_usage(&self.mail_root, domain, usage_root, message.len() as u64);
                 DeliveryResult::Delivered
             }
             Err(MaildirError::TooLarge) => {
@@ -1042,6 +1147,11 @@ impl MaildirSink {
                 "Mailbox is temporarily unavailable",
             )),
         }
+    }
+
+    /// Whether the configured alias store expands `address`.
+    pub fn is_alias(&self, address: &str) -> bool {
+        matches!(self.alias_plan(address), Some(Ok(_)))
     }
 
     fn alias_plan(&self, address: &str) -> Option<Result<DeliveryPlan, PlanError>> {

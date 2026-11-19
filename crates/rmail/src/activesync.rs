@@ -1195,19 +1195,11 @@ impl Session {
             return status_reply("103");
         }
         let sender = self.address.clone();
-        let sent_root = crate::user_mailbox::user_maildir_path(
-            &self.state.mail_root,
-            &AuthenticatedUser {
-                username: sender.split('@').next().unwrap_or("").to_owned(),
-                domain: sender.split_once('@').map(|(_, d)| d.to_owned()),
-            },
-        )
-        .ok();
+        let mail_root = self.state.mail_root.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             services.submit_as(runtime, grant, &sender, &recipients, &message)?;
             if save
-                && let Some(root) = sent_root
-                && crate::webmail::file_copy(&root, "Sent", &message, &['S']).is_err()
+                && crate::webmail::file_copy(&mail_root, &sender, "Sent", &message, &['S']).is_err()
             {
                 eprintln!("activesync: could not file the Sent copy");
             }

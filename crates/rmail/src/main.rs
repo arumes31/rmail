@@ -118,6 +118,13 @@ async fn serve() -> Result<(), String> {
         )
         .map_err(|_| "cannot apply the Dovecot high-performance configuration".to_string())?;
     }
+    // User writes (IMAP APPEND/COPY, Sent/Drafts copies) obey the delivery quotas.
+    if let Some(dir) = std::env::var_os("QUOTA_STORE_DIR") {
+        let config = rmail::quota_store::QuotaStore::open(std::path::PathBuf::from(dir))
+            .and_then(|store| store.load_config())
+            .map_err(|_| "the quota configuration is invalid".to_string())?;
+        rmail::maildir_sink::install_store_quota(&layout.mail, std::sync::Arc::new(config));
+    }
     let http_settings = rmail::HttpSettings {
         version: format!("rmail {} {}", env!("CARGO_PKG_VERSION"), config.mode),
         hostname: config.mail_hostname.clone(),

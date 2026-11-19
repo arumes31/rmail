@@ -188,8 +188,9 @@ impl PgDirectory {
     }
 }
 
-impl RecipientDirectory for PgDirectory {
-    fn route(&self, address: &str) -> Result<Route, LookupError> {
+impl PgDirectory {
+    /// `hops`: how many domain aliases onto local domains are followed.
+    fn route_hop(&self, address: &str, hops: u8) -> Result<Route, LookupError> {
         let Some((_, domain)) = address.rsplit_once('@') else {
             return Ok(Route::Rejected(Failure::permanent(
                 "5.1.3",
@@ -225,7 +226,25 @@ impl RecipientDirectory for PgDirectory {
             discard: row.get::<Option<bool>, _>("discard").unwrap_or(false),
             internal_only: row.get::<Option<bool>, _>("internal_only").unwrap_or(false),
         });
+        // A domain alias onto another domain hosted here: refuse unknown
+        // local parts at RCPT instead of accepting and bouncing them later.
+        if hops > 0
+            && user.is_none()
+            && let Some(row) = domain.as_ref().filter(|row| !row.disabled)
+            && let Some(forward) = row.forward_domain.as_deref().filter(|d| !d.is_empty())
+            && self.domain(forward)?.is_some()
+        {
+            let local = address.rsplit_once('@').map_or(address, |(local, _)| local);
+            let target = format!("{local}@{forward}").to_ascii_lowercase();
+            return self.route_hop(&target, hops - 1);
+        }
         Ok(route_from(address, domain.as_ref(), user.as_ref()))
+    }
+}
+
+impl RecipientDirectory for PgDirectory {
+    fn route(&self, address: &str) -> Result<Route, LookupError> {
+        self.route_hop(address, 1)
     }
 
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {

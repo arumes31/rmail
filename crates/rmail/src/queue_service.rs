@@ -125,7 +125,7 @@ impl LocalRoute {
                 Err(_) => results.push(deferred("4.3.0 recipient directory unavailable")),
                 Ok(true) => match sink.as_mut() {
                     None => results.push(deferred("4.3.0 local delivery unavailable")),
-                    Some(sink) => results.push(match sink.deliver(address, &job.payload) {
+                    Some(sink) => results.push(match self.deliver_existing(sink, address, job) {
                         DeliveryResult::Delivered => RecipientResult {
                             index,
                             outcome: RecipientOutcome::Delivered,
@@ -145,6 +145,31 @@ impl LocalRoute {
             }
         }
         (results, remote)
+    }
+
+    /// Deliver unless the mailbox was deleted after the job was accepted:
+    /// bounce instead of recreating its Maildir for a later same-address account.
+    fn deliver_existing(
+        &self,
+        sink: &mut crate::maildir_sink::MaildirSink,
+        address: &str,
+        job: &QueueJob,
+    ) -> DeliveryResult {
+        if !sink.is_alias(address) {
+            match self.directory.route(address) {
+                Ok(crate::mx::Route::Rejected(failure)) if failure.status == "5.1.1" => {
+                    return DeliveryResult::Failed(failure);
+                }
+                Err(_) => {
+                    return DeliveryResult::Failed(crate::lmtp::Failure::temporary(
+                        "4.3.0",
+                        "Recipient directory unavailable",
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        sink.deliver(address, &job.payload)
     }
 }
 
@@ -775,8 +800,14 @@ mod tests {
 
     struct LocalDomain;
     impl RecipientDirectory for LocalDomain {
-        fn route(&self, _address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
-            Err(crate::mx::LookupError)
+        fn route(&self, address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
+            Ok(match address {
+                "gone@local.test" => crate::mx::Route::Rejected(crate::lmtp::Failure::permanent(
+                    "5.1.1",
+                    "No such user here",
+                )),
+                _ => crate::mx::Route::Deliver(vec![address.to_owned()]),
+            })
         }
         fn is_local_domain(&self, domain: &str) -> Result<bool, crate::mx::LookupError> {
             Ok(domain == "local.test")
@@ -849,12 +880,24 @@ body
         remote.recipients.truncate(2);
         remote.recipients[0].outcome = RecipientOutcome::Pending;
         spool.publish(&remote).unwrap();
-        let service = QueueService::local_only(spool, config(), local).unwrap();
+        let service = QueueService::local_only(spool, config(), local.clone()).unwrap();
         let summary = service.run_once(0).await.unwrap();
         assert_eq!((summary.delivered, summary.deferred), (0, 1));
         let saved = service.spool().load("job-remote").unwrap();
         assert_eq!(saved.recipients[0].outcome, RecipientOutcome::Delivered);
         assert_eq!(saved.recipients[1].outcome, RecipientOutcome::Deferred);
+        assert_eq!(delivered_files(&mail), 2);
+
+        // A mailbox deleted after acceptance bounces; its Maildir is not recreated.
+        let spool = QueueSpool::create(root.path().join("queue3")).unwrap();
+        let mut gone = job.clone();
+        gone.id = "job-gone".into();
+        gone.recipients = vec![RecipientState::new("gone@local.test").unwrap()];
+        spool.publish(&gone).unwrap();
+        let service = QueueService::local_only(spool, config(), local).unwrap();
+        let summary = service.run_once(0).await.unwrap();
+        assert_eq!(summary.failed, 1);
+        assert!(!mail.join("local.test").join("gone").exists());
         assert_eq!(delivered_files(&mail), 2);
     }
 
