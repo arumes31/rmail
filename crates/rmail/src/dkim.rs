@@ -376,6 +376,64 @@ fn single_mailbox(value: &str) -> bool {
     !quoted && comment == 0 && !angle
 }
 
+/// The addr-spec of one mailbox: the angle-addr outside quoted strings and
+/// comments, or else the whole comment-free value, which must then be one
+/// token. Brackets inside a display name or comment are text, so
+/// `"A <x@y>" <z@w>` and `z@w (A <x@y>)` both yield `z@w`.
+fn addr_spec(value: &str) -> Option<String> {
+    let (mut quoted, mut escaped, mut comment) = (false, false, 0usize);
+    let (mut bare, mut angle, mut in_angle) = (String::new(), None::<String>, false);
+    for c in value.chars() {
+        let keep = if escaped {
+            escaped = false;
+            comment == 0
+        } else {
+            match c {
+                '\\' if quoted || comment > 0 => {
+                    escaped = true;
+                    comment == 0
+                }
+                '"' if comment == 0 => {
+                    quoted = !quoted;
+                    true
+                }
+                '(' if !quoted => {
+                    comment += 1;
+                    false
+                }
+                ')' if !quoted && comment > 0 => {
+                    comment -= 1;
+                    false
+                }
+                '<' if !quoted && comment == 0 => {
+                    if angle.is_some() {
+                        return None; // two angle-addrs: which one would a reader see?
+                    }
+                    angle = Some(String::new());
+                    in_angle = true;
+                    false
+                }
+                '>' if !quoted && comment == 0 && in_angle => {
+                    in_angle = false;
+                    false
+                }
+                _ => comment == 0,
+            }
+        };
+        if keep {
+            match angle.as_mut() {
+                Some(inner) if in_angle => inner.push(c),
+                _ => bare.push(c),
+            }
+        }
+    }
+    if let Some(inner) = angle {
+        return Some(inner);
+    }
+    let bare = bare.trim();
+    (!bare.contains(char::is_whitespace)).then(|| bare.to_owned())
+}
+
 /// Lower-case address of the (last) `From:` header, if it names exactly one
 /// mailbox (see [`from_has_multiple_mailboxes`]).
 pub(crate) fn from_address(message: &[u8]) -> Option<String> {
@@ -383,14 +441,7 @@ pub(crate) fn from_address(message: &[u8]) -> Option<String> {
     if !single_mailbox(&value) {
         return None;
     }
-    let address = match (value.rfind('<'), value.rfind('>')) {
-        (Some(open), Some(close)) if open < close => value[open + 1..close].to_owned(),
-        _ => value
-            .split_whitespace()
-            .find(|token| token.contains('@'))?
-            .to_owned(),
-    };
-    let address = address.trim().to_ascii_lowercase();
+    let address = addr_spec(&value)?.trim().to_ascii_lowercase();
     let (local, domain) = address.rsplit_once('@')?;
     (!local.is_empty() && !domain.is_empty()).then_some(address)
 }

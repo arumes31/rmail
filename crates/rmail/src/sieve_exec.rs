@@ -22,6 +22,9 @@ pub const MAX_HEADERS: usize = 1000;
 pub const MAX_HEADER_VALUE_BYTES: usize = 64 * 1024;
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_ADDRESSES_PER_VALUE: usize = 256;
+/// Per-message matcher work (characters lowercased or compared): a hostile
+/// script cannot spend more than a fraction of a second on one delivery.
+pub const MAX_WORK: u64 = 1 << 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -74,6 +77,8 @@ pub enum EvalError {
     TooLarge,
     InvalidMessage,
     InvalidScript,
+    /// [`MAX_WORK`] ran out; `execute` turns this into a plain implicit keep.
+    WorkBudget,
 }
 
 impl fmt::Display for EvalError {
@@ -83,6 +88,7 @@ impl fmt::Display for EvalError {
             Self::TooLarge => "sieve evaluation exceeds its bounds",
             Self::InvalidMessage => "message cannot be evaluated",
             Self::InvalidScript => "sieve script cannot be evaluated",
+            Self::WorkBudget => "sieve evaluation exceeds its work budget",
         })
     }
 }
@@ -229,8 +235,24 @@ fn check_options(options: &MatchOptions) -> Result<(), EvalError> {
 /// Evaluate `script` against `message`.
 pub fn execute(script: &Script, message: &MessageView<'_>) -> Result<Outcome, EvalError> {
     check_supported(script)?;
-    let mut state = State::default();
-    run(script.commands(), message, &mut state, 0)?;
+    let mut state = State {
+        work: MAX_WORK,
+        ..State::default()
+    };
+    match run(script.commands(), message, &mut state, 0) {
+        Err(EvalError::WorkBudget) => {
+            // Deliver to INBOX rather than defer: a retry would burn the same CPU.
+            eprintln!(
+                "sieve: work budget exhausted for {}, implicit keep",
+                message.envelope_to
+            );
+            return Ok(Outcome {
+                actions: Vec::new(),
+                implicit_keep: true,
+            });
+        }
+        result => result?,
+    }
     Ok(Outcome {
         implicit_keep: !state.suppressed,
         actions: state.actions,
@@ -242,6 +264,7 @@ struct State {
     actions: Vec<Action>,
     suppressed: bool,
     stopped: bool,
+    work: u64,
 }
 
 fn run(
@@ -264,7 +287,7 @@ fn run(
             } => {
                 let mut matched = false;
                 for arm in arms {
-                    if evaluate(&arm.test, message, depth)? {
+                    if evaluate(&arm.test, message, depth, &mut state.work)? {
                         run(&arm.block, message, state, depth + 1)?;
                         matched = true;
                         break;
@@ -322,7 +345,12 @@ fn push(state: &mut State, action: Action) {
     state.actions.push(action);
 }
 
-fn evaluate(test: &Test, message: &MessageView<'_>, depth: usize) -> Result<bool, EvalError> {
+fn evaluate(
+    test: &Test,
+    message: &MessageView<'_>,
+    depth: usize,
+    work: &mut u64,
+) -> Result<bool, EvalError> {
     if depth > MAX_DEPTH {
         return Err(EvalError::TooLarge);
     }
@@ -331,7 +359,7 @@ fn evaluate(test: &Test, message: &MessageView<'_>, depth: usize) -> Result<bool
         Test::False { .. } => Ok(false),
         Test::AllOf { tests, .. } => {
             for test in tests {
-                if !evaluate(test, message, depth + 1)? {
+                if !evaluate(test, message, depth + 1, work)? {
                     return Ok(false);
                 }
             }
@@ -339,13 +367,13 @@ fn evaluate(test: &Test, message: &MessageView<'_>, depth: usize) -> Result<bool
         }
         Test::AnyOf { tests, .. } => {
             for test in tests {
-                if evaluate(test, message, depth + 1)? {
+                if evaluate(test, message, depth + 1, work)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        Test::Not { test, .. } => Ok(!evaluate(test, message, depth + 1)?),
+        Test::Not { test, .. } => Ok(!evaluate(test, message, depth + 1, work)?),
         Test::Exists { headers, .. } => {
             for name in headers {
                 if message.values(name).next().is_none() {
@@ -363,10 +391,7 @@ fn evaluate(test: &Test, message: &MessageView<'_>, depth: usize) -> Result<bool
             check_options(options)?;
             for name in headers {
                 for value in message.values(name) {
-                    if keys
-                        .iter()
-                        .any(|key| matches_value(value, key, options).unwrap_or(false))
-                    {
+                    if any_key(value, keys, options, work)? {
                         return Ok(true);
                     }
                 }
@@ -384,10 +409,7 @@ fn evaluate(test: &Test, message: &MessageView<'_>, depth: usize) -> Result<bool
                 for value in message.values(name) {
                     for address in extract_addresses(value)? {
                         let selected = address_part(&address, options.address_part);
-                        if keys
-                            .iter()
-                            .any(|key| matches_value(selected, key, options).unwrap_or(false))
-                        {
+                        if any_key(selected, keys, options, work)? {
                             return Ok(true);
                         }
                     }
@@ -410,10 +432,7 @@ fn evaluate(test: &Test, message: &MessageView<'_>, depth: usize) -> Result<bool
                 };
                 for address in extract_addresses(value)? {
                     let selected = address_part(&address, options.address_part);
-                    if keys
-                        .iter()
-                        .any(|key| matches_value(selected, key, options).unwrap_or(false))
-                    {
+                    if any_key(selected, keys, options, work)? {
                         return Ok(true);
                     }
                 }
@@ -486,7 +505,35 @@ fn push_address(out: &mut Vec<String>, candidate: &str) -> Result<(), EvalError>
     Ok(())
 }
 
-fn matches_value(value: &str, key: &str, options: &MatchOptions) -> Result<bool, EvalError> {
+fn any_key(
+    value: &str,
+    keys: &[String],
+    options: &MatchOptions,
+    work: &mut u64,
+) -> Result<bool, EvalError> {
+    for key in keys {
+        if matches_value(value, key, options, work)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn charge(work: &mut u64, amount: usize) -> Result<(), EvalError> {
+    *work = work
+        .checked_sub(amount as u64)
+        .ok_or(EvalError::WorkBudget)?;
+    Ok(())
+}
+
+fn matches_value(
+    value: &str,
+    key: &str,
+    options: &MatchOptions,
+    work: &mut u64,
+) -> Result<bool, EvalError> {
+    // Lowercasing and `is`/`contains` (two-way search) are linear in both.
+    charge(work, value.len() + key.len())?;
     let casemap = options.comparator == Comparator::AsciiCasemap;
     let (value, key) = if casemap {
         (value.to_ascii_lowercase(), key.to_ascii_lowercase())
@@ -496,18 +543,19 @@ fn matches_value(value: &str, key: &str, options: &MatchOptions) -> Result<bool,
     Ok(match options.match_type {
         MatchType::Is => value == key,
         MatchType::Contains => value.contains(&key),
-        MatchType::Matches => wildcard(&value, &key),
+        MatchType::Matches => wildcard(&value, &key, work)?,
         MatchType::Regex => return Err(EvalError::Unsupported),
     })
 }
 
 /// RFC 5228 `:matches` wildcard with `*` (any run) and `?` (one character).
-fn wildcard(value: &str, pattern: &str) -> bool {
+fn wildcard(value: &str, pattern: &str, work: &mut u64) -> Result<bool, EvalError> {
     let value: Vec<char> = value.chars().collect();
     let pattern: Vec<char> = pattern.chars().collect();
     let (mut v, mut p) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while v < value.len() {
+        charge(work, 1)?;
         // `*` must be checked first: a literal `*` in the value is not a match.
         if p < pattern.len() && pattern[p] == '*' {
             star = Some((p, v));
@@ -520,13 +568,13 @@ fn wildcard(value: &str, pattern: &str) -> bool {
             v = star_v + 1;
             star = Some((star_p, star_v + 1));
         } else {
-            return false;
+            return Ok(false);
         }
     }
     while p < pattern.len() && pattern[p] == '*' {
         p += 1;
     }
-    p == pattern.len()
+    Ok(p == pattern.len())
 }
 
 #[cfg(test)]
@@ -647,10 +695,27 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_work_budget_falls_back_to_implicit_keep() {
+        // A near-miss `*aaa…b` against a long run of `a`s is quadratic work.
+        let source = format!(
+            "discard;\nif header :matches \"x\" \"*{}b\" {{ stop; }}\n",
+            "a".repeat(1000)
+        );
+        let raw = format!("X: {}\r\n\r\nbody\r\n", "a".repeat(60_000));
+        let outcome = run_script(&source, raw.as_bytes()).unwrap();
+        assert_eq!(outcome.actions, Vec::new());
+        assert!(outcome.implicit_keep);
+        // Within budget the same script runs normally.
+        let outcome = run_script(&source, MESSAGE).unwrap();
+        assert_eq!(outcome.actions, vec![Action::Discard]);
+    }
+
+    #[test]
     fn wildcard_star_is_not_consumed_as_a_literal() {
-        assert!(wildcard("a*b", "a*"));
-        assert!(wildcard("x*y", "*y"));
-        assert!(!wildcard("ab", "a*c"));
+        let mut work = MAX_WORK;
+        assert!(wildcard("a*b", "a*", &mut work).unwrap());
+        assert!(wildcard("x*y", "*y", &mut work).unwrap());
+        assert!(!wildcard("ab", "a*c", &mut work).unwrap());
     }
 
     #[test]

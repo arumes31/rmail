@@ -1182,6 +1182,27 @@ mod tests {
             ),
             Ok(true)
         );
+        // An angle-addr inside a display name or comment is text, not the
+        // mailbox: the real addr-spec is foreign, so these are refused.
+        for from in [
+            &b"From: ceo@bank.example (Alice <alice@example.test>)\r\n\r\nx"[..],
+            b"From: \"Alice <alice@example.test>\" <ceo@bank.example>\r\n\r\nx",
+            b"From: ceo@bank.example (\"<alice@example.test>\")\r\n\r\nx",
+        ] {
+            assert_eq!(
+                status(check_from("alice@example.test", false, from, alias)),
+                "From header not owned by the authenticated user"
+            );
+        }
+        assert_eq!(
+            check_from(
+                "alice@example.test",
+                false,
+                b"From: alice@example.test (CEO <ceo@bank.example>)\r\n\r\nx",
+                alias
+            ),
+            Ok(true)
+        );
         // Strict-from disabled: any From is accepted, but only the account's
         // own domain gets our signature; a foreign domain goes out unsigned.
         assert_eq!(
