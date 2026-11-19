@@ -512,7 +512,25 @@ impl ContentFilter {
             Some(settings) => settings.for_recipients(recipients).await,
             None => crate::spam_policy::SpamThresholds::default(),
         };
-        match result.effective_policy() {
+        // With rspamd's `reject = null` (rmail's tiers deciding), its
+        // `required_score` can be a lower action's threshold, so a high score
+        // with `add header` looks contradictory. Answering that with 451
+        // would defer the mail on every retry; the score itself is finite and
+        // the admin tiers judge it (and reject it from `reject_score`).
+        let policy = match result.effective_policy() {
+            RspamdPolicy::Unavailable
+                if result.score.is_finite()
+                    && result.required_score.is_finite()
+                    && matches!(
+                        result.action,
+                        RspamdPolicy::Accept | RspamdPolicy::AddHeader | RspamdPolicy::Greylist
+                    ) =>
+            {
+                RspamdPolicy::AddHeader
+            }
+            policy => policy,
+        };
+        match policy {
             // rspamd's own reject/soft reject stand; otherwise the admin tiers
             // decide tag / Junk / reject from the score.
             // `greylist` is only rspamd's score band (4 by default): rmail
@@ -666,7 +684,7 @@ impl SrsRewriter {
     }
 
     /// The original address behind one of our SRS addresses, if valid.
-    fn reverse(&self, address: &str) -> Option<Result<String, ()>> {
+    pub(crate) fn reverse(&self, address: &str) -> Option<Result<String, ()>> {
         let (_, domain) = address.rsplit_once('@')?;
         if !domain.eq_ignore_ascii_case(&self.domain) || !crate::srs::is_srs_address(address) {
             return None;
@@ -1603,8 +1621,9 @@ fn merge_classifier(verdict: &mut crate::spam_policy::Verdict, outcome: crate::a
 pub const ALLOW_SCORE_BONUS: f64 = 5.0;
 
 pub const MAX_CONNECTIONS: usize = 128;
-/// Concurrent connections one client IP may hold on one listener (MX, IMAP,
-/// POP3, ManageSieve, LMTP), so a single host cannot take every session slot.
+/// Concurrent connections one client IP may hold on one listener (MX,
+/// submission, IMAP, POP3, ManageSieve, LMTP), so a single host cannot take
+/// every session slot.
 /// IMAP and POP3 count only connections not yet logged in (see
 /// `imap::LoginSlot`).
 // shortcut: keyed by exact IP; an IPv6 client can rotate within its /64, key by prefix if that is abused.
@@ -1690,8 +1709,15 @@ where
     Session::new(config.clone(), make_sink()).map_err(|_| "invalid SMTP session policy")?;
     let make_sink = Arc::new(make_sink);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let peer_slots = (service == crate::connection_diagnostics::Service::Smtp)
-        .then(|| Arc::new(PeerSlots::default()));
+    // Every SMTP listener caps connections per client IP, so one host cannot
+    // take all session slots before AUTH. Submission exempts loopback and
+    // private networks, where an internal proxy or an office NAT may carry
+    // many users behind one address.
+    let peer_slots = Arc::new(PeerSlots::default());
+    let capped = move |ip: std::net::IpAddr| {
+        service != crate::connection_diagnostics::Service::Submission
+            || !crate::lmtp_server::trusted_network(ip)
+    };
     let mut sessions = tokio::task::JoinSet::new();
     loop {
         if *stop.borrow() {
@@ -1724,8 +1750,8 @@ where
                     }
                     continue;
                 };
-                let peer_slot = match &peer_slots {
-                    Some(slots) => match slots.acquire(peer.ip(), MAX_CONNECTIONS_PER_IP) {
+                let peer_slot = match capped(peer.ip()) {
+                    true => match peer_slots.acquire(peer.ip(), MAX_CONNECTIONS_PER_IP) {
                         Some(slot) => Some(slot),
                         None => {
                             if mode == TlsMode::StartTls {
@@ -1737,7 +1763,7 @@ where
                             continue;
                         }
                     },
-                    None => None,
+                    false => None,
                 };
                 let config = config.clone();
                 let make_sink = make_sink.clone();
@@ -2655,6 +2681,46 @@ mod tests {
                 .starts_with("X-Spam: Yes\r\nX-Spam-Flag: YES\r\nX-Spam-Score: 4.50 / 15.00\r\n"),
             "{message}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rspamd_without_a_reject_action_is_judged_by_the_tiers() {
+        // `reject = null`: `required_score` is the add-header threshold, so
+        // a score above it with `add header` must not become a 451 loop.
+        let port = fake_rspamd(vec![
+            r#"{"score": 8.0, "required_score": 6.0, "action": "add header"}"#,
+            r#"{"score": 20.0, "required_score": 6.0, "action": "add header"}"#,
+        ]);
+        let runtime = tokio::runtime::Handle::current();
+        let queue = Arc::new(Queue::default());
+        let replies = {
+            let queue = queue.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut replies = Vec::new();
+                for _ in 0..2 {
+                    let sink = MxSink::new(
+                        Arc::new(Directory),
+                        queue.clone(),
+                        Arc::new(Notify::new()),
+                        "mx.test",
+                    )
+                    .with_filter(rspamd_filter(port), runtime.clone());
+                    let mut s = Session::new(Config::smtp("mx.test", false), sink)
+                        .unwrap()
+                        .with_peer("192.0.2.9".parse().unwrap());
+                    s.feed(b"EHLO c.example\r\nMAIL FROM:<a@b.example>\r\n");
+                    s.feed(b"RCPT TO:<alice@example.test>\r\nDATA\r\n");
+                    replies.push(String::from_utf8(s.feed(b"hi\r\n.\r\n")).unwrap());
+                }
+                replies
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(replies[0], "250 2.0.0 Ok: queued\r\n");
+        assert_eq!(replies[1], "554 5.7.1 Message rejected as spam\r\n");
+        let message = String::from_utf8(queue.0.lock().unwrap()[0].2.clone()).unwrap();
+        assert!(message.starts_with("X-Rmail-Spam: junk\r\n"), "{message}");
     }
 
     #[test]

@@ -1219,6 +1219,14 @@ async fn serve() -> Result<(), String> {
             ),
             (None, None) => None,
         };
+        // Bounces of mail we forwarded with SRS reach the original sender.
+        let queue = match queue {
+            Some(queue) => Some(queue.with_dsn_srs(rmail::mx::SrsRewriter::from_lookup(
+                |key| std::env::var(key).ok(),
+                &config.mail_hostname,
+            )?)),
+            None => None,
+        };
         if let (Some(route), Some(queue)) = (local_route, &queue) {
             let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
                 .map_err(|_| "cannot open the SMTP queue spool".to_string())?;

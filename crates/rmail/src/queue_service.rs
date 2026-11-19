@@ -244,6 +244,12 @@ impl QueueService {
         self
     }
 
+    /// DSNs for mail forwarded with our SRS sender go to the original sender.
+    pub fn with_dsn_srs(mut self, srs: Option<crate::mx::SrsRewriter>) -> Self {
+        self.config.dsn = self.config.dsn.take().map(|dsn| dsn.with_srs(srs));
+        self
+    }
+
     /// Notify to run a cycle now instead of waiting for the poll interval.
     pub fn wake(&self) -> Arc<Notify> {
         self.wake.clone()

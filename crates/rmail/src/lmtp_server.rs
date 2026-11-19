@@ -338,7 +338,7 @@ where
 
 /// Loopback and private-network peers (the MTAs LMTP is meant for, e.g. on an
 /// internal Docker network) are not held to the per-IP cap.
-fn trusted_network(ip: std::net::IpAddr) -> bool {
+pub(crate) fn trusted_network(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         std::net::IpAddr::V6(ip) => {

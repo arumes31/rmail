@@ -33,6 +33,21 @@ const MAX_ENTRIES: usize = 200_000;
 const PENDING_TTL: u64 = 86_400;
 /// Passed triplets and networks are remembered for 36 days since last use.
 const PASSED_TTL: u64 = 36 * 86_400;
+/// Pending (never retried) triplets one client network may hold: a network
+/// that keeps opening new triplets without retrying any is not a patient
+/// MTA, and it must not be able to push everyone else's entries out.
+const MAX_PENDING_PER_NETWORK: usize = 1_000;
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    entries: usize,
+    pending_per_network: usize,
+}
+
+const BOUNDS: Bounds = Bounds {
+    entries: MAX_ENTRIES,
+    pending_per_network: MAX_PENDING_PER_NETWORK,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct GreylistSettings {
@@ -60,6 +75,65 @@ struct Store {
     triplets: HashMap<String, (u64, bool, u64)>,
     /// Client network -> last pass.
     networks: HashMap<String, u64>,
+    /// Pending triplets per client network (derived; rebuilt on load).
+    #[serde(skip)]
+    pending: HashMap<String, usize>,
+}
+
+impl Store {
+    fn recount(&mut self) {
+        self.pending.clear();
+        for (key, (_, passed, _)) in &self.triplets {
+            if !passed && let Some((net, _)) = key.split_once('|') {
+                *self.pending.entry(net.to_owned()).or_default() += 1;
+            }
+        }
+    }
+
+    /// Drop expired entries; if a map is still full, evict down to 90%:
+    /// the oldest pending triplets first, then the least recently used passed
+    /// ones (networks: least recently used). Never everything at once, so a
+    /// flood cannot wipe the entries of patient senders.
+    fn prune(&mut self, now: u64, max: usize) {
+        self.triplets.retain(|_, (first, passed, last)| {
+            if *passed {
+                now.saturating_sub(*last) < PASSED_TTL
+            } else {
+                now.saturating_sub(*first) < PENDING_TTL
+            }
+        });
+        self.networks
+            .retain(|_, last| now.saturating_sub(*last) < PASSED_TTL);
+        let target = max - max / 10;
+        if self.triplets.len() >= max {
+            let mut order: Vec<(bool, u64, String)> = self
+                .triplets
+                .iter()
+                .map(|(key, (first, passed, last))| {
+                    (*passed, if *passed { *last } else { *first }, key.clone())
+                })
+                .collect();
+            // Pending (`false`) sort before passed, oldest first.
+            order.sort_unstable();
+            let excess = self.triplets.len() - target;
+            for (_, _, key) in order.into_iter().take(excess) {
+                self.triplets.remove(&key);
+            }
+        }
+        if self.networks.len() >= max {
+            let mut order: Vec<(u64, String)> = self
+                .networks
+                .iter()
+                .map(|(key, last)| (*last, key.clone()))
+                .collect();
+            order.sort_unstable();
+            let excess = self.networks.len() - target;
+            for (_, key) in order.into_iter().take(excess) {
+                self.networks.remove(&key);
+            }
+        }
+        self.recount();
+    }
 }
 
 pub struct Greylist {
@@ -109,6 +183,10 @@ impl Greylist {
             .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).ok())
             .filter(|store| {
                 store.triplets.len() <= MAX_ENTRIES && store.networks.len() <= MAX_ENTRIES
+            })
+            .map(|mut store| {
+                store.recount();
+                store
             })
             .unwrap_or_default();
         Arc::new(Self {
@@ -187,6 +265,17 @@ impl Greylist {
     }
 
     fn check_at(&self, ip: IpAddr, sender: &str, recipients: &[String], now: u64) -> Option<u64> {
+        self.check_bounded(ip, sender, recipients, now, BOUNDS)
+    }
+
+    fn check_bounded(
+        &self,
+        ip: IpAddr,
+        sender: &str,
+        recipients: &[String],
+        now: u64,
+        bounds: Bounds,
+    ) -> Option<u64> {
         let settings = self.settings();
         if !settings.enabled || exempt(ip) || recipients.is_empty() {
             return None;
@@ -199,35 +288,44 @@ impl Greylist {
             *last = now;
             return None;
         }
-        if store.triplets.len() >= MAX_ENTRIES {
-            store.triplets.retain(|_, (first, passed, last)| {
-                if *passed {
-                    now.saturating_sub(*last) < PASSED_TTL
-                } else {
-                    now.saturating_sub(*first) < PENDING_TTL
-                }
-            });
-            store
-                .networks
-                .retain(|_, last| now.saturating_sub(*last) < PASSED_TTL);
-            if store.triplets.len() >= MAX_ENTRIES {
-                store.triplets.clear();
-            }
+        if store.triplets.len() >= bounds.entries || store.networks.len() >= bounds.entries {
+            store.prune(now, bounds.entries);
         }
         let sender = sender.to_ascii_lowercase();
         let mut wait = 0;
+        let mut passed = 0;
         for recipient in recipients {
             let key = format!("{net}|{sender}|{}", recipient.to_ascii_lowercase());
-            let entry = store.triplets.entry(key).or_insert((now, false, now));
+            if !store.triplets.contains_key(&key) {
+                let pending = store.pending.get(&net).copied().unwrap_or(0);
+                if pending >= bounds.pending_per_network {
+                    // Defer without remembering yet another triplet.
+                    wait = wait.max(settings.delay_secs);
+                    continue;
+                }
+                store.pending.insert(net.clone(), pending + 1);
+                store.triplets.insert(key.clone(), (now, false, now));
+            }
+            let Some(entry) = store.triplets.get_mut(&key) else {
+                continue;
+            };
             if !entry.1 && now.saturating_sub(entry.0) >= PENDING_TTL {
                 *entry = (now, false, now);
             }
             if entry.1 || now.saturating_sub(entry.0) >= settings.delay_secs {
+                if !entry.1 {
+                    passed += 1;
+                }
                 entry.1 = true;
                 entry.2 = now;
             } else {
                 wait = wait.max(settings.delay_secs - now.saturating_sub(entry.0));
             }
+        }
+        if passed > 0
+            && let Some(count) = store.pending.get_mut(&net)
+        {
+            *count = count.saturating_sub(passed);
         }
         if wait > 0 {
             return Some(wait);
@@ -368,6 +466,62 @@ mod tests {
         assert_eq!(
             second.check_at(neighbour, "new@sender.example", &rcpt, 2000),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flood_neither_wipes_patient_senders_nor_grows_without_bound() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let greylist = Greylist::new(pool);
+        *greylist.settings.lock().unwrap() = GreylistSettings {
+            enabled: true,
+            delay_secs: 300,
+        };
+        let bounds = Bounds {
+            entries: 50,
+            pending_per_network: 10,
+        };
+        let rcpt = vec!["ann@example.test".to_owned()];
+        let patient: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(
+            greylist.check_bounded(patient, "a@b.example", &rcpt, 1000, bounds),
+            Some(300)
+        );
+        // One network opens far more triplets than it may keep.
+        let flood: IpAddr = "198.51.100.1".parse().unwrap();
+        for n in 0..500 {
+            let sender = format!("s{n}@spam.example");
+            assert!(
+                greylist
+                    .check_bounded(flood, &sender, &rcpt, 1010, bounds)
+                    .is_some()
+            );
+        }
+        // The patient sender's triplet survived the single-network flood.
+        assert_eq!(
+            greylist.check_bounded(patient, "a@b.example", &rcpt, 1300, bounds),
+            None
+        );
+        // Many networks together: the table is evicted, not cleared.
+        for n in 0..200u64 {
+            let ip: IpAddr = format!("42.0.{n}.1").parse().unwrap();
+            let _ = greylist.check_bounded(ip, "x@y.example", &rcpt, 1400 + n, bounds);
+        }
+        {
+            let store = greylist.store.lock().unwrap();
+            assert!(store.triplets.len() <= 50 + rcpt.len());
+            assert!(
+                store.pending.get(&network(flood)).copied().unwrap_or(0) <= 10,
+                "per-network cap"
+            );
+        }
+        // The flood network still can't pass without retrying a triplet.
+        assert!(
+            greylist
+                .check_bounded(flood, "new@spam.example", &rcpt, 2000, bounds)
+                .is_some()
         );
     }
 }

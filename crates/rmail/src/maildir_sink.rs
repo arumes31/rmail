@@ -1247,13 +1247,32 @@ impl MaildirSink {
                     ));
                 };
                 let hop = with_delivered_to(address, message);
-                return match forwarder.publish(self.sender.as_deref(), &forward, &hop) {
-                    Ok(()) => DeliveryResult::Delivered,
-                    Err(_) => DeliveryResult::Failed(Failure::temporary(
-                        "4.3.0",
-                        "Alias forwarding is temporarily unavailable",
-                    )),
-                };
+                // Like Sieve redirects: targets not hosted here get the SRS
+                // sender, so SPF passes at the receiver.
+                let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
+                for target in forward {
+                    let Ok(sender) = self.redirect_sender(&target) else {
+                        return DeliveryResult::Failed(Failure::temporary(
+                            "4.3.0",
+                            "SRS rewrite failed",
+                        ));
+                    };
+                    match groups.iter_mut().find(|(s, _)| *s == sender) {
+                        Some((_, targets)) => targets.push(target),
+                        None => groups.push((sender, vec![target])),
+                    }
+                }
+                // shortcut: two jobs are not atomic; a failure on the second
+                // defers the message and the first group may get it twice.
+                for (sender, targets) in &groups {
+                    if forwarder.publish(sender.as_deref(), targets, &hop).is_err() {
+                        return DeliveryResult::Failed(Failure::temporary(
+                            "4.3.0",
+                            "Alias forwarding is temporarily unavailable",
+                        ));
+                    }
+                }
+                return DeliveryResult::Delivered;
             }
             Some(Err(PlanError::ForwardingUnavailable)) => {
                 return DeliveryResult::Failed(Failure::permanent(
@@ -1919,6 +1938,53 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
                 .iter()
                 .any(|recipient| recipient.address == "outside@example.org")
         }));
+    }
+
+    #[test]
+    fn alias_forwards_to_external_targets_use_srs() {
+        let (_root, mail_root) = root();
+        std::fs::create_dir(mail_root.join("local.test")).unwrap();
+        let spool_root = tempfile::tempdir().unwrap();
+        let spool =
+            crate::queue_spool::QueueSpool::create(spool_root.path().join("queue")).unwrap();
+        let forwarder = Arc::new(
+            crate::alias_forward::QueueForwarder::new(
+                spool.clone(),
+                crate::queue_spool::QueuePolicy::default(),
+            )
+            .unwrap(),
+        );
+        let mut resolver = aliases();
+        resolver
+            .forward_domain(
+                "forwarded.test",
+                &["outside@example.org".into(), "bob@local.test".into()],
+            )
+            .unwrap();
+        let srs = crate::mx::SrsRewriter::new(
+            crate::srs::Srs::new("secret-one-for-tests").unwrap(),
+            "mx.test",
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_alias_resolver(resolver)
+            .with_alias_forwarder(forwarder)
+            .with_srs(Some(srs));
+        sink.set_sender(Some("sender@example.net"));
+        assert_eq!(
+            sink.deliver("anyone@forwarded.test", b"Subject: d\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        let jobs = spool.list(10).unwrap().jobs;
+        assert_eq!(jobs.len(), 2);
+        let sender_of = |target: &str| {
+            jobs.iter()
+                .find(|job| job.1.recipients.iter().any(|r| r.address == target))
+                .map(|job| job.1.sender.clone())
+                .unwrap()
+        };
+        assert!(sender_of("outside@example.org").starts_with("SRS0="));
+        assert_eq!(sender_of("bob@local.test"), "sender@example.net");
     }
 
     fn scripts(directory: &Path, name: &str, source: &str) -> Arc<SieveScripts> {

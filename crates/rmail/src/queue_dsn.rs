@@ -28,7 +28,29 @@ pub struct DsnPolicy {
     /// Header lines copied from the original message (0 disables copying).
     pub max_original_headers: usize,
     pub bounce_limits: BounceLimits,
+    /// Our SRS rewriter: a DSN for forwarded mail goes to the original sender
+    /// behind our SRS address, not back to that address.
+    pub srs: DsnSrs,
 }
+
+/// Optional SRS rewriter of a [`DsnPolicy`] (compared and printed by
+/// presence only).
+#[derive(Clone, Default)]
+pub struct DsnSrs(pub Option<crate::mx::SrsRewriter>);
+
+impl std::fmt::Debug for DsnSrs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "DsnSrs({})", self.0.is_some())
+    }
+}
+
+impl PartialEq for DsnSrs {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+impl Eq for DsnSrs {}
 
 impl DsnPolicy {
     pub fn new(reporting_mta: impl Into<String>, postmaster: impl Into<String>) -> Self {
@@ -37,6 +59,23 @@ impl DsnPolicy {
             postmaster: postmaster.into(),
             max_original_headers: 32,
             bounce_limits: BounceLimits::default(),
+            srs: DsnSrs::default(),
+        }
+    }
+
+    pub fn with_srs(mut self, srs: Option<crate::mx::SrsRewriter>) -> Self {
+        self.srs = DsnSrs(srs);
+        self
+    }
+
+    /// Where the DSN for `sender` goes: the sender itself, or the original
+    /// address behind one of our SRS addresses. `None` for an SRS address
+    /// of ours that does not verify (forged or expired): nobody to tell.
+    fn return_to(&self, sender: &str) -> Option<String> {
+        match self.srs.0.as_ref().and_then(|srs| srs.reverse(sender)) {
+            Some(Ok(original)) => Some(original),
+            Some(Err(())) => None,
+            None => Some(sender.to_owned()),
         }
     }
 
@@ -115,6 +154,9 @@ pub fn build_dsns(
     if job.state(now, queue_policy) != QueueState::Failed {
         return Ok(Vec::new());
     }
+    let Some(return_to) = dsn.return_to(&job.sender) else {
+        return Ok(Vec::new());
+    };
     let headers = original_headers(job, dsn.max_original_headers);
     let date = rfc5322_date(now);
     let mut reports = Vec::new();
@@ -138,8 +180,8 @@ pub fn build_dsns(
         };
         let context = BounceContext {
             recipient: &recipient.address,
-            return_to: &job.sender,
-            sender: Some(&job.sender),
+            return_to: &return_to,
+            sender: Some(&return_to),
             reporting_mta: &dsn.reporting_mta,
             remote_mta: None,
             date: &date,
@@ -189,10 +231,14 @@ pub fn enqueue_dsns(
     };
     for (index, report) in reports.into_iter().enumerate() {
         let id = dsn_job_id(&job.id, index);
-        // The sender rules allow `/` (SRS hashes), the recipient rules do not:
-        // such a sender cannot be a queue recipient, so its DSN is dropped
-        // rather than failing (and blocking) the queue worker.
-        let Ok(recipient) = RecipientState::new(&job.sender) else {
+        // Our own SRS senders were reversed to the original sender above.
+        // Any other sender with `/` (allowed for senders, not recipients)
+        // cannot be a queue recipient, so its DSN is dropped rather than
+        // failing (and blocking) the queue worker.
+        let Some(recipient) = dsn
+            .return_to(&job.sender)
+            .and_then(|address| RecipientState::new(address).ok())
+        else {
             eprintln!(
                 "rmail: DSN for job {} dropped: sender is not deliverable",
                 job.id
@@ -477,6 +523,39 @@ mod tests {
             }
         );
         assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+    }
+
+    #[test]
+    fn dsns_for_our_srs_senders_go_to_the_original_sender() {
+        let srs = crate::mx::SrsRewriter::new(
+            crate::srs::Srs::new("secret-one-for-tests").unwrap(),
+            "mx.example.test",
+        );
+        let dsn_policy = dsn().with_srs(Some(srs.clone()));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let root = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        let mut job = failed_job();
+        job.sender = srs.forward("user@example.org").unwrap();
+        let summary = enqueue_dsns(&spool, &job, now, policy(), &dsn_policy).unwrap();
+        assert_eq!(summary.enqueued, 1);
+        let listing = spool.list(10).unwrap();
+        let (_, dsn_job) = &listing.jobs[0];
+        assert_eq!(dsn_job.recipients[0].address, "user@example.org");
+        let report = String::from_utf8_lossy(&dsn_job.payload).into_owned();
+        assert!(report.contains("To: <user@example.org>\r\n"), "{report}");
+
+        // A forged address of ours that does not verify: nobody to tell.
+        let mut forged = failed_job();
+        forged.sender = "SRS0=AAAA=AA=example.org=user@mx.example.test".into();
+        assert!(
+            build_dsns(&forged, now, policy(), &dsn_policy)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

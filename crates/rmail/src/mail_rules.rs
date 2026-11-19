@@ -307,9 +307,20 @@ impl View<'_> {
     /// Header fields with lowercase values.
     fn fields(&self) -> &[(String, String)] {
         self.fields.get_or_init(|| {
+            // Conditions see the value as readers show it (RFC 2047 encoded
+            // words decoded, so `=?UTF-8?B?...?=` cannot hide a word) and the
+            // raw value; unfolded values hold no `\n`, so no match spans both.
             crate::mime::header_fields(crate::mime::split(self.facts.message).0)
                 .into_iter()
-                .map(|(name, value)| (name, value.to_lowercase()))
+                .map(|(name, value)| {
+                    let decoded = crate::mime::decode_words(&value);
+                    let value = if decoded == value {
+                        value
+                    } else {
+                        format!("{value}\n{decoded}")
+                    };
+                    (name, value.to_lowercase())
+                })
                 .collect()
         })
     }
@@ -738,6 +749,14 @@ mod tests {
         let two_from: &[u8] =
             b"From: x@blocked.example\r\nFrom: ok@fine.example\r\nSubject: s\r\n\r\nbody\r\n";
         assert!(evaluate(&rules, &facts(two_from)).reject.is_some());
+        // An encoded-word subject is matched decoded.
+        let subject_rule = vec![rule(
+            r#"{"name":"s","conditions":[{"type":"subject_contains","value":"invoice"}],"actions":[{"type":"junk"}]}"#,
+        )];
+        // "=?UTF-8?B?SW52b2ljZSBkdWU=?=" is "Invoice due".
+        let encoded: &[u8] =
+            b"From: ok@fine.example\r\nSubject: =?UTF-8?B?SW52b2ljZSBkdWU=?=\r\n\r\nbody\r\n";
+        assert!(evaluate(&subject_rule, &facts(encoded)).junk);
         // Body text naming a file is no attachment.
         let prose: &[u8] =
             b"From: ok@fine.example\r\nSubject: s\r\n\r\nRun it with filename=setup.exe or name=\"x.exe\"\r\n";

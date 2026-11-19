@@ -23,8 +23,16 @@ use crate::admin_auth::AdminAuthorizer;
 
 const KEY: &str = "url-policy";
 const MAX_DOMAINS: usize = 1000;
-/// Decoded text scanned per message and links looked at.
-const MAX_TEXT: usize = 2 * 1024 * 1024;
+/// Text is scanned in windows of this size (overlapping by
+/// [`WINDOW_OVERLAP`]), so every byte of every text part is looked at while
+/// memory stays bounded; no budget can be used up by filler first.
+const WINDOW: usize = 1024 * 1024;
+const WINDOW_OVERLAP: usize = 8 * 1024;
+/// Longest authority (`user@host:port`) read after a scheme.
+const MAX_AUTHORITY: usize = 2048;
+/// Hosts [`link_hosts`] collects (a listing helper; the verdict checks every
+/// host as it is found).
+#[cfg(test)]
 const MAX_LINKS: usize = 1000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -48,26 +56,56 @@ pub struct UrlPolicy {
     rules: RwLock<UrlRules>,
 }
 
-/// Host names of the http(s) links in `text`, lowercase.
+/// Host names of the http(s) links in `text`, normalized (see
+/// [`for_each_host`]), deduplicated, at most [`MAX_LINKS`].
+#[cfg(test)]
 fn link_hosts(text: &str, out: &mut Vec<String>) {
+    for_each_host(text, |host| {
+        if out.len() < MAX_LINKS && !out.iter().any(|h| h == host) {
+            out.push(host.to_owned());
+        }
+        false
+    });
+}
+
+/// Call `visit` with the host of every http(s) link in `text` as a browser
+/// resolves it (WHATWG URL parsing for special schemes): any run of `/` and
+/// `\` after `http:` / `https:`, `\` ending the authority like `/`,
+/// userinfo up to the last `@` and the port dropped, UTS-46 mapping
+/// (fullwidth letters, `。`) and lowercase. Stops when `visit` returns true,
+/// and returns whether it did. Linear: the scan resumes after each authority.
+fn for_each_host(text: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
+    // ASCII lowercasing keeps byte offsets.
     let lower = text.to_ascii_lowercase();
-    for scheme in ["https://", "http://"] {
-        let mut rest = lower.as_str();
-        while let Some(at) = rest.find(scheme) {
-            rest = &rest[at + scheme.len()..];
-            let authority: &str = rest
-                .split(|c: char| {
-                    matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')') || c.is_whitespace()
+    for scheme in ["https:", "http:"] {
+        let mut from = 0;
+        while let Some(found) = lower[from..].find(scheme) {
+            let start = from + found + scheme.len();
+            let after = &lower[start..];
+            let slashes = after.len() - after.trim_start_matches(['/', '\\']).len();
+            let rest = &after[slashes..];
+            let mut length = rest
+                .find(|c: char| {
+                    matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>' | ')')
+                        || c.is_whitespace()
                 })
-                .next()
-                .unwrap_or("");
+                .unwrap_or(rest.len())
+                .min(MAX_AUTHORITY);
+            while !rest.is_char_boundary(length) {
+                length -= 1;
+            }
+            let authority = &rest[..length];
+            from = start + slashes + length;
             let host = authority.rsplit('@').next().unwrap_or("");
-            let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
-            if !host.is_empty() && out.len() < MAX_LINKS && !out.iter().any(|h| h == host) {
-                out.push(host.to_owned());
+            let host = host.split(':').next().unwrap_or("");
+            let host = idna::domain_to_ascii(host).unwrap_or_else(|_| host.to_owned());
+            let host = host.trim_end_matches('.');
+            if !host.is_empty() && visit(host) {
+                return true;
             }
         }
     }
+    false
 }
 
 /// `text` with what HTML and URL parsers undo before following a link:
@@ -92,6 +130,9 @@ fn deobfuscate(text: &str) -> String {
                     None => n.parse().ok(),
                 },
                 None => match name.to_ascii_lowercase().as_str() {
+                    // Dropped inside a quoted attribute, like a literal tab.
+                    "tab" => Some(u32::from('\t')),
+                    "newline" => Some(u32::from('\n')),
                     "colon" => Some(u32::from(':')),
                     "sol" => Some(u32::from('/')),
                     "period" => Some(u32::from('.')),
@@ -132,15 +173,34 @@ fn deobfuscate(text: &str) -> String {
     out
 }
 
-/// Link hosts of `text` (plain and deobfuscated) within the `MAX_TEXT` budget.
-fn scan(text: &str, scanned: &mut usize, hosts: &mut Vec<String>) {
-    let mut end = text.len().min(MAX_TEXT.saturating_sub(*scanned));
-    while !text.is_char_boundary(end) {
-        end -= 1;
+/// The first listed domain a link in `text` (plain and deobfuscated) points
+/// to, scanning the whole text in overlapping windows.
+fn listed_link(text: &str, listed: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut start = 0;
+    loop {
+        let mut end = (start + WINDOW).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let window = &text[start..end];
+        let mut hit = None;
+        for candidate in [window.to_owned(), deobfuscate(window)] {
+            if for_each_host(&candidate, |host| {
+                hit = listed(host);
+                hit.is_some()
+            }) {
+                return hit;
+            }
+        }
+        if end >= text.len() {
+            return None;
+        }
+        let mut next = end.saturating_sub(WINDOW_OVERLAP).max(start + 1);
+        while !text.is_char_boundary(next) {
+            next += 1;
+        }
+        start = next;
     }
-    *scanned += end;
-    link_hosts(&text[..end], hosts);
-    link_hosts(&deobfuscate(&text[..end]), hosts);
 }
 
 impl UrlPolicy {
@@ -172,31 +232,32 @@ impl UrlPolicy {
         if rules.domains.is_empty() {
             return None;
         }
-        let mut hosts = Vec::new();
-        // Both views, each with its own budget: the webmail/ActiveSync one
-        // and the deeper IMAP one, so content any client shows is scanned.
-        // Named text parts count too: clients show a lone one as the body.
-        let mut scanned = 0;
-        for part in crate::mime::parts(message) {
-            if scanned < MAX_TEXT && part.media_type.starts_with("text/") {
-                scan(&part.text(), &mut scanned, &mut hosts);
-            }
-        }
-        let mut scanned = 0;
-        crate::mime::deep_leaves(message, &mut |headers, media_type, body| {
-            // Decide before decoding, so skipped parts cost nothing.
-            if scanned < MAX_TEXT && media_type.starts_with("text/") {
-                let text = crate::mime::leaf(headers, media_type, body).text();
-                scan(&text, &mut scanned, &mut hosts);
-            }
-        });
-        hosts.iter().find_map(|host| {
+        let listed = |host: &str| {
             rules
                 .domains
                 .iter()
-                .find(|d| host == *d || host.ends_with(&format!(".{d}")))
-                .map(|d| (rules.action, d.clone()))
-        })
+                .find(|d| host == d.as_str() || host.ends_with(&format!(".{d}")))
+                .cloned()
+        };
+        // Both views, the webmail/ActiveSync one and the deeper IMAP one, so
+        // content any client shows is scanned; every text part in full.
+        // Named text parts count too: clients show a lone one as the body.
+        for part in crate::mime::parts(message) {
+            if part.media_type.starts_with("text/")
+                && let Some(domain) = listed_link(&part.text(), &listed)
+            {
+                return Some((rules.action, domain));
+            }
+        }
+        let mut hit = None;
+        crate::mime::deep_leaves(message, &mut |headers, media_type, body| {
+            // Decide before decoding, so skipped parts cost nothing.
+            if hit.is_none() && media_type.starts_with("text/") {
+                let text = crate::mime::leaf(headers, media_type, body).text();
+                hit = listed_link(&text, &listed);
+            }
+        });
+        hit.map(|domain| (rules.action, domain))
     }
 
     pub fn router(self: Arc<Self>, authorizer: Arc<dyn AdminAuthorizer + Send + Sync>) -> Router {
@@ -371,5 +432,56 @@ aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b-- x\r\n";
             policy.verdict(b"Subject: x\r\n\r\n100% fine &amp; https://ok.example/"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn browser_url_forms_filler_and_link_floods_do_not_hide_a_listed_host() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let policy = UrlPolicy::new(pool);
+        *policy.rules.write().unwrap() = UrlRules {
+            domains: vec!["bad.example".into()],
+            action: UrlAction::Reject,
+        };
+        let hit = Some((UrlAction::Reject, "bad.example".to_owned()));
+        // Forms a browser still opens as bad.example.
+        for body in [
+            "<a href=\"https:\\\\bad.example/\">x</a>",
+            "<a href=\"https:/bad.example\">x</a>",
+            "<a href=\"https:///bad.example\">x</a>",
+            "<a href=\"https://bad.example\\@ok.example/\">x</a>",
+            "<a href=\"https://\u{ff42}\u{ff41}\u{ff44}\u{3002}example/\">x</a>",
+            "<a href=\"https://ba&Tab;d.example/\">x</a>",
+            "<a href=\"https://ba&NewLine;d.example/\">x</a>",
+        ] {
+            let message = format!("Content-Type: text/html\r\n\r\n{body}");
+            assert_eq!(policy.verdict(message.as_bytes()), hit, "{body}");
+        }
+        // 2 MiB of filler in one part, then the link in the next part.
+        let filler = "x".repeat(2 * 1024 * 1024 + 10);
+        let message = format!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+{filler}\r\n--b\r\nContent-Type: text/html\r\n\r\n<a href=\"https://bad.example/\">x</a>\r\n--b--\r\n"
+        );
+        assert_eq!(policy.verdict(message.as_bytes()), hit);
+        // The link at the far end of one long part, across a window border.
+        let message = format!("Subject: x\r\n\r\n{filler} https://bad.example/\r\n");
+        assert_eq!(policy.verdict(message.as_bytes()), hit);
+        // A thousand harmless links first.
+        let mut links = String::new();
+        for n in 0..1200 {
+            links.push_str(&format!("https://ok{n}.example/ "));
+        }
+        let message = format!("Subject: x\r\n\r\n{links}https://bad.example/\r\n");
+        assert_eq!(policy.verdict(message.as_bytes()), hit);
+        // A long run without delimiters stays fast.
+        let run = "https://".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            policy.verdict(format!("Subject: x\r\n\r\n{run}").as_bytes()),
+            None
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
