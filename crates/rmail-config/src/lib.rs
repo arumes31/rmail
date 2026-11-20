@@ -23,6 +23,8 @@ pub struct Config {
     pub pop3_bind: Option<SocketAddr>,
     pub pop3s_bind: Option<SocketAddr>,
     pub lmtp_bind: Option<SocketAddr>,
+    /// `LMTP_ALLOW`: peers LMTP accepts; `None` (unset) accepts any peer.
+    pub lmtp_allow: Option<RelayAcl>,
     pub sieve_bind: Option<SocketAddr>,
     pub smtp_input: Option<SmtpInputProfile>,
     pub database_url: String,
@@ -252,6 +254,7 @@ impl fmt::Debug for Config {
             .field("pop3_bind", &self.pop3_bind)
             .field("pop3s_bind", &self.pop3s_bind)
             .field("lmtp_bind", &self.lmtp_bind)
+            .field("lmtp_allow", &self.lmtp_allow)
             .field("sieve_bind", &self.sieve_bind)
             .field("smtp_input", &self.smtp_input)
             .field("database_url", &"[REDACTED]")
@@ -431,6 +434,17 @@ impl Config {
                 "must be a loopback or private address unless LMTP_ALLOW_PUBLIC=true",
             ));
         }
+        // An empty list would refuse every peer: reject it instead.
+        let lmtp_allow = match lookup("LMTP_ALLOW").map(|v| RelayAcl::parse(&v)) {
+            None => None,
+            Some(Ok(acl)) if !acl.is_empty() => Some(acl),
+            Some(_) => {
+                return Err(error(
+                    "LMTP_ALLOW",
+                    "must be a nonempty list of CIDR subnets or IP addresses",
+                ));
+            }
+        };
         let sieve_bind = match optional_bind(&lookup, "SIEVE_BIND")? {
             Some(bind) => Some(bind),
             None => optional_bind(&lookup, "MANAGESIEVE_BIND")?,
@@ -575,6 +589,7 @@ impl Config {
             pop3_bind,
             pop3s_bind,
             lmtp_bind,
+            lmtp_allow,
             sieve_bind,
             smtp_input,
             database_url,

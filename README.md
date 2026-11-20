@@ -98,6 +98,7 @@ docker build -t rmail:latest .
 cp rmail.compose.env.example rmail.compose.env   # fill in secrets, chmod 600
 mkdir -p data backups/files backups/db certs postgres
 sudo chown 10001:10001 data backups/files         # = RMAIL_UID:RMAIL_GID
+sudo chown 999:999 backups/db                     # pg-backup runs as uid 999
 openssl rand -base64 32 > secret.key              # RMAIL_SECRET_KEY
 sudo chown 10001:10001 secret.key && chmod 400 secret.key
 cp /path/to/fullchain.pem /path/to/privkey.pem certs/
@@ -124,6 +125,9 @@ because they need DNS and signature downloads.
   admin and DAV. rmail logs a warning the first time a private address sends
   `X-Forwarded-For` without being trusted. With the proxy on the host, use the
   gateway of the compose network (`docker network inspect rmail_front`).
+  Without a proxy in front, set `HTTP_TRUSTED_PROXIES=127.0.0.1`.
+- **`LIMIT_NOTICE_ADMIN`** (required in the compose example): the admin
+  address that gets sending-limit notices, or `off` for none.
 - **`RMAIL_SECRET_KEY_FILE`**: the compose example mounts `./secret.key` as a
   secret. rmail refuses to start when the file is accessible by group or
   others. The key is in no backup; keep a copy off the host together with
@@ -137,13 +141,22 @@ because they need DNS and signature downloads.
   check SPF, DKIM or DMARC on inbound mail; without `RSPAMD_HOST` (startup
   warning) spoofed sender domains, including your own, are accepted and DMARC
   `p=reject` is not enforced. `lab/rspamd/local.d/ratelimit.conf` caps each
-  authenticated user at 100 messages per hour (each recipient counts; over it
-  submission answers 451). Redis needs `REDIS_PASSWORD` and uses
-  `noeviction`, so Bayes data is never dropped silently: watch its memory.
+  authenticated user at 100 recipients per hour: rspamd adds one per envelope
+  recipient (rmail passes up to 100 per message), so a single message to 100
+  people uses the whole hour; over it submission answers 451. Redis needs
+  `REDIS_PASSWORD` (hex, `openssl rand -hex 24`: it goes into a quoted string
+  in rspamd's config) and uses `noeviction`, so Bayes data is never dropped
+  silently: watch its memory.
 - **ClamAV** reports files over its scan limits and password-protected
   archives; rmail rejects those with 554. Encrypted PDFs still pass.
 - **`LMTP_BIND`** must be a loopback or private address; set
   `LMTP_ALLOW_PUBLIC=true` to bind anything else (LMTP has no authentication).
+  `LMTP_ALLOW=<CIDR list>` (e.g. `172.18.0.0/16, 127.0.0.1`) refuses every
+  other peer with `554` at connect; unset, any peer that reaches the port is
+  served.
+- **Quota at RCPT**: the MX refuses a recipient for a full mailbox only when
+  every target of that address (all alias and forward targets) is a local
+  mailbox at or over its quota; otherwise it accepts and delivery decides.
 - **Message trace** keeps sender, recipients and status for 30 days. The
   compose example sets `MESSAGE_TRACE_SUBJECTS=false` (the binary's default is
   `true`). Login audit lines with user names and IPs go to the container log,
@@ -153,7 +166,8 @@ because they need DNS and signature downloads.
 
 - Let the proxy accept large bodies and stream them: ActiveSync sends up to
   60 MiB, webmail attachments up to 52 MiB (only on send and draft; other
-  webmail routes take 1 MiB). With nginx: `client_max_body_size 64m;` and, for
+  webmail routes take 1 MiB). rmail gives such a body 120 s plus its declared
+  size at 64 KiB/s to arrive, then drops the request. With nginx: `client_max_body_size 64m;` and, for
   `/Microsoft-Server-ActiveSync` and `/dav/`, `proxy_request_buffering off;`.
   Nginx Proxy Manager defaults to 1 MiB: add both to the host's custom config.
 - Always pass `X-Forwarded-For` (`proxy_set_header X-Forwarded-For
@@ -176,14 +190,18 @@ because they need DNS and signature downloads.
 
 ### Backups and monitoring
 
-- **Database**: `pg-backup` dumps daily and prunes dumps older than 14 days
+- **Database**: `pg-backup` (uid 999, so `backups/db` must be owned by
+  `999:999`) dumps daily and prunes dumps older than 14 days
   only after a successful dump, so failing dumps never delete good ones. Each
   good dump touches `backups/db/.last-ok`; the container turns unhealthy when it
   is older than 26 hours. Alert on that (or on the file's age from the host).
 - **Files**: with `BACKUP_INTERVAL_HOURS` (compose default 24) rmail backs up
   mail, DKIM keys, DAV, Sieve, TLS files and quarantine into
   `backups/files/rmail-<time>` whenever the newest backup is that old, keeping
-  `BACKUP_KEEP` (default 7). These are not encrypted and the directory is
+  `BACKUP_KEEP` (default 7). Each good run touches `backups/files/.last-ok`;
+  the rmail healthcheck fails when it is older than the interval plus 2 hours.
+  Files are created under umask 077, so only uid 10001 (`RMAIL_UID`) and root
+  can read them. These are not encrypted and the directory is
   writable by rmail, so a compromised host reaches them: copy `backups/` off
   the host with separate credentials (for example `restic` or `age` +
   `rclone` from cron), together with `secret.key` and `rmail.compose.env`.
@@ -256,6 +274,12 @@ characters, and a public `LMTP_BIND` without `LMTP_ALLOW_PUBLIC=true`. Admins
 without TOTP get an enrolment-only session until they add TOTP or a passkey
 (`ADMIN_REQUIRE_MFA=false` turns that off).
 
+Upgrade note (ops, 2026-11): the compose example now requires
+`LIMIT_NOTICE_ADMIN` (an address, or `off`). `pg-backup` runs as uid 999
+instead of root: run `sudo chown -R 999:999 backups/db` before updating, or
+dumps fail (its healthcheck turns unhealthy). Redis has a healthcheck and
+rspamd waits for it.
+
 `scripts/test-update.sh` exercises both paths against a real PostgreSQL in a
 throwaway compose project (needs Docker; removes everything afterwards): a
 successful update, and a broken image whose migration changes the schema and
@@ -317,6 +341,9 @@ without a limit rule notifies the admin only.
 |---|---|---|
 | `OUTBOUND_SCAN` | `on` when rspamd or ClamAV is configured | `off` sends outbound mail unscanned |
 | `OUTBOUND_SCAN_FAIL` | `defer` | Scanner down: `defer` answers `451 4.3.0` (the client retries), `accept` sends unscanned |
+| `SMTP_MAX_INFLIGHT_DATA_MB` | `250` | Process-wide budget (50–16384) for message bodies being received; one unauthenticated client IP may hold 2 × the maximum message size, one message's worth stays reserved for authenticated and LMTP sessions, and the DATA phase has a 10-minute deadline |
+| `POSTMASTER_ADDRESS` | `OUTBOUND_POSTMASTER`, then `postmaster@<MAIL_HOSTNAME>` | Where `postmaster@` and `abuse@` of every hosted domain go when not provisioned; startup warns if that address is refused |
+| `IMAP_SEARCH_MAX_BYTES` | `1073741824` (1 GiB) | Bytes one IMAP SEARCH may read; over it the command answers `NO [LIMIT]` |
 | `RSPAMD_TIMEOUT_SECS` / `CLAMAV_TIMEOUT_SECS` | `30` | Scanner request timeout (1–300 s); a timeout answers `451` |
 | `SMTP_MAX_CONNECTIONS` / `SMTP_MAX_CONNECTIONS_PER_IP` | `128` / `16` | Concurrent SMTP sessions per listener, total and per client IP |
 | `DKIM_REQUIRED` | `false` | `true` defers mail (`451 4.7.5`) when signing fails instead of sending it unsigned |
@@ -356,6 +383,11 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env \
 docker compose -f compose.example.yaml --env-file rmail.compose.env \
   --profile tools run --rm import import-legacy /data /data/dav /data/sieve /data/quarantine
 ```
+
+Imported password hashes keep their cost (often SHA512-CRYPT with the default
+5000 rounds; rmail creates new ones with 100000). They are strengthened only
+when the password is changed: rmail does not rehash at login, because a hash
+change deletes the account's passkeys. Ask users to change their password.
 
 Webmail settings from the legacy webmail database: the default identity's
 name and signature (HTML signatures become plain text) and canned responses

@@ -4,6 +4,7 @@
 #   cp rmail.compose.env.example rmail.compose.env   # fill in, chmod 600
 #   mkdir -p data backups/files backups/db certs postgres
 #   chown 10001:10001 data backups/files              # = RMAIL_UID:RMAIL_GID
+#   chown 999:999 backups/db                          # pg-backup (image's postgres uid)
 #   openssl rand -base64 32 > secret.key              # sealing key, see below
 #   chown 10001:10001 secret.key && chmod 400 secret.key
 #   cp /path/to/fullchain.pem /path/to/privkey.pem certs/
@@ -148,11 +149,15 @@ services:
       # The healthcheck fails below this much free space on /data (or <1%
       # free inodes).
       MIN_FREE_BYTES: "${MIN_FREE_BYTES:-2147483648}"
+      # Admin copy of sending-limit notices (one address, or off).
+      LIMIT_NOTICE_ADMIN: "${LIMIT_NOTICE_ADMIN:?}"
       # Optional settings: uncomment only when set in rmail.compose.env
       # (an empty value is an error for these).
       # ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?}"
       # BACKUP_KEEP: "${BACKUP_KEEP:?}"
       # HEARTBEAT_URL: "${HEARTBEAT_URL:?}"
+      # postmaster@/abuse@ of every hosted domain (default OUTBOUND_POSTMASTER).
+      # POSTMASTER_ADDRESS: "${POSTMASTER_ADDRESS:?}"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -179,9 +184,15 @@ services:
       # A directory mount, so a renewal that replaces the files is picked up.
       - "${RMAIL_CERTS:-./certs}:/certs:ro"
     secrets: [rmail-secret-key]
-    # Server ports, plus free space and inodes on /data (mail and queue).
+    # Server ports, free space and inodes on /data (mail and queue), and with
+    # scheduled file backups a last good one at most interval + 2 h old.
     healthcheck:
-      test: ["CMD-SHELL", "rmail healthcheck && rmail healthcheck disk"]
+      test:
+        - CMD-SHELL
+        - >-
+          rmail healthcheck && rmail healthcheck disk &&
+          { [ -z "$$BACKUP_INTERVAL_HOURS" ] ||
+          find /backups/.last-ok -mmin -$$(( ($$BACKUP_INTERVAL_HOURS + 2) * 60 )) | grep -q .; }
       interval: 30s
       timeout: 10s
       retries: 3
@@ -237,7 +248,9 @@ services:
   # Spam scoring, SPF/DKIM/DMARC checks and greylisting for inbound mail.
   rspamd:
     image: rspamd/rspamd:3.13@sha256:f20e9228ea498c258afb61d7260f6e0a5f7c7068c676daee0d6572267ce2d96c
-    depends_on: [redis]
+    depends_on:
+      redis:
+        condition: service_healthy
     environment:
       # Exposed to the config templates as env.CONTROLLER_PASSWORD_HASH.
       RSPAMD_CONTROLLER_PASSWORD_HASH: "${RSPAMD_PASSWORD_HASH:?}"
@@ -270,6 +283,12 @@ services:
     entrypoint: ["sh", "-c", "exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
     environment:
       REDIS_PASSWORD: "${REDIS_PASSWORD:?}"
+    # REDISCLI_AUTH keeps the password off the command line.
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     volumes:
       - redis-data:/data
     networks: [back]
@@ -325,11 +344,15 @@ services:
     restart: unless-stopped
 
   # Daily PostgreSQL dump (kept 14 days) as the read-only rmail_backup role.
-  # Files are 0600. With BACKUP_AGE_RECIPIENT set, dumps are encrypted with
+  # Runs as uid 999 (the image's postgres user), so backups/db must be owned
+  # by 999:999 (chown -R on existing installs). Files are 0600. With BACKUP_AGE_RECIPIENT set, dumps are encrypted with
   # age and the run fails instead of writing plaintext when age is missing;
   # mount a static age binary then (see the commented volume below).
   pg-backup:
     image: postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
+    # Not root: with every capability dropped, root could not write a
+    # directory it does not own anyway.
+    user: "999:999"
     entrypoint: ["bash", "-c"]
     command:
       - >

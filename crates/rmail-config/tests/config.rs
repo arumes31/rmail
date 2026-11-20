@@ -956,6 +956,24 @@ fn lmtp_bind_is_optional_and_must_be_unique() {
 }
 
 #[test]
+fn lmtp_allow_is_optional_and_must_name_networks() {
+    assert!(parse(&[DB]).unwrap().lmtp_allow.is_none());
+    let acl = parse(&[DB, ("LMTP_ALLOW", "172.18.0.0/16, 127.0.0.1")])
+        .unwrap()
+        .lmtp_allow
+        .unwrap();
+    assert!(acl.contains("172.18.3.4".parse().unwrap()));
+    assert!(!acl.contains("10.0.0.1".parse().unwrap()));
+    for bad in ["", " ", "not-a-net"] {
+        assert_eq!(
+            parse(&[DB, ("LMTP_ALLOW", bad)]).unwrap_err().field,
+            "LMTP_ALLOW",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn lmtp_bind_must_be_private_unless_explicitly_public() {
     for private in ["127.0.0.1:24", "172.18.0.5:24", "[::1]:24", "[fd00::5]:24"] {
         assert!(parse(&[DB, ("LMTP_BIND", private)]).is_ok(), "{private}");

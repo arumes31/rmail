@@ -1324,6 +1324,7 @@ async fn serve() -> Result<(), String> {
                         ..rmail::lmtp::Config::new(config.mail_hostname.clone())
                     },
                     rmail::lmtp_server::ListenerLimits::default(),
+                    config.lmtp_allow.clone(),
                     move || Ok(make_sink()),
                     Some(dovecot_stats.clone()),
                     Some(connections.clone()),
