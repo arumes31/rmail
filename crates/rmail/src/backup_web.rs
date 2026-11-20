@@ -12,7 +12,7 @@
 //! PostgreSQL is not part of these backups; dump it with `pg_dump`. Restore
 //! writes a fresh directory only, with the services stopped (CLI).
 //! After each successful backup only the newest `BACKUP_KEEP` (default 7)
-//! complete `rmail-*` backups are kept.
+//! complete `rmail-*` backups are kept, and `BACKUP_DIR/.last-ok` is touched.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,7 +197,12 @@ impl BackupWeb {
                         .map_err(|_| "backup done, but old backups could not be pruned".to_owned())
                 });
             match &result {
-                Ok(()) => eprintln!("rmail: file backup {name} done"),
+                Ok(()) => {
+                    eprintln!("rmail: file backup {name} done");
+                    if stamp(&self.target, std::time::SystemTime::now()).is_err() {
+                        eprintln!("rmail: cannot touch {STAMP} in BACKUP_DIR");
+                    }
+                }
                 Err(error) => eprintln!("rmail: file backup {name} FAILED: {error}"),
             }
             if let Ok(mut last) = self.last_error.lock() {
@@ -216,6 +221,8 @@ impl BackupWeb {
         interval: std::time::Duration,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
+        let target = self.target.clone();
+        let _ = tokio::task::spawn_blocking(move || seed_stamp(&target)).await;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -235,8 +242,29 @@ impl BackupWeb {
     }
 }
 
+/// Touched after each good backup; the compose healthcheck flags a stale one.
+const STAMP: &str = ".last-ok";
+
+fn stamp(target: &Path, at: std::time::SystemTime) -> std::io::Result<()> {
+    std::fs::File::create(target.join(STAMP))?.set_modified(at)
+}
+
+/// Without a stamp (first start after an upgrade), date it to the newest
+/// complete backup, so a fresh backup does not read as stale until the next run.
+fn seed_stamp(target: &Path) {
+    if !target.join(STAMP).exists()
+        && let Some(at) = newest_backup_time(target)
+    {
+        let _ = stamp(target, at);
+    }
+}
+
 /// Age of the newest complete backup (by its manifest's mtime).
 fn newest_backup_age(target: &Path) -> Option<std::time::Duration> {
+    newest_backup_time(target).map(|newest| newest.elapsed().unwrap_or_default())
+}
+
+fn newest_backup_time(target: &Path) -> Option<std::time::SystemTime> {
     std::fs::read_dir(target)
         .ok()?
         .flatten()
@@ -251,7 +279,6 @@ fn newest_backup_age(target: &Path) -> Option<std::time::Duration> {
                 .ok()
         })
         .max()
-        .map(|newest| newest.elapsed().unwrap_or_default())
 }
 
 /// Remove all but the newest `keep` complete backups (`rmail-<stamp>` with a
@@ -336,6 +363,30 @@ mod tests {
         std::fs::write(root.path().join("rmail-20261101-000000/manifest"), b"x").unwrap();
         let age = newest_backup_age(root.path()).unwrap();
         assert!(age < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stamp_is_seeded_from_the_newest_backup_only_when_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let mtime = |p: &Path| p.metadata().unwrap().modified().unwrap();
+        let stamp_path = root.path().join(STAMP);
+        seed_stamp(root.path());
+        assert!(!stamp_path.exists(), "no backup, no stamp");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        let dir = root.path().join("rmail-20261101-000000");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create(dir.join("manifest"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        seed_stamp(root.path());
+        assert_eq!(mtime(&stamp_path), old);
+        // An existing stamp is left alone; a good run moves it to now.
+        stamp(root.path(), std::time::SystemTime::now()).unwrap();
+        let now = mtime(&stamp_path);
+        seed_stamp(root.path());
+        assert_eq!(mtime(&stamp_path), now);
+        assert!(now > old);
     }
 
     #[test]
