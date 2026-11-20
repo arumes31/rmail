@@ -169,11 +169,7 @@
   const { createPasskey, getPasskey } = window.rmailPasskeys;
 
   function passkeyError(error) {
-    if (!window.PublicKeyCredential) return "This browser does not support passkeys.";
-    if (error && error.name === "NotAllowedError") return "The passkey prompt was cancelled or timed out.";
-    if (error && error.name === "InvalidStateError") return "This passkey is already registered.";
-    if (error && error.name === "SecurityError") return "Passkeys need this page to be opened under the mail server's host name over HTTPS.";
-    return (error && error.message) || "The passkey could not be used.";
+    return window.rmailPasskeys.passkeyError(error, "the mail server");
   }
 
   // Settings section: list, add, rename and remove the mailbox's passkeys.
@@ -1179,11 +1175,11 @@ ${state.signature}${draft.text}` : draft.text;
     for (const [value, label] of [["", "Follow the system"], ["light", "Light"], ["dark", "Dark"]]) {
       const option = node("option", "", label);
       option.value = value;
-      option.selected = (storedTheme() || "") === value;
+      option.selected = (localSetting("rmail.web.theme") || "") === value;
       theme.appendChild(option);
     }
     theme.addEventListener("change", () => {
-      storedTheme(theme.value);
+      localSetting("rmail.web.theme", theme.value);
       applyTheme();
     });
     look.appendChild(labelled("Theme ", theme));
@@ -2227,17 +2223,8 @@ ${state.signature}${draft.text}` : draft.text;
   }
   window.setInterval(checkReminders, 30000);
 
-  function storedTheme(value) {
-    try {
-      if (value !== undefined) window.localStorage.setItem("rmail.web.theme", value);
-      return window.localStorage.getItem("rmail.web.theme");
-    } catch (_) {
-      return null;
-    }
-  }
-
   function applyTheme() {
-    const choice = storedTheme();
+    const choice = localSetting("rmail.web.theme");
     const dark = choice ? choice === "dark" : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
     document.body.classList.toggle("is-dark", Boolean(dark));
   }

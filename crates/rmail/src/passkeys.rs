@@ -1027,7 +1027,7 @@ async fn mail_register_start(
 /// Check the mailbox's current password with the login-failure budget of a
 /// password sign-in; `Some` is the refusal. Wrong is 403: a 401 would end the
 /// webmail session.
-async fn mailbox_password(
+pub(crate) async fn mailbox_password(
     users: &UserQuarantineState,
     client: Client,
     address: &str,
