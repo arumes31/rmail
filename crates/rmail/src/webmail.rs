@@ -140,6 +140,7 @@ impl WebmailState {
             .route("/api/v1/user/mail/folders/empty", post(empty_folder))
             .route("/api/v1/user/mail/messages", get(messages))
             .route("/api/v1/user/mail/message", get(message))
+            .route("/api/v1/user/mail/view", get(view))
             .route("/api/v1/user/mail/search", get(search))
             .route("/api/v1/user/mail/attachment", get(attachment))
             .route("/api/v1/user/mail/attachments.zip", get(attachments_zip))
@@ -161,6 +162,7 @@ impl WebmailState {
             )
             .route("/api/v1/user/mail/sieve", axum::routing::put(put_sieve))
             .route("/api/v1/user/mail/prefs", get(get_prefs).put(put_prefs))
+            .route("/api/v1/user/mail/trusted", post(set_trusted))
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/password", post(change_password))
             .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
@@ -179,6 +181,10 @@ impl WebmailState {
             .users
             .signed_in(headers)
             .ok_or_else(|| reply(StatusCode::UNAUTHORIZED, "sign in first"))?;
+        self.open_address(&address)
+    }
+
+    fn open_address(&self, address: &str) -> Result<UserMailbox, Response> {
         let (username, domain) = address
             .split_once('@')
             .ok_or_else(|| reply(StatusCode::UNAUTHORIZED, "sign in first"))?;
@@ -809,9 +815,16 @@ async fn message(
     headers: HeaderMap,
     Query(query): Query<MessageQuery>,
 ) -> Response {
-    let mut mailbox = match state.open(&headers) {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let mut mailbox = match state.open_address(&address) {
         Ok(mailbox) => mailbox,
         Err(response) => return response,
+    };
+    let trusted_senders = match &state.pool {
+        Some(pool) => load_prefs(pool, &address).await.trusted_senders,
+        None => Vec::new(),
     };
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;
@@ -836,6 +849,10 @@ async fn message(
             }
             None => (None, 0),
         };
+        let html_view = html
+            .as_ref()
+            .and_then(|_| view_link(&address, &query.folder, message.uid));
+        let remote_images = html.as_deref().is_some_and(has_remote_images);
         let attachments: Vec<Value> = parts
             .iter()
             .enumerate()
@@ -872,12 +889,163 @@ async fn message(
             "flagged": has(&message.flags, "\\Flagged"),
             "text": body("text/plain"),
             "html": html,
+            "html_view": html_view,
+            "remote_images": remote_images,
+            "from_address": sender_address(&field("from")),
+            "trusted": is_trusted(&trusted_senders, &sender_address(&field("from"))),
             "inline_images": inline_images,
             "attachments": attachments,
             "security": security_of(&message.raw),
             "invite": parts.iter().any(crate::itip::is_invite),
         }))
         .into_response())
+    })
+    .await
+}
+
+/// How long a formatted-view link works after the message was opened.
+const VIEW_LINK_SECS: u64 = 600;
+
+fn view_key() -> &'static ring::hmac::Key {
+    static KEY: std::sync::LazyLock<ring::hmac::Key> = std::sync::LazyLock::new(|| {
+        let mut secret = [0u8; 32];
+        crate::util::fill_random(&mut secret).expect("system RNG");
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret)
+    });
+    &KEY
+}
+
+fn view_signed(address: &str, folder: &str, uid: u32, expires: u64) -> String {
+    format!("{address}\n{folder}\n{uid}\n{expires}")
+}
+
+/// A link that shows one message's HTML in the reading pane's frame. The
+/// sandboxed frame cannot send the session token, so the link carries an
+/// HMAC (per-process key) over who, which message and until when.
+fn view_link(address: &str, folder: &str, uid: u32) -> Option<String> {
+    let expires = crate::util::unix_now().checked_add(VIEW_LINK_SECS)?;
+    let tag = ring::hmac::sign(
+        view_key(),
+        view_signed(address, folder, uid, expires).as_bytes(),
+    );
+    let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "/api/v1/user/mail/view?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("a", address)
+            .append_pair("f", folder)
+            .append_pair("u", &uid.to_string())
+            .append_pair("e", &expires.to_string())
+            .append_pair("s", &hex)
+            .finish()
+    ))
+}
+
+/// `src`/`background`/`url(...)` pointing at http(s): images the formatted
+/// view blocks until the reader asks for them.
+fn has_remote_images(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    [
+        "src=\"http",
+        "src='http",
+        "src=http",
+        "background=\"http",
+        "url(http",
+        "url(\"http",
+        "url('http",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[derive(Deserialize)]
+struct ViewQuery {
+    a: String,
+    f: String,
+    u: u32,
+    e: u64,
+    s: String,
+    remote: Option<u8>,
+}
+
+/// The message HTML as its own document, for the reading pane's sandboxed
+/// frame. Its policy allows the inline styles and `data:` images and fonts
+/// email depends on (the page's own policy, which a `srcdoc` frame inherits,
+/// blocks them), never scripts, and remote images only with `remote=1`.
+async fn view(State(state): State<Arc<WebmailState>>, Query(query): Query<ViewQuery>) -> Response {
+    let signature = (0..query.s.len())
+        .step_by(2)
+        .map(|i| {
+            query
+                .s
+                .get(i..i + 2)
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>();
+    let valid = query.e >= crate::util::unix_now()
+        && signature.is_some_and(|signature| {
+            ring::hmac::verify(
+                view_key(),
+                view_signed(&query.a, &query.f, query.u, query.e).as_bytes(),
+                &signature,
+            )
+            .is_ok()
+        });
+    if !valid {
+        return reply(
+            StatusCode::FORBIDDEN,
+            "this view link has expired; open the message again",
+        );
+    }
+    let mailbox = match state.open_address(&query.a) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let remote = query.remote == Some(1);
+    blocking(move || {
+        let message = load(&mailbox, &query.f, query.u)?;
+        let parts = crate::mime::parts(&message.raw);
+        let html = parts
+            .iter()
+            .find(|p| !p.attachment && p.media_type == "text/html")
+            .map(|p| p.text().chars().take(MAX_BODY_CHARS).collect::<String>())
+            .ok_or_else(|| reply(StatusCode::NOT_FOUND, "no formatted version"))?;
+        let (html, _) = inline_cid_images(&html, &parts);
+        // Links open in a new tab (the frame may open popups, nothing else).
+        let document =
+            format!("<!doctype html><meta charset=\"utf-8\"><base target=\"_blank\">{html}");
+        let images = if remote {
+            "data: https: http:"
+        } else {
+            "data:"
+        };
+        let policy = format!(
+            "default-src 'none'; style-src 'unsafe-inline'; img-src {images}; font-src data:; \
+             media-src data:; form-action 'none'; frame-ancestors 'self'; \
+             sandbox allow-popups allow-popups-to-escape-sandbox"
+        );
+        let mut response = document.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
+        if let Ok(policy) = HeaderValue::from_str(&policy) {
+            headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+        }
+        Ok(response)
     })
     .await
 }
@@ -1762,6 +1930,42 @@ struct Prefs {
     /// Saved text snippets to insert while writing.
     #[serde(default)]
     canned: Vec<Canned>,
+    /// Senders (`user@example.com`) or domains (`@example.com`) whose
+    /// messages show remote images. Changed only through `/mail/trusted`.
+    #[serde(default)]
+    trusted_senders: Vec<String>,
+}
+
+const MAX_TRUSTED_SENDERS: usize = 1000;
+
+/// `sender` (address or `@domain`) normalized, or `None` when it is not one.
+fn trusted_entry(sender: &str) -> Option<String> {
+    let entry = sender.trim().to_ascii_lowercase();
+    let (local, domain) = entry.rsplit_once('@')?;
+    let ok = entry.len() <= 254
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !local.contains('@')
+        && !entry
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | ','));
+    ok.then_some(entry)
+}
+
+fn is_trusted(list: &[String], sender: &str) -> bool {
+    let sender = sender.to_ascii_lowercase();
+    let domain = sender.rsplit_once('@').map(|(_, d)| format!("@{d}"));
+    list.iter()
+        .any(|t| *t == sender || Some(t) == domain.as_ref())
+}
+
+/// The bare address of a From header (`Name <a@b>` or `a@b`), lowercased.
+fn sender_address(from: &str) -> String {
+    let inner = match (from.rfind('<'), from.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &from[open + 1..close],
+        _ => from,
+    };
+    inner.trim().to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -1901,7 +2105,7 @@ async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -
 async fn put_prefs(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
-    Json(prefs): Json<Prefs>,
+    Json(mut prefs): Json<Prefs>,
 ) -> Response {
     let Some(address) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -1932,13 +2136,19 @@ async fn put_prefs(
             "paste an ASCII-armored PGP public key (BEGIN PGP PUBLIC KEY BLOCK)",
         );
     }
-    let value = serde_json::to_value(&prefs).unwrap_or_default();
+    // The settings page does not send the trusted senders; keep them.
+    prefs.trusted_senders = load_prefs(pool, &address).await.trusted_senders;
+    save_prefs(pool, &address, &prefs).await
+}
+
+async fn save_prefs(pool: &sqlx::PgPool, address: &str, prefs: &Prefs) -> Response {
+    let value = serde_json::to_value(prefs).unwrap_or_default();
     match sqlx::query(
         "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
             revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
     )
-    .bind(prefs_key(&address))
+    .bind(prefs_key(address))
     .bind(value)
     .execute(pool)
     .await
@@ -1946,6 +2156,41 @@ async fn put_prefs(
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
     }
+}
+
+#[derive(Deserialize)]
+struct TrustedRequest {
+    sender: String,
+    trusted: bool,
+}
+
+/// Add or remove one trusted sender (address or `@domain`).
+async fn set_trusted(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<TrustedRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = &state.pool else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    let Some(entry) = trusted_entry(&request.sender) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "enter an address (name@example.com) or a domain (@example.com)",
+        );
+    };
+    let mut prefs = load_prefs(pool, &address).await;
+    prefs.trusted_senders.retain(|t| *t != entry);
+    if request.trusted {
+        if prefs.trusted_senders.len() >= MAX_TRUSTED_SENDERS {
+            return reply(StatusCode::BAD_REQUEST, "at most 1000 trusted senders");
+        }
+        prefs.trusted_senders.push(entry);
+    }
+    save_prefs(pool, &address, &prefs).await
 }
 
 /// The mailbox address plus forward-only aliases (groups) that deliver to it.
@@ -2441,6 +2686,60 @@ async fn answer_invite(
 mod tests {
     use super::*;
     use crate::maildir::{Maildir, MaildirLimits};
+
+    #[test]
+    fn trusted_senders_match_an_address_or_its_domain() {
+        assert_eq!(
+            trusted_entry(" News@Shop.Example "),
+            Some("news@shop.example".into())
+        );
+        assert_eq!(trusted_entry("@shop.example"), Some("@shop.example".into()));
+        for bad in [
+            "",
+            "shop.example",
+            "a@b",
+            "a b@c.example",
+            "<a@c.example>",
+            "a@@c.example",
+        ] {
+            assert_eq!(trusted_entry(bad), None, "{bad}");
+        }
+        let list = vec!["news@shop.example".to_owned(), "@bank.example".to_owned()];
+        assert!(is_trusted(&list, "News@Shop.Example"));
+        assert!(is_trusted(&list, "alerts@bank.example"));
+        assert!(!is_trusted(&list, "other@shop.example"));
+        assert!(!is_trusted(&list, "x@evilbank.example"));
+        assert_eq!(
+            sender_address("Shop News <News@Shop.Example>"),
+            "news@shop.example"
+        );
+        assert_eq!(sender_address(" a@b.example "), "a@b.example");
+    }
+
+    #[test]
+    fn remote_images_are_detected_and_view_links_verify() {
+        assert!(has_remote_images(r#"<img SRC="https://t.example/p.gif">"#));
+        assert!(has_remote_images(
+            r#"<td style="background:url('http://x.example/b.png')">"#
+        ));
+        assert!(!has_remote_images(
+            r#"<img src="data:image/png;base64,AA=="><a href="https://x.example">"#
+        ));
+        let link = view_link("ann@example.com", "INBOX.IT", 7).unwrap();
+        let query: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(link.split_once('?').unwrap().1.as_bytes())
+                .into_owned()
+                .collect();
+        let expires: u64 = query["e"].parse().unwrap();
+        let tag: Vec<u8> = (0..query["s"].len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&query["s"][i..i + 2], 16).unwrap())
+            .collect();
+        let signed = |folder: &str, uid| view_signed("ann@example.com", folder, uid, expires);
+        assert!(ring::hmac::verify(view_key(), signed("INBOX.IT", 7).as_bytes(), &tag).is_ok());
+        assert!(ring::hmac::verify(view_key(), signed("INBOX.IT", 8).as_bytes(), &tag).is_err());
+        assert!(ring::hmac::verify(view_key(), signed("INBOX", 7).as_bytes(), &tag).is_err());
+    }
 
     #[test]
     fn sent_and_draft_copies_respect_the_operator_quota() {

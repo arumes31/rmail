@@ -1432,6 +1432,36 @@
   font-family: inherit;
 }
 
+.web-reading__blocked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--mt-border);
+  background: var(--mt-blue-wash);
+  color: var(--mt-text);
+  font-size: 13px;
+}
+
+body.web.is-dark .web-reading__blocked {
+  background: transparent;
+}
+
+.web-trusted {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.web-trusted__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .web-reading__frame {
   width: 100%;
   min-height: 60vh;

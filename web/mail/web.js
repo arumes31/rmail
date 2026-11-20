@@ -676,29 +676,60 @@
     }
 
     const content = node("div", "web-reading__content");
-    // Formatted view when there is no plain text or it has inline images;
-    // the frame stays sandboxed and the page CSP blocks remote content.
+    // Formatted view by default, from its own URL (a sandboxed frame with an
+    // email policy: inline styles and embedded images, never scripts).
+    // Remote images and other external content load only for trusted
+    // senders or when the reader asks, as in Outlook.
+    let remote = Boolean(data.trusted);
     const showBody = (html) => {
       content.textContent = "";
-      if (html) {
+      if (html && data.html_view) {
+        if (data.remote_images && !remote) {
+          const bar = node("div", "web-reading__blocked");
+          bar.appendChild(node("span", "", "Images and external content in this message were blocked to protect your privacy."));
+          const load = node("button", "mt-btn mt-btn--link", "Load images");
+          load.type = "button";
+          load.addEventListener("click", () => {
+            remote = true;
+            showBody(true);
+          });
+          bar.appendChild(load);
+          if (data.from_address) {
+            const trust = node("button", "mt-btn mt-btn--link", `Always trust ${data.from_address}`);
+            trust.type = "button";
+            trust.addEventListener("click", async () => {
+              try {
+                await api("/mail/trusted", { method: "POST", body: { sender: data.from_address, trusted: true } });
+                data.trusted = true;
+                remote = true;
+                toast(`Images from ${data.from_address} will load.`);
+                showBody(true);
+              } catch (error) {
+                toast(error.message, "error");
+              }
+            });
+            bar.appendChild(trust);
+          }
+          content.appendChild(bar);
+        }
         const frame = document.createElement("iframe");
         frame.className = "web-reading__frame";
-        frame.setAttribute("sandbox", "");
+        frame.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
         frame.setAttribute("referrerpolicy", "no-referrer");
         frame.title = "Message content";
-        frame.srcdoc = data.html;
+        frame.src = data.html_view + (remote ? "&remote=1" : "");
         content.appendChild(frame);
       } else {
         content.appendChild(node("div", "web-reading__text", data.text || "(This message has no text.)"));
       }
-      if (data.text && data.html) {
+      if (data.text && data.html_view) {
         const toggle = node("button", "mt-btn mt-btn--link", html ? "Show plain text" : "Show formatted");
         toggle.type = "button";
         toggle.addEventListener("click", () => showBody(!html));
         content.prepend(toggle);
       }
     };
-    showBody(Boolean(data.html) && (!data.text || data.inline_images > 0));
+    showBody(Boolean(data.html_view));
     reading.appendChild(content);
     return reading;
   }
@@ -1308,6 +1339,31 @@ ${state.signature}${draft.text}` : draft.text;
     personal.appendChild(newCanned);
     personal.appendChild(node("p", "web-setting__hint", "Insert them while writing from the list next to Send."));
     personal.appendChild(savePrefs);
+    // Senders whose messages load remote images ("Always trust" in a message).
+    personal.appendChild(node("span", "web-setting__label", "Trusted senders"));
+    const trusted = node("div", "web-trusted");
+    const renderTrusted = (list) => {
+      trusted.textContent = "";
+      if (!list.length) trusted.appendChild(node("p", "web-setting__hint", "None yet. Use “Always trust” above a message to add one."));
+      for (const sender of list) {
+        const row = node("div", "web-trusted__row");
+        row.appendChild(node("span", "", sender));
+        const remove = node("button", "mt-btn mt-btn--link", "Remove");
+        remove.type = "button";
+        remove.addEventListener("click", async () => {
+          try {
+            await api("/mail/trusted", { method: "POST", body: { sender, trusted: false } });
+            renderTrusted(list.filter((s) => s !== sender));
+          } catch (error) {
+            toast(error.message, "error");
+          }
+        });
+        row.appendChild(remove);
+        trusted.appendChild(row);
+      }
+    };
+    renderTrusted(prefs.trusted_senders || []);
+    personal.appendChild(trusted);
     const currentPassword = node("input", "mt-input");
     currentPassword.type = "password";
     currentPassword.autocomplete = "current-password";
