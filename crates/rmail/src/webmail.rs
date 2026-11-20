@@ -140,7 +140,6 @@ impl WebmailState {
             .route("/api/v1/user/mail/folders/empty", post(empty_folder))
             .route("/api/v1/user/mail/messages", get(messages))
             .route("/api/v1/user/mail/message", get(message))
-            .route("/api/v1/user/mail/view", get(view))
             .route("/api/v1/user/mail/search", get(search))
             .route("/api/v1/user/mail/attachment", get(attachment))
             .route("/api/v1/user/mail/attachments.zip", get(attachments_zip))
@@ -172,6 +171,9 @@ impl WebmailState {
                 self.users.clone(),
                 crate::user_quarantine::require_session,
             ))
+            // Outside the session layer: the reading pane's sandboxed frame
+            // cannot send the token; the link's own HMAC authorizes it.
+            .route("/api/v1/user/mail/view", get(view))
             .with_state(self)
     }
 
@@ -3214,6 +3216,82 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         let (status, _, _) =
             call(&router, "POST", "/api/v1/user/mail/send", token, Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn html_mail_opens_in_the_signed_view_with_remote_content_blocked() {
+        let (_dir, router, token, maildir_path) = setup();
+        Maildir::open(&maildir_path)
+            .unwrap()
+            .deliver(
+                b"From: Shop <news@shop.example>\r\nSubject: Sale\r\n\
+Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+--a\r\nContent-Type: text/plain\r\n\r\nSale!\r\n\
+--a\r\nContent-Type: text/html\r\n\r\n<p style=\"color:red\">Sale!</p><img src=\"https://t.shop.example/p.gif\">\r\n--a--\r\n",
+                MaildirLimits::default(),
+            )
+            .unwrap();
+        let token = Some(token.as_str());
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/messages?folder=INBOX",
+            token,
+            None,
+        )
+        .await;
+        let list = json_of(&body);
+        let uid = list["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["subject"] == "Sale")
+            .unwrap()["uid"]
+            .as_u64()
+            .unwrap();
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            &format!("/api/v1/user/mail/message?folder=INBOX&uid={uid}"),
+            token,
+            None,
+        )
+        .await;
+        let message = json_of(&body);
+        assert_eq!(message["remote_images"], true);
+        assert_eq!(message["trusted"], false);
+        assert_eq!(message["from_address"], "news@shop.example");
+        let link = message["html_view"].as_str().unwrap().to_owned();
+
+        // No session: the frame cannot send one; the signature is enough.
+        let (status, html, headers) = call(&router, "GET", &link, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&html).contains("<p style=\"color:red\">Sale!</p>"));
+        let policy = headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            policy.contains("style-src 'unsafe-inline'") && policy.contains("img-src data:;"),
+            "{policy}"
+        );
+        assert!(
+            policy.contains("sandbox") && !policy.contains("allow-scripts"),
+            "{policy}"
+        );
+        let (_, _, headers) = call(&router, "GET", &format!("{link}&remote=1"), None, None).await;
+        assert!(
+            headers[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("img-src data: https:")
+        );
+        // A changed message number is refused.
+        let tampered = link.replace(&format!("u={uid}"), &format!("u={}", uid + 1));
+        assert_eq!(
+            call(&router, "GET", &tampered, None, None).await.0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
