@@ -301,6 +301,13 @@ pub(crate) async fn read_body(
     if declared_length(headers).is_some_and(|n| n > limit as u64) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    // The base deadline plus the declared size at a 64 KiB/s floor: a slow
+    // mobile link still gets a large attachment through, a trickling client
+    // cannot hold its slot much longer than an honest one would need.
+    const MIN_BODY_RATE: u64 = 64 * 1024;
+    let deadline = deadline
+        + declared_length(headers)
+            .map_or(Duration::ZERO, |n| Duration::from_secs(n / MIN_BODY_RATE));
     use http_body_util::BodyExt;
     let collect = http_body_util::Limited::new(body, limit).collect();
     match tokio::time::timeout(deadline, collect).await {

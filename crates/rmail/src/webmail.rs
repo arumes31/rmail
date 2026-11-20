@@ -204,7 +204,8 @@ const LARGE_BODY_PERMITS: usize = 8;
 /// Large bodies one account may have in flight, so one user cannot take
 /// every permit.
 const LARGE_BODY_PER_USER: usize = 2;
-/// A trickled upload loses its permit after this long.
+/// A trickled upload loses its permit after this long, plus its declared
+/// size at 64 KiB/s (see `activesync::read_body`).
 pub(crate) const BODY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Global plus per-account cap on concurrently buffered large request bodies.
