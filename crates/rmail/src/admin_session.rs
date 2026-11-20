@@ -133,7 +133,7 @@ impl Role {
     }
 }
 
-/// Set by the admin API layer ([`crate::admin_api::with_auth`]) on GET/HEAD
+/// Set by the admin API layer ([`crate::admin_api::with_auth_scoped`]) on GET/HEAD
 /// requests only, after removing any client-supplied copy. A viewer session
 /// is accepted only on requests that carry it.
 pub const READ_ONLY_MARKER: &str = "x-rmail-read-only";
@@ -260,21 +260,8 @@ impl SessionStore {
         })
     }
 
-    /// Verify credentials and create a session token (returned exactly once).
-    pub async fn login(
-        &self,
-        lookup: &dyn AdminUserLookup,
-        username: &str,
-        password: &[u8],
-        now_ms: u64,
-        client: Option<std::net::IpAddr>,
-    ) -> Result<(String, Role, u64), SessionError> {
-        self.login_with_code(lookup, username, password, None, now_ms, client)
-            .await
-    }
-
-    /// [`Self::login`] plus the authenticator code for accounts with
-    /// two-factor sign-in.
+    /// Verify credentials (plus the authenticator code for accounts with
+    /// two-factor sign-in) and create a session token (returned exactly once).
     pub async fn login_with_code(
         &self,
         lookup: &dyn AdminUserLookup,
@@ -1169,19 +1156,26 @@ mod tests {
         let admin: std::net::IpAddr = "192.0.2.10".parse().unwrap();
         for attempt in 0..10 {
             let _ = store
-                .login(lookup.as_ref(), ADMIN, b"wrong", attempt, Some(stranger))
+                .login_with_code(
+                    lookup.as_ref(),
+                    ADMIN,
+                    b"wrong",
+                    None,
+                    attempt,
+                    Some(stranger),
+                )
                 .await;
         }
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(stranger))
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 20, Some(stranger))
                 .await
                 .err(),
             Some(SessionError::Throttled)
         );
         assert!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(admin))
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 20, Some(admin))
                 .await
                 .is_ok()
         );
@@ -1245,7 +1239,7 @@ mod tests {
             record.domains = vec!["example.test".into()];
         }
         let (token, role, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 0, None)
             .await
             .unwrap();
         assert_eq!(role, Role::Domain);
@@ -1273,7 +1267,7 @@ mod tests {
         // Another account's admin session has no domain scope.
         lookup.put("root", 2, PASSWORD, false);
         let (admin, _, _) = store
-            .login(lookup.as_ref(), "root", PASSWORD, 0, None)
+            .login_with_code(lookup.as_ref(), "root", PASSWORD, None, 0, None)
             .await
             .unwrap();
         assert_eq!(store.domain_scope(&bearer_headers(&admin), 1), None);
@@ -1372,7 +1366,7 @@ mod tests {
         };
         let (store, lookup) = store(limits);
         let (token, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 1_000, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 1_000, None)
             .await
             .unwrap();
         let headers = bearer_headers(&token);
@@ -1429,7 +1423,7 @@ mod tests {
             Fake::new(),
         );
         let (token, _, _) = plain
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 1_000, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 1_000, None)
             .await
             .unwrap();
         assert!(
@@ -1446,7 +1440,7 @@ mod tests {
         *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 59_000, None)
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 59_000, None)
                 .await
                 .unwrap_err(),
             SessionError::CodeRequired
@@ -1481,7 +1475,7 @@ mod tests {
         // A wrong password never reveals whether a code is needed.
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, b"wrong", 59_000, None)
+                .login_with_code(lookup.as_ref(), ADMIN, b"wrong", None, 59_000, None)
                 .await
                 .unwrap_err(),
             SessionError::InvalidCredentials
@@ -1507,7 +1501,7 @@ mod tests {
     async fn idle_sessions_end_and_requests_keep_them_alive() {
         let (store, lookup) = store(SessionLimits::default());
         let (token, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 0, None)
             .await
             .unwrap();
         let headers = bearer_headers(&token);
@@ -1539,13 +1533,13 @@ mod tests {
         for n in 0..50u8 {
             let client = std::net::IpAddr::from([203, 0, 113, n]);
             let _ = store
-                .login(lookup.as_ref(), ADMIN, b"wrong", 10, Some(client))
+                .login_with_code(lookup.as_ref(), ADMIN, b"wrong", None, 10, Some(client))
                 .await;
         }
         let fresh = std::net::IpAddr::from([198, 51, 100, 9]);
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(fresh))
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 20, Some(fresh))
                 .await
                 .unwrap_err(),
             SessionError::Throttled
@@ -1554,7 +1548,7 @@ mod tests {
         lookup.put("ops2", 2, PASSWORD, false);
         assert!(
             store
-                .login(lookup.as_ref(), "ops2", PASSWORD, 20, Some(fresh))
+                .login_with_code(lookup.as_ref(), "ops2", PASSWORD, None, 20, Some(fresh))
                 .await
                 .is_ok()
         );
@@ -1568,7 +1562,7 @@ mod tests {
     async fn login_grants_a_hashed_bounded_session() {
         let (store, lookup) = store(SessionLimits::default());
         let (token, role, expires_at) = store
-            .login(lookup.as_ref(), "OPS", PASSWORD, 1_000, None)
+            .login_with_code(lookup.as_ref(), "OPS", PASSWORD, None, 1_000, None)
             .await
             .unwrap();
         assert_eq!(role, Role::Admin);
@@ -1635,7 +1629,7 @@ mod tests {
         for username in ["ops@example.test", "", "a b", &"a".repeat(65)] {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), username, PASSWORD, 0, None)
+                    .login_with_code(lookup.as_ref(), username, PASSWORD, None, 0, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidUsername,
@@ -1645,7 +1639,7 @@ mod tests {
         assert_eq!(lookup.lookups.load(Ordering::Relaxed), 0);
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, b"", 0, None)
+                .login_with_code(lookup.as_ref(), ADMIN, b"", None, 0, None)
                 .await
                 .unwrap_err(),
             SessionError::InvalidPassword
@@ -1663,7 +1657,7 @@ mod tests {
         ] {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), username, password, 0, None)
+                    .login_with_code(lookup.as_ref(), username, password, None, 0, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidCredentials,
@@ -1674,7 +1668,7 @@ mod tests {
         lookup.fail.store(true, Ordering::Relaxed);
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 0, None)
                 .await
                 .unwrap_err(),
             SessionError::Verifier
@@ -1687,7 +1681,7 @@ mod tests {
         for attempt in 0..5 {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), ADMIN, b"wrong", 100 + attempt, None)
+                    .login_with_code(lookup.as_ref(), ADMIN, b"wrong", None, 100 + attempt, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidCredentials
@@ -1695,17 +1689,18 @@ mod tests {
         }
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 200, None)
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 200, None)
                 .await
                 .unwrap_err(),
             SessionError::Throttled
         );
         // A later window allows a fresh attempt.
         let (token, _, _) = store
-            .login(
+            .login_with_code(
                 lookup.as_ref(),
                 ADMIN,
                 PASSWORD,
+                None,
                 100 + 15 * 60 * 1000 + 10,
                 None,
             )
@@ -1760,7 +1755,7 @@ mod tests {
     async fn disabling_deleting_or_rekeying_an_account_revokes_its_sessions() {
         let (store, lookup) = store(SessionLimits::default());
         let (first, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 0, None)
             .await
             .unwrap();
         let first = bearer_headers(&first);
@@ -1789,7 +1784,7 @@ mod tests {
         // Password change: the sweep drops it once the interval has passed.
         lookup.put(ADMIN, 1, PASSWORD, false);
         let (second, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 10, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 10, None)
             .await
             .unwrap();
         let second = bearer_headers(&second);
@@ -1804,7 +1799,14 @@ mod tests {
 
         // Delete and a lookup outage.
         let (third, _, _) = store
-            .login(lookup.as_ref(), ADMIN, b"another password", 70_000, None)
+            .login_with_code(
+                lookup.as_ref(),
+                ADMIN,
+                b"another password",
+                None,
+                70_000,
+                None,
+            )
             .await
             .unwrap();
         let third = bearer_headers(&third);
@@ -1914,7 +1916,7 @@ mod tests {
     async fn totp_enable_refuses_to_replace_an_enrolled_secret() {
         let (store, lookup) = store(SessionLimits::default());
         let (token, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, unix_ms(), None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, unix_ms(), None)
             .await
             .unwrap();
         const ENROLLED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

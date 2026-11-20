@@ -27,8 +27,6 @@ pub const MAX_XML_ELEMENTS: usize = 4096;
 pub const MAX_NAME_LEN: usize = 256;
 /// Maximum length of XML text content or CDATA.
 pub const MAX_TEXT_LEN: usize = 256 * 1024;
-/// Maximum length of a property name.
-pub const MAX_PROPERTY_NAME_LEN: usize = 256;
 /// Maximum length of a property value string.
 pub const MAX_PROPERTY_VALUE_LEN: usize = 64 * 1024;
 /// Maximum length of a lock token string.
@@ -1118,15 +1116,6 @@ pub enum PropertyValue {
     Empty,
     Text(String),
     Xml(String),
-}
-
-impl PropertyValue {
-    pub fn as_text(&self) -> Option<&str> {
-        match self {
-            Self::Text(s) => Some(s),
-            _ => None,
-        }
-    }
 }
 
 /// Kind of DAV resource.

@@ -695,12 +695,6 @@ impl MemoryResolver {
         Self::default()
     }
 
-    /// Lowers or raises the CNAME depth used by [`DnsResolver::lookup`].
-    pub fn with_max_cname_depth(mut self, depth: usize) -> Self {
-        self.max_cname_depth = depth;
-        self
-    }
-
     /// Inserts the answer section for one `(name, type)` query. Inserting more
     /// than the current record bound fails without changing the map.
     pub fn insert(

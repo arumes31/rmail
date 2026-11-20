@@ -4,6 +4,12 @@
 //! In particular, whitespace, ASCII controls and empty strings remain data.
 //! Address admission, parser IDNA conversion and credential identity are separate.
 
+// The copied Node v24.22.1 profile uses Unicode 17.0. Compiler upgrades that
+// change these data require explicit differential/profile review.
+const _: () = assert!(
+    char::UNICODE_VERSION.0 == 17 && char::UNICODE_VERSION.1 == 0 && char::UNICODE_VERSION.2 == 0
+);
+
 const MAX_INPUT_BYTES: usize = 4_096;
 const MAX_OUTPUT_BYTES: usize = 16_384;
 const MAX_ENCODED_LABEL_SCALARS: usize = 1_024;
@@ -20,7 +26,7 @@ pub enum NormalizationError {
 /// to 4096 bytes and output to 16384 bytes; failure never returns a truncation.
 pub fn javascript_lowercase(input: &str) -> Result<String, NormalizationError> {
     check_input(input)?;
-    let output = crate::ecma_string::lowercase(input);
+    let output = input.to_lowercase();
     if output.len() > MAX_OUTPUT_BYTES {
         return Err(NormalizationError::LimitExceeded);
     }

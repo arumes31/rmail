@@ -506,11 +506,6 @@ impl MessageStore for ServedPop3Store {
     }
 }
 
-/// Validate a configured mail root for the listener.
-pub fn root_exists(root: &Path) -> bool {
-    root.is_dir()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
