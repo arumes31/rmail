@@ -1425,3 +1425,26 @@ fn a_uid_set_with_thousands_of_ranges_is_accepted() {
         &response[response.len().saturating_sub(200)..]
     );
 }
+
+#[test]
+fn overlapping_reversed_and_star_ranges_still_match_exactly() {
+    let mut session = session();
+    login(&mut session);
+    select_inbox(&mut session);
+    // INBOX holds 4 messages: the merged, binary-searched set must agree
+    // with the plain definition for reversed, overlapping and * ranges.
+    for (set, expected) in [
+        ("4:2,1", 4),
+        ("3:*,2", 3),
+        ("*", 1),
+        ("2,2,2:2", 1),
+        ("1:2,3:4", 4),
+    ] {
+        let response = reply(&mut session, &format!("f1 FETCH {set} (FLAGS)\r\n"));
+        assert_eq!(
+            response.matches(" FETCH (").count(),
+            expected,
+            "{set}: {response}"
+        );
+    }
+}

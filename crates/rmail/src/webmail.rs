@@ -1015,6 +1015,7 @@ async fn view(State(state): State<Arc<WebmailState>>, Query(query): Query<ViewQu
             .map(|p| p.text().chars().take(MAX_BODY_CHARS).collect::<String>())
             .ok_or_else(|| reply(StatusCode::NOT_FOUND, "no formatted version"))?;
         let (html, _) = inline_cid_images(&html, &parts);
+        let html = strip_navigation_tags(&html);
         // Links open in a new tab (the frame may open popups, nothing else).
         let document =
             format!("<!doctype html><meta charset=\"utf-8\"><base target=\"_blank\">{html}");
@@ -1965,11 +1966,56 @@ fn is_trusted(list: &[String], sender: &str) -> bool {
 
 /// The bare address of a From header (`Name <a@b>` or `a@b`), lowercased.
 fn sender_address(from: &str) -> String {
-    let inner = match (from.rfind('<'), from.rfind('>')) {
-        (Some(open), Some(close)) if open < close => &from[open + 1..close],
-        _ => from,
+    // Drop comments and quoted strings first: `evil@x.example
+    // (<trusted@bank.example>)` must not read as the trusted address.
+    let mut plain = String::with_capacity(from.len());
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for c in from.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => escaped = true,
+            '"' if depth == 0 => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted && depth > 0 => depth -= 1,
+            _ if quoted || depth > 0 => {}
+            _ => plain.push(c),
+        }
+    }
+    let inner = match (plain.find('<'), plain.find('>')) {
+        (Some(open), Some(close)) if open < close => &plain[open + 1..close],
+        _ => plain.as_str(),
     };
     inner.trim().to_ascii_lowercase()
+}
+
+/// `<meta http-equiv=...>` (refresh would navigate the frame to a remote
+/// page, a tracker past the image block) and `<base>` removed from mail HTML.
+fn strip_navigation_tags(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut rest = 0;
+    let mut at = 0;
+    while let Some(found) = lower[at..].find('<').map(|i| at + i) {
+        let tag = &lower[found + 1..];
+        let named = |name: &str| {
+            tag.starts_with(name)
+                && tag[name.len()..]
+                    .starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        };
+        let Some(end) = lower[found..].find('>').map(|i| found + i + 1) else {
+            break;
+        };
+        if named("base") || (named("meta") && lower[found..end].contains("http-equiv")) {
+            out.push_str(&html[rest..found]);
+            rest = end;
+        }
+        at = end;
+    }
+    out.push_str(&html[rest..]);
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -2108,9 +2154,15 @@ async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -
     // mailbox name an admin set (imported from the old server), else the
     // address. A restored session knows only its token, so send both.
     let name: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM rmail.admin_mailbox_list(NULL) WHERE lower(address) = lower($1) LIMIT 1",
+        "SELECT name FROM rmail.admin_mailbox_list($2) WHERE lower(address) = lower($1) LIMIT 1",
     )
     .bind(&address)
+    // Only this domain's mailboxes are listed (the function caps a list).
+    .bind(
+        address
+            .rsplit_once('@')
+            .map(|(_, domain)| domain.to_ascii_lowercase()),
+    )
     .fetch_optional(pool)
     .await
     .ok()
@@ -2736,6 +2788,21 @@ mod tests {
             "news@shop.example"
         );
         assert_eq!(sender_address(" a@b.example "), "a@b.example");
+        // A trusted address hidden in a comment or display name is not the sender.
+        assert_eq!(
+            sender_address("evil@x.example (<trusted@bank.example>)"),
+            "evil@x.example"
+        );
+        assert_eq!(
+            sender_address("\"<trusted@bank.example>\" <evil@x.example>"),
+            "evil@x.example"
+        );
+        assert_eq!(
+            strip_navigation_tags(
+                "<META HTTP-EQUIV=\"refresh\" content=\"0;url=https://t.example\"><BASE href=\"https://x\"><meta charset=utf-8><p>hi</p>"
+            ),
+            "<meta charset=utf-8><p>hi</p>"
+        );
     }
 
     #[test]

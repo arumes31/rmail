@@ -1058,10 +1058,9 @@ impl CommandDecoder {
 
     fn take_line(&mut self, max_line: usize) -> LineRead {
         let available = self.available();
-        let Some(position) = self.buf[self.start..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-        else {
+        // memchr: a signed-in client may trickle a 1 MiB line, and each
+        // arriving chunk rescans what is buffered.
+        let Some(position) = memchr::memchr(b'\n', &self.buf[self.start..]) else {
             if available > max_line {
                 return LineRead::TooLong { skip: true };
             }
@@ -1401,10 +1400,25 @@ enum SearchKey {
     And(Vec<SearchKey>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct SequenceSet {
     ranges: Vec<SequenceRange>,
+    /// The ranges resolved for one `*` value, sorted and merged, so a check
+    /// is a binary search: commands may carry 100,000 ranges and be matched
+    /// against every message of a large folder.
+    resolved: std::cell::RefCell<Option<ResolvedRanges>>,
 }
+
+/// The `*` value the ranges were resolved for, and the merged intervals.
+type ResolvedRanges = (u32, Vec<(u32, u32)>);
+
+impl PartialEq for SequenceSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranges == other.ranges
+    }
+}
+
+impl Eq for SequenceSet {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SequenceRange {
@@ -1420,12 +1434,29 @@ enum SequenceValue {
 
 impl SequenceSet {
     fn includes(&self, value: u32, star: u32) -> bool {
-        self.ranges.iter().any(|range| {
-            let from = range.from.resolve(star);
-            let to = range.to.resolve(star);
-            let (low, high) = if from <= to { (from, to) } else { (to, from) };
-            value >= low && value <= high
-        })
+        let mut cache = self.resolved.borrow_mut();
+        if cache.as_ref().is_none_or(|(cached, _)| *cached != star) {
+            let mut intervals: Vec<(u32, u32)> = self
+                .ranges
+                .iter()
+                .map(|range| {
+                    let (from, to) = (range.from.resolve(star), range.to.resolve(star));
+                    if from <= to { (from, to) } else { (to, from) }
+                })
+                .collect();
+            intervals.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+            for (low, high) in intervals {
+                match merged.last_mut() {
+                    Some(last) if low <= last.1.saturating_add(1) => last.1 = last.1.max(high),
+                    _ => merged.push((low, high)),
+                }
+            }
+            *cache = Some((star, merged));
+        }
+        let merged = &cache.as_ref().expect("filled above").1;
+        let at = merged.partition_point(|&(low, _)| low <= value);
+        at > 0 && value <= merged[at - 1].1
     }
 }
 
@@ -2214,7 +2245,10 @@ fn parse_sequence_set(value: &str, max_ranges: usize) -> Result<SequenceSet, Par
         }
         ranges.push(SequenceRange { from, to });
     }
-    Ok(SequenceSet { ranges })
+    Ok(SequenceSet {
+        ranges,
+        resolved: std::cell::RefCell::new(None),
+    })
 }
 
 fn parse_sequence_value(value: &str) -> Result<SequenceValue, ParseError> {
