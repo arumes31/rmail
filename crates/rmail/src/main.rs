@@ -84,7 +84,16 @@ async fn serve() -> Result<(), String> {
                 .into(),
         );
     }
-    if config.smtp_input.is_some() {
+    if [
+        "SMTP_INPUT_PROFILE",
+        "SMTP_RFC1869_STRICT",
+        "SMTP_ADDRESS_PROFILE",
+        "SMTP_MAX_MESSAGE_BYTES",
+        "SMTP_COMMAND_LINE_BYTES",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+    {
         return Err(
             "SMTP_INPUT_PROFILE (and SMTP_RFC1869_STRICT, SMTP_ADDRESS_PROFILE, \
              SMTP_MAX_MESSAGE_BYTES, SMTP_COMMAND_LINE_BYTES) are no longer used; remove them"
@@ -487,7 +496,7 @@ async fn serve() -> Result<(), String> {
                  passwords are stored in the database (and its backups) as plaintext"
             );
         }
-        // spf.rs/dmarc.rs are not wired into the MX path; rspamd is the only checker.
+        // rspamd is the only SPF/DKIM/DMARC checker on the MX path.
         if std::env::var_os("RSPAMD_HOST").is_none_or(|host| host.is_empty()) {
             eprintln!(
                 "rmail: WARNING: RSPAMD_HOST is not set; inbound mail gets no SPF, DKIM or \
