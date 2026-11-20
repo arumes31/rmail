@@ -146,11 +146,16 @@ impl Maildir {
             return Err(MaildirError::TooLarge);
         }
         // Dovecot size fields let POP3 list without reading every message.
+        // W= is Dovecot's: the size with each bare LF as CRLF, which is what
+        // IMAP serves (maildir_mailbox::crlf).
+        let bare_lf = (0..bytes.len())
+            .filter(|&i| bytes[i] == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+            .count();
         let unique = format!(
             "{},S={},W={}",
             unique_name(),
             bytes.len(),
-            canonical_len(bytes)
+            bytes.len() + bare_lf
         );
         let tmp = self.root.join("tmp").join(&unique);
         let published = self.root.join("new").join(&unique);

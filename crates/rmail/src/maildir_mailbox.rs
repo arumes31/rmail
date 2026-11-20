@@ -255,9 +255,39 @@ fn summary(uid: u32, entry: &MaildirEntry) -> Message {
         flags: letters_to_flags(&entry.flags),
         internal_date: internal_date(entry.modified),
         raw: Vec::new(),
-        size: entry.bytes,
+        // The size as served (CRLF lines, see `crlf`): Dovecot and rmail
+        // record it as `W=` in the name; the file length is right only for
+        // files that are already CRLF.
+        size: virtual_size(&entry.unique).unwrap_or(entry.bytes),
         source: Some(entry.path.clone()),
     }
+}
+
+fn virtual_size(unique: &str) -> Option<u64> {
+    unique
+        .split(',')
+        .find_map(|field| field.strip_prefix("W="))
+        .and_then(|v| v.parse().ok())
+}
+
+/// IMAP and every other reader get CRLF lines. Dovecot stores mail with
+/// bare LF (imported Poste.io mail does) and converts when serving; sent as
+/// is, clients such as iOS Mail fail to parse the header and show an empty
+/// message from 1970. Only bare LF changes, so the result matches `W=`.
+fn crlf(raw: Vec<u8>) -> Vec<u8> {
+    let bare_lf = |i: usize| raw[i] == b'\n' && (i == 0 || raw[i - 1] != b'\r');
+    let bare = (0..raw.len()).filter(|&i| bare_lf(i)).count();
+    if bare == 0 {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len() + bare);
+    for (i, &byte) in raw.iter().enumerate() {
+        if bare_lf(i) {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out
 }
 
 impl Mailbox for MaildirMailbox {
@@ -356,7 +386,7 @@ impl Mailbox for MaildirMailbox {
         if message.size > self.limits.max_message_bytes {
             return Err(MailboxError::Limit);
         }
-        let raw = self.read_file(mailbox, message, |path| fs::read(path))?;
+        let raw = crlf(self.read_file(mailbox, message, |path| fs::read(path))?);
         if raw.len() as u64 > self.limits.max_message_bytes {
             return Err(MailboxError::Limit);
         }
@@ -369,7 +399,7 @@ impl Mailbox for MaildirMailbox {
         if !message.raw.is_empty() || message.size == 0 {
             return Ok(());
         }
-        message.raw = self.read_file(mailbox, message, read_header)?;
+        message.raw = crlf(self.read_file(mailbox, message, read_header)?);
         Ok(())
     }
 
@@ -1080,6 +1110,37 @@ mod tests {
         assert_eq!(
             mailbox.copy("Junk", &uids, "Nope", true),
             Err(MailboxError::NotFound)
+        );
+    }
+
+    #[test]
+    fn dovecot_lf_only_mail_is_served_with_crlf_and_its_virtual_size() {
+        let (root, mailbox, _maildir) = mailbox();
+        // As Dovecot (Poste.io) stores it: bare LF, S= file size, W= CRLF size.
+        let raw =
+            b"Date: Thu, 20 Nov 2026 10:00:00 +0000\nFrom: a@example.com\nSubject: hi\n\nbody\n";
+        let crlf_len = raw.len() + raw.iter().filter(|&&b| b == b'\n').count();
+        let name = format!("1763632800.M1P1.host,S={},W={crlf_len}:2,S", raw.len());
+        fs::write(root.path().join("Maildir/cur").join(name), raw).unwrap();
+
+        let snapshot = mailbox.snapshot("INBOX").unwrap().unwrap();
+        let mut message = snapshot.messages[0].clone();
+        assert_eq!(message.size, crlf_len as u64, "RFC822.SIZE before loading");
+        let mut header = message.clone();
+        mailbox.load_header("INBOX", &mut header).unwrap();
+        assert!(
+            header
+                .raw
+                .starts_with(b"Date: Thu, 20 Nov 2026 10:00:00 +0000\r\nFrom:")
+        );
+        mailbox.load_body("INBOX", &mut message).unwrap();
+        assert_eq!(message.raw.len(), crlf_len);
+        assert!(message.raw.ends_with(b"\r\n\r\nbody\r\n"));
+        assert!(
+            !message
+                .raw
+                .windows(2)
+                .any(|w| w[1] == b'\n' && w[0] != b'\r')
         );
     }
 
