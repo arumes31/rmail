@@ -4740,6 +4740,29 @@ enum ImapLoopEnd {
     StartTls,
 }
 
+/// `IMAP_SEARCH_MAX_BYTES`: message bytes one SEARCH may read before it
+/// answers `NO [LIMIT]` (default 1 GiB; unset, 0 or invalid keeps it).
+fn search_max_bytes() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        parse_search_max_bytes(std::env::var("IMAP_SEARCH_MAX_BYTES").ok().as_deref())
+    })
+}
+
+fn parse_search_max_bytes(value: Option<&str>) -> usize {
+    let default = ImapLimits::default().max_search_bytes;
+    let Some(value) = value else {
+        return default;
+    };
+    match value.trim().parse::<usize>() {
+        Ok(bytes) if bytes > 0 => bytes,
+        _ => {
+            eprintln!("imap: ignoring invalid IMAP_SEARCH_MAX_BYTES={value:?}");
+            default
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_imap_session(
     stream: tokio::net::TcpStream,
@@ -4782,7 +4805,11 @@ async fn handle_imap_session(
         .map_err(|_| "imap maildir mail root is unavailable")?,
         None => crate::user_mailbox::UserMailbox::disabled(),
     };
-    let session = ImapSession::new(mailbox, InMemoryAuthenticator::new(), ImapLimits::default())
+    let limits = ImapLimits {
+        max_search_bytes: search_max_bytes(),
+        ..ImapLimits::default()
+    };
+    let session = ImapSession::new(mailbox, InMemoryAuthenticator::new(), limits)
         .map_err(|_| "imap session creation failed")?
         .with_tls_policy(implicit_tls, require_tls)
         .with_deferred_auth(passdb.is_some())
@@ -5101,6 +5128,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_byte_budget_comes_from_the_environment_value() {
+        let default = ImapLimits::default().max_search_bytes;
+        assert_eq!(parse_search_max_bytes(None), default);
+        assert_eq!(parse_search_max_bytes(Some(" 5000 ")), 5000);
+        assert_eq!(parse_search_max_bytes(Some("0")), default);
+        assert_eq!(parse_search_max_bytes(Some("lots")), default);
+    }
 
     #[test]
     fn slots_cap_unauthenticated_per_ip_then_per_user_and_ip() {

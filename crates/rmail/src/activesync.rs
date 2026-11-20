@@ -59,6 +59,13 @@ const VERSIONS: &str = "2.5,12.0,12.1,14.0,14.1";
 const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,MoveItems,GetItemEstimate,Settings,Ping,ItemOperations,Provision,MeetingResponse";
 const WBXML: &str = "application/vnd.ms-sync.wbxml";
 const MAX_REQUEST: usize = 60 * 1024 * 1024; // 50 MiB SendMail plus WBXML framing
+/// Bodies up to this size are read without a large-body slot.
+const SMALL_REQUEST: usize = 1024 * 1024;
+/// Large request bodies buffered at once, in total and per account.
+const LARGE_BODY_PERMITS: usize = 4;
+const LARGE_BODY_PER_USER: usize = 2;
+/// Partnerships idle this long are pruned when the device cap is reached.
+const STALE_DEVICE_SECS: u64 = 90 * 24 * 3600;
 const MAX_WINDOW: usize = 200;
 const PING_CHECK: Duration = Duration::from_secs(20);
 /// Partnerships per user; each one is a state directory on disk.
@@ -284,25 +291,33 @@ fn wbxml_reply(root: &Element) -> Response {
 }
 
 /// The request body, at most `limit` bytes: 413 when it is (or declares
-/// itself) larger, 400 when it breaks off.
-async fn read_body(
+/// itself) larger, 400 when it breaks off, 408 when it misses `deadline`.
+pub(crate) async fn read_body(
     headers: &HeaderMap,
     body: axum::body::Body,
     limit: usize,
+    deadline: Duration,
 ) -> Result<Bytes, StatusCode> {
-    let declared = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|n| n > limit as u64) {
+    if declared_length(headers).is_some_and(|n| n > limit as u64) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     use http_body_util::BodyExt;
-    match http_body_util::Limited::new(body, limit).collect().await {
-        Ok(collected) => Ok(collected.to_bytes()),
-        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => Err(StatusCode::BAD_REQUEST),
+    let collect = http_body_util::Limited::new(body, limit).collect();
+    match tokio::time::timeout(deadline, collect).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        }
+        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
     }
+}
+
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
 }
 
 async fn endpoint(
@@ -319,8 +334,30 @@ async fn endpoint(
     else {
         return unauthorized();
     };
+    // Large or unsized bodies (SendMail with attachments) take a slot from
+    // a global and per-account cap: each is copied several times on submit.
+    static LARGE_BODIES: crate::webmail::BodySlots =
+        crate::webmail::BodySlots::new(LARGE_BODY_PERMITS, LARGE_BODY_PER_USER);
+    let small = axum::body::HttpBody::size_hint(&body)
+        .upper()
+        .is_some_and(|n| n <= SMALL_REQUEST as u64);
+    let slot = if !small {
+        match LARGE_BODIES.try_acquire(&address) {
+            Some(slot) => Some(slot),
+            None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
     // Read the body only after sign-in: anonymous peers never get it buffered.
-    let body = match read_body(&headers, body, MAX_REQUEST).await {
+    let body = match read_body(
+        &headers,
+        body,
+        MAX_REQUEST,
+        crate::webmail::BODY_READ_DEADLINE,
+    )
+    .await
+    {
         Ok(body) => body,
         Err(status) => return status.into_response(),
     };
@@ -378,6 +415,13 @@ async fn endpoint(
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         }
     };
+    // Only submissions keep their slot (Ping may hold the request for minutes).
+    let _slot = slot.filter(|_| {
+        matches!(
+            query.cmd.as_str(),
+            "SendMail" | "SmartReply" | "SmartForward"
+        )
+    });
     let session = Session {
         state: state.clone(),
         address,
@@ -464,19 +508,43 @@ fn touch_device(dir: &Path, query: &EasQuery, user_agent: &str) {
 }
 
 /// Known devices always; a new one only while the user has fewer than
-/// [`MAX_DEVICES`] partnerships.
+/// [`MAX_DEVICES`] partnerships; at the cap, stale ones are pruned first.
 fn device_admitted(device_dir: &Path) -> bool {
-    device_dir.is_dir()
-        || device_dir.parent().is_none_or(|user| {
-            std::fs::read_dir(user).map_or(true, |entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .filter(|e| e.path().is_dir())
-                    .take(MAX_DEVICES)
-                    .count()
-                    < MAX_DEVICES
-            })
+    let under_cap = |user: &Path| {
+        std::fs::read_dir(user).map_or(true, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|e| e.path().is_dir())
+                .take(MAX_DEVICES)
+                .count()
+                < MAX_DEVICES
         })
+    };
+    device_dir.is_dir()
+        || device_dir
+            .parent()
+            .is_none_or(|user| under_cap(user) || (prune_stale_devices(user) && under_cap(user)))
+}
+
+/// Remove partnerships not seen for [`STALE_DEVICE_SECS`]; blocked or
+/// wipe-pending ones stay so the block cannot be shed by idling. True if any
+/// was removed.
+fn prune_stale_devices(user: &Path) -> bool {
+    let cutoff = now_secs().saturating_sub(STALE_DEVICE_SECS);
+    let mut pruned = false;
+    for entry in std::fs::read_dir(user).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        let stale = read_json::<DeviceRecord>(&dir.join("device.json"))
+            .is_some_and(|r| r.last_seen != 0 && r.last_seen < cutoff);
+        if stale
+            && !dir.join("blocked").exists()
+            && !dir.join("wipe").exists()
+            && std::fs::remove_dir_all(&dir).is_ok()
+        {
+            pruned = true;
+        }
+    }
+    pruned
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -1224,7 +1292,8 @@ impl Session {
         let Some((services, runtime)) = self.state.submit.get().cloned() else {
             return status_reply("110");
         };
-        let (message, recipients) = strip_bcc(&mime);
+        let (message, recipients) = strip_bcc(&crlf_lines(&mime));
+        drop(mime);
         if recipients.is_empty() {
             return status_reply("103");
         }
@@ -1551,6 +1620,20 @@ fn iso_time(secs: u64) -> String {
 }
 
 /// Recipients from To/Cc/Bcc, and the message without its Bcc header.
+/// Phones often send LF-only MIME: lone LF becomes CRLF and lone CR is
+/// dropped, so submission (which refuses bare CR/LF) accepts it.
+fn crlf_lines(mime: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(mime.len() + mime.len() / 32);
+    for (i, &byte) in mime.iter().enumerate() {
+        match byte {
+            b'\r' if mime.get(i + 1) != Some(&b'\n') => {}
+            b'\n' if i == 0 || mime[i - 1] != b'\r' => out.extend_from_slice(b"\r\n"),
+            _ => out.push(byte),
+        }
+    }
+    out
+}
+
 fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
     let (head, body) = crate::mime::split(mime);
     let fields = crate::mime::header_fields(head);
@@ -3005,12 +3088,13 @@ mod tests {
     #[tokio::test]
     async fn body_read_errors_map_to_413_or_400() {
         use axum::body::Body;
+        const LONG: Duration = Duration::from_secs(5);
         let none = HeaderMap::new();
         assert_eq!(
-            read_body(&none, Body::from("abc"), 3).await.unwrap(),
+            read_body(&none, Body::from("abc"), 3, LONG).await.unwrap(),
             Bytes::from("abc")
         );
-        let too_big = read_body(&none, Body::from("abcd"), 3).await;
+        let too_big = read_body(&none, Body::from("abcd"), 3, LONG).await;
         assert_eq!(too_big.unwrap_err(), StatusCode::PAYLOAD_TOO_LARGE);
         let mut declared = HeaderMap::new();
         declared.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
@@ -3018,16 +3102,56 @@ mod tests {
         let pending =
             Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
         assert_eq!(
-            read_body(&declared, pending, 3).await.unwrap_err(),
+            read_body(&declared, pending, 3, LONG).await.unwrap_err(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
         let broken = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
             std::io::Error::other("aborted"),
         )]));
         assert_eq!(
-            read_body(&none, broken, 3).await.unwrap_err(),
+            read_body(&none, broken, 3, LONG).await.unwrap_err(),
             StatusCode::BAD_REQUEST
         );
+        // A trickled body is cut off at the deadline.
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        assert_eq!(
+            read_body(&none, pending, 3, Duration::from_millis(20))
+                .await
+                .unwrap_err(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn lone_line_ends_are_normalised_for_submission() {
+        assert_eq!(
+            crlf_lines(b"\nSubject: a\nTo: b\r\n\r\nx\ry\r\r\nz\n"),
+            b"\r\nSubject: a\r\nTo: b\r\n\r\nxy\r\nz\r\n"
+        );
+    }
+
+    #[test]
+    fn stale_devices_are_pruned_at_the_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("ann@example.test");
+        let old = DeviceRecord {
+            last_seen: now_secs() - STALE_DEVICE_SECS - 10,
+            ..Default::default()
+        };
+        for n in 0..MAX_DEVICES {
+            let dir = user.join(format!("dev{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            if n < 2 {
+                write_json(&dir.join("device.json"), &old).unwrap();
+            }
+        }
+        // dev0 is stale but blocked: it stays.
+        std::fs::write(user.join("dev0/blocked"), b"").unwrap();
+        assert!(device_admitted(&user.join("new")));
+        assert!(user.join("dev0").is_dir(), "blocked device kept");
+        assert!(!user.join("dev1").exists(), "stale device pruned");
+        assert!(user.join("dev2").is_dir(), "no record: kept");
     }
 
     async fn decoded(response: Response) -> Element {
