@@ -1618,72 +1618,50 @@ pub async fn serve(
     registry: Option<std::sync::Arc<crate::connection_registry::ConnectionRegistry>>,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
-    let mut sessions = tokio::task::JoinSet::new();
-    let permits = session_permits();
-    let slots = std::sync::Arc::new(crate::imap::ConnectionSlots::default());
-
-    loop {
-        if *stop.borrow() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
-                }
+    let busy = (!implicit_tls)
+        .then_some(&b"-ERR [SYS/TEMP] too many connections from your address\r\n"[..]);
+    crate::imap::serve_sessions(
+        listener,
+        stop,
+        session_permits(),
+        auditor.as_deref(),
+        "pop3",
+        busy,
+        |stream, _peer, slot| {
+            let tls = tls.clone();
+            let passdb = passdb.clone();
+            let mail_root = mail_root.clone();
+            let auditor = auditor.clone();
+            let home_lookup = home_lookup.clone();
+            let stats = stats.clone();
+            let registry = registry.clone();
+            let throttle = throttle.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    handle_pop3_session(
+                        stream,
+                        implicit_tls,
+                        require_tls,
+                        passdb,
+                        mail_root,
+                        auditor,
+                        home_lookup,
+                        stats,
+                        registry,
+                        tls,
+                        throttle,
+                        slot,
+                        deadline,
+                    ),
+                )
+                .await;
             }
-            joined = sessions.join_next(), if !sessions.is_empty() => {
-                // A panicked session is contained; the listener keeps serving.
-                // Panic text may carry session data, so only the event is logged.
-                if matches!(joined, Some(Err(_))) {
-                    eprintln!("pop3 session panicked");
-                }
-            }
-            accepted = listener.accept() => {
-                // accept() also reports per-connection network errors and
-                // EMFILE; one bad client must not stop the listener.
-                let Ok((stream, peer)) = accepted else {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                };
-                // Addresses with too many failed logins are refused for a while.
-                if auditor.as_ref().is_some_and(|a| a.is_blocked(peer.ip())) {
-                    continue;
-                }
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let Some(slot) = crate::imap::LoginSlot::acquire(&slots, peer.ip()) else {
-                    if !implicit_tls {
-                        let mut stream = stream;
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"-ERR [SYS/TEMP] too many connections from your address\r\n").await;
-                    }
-                    continue;
-                };
-                let tls = tls.clone();
-                let passdb = passdb.clone();
-                let mail_root = mail_root.clone();
-                let auditor = auditor.clone();
-                let home_lookup = home_lookup.clone();
-                let stats = stats.clone();
-                let registry = registry.clone();
-                let throttle = throttle.clone();
-                sessions.spawn(async move {
-                    let _permit = permit;
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-                    let _ = tokio::time::timeout_at(deadline, handle_pop3_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, throttle, slot, deadline)).await;
-                });
-            }
-        }
-    }
-
-    sessions.abort_all();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while sessions.join_next().await.is_some() {}
-    })
+        },
+    )
     .await;
     Ok(())
 }

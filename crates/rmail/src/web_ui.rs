@@ -26,6 +26,7 @@ const WEB_CSS: &str = include_str!("../../../web/mail/web.css");
 const WEB_JS: &str = include_str!("../../../web/mail/web.js");
 const ADM_CSS: &str = include_str!("../../../web/adm/adm.css");
 const ADM_JS: &str = include_str!("../../../web/adm/adm.js");
+const PASSKEYS_JS: &str = include_str!("../../../web/shared/passkeys.js");
 const SELAWIK_REGULAR: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-regular.ttf");
 const SELAWIK_LIGHT: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-light.ttf");
 const SELAWIK_BOLD: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-bold.ttf");
@@ -105,6 +106,11 @@ async fn asset(Path(path): Path<String>) -> Response {
         ),
         "adm.js" => static_body(
             ADM_JS.as_bytes(),
+            "text/javascript; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "passkeys.js" => static_body(
+            PASSKEYS_JS.as_bytes(),
             "text/javascript; charset=utf-8",
             "public, max-age=3600",
         ),
@@ -201,6 +207,17 @@ mod tests {
     fn static_paths_are_a_closed_whitelist() {
         let response = not_found();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn every_page_asset_is_served() {
+        for page in [WEB_HTML, ADM_HTML, QUARANTINE_HTML] {
+            for src in page.split("\"/assets/").skip(1) {
+                let path = &src[..src.find('"').unwrap()];
+                let response = asset(Path(path.to_string())).await;
+                assert_eq!(response.status(), StatusCode::OK, "/assets/{path}");
+            }
+        }
     }
 
     #[test]
