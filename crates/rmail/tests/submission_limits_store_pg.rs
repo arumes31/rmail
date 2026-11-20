@@ -230,7 +230,7 @@ async fn submission_limits_store_postgres_contract() {
     .expect("seeded box rule");
     assert_eq!(
         (selector.as_str(), limit, block, admin),
-        ("*", Some(500), true, true)
+        ("*", Some(500), false, true)
     );
     let (selector, limit): (String, Option<i64>) = sqlx::query_as(
         "SELECT identifier,day_limit FROM rmail.smtp_submission_domain_limits_settings

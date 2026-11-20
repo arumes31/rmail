@@ -317,8 +317,24 @@ without a limit rule notifies the admin only.
 |---|---|---|
 | `OUTBOUND_SCAN` | `on` when rspamd or ClamAV is configured | `off` sends outbound mail unscanned |
 | `OUTBOUND_SCAN_FAIL` | `defer` | Scanner down: `defer` answers `451 4.3.0` (the client retries), `accept` sends unscanned |
+| `RSPAMD_TIMEOUT_SECS` / `CLAMAV_TIMEOUT_SECS` | `30` | Scanner request timeout (1–300 s); a timeout answers `451` |
+| `SMTP_MAX_CONNECTIONS` / `SMTP_MAX_CONNECTIONS_PER_IP` | `128` / `16` | Concurrent SMTP sessions per listener, total and per client IP |
+| `DKIM_REQUIRED` | `false` | `true` defers mail (`451 4.7.5`) when signing fails instead of sending it unsigned |
+| `OUTBOUND_BIND_V4` / `OUTBOUND_BIND_V6` | unset | Source address for outbound SMTP (must have a matching PTR and SPF) |
+| `OUTBOUND_IPV6` | `on` | `off` never delivers over IPv6 |
+| `QUEUE_EXPIRY_SECS` / `QUEUE_MAX_RETRY_SECS` | `432000` / `14400` | Outbound queue lifetime and longest retry gap; a "delayed" DSN goes out once after 4 h |
+| `ANTISPAM_SUSPECT_THRESHOLD` / `ANTISPAM_SPAM_THRESHOLD` / `ANTISPAM_PHISHING_THRESHOLD` | `0.35` / `0.65` / `0.90` | Local classifier cut-offs; calibrate on your own labelled mail (`antispam-eval`) before relying on them |
 | `LIMIT_NOTICE_ADMIN` | `OUTBOUND_POSTMASTER`, if set | Admin copy of limit notices; `off` sends none |
 | `ITIP_CLIENT_AGENTS` | `Thunderbird,Evolution,eM Client` | CalDAV clients (User-Agent substrings, case-insensitive) that mail meeting invitations themselves; the server sends none for their changes. `none` makes the server schedule for every client |
+
+New installs get default sending limits (migration 0047): 500 recipients a
+day per mailbox and 2000 per domain; past that, mail is refused for the rest
+of the day and the admin is notified. Tune the `*` rows (or add per-mailbox /
+per-domain rows) in `rmail.smtp_submission_box_limits` and
+`rmail.smtp_submission_domain_limits`. They also get a default inbound rule
+(migration 0048) that quarantines executable, script, disk-image and macro
+Office attachments and files HTML attachments to Junk; edit it in the admin
+center's mail flow rules.
 
 ### Import from an existing server
 
