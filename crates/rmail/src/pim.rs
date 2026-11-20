@@ -220,11 +220,8 @@ fn safe_uid(uid: &str) -> bool {
 }
 
 pub(crate) fn new_uid() -> String {
-    let mut raw = [0u8; 12];
-    let _ = rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut raw);
-    raw.iter().map(|b| format!("{b:02x}")).collect()
+    // Never fall back to a fixed UID: identical UIDs would overwrite each other.
+    crate::util::random_hex(12).expect("system random number generator unavailable")
 }
 
 /// One `VEVENT`: its own properties (not those of nested `VALARM`s or of a

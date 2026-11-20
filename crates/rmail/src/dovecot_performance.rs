@@ -9,18 +9,16 @@
 //! service; the caller owns the include and the reload. Only the performance
 //! drop-in file is touched.
 
+use crate::util::sync_dir;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAX_CPU_COUNT: u32 = 1_024;
 pub const MAX_RENDER_BYTES: usize = 16 * 1024;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PerformanceError {
@@ -100,52 +98,10 @@ pub fn enable(path: &Path, cpu_count: u32) -> Result<(), PerformanceError> {
     let text = render(cpu_count)?;
     let parent = path.parent().ok_or(PerformanceError::InvalidPath)?;
     require_dir(parent)?;
-    if let Ok(metadata) = fs::symlink_metadata(path)
-        && (metadata.file_type().is_symlink() || !metadata.is_file())
-    {
-        return Err(PerformanceError::InvalidPath);
-    }
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(
-        ".99-performance.{}.{}.tmp",
-        std::process::id(),
-        counter
-    ));
-    let _ = fs::remove_file(&temp);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o644);
-    }
-    let mut file: File = options.open(&temp).map_err(|_| PerformanceError::Io)?;
-    // The process umask (0o077) narrows the open mode; Dovecot must read this file.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if file
-            .set_permissions(fs::Permissions::from_mode(0o644))
-            .is_err()
-        {
-            drop(file);
-            let _ = fs::remove_file(&temp);
-            return Err(PerformanceError::Io);
-        }
-    }
-    let outcome = (|| -> Result<(), PerformanceError> {
-        file.write_all(text.as_bytes())
-            .map_err(|_| PerformanceError::Io)?;
-        file.sync_all().map_err(|_| PerformanceError::Io)?;
-        drop(file);
-        fs::rename(&temp, path).map_err(|_| PerformanceError::Io)?;
-        sync_dir(parent);
-        Ok(())
-    })();
-    if outcome.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    outcome
+    crate::util::write_atomic(path, text.as_bytes(), 0o644).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidInput => PerformanceError::InvalidPath,
+        _ => PerformanceError::Io,
+    })
 }
 
 /// Remove the drop-in. Returns `false` when it was already absent.
@@ -173,16 +129,6 @@ fn require_dir(path: &Path) -> Result<(), PerformanceError> {
     }
     Ok(())
 }
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
 
 pub const MAX_CONF_BYTES: usize = 1024 * 1024;
 pub const MAX_RELOAD_PROGRAM_BYTES: usize = 512;

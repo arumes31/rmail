@@ -368,15 +368,7 @@ impl SessionStore {
         if state.sessions.len() >= self.limits.max_sessions {
             return Err(SessionError::StoreFull);
         }
-        let mut token = [0u8; TOKEN_BYTES];
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut token)
-            .map_err(|_| SessionError::Verifier)?;
-        let mut encoded = String::with_capacity(TOKEN_BYTES * 2);
-        for byte in token {
-            encoded.push_str(&format!("{byte:02x}"));
-        }
+        let encoded = crate::util::random_hex(TOKEN_BYTES).ok_or(SessionError::Verifier)?;
         let expires_at = now_ms.saturating_add(self.limits.ttl.as_millis() as u64);
         state.sessions.insert(
             hash(&encoded),

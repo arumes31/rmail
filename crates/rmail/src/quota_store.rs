@@ -23,10 +23,9 @@
 //! decision happens here.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::quota_report::{
     DomainUsage, MAX_QUOTAS, QuotaConfig, QuotaError, QuotaReport, QuotaState, UserUsage,
@@ -38,8 +37,6 @@ const CONFIG_HEADER: &str = "rmail-quota-config 1";
 const STATE_HEADER: &str = "rmail-quota-state 1";
 const CONFIG_FILE: &str = "config";
 const STATE_FILE: &str = "state";
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotaStoreError {
@@ -395,37 +392,12 @@ impl QuotaStore {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(QuotaStoreError::TooLarge);
         }
-        let target = self.root.join(name);
-        if let Ok(metadata) = fs::symlink_metadata(&target)
-            && (metadata.file_type().is_symlink() || !metadata.is_file())
+        crate::util::write_atomic(&self.root.join(name), bytes, 0o600).map_err(|error| match error
+            .kind()
         {
-            return Err(QuotaStoreError::InvalidRoot);
-        }
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp = self
-            .root
-            .join(format!(".{name}.{}.{}.tmp", std::process::id(), counter));
-        let _ = fs::remove_file(&temp);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file: File = options.open(&temp).map_err(|_| QuotaStoreError::Io)?;
-        let outcome = (|| -> Result<(), QuotaStoreError> {
-            file.write_all(bytes).map_err(|_| QuotaStoreError::Io)?;
-            file.sync_all().map_err(|_| QuotaStoreError::Io)?;
-            drop(file);
-            fs::rename(&temp, &target).map_err(|_| QuotaStoreError::Io)?;
-            sync_dir(&self.root);
-            Ok(())
-        })();
-        if outcome.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        outcome
+            io::ErrorKind::InvalidInput => QuotaStoreError::InvalidRoot,
+            _ => QuotaStoreError::Io,
+        })
     }
 }
 
@@ -518,16 +490,6 @@ fn parse_bool(value: &str) -> Result<bool, QuotaStoreError> {
         _ => Err(QuotaStoreError::Corrupt),
     }
 }
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {

@@ -660,7 +660,8 @@ async fn empty_mailbox(
     let root = state.mail_root.clone();
     let target = address.clone();
     let moved =
-        tokio::task::spawn_blocking(move || empty_maildir(&root, &target, unix_now())).await;
+        tokio::task::spawn_blocking(move || empty_maildir(&root, &target, crate::util::unix_now()))
+            .await;
     let moved = match moved {
         Ok(Ok(moved)) => moved,
         _ => {
@@ -755,7 +756,10 @@ fn archive_maildir(root: &std::path::Path, address: &str) -> std::io::Result<()>
         .join("deleted-mail")
         .join(domain);
     std::fs::create_dir_all(&archive)?;
-    std::fs::rename(&source, archive.join(format!("{user}-{}", unix_now())))
+    std::fs::rename(
+        &source,
+        archive.join(format!("{user}-{}", crate::util::unix_now())),
+    )
 }
 
 /// With home overrides on, delivery uses `<home>/Maildir` (inside an allowed
@@ -799,7 +803,7 @@ fn archive_home_override(
     std::fs::create_dir_all(&archive)?;
     std::fs::rename(
         home_dir,
-        archive.join(format!("{user}-{}-home", unix_now())),
+        archive.join(format!("{user}-{}-home", crate::util::unix_now())),
     )
 }
 
@@ -927,7 +931,7 @@ pub async fn purge_deleted_mail_loop(
     loop {
         let root = archive_root.clone();
         let swept = tokio::task::spawn_blocking(move || {
-            purge_deleted_mail(&root, DELETED_MAIL_RETENTION, unix_now())
+            purge_deleted_mail(&root, DELETED_MAIL_RETENTION, crate::util::unix_now())
         })
         .await;
         if !matches!(swept, Ok(Ok(_))) {
@@ -942,12 +946,6 @@ pub async fn purge_deleted_mail_loop(
             _ = tokio::time::sleep(std::time::Duration::from_secs(86_400)) => {}
         }
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

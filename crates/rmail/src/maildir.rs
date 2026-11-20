@@ -9,6 +9,7 @@
 //! entry bound instead of silently claiming a complete listing. This module
 //! owns no UID/GID logic and no IMAP session.
 
+use crate::util::sync_dir;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -448,16 +449,6 @@ fn create_private_dir(path: &Path) -> Result<(), MaildirError> {
     }
     Ok(())
 }
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
