@@ -203,7 +203,9 @@ because they need DNS and signature downloads.
 - **Files**: with `BACKUP_INTERVAL_HOURS` (compose default 24) rmail backs up
   mail, DKIM keys, DAV, Sieve, TLS files and quarantine into
   `backups/files/rmail-<time>` whenever the newest backup is that old, keeping
-  `BACKUP_KEEP` (default 7). Each good run touches `backups/files/.last-ok`;
+  `BACKUP_KEEP` (default 7). Every backup is a full copy (up to 1,000,000
+  files and 500 GiB), so size the disk for `BACKUP_KEEP` copies of the mail
+  store or lower `BACKUP_KEEP`. Each good run touches `backups/files/.last-ok`;
   the rmail healthcheck fails when it is older than the interval plus 2 hours.
   Files are created under umask 077, so only uid 10001 (`RMAIL_UID`) and root
   can read them. These are not encrypted and the directory is
@@ -423,6 +425,17 @@ clients resync them once.
 Mail itself is used in place (same Maildir layout, UIDs from
 `dovecot-uidlist`). Set `RMAIL_UID`/`RMAIL_GID` to the owner of the imported
 mailbox directory.
+
+A Poste.io data copy needs three fixes before rmail starts on it (all in the
+copy, as root; the import does not change them):
+
+- `queue/` is Poste.io's spool, owned by another uid. Check that it holds no
+  files, then delete it; rmail creates its own queue there.
+- Each mailbox has a `.dovecot.sieve` symlink. rmail uses the imported Sieve
+  store instead, and the file backup refuses symlinks, so delete them:
+  `find data -type l -name .dovecot.sieve -delete`.
+- `quarantine/` and `roundcube/` belong to other uids; `chown -R` them to
+  `RMAIL_UID:RMAIL_GID`, or the file backup cannot read them.
 
 Calendar and contact clients do not need a full resync after the import:
 

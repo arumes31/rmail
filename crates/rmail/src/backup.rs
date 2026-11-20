@@ -42,8 +42,10 @@ pub struct BackupLimits {
 impl Default for BackupLimits {
     fn default() -> Self {
         Self {
-            max_files: 100_000,
-            max_bytes: 50 * 1024 * 1024 * 1024,
+            // A full mail store: one busy mailbox alone can hold 100k
+            // messages (a 70-mailbox import had 194k files, 13 GiB).
+            max_files: MAX_FILES,
+            max_bytes: 500 * 1024 * 1024 * 1024,
             max_path_bytes: 1024,
             max_depth: 24,
         }
