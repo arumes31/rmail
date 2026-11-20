@@ -285,7 +285,8 @@
       .then((prefs) => {
         state.signature = prefs.signature || "";
         state.canned = prefs.canned || [];
-        if (prefs.display_name) el("web-me-name").textContent = prefs.display_name;
+        if (!state.address && prefs.address) state.address = prefs.address;
+        el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || "Signed in";
       })
       .catch(() => {});
     el("web-search").disabled = false;

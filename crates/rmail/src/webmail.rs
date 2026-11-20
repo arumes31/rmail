@@ -126,6 +126,8 @@ impl WebmailState {
     }
 
     pub fn router(self: Arc<Self>) -> Router {
+        // Send and draft share one set of large-body slots per router.
+        let slots = Arc::new(BodySlots::new(LARGE_BODY_PERMITS, LARGE_BODY_PER_USER));
         Router::new()
             .route(
                 "/api/v1/user/mail/folders",
@@ -149,11 +151,11 @@ impl WebmailState {
             .route("/api/v1/user/mail/delete", post(delete))
             .route(
                 "/api/v1/user/mail/send",
-                large_body(&self.users, post(send)),
+                large_body(&self.users, &slots, post(send)),
             )
             .route(
                 "/api/v1/user/mail/draft",
-                large_body(&self.users, post(draft)),
+                large_body(&self.users, &slots, post(draft)),
             )
             .route(
                 "/api/v1/user/mail/settings",
@@ -276,20 +278,20 @@ impl Drop for BodySlot<'_> {
 /// [`BODY_READ_DEADLINE`]) before the `Json` extractor sees it.
 fn large_body(
     users: &Arc<UserQuarantineState>,
+    slots: &Arc<BodySlots>,
     route: axum::routing::MethodRouter<Arc<WebmailState>>,
 ) -> axum::routing::MethodRouter<Arc<WebmailState>> {
-    static SLOTS: BodySlots = BodySlots::new(LARGE_BODY_PERMITS, LARGE_BODY_PER_USER);
     route
         .layer::<_, std::convert::Infallible>(axum::middleware::from_fn_with_state(
-            users.clone(),
-            |State(users): State<Arc<UserQuarantineState>>,
+            (users.clone(), slots.clone()),
+            |State((users, slots)): State<(Arc<UserQuarantineState>, Arc<BodySlots>)>,
              request: axum::extract::Request,
              next: axum::middleware::Next| async move {
                 // Never buffer a large body for someone who is not signed in.
                 let Some(user) = users.signed_in(request.headers()) else {
                     return reply(StatusCode::UNAUTHORIZED, "sign in first");
                 };
-                let Some(_slot) = SLOTS.try_acquire(&user) else {
+                let Some(_slot) = slots.try_acquire(&user) else {
                     return reply(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "the server is busy sending other messages; try again",
@@ -2101,7 +2103,25 @@ async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -
     let Some(pool) = &state.pool else {
         return Json(Prefs::default()).into_response();
     };
-    Json(load_prefs(pool, &address).await).into_response()
+    let mut value = serde_json::to_value(load_prefs(pool, &address).await).unwrap_or_default();
+    // The top bar shows who is signed in: the display name, else the
+    // mailbox name an admin set (imported from the old server), else the
+    // address. A restored session knows only its token, so send both.
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM rmail.admin_mailbox_list(NULL) WHERE lower(address) = lower($1) LIMIT 1",
+    )
+    .bind(&address)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("address".into(), json!(address));
+        let name = name.filter(|n| !n.trim().is_empty() && !n.eq_ignore_ascii_case(&address));
+        object.insert("mailbox_name".into(), json!(name));
+    }
+    Json(value).into_response()
 }
 
 async fn put_prefs(
