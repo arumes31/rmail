@@ -745,7 +745,9 @@
         frame.title = "Message content";
         frame.src = data.html_view + (remote ? "&remote=1" : "");
         content.appendChild(frame);
+        content.classList.add("has-frame");
       } else {
+        content.classList.remove("has-frame");
         content.appendChild(node("div", "web-reading__text", data.text || "(This message has no text.)"));
       }
       if (data.text && data.html_view) {
@@ -1303,18 +1305,27 @@ ${state.signature}${draft.text}` : draft.text;
     // Appearance and notifications
     const look = node("section", "web-settings__section");
     look.appendChild(node("h3", "", "Appearance"));
-    const theme = node("select", "mt-select");
-    for (const [value, label] of [["", "Follow the system"], ["light", "Light"], ["dark", "Dark"]]) {
-      const option = node("option", "", label);
-      option.value = value;
-      option.selected = (localSetting("rmail.web.theme") || "") === value;
-      theme.appendChild(option);
+    const theme = node("div", "web-segmented");
+    theme.setAttribute("role", "radiogroup");
+    theme.setAttribute("aria-label", "Theme");
+    const markTheme = () => {
+      for (const item of theme.children) item.setAttribute("aria-checked", String((localSetting("rmail.web.theme") || "") === item.value));
+    };
+    for (const [value, label] of [["", "System"], ["light", "Light"], ["dark", "Dark"]]) {
+      const choice = node("button", "web-segmented__item", label);
+      choice.type = "button";
+      choice.value = value;
+      choice.setAttribute("role", "radio");
+      choice.addEventListener("click", () => {
+        localSetting("rmail.web.theme", value);
+        applyTheme();
+        markTheme();
+      });
+      theme.appendChild(choice);
     }
-    theme.addEventListener("change", () => {
-      localSetting("rmail.web.theme", theme.value);
-      applyTheme();
-    });
-    look.appendChild(labelled("Theme ", theme));
+    markTheme();
+    look.appendChild(node("span", "web-setting__label", "Theme"));
+    look.appendChild(theme);
     if (window.Notification && Notification.permission !== "granted") {
       const notify = node("button", "mt-btn", "Show desktop notifications for new mail and reminders");
       notify.type = "button";
@@ -1370,9 +1381,10 @@ ${state.signature}${draft.text}` : draft.text;
       cannedList.appendChild(row);
     };
     for (const entry of prefs.canned || []) addCanned(entry);
-    const savePrefs = node("button", "mt-btn", "Save account settings");
+    const savePrefs = node("button", "mt-btn mt-btn--primary", "Save account settings");
     savePrefs.type = "button";
-    savePrefs.addEventListener("click", async () => {
+    // The name and signature also save when the field is left, so closing Settings never loses them.
+    const saveAccount = async () => {
       const canned = Array.from(cannedList.children).map((row) => row.read()).filter((c) => c.name || c.text);
       try {
         await api("/mail/prefs", {
@@ -1381,11 +1393,15 @@ ${state.signature}${draft.text}` : draft.text;
         });
         state.signature = signature.value;
         state.canned = canned;
+        el("web-me-name").textContent = displayName.value.trim() || prefs.mailbox_name || state.address || "Signed in";
         toast("Saved.");
       } catch (error) {
         toast(error.message, "error");
       }
-    });
+    };
+    savePrefs.addEventListener("click", saveAccount);
+    displayName.addEventListener("change", saveAccount);
+    signature.addEventListener("change", saveAccount);
     personal.appendChild(node("span", "web-setting__label", "Canned responses"));
     personal.appendChild(cannedList);
     const newCanned = node("button", "mt-btn", "Add canned response");
@@ -1615,6 +1631,9 @@ ${state.signature}${draft.text}` : draft.text;
     backdrop.addEventListener("keydown", (event) => {
       if (event.key === "Escape") closeSettings();
     });
+    for (const button of body.querySelectorAll(".mt-btn:not(.mt-btn--link):not(.mt-btn--danger)")) {
+      if (/^(Save|Change password)/.test(button.textContent)) button.classList.add("mt-btn--primary");
+    }
     document.body.appendChild(backdrop);
     if (sections.length) show(0);
     (nav.firstChild || panel.querySelector("button")).focus();

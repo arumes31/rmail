@@ -1593,9 +1593,17 @@ body.web.is-dark {
   gap: 8px;
 }
 
+/* The formatted mail fills the reading pane's height; it scrolls inside only when longer. */
+.web-reading__content.has-frame {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 12px;
+}
+
 .web-reading__frame {
+  flex: 1 1 auto;
   width: 100%;
-  min-height: 60vh;
+  min-height: 320px;
   border: 0;
   background: #fff;
 }
@@ -1734,4 +1742,140 @@ body.web.is-dark {
   --login-line: #263a52;
   --login-field: #142234;
   background: #0f1a28;
+}
+
+/* Settings controls: rounded fields, switches for on/off choices, a segmented theme picker. */
+.web-settings .mt-input,
+.web-settings .mt-select,
+.web-settings .mt-textarea {
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--mt-border);
+  border-radius: 8px;
+  background: var(--mt-surface);
+  font-size: 13px;
+}
+
+.web-settings .mt-input:hover,
+.web-settings .mt-select:hover,
+.web-settings .mt-textarea:hover {
+  border-color: var(--mt-border-strong);
+}
+
+.web-settings .mt-input:focus,
+.web-settings .mt-select:focus,
+.web-settings .mt-textarea:focus {
+  border-color: var(--mt-accent);
+  outline: 0;
+  box-shadow: 0 0 0 3px var(--mt-accent-pale);
+}
+
+.web-settings .mt-btn:not(.mt-btn--link) {
+  min-height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--mt-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mt-accent-text);
+  font-weight: 600;
+}
+
+.web-settings .mt-btn:not(.mt-btn--link):hover {
+  border-color: var(--mt-accent);
+  background: var(--mt-accent-wash);
+}
+
+.web-settings .mt-btn.mt-btn--primary {
+  border-color: var(--mt-accent);
+  background: var(--mt-accent);
+  color: var(--mt-on-accent);
+}
+
+.web-settings .mt-btn.mt-btn--primary:hover {
+  border-color: var(--mt-accent-dark);
+  background: var(--mt-accent-dark);
+}
+
+.web-settings .mt-btn.mt-btn--danger {
+  border-color: var(--mt-danger);
+  background: var(--mt-danger);
+  color: #fff;
+}
+
+.web-settings input[type="checkbox"] {
+  appearance: none;
+  position: relative;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border-radius: 10px;
+  background: var(--mt-border-strong);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.web-settings input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--mt-surface);
+  transition: transform 0.15s;
+}
+
+.web-settings input[type="checkbox"]:checked {
+  background: var(--mt-accent);
+}
+
+.web-settings input[type="checkbox"]:checked::after {
+  background: var(--mt-on-accent);
+  transform: translateX(14px);
+}
+
+.web-settings input[type="checkbox"]:focus-visible,
+.web-segmented__item:focus-visible {
+  outline: 2px solid var(--mt-accent);
+  outline-offset: 2px;
+}
+
+.web-segmented {
+  display: flex;
+  max-width: 320px;
+  margin: 4px 0 8px;
+  overflow: hidden;
+  border: 1px solid var(--mt-border);
+  border-radius: 8px;
+}
+
+.web-segmented__item {
+  flex: 1;
+  min-height: 32px;
+  border: 0;
+  border-left: 1px solid var(--mt-border);
+  background: transparent;
+  color: var(--mt-text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.web-segmented__item:first-child {
+  border-left: 0;
+}
+
+.web-segmented__item[aria-checked="true"] {
+  background: var(--mt-accent);
+  color: var(--mt-on-accent);
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .web-settings input[type="checkbox"],
+  .web-settings input[type="checkbox"]::after {
+    transition: none;
+  }
 }
