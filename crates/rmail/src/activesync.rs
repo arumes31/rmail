@@ -791,36 +791,38 @@ impl Session {
                 match command.name {
                     "AirSync:Change" => {
                         let data = command.child("AirSync:ApplicationData");
+                        // The snapshot's path spares a folder listing per change.
+                        let message = snapshot
+                            .messages
+                            .binary_search_by_key(&uid, |m| m.uid)
+                            .ok()
+                            .map(|at| &snapshot.messages[at]);
+                        let mut store = |update: FlagUpdate| match message {
+                            Some(message) => mailbox.store_flags_at(folder, message, &update),
+                            None => mailbox.store_flags(folder, uid, &update),
+                        };
                         if let Some(read) = data.and_then(|d| d.child_text("Email:Read")) {
                             let read = read == "1";
-                            let _ = mailbox.store_flags(
-                                folder,
-                                uid,
-                                &FlagUpdate {
-                                    mode: if read {
-                                        StoreMode::Add
-                                    } else {
-                                        StoreMode::Remove
-                                    },
-                                    flags: vec!["\\Seen".into()],
+                            let _ = store(FlagUpdate {
+                                mode: if read {
+                                    StoreMode::Add
+                                } else {
+                                    StoreMode::Remove
                                 },
-                            );
+                                flags: vec!["\\Seen".into()],
+                            });
                             held.insert(uid, read);
                         }
                         if let Some(flag) = data.and_then(|d| d.child("Email:Flag")) {
                             let flagged = flag.child_text("Email:FlagStatus") == Some("2");
-                            let _ = mailbox.store_flags(
-                                folder,
-                                uid,
-                                &FlagUpdate {
-                                    mode: if flagged {
-                                        StoreMode::Add
-                                    } else {
-                                        StoreMode::Remove
-                                    },
-                                    flags: vec!["\\Flagged".into()],
+                            let _ = store(FlagUpdate {
+                                mode: if flagged {
+                                    StoreMode::Add
+                                } else {
+                                    StoreMode::Remove
                                 },
-                            );
+                                flags: vec!["\\Flagged".into()],
+                            });
                         }
                     }
                     "AirSync:Delete" => {
@@ -1206,12 +1208,17 @@ impl Session {
             tokio::time::Instant::now() + Duration::from_secs(settings.heartbeat.min(540));
         let session = Arc::new(self);
         let mut stop = session.state.stop.clone();
+        let mut tokens = HashMap::new();
         loop {
             let folders = settings.folders.clone();
             let check = session.clone();
-            let changed = tokio::task::spawn_blocking(move || check.changed_folders(&folders))
-                .await
-                .unwrap_or_default();
+            let changed;
+            (changed, tokens) = tokio::task::spawn_blocking(move || {
+                let changed = check.changed_folders(&folders, &mut tokens);
+                (changed, tokens)
+            })
+            .await
+            .unwrap_or_default();
             if !changed.is_empty() {
                 let mut list = Element::new("Ping:Folders");
                 for folder in changed {
@@ -1236,7 +1243,13 @@ impl Session {
     }
 
     /// Folders whose messages or read flags differ from what the phone has.
-    fn changed_folders(&self, folders: &[String]) -> Vec<String> {
+    /// `tokens` holds each mail folder's change token from its last check
+    /// without a change; while it stays equal the folder is not listed again.
+    fn changed_folders(
+        &self,
+        folders: &[String],
+        tokens: &mut HashMap<String, Vec<std::time::SystemTime>>,
+    ) -> Vec<String> {
         let Some(mailbox) = self.mailbox() else {
             return Vec::new();
         };
@@ -1245,6 +1258,13 @@ impl Session {
             .filter(|folder| {
                 if self.pim_dir(folder).is_some() {
                     return self.pim_pending(folder) > 0;
+                }
+                // Taken before the snapshot: a change in between shows there.
+                // shortcut: a skipped folder misses phone-side state changes and
+                // filter_days ageing until the next Ping (tokens live per request).
+                let token = mailbox.change_token(folder);
+                if token.is_some() && tokens.get(folder.as_str()) == token.as_ref() {
+                    return false;
                 }
                 let state: CollectionState =
                     read_json(&self.collection_path(folder)).unwrap_or_default();
@@ -1260,7 +1280,11 @@ impl Session {
                     .filter(|m| since.is_none_or(|s| internal_date_secs(&m.internal_date) >= s))
                     .map(|m| (m.uid, m.flags.iter().any(|f| f == "\\Seen")))
                     .collect();
-                present != state.current.items
+                let changed = present != state.current.items;
+                if let (false, Some(token)) = (changed, token) {
+                    tokens.insert(folder.to_string(), token);
+                }
+                changed
             })
             .cloned()
             .collect()
@@ -1370,8 +1394,7 @@ fn split_id(id: &str) -> Option<(&str, u32)> {
 }
 
 fn load_message(mailbox: &UserMailbox, folder: &str, uid: u32) -> Option<Message> {
-    let snapshot = mailbox.snapshot(folder).ok()??;
-    let mut message = snapshot.messages.into_iter().find(|m| m.uid == uid)?;
+    let mut message = mailbox.message_by_uid(folder, uid).ok()??;
     mailbox.load_body(folder, &mut message).ok()?;
     Some(message)
 }
@@ -3289,7 +3312,39 @@ mod tests {
         assert_eq!(collection(&retry).child_text("AirSync:Status"), Some("1"));
         let bad = decoded(session.sync(Some(&sync_request("99", None)))).await;
         assert_eq!(collection(&bad).child_text("AirSync:Status"), Some("3"));
-        assert!(session.changed_folders(&["INBOX".into()]).is_empty());
+        let inbox_only = ["INBOX".to_owned()];
+        let mut tokens = HashMap::new();
+        assert!(session.changed_folders(&inbox_only, &mut tokens).is_empty());
+
+        // Ping skips a folder whose change token stayed equal since its last
+        // check without a change, and lists it again once the token moves.
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for path in ["new", "cur", "dovecot-uidlist"] {
+            std::fs::File::open(inbox.join(path))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(session.changed_folders(&inbox_only, &mut tokens).is_empty());
+        assert!(tokens.contains_key("INBOX"));
+        // The phone's state now differs, but the folder did not change.
+        write_json(
+            &session.collection_path("INBOX"),
+            &CollectionState::default(),
+        )
+        .unwrap();
+        assert!(session.changed_folders(&inbox_only, &mut tokens).is_empty());
+        assert_eq!(
+            session.changed_folders(&inbox_only, &mut HashMap::new()),
+            inbox_only
+        );
+        maildir
+            .deliver(b"Subject: four\r\n\r\nx\r\n", limits)
+            .unwrap();
+        assert_eq!(
+            session.changed_folders(&inbox_only, &mut tokens),
+            inbox_only
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

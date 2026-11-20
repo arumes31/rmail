@@ -404,6 +404,13 @@ impl Mailbox for MaildirMailbox {
         self.store_flags(mailbox, message.uid, update)
     }
 
+    /// One listing without building and sorting a message per file.
+    fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
+        Ok(self
+            .find_entry(mailbox, uid)?
+            .map(|(_, entry)| summary(uid, &entry)))
+    }
+
     /// Mtimes of `new/`, `cur/` and `dovecot-uidlist`; any delivery, flag
     /// rename, expunge or UID assignment changes one of them.
     fn change_token(&self, mailbox: &str) -> Option<Vec<SystemTime>> {
