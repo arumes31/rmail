@@ -75,13 +75,20 @@ pub struct ImapLimits {
 
 /// Largest literal accepted before login (credentials only).
 const PRE_AUTH_LITERAL_BYTES: usize = 64 * 1024;
+/// Longest command line accepted before login.
+const PRE_AUTH_LINE_BYTES: usize = 8 * 1024;
 /// Message bytes one COPY/MOVE may read to train the spam filter.
 const LEARN_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 impl Default for ImapLimits {
     fn default() -> Self {
         Self {
-            max_command_line_bytes: 8_192,
+            // Clients send UID sets listing every message of a folder with
+            // years of deletions (a 43k-message archive had 4,681 ranges,
+            // ~56 KB; a fragmented 100k folder can need ~1 MiB). Refusing them
+            // left the client without headers (empty messages dated 1970).
+            // Before login the line stays at PRE_AUTH_LINE_BYTES.
+            max_command_line_bytes: 1_048_576,
             // A 50 MiB SMTP message plus the headers delivery adds must fit an
             // APPEND (Sent copies) and a full BODY[] FETCH.
             max_command_bytes: 55_574_528,
@@ -91,7 +98,7 @@ impl Default for ImapLimits {
             max_messages: 1_000_000,
             max_message_bytes: 67_108_864, // APPEND of 50 MiB sent copies
             max_fetch_items: 32,
-            max_sequence_ranges: 256,
+            max_sequence_ranges: 100_000,
             max_search_terms: 128,
             max_search_depth: 8,
             max_response_bytes: 67_108_864,
@@ -1325,6 +1332,17 @@ impl FetchItem {
                 | FetchItem::Envelope
                 | FetchItem::BodyStructure { .. }
         )
+    }
+
+    /// Whether the header block alone answers it (no full message read).
+    fn header_only(&self) -> bool {
+        match self {
+            FetchItem::Envelope | FetchItem::Rfc822(Section::Header) => true,
+            FetchItem::Body { part, section, .. } => {
+                part.is_empty() && matches!(section, Section::Header | Section::HeaderFields { .. })
+            }
+            _ => false,
+        }
     }
 
     /// Whether fetching it marks the message \Seen.
@@ -2853,6 +2871,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 // Before login only LOGIN/AUTHENTICATE literals make sense:
                 // an anonymous peer gets no message-sized buffer.
                 limits.max_literal_bytes = limits.max_literal_bytes.min(PRE_AUTH_LITERAL_BYTES);
+                // Long UID sets are for signed-in clients only.
+                limits.max_command_line_bytes =
+                    limits.max_command_line_bytes.min(PRE_AUTH_LINE_BYTES);
                 // A larger command is refused outright (connection closed)
                 // instead of being read and discarded byte by byte.
                 limits.max_command_bytes = limits
@@ -3769,7 +3790,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             let loaded;
             let message = if effective.iter().any(FetchItem::needs_body) {
-                match self.with_body(&selected.name, message) {
+                // Phones fetch headers of thousands of messages at once; for
+                // those only the header block is read, not every message.
+                let headers_only = effective
+                    .iter()
+                    .filter(|item| item.needs_body())
+                    .all(FetchItem::header_only);
+                let loaded_message = if headers_only {
+                    let mut copy = message.clone();
+                    self.mailbox
+                        .load_header(&selected.name, &mut copy)
+                        .map(|()| copy)
+                } else {
+                    self.with_body(&selected.name, message)
+                };
+                match loaded_message {
                     Ok(full) => {
                         loaded = full;
                         &loaded

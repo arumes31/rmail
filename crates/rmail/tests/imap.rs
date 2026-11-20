@@ -1406,3 +1406,22 @@ fn search_strings_longer_than_one_kib_are_rejected() {
     );
     assert!(response.contains("x2 OK"), "{response}");
 }
+
+#[test]
+fn a_uid_set_with_thousands_of_ranges_is_accepted() {
+    // Phones fetch headers by listing UIDs; an old folder with gaps from
+    // years of deletions needs thousands of ranges (~15 KB here).
+    let mut session = session();
+    login(&mut session);
+    select_inbox(&mut session);
+    let set: Vec<String> = (0..3000).map(|i| (i * 2 + 1).to_string()).collect();
+    let response = reply(
+        &mut session,
+        &format!("f1 UID FETCH {} (FLAGS)\r\n", set.join(",")),
+    );
+    assert!(
+        response.contains("f1 OK"),
+        "{}",
+        &response[response.len().saturating_sub(200)..]
+    );
+}
