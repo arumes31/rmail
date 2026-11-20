@@ -350,17 +350,12 @@ async fn folders(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> 
         let subscribed = mailbox.subscriptions().map_err(mailbox_error)?;
         let mut folders = Vec::with_capacity(entries.len());
         for entry in entries {
-            let Some(snapshot) = mailbox.snapshot(&entry.name).map_err(mailbox_error)? else {
+            let Some((total, unread)) = mailbox.counts(&entry.name).map_err(mailbox_error)? else {
                 continue;
             };
-            let unread = snapshot
-                .messages
-                .iter()
-                .filter(|m| !has(&m.flags, "\\Seen"))
-                .count();
             folders.push(json!({
                 "name": entry.name,
-                "total": snapshot.messages.len(),
+                "total": total,
                 "unread": unread,
                 "subscribed": entry.name.eq_ignore_ascii_case("INBOX")
                     || subscribed.contains(&entry.name),
@@ -1344,7 +1339,11 @@ async fn delete(
     let learner = state.learner.clone();
     blocking(move || {
         let in_trash = request.folder.eq_ignore_ascii_case("Trash");
-        let trash_exists = mailbox.snapshot("Trash").map_err(mailbox_error)?.is_some();
+        // Existence only: reads the uidlist header, not the whole Trash folder.
+        let trash_exists = mailbox
+            .uid_validity("Trash")
+            .map_err(mailbox_error)?
+            .is_some();
         if !in_trash && trash_exists {
             let moved = move_and_learn(
                 &mut mailbox,

@@ -273,6 +273,23 @@ pub trait Mailbox {
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError>;
     fn subscriptions(&self) -> Result<Vec<String>, MailboxError>;
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError>;
+    /// UIDVALIDITY alone, or `None` if the mailbox does not exist.
+    fn uid_validity(&self, mailbox: &str) -> Result<Option<u32>, MailboxError> {
+        Ok(self
+            .snapshot(mailbox)?
+            .map(|snapshot| snapshot.uid_validity))
+    }
+    /// `(messages, unseen)`, or `None` if the mailbox does not exist.
+    fn counts(&self, mailbox: &str) -> Result<Option<(usize, usize)>, MailboxError> {
+        Ok(self.snapshot(mailbox)?.map(|snapshot| {
+            let unseen = snapshot
+                .messages
+                .iter()
+                .filter(|message| !has_flag(&message.flags, "\\Seen"))
+                .count();
+            (snapshot.messages.len(), unseen)
+        }))
+    }
     /// Fill `message.raw` when the snapshot left it unloaded.
     fn load_body(&self, _mailbox: &str, _message: &mut Message) -> Result<(), MailboxError> {
         Ok(())
@@ -3425,9 +3442,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         for index in (0..selected.known.len()).rev() {
             if !current.contains_key(&selected.known[index].0) {
                 out.push(untagged(&format!("{} EXPUNGE", index + 1)));
-                selected.known.remove(index);
             }
         }
+        selected.known.retain(|(uid, _)| current.contains_key(uid));
         for (index, (uid, flags)) in selected.known.iter_mut().enumerate() {
             if let Some(now) = current.get(uid)
                 && *now != flags
@@ -3550,8 +3567,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if message.len() > self.limits.max_message_bytes {
             return vec![tagged_no(&tag, "[LIMIT] Message too large")];
         }
-        let uid_validity = match self.mailbox.snapshot(&mailbox) {
-            Ok(Some(snapshot)) => snapshot.uid_validity,
+        let uid_validity = match self.mailbox.uid_validity(&mailbox) {
+            Ok(Some(uid_validity)) => uid_validity,
             Ok(None) => return vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")],
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
@@ -3647,36 +3664,56 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         mailbox: String,
         items: Vec<StatusItem>,
     ) -> Vec<Vec<u8>> {
-        let snapshot = match self.mailbox.snapshot(&mailbox) {
-            Ok(Some(snapshot)) => snapshot,
+        // Only UIDNEXT/UIDVALIDITY need the uidlist; counts come from names alone.
+        let needs_uids = items
+            .iter()
+            .any(|item| matches!(item, StatusItem::UidNext | StatusItem::UidValidity));
+        let found = if needs_uids {
+            self.mailbox.snapshot(&mailbox).map(|snapshot| {
+                snapshot.map(|snapshot| {
+                    let uid_next = snapshot
+                        .messages
+                        .iter()
+                        .map(|message| message.uid)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                        .max(snapshot.uid_next);
+                    let unseen = snapshot
+                        .messages
+                        .iter()
+                        .filter(|message| !has_flag(&message.flags, "\\Seen"))
+                        .count();
+                    (
+                        snapshot.messages.len(),
+                        unseen,
+                        uid_next,
+                        snapshot.uid_validity,
+                    )
+                })
+            })
+        } else {
+            self.mailbox
+                .counts(&mailbox)
+                .map(|counts| counts.map(|(total, unseen)| (total, unseen, 0, 0)))
+        };
+        let (total, unseen, uid_next, uid_validity) = match found {
+            Ok(Some(found)) => found,
             Ok(None) => {
                 return vec![tagged_no(&tag, "[NONEXISTENT] Mailbox does not exist")];
             }
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
-        if snapshot.messages.len() > self.limits.max_messages {
+        if total > self.limits.max_messages {
             return vec![tagged_no(&tag, "[LIMIT] Mailbox has too many messages")];
         }
-        let uid_next = snapshot
-            .messages
-            .iter()
-            .map(|message| message.uid)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(snapshot.uid_next);
-        let unseen = snapshot
-            .messages
-            .iter()
-            .filter(|message| !has_flag(&message.flags, "\\Seen"))
-            .count();
         let mut rendered = Vec::with_capacity(items.len());
         for item in items {
             rendered.push(match item {
-                StatusItem::Messages => format!("MESSAGES {}", snapshot.messages.len()),
+                StatusItem::Messages => format!("MESSAGES {total}"),
                 StatusItem::Recent => "RECENT 0".to_owned(),
                 StatusItem::UidNext => format!("UIDNEXT {uid_next}"),
-                StatusItem::UidValidity => format!("UIDVALIDITY {}", snapshot.uid_validity),
+                StatusItem::UidValidity => format!("UIDVALIDITY {uid_validity}"),
                 StatusItem::Unseen => format!("UNSEEN {unseen}"),
             });
         }

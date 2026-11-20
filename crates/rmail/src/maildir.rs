@@ -247,6 +247,36 @@ impl Maildir {
         Ok(listing)
     }
 
+    /// `(messages, unseen)` from the file names in `cur/` and `new/` alone (no
+    /// per-file stat); `TooLarge` past `limits.max_entries`, as [`Self::list`]
+    /// truncates.
+    pub fn counts(&self, limits: MaildirLimits) -> Result<(usize, usize), MaildirError> {
+        limits.validate()?;
+        let mut seen = std::collections::HashMap::new();
+        let mut files = 0usize;
+        // cur/ first: a message briefly in both keeps its cur/ flags, as list() does.
+        for sub in ["cur", "new"] {
+            for entry in fs::read_dir(self.root.join(sub)).map_err(|_| MaildirError::Io)? {
+                let Ok(entry) = entry else { continue };
+                // The directory entry's type, not following symlinks, as list() skips them.
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                files += 1;
+                if files > limits.max_entries {
+                    return Err(MaildirError::TooLarge);
+                }
+                let (unique, flags) = parse_name(&name, limits.max_flags);
+                seen.entry(unique).or_insert(flags.contains(&'S'));
+            }
+        }
+        let unseen = seen.values().filter(|seen| !**seen).count();
+        Ok((seen.len(), unseen))
+    }
+
     /// Move `entry` into `cur/` with exactly `flags` (sorted, de-duplicated).
     pub fn set_flags(
         &self,

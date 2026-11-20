@@ -327,6 +327,28 @@ impl Mailbox for MaildirMailbox {
         }))
     }
 
+    /// Only the `dovecot-uidlist` header matters: no folder listing or stat.
+    fn uid_validity(&self, mailbox: &str) -> Result<Option<u32>, MailboxError> {
+        let Some(directory) = self.mailbox_directory(mailbox)? else {
+            return Ok(None);
+        };
+        Maildir::open(&directory).map_err(|_| MailboxError::Unavailable)?;
+        let map = crate::uidlist::sync(&directory, &[]).map_err(uidlist_error)?;
+        Ok(Some(map.validity))
+    }
+
+    fn counts(&self, mailbox: &str) -> Result<Option<(usize, usize)>, MailboxError> {
+        let Some(directory) = self.mailbox_directory(mailbox)? else {
+            return Ok(None);
+        };
+        let maildir = Maildir::open(&directory).map_err(|_| MailboxError::Unavailable)?;
+        match maildir.counts(self.maildir_limits()) {
+            Ok(counts) => Ok(Some(counts)),
+            Err(crate::maildir::MaildirError::TooLarge) => Err(MailboxError::Limit),
+            Err(_) => Err(MailboxError::Unavailable),
+        }
+    }
+
     fn load_body(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
         if !message.raw.is_empty() || message.size == 0 {
             return Ok(());
@@ -1052,6 +1074,36 @@ mod tests {
             mailbox.copy("Junk", &uids, "Nope", true),
             Err(MailboxError::NotFound)
         );
+    }
+
+    #[test]
+    fn counts_and_uid_validity_match_the_snapshot() {
+        let (_root, mut mailbox, maildir) = mailbox();
+        let limits = MaildirLimits::default();
+        maildir.deliver(b"new unseen", limits).unwrap();
+        mailbox
+            .append("INBOX", b"seen", &["\\Seen".into()])
+            .unwrap();
+        mailbox
+            .append("INBOX", b"flagged", &["\\Flagged".into()])
+            .unwrap();
+        let snapshot = mailbox.snapshot("INBOX").unwrap().unwrap();
+        let unseen = snapshot
+            .messages
+            .iter()
+            .filter(|m| !m.flags.contains(&"\\Seen".to_owned()))
+            .count();
+        assert_eq!(
+            mailbox.counts("INBOX").unwrap(),
+            Some((snapshot.messages.len(), unseen))
+        );
+        assert_eq!(mailbox.counts("INBOX").unwrap(), Some((3, 2)));
+        assert_eq!(
+            mailbox.uid_validity("INBOX").unwrap(),
+            Some(snapshot.uid_validity)
+        );
+        assert_eq!(mailbox.counts("Nope").unwrap(), None);
+        assert_eq!(mailbox.uid_validity("Nope").unwrap(), None);
     }
 
     #[test]

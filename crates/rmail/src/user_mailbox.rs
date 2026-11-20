@@ -192,6 +192,20 @@ impl Mailbox for UserMailbox {
         }
     }
 
+    fn uid_validity(&self, mailbox: &str) -> Result<Option<u32>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.uid_validity(mailbox),
+            None => Ok(None),
+        }
+    }
+
+    fn counts(&self, mailbox: &str) -> Result<Option<(usize, usize)>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.counts(mailbox),
+            None => Ok(None),
+        }
+    }
+
     fn load_body(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
         match &self.active {
             Some(maildir) => maildir.load_body(mailbox, message),
