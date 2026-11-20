@@ -1250,6 +1250,245 @@ struct EventChange {
     start: Option<String>,
     #[serde(default)]
     end: Option<String>,
+    /// New title, place or notes; absent keeps them, empty removes place and notes.
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    /// Move the whole event (every occurrence of a series) by this many minutes.
+    #[serde(default)]
+    shift_minutes: Option<i64>,
+    /// Make the event this many minutes longer (negative: shorter).
+    #[serde(default)]
+    extend_minutes: Option<i64>,
+}
+
+/// Longest move or length change the calendar accepts (ten years).
+const MAX_SHIFT_MINUTES: i64 = 10 * 366 * 1440;
+
+/// `value` (one date or a comma list) moved by `minutes`; all-day dates move
+/// only by whole days.
+fn shifted_values(value: &str, minutes: i64) -> Result<String, &'static str> {
+    value
+        .split(',')
+        .map(|one| {
+            let ((date, clock), utc) = parse_ics(one).ok_or("not an event")?;
+            if clock.is_none() && minutes % 1440 != 0 {
+                return Err("all-day events move by whole days");
+            }
+            let moved = shift((date, clock), time::Duration::minutes(minutes))
+                .ok_or("check the new time")?;
+            Ok(format_ics(moved, utc))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|values| values.join(","))
+}
+
+/// Physical lines for `name` + `rest` (params and value), folded at 75 octets.
+fn folded(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut width = 0;
+    for c in line.chars() {
+        if width + c.len_utf8() > 75 {
+            out.push_str("\r\n ");
+            width = 1;
+        }
+        out.push(c);
+        width += c.len_utf8();
+    }
+    out.push_str("\r\n");
+    out
+}
+
+/// The calendar text with the title, place, notes, time or length of the
+/// event changed. A move shifts the series start, its exceptions and its
+/// overrides together, so every occurrence keeps its place in the series.
+fn edited_event(text: &str, change: &EventChange) -> Result<String, &'static str> {
+    let shift_by = change.shift_minutes.filter(|m| *m != 0);
+    let extend_by = change.extend_minutes.filter(|m| *m != 0);
+    // Logical (unfolded) lines, each with its original physical text.
+    let mut logical: Vec<(String, String)> = Vec::new();
+    for line in text.split('\n') {
+        let raw = line.trim_end_matches('\r');
+        if raw.starts_with([' ', '\t'])
+            && let Some(last) = logical.last_mut()
+        {
+            last.0.push_str(&raw[1..]);
+            last.1.push_str("\r\n");
+            last.1.push_str(raw);
+            continue;
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        logical.push((raw.to_owned(), raw.to_owned()));
+    }
+    let name_of = |line: &str| -> String {
+        line.split([':', ';'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    };
+    // VEVENT blocks: (first, last) line index; the master has no RECURRENCE-ID.
+    let mut blocks = Vec::new();
+    let (mut start, mut depth) = (None, 0usize);
+    for (i, (line, _)) in logical.iter().enumerate() {
+        let upper = line.to_ascii_uppercase();
+        if start.is_none() && upper == "BEGIN:VEVENT" {
+            start = Some(i);
+            depth = 0;
+        }
+        if start.is_some() {
+            if upper.starts_with("BEGIN:") {
+                depth += 1;
+            } else if upper.starts_with("END:") {
+                depth -= 1;
+                if depth == 0 {
+                    blocks.push((start.take().unwrap_or(i), i));
+                }
+            }
+        }
+    }
+    let top_level = |first: usize, last: usize| {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        for (i, (line, _)) in logical.iter().enumerate().take(last + 1).skip(first) {
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("BEGIN:") {
+                depth += 1;
+            } else if upper.starts_with("END:") {
+                depth -= 1;
+            } else if depth == 1 {
+                out.push(i);
+            }
+        }
+        out
+    };
+    let master = blocks
+        .iter()
+        .copied()
+        .find(|&(a, b)| {
+            !top_level(a, b)
+                .iter()
+                .any(|&i| name_of(&logical[i].0) == "RECURRENCE-ID")
+        })
+        .ok_or("not an event")?;
+    let master_lines = top_level(master.0, master.1);
+    if master_lines
+        .iter()
+        .any(|&i| matches!(name_of(&logical[i].0).as_str(), "ORGANIZER" | "ATTENDEE"))
+    {
+        return Err("this is a meeting: change it in the organiser's calendar app");
+    }
+    let mut replaced: Vec<Option<String>> = logical.iter().map(|_| None).collect();
+    let mut removed = vec![false; logical.len()];
+    let mut inserts: Vec<String> = Vec::new();
+    let split_value = |line: &str| -> (String, String) {
+        // The value starts after the first colon outside quoted parameters.
+        let mut quoted = false;
+        for (at, c) in line.char_indices() {
+            match c {
+                '"' => quoted = !quoted,
+                ':' if !quoted => return (line[..at].to_owned(), line[at + 1..].to_owned()),
+                _ => {}
+            }
+        }
+        (line.to_owned(), String::new())
+    };
+    if let Some(minutes) = shift_by {
+        for &(a, b) in &blocks {
+            for i in top_level(a, b) {
+                if matches!(
+                    name_of(&logical[i].0).as_str(),
+                    "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE"
+                ) {
+                    let (head, value) = split_value(&logical[i].0);
+                    replaced[i] = Some(format!("{head}:{}", shifted_values(&value, minutes)?));
+                }
+            }
+        }
+    }
+    if let Some(minutes) = extend_by {
+        let current = |name: &str| {
+            master_lines
+                .iter()
+                .copied()
+                .find(|&i| name_of(&logical[i].0) == name)
+                .map(|i| {
+                    let line = replaced[i].clone().unwrap_or_else(|| logical[i].0.clone());
+                    (i, split_value(&line))
+                })
+        };
+        let (_, (start_head, start_value)) = current("DTSTART").ok_or("not an event")?;
+        if current("DURATION").is_some() {
+            return Err("this event's length is set as a duration: change it in a calendar app");
+        }
+        let start_at = parse_ics(&start_value).ok_or("not an event")?;
+        let (index, end_head, end_value) = match current("DTEND") {
+            Some((i, (head, value))) => (Some(i), head, value),
+            // No end: an all-day event lasts its day, a timed one has no length.
+            None => {
+                let end = if start_at.0.1.is_none() {
+                    shifted_values(&start_value, 1440)?
+                } else {
+                    start_value.clone()
+                };
+                (None, start_head.replacen("DTSTART", "DTEND", 1), end)
+            }
+        };
+        let new_end = shifted_values(&end_value, minutes)?;
+        let end_at = parse_ics(&new_end).ok_or("check the new time")?;
+        if at_time(end_at.0) <= at_time(start_at.0) {
+            return Err("the end must be after the start");
+        }
+        let line = format!("{end_head}:{new_end}");
+        match index {
+            Some(i) => replaced[i] = Some(line),
+            None => inserts.push(line),
+        }
+    }
+    for (name, value, required) in [
+        ("SUMMARY", &change.summary, true),
+        ("LOCATION", &change.location, false),
+        ("DESCRIPTION", &change.description, false),
+    ] {
+        let Some(value) = value else { continue };
+        let value = value.trim();
+        if required && value.is_empty() {
+            return Err("give the event a title");
+        }
+        let existing = master_lines
+            .iter()
+            .copied()
+            .find(|&i| name_of(&logical[i].0) == name);
+        match (existing, value.is_empty()) {
+            (Some(i), true) => removed[i] = true,
+            (Some(i), false) => replaced[i] = Some(format!("{name}:{}", escape(value))),
+            (None, true) => {}
+            (None, false) => inserts.push(format!("{name}:{}", escape(value))),
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    for (i, (_, raw)) in logical.iter().enumerate() {
+        if removed[i] {
+            continue;
+        }
+        if i == master.1 {
+            for line in &inserts {
+                out.push_str(&folded(line));
+            }
+        }
+        match &replaced[i] {
+            Some(line) => out.push_str(&folded(line)),
+            None => {
+                out.push_str(raw);
+                out.push_str("\r\n");
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The calendar text with the series' repeat set to `repeat`. A one-off
@@ -1328,6 +1567,13 @@ async fn update_event(
     {
         return reply(StatusCode::BAD_REQUEST, "check the reminder");
     }
+    if [change.shift_minutes, change.extend_minutes]
+        .iter()
+        .flatten()
+        .any(|m| m.abs() > MAX_SHIFT_MINUTES)
+    {
+        return reply(StatusCode::BAD_REQUEST, "check the new time");
+    }
     let dir = state.dir(&user, Kind::Calendar);
     let path = dir.join(format!("{uid}.ics"));
     let Ok(mut updated) = std::fs::read_to_string(&path) else {
@@ -1338,6 +1584,17 @@ async fn update_event(
             return reply(StatusCode::BAD_REQUEST, "not an event");
         };
         updated = text;
+    }
+    if change.summary.is_some()
+        || change.location.is_some()
+        || change.description.is_some()
+        || change.shift_minutes.is_some()
+        || change.extend_minutes.is_some()
+    {
+        match edited_event(&updated, &change) {
+            Ok(text) => updated = text,
+            Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+        }
     }
     if let Some(repeat) = &change.repeat {
         let zone = match change.zone.as_deref() {
@@ -2017,6 +2274,65 @@ async fn export_contacts(
 
 #[cfg(test)]
 mod tests {
+    fn change(json: &str) -> EventChange {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn editing_an_event_moves_resizes_and_renames_it() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Old\r\n\
+DTSTART;TZID=Europe/Vienna:20261118T140000\r\nDTEND;TZID=Europe/Vienna:20261118T150000\r\n\
+RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Europe/Vienna:20261125T140000\r\nLOCATION:Room\r\n\
+BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID;TZID=Europe/Vienna:20261202T140000\r\n\
+DTSTART;TZID=Europe/Vienna:20261202T160000\r\nDTEND;TZID=Europe/Vienna:20261202T170000\r\n\
+SUMMARY:Moved once\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        // A day later and 30 minutes earlier: series, exception and override move together.
+        let moved = edited_event(
+            ics,
+            &change(r#"{"shift_minutes":1410,"summary":"New, title"}"#),
+        )
+        .unwrap();
+        assert!(moved.contains("DTSTART;TZID=Europe/Vienna:20261119T133000\r\n"));
+        assert!(moved.contains("DTEND;TZID=Europe/Vienna:20261119T143000\r\n"));
+        assert!(moved.contains("EXDATE;TZID=Europe/Vienna:20261126T133000\r\n"));
+        assert!(moved.contains("RECURRENCE-ID;TZID=Europe/Vienna:20261203T133000\r\n"));
+        assert!(moved.contains("DTSTART;TZID=Europe/Vienna:20261203T153000\r\n"));
+        assert!(moved.contains("SUMMARY:New\\, title\r\n"));
+        assert!(
+            moved.contains("SUMMARY:Moved once\r\n"),
+            "the override keeps its own title"
+        );
+        assert!(moved.contains("TRIGGER:-PT15M\r\n"), "alarms stay");
+        // Longer by 45 minutes, place removed, notes added.
+        let longer = edited_event(
+            &moved,
+            &change(r#"{"extend_minutes":45,"location":"","description":"Agenda"}"#),
+        )
+        .unwrap();
+        assert!(longer.contains("DTEND;TZID=Europe/Vienna:20261119T151500\r\n"));
+        assert!(!longer.contains("LOCATION:"));
+        assert!(longer.contains("DESCRIPTION:Agenda\r\nEND:VEVENT"));
+        assert!(
+            edited_event(&longer, &change(r#"{"extend_minutes":-200}"#)).is_err(),
+            "end before start"
+        );
+        let all_day = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:b\r\nSUMMARY:Trip\r\nDTSTART;VALUE=DATE:20261118\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(edited_event(all_day, &change(r#"{"shift_minutes":30}"#)).is_err());
+        let two_days = edited_event(
+            all_day,
+            &change(r#"{"shift_minutes":1440,"extend_minutes":1440}"#),
+        )
+        .unwrap();
+        assert!(two_days.contains("DTSTART;VALUE=DATE:20261119\r\n"));
+        assert!(two_days.contains("DTEND;VALUE=DATE:20261121\r\n"));
+        let meeting = all_day.replace(
+            "SUMMARY:Trip",
+            "SUMMARY:Trip\r\nORGANIZER:mailto:boss@example.org",
+        );
+        assert!(edited_event(&meeting, &change(r#"{"summary":"Mine"}"#)).is_err());
+    }
+
     use super::*;
 
     #[test]
