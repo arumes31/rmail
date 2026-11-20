@@ -494,17 +494,37 @@
     if (state.offset + pageSize() < state.total) {
       const more = node("button", "mt-btn mt-btn--link", "Load more");
       more.type = "button";
-      more.addEventListener("click", async () => {
-        state.offset += pageSize();
+      const folder = state.folder;
+      let loading = false;
+      const loadMore = async () => {
+        if (loading || folder !== state.folder) return;
+        loading = true;
+        more.textContent = "Loading…";
+        const offset = state.offset + pageSize();
         const data = await api(
-          `/mail/messages?folder=${encodeURIComponent(state.folder)}&offset=${state.offset}&limit=${pageSize()}`
+          `/mail/messages?folder=${encodeURIComponent(folder)}&offset=${offset}&limit=${pageSize()}`
         ).catch((error) => toast(error.message, "error"));
-        if (data) {
+        if (data && folder === state.folder) {
+          state.offset = offset;
           state.messages = state.messages.concat(data.messages);
           renderList();
+        } else {
+          loading = false;
+          more.textContent = "Load more";
         }
-      });
+      };
+      more.addEventListener("click", loadMore);
       list.appendChild(more);
+      // Scrolling to the end of the list loads the next page by itself.
+      if ("IntersectionObserver" in window) {
+        const watch = new IntersectionObserver((seen) => {
+          if (seen.some((entry) => entry.isIntersecting)) {
+            watch.disconnect();
+            loadMore();
+          }
+        }, { rootMargin: "300px" });
+        watch.observe(more);
+      }
     }
     const empty = el("web-list-empty");
     empty.hidden = shown.length > 0;
