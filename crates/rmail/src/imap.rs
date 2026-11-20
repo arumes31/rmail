@@ -2579,6 +2579,15 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     output_paused: bool,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     learner: Option<crate::spam_learn::Learner>,
+    /// The last folder listing, reused while the folder's change token is
+    /// unchanged: a 43k-message folder took ~0.5 s to list on every command.
+    snapshot_cache: std::sync::Mutex<Option<SnapshotCache>>,
+}
+
+struct SnapshotCache {
+    mailbox: String,
+    token: Vec<std::time::SystemTime>,
+    snapshot: MailboxSnapshot,
 }
 
 /// One login waiting for an asynchronous passdb decision.
@@ -2643,6 +2652,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             output_paused: false,
             stats: None,
             learner: None,
+            snapshot_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -3310,7 +3320,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         selected: &SelectedMailbox,
         tag: &str,
     ) -> Result<MailboxSnapshot, Vec<Vec<u8>>> {
-        match self.mailbox.snapshot(&selected.name) {
+        match self.listing(&selected.name, self.mailbox.change_token(&selected.name)) {
             Ok(Some(snapshot)) => {
                 if snapshot.messages.len() > self.limits.max_messages {
                     Err(vec![tagged_no(
@@ -3324,6 +3334,35 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Ok(None) => Err(vec![tagged_no(tag, "[NONEXISTENT] Mailbox does not exist")]),
             Err(error) => Err(vec![tagged_no(tag, mailbox_error_text(error))]),
         }
+    }
+
+    /// The folder's snapshot, reused while `token` (taken by the caller
+    /// before listing) matches the cached one. A `None` token, as right
+    /// after a change or for backends without one, always lists afresh.
+    fn listing(
+        &self,
+        mailbox: &str,
+        token: Option<Vec<std::time::SystemTime>>,
+    ) -> Result<Option<MailboxSnapshot>, MailboxError> {
+        if let Some(token) = &token
+            && let Ok(cache) = self.snapshot_cache.lock()
+            && let Some(cached) = cache.as_ref()
+            && cached.mailbox == mailbox
+            && cached.token == *token
+        {
+            return Ok(Some(cached.snapshot.clone()));
+        }
+        let listed = self.mailbox.snapshot(mailbox);
+        if let (Some(token), Ok(Some(snapshot)), Ok(mut cache)) =
+            (token, &listed, self.snapshot_cache.lock())
+        {
+            *cache = Some(SnapshotCache {
+                mailbox: mailbox.to_owned(),
+                token,
+                snapshot: snapshot.clone(),
+            });
+        }
+        listed
     }
 
     fn handle_list(
@@ -3453,7 +3492,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         };
         // Taken before the snapshot, so a change during the scan is not missed.
         let token = self.mailbox.change_token(&selected.name);
-        let Ok(Some(snapshot)) = self.mailbox.snapshot(&selected.name) else {
+        // Nothing changed since the client was last brought up to date.
+        if token.is_some() && token == selected.change_token {
+            return Vec::new();
+        }
+        let Ok(Some(snapshot)) = self.listing(&selected.name, token.clone()) else {
             return Vec::new();
         };
         let current: std::collections::HashMap<u32, &Vec<String>> = snapshot

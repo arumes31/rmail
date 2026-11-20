@@ -268,3 +268,37 @@ fn search_subject_matches_encoded_words_case_insensitively() {
     let found = reply_to(&mut session, "q3 SEARCH SUBJECT hello\r\n");
     assert!(found.contains("* SEARCH 2\r\n"), "{found}");
 }
+
+#[test]
+fn a_cached_listing_still_reports_new_mail_and_flag_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for subject in ["one", "two"] {
+        maildir
+            .deliver(
+                format!("Subject: {subject}\r\n\r\n{subject}\r\n").as_bytes(),
+                MaildirLimits::default(),
+            )
+            .unwrap();
+    }
+    let mut session = maildir_session(&path);
+    assert!(reply_to(&mut session, "s1 SELECT INBOX\r\n").contains("* 2 EXISTS"));
+    // Age the folder so its change token is trusted and the listing cached.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for entry in ["new", "cur", "dovecot-uidlist"] {
+        std::fs::File::open(path.join(entry))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let quiet = reply_to(&mut session, "n1 NOOP\r\n");
+    assert!(!quiet.contains("EXISTS"), "{quiet}");
+    assert!(reply_to(&mut session, "f1 FETCH 1:* (FLAGS)\r\n").contains("f1 OK"));
+    // Another client delivers: the cached listing must not hide it.
+    maildir
+        .deliver(b"Subject: three\r\n\r\nthree\r\n", MaildirLimits::default())
+        .unwrap();
+    let noop = reply_to(&mut session, "n2 NOOP\r\n");
+    assert!(noop.contains("* 3 EXISTS"), "{noop}");
+}
