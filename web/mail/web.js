@@ -166,7 +166,84 @@
     panel.appendChild(passkey);
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
+    loginScene(overlay);
     address.focus();
+  }
+
+  // Sign-in backdrop: drifting topographic contour lines in Arctic blue, drawn on
+  // the GPU. Without WebGL the dotted backdrop stays; with reduced motion it is a still.
+  const SCENE_SHADER = `precision mediump float;
+uniform vec2 R; uniform float T;
+float h1(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);
+ return mix(mix(h1(i),h1(i+vec2(1.,0.)),u.x),mix(h1(i+vec2(0.,1.)),h1(i+1.),u.x),u.y);}
+float fbm(vec2 p){float v=0.,a=.5;mat2 m=mat2(1.6,1.2,-1.2,1.6);for(int i=0;i<5;i++){v+=a*noise(p);p=m*p;a*=.5;}return v;}
+vec3 arctic(float t){t=clamp(t,0.,1.);
+ vec3 c0=vec3(.03,.055,.1),c1=vec3(.025,.17,.38),c2=vec3(.043,.42,.8),c3=vec3(.29,.62,.94),c4=vec3(.82,.92,1.);
+ return t<.25?mix(c0,c1,t*4.):t<.5?mix(c1,c2,(t-.25)*4.):t<.75?mix(c2,c3,(t-.5)*4.):mix(c3,c4,(t-.75)*4.);}
+void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
+ vec2 q=p*2.3;float hgt=fbm(q*.8+vec2(T*.04,T*.02))+.15*fbm(q*1.8-T*.03);float lv=hgt*12.;
+ float f=abs(fract(lv)-.5);float line=smoothstep(.09,0.,f);float major=mod(floor(lv+.5),5.)<.5?1.:0.;
+ vec3 col=(arctic(.05+hgt*.2)+arctic(.78)*line*(.22+.5*major))*.72;
+ col*=1.-.55*pow(length(uv-.5)*1.15,2.2);
+ col+=(h1(gl_FragCoord.xy+fract(T)*61.)-.5)*.03;
+ gl_FragColor=vec4(max(col,0.),1.);}`;
+
+  function loginScene(overlay) {
+    const canvas = node("canvas", "mt-login__scene");
+    canvas.setAttribute("aria-hidden", "true");
+    const gl = canvas.getContext("webgl", { antialias: false, alpha: false });
+    if (!gl) return;
+    const shader = (type, source) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, source);
+      gl.compileShader(s);
+      return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
+    };
+    const vs = shader(gl.VERTEX_SHADER, "attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}");
+    const fs = shader(gl.FRAGMENT_SHADER, SCENE_SHADER);
+    if (!vs || !fs) return;
+    const program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.bindAttribLocation(program, 0, "a");
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    const res = gl.getUniformLocation(program, "R");
+    const time = gl.getUniformLocation(program, "T");
+    overlay.prepend(canvas);
+    overlay.classList.add("has-scene");
+    const still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const started = performance.now();
+    const draw = (now) => {
+      // The scene ends with the sign-in screen; free the GPU context.
+      if (!canvas.isConnected) {
+        const lose = gl.getExtension("WEBGL_lose_context");
+        if (lose) lose.loseContext();
+        return;
+      }
+      // shortcut: renders at 3/4 of the screen's pixels and caps at 1x density to stay light on laptops.
+      const scale = 0.75;
+      const width = Math.round(canvas.clientWidth * scale);
+      const height = Math.round(canvas.clientHeight * scale);
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      if (!document.hidden) {
+        gl.viewport(0, 0, width, height);
+        gl.uniform2f(res, width, height);
+        gl.uniform1f(time, 77 + ((now - started) / 1000) * 0.5);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      if (!still) requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
   }
 
   // ---- passkeys (WebAuthn) ---------------------------------------------------
