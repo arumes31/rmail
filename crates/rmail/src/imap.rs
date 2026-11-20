@@ -75,6 +75,8 @@ pub struct ImapLimits {
 
 /// Largest literal accepted before login (credentials only).
 const PRE_AUTH_LITERAL_BYTES: usize = 64 * 1024;
+/// Message bytes one COPY/MOVE may read to train the spam filter.
+const LEARN_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 impl Default for ImapLimits {
     fn default() -> Self {
@@ -2827,6 +2829,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 // Before login only LOGIN/AUTHENTICATE literals make sense:
                 // an anonymous peer gets no message-sized buffer.
                 limits.max_literal_bytes = limits.max_literal_bytes.min(PRE_AUTH_LITERAL_BYTES);
+                // A larger command is refused outright (connection closed)
+                // instead of being read and discarded byte by byte.
+                limits.max_command_bytes = limits
+                    .max_command_bytes
+                    .min(PRE_AUTH_LITERAL_BYTES + limits.max_command_line_bytes);
             }
             let Some(event) = self.decoder.next(&limits) else {
                 break;
@@ -3965,6 +3972,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             // messages small enough to learn, so `MOVE 1:* Junk` never pulls
             // a whole mailbox into memory.
             let wanted: HashSet<u32> = uids.iter().copied().collect();
+            let mut budget = LEARN_READ_BYTES;
             let bodies: Vec<(u32, Vec<u8>)> = snapshot
                 .messages
                 .iter()
@@ -3973,6 +3981,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         && message.size <= crate::spam_learn::MAX_LEARN_BYTES as u64
                 })
                 .take(crate::spam_learn::QUEUE)
+                .take_while(|message| {
+                    let fits = message.size <= budget;
+                    budget = budget.saturating_sub(message.size);
+                    fits
+                })
                 .filter_map(|message| {
                     let full = self.with_body(&selected.name, message).ok()?;
                     Some((message.uid, full.raw))

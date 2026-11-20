@@ -179,6 +179,15 @@ impl BackupWeb {
         }
         let name = format!("rmail-{}", utc_stamp());
         tokio::task::spawn_blocking(move || {
+            // Clears `running` however the closure ends, a panic included;
+            // otherwise every later backup would be skipped until restart.
+            struct Running<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Running<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _running = Running(&self.running);
             let result = std::fs::create_dir_all(&self.target)
                 .map_err(|_| "cannot create BACKUP_DIR".to_owned())
                 .and_then(|()| {
@@ -208,7 +217,6 @@ impl BackupWeb {
             if let Ok(mut last) = self.last_error.lock() {
                 *last = result.err();
             }
-            self.running.store(false, Ordering::Release);
         });
         true
     }
