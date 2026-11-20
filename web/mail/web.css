@@ -1721,3 +1721,17 @@ body.web.is-dark {
   cursor: default;
   border-bottom: 1px solid var(--mt-border-light);
 }
+
+/* The shared sign-in screen in the webmail's Arctic Blue. */
+.web .mt-login {
+  --login-accent: #4b9ef0;
+  --login-accent-ink: #06121f;
+  --login-accent-text: #6cb0f5;
+  --login-dot: rgba(75, 158, 240, 0.35);
+  --login-soft: rgba(75, 158, 240, 0.14);
+  --login-soft-hover: rgba(75, 158, 240, 0.24);
+  --login-muted: #a2b2c4;
+  --login-line: #263a52;
+  --login-field: #142234;
+  background: #0f1a28;
+}
