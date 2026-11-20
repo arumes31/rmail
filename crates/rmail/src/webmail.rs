@@ -147,8 +147,14 @@ impl WebmailState {
             .route("/api/v1/user/mail/move", post(move_messages))
             .route("/api/v1/user/mail/copy", post(copy_messages))
             .route("/api/v1/user/mail/delete", post(delete))
-            .route("/api/v1/user/mail/send", large_body(post(send)))
-            .route("/api/v1/user/mail/draft", large_body(post(draft)))
+            .route(
+                "/api/v1/user/mail/send",
+                large_body(&self.users, post(send)),
+            )
+            .route(
+                "/api/v1/user/mail/draft",
+                large_body(&self.users, post(draft)),
+            )
             .route(
                 "/api/v1/user/mail/settings",
                 get(get_settings).put(put_settings),
@@ -195,23 +201,102 @@ const LARGE_BODY_BYTES: usize = 52 * 1024 * 1024;
 /// Send/draft requests buffered at once; each holds its body about three
 /// times over while the message is composed.
 const LARGE_BODY_PERMITS: usize = 8;
+/// Large bodies one account may have in flight, so one user cannot take
+/// every permit.
+const LARGE_BODY_PER_USER: usize = 2;
+/// A trickled upload loses its permit after this long.
+pub(crate) const BODY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The large body limit plus a process-wide cap on concurrent large bodies.
-/// The permit is taken before the `Json` extractor reads the body.
+/// Global plus per-account cap on concurrently buffered large request bodies.
+pub(crate) struct BodySlots {
+    global: tokio::sync::Semaphore,
+    held: std::sync::Mutex<Vec<String>>,
+    per_user: usize,
+}
+
+/// One held slot; dropping it frees the global permit and the account's share.
+pub(crate) struct BodySlot<'a> {
+    slots: &'a BodySlots,
+    user: String,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl BodySlots {
+    pub(crate) const fn new(global: usize, per_user: usize) -> Self {
+        Self {
+            global: tokio::sync::Semaphore::const_new(global),
+            held: std::sync::Mutex::new(Vec::new()),
+            per_user,
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, user: &str) -> Option<BodySlot<'_>> {
+        let user = user.to_ascii_lowercase();
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.iter().filter(|u| **u == user).count() >= self.per_user {
+            return None;
+        }
+        let permit = self.global.try_acquire().ok()?;
+        held.push(user.clone());
+        Some(BodySlot {
+            slots: self,
+            user,
+            _permit: permit,
+        })
+    }
+}
+
+impl Drop for BodySlot<'_> {
+    fn drop(&mut self) {
+        let mut held = self
+            .slots
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = held.iter().position(|u| *u == self.user) {
+            held.swap_remove(i);
+        }
+    }
+}
+
+/// The large body limit plus a global and per-account cap on concurrent
+/// large bodies. The slot is taken and the body read (within
+/// [`BODY_READ_DEADLINE`]) before the `Json` extractor sees it.
 fn large_body(
+    users: &Arc<UserQuarantineState>,
     route: axum::routing::MethodRouter<Arc<WebmailState>>,
 ) -> axum::routing::MethodRouter<Arc<WebmailState>> {
-    static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LARGE_BODY_PERMITS);
+    static SLOTS: BodySlots = BodySlots::new(LARGE_BODY_PERMITS, LARGE_BODY_PER_USER);
     route
-        .layer::<_, std::convert::Infallible>(axum::middleware::from_fn(
-            |request: axum::extract::Request, next: axum::middleware::Next| async move {
-                let Ok(_permit) = PERMITS.try_acquire() else {
+        .layer::<_, std::convert::Infallible>(axum::middleware::from_fn_with_state(
+            users.clone(),
+            |State(users): State<Arc<UserQuarantineState>>,
+             request: axum::extract::Request,
+             next: axum::middleware::Next| async move {
+                let user = users.signed_in(request.headers()).unwrap_or_default();
+                let Some(_slot) = SLOTS.try_acquire(&user) else {
                     return reply(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "the server is busy sending other messages; try again",
                     );
                 };
-                next.run(request).await
+                let (parts, body) = request.into_parts();
+                let body = match crate::activesync::read_body(
+                    &parts.headers,
+                    body,
+                    LARGE_BODY_BYTES,
+                    BODY_READ_DEADLINE,
+                )
+                .await
+                {
+                    Ok(body) => body,
+                    Err(status) => return reply(status, "the message could not be uploaded"),
+                };
+                next.run(axum::extract::Request::from_parts(parts, body.into()))
+                    .await
             },
         ))
         .layer(axum::extract::DefaultBodyLimit::max(LARGE_BODY_BYTES))
@@ -602,6 +687,9 @@ struct SearchQuery {
 /// Bodies above this size are matched on their headers only.
 const SEARCH_BODY_BYTES: u64 = 256 * 1024;
 const SEARCH_RESULTS: usize = 200;
+/// Message bytes one search may read; past it the hits so far come back
+/// with `truncated: true`.
+const SEARCH_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 async fn search(
     State(state): State<Arc<WebmailState>>,
@@ -618,44 +706,68 @@ async fn search(
     }
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
     blocking(move || {
-        let snapshot = mailbox
-            .snapshot(&folder)
-            .map_err(mailbox_error)?
-            .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
-        let mut found = Vec::new();
-        for message in snapshot.messages.iter().rev() {
-            let head = String::from_utf8_lossy(&head_of(message)).to_lowercase();
-            let fields = crate::mime::header_fields(head.as_bytes());
-            let decoded: String = ["from", "to", "cc", "subject"]
-                .iter()
-                .filter_map(|name| crate::mime::header(&fields, name))
-                .map(crate::mime::decode_words)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
-            let mut hit = decoded.contains(&needle);
-            if !hit && message.size <= SEARCH_BODY_BYTES {
-                let mut full = message.clone();
-                if mailbox.load_body(&folder, &mut full).is_ok() {
-                    hit = crate::mime::parts(&full.raw)
-                        .iter()
-                        .filter(|p| !p.attachment && p.media_type.starts_with("text/"))
-                        .any(|p| p.text().to_lowercase().contains(&needle));
-                }
-            }
-            if hit {
-                found.push(summary(message));
-                if found.len() >= SEARCH_RESULTS {
-                    break;
-                }
-            }
-        }
-        Ok(
-            Json(json!({ "folder": folder, "total": found.len(), "messages": found }))
-                .into_response(),
-        )
+        let (found, truncated) = search_folder(&mailbox, &folder, &needle, SEARCH_TOTAL_BYTES)?;
+        Ok(Json(json!({
+            "folder": folder,
+            "total": found.len(),
+            "messages": found,
+            "truncated": truncated,
+        }))
+        .into_response())
     })
     .await
+}
+
+/// Newest-first hits for `needle`, and whether `budget` (message bytes
+/// read) ran out before the folder was fully searched.
+fn search_folder(
+    mailbox: &UserMailbox,
+    folder: &str,
+    needle: &str,
+    mut budget: u64,
+) -> Result<(Vec<Value>, bool), Response> {
+    let snapshot = mailbox
+        .snapshot(folder)
+        .map_err(mailbox_error)?
+        .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
+    let mut found = Vec::new();
+    for message in snapshot.messages.iter().rev() {
+        let head = head_of(message);
+        let Some(left) = budget.checked_sub(head.len() as u64) else {
+            return Ok((found, true));
+        };
+        budget = left;
+        let head = String::from_utf8_lossy(&head).to_lowercase();
+        let fields = crate::mime::header_fields(head.as_bytes());
+        let decoded: String = ["from", "to", "cc", "subject"]
+            .iter()
+            .filter_map(|name| crate::mime::header(&fields, name))
+            .map(crate::mime::decode_words)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let mut hit = decoded.contains(needle);
+        if !hit && message.size <= SEARCH_BODY_BYTES {
+            let Some(left) = budget.checked_sub(message.size) else {
+                return Ok((found, true));
+            };
+            budget = left;
+            let mut full = message.clone();
+            if mailbox.load_body(folder, &mut full).is_ok() {
+                hit = crate::mime::parts(&full.raw)
+                    .iter()
+                    .filter(|p| !p.attachment && p.media_type.starts_with("text/"))
+                    .any(|p| p.text().to_lowercase().contains(needle));
+            }
+        }
+        if hit {
+            found.push(summary(message));
+            if found.len() >= SEARCH_RESULTS {
+                break;
+            }
+        }
+    }
+    Ok((found, false))
 }
 
 #[derive(Deserialize)]
@@ -2537,6 +2649,41 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         )
         .await;
         assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn one_account_cannot_take_every_large_body_slot() {
+        let slots = BodySlots::new(3, 2);
+        let a1 = slots.try_acquire("ann@example.test").unwrap();
+        let _a2 = slots.try_acquire("ANN@example.test").unwrap();
+        assert!(
+            slots.try_acquire("ann@example.test").is_none(),
+            "per-user cap"
+        );
+        let _b1 = slots.try_acquire("bob@example.test").unwrap();
+        assert!(
+            slots.try_acquire("bob@example.test").is_none(),
+            "global cap"
+        );
+        drop(a1);
+        assert!(slots.try_acquire("bob@example.test").is_some());
+    }
+
+    #[test]
+    fn search_stops_at_the_byte_budget() {
+        let (dir, _router, _token, _) = setup();
+        let mut mailbox =
+            UserMailbox::new(dir.path().join("mail"), MaildirMailboxLimits::default()).unwrap();
+        mailbox
+            .activate(&AuthenticatedUser {
+                username: "alice".into(),
+                domain: Some("example.test".into()),
+            })
+            .unwrap();
+        let (found, truncated) = search_folder(&mailbox, "INBOX", "hello", u64::MAX).unwrap();
+        assert_eq!((found.len(), truncated), (1, false));
+        let (found, truncated) = search_folder(&mailbox, "INBOX", "hello", 10).unwrap();
+        assert_eq!((found.len(), truncated), (0, true));
     }
 
     fn json_of(bytes: &[u8]) -> Value {

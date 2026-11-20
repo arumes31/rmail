@@ -924,7 +924,7 @@
       el("web-search").value = "";
       renderList();
       el("web-search").value = query;
-      el("web-folder-count").textContent = `${data.total} found`;
+      el("web-folder-count").textContent = data.truncated ? `${data.total} found (search stopped early, folder too large)` : `${data.total} found`;
     } catch (error) {
       toast(error.message, "error");
     }
