@@ -666,14 +666,32 @@ fn sweep_stale_markers(mail_root: &Path) {
     );
 }
 
-/// Remove markers in `dir` at least `ttl` old; returns (removed, kept
-/// markers written within the last day).
+/// Per-day vacation reply counter (`<UTC day> <count>`) in the marker
+/// directory; its dot name keeps it out of the marker sweep.
+const VACATION_DAY_COUNTER: &str = ".day";
+
+/// Vacation replies counted in `counter` on `day` (0 for another day).
+fn vacation_replies_on(counter: &Path, day: u64) -> usize {
+    std::fs::read_to_string(counter)
+        .ok()
+        .and_then(|text| {
+            let (counted, sent) = text.trim().split_once(' ')?;
+            (counted.parse::<u64>().ok()? == day).then(|| sent.parse().ok())?
+        })
+        .unwrap_or(0)
+}
+
+/// Remove markers in `dir` at least `ttl` old (dot files are no markers);
+/// returns (removed, kept markers written within the last day).
 fn sweep_markers(dir: &Path, now: std::time::SystemTime, ttl: Duration) -> (usize, usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0);
     };
     let (mut removed, mut last_day) = (0, 0);
     for entry in entries.take(MARKER_SWEEP_ENTRIES).flatten() {
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
         let age = entry
             .metadata()
             .and_then(|metadata| metadata.modified())
@@ -1057,11 +1075,14 @@ impl MaildirSink {
         if recent {
             return;
         }
-        // Expired markers go (they count toward quota); a reply rewrites its
-        // marker, so markers from the last day count the replies sent today.
+        // Expired markers go (they count toward quota). The daily cap uses a
+        // counter file, not the (bounded) marker scan.
         let keep = window.max(Duration::from_secs(86_400));
-        let (_, today) = sweep_markers(&marker_dir, std::time::SystemTime::now(), keep);
-        if today >= MAX_VACATION_REPLIES_PER_DAY
+        sweep_markers(&marker_dir, std::time::SystemTime::now(), keep);
+        let counter = marker_dir.join(VACATION_DAY_COUNTER);
+        let day = crate::reputation_store::unix_now() / 86_400;
+        let sent = vacation_replies_on(&counter, day);
+        if sent >= MAX_VACATION_REPLIES_PER_DAY
             || std::fs::create_dir_all(&marker_dir).is_err()
             || std::fs::write(&marker, b"").is_err()
         {
@@ -1085,7 +1106,9 @@ impl MaildirSink {
             .is_err()
         {
             let _ = std::fs::remove_file(&marker);
+            return;
         }
+        let _ = std::fs::write(&counter, format!("{day} {}", sent + 1));
     }
 
     /// The default delivery (no Sieve decision): INBOX, or Junk when MX
@@ -2291,9 +2314,12 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
             .unwrap()
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(4 * 86_400))
             .unwrap();
-        for i in 0..MAX_VACATION_REPLIES_PER_DAY {
-            std::fs::write(markers.join(format!("m{i}")), b"").unwrap();
-        }
+        // Replies so far were counted (bob's), without scanning markers.
+        let counter = markers.join(VACATION_DAY_COUNTER);
+        let day = crate::reputation_store::unix_now() / 86_400;
+        assert!(vacation_replies_on(&counter, day) >= 1);
+        assert_eq!(vacation_replies_on(&counter, day + 1), 0);
+        std::fs::write(&counter, format!("{day} {MAX_VACATION_REPLIES_PER_DAY}")).unwrap();
         sink.set_sender(Some("dave@example.org"));
         let dave = b"From: dave@example.org\r\nTo: alice@example.test\r\nSubject: D\r\n\r\nx\r\n";
         assert_eq!(

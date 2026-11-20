@@ -66,6 +66,7 @@ pub struct QuarantineStore {
     policy: QueuePolicy,
     /// Release/delete read, change and rewrite one job; serialize them.
     lock: Mutex<()>,
+    learner: std::sync::OnceLock<crate::spam_learn::Learner>,
 }
 
 impl QuarantineStore {
@@ -83,6 +84,7 @@ impl QuarantineStore {
                 ..QueuePolicy::default()
             },
             lock: Mutex::new(()),
+            learner: std::sync::OnceLock::new(),
         })
     }
 
@@ -147,18 +149,25 @@ impl QuarantineStore {
     }
 
     /// Deliver to all recipients, or only `recipient`; the delivered share
-    /// leaves the quarantine.
+    /// leaves the quarantine. A person's release trains it as ham.
     pub fn release(&self, id: &str, recipient: Option<&str>) -> Result<(), QuarantineError> {
-        self.take(id, recipient, Some(b""))
+        self.take(id, recipient, Some(b""), self.learner.get())
     }
 
     /// Deliver to every recipient with `prefix` (header lines) in front.
     pub fn release_prefixed(&self, id: &str, prefix: &[u8]) -> Result<(), QuarantineError> {
-        self.take(id, None, Some(prefix))
+        self.take(id, None, Some(prefix), None)
     }
 
     pub fn delete(&self, id: &str, recipient: Option<&str>) -> Result<(), QuarantineError> {
-        self.take(id, recipient, None)
+        self.take(id, recipient, None, None)
+    }
+
+    /// rspamd training for [`Self::release`]; set once at startup.
+    pub fn set_learner(&self, learner: Option<crate::spam_learn::Learner>) {
+        if let Some(learner) = learner {
+            let _ = self.learner.set(learner);
+        }
     }
 
     /// The full held message with its envelope.
@@ -193,12 +202,14 @@ impl QuarantineStore {
         self.spool.load(id).map_err(|_| QuarantineError::NotFound)
     }
 
-    /// `deliver`: `Some(prefix)` publishes `prefix` + message, `None` drops it.
+    /// `deliver`: `Some(prefix)` publishes `prefix` + message, `None` drops
+    /// it; a delivered message is offered to `learn` as ham.
     fn take(
         &self,
         id: &str,
         recipient: Option<&str>,
         deliver: Option<&[u8]>,
+        learn: Option<&crate::spam_learn::Learner>,
     ) -> Result<(), QuarantineError> {
         let _guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
         let mut job = self.load(id)?;
@@ -216,6 +227,9 @@ impl QuarantineStore {
             self.queue
                 .publish(sender, &targets, &message)
                 .map_err(|_| QuarantineError::Unavailable)?;
+            if let Some(learner) = learn {
+                learner.offer(false, &job.payload);
+            }
         }
         if kept.is_empty() {
             self.spool
@@ -647,7 +661,23 @@ mod tests {
         assert_eq!(sender.as_deref(), Some("a@example.test"));
         assert_eq!(recipients, ["b@example.test"]);
         assert_eq!(payload, b"Subject: x\r\n\r\nbody\r\n");
+        let (learner, _worker) =
+            crate::spam_learn::from_lookup(|key| (key == "RSPAMD_HOST").then(|| "rspamd".into()))
+                .unwrap()
+                .unwrap();
+        store.set_learner(Some(learner.clone()));
+        // The automatic scan release does not train; a person's release does.
         store.release_prefixed(&id, b"X-Test: 1\r\n").unwrap();
+        assert_eq!(learner.queued(), 0);
+        let again = store
+            .hold(
+                None,
+                &["b@example.test".into()],
+                b"Subject: y\r\n\r\nham\r\n",
+            )
+            .unwrap();
+        store.release(&again, None).unwrap();
+        assert_eq!(learner.queued(), 1);
         assert_eq!(
             queue.1.lock().unwrap()[0],
             b"X-Test: 1\r\nSubject: x\r\n\r\nbody\r\n"

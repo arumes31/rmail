@@ -53,6 +53,11 @@ impl Learner {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        QUEUE - self.tx.capacity()
+    }
 }
 
 /// `Some(true)` trains spam, `Some(false)` ham, `None` nothing.
