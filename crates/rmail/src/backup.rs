@@ -23,7 +23,8 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 
 pub const HEADER: &str = "rmail-backup 1";
-pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+/// About 300 bytes per mail file: 512 MiB covers MAX_FILES with long paths.
+pub const MAX_MANIFEST_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_FILES: usize = 1_000_000;
 pub const MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -582,6 +583,28 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mail_store_sized_manifest_fits() {
+        // 200k Maildir files (a 70-mailbox store had 194k) used to exceed
+        // the old 8 MiB manifest cap and fail every backup.
+        let name = "domains/example.test/alice/Maildir/.INBOX.Archive/cur/1736839615.M709144P166438.mail.example.test,S=33563,W=34055:2,S";
+        let entries: Vec<Entry> = (0..200_000)
+            .map(|object| Entry {
+                path: format!("{name}{object}"),
+                directory: false,
+                bytes: 34_055,
+                hash: "0".repeat(64),
+                object,
+            })
+            .collect();
+        let summary = BackupSummary {
+            files: entries.len(),
+            directories: 0,
+            bytes: 0,
+        };
+        assert!(render_manifest(&entries, summary).is_ok());
+    }
 
     fn source() -> (tempfile::TempDir, PathBuf) {
         let root = tempfile::tempdir().unwrap();
