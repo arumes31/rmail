@@ -306,8 +306,20 @@
 
   // ---- folders -------------------------------------------------------------
 
+  // "INBOX.IT" -> "Inbox / IT": subfolders use "." as the separator.
   function folderLabel(name) {
-    return name === "INBOX" ? "Inbox" : name;
+    return name.split(".").map((part, i) => (i === 0 && part.toUpperCase() === "INBOX" ? "Inbox" : part)).join(" / ");
+  }
+
+  // Children directly under their parent, parents in the server's order.
+  function folderTree(folders) {
+    const rank = new Map();
+    folders.forEach((folder, i) => {
+      const top = folder.name.split(".")[0].toLowerCase();
+      if (!rank.has(top)) rank.set(top, i);
+    });
+    const key = (folder) => rank.get(folder.name.split(".")[0].toLowerCase());
+    return folders.slice().sort((a, b) => key(a) - key(b) || a.name.localeCompare(b.name));
   }
 
   async function loadFolders() {
@@ -324,18 +336,24 @@
       folder.name === state.folder ||
       FOLDER_ICONS[folder.name.toLowerCase()];
     const hidden = data.folders.filter((folder) => !shown(folder)).length;
-    for (const folder of data.folders) {
+    for (const folder of folderTree(data.folders)) {
       if (!shown(folder)) continue;
       const item = node("button", "web-nav__item");
       item.type = "button";
       item.dataset.folder = folder.name;
+      const depth = folder.name.split(".").length - 1;
+      if (depth) item.style.paddingLeft = `calc(18px + ${depth * 16}px)`;
       if (folder.name === state.folder) item.classList.add("is-selected");
       if (folder.unread > 0) item.classList.add("is-unread");
       item.appendChild(icon(FOLDER_ICONS[folder.name.toLowerCase()] || "Folder"));
-      item.appendChild(node("span", "web-nav__name", folderLabel(folder.name)));
+      item.appendChild(node("span", "web-nav__name", depth ? folder.name.split(".").pop() : folderLabel(folder.name)));
       if (folder.unread > 0) item.appendChild(node("span", "web-nav__count", String(folder.unread)));
       if (!folder.subscribed) item.classList.add("is-unsubscribed");
       item.addEventListener("click", () => openFolder(folder.name));
+      item.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        folderMenu(null, folder.name, { x: event.clientX, y: event.clientY });
+      });
       nav.appendChild(item);
     }
     if (hidden || state.allFolders) {
@@ -465,6 +483,12 @@
       main.appendChild(subjectLine);
       row.appendChild(main);
       row.addEventListener("click", () => openMessage(message.uid, group.map((m) => m.uid)));
+      row.addEventListener("contextmenu", async (event) => {
+        event.preventDefault();
+        const at = { x: event.clientX, y: event.clientY };
+        if (state.selected !== message.uid) await openMessage(message.uid, group.map((m) => m.uid));
+        moreMenu(null, at);
+      });
       list.appendChild(row);
     }
     if (state.offset + pageSize() < state.total) {
@@ -782,19 +806,45 @@
     if (menu) menu.remove();
   }
 
-  function moreMenu(anchor) {
+  // A menu opened from a button (anchor) or by right-click (at = {x, y}).
+  function placeMenu(menu, anchor, at, width) {
+    menu.style.position = "fixed";
+    if (at) {
+      menu.style.top = `${Math.min(at.y, window.innerHeight - 40)}px`;
+      menu.style.left = `${Math.max(8, Math.min(at.x, window.innerWidth - width - 8))}px`;
+    } else {
+      const rect = anchor.getBoundingClientRect();
+      menu.style.top = `${rect.bottom + 4}px`;
+      menu.style.left = `${Math.max(8, rect.right - width)}px`;
+    }
+    document.body.appendChild(menu);
+    // Keep a long menu (many "Move to" entries) on screen.
+    const overflow = menu.getBoundingClientRect().bottom - window.innerHeight + 8;
+    if (overflow > 0) menu.style.top = `${Math.max(8, parseFloat(menu.style.top) - overflow)}px`;
+  }
+
+  function moreMenu(anchor, at) {
     closeMenus();
     const message = state.messages.find((m) => m.uid === state.selected);
     if (!message) return;
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
-    const entries = [
+    const entries = [];
+    if (at) {
+      entries.push(
+        ["Reply", () => openCompose("reply")],
+        ["Reply all", () => openCompose("reply-all")],
+        ["Forward", () => openCompose("forward")],
+        ["Delete", () => act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.")],
+      );
+    }
+    entries.push(
       [message.seen ? "Mark as unread" : "Mark as read", () => setFlag("\\Seen", !message.seen)],
       [message.flagged ? "Clear flag" : "Flag", () => setFlag("\\Flagged", !message.flagged)],
       [state.folder.toLowerCase() === "junk" ? "Not junk" : "Move to Junk", () =>
         state.folder.toLowerCase() === "junk" ? moveTo("INBOX", "Moved to Inbox.") : moveTo("Junk", "Moved to Junk.")],
       ["Copy to folder…", copyTo],
-    ];
+    );
     for (const folder of state.folders) {
       if (folder.name !== state.folder) {
         entries.push([`Move to ${folderLabel(folder.name)}`, () => moveTo(folder.name, `Moved to ${folderLabel(folder.name)}.`)]);
@@ -809,11 +859,7 @@
       });
       menu.appendChild(item);
     }
-    const rect = anchor.getBoundingClientRect();
-    menu.style.position = "fixed";
-    menu.style.top = `${rect.bottom + 4}px`;
-    menu.style.left = `${Math.max(8, rect.left - 120)}px`;
-    document.body.appendChild(menu);
+    placeMenu(menu, anchor, at, 200);
   }
 
   document.addEventListener("click", (event) => {
@@ -1490,20 +1536,25 @@ ${state.signature}${draft.text}` : draft.text;
     }
   }
 
-  function newFolder() {
-    askText("New folder", "", "Create", (name) => folderAction("/mail/folders", { name }, "Folder created."));
+  // Subfolders are "Parent.Child" (the Maildir hierarchy separator); "/" is
+  // accepted as the separator people usually type.
+  function folderPath(parent, name) {
+    const child = name.trim().replace(/\//g, ".").replace(/^\.+|\.+$/g, "");
+    return parent ? `${parent}.${child}` : child;
   }
 
-  function folderMenu(anchor) {
+  function newFolder(parent) {
+    askText(parent ? `New subfolder of ${folderLabel(parent)}` : "New folder", "", "Create", (name) =>
+      folderAction("/mail/folders", { name: folderPath(parent, name) }, "Folder created."));
+  }
+
+  function folderMenu(anchor, name = state.folder, at) {
     closeMenus();
-    if (state.folder === "INBOX") {
-      toast("The Inbox cannot be renamed or deleted.");
-      return;
-    }
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
-    const folder = findFolder(state.folder) || { name: state.folder, subscribed: true };
-    const entries = [
+    const folder = findFolder(name) || { name, subscribed: true };
+    const entries = [["New subfolder", () => newFolder(folder.name)]];
+    if (folder.name.toUpperCase() !== "INBOX") entries.push(
       [folder.subscribed ? "Unsubscribe" : "Subscribe", async () => {
         if (await folderAction("/mail/folders/subscribe", { name: folder.name, subscribed: !folder.subscribed },
           folder.subscribed ? "Unsubscribed. Mail apps hide the folder." : "Subscribed.")) {
@@ -1511,27 +1562,28 @@ ${state.signature}${draft.text}` : draft.text;
         }
       }],
       ["Rename folder", () =>
-        askText("Rename folder", state.folder, "Rename", async (to) => {
-          const ok = await folderAction("/mail/folders/rename", { from: state.folder, to }, "Folder renamed.");
-          if (ok) openFolder(to);
+        askText("Rename folder", folder.name, "Rename", async (to) => {
+          to = folderPath("", to);
+          const ok = await folderAction("/mail/folders/rename", { from: folder.name, to }, "Folder renamed.");
+          if (ok && folder.name === state.folder) openFolder(to);
           return ok;
         })],
       ["Delete folder", () =>
-        askText(`Type the folder name to delete it and its messages`, "", "Delete", async (typed) => {
-          if (typed !== state.folder) {
+        askText(`Type ${folderLabel(folder.name)} to delete the folder and its messages`, "", "Delete", async (typed) => {
+          if (typed !== folder.name && typed !== folderLabel(folder.name)) {
             toast("The name does not match.", "error");
             return false;
           }
-          const ok = await folderAction("/mail/folders/delete", { name: state.folder }, "Folder deleted.");
-          if (ok) openFolder("INBOX");
+          const ok = await folderAction("/mail/folders/delete", { name: folder.name }, "Folder deleted.");
+          if (ok && folder.name === state.folder) openFolder("INBOX");
           return ok;
         })],
-    ];
-    if (["trash", "junk"].includes(state.folder.toLowerCase())) {
+    );
+    if (["trash", "junk"].includes(folder.name.toLowerCase())) {
       entries.unshift(["Empty folder", () =>
-        dialog(`Empty ${state.folder}`, node("p", "", "All messages in this folder are deleted for good."), "Empty", async () => {
-          const ok = await folderAction("/mail/folders/empty", { name: state.folder }, "Folder emptied.");
-          if (ok) openFolder(state.folder);
+        dialog(`Empty ${folder.name}`, node("p", "", "All messages in this folder are deleted for good."), "Empty", async () => {
+          const ok = await folderAction("/mail/folders/empty", { name: folder.name }, "Folder emptied.");
+          if (ok && folder.name === state.folder) openFolder(state.folder);
           return ok;
         })]);
     }
@@ -1544,11 +1596,7 @@ ${state.signature}${draft.text}` : draft.text;
       });
       menu.appendChild(item);
     }
-    const rect = anchor.getBoundingClientRect();
-    menu.style.position = "fixed";
-    menu.style.top = `${rect.bottom + 4}px`;
-    menu.style.left = `${Math.max(8, rect.right - 180)}px`;
-    document.body.appendChild(menu);
+    placeMenu(menu, anchor, at, 180);
   }
 
   // ---- calendar and people -------------------------------------------------------
