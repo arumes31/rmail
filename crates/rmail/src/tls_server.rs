@@ -138,27 +138,6 @@ pub async fn serve_tls_preloaded(
     .await
 }
 
-/// Start from a validated source snapshot and keep polling that source only.
-pub async fn serve_tls_source_preloaded(
-    listener: TcpListener,
-    app: Router,
-    source: TlsSource,
-    reload_interval: Duration,
-    initial: LoadedTls,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), &'static str> {
-    serve_tls_inner(
-        listener,
-        app,
-        source,
-        reload_interval,
-        Some(initial),
-        None,
-        shutdown,
-    )
-    .await
-}
-
 /// Publish validated, protocol-neutral snapshots from the existing source loop.
 /// HTTPS uses its own configuration clone with HTTP ALPN applied afterwards.
 pub async fn serve_tls_source_published(

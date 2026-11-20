@@ -91,10 +91,11 @@ async fn domain_admin_contract(
     let password = b"domain admin password";
     let lookup = DomainAdmin(rmail::admin_users::hash_password(password).unwrap());
     let (token, role, _) = sessions
-        .login(
+        .login_with_code(
             &lookup,
             "dom",
             password,
+            None,
             rmail::failure_throttle::now_ms(),
             None,
         )

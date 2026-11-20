@@ -486,7 +486,7 @@ dependency/            Dependency inventory and CVE audit
 - **SMTP**: inbound MX on 25, authenticated submission on 587 (STARTTLS) and
   465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits
   with notice mails, rspamd/ClamAV scanning of outbound mail, relay ACLs,
-  connection checks, DNSBL and URIBL lookups.
+  connection checks (early talker, HELO, FCrDNS, karma) and DNSBL lookups.
 - **Sender authentication and policy**: SPF, DKIM signing and verification,
   DMARC with aggregate reports, SRS for forwarded mail, MTA-STS, greylisting,
   sender allow/block lists and mail flow rules.

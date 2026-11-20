@@ -412,11 +412,6 @@ impl SmtpRoutes {
         &self.routes
     }
 
-    /// Mutable reference to the internal routes vector.
-    pub fn routes_mut(&mut self) -> &mut Vec<SmtpRoute> {
-        &mut self.routes
-    }
-
     /// Returns the number of routes.
     pub fn len(&self) -> usize {
         self.routes.len()

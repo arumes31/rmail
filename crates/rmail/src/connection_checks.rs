@@ -9,9 +9,9 @@
 //! MX_KARMA_DEFER=-10        karma at or below which an IP gets 421 at connect
 //! ```
 //!
-//! Outcomes come from [`crate::smtp_hook_planner`]: a DNSBL listing or an
-//! early talker rejects; a missing/mismatched HELO or reverse DNS only lowers
-//! karma. Allow entries do not skip these checks.
+//! Outcomes come from [`crate::smtp_hook_planner`]: a DNSBL listing rejects;
+//! a missing/mismatched HELO or reverse DNS only lowers karma. The early
+//! talker pause itself is enforced by the MX listener. Allow entries do not skip these checks.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -107,7 +107,6 @@ impl ConnectionChecks {
             KarmaStore::new(ReputationLimits::default()).map_err(|_| "invalid karma limits")?;
         let policy = Policy::audit()
             .with(Condition::DnsblListed, Action::Reject)
-            .with(Condition::EarlyTalker, Action::Reject)
             .with(Condition::HeloMissing, Action::Flag)
             .with(Condition::HeloInvalid, Action::Flag)
             .with(Condition::HeloMismatch, Action::Flag)
@@ -250,7 +249,6 @@ impl ConnectionChecks {
             dnsbl: &dnsbl,
             helo: Some(helo),
             fcrdns,
-            ..Observations::default()
         };
         let outcome = decide(&observations, &self.policy);
         let flags = outcome
