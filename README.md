@@ -126,6 +126,11 @@ because they need DNS and signature downloads.
   `X-Forwarded-For` without being trusted. With the proxy on the host, use the
   gateway of the compose network (`docker network inspect rmail_front`).
   Without a proxy in front, set `HTTP_TRUSTED_PROXIES=127.0.0.1`.
+  The mail ports (25, 465, 587, 143, 993, 110, 995, 4190) have no PROXY
+  protocol: publish them so rmail sees the real client address (Docker's
+  normal port publishing does; a TCP stream proxy, NAT in front, or rootless
+  / Desktop networking does not). Otherwise every client shares one address,
+  and ten failed logins from one device lock everyone out for 15 minutes.
 - **`LIMIT_NOTICE_ADMIN`** (required in the compose example): the admin
   address that gets sending-limit notices, or `off` for none.
 - **`RMAIL_SECRET_KEY_FILE`**: the compose example mounts `./secret.key` as a

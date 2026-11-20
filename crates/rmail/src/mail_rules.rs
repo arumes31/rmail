@@ -853,10 +853,15 @@ Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
             "note.one",
             "disk.vhdx",
             "app.msix",
+            "link.url",
+            "remote.rdp",
+            "pack.cab",
         ] {
             assert_eq!(attached(name), (true, false), "{name}");
         }
         assert_eq!(attached("page.html"), (false, true));
+        assert_eq!(attached("logo.svg"), (false, true));
+        assert_eq!(attached("saved.mhtml"), (false, true));
         assert_eq!(attached("report.pdf"), (false, false));
     }
 

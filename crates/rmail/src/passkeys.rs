@@ -1065,7 +1065,12 @@ async fn mailbox_password(
             throttle.succeed_login(&keys);
             None
         }
-        Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => Some(reply(
+        Ok(None)
+        | Err(
+            crate::smtp_auth::SmtpAuthError::InvalidInput
+            | crate::smtp_auth::SmtpAuthError::LimitExceeded
+            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
+        ) => Some(reply(
             StatusCode::FORBIDDEN,
             "the current password is wrong",
         )),

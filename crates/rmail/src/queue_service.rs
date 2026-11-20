@@ -384,8 +384,11 @@ impl QueueService {
                 .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_POOL"))?;
         }
         let dsn = if dsn_enabled {
-            let postmaster =
-                lookup("OUTBOUND_POSTMASTER").unwrap_or_else(|| format!("postmaster@{ehlo_name}"));
+            // Empty counts as unset (compose passes `${OUTBOUND_POSTMASTER:-}`).
+            let postmaster = lookup("OUTBOUND_POSTMASTER")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| format!("postmaster@{ehlo_name}"));
             let policy = DsnPolicy::new(ehlo_name, postmaster);
             policy
                 .validate()

@@ -156,8 +156,12 @@ services:
       # ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?}"
       # BACKUP_KEEP: "${BACKUP_KEEP:?}"
       # HEARTBEAT_URL: "${HEARTBEAT_URL:?}"
-      # postmaster@/abuse@ of every hosted domain (default OUTBOUND_POSTMASTER).
-      # POSTMASTER_ADDRESS: "${POSTMASTER_ADDRESS:?}"
+      # postmaster@/abuse@ of every hosted domain, and the bare postmaster
+      # (empty: OUTBOUND_POSTMASTER, then postmaster@MAIL_HOSTNAME).
+      POSTMASTER_ADDRESS: "${POSTMASTER_ADDRESS:-}"
+      OUTBOUND_POSTMASTER: "${OUTBOUND_POSTMASTER:-}"
+      # LMTP is off here; to enable it add LMTP_BIND (private address) and
+      # optionally LMTP_ALLOW=<cidr list> to this environment block.
     depends_on:
       migrate:
         condition: service_completed_successfully

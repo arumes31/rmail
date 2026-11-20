@@ -120,7 +120,9 @@ impl LimitNotices {
         let admin = match lookup("LIMIT_NOTICE_ADMIN").map(|v| v.trim().to_owned()) {
             Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => None,
             Some(v) => Some(v),
-            None => lookup("OUTBOUND_POSTMASTER").map(|v| v.trim().to_owned()),
+            None => lookup("OUTBOUND_POSTMASTER")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
         };
         let invalid = |a: &str| {
             !a.contains('@')
@@ -940,7 +942,10 @@ impl SubmitSink {
                 self.peer,
             ));
             let spam = matches!(&verdict, crate::mx::OutboundVerdict::Refused(f) if f.code == 550);
-            let refused = matches!(&verdict, crate::mx::OutboundVerdict::Refused(_));
+            // Malware and spam refusals only: rspamd's ratelimit answers 451,
+            // which is a busy sender, not a sign of a compromised account.
+            let refused =
+                matches!(&verdict, crate::mx::OutboundVerdict::Refused(f) if f.code >= 500);
             match scan_outcome(verdict, scan.fail_open) {
                 Ok(note) => self.scan_note = note,
                 Err(failure) => {

@@ -1089,9 +1089,17 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
     let Some(target) = parse_target(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let body = match axum::body::to_bytes(request.into_body(), MAX_ITEM_BYTES).await {
+    // Same read rules as webmail/ActiveSync uploads: a trickled body times out.
+    let body = match crate::activesync::read_body(
+        &headers,
+        request.into_body(),
+        MAX_ITEM_BYTES,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    {
         Ok(body) => body,
-        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(status) => return status.into_response(),
     };
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {

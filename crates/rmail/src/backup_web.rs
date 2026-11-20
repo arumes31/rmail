@@ -252,9 +252,10 @@ fn stamp(target: &Path, at: std::time::SystemTime) -> std::io::Result<()> {
 /// Without a stamp (first start after an upgrade), date it to the newest
 /// complete backup, so a fresh backup does not read as stale until the next run.
 fn seed_stamp(target: &Path) {
-    if !target.join(STAMP).exists()
-        && let Some(at) = newest_backup_time(target)
-    {
+    // Fresh install (no backup yet): stamp now, so the first backup gets the
+    // same grace as every later one instead of reading as stale at once.
+    if !target.join(STAMP).exists() {
+        let at = newest_backup_time(target).unwrap_or_else(std::time::SystemTime::now);
         let _ = stamp(target, at);
     }
 }
@@ -371,7 +372,11 @@ mod tests {
         let mtime = |p: &Path| p.metadata().unwrap().modified().unwrap();
         let stamp_path = root.path().join(STAMP);
         seed_stamp(root.path());
-        assert!(!stamp_path.exists(), "no backup, no stamp");
+        assert!(
+            stamp_path.exists(),
+            "no backup yet: stamped now, a full grace period"
+        );
+        std::fs::remove_file(&stamp_path).unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
         let dir = root.path().join("rmail-20261101-000000");
         std::fs::create_dir_all(&dir).unwrap();

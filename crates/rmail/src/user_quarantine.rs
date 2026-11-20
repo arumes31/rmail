@@ -347,7 +347,12 @@ async fn login(
         .await
     {
         Ok(Some(grant)) => grant,
-        Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => {
+        Ok(None)
+        | Err(
+            crate::smtp_auth::SmtpAuthError::InvalidInput
+            | crate::smtp_auth::SmtpAuthError::LimitExceeded
+            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
+        ) => {
             return reply(StatusCode::UNAUTHORIZED, "wrong address or password");
         }
         Err(_) => {

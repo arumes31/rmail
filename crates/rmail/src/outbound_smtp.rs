@@ -270,6 +270,13 @@ impl SmtpClient {
                  outbound connections from it will fail"
             );
         }
+        if source.v4.is_some() && source.v6.is_none() && source.ipv6 {
+            eprintln!(
+                "rmail: OUTBOUND_BIND_V4 is set but IPv6 delivery is on without a source \
+                 address; set OUTBOUND_BIND_V6 or OUTBOUND_IPV6=off so mail cannot leave \
+                 from an address without PTR/SPF"
+            );
+        }
         self.source = source;
         self
     }

@@ -77,8 +77,10 @@ impl Default for ImapLimits {
     fn default() -> Self {
         Self {
             max_command_line_bytes: 8_192,
-            max_command_bytes: 36_700_160,
-            max_literal_bytes: 35_651_584,
+            // A 50 MiB SMTP message plus the headers delivery adds must fit an
+            // APPEND (Sent copies) and a full BODY[] FETCH.
+            max_command_bytes: 55_574_528,
+            max_literal_bytes: 54_525_952,
             max_literals_per_command: 8,
             max_mailboxes: 4_096,
             max_messages: 1_000_000,
@@ -87,7 +89,7 @@ impl Default for ImapLimits {
             max_sequence_ranges: 256,
             max_search_terms: 128,
             max_search_depth: 8,
-            max_response_bytes: 41_943_040,
+            max_response_bytes: 67_108_864,
             max_tag_bytes: 64,
             max_mailbox_name_bytes: 1_024,
             max_flag_bytes: 128,
@@ -3947,6 +3949,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             return out;
         }
         let uids: Vec<u32> = targets.iter().map(|(_, uid)| *uid).collect();
+        // Read the bodies to learn from before the copy: a MOVE renames the
+        // files away, after which they can no longer be read from the source.
+        let learn = self.learner.as_ref().and_then(|learner| {
+            let spam = crate::spam_learn::learn_class(&selected.name, &destination)?;
+            let bodies: Vec<(u32, Vec<u8>)> = snapshot
+                .messages
+                .iter()
+                .filter(|message| uids.contains(&message.uid))
+                .filter_map(|message| {
+                    let full = self.with_body(&selected.name, message).ok()?;
+                    Some((message.uid, full.raw))
+                })
+                .collect();
+            Some((learner.clone(), spam, bodies))
+        });
         let handled = match self
             .mailbox
             .copy(&selected.name, &uids, &destination, remove)
@@ -3958,14 +3975,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
         let handled: HashSet<u32> = handled.into_iter().collect();
-        if let Some(learner) = &self.learner
-            && let Some(spam) = crate::spam_learn::learn_class(&selected.name, &destination)
-        {
-            for message in &snapshot.messages {
-                if handled.contains(&message.uid)
-                    && let Ok(full) = self.with_body(&selected.name, message)
-                {
-                    learner.offer(spam, &full.raw);
+        if let Some((learner, spam, bodies)) = learn {
+            for (uid, raw) in &bodies {
+                if handled.contains(uid) {
+                    learner.offer(spam, raw);
                 }
             }
         }
@@ -5128,6 +5141,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_into_junk_over_imap_trains_rspamd() {
+        // On a Maildir a MOVE renames the file away: the body must be read
+        // for learning before the move, or nothing is ever learned.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Maildir");
+        let maildir = crate::maildir::Maildir::create(&path).unwrap();
+        maildir
+            .deliver(
+                b"Subject: pills\r\n\r\ncheap pills\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        let mailbox = crate::maildir_mailbox::MaildirMailbox::open(
+            &path,
+            crate::maildir_mailbox::MaildirMailboxLimits::default(),
+        )
+        .unwrap();
+        let mut authenticator = InMemoryAuthenticator::new();
+        assert!(authenticator.add_user("alice", b"secret".to_vec()));
+        let (learner, _worker) = crate::spam_learn::from_lookup(|key| {
+            (key == "RSPAMD_HOST").then(|| "127.0.0.1".to_owned())
+        })
+        .unwrap()
+        .unwrap();
+        let mut session = ImapSession::new(mailbox, authenticator, ImapLimits::default())
+            .unwrap()
+            .with_learner(Some(learner.clone()));
+        let reply = |session: &mut ImapSession<_, _>, input: &str| -> String {
+            session
+                .receive(input.as_bytes())
+                .into_iter()
+                .map(|unit| String::from_utf8_lossy(&unit).into_owned())
+                .collect()
+        };
+        assert!(reply(&mut session, "a LOGIN alice secret\r\n").contains("a OK"));
+        assert!(reply(&mut session, "b CREATE Junk\r\n").contains("b OK"));
+        assert!(reply(&mut session, "c SELECT INBOX\r\n").contains("c OK"));
+        let moved = reply(&mut session, "d UID MOVE 1:* Junk\r\n");
+        assert!(moved.contains("d OK"), "{moved}");
+        assert_eq!(learner.queued(), 1);
+    }
 
     #[test]
     fn search_byte_budget_comes_from_the_environment_value() {

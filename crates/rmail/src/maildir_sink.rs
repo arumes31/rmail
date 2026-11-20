@@ -1152,8 +1152,12 @@ impl MaildirSink {
         mailbox: &str,
         message: &[u8],
     ) -> DeliveryResult {
+        // RFC 5228 2.10.5: a fileinto that cannot be done falls back to the
+        // implicit keep. Bouncing would lose the mail for the sender (and
+        // backscatter forged ones) over a folder name the script allowed.
         let Some(folder) = folder_path(maildir_path, mailbox) else {
-            return DeliveryResult::Failed(Failure::permanent("5.3.0", "Mailbox is invalid"));
+            eprintln!("sieve: fileinto folder {mailbox:?} is not usable; kept in INBOX");
+            return self.deliver_checked(address, maildir_path, Some(maildir_path), message);
         };
         self.deliver_checked(address, &folder, Some(maildir_path), message)
     }
@@ -2351,20 +2355,29 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
     }
 
     #[test]
-    fn sieve_invalid_folder_names_are_rejected() {
-        let (root, mail_root) = root();
-        let sieve = scripts(
-            &root.path().join("sieve-folder"),
-            "alice@example.test",
-            "require [\"fileinto\"];\nfileinto \"../escape\";\n",
-        );
-        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
-            .unwrap()
-            .with_sieve(sieve);
-        assert_eq!(
-            sink.deliver("alice@example.test", b"Subject: x\r\n\r\nbody\r\n"),
-            DeliveryResult::Failed(Failure::permanent("5.3.0", "Mailbox is invalid"))
-        );
+    fn sieve_unusable_folder_names_fall_back_to_the_inbox() {
+        for (n, folder) in ["../escape", "Entw\u{fc}rfe", "A/B"]
+            .into_iter()
+            .enumerate()
+        {
+            let (root, mail_root) = root();
+            let sieve = scripts(
+                &root.path().join(format!("sieve-folder-{n}")),
+                "alice@example.test",
+                &format!("require [\"fileinto\"];\nfileinto \"{folder}\";\n"),
+            );
+            let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+                .unwrap()
+                .with_sieve(sieve);
+            assert_eq!(
+                sink.deliver("alice@example.test", b"Subject: x\r\n\r\nbody\r\n"),
+                DeliveryResult::Delivered,
+                "{folder}"
+            );
+            let inbox = mail_root.join("example.test/alice/Maildir");
+            assert_eq!(folder_messages(&inbox).len(), 1, "{folder}");
+            assert!(!mail_root.join("escape").exists());
+        }
     }
 
     /// Every message file below `folder` (new and cur).

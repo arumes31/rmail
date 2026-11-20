@@ -277,7 +277,10 @@ fn large_body(
             |State(users): State<Arc<UserQuarantineState>>,
              request: axum::extract::Request,
              next: axum::middleware::Next| async move {
-                let user = users.signed_in(request.headers()).unwrap_or_default();
+                // Never buffer a large body for someone who is not signed in.
+                let Some(user) = users.signed_in(request.headers()) else {
+                    return reply(StatusCode::UNAUTHORIZED, "sign in first");
+                };
                 let Some(_slot) = SLOTS.try_acquire(&user) else {
                     return reply(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -706,7 +709,18 @@ async fn search(
         return reply(StatusCode::BAD_REQUEST, "enter what to search for");
     }
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
+    // Each search may read up to SEARCH_TOTAL_BYTES: bound how many run at
+    // once, server-wide and per account.
+    static SEARCHES: BodySlots = BodySlots::new(4, 1);
+    let user = state.users.signed_in(&headers).unwrap_or_default();
+    let Some(slot) = SEARCHES.try_acquire(&user) else {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "a search is already running; try again in a moment",
+        );
+    };
     blocking(move || {
+        let _slot = slot;
         let (found, truncated) = search_folder(&mailbox, &folder, &needle, SEARCH_TOTAL_BYTES)?;
         Ok(Json(json!({
             "folder": folder,
@@ -2041,7 +2055,12 @@ async fn change_password(
         .await
     {
         Ok(Some(_)) => throttle.succeed_login(&keys),
-        Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => {
+        Ok(None)
+        | Err(
+            crate::smtp_auth::SmtpAuthError::InvalidInput
+            | crate::smtp_auth::SmtpAuthError::LimitExceeded
+            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
+        ) => {
             return reply(StatusCode::FORBIDDEN, "the current password is wrong");
         }
         Err(_) => {

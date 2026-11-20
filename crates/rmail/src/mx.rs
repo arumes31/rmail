@@ -1116,25 +1116,34 @@ impl RecipientSink for MxSink {
             };
             vec![original]
         } else {
-            // RFC 5321 4.5.1: the bare postmaster mailbox must be accepted.
-            let lookup = if address.eq_ignore_ascii_case("postmaster") {
-                format!("postmaster@{}", self.hostname)
+            // RFC 5321 4.5.1: the bare postmaster mailbox must be accepted; it
+            // is the configured postmaster.
+            let bare = address.eq_ignore_ascii_case("postmaster");
+            let lookup = if bare {
+                self.postmaster.clone()
             } else {
                 address.to_owned()
             };
             let mut route = self.directory.route(&lookup);
             // RFC 5321 4.5.1 / RFC 2142: postmaster@ and abuse@ of every
-            // hosted domain reach the configured postmaster unless a mailbox
-            // or alias exists. 5.1.1 means the domain is hosted and enabled.
-            let role = lookup.rsplit_once('@').is_some_and(|(local, _)| {
-                local.eq_ignore_ascii_case("postmaster") || local.eq_ignore_ascii_case("abuse")
-            });
-            if role
-                && let Ok(Route::Rejected(failure)) = &route
-                && failure.status == "5.1.1"
+            // hosted domain (5.1.1: hosted and enabled, no such mailbox) and
+            // of our own hostname reach the configured postmaster unless a
+            // mailbox or alias exists.
+            let role_miss = |failure: &Failure| {
+                bare || lookup.rsplit_once('@').is_some_and(|(local, domain)| {
+                    (local.eq_ignore_ascii_case("postmaster")
+                        || local.eq_ignore_ascii_case("abuse"))
+                        && (failure.status == "5.1.1"
+                            || domain
+                                .trim_end_matches('.')
+                                .eq_ignore_ascii_case(&self.hostname))
+                })
+            };
+            if let Ok(Route::Rejected(failure)) = &route
+                && role_miss(failure)
                 && !lookup.eq_ignore_ascii_case(&self.postmaster)
             {
-                // A refused fallback keeps the original 5.1.1.
+                // A refused fallback keeps the original refusal.
                 let fallback = self.directory.route(&self.postmaster);
                 if !matches!(fallback, Ok(Route::Rejected(_))) {
                     route = fallback;
@@ -1144,8 +1153,9 @@ impl RecipientSink for MxSink {
                 Ok(Route::Deliver(targets)) => targets,
                 Ok(Route::Discard) => Vec::new(),
                 Ok(Route::Rejected(failure)) => {
-                    // Reporting abuse is not address harvesting.
-                    if !role {
+                    // Reporting abuse is not address harvesting; relay probes
+                    // for postmaster@ of foreign domains still count.
+                    if !role_miss(&failure) {
                         self.karma(crate::connection_checks::KARMA_BAD_RECIPIENT);
                     }
                     return RcptResult::Rejected(failure);
@@ -2195,6 +2205,9 @@ mod tests {
                 ]),
                 "void@example.test" => Route::Discard,
                 "down@example.test" => return Err(LookupError),
+                a if a.ends_with("@other.example") => {
+                    Route::Rejected(Failure::permanent("5.7.1", "Relay access denied"))
+                }
                 _ => Route::Rejected(Failure::permanent("5.1.1", "No such user here")),
             })
         }
@@ -2427,6 +2440,19 @@ mod tests {
         assert!(checks.karma_entries(10).is_empty());
         assert!(text(s.feed(b"RCPT TO:<nobody@example.test>\r\n")).starts_with("550 5.1.1"));
         assert_eq!(checks.karma_entries(10).len(), 1);
+        // A relay probe for postmaster@ of a foreign domain still counts.
+        assert!(text(s.feed(b"RCPT TO:<postmaster@other.example>\r\n")).starts_with("550 5.7.1"));
+        assert_eq!(checks.karma_entries(10)[0].1, -2);
+
+        // The bare postmaster goes to the configured postmaster.
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue.clone(), false);
+        s.sink_mut().postmaster = "alice@example.test".into();
+        s.feed(b"EHLO client.example\r\nMAIL FROM:<>\r\n");
+        assert!(text(s.feed(b"RCPT TO:<postmaster>\r\n")).starts_with("250 "));
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"x\r\n.\r\n")).starts_with("250 "));
+        assert_eq!(queue.0.lock().unwrap()[0].1, ["alice@example.test"]);
     }
 
     #[test]

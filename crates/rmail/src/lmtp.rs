@@ -111,6 +111,8 @@ static INFLIGHT_PEER_BYTES: std::sync::Mutex<std::collections::BTreeMap<std::net
 pub const PEER_DATA_MESSAGES: usize = 2;
 /// From the 354 to the final dot; a trickling client gets 421 after it.
 const DATA_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Bytes per second a declared `SIZE` is granted on top of [`DATA_DEADLINE`].
+const MIN_DATA_RATE: u64 = 64 * 1024;
 
 fn peer_bytes()
 -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::net::IpAddr, usize>> {
@@ -336,6 +338,8 @@ impl RecipientSink for InMemorySink {
 struct Transaction {
     mail_from: Option<String>,
     recipients: Vec<String>,
+    /// `SIZE=` from MAIL FROM: a large declared message gets more DATA time.
+    declared_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -356,6 +360,8 @@ struct DataState {
     /// Unauthenticated SMTP client and its cap.
     peer: Option<(std::net::IpAddr, usize)>,
     started: std::time::Instant,
+    /// [`DATA_DEADLINE`] plus the declared size at [`MIN_DATA_RATE`].
+    deadline: std::time::Duration,
 }
 
 impl Drop for DataState {
@@ -387,6 +393,7 @@ impl DataState {
             budget,
             peer,
             started: std::time::Instant::now(),
+            deadline: DATA_DEADLINE,
         }
     }
 
@@ -557,7 +564,7 @@ where
         if self
             .data
             .as_ref()
-            .is_some_and(|data| data.started.elapsed() > DATA_DEADLINE)
+            .is_some_and(|data| data.started.elapsed() > data.deadline)
         {
             reply(
                 &mut out,
@@ -927,6 +934,7 @@ where
             return reply(out, failure.code, &failure.status, &failure.text);
         }
         self.transaction.mail_from = Some(parsed.address);
+        self.transaction.declared_size = parsed.declared_size;
         self.sink.set_sender(self.transaction.mail_from.as_deref());
         self.transaction.recipients.clear();
         reply(out, 250, "2.1.0", "Ok");
@@ -994,7 +1002,12 @@ where
             self.count(crate::stats::Counter::SmtpRejected);
             return reply(out, failure.code, &failure.status, &failure.text);
         }
-        self.data = Some(DataState::new(budget, peer));
+        let mut data = DataState::new(budget, peer);
+        // A slow but honest uplink still gets a declared large message in.
+        data.deadline += std::time::Duration::from_secs(
+            self.transaction.declared_size.unwrap_or(0) / MIN_DATA_RATE,
+        );
+        self.data = Some(data);
         out.extend_from_slice(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n");
     }
 
@@ -1601,6 +1614,20 @@ mod session_limit_tests {
             .unwrap();
         assert!(text(session.feed(b"x\r\n")).starts_with("421 4.4.2"));
         assert!(session.is_closed());
+
+        // A declared 50 MiB message gets its size at 64 KiB/s on top.
+        let mut session = open(&Config::smtp("mx.test", false));
+        session.transaction.declared_size = Some(50 * 1024 * 1024);
+        assert!(text(session.feed(b"DATA\r\n")).starts_with("354 "));
+        let deadline = session.data.as_ref().unwrap().deadline;
+        assert_eq!(
+            deadline,
+            DATA_DEADLINE + std::time::Duration::from_secs(800)
+        );
+        session.data.as_mut().unwrap().started = std::time::Instant::now()
+            .checked_sub(DATA_DEADLINE + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(!text(session.feed(b"x\r\n")).starts_with("421"));
     }
 
     #[test]
