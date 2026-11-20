@@ -198,6 +198,18 @@ pub struct SourceAddresses {
     pub ipv6: bool,
 }
 
+impl SourceAddresses {
+    /// Configured source addresses no local interface has (a throwaway
+    /// bind fails), checked once at startup.
+    pub fn unavailable(&self) -> Vec<IpAddr> {
+        [self.v4.map(IpAddr::V4), self.v6.map(IpAddr::V6)]
+            .into_iter()
+            .flatten()
+            .filter(|ip| std::net::UdpSocket::bind(SocketAddr::new(*ip, 0)).is_err())
+            .collect()
+    }
+}
+
 impl Default for SourceAddresses {
     fn default() -> Self {
         Self {
@@ -252,6 +264,12 @@ impl SmtpClient {
     /// Bind outgoing connections to these source addresses; with
     /// `ipv6 == false` IPv6 targets are skipped.
     pub fn with_source(mut self, source: SourceAddresses) -> Self {
+        for ip in source.unavailable() {
+            eprintln!(
+                "rmail: OUTBOUND_BIND address {ip} is not available in this container; \
+                 outbound connections from it will fail"
+            );
+        }
         self.source = source;
         self
     }
@@ -1872,6 +1890,25 @@ max_age: 600
         assert_eq!(
             client.send(&mut stalled, &body).await,
             Err(SessionFailure::Retryable("4.4.2 write failed".to_owned()))
+        );
+    }
+
+    #[test]
+    fn bind_addresses_missing_from_the_host_are_reported() {
+        let source = SourceAddresses {
+            v4: Some("127.0.0.1".parse().unwrap()),
+            v6: None,
+            ipv6: true,
+        };
+        assert!(source.unavailable().is_empty());
+        // TEST-NET-1: no interface has it.
+        let missing = SourceAddresses {
+            v4: Some("192.0.2.10".parse().unwrap()),
+            ..source
+        };
+        assert_eq!(
+            missing.unavailable(),
+            ["192.0.2.10".parse::<IpAddr>().unwrap()]
         );
     }
 

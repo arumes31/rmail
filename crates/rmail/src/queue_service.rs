@@ -627,7 +627,7 @@ impl fmt::Display for ServiceConfigError {
 
 impl std::error::Error for ServiceConfigError {}
 
-fn parse_dns_server(value: &str) -> Option<SocketAddr> {
+pub(crate) fn parse_dns_server(value: &str) -> Option<SocketAddr> {
     if let Ok(address) = value.parse::<SocketAddr>() {
         return (address.port() != 0).then_some(address);
     }

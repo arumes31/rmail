@@ -789,9 +789,16 @@ pub struct MxSink {
     /// Maildir root whose operator quotas ([`crate::maildir_sink::check_store_quota`])
     /// refuse full mailboxes at RCPT.
     mail_root: Option<std::path::PathBuf>,
+    /// Fallback of postmaster@ and abuse@ ([`postmaster_address`]).
+    postmaster: String,
 }
 
 impl MxSink {
+    pub fn with_postmaster(mut self, postmaster: String) -> Self {
+        self.postmaster = postmaster;
+        self
+    }
+
     pub fn with_mail_root(mut self, mail_root: Option<std::path::PathBuf>) -> Self {
         self.mail_root = mail_root;
         self
@@ -917,11 +924,13 @@ impl MxSink {
         wake: Arc<Notify>,
         hostname: impl Into<String>,
     ) -> Self {
+        let hostname = hostname.into();
         Self {
             directory,
             queue,
             wake,
-            hostname: hostname.into(),
+            postmaster: format!("postmaster@{hostname}"),
+            hostname,
             sender: None,
             routes: HashMap::new(),
             filter: ContentFilter::default(),
@@ -1115,22 +1124,30 @@ impl RecipientSink for MxSink {
             };
             let mut route = self.directory.route(&lookup);
             // RFC 5321 4.5.1 / RFC 2142: postmaster@ and abuse@ of every
-            // hosted domain reach the server's postmaster unless a mailbox or
-            // alias exists. 5.1.1 means the domain is hosted and enabled.
-            let postmaster = format!("postmaster@{}", self.hostname);
-            if let Ok(Route::Rejected(failure)) = &route
+            // hosted domain reach the configured postmaster unless a mailbox
+            // or alias exists. 5.1.1 means the domain is hosted and enabled.
+            let role = lookup.rsplit_once('@').is_some_and(|(local, _)| {
+                local.eq_ignore_ascii_case("postmaster") || local.eq_ignore_ascii_case("abuse")
+            });
+            if role
+                && let Ok(Route::Rejected(failure)) = &route
                 && failure.status == "5.1.1"
-                && let Some((local, _)) = lookup.rsplit_once('@')
-                && (local.eq_ignore_ascii_case("postmaster") || local.eq_ignore_ascii_case("abuse"))
-                && !lookup.eq_ignore_ascii_case(&postmaster)
+                && !lookup.eq_ignore_ascii_case(&self.postmaster)
             {
-                route = self.directory.route(&postmaster);
+                // A refused fallback keeps the original 5.1.1.
+                let fallback = self.directory.route(&self.postmaster);
+                if !matches!(fallback, Ok(Route::Rejected(_))) {
+                    route = fallback;
+                }
             }
             match route {
                 Ok(Route::Deliver(targets)) => targets,
                 Ok(Route::Discard) => Vec::new(),
                 Ok(Route::Rejected(failure)) => {
-                    self.karma(crate::connection_checks::KARMA_BAD_RECIPIENT);
+                    // Reporting abuse is not address harvesting.
+                    if !role {
+                        self.karma(crate::connection_checks::KARMA_BAD_RECIPIENT);
+                    }
                     return RcptResult::Rejected(failure);
                 }
                 Err(LookupError) => {
@@ -1381,6 +1398,32 @@ pub struct MxServices {
     pub greylist: Option<Arc<crate::greylist::Greylist>>,
     pub known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
     pub urls: Option<Arc<crate::url_policy::UrlPolicy>>,
+    /// Where postmaster@ and abuse@ of hosted domains go ([`postmaster_address`]).
+    pub postmaster: String,
+}
+
+/// `POSTMASTER_ADDRESS`, else `OUTBOUND_POSTMASTER`, else `postmaster@<hostname>`:
+/// the mailbox that takes postmaster@ and abuse@ of every hosted domain
+/// without its own mailbox or alias.
+pub fn postmaster_address(lookup: impl Fn(&str) -> Option<String>, hostname: &str) -> String {
+    ["POSTMASTER_ADDRESS", "OUTBOUND_POSTMASTER"]
+        .into_iter()
+        .filter_map(lookup)
+        .map(|value| value.trim().to_owned())
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("postmaster@{hostname}"))
+}
+
+/// Startup check (blocking): say so when the postmaster fallback is not a
+/// deliverable address, since postmaster@/abuse@ mail is then refused.
+pub fn warn_unless_routed(directory: &dyn RecipientDirectory, postmaster: &str) {
+    if matches!(directory.route(postmaster), Ok(Route::Rejected(_))) {
+        eprintln!(
+            "rmail: postmaster fallback {postmaster} is not a hosted mailbox or alias; \
+             postmaster@ and abuse@ of hosted domains without their own mailbox are refused. \
+             Set POSTMASTER_ADDRESS to a hosted address"
+        );
+    }
 }
 
 impl MxServices {
@@ -1407,6 +1450,7 @@ impl MxServices {
             .with_greylist(self.greylist.clone())
             .with_known_senders(self.known.clone())
             .with_url_policy(self.urls.clone())
+            .with_postmaster(self.postmaster.clone())
         }
     }
 }
@@ -2348,6 +2392,44 @@ mod tests {
     }
 
     #[test]
+    fn postmaster_fallback_is_configured_and_a_refused_one_keeps_5_1_1_without_karma() {
+        assert_eq!(
+            postmaster_address(|_| None, "mx.test"),
+            "postmaster@mx.test"
+        );
+        let outbound = |key: &str| (key == "OUTBOUND_POSTMASTER").then(|| "pm@x.test".to_owned());
+        assert_eq!(postmaster_address(outbound, "mx.test"), "pm@x.test");
+        let both = |key: &str| Some(format!(" {key}@x.test "));
+        assert_eq!(
+            postmaster_address(both, "mx.test"),
+            "POSTMASTER_ADDRESS@x.test"
+        );
+
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue.clone(), false);
+        s.sink_mut().postmaster = "alice@example.test".into();
+        s.feed(b"EHLO client.example\r\nMAIL FROM:<a@b.example>\r\n");
+        assert!(text(s.feed(b"RCPT TO:<abuse@example.test>\r\n")).starts_with("250 "));
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"x\r\n.\r\n")).starts_with("250 "));
+        assert_eq!(queue.0.lock().unwrap()[0].1, ["alice@example.test"]);
+
+        let checks =
+            crate::connection_checks::ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3)
+                .unwrap();
+        let mut s = session(queue, false);
+        let sink = s.sink_mut();
+        sink.postmaster = "postmaster@unhosted.example".into();
+        sink.checks = Some(checks.clone());
+        s.feed(b"EHLO client.example\r\nMAIL FROM:<a@b.example>\r\n");
+        let reply = text(s.feed(b"RCPT TO:<postmaster@example.test>\r\n"));
+        assert!(reply.starts_with("550 5.1.1"), "{reply}");
+        assert!(checks.karma_entries(10).is_empty());
+        assert!(text(s.feed(b"RCPT TO:<nobody@example.test>\r\n")).starts_with("550 5.1.1"));
+        assert_eq!(checks.karma_entries(10).len(), 1);
+    }
+
+    #[test]
     fn full_mailboxes_are_refused_at_rcpt() {
         let root = tempfile::tempdir().unwrap();
         let new = root.path().join("example.test/alice/Maildir/new");
@@ -2524,6 +2606,7 @@ mod tests {
                 greylist: None,
                 known: None,
                 urls: None,
+                postmaster: "postmaster@mx.test".into(),
             }
             .sink_factory("mx.test".into()),
             crate::connection_diagnostics::Service::Smtp,
