@@ -394,7 +394,25 @@ pub async fn healthcheck_dnsbl() -> Result<(), String> {
     if zones.is_empty() {
         return Err("DNSBL_ZONES must contain at least one zone".into());
     }
-    let results = check_dnsbl(address, &zones, Duration::from_secs(5), None).await;
+    // Same resolver as the runtime checks: a public resolver may be refused.
+    let resolver = match std::env::var("OUTBOUND_DNS_SERVER") {
+        Ok(value) => Some(
+            crate::queue_service::parse_dns_server(&value)
+                .and_then(|server| {
+                    crate::dns::UdpTcpResolver::new(crate::dns::ResolverConfig {
+                        server,
+                        ..Default::default()
+                    })
+                    .ok()
+                })
+                .ok_or("invalid OUTBOUND_DNS_SERVER")?,
+        ),
+        Err(_) => None,
+    };
+    let resolver = resolver
+        .as_ref()
+        .map(|resolver| resolver as &dyn crate::dns::DnsResolver);
+    let results = check_dnsbl(address, &zones, Duration::from_secs(5), resolver).await;
     let mut failed = false;
     for (zone, result) in results {
         println!("dnsbl {zone}: {:?}", result);

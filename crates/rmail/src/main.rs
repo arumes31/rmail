@@ -1289,6 +1289,18 @@ async fn serve() -> Result<(), String> {
                 );
             let (smtp_max_connections, smtp_max_connections_per_ip) =
                 rmail::mx::connection_caps(|key| std::env::var(key).ok())?;
+            let inflight_data_bytes =
+                rmail::lmtp::inflight_data_budget(|key| std::env::var(key).ok())?;
+            let postmaster =
+                rmail::mx::postmaster_address(|key| std::env::var(key).ok(), &config.mail_hostname);
+            {
+                let directory = route.directory.clone();
+                let postmaster = postmaster.clone();
+                // The directory blocks (Postgres): not on a runtime worker.
+                tokio::task::spawn_blocking(move || {
+                    rmail::mx::warn_unless_routed(directory.as_ref(), &postmaster)
+                });
+            }
             if let Some(listener) = lmtp_listener {
                 // Accept-then-queue: the queue worker's local route delivers, so
                 // an unavailable Maildir cannot lose accepted mail.
@@ -1312,6 +1324,7 @@ async fn serve() -> Result<(), String> {
                     greylist: None,
                     known: None,
                     urls: None,
+                    postmaster: postmaster.clone(),
                 }
                 .sink_factory(config.mail_hostname.clone());
                 services.spawn(rmail::lmtp_server::serve_with(
@@ -1321,6 +1334,7 @@ async fn serve() -> Result<(), String> {
                             layout.queue.clone(),
                             rmail::lmtp::STORAGE_RESERVE_BYTES,
                         )),
+                        max_inflight_data_bytes: inflight_data_bytes,
                         ..rmail::lmtp::Config::new(config.mail_hostname.clone())
                     },
                     rmail::lmtp_server::ListenerLimits::default(),
@@ -1373,6 +1387,7 @@ async fn serve() -> Result<(), String> {
                     greylist: Some(greylist.clone()),
                     known: Some(known_senders.clone()),
                     urls: Some(url_policy.clone()),
+                    postmaster: postmaster.clone(),
                 }
                 .sink_factory(config.mail_hostname.clone());
                 // Full mailboxes are refused at RCPT (operator quotas).
@@ -1384,6 +1399,7 @@ async fn serve() -> Result<(), String> {
                             layout.queue.clone(),
                             rmail::lmtp::STORAGE_RESERVE_BYTES,
                         )),
+                        max_inflight_data_bytes: inflight_data_bytes,
                         max_connections: smtp_max_connections,
                         max_connections_per_ip: smtp_max_connections_per_ip,
                         ..rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true)
@@ -1471,6 +1487,7 @@ async fn serve() -> Result<(), String> {
                         Some((layout.queue.clone(), rmail::lmtp::STORAGE_RESERVE_BYTES));
                     session.max_connections = smtp_max_connections;
                     session.max_connections_per_ip = smtp_max_connections_per_ip;
+                    session.max_inflight_data_bytes = inflight_data_bytes;
                     services.spawn(rmail::mx::serve(
                         listener,
                         session,
