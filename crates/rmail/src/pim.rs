@@ -134,37 +134,35 @@ pub(crate) fn lines(text: &str) -> Vec<(String, String, String)> {
 
 /// Like [`lines`], values still escaped.
 fn raw_lines(text: &str) -> Vec<(String, String, String)> {
-    let mut unfolded: Vec<String> = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix([' ', '\t']) {
-            if let Some(last) = unfolded.last_mut() {
-                last.push_str(rest);
-            }
-        } else {
-            unfolded.push(line.trim_end_matches('\r').to_owned());
-        }
-    }
-    unfolded
-        .into_iter()
-        .filter_map(|line| {
-            let (head, value) = line.split_once(':')?;
-            let (name, params) = head.split_once(';').unwrap_or((head, ""));
-            Some((
-                name.to_ascii_uppercase(),
-                params.to_owned(),
-                value.to_owned(),
-            ))
+    crate::itip::unfold(text)
+        .iter()
+        .filter(|line| line.contains(':'))
+        .map(|line| {
+            let (name, params, value) = crate::itip::split_line(line);
+            (name, params.to_owned(), value.to_owned())
         })
         .collect()
 }
 
 pub(crate) fn unescape(value: &str) -> String {
-    value
-        .replace("\\n", "\n")
-        .replace("\\N", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'N') => out.push('\n'),
+            Some(e @ ('\\' | ',' | ';')) => out.push(e),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 pub fn escape(value: &str) -> String {
@@ -2029,6 +2027,27 @@ async fn export_contacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_round_trips_through_lines() {
+        let value = "C:\\new, a;b\nline";
+        let card = format!("BEGIN:VCARD\r\nNOTE:{}\r\nEND:VCARD\r\n", escape(value));
+        let note = lines(&card).into_iter().find(|l| l.0 == "NOTE").unwrap();
+        assert_eq!(note.2, value);
+    }
+
+    #[test]
+    fn quoted_colon_in_params_does_not_split_the_value() {
+        let ics = "ATTENDEE;CN=\"Smith: Bob\":mailto:x@example.com\r\n";
+        assert_eq!(
+            raw_lines(ics),
+            vec![(
+                "ATTENDEE".to_owned(),
+                "CN=\"Smith: Bob\"".to_owned(),
+                "mailto:x@example.com".to_owned()
+            )]
+        );
+    }
 
     #[tokio::test]
     async fn anonymous_request_is_refused_before_the_body_is_read() {

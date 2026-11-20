@@ -76,7 +76,7 @@ pub struct Outgoing {
 }
 
 /// Content lines with continuation lines joined.
-fn unfold(text: &str) -> Vec<String> {
+pub(crate) fn unfold(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -94,7 +94,7 @@ fn unfold(text: &str) -> Vec<String> {
 }
 
 /// `(NAME, params, value)`; the value starts at the first `:` outside quotes.
-fn split_line(line: &str) -> (String, &str, &str) {
+pub(crate) fn split_line(line: &str) -> (String, &str, &str) {
     let mut quoted = false;
     let mut colon = line.len();
     for (at, c) in line.char_indices() {

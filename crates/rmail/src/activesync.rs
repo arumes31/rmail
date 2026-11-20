@@ -32,7 +32,7 @@
 //! map to exceptions (EXDATE / RECURRENCE-ID). Base64-encoded request lines
 //! (Windows clients) are decoded too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1002,6 +1002,7 @@ impl Session {
             }
             match mailbox.snapshot(folder) {
                 Ok(Some(snapshot)) => {
+                    let live: HashSet<u32> = snapshot.messages.iter().map(|m| m.uid).collect();
                     let pending = snapshot
                         .messages
                         .iter()
@@ -1011,7 +1012,7 @@ impl Session {
                             .current
                             .items
                             .keys()
-                            .filter(|uid| !snapshot.messages.iter().any(|m| m.uid == **uid))
+                            .filter(|uid| !live.contains(uid))
                             .count();
                     response.push(Element::text("GetItemEstimate:Status", "1"));
                     response.push(
@@ -1037,13 +1038,17 @@ impl Session {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let mut root = Element::new("Move:MoveItems");
+        // Destination uid_next, read once per folder and advanced after each move.
+        let mut next_uids: HashMap<String, Option<u32>> = HashMap::new();
         for item in request.iter().flat_map(|r| r.children_named("Move:Move")) {
             let source_id = item.child_text("Move:SrcMsgId").unwrap_or("");
             let from = item.child_text("Move:SrcFldId").unwrap_or("");
             let to = item.child_text("Move:DstFldId").unwrap_or("");
             let mut response =
                 Element::new("Move:Response").with(Element::text("Move:SrcMsgId", source_id));
-            let next_uid = mailbox.snapshot(to).ok().flatten().map(|s| s.uid_next);
+            let next_uid = *next_uids
+                .entry(to.to_owned())
+                .or_insert_with(|| mailbox.snapshot(to).ok().flatten().map(|s| s.uid_next));
             let status = match (uid_of(source_id, from), next_uid) {
                 (None, _) => "1",       // invalid source
                 (_, None) => "2",       // invalid destination
@@ -1060,9 +1065,13 @@ impl Session {
                                 learner.offer(spam, &raw);
                             }
                             response.push(Element::text("Move:DstMsgId", server_id(to, next)));
+                            next_uids.insert(to.to_owned(), Some(next + 1));
                             "3"
                         }
-                        _ => "5",
+                        _ => {
+                            next_uids.remove(to); // unknown state: re-read next time
+                            "5"
+                        }
                     }
                 }
             };
