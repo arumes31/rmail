@@ -1469,13 +1469,6 @@ body.web.is-dark .web-reading__blocked {
   background: #fff;
 }
 
-.web-signin {
-  display: grid;
-  gap: 12px;
-  min-width: 280px;
-  text-align: left;
-}
-
 .web-moveto {
   min-width: 160px;
 }
@@ -1570,6 +1563,11 @@ body.web.is-dark .web-reading__blocked {
 body.web.is-dark {
   background: #111;
   filter: invert(0.9) hue-rotate(180deg);
+}
+
+/* The sign-in screen is already dark; inverting it would turn it light. */
+body.web.is-dark:has(> .mt-login) {
+  filter: none;
 }
 
 body.web.is-dark img,

@@ -102,13 +102,18 @@
 
   function showSignIn() {
     if (el("web-signin")) return;
-    const overlay = node("div", "mt-signedout");
+    const overlay = node("div", "mt-login");
     overlay.id = "web-signin";
-    const panel = node("div", "mt-signedout__panel");
-    panel.appendChild(icon("Mail"));
-    panel.appendChild(node("h1", "", "Sign in to Rmail"));
+    const brand = node("div", "mt-login__brand", "Rmail");
+    brand.appendChild(node("i", "", "."));
+    overlay.append(brand, node("div", "mt-login__foot", "Mail · Calendar · Contacts"));
+    const panel = node("div", "mt-login__box");
+    const word = node("div", "mt-login__word", "Rmail");
+    word.appendChild(node("i", "", "."));
+    panel.appendChild(word);
+    panel.appendChild(node("h1", "", "Hello again"));
     panel.appendChild(node("p", "", "Use your mailbox address and password."));
-    const form = node("form", "web-signin");
+    const form = node("form", "mt-login__fields");
     const address = node("input", "mt-input");
     address.type = "email";
     address.required = true;

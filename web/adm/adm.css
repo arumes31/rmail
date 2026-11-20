@@ -953,40 +953,26 @@
 }
 
 /* Sign-in, empty states and live-data helpers */
-.adm-login__panel {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  text-align: left;
-}
-
-.adm-login__panel > .icon,
-.adm-login__panel > h1,
-.adm-login__panel > p {
-  align-self: center;
-  text-align: center;
-}
-
-.adm-login__label {
-  display: block;
-  margin: 8px 0 3px;
-  color: var(--mt-text-secondary);
-  font-size: 12px;
-}
-
-.adm-login__panel .mt-input {
-  width: 100%;
+/* The shared sign-in screen in a darker red, so admin is never mistaken for webmail. */
+.adm-login {
+  --login-accent: #b91c1c;
+  --login-accent-ink: #fff;
+  --login-accent-text: #f87171;
+  --login-dot: rgba(185, 28, 28, 0.4);
+  --login-soft: rgba(185, 28, 28, 0.16);
+  --login-soft-hover: rgba(185, 28, 28, 0.28);
 }
 
 .adm-login__error {
   min-height: 18px;
-  color: var(--mt-danger);
-  font-size: 12px;
+  color: #fca5a5;
+  font-size: 13px;
   line-height: 18px;
 }
 
-.adm-login__submit {
-  margin-top: 4px;
+.adm-login__error:empty {
+  min-height: 0;
+  margin-top: -12px;
 }
 
 .adm-empty {

@@ -61,24 +61,26 @@
       </footer>
     </div>
 
-    <div class="mt-signedout adm-login" id="adm-login" hidden>
-      <form class="mt-signedout__panel adm-login__panel" id="adm-login-form" novalidate>
-        <span class="icon icon--Lock" aria-hidden="true"></span>
-        <h1>Rmail admin center</h1>
+    <div class="mt-login adm-login" id="adm-login" hidden>
+      <div class="mt-login__brand">Rmail<i>.</i></div>
+      <div class="mt-login__foot">Administrator access only</div>
+      <form class="mt-login__box" id="adm-login-form" novalidate>
+        <div class="mt-login__word">Rmail<i>.</i></div>
+        <h1>Admin center</h1>
         <p>Sign in with an administrator account.</p>
-        <div id="adm-login-account">
-          <label class="adm-login__label" for="adm-login-username">Admin user</label>
-          <input class="mt-input" id="adm-login-username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" />
-          <label class="adm-login__label" for="adm-login-password">Password</label>
-          <input class="mt-input" id="adm-login-password" type="password" autocomplete="current-password" />
+        <div class="mt-login__fields" id="adm-login-account">
+          <label class="mt-visually-hidden" for="adm-login-username">Admin user</label>
+          <input class="mt-input" id="adm-login-username" type="text" placeholder="Admin user" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" />
+          <label class="mt-visually-hidden" for="adm-login-password">Password</label>
+          <input class="mt-input" id="adm-login-password" type="password" placeholder="Password" autocomplete="current-password" />
         </div>
-        <div id="adm-login-code-box" hidden>
-          <label class="adm-login__label" for="adm-login-code">Authenticator code</label>
-          <input class="mt-input" id="adm-login-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" />
+        <div class="mt-login__fields" id="adm-login-code-box" hidden>
+          <label class="mt-visually-hidden" for="adm-login-code">Authenticator code</label>
+          <input class="mt-input" id="adm-login-code" type="text" placeholder="Authenticator code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" />
         </div>
         <div class="adm-login__error" id="adm-login-error" role="alert"></div>
-        <button class="mt-btn mt-btn--primary adm-login__submit" id="adm-login-submit" type="submit">Sign in</button>
-        <button class="mt-btn adm-login__submit" id="adm-login-passkey" type="button">Sign in with a passkey</button>
+        <button class="mt-btn mt-btn--primary" id="adm-login-submit" type="submit">Sign in</button>
+        <button class="mt-btn" id="adm-login-passkey" type="button">Sign in with a passkey</button>
       </form>
     </div>
     <div id="adm-dialog-host"></div>
