@@ -1285,7 +1285,8 @@ ${state.signature}${draft.text}` : draft.text;
       filterError = error.message;
     }
     const panel = node("aside", "web-settings");
-    panel.id = "web-settings";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
     panel.setAttribute("aria-label", "Settings");
     const head = node("header", "web-settings__head");
     head.appendChild(node("h2", "", "Settings"));
@@ -1443,8 +1444,7 @@ ${state.signature}${draft.text}` : draft.text;
 
     if (!data) {
       body.appendChild(node("p", "web-setting__hint", `Automatic replies and filters are not available: ${filterError}`));
-      panel.appendChild(body);
-      document.body.appendChild(panel);
+      mountSettings(panel, body);
       return;
     }
 
@@ -1581,8 +1581,43 @@ ${state.signature}${draft.text}` : draft.text;
     });
     raw.appendChild(saveScript);
     body.appendChild(raw);
-    panel.appendChild(body);
-    document.body.appendChild(panel);
+    mountSettings(panel, body);
+  }
+
+  // Settings opens as a centered window: one topic at a time, picked from the menu on the left.
+  function mountSettings(panel, body) {
+    const nav = node("nav", "web-settings__nav");
+    nav.setAttribute("aria-label", "Settings topics");
+    const sections = [...body.querySelectorAll(":scope > .web-settings__section")];
+    const show = (index) => {
+      sections.forEach((section, i) => {
+        section.hidden = i !== index;
+        nav.children[i].classList.toggle("is-active", i === index);
+        nav.children[i].setAttribute("aria-current", i === index ? "page" : "false");
+      });
+      body.scrollTop = 0;
+    };
+    sections.forEach((section, i) => {
+      const tab = node("button", "web-settings__tab", section.querySelector("h3").textContent);
+      tab.type = "button";
+      tab.addEventListener("click", () => show(i));
+      nav.appendChild(tab);
+    });
+    const main = node("div", "web-settings__main");
+    main.append(nav, body);
+    panel.appendChild(main);
+    const backdrop = node("div", "web-settings-backdrop");
+    backdrop.id = "web-settings";
+    backdrop.appendChild(panel);
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) closeSettings();
+    });
+    backdrop.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeSettings();
+    });
+    document.body.appendChild(backdrop);
+    if (sections.length) show(0);
+    (nav.firstChild || panel.querySelector("button")).focus();
   }
 
   function closeSettings() {

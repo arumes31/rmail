@@ -1,5 +1,55 @@
 /* Rmail web mail surface. */
 
+/* Arctic Blue: blue top bar on cool white; the dark theme keeps the same blue family.
+   Scoped to the webmail so the admin center keeps its own colors. */
+body.web {
+  --mt-accent: #0b6bcb;
+  --mt-accent-dark: #0957a6;
+  --mt-accent-text: #0a63bd;
+  --mt-accent-hover: #0959a8;
+  --mt-accent-pale: #d6e7f8;
+  --mt-accent-wash: #eaf3fc;
+  --mt-on-accent: #ffffff;
+  --mt-topbar: #0b6bcb;
+  --mt-topbar-ink: #ffffff;
+  --mt-text: #17222e;
+  --mt-text-secondary: #57677a;
+  --mt-text-tertiary: #6b7889;
+  --mt-text-disabled: #9fabb8;
+  --mt-border: #d3dde8;
+  --mt-border-light: #e4ebf2;
+  --mt-border-strong: #a9b7c6;
+  --mt-rule: #e6edf4;
+  --mt-bg: #f3f7fb;
+  --mt-surface: #ffffff;
+  --mt-hover: #eef4fa;
+  --mt-selected: #e1edf9;
+}
+
+body.web.is-dark {
+  --mt-accent: #4b9ef0;
+  --mt-accent-dark: #6cb0f5;
+  --mt-accent-text: #6cb0f5;
+  --mt-accent-hover: #1d3a5c;
+  --mt-accent-pale: rgba(75, 158, 240, 0.28);
+  --mt-accent-wash: rgba(75, 158, 240, 0.14);
+  --mt-on-accent: #06121f;
+  --mt-topbar: #0d1b2c;
+  --mt-topbar-ink: #e3ecf6;
+  --mt-text: #e3eaf2;
+  --mt-text-secondary: #a2b2c4;
+  --mt-text-tertiary: #8b9cb0;
+  --mt-text-disabled: #586a80;
+  --mt-border: #263a52;
+  --mt-border-light: #1c2d42;
+  --mt-border-strong: #37506d;
+  --mt-rule: #1c2d42;
+  --mt-bg: #0f1a28;
+  --mt-surface: #142234;
+  --mt-hover: #1a2b40;
+  --mt-selected: #1f3550;
+}
+
 .web {
   background: var(--mt-bg);
   overflow: hidden;
@@ -934,19 +984,77 @@
   display: none;
 }
 
-/* Settings panel */
-.web-settings {
+/* Settings window: centered over the mail, topics on the left, one topic shown at a time. */
+.web-settings-backdrop {
   position: fixed;
-  top: 50px;
-  right: 0;
-  bottom: 0;
+  inset: 0;
   z-index: 80;
   display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.web-settings {
+  display: flex;
   flex-direction: column;
-  width: min(420px, 100%);
-  border-left: 1px solid var(--mt-border);
+  width: min(860px, 100%);
+  height: min(640px, 100%);
+  overflow: hidden;
+  border: 1px solid var(--mt-border);
+  border-radius: 6px;
   background: var(--mt-surface);
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+}
+
+.web-settings__head {
+  justify-content: space-between;
+}
+
+.web-settings__main {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.web-settings__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 0 0 200px;
+  padding: 10px 8px;
+  overflow: auto;
+  border-right: 1px solid var(--mt-rule);
+  background: var(--mt-bg);
+}
+
+.web-settings__tab {
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mt-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.web-settings__tab:hover {
+  background: var(--mt-hover);
+}
+
+.web-settings__tab.is-active {
+  background: var(--mt-selected);
+  color: var(--mt-accent-text);
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--mt-accent);
+}
+
+.web-settings__tab:focus-visible {
+  outline: 2px solid var(--mt-accent);
+  outline-offset: -2px;
 }
 
 .web-settings__head {
@@ -987,6 +1095,7 @@
 
 .web-settings__body {
   flex: 1 1 auto;
+  min-width: 0;
   padding: 6px 20px 30px;
   overflow: auto;
 }
@@ -1419,8 +1528,34 @@
     width: 100%;
   }
 
+  .web-settings-backdrop {
+    padding: 0;
+  }
+
   .web-settings {
     width: 100%;
+    height: 100%;
+    border-radius: 0;
+  }
+
+  .web-settings__main {
+    flex-direction: column;
+  }
+
+  .web-settings__nav {
+    flex: 0 0 auto;
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--mt-rule);
+  }
+
+  .web-settings__tab {
+    white-space: nowrap;
+  }
+
+  .web-settings__tab.is-active {
+    box-shadow: inset 0 -3px 0 var(--mt-accent);
   }
 }
 
