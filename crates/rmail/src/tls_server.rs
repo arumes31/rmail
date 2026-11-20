@@ -42,19 +42,22 @@ pub enum TlsSource {
 }
 
 enum SourceError {
-    Rejected,
+    /// The candidate was refused; the text names why (no key material).
+    Rejected(String),
     Fatal,
 }
 
 impl TlsSource {
     fn refresh(&self) -> Result<LoadedTls, SourceError> {
         match self {
-            Self::File(files) => rmail_tls::load(files).map_err(|_| SourceError::Rejected),
+            Self::File(files) => {
+                rmail_tls::load(files).map_err(|error| SourceError::Rejected(error.to_string()))
+            }
             Self::Npm(copier) => copier.refresh().map_err(|error| {
                 if error.is_fatal() {
                     SourceError::Fatal
                 } else {
-                    SourceError::Rejected
+                    SourceError::Rejected(error.to_string())
                 }
             }),
         }
@@ -290,9 +293,9 @@ async fn serve_tls_inner(
                             eprintln!("TLS certificate configuration reloaded");
                         }
                     }
-                    Some(Ok(Err(SourceError::Rejected))) => {
+                    Some(Ok(Err(SourceError::Rejected(reason)))) => {
                         if !reload_rejected {
-                            eprintln!("TLS certificate reload rejected; retaining the previous valid configuration");
+                            eprintln!("TLS certificate reload rejected ({reason}); retaining the previous valid configuration");
                         }
                         reload_rejected = true;
                     }

@@ -10,9 +10,9 @@ use tokio::sync::mpsc;
 use crate::rspamd::{RspamdClient, RspamdConfig};
 
 /// Queued messages; further moves are dropped while the queue is full.
-const QUEUE: usize = 256;
+pub(crate) const QUEUE: usize = 256;
 /// Larger messages are skipped: they say little about spam and cost memory.
-const MAX_LEARN_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_LEARN_BYTES: usize = 2 * 1024 * 1024;
 /// Wait before the one retry of a failed learn.
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 

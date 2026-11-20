@@ -73,6 +73,9 @@ pub struct ImapLimits {
     pub max_search_bytes: usize,
 }
 
+/// Largest literal accepted before login (credentials only).
+const PRE_AUTH_LITERAL_BYTES: usize = 64 * 1024;
+
 impl Default for ImapLimits {
     fn default() -> Self {
         Self {
@@ -2819,7 +2822,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 self.output_paused = self.decoder.has_buffered();
                 break;
             }
-            let limits = self.limits;
+            let mut limits = self.limits;
+            if self.state == SessionState::NotAuthenticated {
+                // Before login only LOGIN/AUTHENTICATE literals make sense:
+                // an anonymous peer gets no message-sized buffer.
+                limits.max_literal_bytes = limits.max_literal_bytes.min(PRE_AUTH_LITERAL_BYTES);
+            }
             let Some(event) = self.decoder.next(&limits) else {
                 break;
             };
@@ -3953,10 +3961,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         // files away, after which they can no longer be read from the source.
         let learn = self.learner.as_ref().and_then(|learner| {
             let spam = crate::spam_learn::learn_class(&selected.name, &destination)?;
+            // Only what the learner would take: at most one queue's worth of
+            // messages small enough to learn, so `MOVE 1:* Junk` never pulls
+            // a whole mailbox into memory.
+            let wanted: HashSet<u32> = uids.iter().copied().collect();
             let bodies: Vec<(u32, Vec<u8>)> = snapshot
                 .messages
                 .iter()
-                .filter(|message| uids.contains(&message.uid))
+                .filter(|message| {
+                    wanted.contains(&message.uid)
+                        && message.size <= crate::spam_learn::MAX_LEARN_BYTES as u64
+                })
+                .take(crate::spam_learn::QUEUE)
                 .filter_map(|message| {
                     let full = self.with_body(&selected.name, message).ok()?;
                     Some((message.uid, full.raw))
@@ -5155,6 +5171,12 @@ mod tests {
                 crate::maildir::MaildirLimits::default(),
             )
             .unwrap();
+        // Too large to learn: moved, but never read into memory for it.
+        let mut big = b"Subject: big\r\n\r\n".to_vec();
+        big.resize(crate::spam_learn::MAX_LEARN_BYTES + 1024, b'x');
+        maildir
+            .deliver(&big, crate::maildir::MaildirLimits::default())
+            .unwrap();
         let mailbox = crate::maildir_mailbox::MaildirMailbox::open(
             &path,
             crate::maildir_mailbox::MaildirMailboxLimits::default(),
@@ -5177,11 +5199,15 @@ mod tests {
                 .map(|unit| String::from_utf8_lossy(&unit).into_owned())
                 .collect()
         };
+        // Before login a message-sized literal is refused.
+        let big = reply(&mut session, "z LOGIN {100000}\r\n");
+        assert!(big.contains("Literal too large"), "{big}");
         assert!(reply(&mut session, "a LOGIN alice secret\r\n").contains("a OK"));
         assert!(reply(&mut session, "b CREATE Junk\r\n").contains("b OK"));
         assert!(reply(&mut session, "c SELECT INBOX\r\n").contains("c OK"));
         let moved = reply(&mut session, "d UID MOVE 1:* Junk\r\n");
         assert!(moved.contains("d OK"), "{moved}");
+        // Both moved; only the small one is offered for learning.
         assert_eq!(learner.queued(), 1);
     }
 

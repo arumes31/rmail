@@ -366,7 +366,12 @@ per-domain rows) in `rmail.smtp_submission_box_limits` and
 `rmail.smtp_submission_domain_limits`. They also get a default inbound rule
 (migration 0048) that quarantines executable, script, disk-image and macro
 Office attachments and files HTML attachments to Junk; edit it in the admin
-center's mail flow rules.
+center's mail flow rules. These rules, the URL block list and the local
+classifier check inbound mail; mail between local mailboxes is scanned by
+ClamAV and rspamd only. Spam training (Junk moves over IMAP, webmail and
+ActiveSync, and quarantine releases) feeds one shared Bayes database, so any
+user's moves train it for everyone; the rspamd Redis data is not part of the
+backups (losing it means retraining).
 
 ### Import from an existing server
 
