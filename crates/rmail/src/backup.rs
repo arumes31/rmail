@@ -10,6 +10,7 @@
 //! This module does not stop services, snapshot PostgreSQL, rotate or roll
 //! back a running instance, and does not run `pg_dump`.
 
+use crate::util::sync_dir;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -575,16 +576,6 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {

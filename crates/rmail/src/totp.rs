@@ -45,10 +45,7 @@ pub fn base32_decode(text: &str) -> Option<Vec<u8>> {
 /// A new random 160-bit secret, base32.
 pub fn generate_secret() -> Option<String> {
     let mut raw = [0u8; 20];
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut raw)
-        .ok()?;
+    crate::util::fill_random(&mut raw)?;
     Some(base32_encode(&raw))
 }
 

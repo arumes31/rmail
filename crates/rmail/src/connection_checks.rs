@@ -16,7 +16,7 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::lmtp::Failure;
 use crate::reputation_store::{KarmaStore, ReputationLimits};
@@ -129,7 +129,11 @@ impl ConnectionChecks {
 
     /// 421 for an IP whose karma has fallen to the defer threshold.
     pub fn connect(&self, ip: IpAddr) -> Option<Failure> {
-        let score = self.karma.lock().ok()?.score(&ip.to_string(), now())?;
+        let score = self
+            .karma
+            .lock()
+            .ok()?
+            .score(&ip.to_string(), crate::util::unix_now())?;
         (score <= self.defer_at())
             .then(|| Failure::new(421, "4.7.0", "Too many errors from your address, try later"))
     }
@@ -146,7 +150,7 @@ impl ConnectionChecks {
     pub fn karma_entries(&self, limit: usize) -> Vec<(String, i64)> {
         self.karma
             .lock()
-            .map(|karma| karma.live_entries(now(), limit))
+            .map(|karma| karma.live_entries(crate::util::unix_now(), limit))
             .unwrap_or_default()
     }
 
@@ -163,7 +167,7 @@ impl ConnectionChecks {
 
     pub fn record(&self, ip: IpAddr, delta: i64) {
         if let Ok(mut karma) = self.karma.lock() {
-            let _ = karma.record(&ip.to_string(), delta, now());
+            let _ = karma.record(&ip.to_string(), delta, crate::util::unix_now());
         }
     }
 
@@ -200,7 +204,7 @@ impl ConnectionChecks {
             .collect();
         let count = entries.len();
         if let Ok(mut karma) = self.karma.lock() {
-            karma.restore(entries, now());
+            karma.restore(entries, crate::util::unix_now());
         }
         Ok(count)
     }
@@ -339,12 +343,6 @@ impl Adapter {
             _ => Err(ResolveFailure::Failed),
         }
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

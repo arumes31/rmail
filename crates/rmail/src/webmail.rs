@@ -1497,32 +1497,7 @@ pub(crate) fn encode_header(value: &str) -> String {
     out.join("\r\n ")
 }
 
-fn random_token() -> String {
-    let mut raw = [0u8; 16];
-    if rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut raw)
-        .is_err()
-    {
-        // Message-IDs and boundaries need uniqueness, not secrecy: never fall
-        // back to sixteen zero bytes shared by every message.
-        use std::hash::{BuildHasher, Hasher};
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u128(now);
-        hasher.write_u64(count);
-        hasher.write_u32(std::process::id());
-        raw[..8].copy_from_slice(&hasher.finish().to_le_bytes());
-        raw[8..].copy_from_slice(&count.to_le_bytes());
-    }
-    raw.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn base64_lines(bytes: &[u8]) -> String {
+pub(crate) fn base64_lines(bytes: &[u8]) -> String {
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let mut out = String::with_capacity(encoded.len() + encoded.len() / 76 * 2 + 2);
@@ -1567,7 +1542,10 @@ fn compose(
         "Date: {}\r\n",
         crate::queue_dsn::rfc5322_date(now)
     ));
-    head.push_str(&format!("Message-ID: <{}@{domain}>\r\n", random_token()));
+    head.push_str(&format!(
+        "Message-ID: <{}@{domain}>\r\n",
+        crate::util::random_hex(16).ok_or("random numbers are unavailable")?
+    ));
     for (name, value) in [
         ("In-Reply-To", &request.in_reply_to),
         ("References", &request.references),
@@ -1587,7 +1565,10 @@ fn compose(
         message.extend_from_slice(text_part.as_bytes());
         return Ok((message, recipients));
     }
-    let boundary = format!("=_rmail_{}", random_token());
+    let boundary = format!(
+        "=_rmail_{}",
+        crate::util::random_hex(16).ok_or("random numbers are unavailable")?
+    );
     message.extend_from_slice(
         format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{text_part}")
             .as_bytes(),
@@ -1678,12 +1659,6 @@ pub(crate) fn file_copy(
     Ok(())
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 async fn send(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
@@ -1719,7 +1694,7 @@ async fn send(
     } else {
         format!("{} <{sender}>", encode_header(prefs.display_name.trim()))
     };
-    let (message, recipients) = match compose(&from, &request, now_secs()) {
+    let (message, recipients) = match compose(&from, &request, crate::util::unix_now()) {
         Ok((message, recipients)) => match autocrypt_header(&sender, &prefs.pgp_public_key) {
             // Only the mailbox's own key: never advertise it for an alias.
             Some(header) if sender == address => {
@@ -1763,7 +1738,7 @@ async fn draft(
     if let Err(response) = add_forwarded(&state, &headers, &mut request).await {
         return response;
     }
-    let (message, _) = match compose(&address, &request, now_secs()) {
+    let (message, _) = match compose(&address, &request, crate::util::unix_now()) {
         Ok(built) => built,
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
@@ -2469,7 +2444,7 @@ async fn answer_invite(
                 "your calendar is full",
             ));
         }
-        let now = now_secs();
+        let now = crate::util::unix_now();
         let (ics_reply, organizer) = crate::itip::reply_for(&ics, &me, &answer.partstat, now)
             .ok_or_else(|| reply(StatusCode::BAD_REQUEST, "cannot answer this invitation"))?;
         let recipients = [organizer];

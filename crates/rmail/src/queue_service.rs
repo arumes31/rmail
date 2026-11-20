@@ -32,7 +32,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
 
@@ -496,7 +496,7 @@ impl QueueService {
             if *stop.borrow() {
                 break;
             }
-            let now = unix_now();
+            let now = crate::util::unix_now();
             match self.run_once(now).await {
                 Ok(summary) => {
                     if let Some(stats) = &self.stats {
@@ -694,13 +694,6 @@ where
         return Err(ServiceConfigError::Invalid(field));
     }
     Ok(parsed)
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// One trace event per outcome group of a delivery attempt.

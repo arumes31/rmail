@@ -105,7 +105,7 @@ impl QuarantineStore {
             sender.filter(|s| !s.is_empty()).unwrap_or("<>"),
             recipients,
             message.to_vec(),
-            now(),
+            crate::util::unix_now(),
             self.policy,
         )
         .map_err(|_| QuarantineError::Invalid)?;
@@ -413,12 +413,6 @@ fn summary(job: &QueueJob) -> HeldMessage {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// Hourly retention sweep until `stop` fires.
 pub async fn expire_loop(
     store: Arc<QuarantineStore>,
@@ -426,7 +420,9 @@ pub async fn expire_loop(
 ) -> Result<(), &'static str> {
     loop {
         let sweep = store.clone();
-        if let Ok(Err(_)) = tokio::task::spawn_blocking(move || sweep.expire(now())).await {
+        if let Ok(Err(_)) =
+            tokio::task::spawn_blocking(move || sweep.expire(crate::util::unix_now())).await
+        {
             eprintln!("quarantine expiry sweep failed");
         }
         tokio::select! {
@@ -850,8 +846,13 @@ mod tests {
         let old = store
             .hold(None, &["a@example.test".into()], message)
             .unwrap();
-        assert_eq!(store.expire(now()).unwrap(), 0);
-        assert_eq!(store.expire(now() + RETENTION_SECS + 1).unwrap(), 1);
+        assert_eq!(store.expire(crate::util::unix_now()).unwrap(), 0);
+        assert_eq!(
+            store
+                .expire(crate::util::unix_now() + RETENTION_SECS + 1)
+                .unwrap(),
+            1
+        );
         assert_eq!(store.get(&old), Err(QuarantineError::NotFound));
     }
 

@@ -1080,7 +1080,7 @@ impl MaildirSink {
         let keep = window.max(Duration::from_secs(86_400));
         sweep_markers(&marker_dir, std::time::SystemTime::now(), keep);
         let counter = marker_dir.join(VACATION_DAY_COUNTER);
-        let day = crate::reputation_store::unix_now() / 86_400;
+        let day = crate::util::unix_now() / 86_400;
         let sent = vacation_replies_on(&counter, day);
         if sent >= MAX_VACATION_REPLIES_PER_DAY
             || std::fs::create_dir_all(&marker_dir).is_err()
@@ -2320,7 +2320,7 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
             .unwrap();
         // Replies so far were counted (bob's), without scanning markers.
         let counter = markers.join(VACATION_DAY_COUNTER);
-        let day = crate::reputation_store::unix_now() / 86_400;
+        let day = crate::util::unix_now() / 86_400;
         assert!(vacation_replies_on(&counter, day) >= 1);
         assert_eq!(vacation_replies_on(&counter, day + 1), 0);
         std::fs::write(&counter, format!("{day} {MAX_VACATION_REPLIES_PER_DAY}")).unwrap();

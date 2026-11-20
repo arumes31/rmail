@@ -33,6 +33,7 @@ use axum::routing::any;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
+use crate::dav::xml_escape;
 use crate::smtp_auth::SmtpAuthenticator;
 
 pub const MAX_ITEM_BYTES: usize = 4 * 1024 * 1024;
@@ -510,14 +511,6 @@ fn invalid_sync_token() -> Response {
     )
 }
 
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 fn dav_response(status: StatusCode, body: String) -> Response {
     let mut response = (status, body).into_response();
     response.headers_mut().insert(
@@ -792,24 +785,7 @@ fn write_shares(
 
 /// Replace `dir/name` atomically (the directory must exist).
 pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !dir.is_dir() {
-        return Err(std::io::ErrorKind::NotFound.into());
-    }
-    // Unique per writer, so two processes never share (and tear) one temp file.
-    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
-    // Synced before the rename, so a crash never leaves an empty item.
-    let written = std::fs::File::create(&temp)
-        .and_then(|mut file| {
-            std::io::Write::write_all(&mut file, bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temp, dir.join(name)));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    written
+    crate::util::write_atomic(&dir.join(name), bytes, 0o600)
 }
 
 /// Adds the missing VTIMEZONE blocks ([`crate::pim::add_missing_vtimezones`])

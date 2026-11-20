@@ -1071,7 +1071,7 @@ impl MxSink {
         };
         known
             .lock()
-            .is_ok_and(|known| known.is_known(sender, crate::reputation_store::unix_now()))
+            .is_ok_and(|known| known.is_known(sender, crate::util::unix_now()))
     }
 
     /// Sender block lists and connection checks for `MAIL FROM`.
@@ -2315,7 +2315,7 @@ mod tests {
         known
             .lock()
             .unwrap()
-            .add("Partner@Example.org", crate::reputation_store::unix_now())
+            .add("Partner@Example.org", crate::util::unix_now())
             .unwrap();
         let mut sink = MxSink::new(
             Arc::new(Directory),

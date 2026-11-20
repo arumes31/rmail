@@ -490,16 +490,10 @@ struct DeviceRecord {
     last_command: String,
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 fn touch_device(dir: &Path, query: &EasQuery, user_agent: &str) {
     let path = dir.join("device.json");
     let mut record: DeviceRecord = read_json(&path).unwrap_or_default();
-    let now = now_secs();
+    let now = crate::util::unix_now();
     if record.first_seen == 0 {
         record.first_seen = now;
     }
@@ -537,7 +531,7 @@ fn device_admitted(device_dir: &Path) -> bool {
 /// wipe-pending ones stay so the block cannot be shed by idling. True if any
 /// was removed.
 fn prune_stale_devices(user: &Path) -> bool {
-    let cutoff = now_secs().saturating_sub(STALE_DEVICE_SECS);
+    let cutoff = crate::util::unix_now().saturating_sub(STALE_DEVICE_SECS);
     let mut pruned = false;
     for entry in std::fs::read_dir(user).into_iter().flatten().flatten() {
         let dir = entry.path();
@@ -863,7 +857,7 @@ impl Session {
         };
         let since = state
             .filter_days
-            .map(|days| now_secs().saturating_sub(days * 86_400));
+            .map(|days| crate::util::unix_now().saturating_sub(days * 86_400));
         let visible: Vec<&Message> = snapshot
             .messages
             .iter()
@@ -1259,7 +1253,7 @@ impl Session {
                 };
                 let since = state
                     .filter_days
-                    .map(|days| now_secs().saturating_sub(days * 86_400));
+                    .map(|days| crate::util::unix_now().saturating_sub(days * 86_400));
                 let present: BTreeMap<u32, bool> = snapshot
                     .messages
                     .iter()
@@ -1608,24 +1602,15 @@ fn internal_date_secs(value: &str) -> u64 {
         let digits = zone.trim_start_matches(['+', '-']);
         let offset = digits.get(..2)?.parse::<i64>().ok()? * 3600
             + digits.get(2..4)?.parse::<i64>().ok()? * 60;
-        let days = days_from_civil(year, month, day);
+        let days = crate::util::days_from_civil(year, month, day);
         let secs = days * 86_400 + h * 3600 + m * 60 + s - sign * offset;
         u64::try_from(secs).ok()
     };
     parse().unwrap_or(0)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 fn iso_time(secs: u64) -> String {
-    let (y, m, d) = crate::queue_dsn::civil_from_days((secs / 86_400) as i64);
+    let (y, m, d) = crate::util::civil_from_days((secs / 86_400) as i64);
     let s = secs % 86_400;
     format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z",
@@ -3152,7 +3137,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let user = root.path().join("ann@example.test");
         let old = DeviceRecord {
-            last_seen: now_secs() - STALE_DEVICE_SECS - 10,
+            last_seen: crate::util::unix_now() - STALE_DEVICE_SECS - 10,
             ..Default::default()
         };
         for n in 0..MAX_DEVICES {

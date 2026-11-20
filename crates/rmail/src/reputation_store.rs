@@ -18,12 +18,6 @@ use std::fmt;
 pub const MAX_ENTRIES_CEILING: usize = 100_000;
 pub const MAX_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 
-/// Seconds since the Unix epoch, the clock these stores are fed with.
-pub fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
 pub const MAX_KEY_BYTES: usize = 320;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,7 +322,7 @@ pub fn load_known_senders(
     known
         .lock()
         .map_err(|_| std::io::Error::other("known senders lock poisoned"))?
-        .restore(&text, unix_now())
+        .restore(&text, crate::util::unix_now())
         .map_err(std::io::Error::other)
 }
 
@@ -618,7 +612,7 @@ mod tests {
     fn known_senders_survive_a_save_and_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("known_senders.state");
-        let now = unix_now();
+        let now = crate::util::unix_now();
         let known = std::sync::Mutex::new(KnownSenders::new(16, 3600).unwrap());
         known.lock().unwrap().add("Bob@Example.org", now).unwrap();
         known.lock().unwrap().add("carol@example.net", now).unwrap();
@@ -641,7 +635,7 @@ mod tests {
     fn a_damaged_known_senders_file_loads_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("known_senders.state");
-        let now = unix_now();
+        let now = crate::util::unix_now();
         std::fs::write(
             &path,
             format!(

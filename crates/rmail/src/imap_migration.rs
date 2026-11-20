@@ -88,12 +88,6 @@ pub struct MigrationState {
     allow_private: bool,
 }
 
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 impl MigrationState {
     /// Jobs live in `<dir>/jobs.json`; a job left `running` by a restart is queued again.
     pub fn open(
@@ -196,7 +190,7 @@ impl MigrationState {
                     j.state = if result.is_ok() { "done" } else { "failed" }.into();
                     j.error = result.err();
                     j.password = None;
-                    j.finished_at = Some(now());
+                    j.finished_at = Some(crate::util::unix_now());
                 });
                 continue;
             }
@@ -830,7 +824,7 @@ async fn create(
         copied: 0,
         folders: 0,
         error: None,
-        created_at: now(),
+        created_at: crate::util::unix_now(),
         finished_at: None,
         progress: BTreeMap::new(),
     };

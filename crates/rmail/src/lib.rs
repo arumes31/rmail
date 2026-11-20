@@ -132,6 +132,7 @@ pub mod uribl;
 pub mod url_policy;
 pub mod user_mailbox;
 pub mod user_quarantine;
+pub mod util;
 pub mod wbxml;
 pub mod web_ui;
 pub mod webmail;
