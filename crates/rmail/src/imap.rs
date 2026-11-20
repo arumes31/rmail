@@ -4714,6 +4714,80 @@ pub(crate) async fn until_login<T>(
     }
 }
 
+/// Accept loop shared by the IMAP, POP3 and ManageSieve listeners: serve until
+/// `stop` fires, refusing blocked addresses, connections over the `permits`
+/// cap and over the per-address limit (answered with `busy_reply` when set).
+/// `session` builds the task for one accepted connection.
+pub(crate) async fn serve_sessions<F, Fut>(
+    listener: tokio::net::TcpListener,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    auditor: Option<&crate::login_audit::LoginAuditor>,
+    protocol: &'static str,
+    busy_reply: Option<&'static [u8]>,
+    mut session: F,
+) where
+    F: FnMut(tokio::net::TcpStream, std::net::SocketAddr, LoginSlot) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut sessions = tokio::task::JoinSet::new();
+    let slots = std::sync::Arc::new(ConnectionSlots::default());
+
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            joined = sessions.join_next(), if !sessions.is_empty() => {
+                // A panicked session is contained; the listener keeps serving.
+                // Panic text may carry session data, so only the event is logged.
+                if matches!(joined, Some(Err(_))) {
+                    eprintln!("{protocol} session panicked");
+                }
+            }
+            accepted = listener.accept() => {
+                // accept() also reports per-connection network errors and
+                // EMFILE; one bad client must not stop the listener.
+                let Ok((stream, peer)) = accepted else {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                };
+                // Addresses with too many failed logins are refused for a while.
+                if auditor.is_some_and(|a| a.is_blocked(peer.ip())) {
+                    continue;
+                }
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let Some(slot) = LoginSlot::acquire(&slots, peer.ip()) else {
+                    if let Some(reply) = busy_reply {
+                        let mut stream = stream;
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, reply).await;
+                    }
+                    continue;
+                };
+                let task = session(stream, peer, slot);
+                sessions.spawn(async move {
+                    let _permit = permit;
+                    task.await;
+                });
+            }
+        }
+    }
+
+    sessions.abort_all();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while sessions.join_next().await.is_some() {}
+    })
+    .await;
+}
+
 fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
     static SESSIONS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
@@ -4738,78 +4812,56 @@ pub async fn serve(
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
-    let mut sessions = tokio::task::JoinSet::new();
-    let permits = session_permits();
-    let slots = std::sync::Arc::new(ConnectionSlots::default());
-
-    loop {
-        if *stop.borrow() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
-                }
+    let busy = (!implicit_tls).then_some(&b"* BYE Too many connections from your address\r\n"[..]);
+    serve_sessions(
+        listener,
+        stop,
+        session_permits(),
+        auditor.as_deref(),
+        "imap",
+        busy,
+        |stream, _peer, slot| {
+            let tls = tls.clone();
+            let passdb = passdb.clone();
+            let mail_root = mail_root.clone();
+            let auditor = auditor.clone();
+            let home_lookup = home_lookup.clone();
+            let stats = stats.clone();
+            let registry = registry.clone();
+            let learner = learner.clone();
+            let throttle = throttle.clone();
+            async move {
+                // Clients keep IMAP connections open; inactivity ends them.
+                let now = tokio::time::Instant::now();
+                let deadline = now + std::time::Duration::from_secs(24 * 3600);
+                // The whole pre-login phase (TLS handshake, writes, login) is bounded.
+                let authenticated = slot.authenticated();
+                let session = handle_imap_session(
+                    stream,
+                    implicit_tls,
+                    require_tls,
+                    passdb,
+                    mail_root,
+                    auditor,
+                    home_lookup,
+                    stats,
+                    registry,
+                    tls,
+                    learner,
+                    throttle,
+                    slot,
+                    deadline,
+                );
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    until_login(authenticated, now + LOGIN_TIMEOUT, session),
+                )
+                .await;
             }
-            joined = sessions.join_next(), if !sessions.is_empty() => {
-                // A panicked session is contained; the listener keeps serving.
-                // Panic text may carry session data, so only the event is logged.
-                if matches!(joined, Some(Err(_))) {
-                    eprintln!("imap session panicked");
-                }
-            }
-            accepted = listener.accept() => {
-                // accept() also reports per-connection network errors and
-                // EMFILE; one bad client must not stop the listener.
-                let Ok((stream, peer)) = accepted else {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                };
-                // Addresses with too many failed logins are refused for a while.
-                if auditor.as_ref().is_some_and(|a| a.is_blocked(peer.ip())) {
-                    continue;
-                }
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let Some(slot) = LoginSlot::acquire(&slots, peer.ip()) else {
-                    if !implicit_tls {
-                        let mut stream = stream;
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"* BYE Too many connections from your address\r\n").await;
-                    }
-                    continue;
-                };
-                let tls = tls.clone();
-                let passdb = passdb.clone();
-                let mail_root = mail_root.clone();
-                let auditor = auditor.clone();
-                let home_lookup = home_lookup.clone();
-                let stats = stats.clone();
-                let registry = registry.clone();
-                let learner = learner.clone();
-                let throttle = throttle.clone();
-                sessions.spawn(async move {
-                    let _permit = permit;
-                    // Clients keep IMAP connections open; inactivity ends them.
-                    let now = tokio::time::Instant::now();
-                    let deadline = now + std::time::Duration::from_secs(24 * 3600);
-                    // The whole pre-login phase (TLS handshake, writes, login) is bounded.
-                    let authenticated = slot.authenticated();
-                    let session = handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, learner, throttle, slot, deadline);
-                    let _ = tokio::time::timeout_at(deadline, until_login(authenticated, now + LOGIN_TIMEOUT, session)).await;
-                });
-            }
-        }
-    }
-
-    sessions.abort_all();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while sessions.join_next().await.is_some() {}
-    })
+        },
+    )
     .await;
     Ok(())
 }

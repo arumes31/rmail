@@ -1444,7 +1444,7 @@ fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
 pub async fn serve(
     listener: tokio::net::TcpListener,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
+    stop: tokio::sync::watch::Receiver<bool>,
     require_tls: bool,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     passdb: Option<crate::login_passdb::PassdbAuth>,
@@ -1453,72 +1453,46 @@ pub async fn serve(
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
 ) -> Result<(), &'static str> {
     let _ = tls; // Available for ManageSieve STARTTLS capability
-    let mut sessions = tokio::task::JoinSet::new();
-    let permits = session_permits();
-    let slots = std::sync::Arc::new(crate::imap::ConnectionSlots::default());
-
-    loop {
-        if *stop.borrow() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
-                }
+    // shortcut: logged-in sessions keep their per-IP slot (sessions end after 300 s).
+    let busy = Some(&b"BYE \"Too many connections from your address\"\r\n"[..]);
+    crate::imap::serve_sessions(
+        listener,
+        stop,
+        session_permits(),
+        auditor.as_deref(),
+        "managesieve",
+        busy,
+        |stream, peer, slot| {
+            let tls = tls.clone();
+            let stats = stats.clone();
+            let passdb = passdb.clone();
+            let library = library.clone();
+            let guard = LoginGuard {
+                peer: Some(peer.ip()),
+                auditor: auditor.clone(),
+                throttle: throttle.clone(),
+                secure: Default::default(),
+            };
+            async move {
+                let _slot = slot;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    handle_sieve_session(
+                        stream,
+                        tls,
+                        require_tls,
+                        stats,
+                        passdb,
+                        library,
+                        guard,
+                        deadline,
+                    ),
+                )
+                .await;
             }
-            joined = sessions.join_next(), if !sessions.is_empty() => {
-                // A panicked session is contained; the listener keeps serving.
-                // Panic text may carry session data, so only the event is logged.
-                if matches!(joined, Some(Err(_))) {
-                    eprintln!("managesieve session panicked");
-                }
-            }
-            accepted = listener.accept() => {
-                // accept() also reports per-connection network errors and
-                // EMFILE; one bad client must not stop the listener.
-                let Ok((stream, peer)) = accepted else {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                };
-                // Addresses with too many failed logins are refused for a while.
-                if auditor.as_ref().is_some_and(|a| a.is_blocked(peer.ip())) {
-                    continue;
-                }
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    continue;
-                };
-                // shortcut: logged-in sessions keep their per-IP slot (sessions end after 300 s).
-                let Some(slot) = crate::imap::LoginSlot::acquire(&slots, peer.ip()) else {
-                    let mut stream = stream;
-                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"BYE \"Too many connections from your address\"\r\n").await;
-                    continue;
-                };
-                let tls = tls.clone();
-                let stats = stats.clone();
-                let passdb = passdb.clone();
-                let library = library.clone();
-                let guard = LoginGuard {
-                    peer: Some(peer.ip()),
-                    auditor: auditor.clone(),
-                    throttle: throttle.clone(),
-                    secure: Default::default(),
-                };
-                sessions.spawn(async move {
-                    let _permit = permit;
-                    let _slot = slot;
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-                    let _ = tokio::time::timeout_at(deadline, handle_sieve_session(stream, tls, require_tls, stats, passdb, library, guard, deadline)).await;
-                });
-            }
-        }
-    }
-
-    sessions.abort_all();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while sessions.join_next().await.is_some() {}
-    })
+        },
+    )
     .await;
     Ok(())
 }
