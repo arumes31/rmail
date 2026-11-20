@@ -879,6 +879,31 @@
     if (overflow > 0) menu.style.top = `${Math.max(8, parseFloat(menu.style.top) - overflow)}px`;
   }
 
+  // The account button opens a menu; signing out is one of its entries.
+  function accountMenu(anchor) {
+    const open = el("web-more-menu");
+    closeMenus();
+    if (open && open.dataset.owner === "account") return; // second click closes it
+    const menu = node("div", "mt-flyout mt-flyout--context");
+    menu.id = "web-more-menu";
+    menu.dataset.owner = "account";
+    const name = el("web-me-name").textContent;
+    menu.appendChild(node("div", "mt-flyout__item web-account__who", name));
+    if (state.address && state.address !== name) {
+      menu.appendChild(node("div", "mt-flyout__item web-account__address", state.address));
+    }
+    for (const [label, run] of [["Settings", openSettings], ["Sign out", () => signOut(true)]]) {
+      const item = node("button", "mt-flyout__item", label);
+      item.type = "button";
+      item.addEventListener("click", () => {
+        closeMenus();
+        run();
+      });
+      menu.appendChild(item);
+    }
+    placeMenu(menu, anchor, null, 240);
+  }
+
   function moreMenu(anchor, at) {
     closeMenus();
     const message = state.messages.find((m) => m.uid === state.selected);
@@ -938,12 +963,15 @@
       folderMenu(target);
       return;
     }
+    if (action === "me") {
+      accountMenu(target);
+      return;
+    }
     closeMenus();
     if (action === "compose") openCompose("new");
     else if (action === "reply" || action === "reply-all" || action === "forward") openCompose(action);
     else if (action === "delete") act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.");
     else if (action === "archive") moveTo("Archive", "Archived.");
-    else if (action === "me") signOut(true);
     else if (action === "settings") openSettings();
     else if (action === "new-folder") newFolder();
     else if (action === "clear-search") {

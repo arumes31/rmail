@@ -1573,3 +1573,16 @@
 .web-event__edit {
   flex: 1 1 100%;
 }
+
+/* Account menu header (name and address above Settings / Sign out). */
+.web-account__who {
+  font-weight: 600;
+  cursor: default;
+}
+
+.web-account__address {
+  color: var(--mt-text-secondary);
+  font-size: 12px;
+  cursor: default;
+  border-bottom: 1px solid var(--mt-border-light);
+}
