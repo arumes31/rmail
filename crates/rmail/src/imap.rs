@@ -374,6 +374,13 @@ pub trait Mailbox {
     fn delimiter(&self) -> char {
         '/'
     }
+    /// One message of the current snapshot by UID (body not loaded), or
+    /// `None`; a backend may skip building the whole snapshot.
+    fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
+        Ok(self
+            .snapshot(mailbox)?
+            .and_then(|s| s.messages.into_iter().find(|m| m.uid == uid)))
+    }
 }
 
 #[derive(Debug, Clone)]

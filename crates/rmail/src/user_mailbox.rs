@@ -248,6 +248,13 @@ impl Mailbox for UserMailbox {
         self.active.as_ref()?.change_token(mailbox)
     }
 
+    fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.message_by_uid(mailbox, uid),
+            None => Ok(None),
+        }
+    }
+
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
         match &mut self.active {
             Some(maildir) => maildir.expunge(mailbox, uids),
