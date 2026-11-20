@@ -427,12 +427,15 @@ Mail itself is used in place (same Maildir layout, UIDs from
 mailbox directory.
 
 A Poste.io data copy needs three fixes before rmail starts on it (all in the
-copy, as root; the import does not change them):
+copy, as root; the import does not change them). Delete the symlinks only
+**after** `import-legacy`: it finds each mailbox's active Sieve script through
+them, and without them it imports none.
 
 - `queue/` is Poste.io's spool, owned by another uid. Check that it holds no
   files, then delete it; rmail creates its own queue there.
 - Each mailbox has a `.dovecot.sieve` symlink. rmail uses the imported Sieve
-  store instead, and the file backup refuses symlinks, so delete them:
+  store instead, and the file backup refuses symlinks, so delete them once
+  the import has run:
   `find data -type l -name .dovecot.sieve -delete`.
 - `quarantine/` and `roundcube/` belong to other uids; `chown -R` them to
   `RMAIL_UID:RMAIL_GID`, or the file backup cannot read them.
