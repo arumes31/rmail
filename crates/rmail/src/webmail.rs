@@ -1577,12 +1577,62 @@ struct SendRequest {
     from: Option<String>,
     /// Forwarding: the original message, whose attachments are added.
     forward: Option<MessageRef>,
+    /// Set by `add_forwarded`: the formatted version of a forwarded HTML mail.
+    #[serde(skip)]
+    forwarded_html: Option<ForwardedHtml>,
 }
 
 #[derive(Deserialize)]
 struct MessageRef {
     folder: String,
     uid: u32,
+    /// Whether the original's attachments go along (the compose checkbox).
+    #[serde(default = "default_true")]
+    attachments: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The HTML body of a forward and the inline images it references.
+struct ForwardedHtml {
+    html: String,
+    inline: Vec<crate::mime::Part>,
+}
+
+/// The line the compose window puts above the quoted original.
+const FORWARD_MARKER: &str = "---------- Forwarded message ----------";
+
+/// The original's HTML with the user's text and the forward header placed at
+/// the top of its body (so its own styles still apply). `None` when the user
+/// removed the forward marker, which leaves a plain-text forward.
+fn forward_html(text: &str, original: &str) -> Option<String> {
+    use crate::activesync::escape_html;
+    let at = text.find(FORWARD_MARKER)?;
+    let (mine, rest) = text.split_at(at);
+    let header: Vec<String> = rest
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .map(escape_html)
+        .collect();
+    let mine = escape_html(mine.trim_end()).replace('\n', "<br>\n");
+    let block = format!(
+        "<div style=\"font-family:sans-serif;font-size:14px\">{mine}</div><br>\
+<div style=\"font-family:sans-serif;font-size:13px;color:#555;border-top:1px solid #ccc;\
+padding-top:8px;margin-bottom:16px\">{FORWARD_MARKER}<br>{}</div>",
+        header.join("<br>")
+    );
+    // ASCII lowercasing keeps byte offsets, so positions map back to `original`.
+    let lower = original.to_ascii_lowercase();
+    let body_end = lower
+        .find("<body")
+        .and_then(|start| lower[start..].find('>').map(|end| start + end + 1));
+    Some(match body_end {
+        Some(at) => format!("{}{block}{}", &original[..at], &original[at..]),
+        None => format!("{block}{original}"),
+    })
 }
 
 /// Add the attachments of the message being forwarded to `request`.
@@ -1596,25 +1646,99 @@ async fn add_forwarded(
         return Ok(());
     };
     let mailbox = state.open(headers)?;
-    let uploads = tokio::task::spawn_blocking(move || {
+    let (uploads, html, inline) = tokio::task::spawn_blocking(move || {
         let message = load(&mailbox, &source.folder, source.uid)?;
-        Ok::<_, Response>(
-            crate::mime::parts(&message.raw)
-                .into_iter()
-                .enumerate()
-                .filter(|(_, p)| listed_attachment(p))
-                .map(|(index, p)| Upload {
-                    name: p.filename.unwrap_or_else(|| format!("attachment-{index}")),
-                    content_type: Some(p.media_type),
-                    data: base64::engine::general_purpose::STANDARD.encode(&p.body),
-                })
-                .collect::<Vec<_>>(),
-        )
+        let mut uploads = Vec::new();
+        let mut html = None;
+        let mut inline = Vec::new();
+        let mut inline_bytes = 0usize;
+        for (index, part) in crate::mime::parts(&message.raw).into_iter().enumerate() {
+            if listed_attachment(&part) {
+                if source.attachments {
+                    uploads.push(Upload {
+                        name: part
+                            .filename
+                            .unwrap_or_else(|| format!("attachment-{index}")),
+                        content_type: Some(part.media_type),
+                        data: base64::engine::general_purpose::STANDARD.encode(&part.body),
+                    });
+                }
+            } else if part.content_id.is_some() && part.media_type.starts_with("image/") {
+                inline_bytes = inline_bytes.saturating_add(part.body.len());
+                if inline_bytes <= MAX_INLINE_IMAGE_BYTES {
+                    inline.push(part);
+                }
+            } else if html.is_none() && !part.attachment && part.media_type == "text/html" {
+                html = Some(part.text().chars().take(MAX_BODY_CHARS).collect::<String>());
+            }
+        }
+        Ok::<_, Response>((uploads, html, inline))
     })
     .await
     .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"))??;
     request.attachments.extend(uploads);
+    request.forwarded_html = html
+        .and_then(|original| forward_html(&request.text, &original))
+        .map(|html| ForwardedHtml {
+            // Only the images the HTML still refers to.
+            inline: inline
+                .into_iter()
+                .filter(|p| {
+                    p.content_id
+                        .as_deref()
+                        .is_some_and(|id| html.contains(&format!("cid:{id}")))
+                })
+                .collect(),
+            html,
+        });
     Ok(())
+}
+
+/// `multipart/alternative` of the plain text and the forwarded HTML (with its
+/// inline images in `multipart/related`).
+fn alternative_body(text_part: &str, forwarded: &ForwardedHtml) -> Result<String, &'static str> {
+    let boundary = || {
+        crate::util::random_hex(16)
+            .map(|hex| format!("=_rmail_{hex}"))
+            .ok_or("random numbers are unavailable")
+    };
+    let mut html_part = format!(
+        "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+        base64_lines(forwarded.html.as_bytes())
+    );
+    if !forwarded.inline.is_empty() {
+        let related = boundary()?;
+        let mut out = format!(
+            "Content-Type: multipart/related; boundary=\"{related}\"\r\n\r\n--{related}\r\n{html_part}"
+        );
+        for part in &forwarded.inline {
+            let id: String = clean_header(part.content_id.as_deref().unwrap_or_default())
+                .chars()
+                .filter(|c| !matches!(c, '<' | '>' | '"'))
+                .collect();
+            let media_type = if part
+                .media_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/.+-".contains(&b))
+            {
+                part.media_type.as_str()
+            } else {
+                "application/octet-stream"
+            };
+            out.push_str(&format!(
+                "\r\n--{related}\r\nContent-Type: {media_type}\r\nContent-ID: <{id}>\r\n\
+Content-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                base64_lines(&part.body)
+            ));
+        }
+        out.push_str(&format!("\r\n--{related}--\r\n"));
+        html_part = out;
+    }
+    let alternative = boundary()?;
+    Ok(format!(
+        "Content-Type: multipart/alternative; boundary=\"{alternative}\"\r\n\r\n\
+--{alternative}\r\n{text_part}\r\n--{alternative}\r\n{html_part}\r\n--{alternative}--\r\n"
+    ))
 }
 
 const MAX_RECIPIENTS: usize = 100;
@@ -1733,6 +1857,10 @@ fn compose(
         "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
         base64_lines(text.as_bytes())
     );
+    let text_part = match &request.forwarded_html {
+        Some(forwarded) => alternative_body(&text_part, forwarded)?,
+        None => text_part,
+    };
     let mut message = head.into_bytes();
     if request.attachments.is_empty() {
         message.extend_from_slice(text_part.as_bytes());
@@ -3257,6 +3385,57 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
 
         let bad: SendRequest = serde_json::from_str(r#"{"to":["not an address"]}"#).unwrap();
         assert!(compose("alice@example.test", &bad, 0).is_err());
+    }
+
+    #[test]
+    fn forwarding_html_mail_keeps_the_formatted_version_and_inline_images() {
+        let original = "<html><head><style>p{color:red}</style></head><body class=\"x\"><p>Sale <img src=\"cid:logo1\"></p></body></html>";
+        let text = "FYI <b>see</b>\n\n---------- Forwarded message ----------\nFrom: Shop <shop@example.org>\nSubject: Sale\n\nSale";
+        let html = forward_html(text, original).unwrap();
+        // The user's text and the forward header sit at the top of the original body.
+        let body_at = html.find("<body class=\"x\">").unwrap();
+        let mine_at = html.find("FYI &lt;b&gt;see&lt;/b&gt;").unwrap();
+        assert!(body_at < mine_at && mine_at < html.find("<p>Sale").unwrap());
+        assert!(html.contains("From: Shop &lt;shop@example.org&gt;<br>Subject: Sale</div>"));
+        assert!(html.contains("<style>p{color:red}</style>"));
+        assert!(forward_html("marker removed", original).is_none());
+
+        let mut request: SendRequest = serde_json::from_str(
+            &json!({"to": ["bob@example.org"], "subject": "Fw: Sale", "text": text}).to_string(),
+        )
+        .unwrap();
+        request.forwarded_html = Some(ForwardedHtml {
+            html,
+            inline: vec![crate::mime::Part {
+                media_type: "image/png".into(),
+                charset: None,
+                filename: None,
+                attachment: false,
+                content_id: Some("logo1".into()),
+                body: b"PNG".to_vec(),
+            }],
+        });
+        let (message, _) = compose("alice@example.test", &request, 0).unwrap();
+        let raw = String::from_utf8(message).unwrap();
+        assert!(raw.contains("Content-Type: multipart/alternative;"));
+        assert!(raw.contains("Content-Type: multipart/related;"));
+        assert!(raw.contains("Content-ID: <logo1>"));
+        let parts = crate::mime::parts(raw.as_bytes());
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.media_type == "text/plain" && p.text().contains("Forwarded message"))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.media_type == "text/html" && p.text().contains("cid:logo1"))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.content_id.as_deref() == Some("logo1") && p.body == b"PNG")
+        );
     }
 
     #[test]

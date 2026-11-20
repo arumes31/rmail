@@ -1574,7 +1574,7 @@ fn application_data(message: &Message, state: &CollectionState, folder: &str) ->
     data
 }
 
-fn escape_html(text: &str) -> String {
+pub(crate) fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

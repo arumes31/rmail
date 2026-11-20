@@ -1138,7 +1138,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const draft = { to: "", cc: "", subject: "", text: "", inReplyTo: "", references: "", forward: null };
     if (current && mode !== "new") {
       if (mode === "forward") {
-        if (current.attachments.length) draft.forward = { folder: current.folder, uid: current.uid, attachments: current.attachments };
+        draft.forward = { folder: current.folder, uid: current.uid, attachments: current.attachments };
         draft.subject = prefixed("Fw:", current.subject);
         draft.text = `\n\n---------- Forwarded message ----------\nFrom: ${current.from}\nDate: ${current.date}\nSubject: ${current.subject}\nTo: ${current.to}\n\n${current.text || ""}`;
       } else {
@@ -1238,7 +1238,7 @@ ${state.signature}${draft.text}` : draft.text;
     const keepOriginal = node("input");
     keepOriginal.type = "checkbox";
     keepOriginal.checked = true;
-    if (draft.forward) {
+    if (draft.forward && draft.forward.attachments.length) {
       const original = node("div", "web-attachments");
       const label = node("label", "web-setting");
       label.append(keepOriginal, node("span", "web-setting__label", " Include the original attachments:"));
@@ -1305,7 +1305,8 @@ ${state.signature}${draft.text}` : draft.text;
         in_reply_to: draft.inReplyTo || null,
         references: draft.references || null,
         attachments,
-        forward: draft.forward && keepOriginal.checked ? { folder: draft.forward.folder, uid: draft.forward.uid } : null,
+        // The original goes along for its formatted (HTML) version; its attachments only when ticked.
+        forward: draft.forward ? { folder: draft.forward.folder, uid: draft.forward.uid, attachments: keepOriginal.checked } : null,
       };
     }
 
