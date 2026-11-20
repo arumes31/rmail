@@ -414,6 +414,8 @@ pub struct MailRules {
     runtime: tokio::runtime::Handle,
     /// (refresh due at, rules; `None` until the first successful load).
     cache: Mutex<(Option<Instant>, Option<Rules>)>,
+    /// Held by the one thread reloading; the others use the stale rules.
+    loader: Mutex<()>,
 }
 
 type Rules = Arc<Vec<Rule>>;
@@ -425,6 +427,7 @@ impl MailRules {
             pool,
             runtime: tokio::runtime::Handle::current(),
             cache: Mutex::new((None, None)),
+            loader: Mutex::new(()),
         })
     }
 
@@ -448,10 +451,28 @@ impl MailRules {
     }
 
     fn all(&self) -> Option<Rules> {
-        if let Ok(cache) = self.cache.lock()
-            && cache.0.is_some_and(|due| Instant::now() < due)
-        {
-            return cache.1.clone();
+        let fresh = || {
+            let cache = self.cache.lock().ok()?;
+            cache
+                .0
+                .is_some_and(|due| Instant::now() < due)
+                .then(|| cache.1.clone())
+        };
+        if let Some(rules) = fresh() {
+            return rules;
+        }
+        // Single flight: while one thread loads, the others answer from the
+        // stale cache (or `None`) instead of piling up on the database.
+        let _loading = match self.loader.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return self.cache.lock().ok().and_then(|cache| cache.1.clone());
+            }
+        };
+        // Another thread may have finished a load meanwhile.
+        if let Some(rules) = fresh() {
+            return rules;
         }
         let loaded = self.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), load(&self.pool)).await
@@ -464,7 +485,15 @@ impl MailRules {
             Ok(Ok(rules)) => *cache = (Some(Instant::now() + CACHE_TTL), Some(Arc::new(rules))),
             // Keep the last good rules and retry later, so a database outage
             // does not stall every message for the load timeout.
-            _ => cache.0 = Some(Instant::now() + ERROR_BACKOFF),
+            // Single flight: one log line per failed load cycle.
+            Ok(Err(error)) => {
+                eprintln!("mail rules: load failed: {error}");
+                cache.0 = Some(Instant::now() + ERROR_BACKOFF);
+            }
+            Err(_) => {
+                eprintln!("mail rules: load timed out");
+                cache.0 = Some(Instant::now() + ERROR_BACKOFF);
+            }
         }
         cache.1.clone()
     }
@@ -817,6 +846,16 @@ Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
         };
         assert_eq!(attached("Invoice.EXE"), (true, false));
         assert_eq!(attached("report.docm"), (true, false));
+        for name in [
+            "a.xlsb",
+            "run.PS1",
+            "x.dll",
+            "note.one",
+            "disk.vhdx",
+            "app.msix",
+        ] {
+            assert_eq!(attached(name), (true, false), "{name}");
+        }
         assert_eq!(attached("page.html"), (false, true));
         assert_eq!(attached("report.pdf"), (false, false));
     }
@@ -842,5 +881,19 @@ Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
         assert!(started.elapsed() < Duration::from_millis(100));
         let due = rules.cache.lock().unwrap().0.unwrap();
         assert!(due <= Instant::now() + ERROR_BACKOFF);
+
+        // While another thread loads, a due refresh answers from the stale
+        // rules without loading (the cache stays untouched).
+        let stale = Instant::now() - Duration::from_secs(1);
+        *rules.cache.lock().unwrap() = (
+            Some(stale),
+            Some(Arc::new(vec![rule(
+                r#"{"name":"r","conditions":[{"type":"size_over","bytes":1}],"actions":[{"type":"junk"}]}"#,
+            )])),
+        );
+        let held = rules.loader.lock().unwrap();
+        assert_eq!(rules.for_direction(true).map(|r| r.len()), Some(1));
+        assert_eq!(rules.cache.lock().unwrap().0, Some(stale));
+        drop(held);
     }
 }

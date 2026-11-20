@@ -131,6 +131,12 @@ impl LimitNotices {
         if admin.as_deref().is_some_and(invalid) {
             return Err("LIMIT_NOTICE_ADMIN must be one mail address or off");
         }
+        // `off` is a choice; an unset address silently drops the admin copy.
+        if admin.is_none() && lookup("LIMIT_NOTICE_ADMIN").is_none() {
+            eprintln!(
+                "rmail: warning: no admin address for limit notices; set LIMIT_NOTICE_ADMIN (or OUTBOUND_POSTMASTER), or LIMIT_NOTICE_ADMIN=off"
+            );
+        }
         Ok(Self {
             hostname: hostname.to_owned(),
             admin,
@@ -147,19 +153,56 @@ fn limit_notice_message(
     resets: &str,
     now: u64,
 ) -> Vec<u8> {
+    notice_message(
+        hostname,
+        recipient,
+        &format!("Sending limit reached for {user}"),
+        &format!(
+            "The mailbox {user} reached {limit}.\r\n\
+             Messages from it are refused until the limit resets at {resets}.\r\n\
+             If an administrator blocked sending for it, the block stays until it is lifted.\r\n\
+             \r\n\
+             This notice is sent once per limit and day.\r\n"
+        ),
+        now,
+    )
+}
+
+fn notice_message(hostname: &str, recipient: &str, subject: &str, body: &str, now: u64) -> Vec<u8> {
     format!(
         "From: Mail system <postmaster@{hostname}>\r\nTo: <{recipient}>\r\n\
-         Subject: Sending limit reached for {user}\r\nDate: {}\r\n\
+         Subject: {subject}\r\nDate: {}\r\n\
          Auto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n\
-         Content-Type: text/plain; charset=utf-8\r\n\r\n\
-         The mailbox {user} reached {limit}.\r\n\
-         Messages from it are refused until the limit resets at {resets}.\r\n\
-         If an administrator blocked sending for it, the block stays until it is lifted.\r\n\
-         \r\n\
-         This notice is sent once per limit and day.\r\n",
+         Content-Type: text/plain; charset=utf-8\r\n\r\n{body}",
         crate::queue_dsn::rfc5322_date(now)
     )
     .into_bytes()
+}
+
+/// Outbound scan refusals per account and UTC day.
+// shortcut: process memory; a restart or a second instance may send one more notice that day.
+static SCAN_REFUSALS: std::sync::Mutex<std::collections::BTreeMap<String, (u64, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// This many refusals in a day queue one admin notice.
+const SCAN_REFUSAL_NOTICE_AT: u32 = 5;
+
+/// Count one refusal for `user` on `day`; `true` exactly once per day, when
+/// the count reaches [`SCAN_REFUSAL_NOTICE_AT`].
+fn count_scan_refusal(
+    counts: &std::sync::Mutex<std::collections::BTreeMap<String, (u64, u32)>>,
+    user: &str,
+    day: u64,
+) -> bool {
+    let mut counts = counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    counts.retain(|_, (counted, _)| *counted == day);
+    let count = &mut counts
+        .entry(user.to_ascii_lowercase())
+        .or_insert((day, 0))
+        .1;
+    *count += 1;
+    *count == SCAN_REFUSAL_NOTICE_AT
 }
 
 /// `(recipient, once-per-day claim scope)` of each limit notice `flags` ask
@@ -662,6 +705,48 @@ impl SubmitSink {
         }
     }
 
+    /// Tell the limit-notice admin, once per mailbox and day, when the
+    /// outbound scan keeps refusing an account's mail (likely compromised).
+    /// Best effort: never changes the reply.
+    fn scan_refusal_notice(&self) {
+        let (Some(account), Some(notices)) =
+            (self.account.as_ref(), self.services.notices.as_ref())
+        else {
+            return;
+        };
+        let Some(admin) = notices.admin.as_deref() else {
+            return;
+        };
+        let now = crate::reputation_store::unix_now();
+        if !count_scan_refusal(&SCAN_REFUSALS, &account.address, now / 86_400) {
+            return;
+        }
+        let user = &account.address;
+        let message = notice_message(
+            &notices.hostname,
+            admin,
+            &format!("Outbound mail refused repeatedly for {user}"),
+            &format!(
+                "The outbound scan refused {SCAN_REFUSAL_NOTICE_AT} messages from the mailbox {user} today as spam or malware.\r\n\
+                 The account may be compromised; check it and change its password if needed.\r\n\
+                 \r\n\
+                 This notice is sent once per mailbox and day.\r\n"
+            ),
+            now,
+        );
+        // Null sender: a notice never bounces back into a loop.
+        if self
+            .services
+            .queue
+            .publish(None, &[admin.to_owned()], &message)
+            .is_err()
+        {
+            eprintln!("submission scan notice to {admin} could not be queued");
+            return;
+        }
+        self.services.wake.notify_one();
+    }
+
     /// Charge the day counters once the message is durably queued; the mail
     /// is already accepted, so a failed charge is logged, not refused.
     fn charge(&self, recipients: &[String]) {
@@ -855,9 +940,13 @@ impl SubmitSink {
                 self.peer,
             ));
             let spam = matches!(&verdict, crate::mx::OutboundVerdict::Refused(f) if f.code == 550);
+            let refused = matches!(&verdict, crate::mx::OutboundVerdict::Refused(_));
             match scan_outcome(verdict, scan.fail_open) {
                 Ok(note) => self.scan_note = note,
                 Err(failure) => {
+                    if refused {
+                        self.scan_refusal_notice();
+                    }
                     if let Some(stats) = &self.services.stats {
                         stats.add(crate::stats::Counter::SmtpRejected, 1);
                         if spam {
@@ -878,8 +967,15 @@ impl SubmitSink {
         let ruled;
         let mut message = message;
         if let Some(rules) = &self.services.rules {
+            // Never loaded (database down since start): defer like inbound.
+            let Some(rules) = rules.for_direction(false) else {
+                return DeliveryResult::Failed(Failure::temporary(
+                    "4.3.0",
+                    "Mail rules unavailable",
+                ));
+            };
             let outcome = crate::mail_rules::evaluate(
-                &rules.for_direction(false).unwrap_or_default(),
+                &rules,
                 &crate::mail_rules::MessageFacts {
                     sender: self.sender.as_deref(),
                     recipients,
@@ -1491,6 +1587,19 @@ mod tests {
         assert!(text.contains("\r\nAuto-Submitted: auto-generated\r\n"));
         assert!(text.contains("reached its daily sending limit."));
         assert!(text.contains("resets at 2026-11-18 00:00 Europe/Vienna."));
+    }
+
+    #[test]
+    fn scan_refusals_notify_once_per_mailbox_and_day() {
+        let counts = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let fired = |user: &str, day| super::count_scan_refusal(&counts, user, day);
+        let first: Vec<bool> = (0..7).map(|_| fired("Al@ex.test", 1)).collect();
+        assert_eq!(first, [false, false, false, false, true, false, false]);
+        assert!(!fired("bo@ex.test", 1));
+        // A new day starts the count again and drops yesterday's entries.
+        assert!(!(0..4).any(|_| fired("al@ex.test", 2)));
+        assert!(fired("al@ex.test", 2));
+        assert_eq!(counts.lock().unwrap().len(), 1);
     }
 
     #[test]

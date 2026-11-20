@@ -8,7 +8,7 @@ INSERT INTO rmail.mail_rules (name, priority, applies_to, conditions, actions)
 SELECT v.name, v.priority, 'inbound', v.conditions::jsonb, v.actions::jsonb
 FROM (VALUES
     ('Quarantine risky attachments', 10,
-     '[{"type":"attachment_extension","extensions":["exe","scr","com","pif","bat","cmd","js","jse","vbs","vbe","wsf","hta","lnk","iso","img","jar","msi","docm","xlsm","pptm"]}]',
+     '[{"type":"attachment_extension","extensions":["exe","scr","com","pif","bat","cmd","js","jse","vbs","vbe","wsf","hta","lnk","iso","img","jar","msi","docm","xlsm","pptm","xlsb","dotm","xltm","xlam","ppam","ppsm","sldm","ps1","dll","chm","cpl","reg","jnlp","msc","wsh","vhd","vhdx","one","xll","appx","msix"]}]',
      '[{"type":"quarantine"}]'),
     ('HTML attachments to Junk', 20,
      '[{"type":"attachment_extension","extensions":["html","htm"]}]',

@@ -510,6 +510,8 @@ async fn serve() -> Result<(), String> {
             }
             None => None,
         };
+        // Releasing a held message trains it as ham.
+        quarantine_store.set_learner(spam_learner.clone());
         // Quarantine digests to local mailboxes (QUARANTINE_DIGEST_HOURS).
         if let Some(interval) =
             rmail::user_quarantine::digest_interval(|key| std::env::var(key).ok())?

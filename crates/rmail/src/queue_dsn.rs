@@ -219,6 +219,11 @@ fn reports(
     let Some(return_to) = dsn.return_to(&job.sender) else {
         return Ok(Vec::new());
     };
+    // A "still retrying" note is only worth it for our own users; a forged
+    // foreign sender would get backscatter for mail it never sent.
+    if action == BounceAction::Delayed && !dsn.hosted(&return_to) {
+        return Ok(Vec::new());
+    }
     let headers = if dsn.hosted(&return_to) {
         original_headers(job, dsn.max_original_headers)
     } else {
@@ -722,6 +727,15 @@ mod tests {
         let listing = spool.list(10).unwrap();
         assert!(listing.jobs[0].1.id.starts_with("delay-job-1-"));
         assert_eq!(listing.jobs[0].1.sender, "<>");
+
+        // Hosted return addresses only; final DSNs still go to foreign senders.
+        let local =
+            dsn().with_local_domains(Some(std::sync::Arc::new(|d: &str| d == "example.org")));
+        assert_eq!(build_delay_dsns(&job, 0, &local).unwrap().len(), 1);
+        job.sender = "someone@elsewhere.example".into();
+        assert!(build_delay_dsns(&job, 0, &local).unwrap().is_empty());
+        job.recipients[1].outcome = RecipientOutcome::Failed;
+        assert!(!build_dsns(&job, 0, policy(), &local).unwrap().is_empty());
 
         job.sender = "<>".into();
         assert!(build_delay_dsns(&job, 0, &dsn()).unwrap().is_empty());
