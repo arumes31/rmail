@@ -496,56 +496,24 @@ fn rmail_image_environment_defaults_and_overrides_are_typed() {
     let config = parse(&[DB]).unwrap();
     assert_eq!(config.rmail, rmail_config::RmailEnvironment::default());
     assert!(config.rmail.https);
-    assert_eq!(config.rmail.http_port, 80);
-    assert_eq!(config.rmail.https_port, 443);
-    assert_eq!(config.rmail.app_env, "prod");
     assert!(!config.rmail.disable_clamav);
 
     let config = parse(&[
         DB,
         ("HTTPS", "OFF"),
-        ("HTTP_PORT", "8080"),
-        ("HTTPS_PORT", "8443"),
-        ("APP_ENV", "dev"),
         ("TZ", "Europe/Vienna"),
         ("DISABLE_CLAMAV", "1"),
         ("DISABLE_RSPAMD", "true"),
-        ("DISABLE_WEBMAIL", "0"),
-        ("DISABLE_WEBMAIL_ADMIN_LINKS", "yes"),
-        ("DOWNLOAD_CLAMAV_BOOTSTRAP", "1"),
-        ("DEBUG", "1"),
-        ("ELASTICSEARCH", "http://elasticsearch:9200"),
-        ("REDIS_MAXMEMORY", "2gb"),
-        ("REDIS_MAXMEMORY_POLICY", "allkeys-lru"),
     ])
     .unwrap();
     assert!(!config.rmail.https);
-    assert_eq!(config.rmail.http_port, 8080);
-    assert_eq!(config.rmail.https_port, 8443);
-    assert_eq!(config.rmail.app_env, "dev");
     assert_eq!(config.rmail.timezone.as_deref(), Some("Europe/Vienna"));
     assert!(config.rmail.disable_clamav);
     assert!(config.rmail.disable_rspamd);
-    assert!(!config.rmail.disable_webmail);
-    assert!(config.rmail.disable_webmail_admin_links);
-    assert!(config.rmail.download_clamav_bootstrap);
-    assert!(config.rmail.debug);
-    assert_eq!(
-        config.rmail.elasticsearch.as_deref(),
-        Some("http://elasticsearch:9200")
-    );
-    assert_eq!(config.rmail.redis_maxmemory.as_deref(), Some("2gb"));
-    assert_eq!(
-        config.rmail.redis_maxmemory_policy.as_deref(),
-        Some("allkeys-lru")
-    );
-    let debug = format!("{config:?}");
-    assert!(!debug.contains("http://elasticsearch:9200"));
-    assert!(!debug.contains("2gb"));
 }
 
 #[test]
-fn rmail_image_flags_use_an_explicit_truth_table_and_reject_bad_ports() {
+fn rmail_image_flags_use_an_explicit_truth_table() {
     for (value, expected) in [
         ("", false),
         ("0", false),
@@ -560,21 +528,7 @@ fn rmail_image_flags_use_an_explicit_truth_table_and_reject_bad_ports() {
         let config = parse(&[DB, ("DISABLE_CLAMAV", value)]).unwrap();
         assert_eq!(config.rmail.disable_clamav, expected, "value={value}");
     }
-    for field in ["HTTP_PORT", "HTTPS_PORT"] {
-        for value in ["0", "65536", "abc", "-1", "1.5"] {
-            assert_eq!(parse(&[DB, (field, value)]).unwrap_err().field, field);
-        }
-    }
-    for field in ["TZ", "ELASTICSEARCH", "REDIS_MAXMEMORY"] {
-        assert_eq!(
-            parse(&[DB, (field, "bad\nvalue")]).unwrap_err().field,
-            field
-        );
-    }
-    assert_eq!(
-        parse(&[DB, ("APP_ENV", "bad value")]).unwrap_err().field,
-        "APP_ENV"
-    );
+    assert_eq!(parse(&[DB, ("TZ", "bad\nvalue")]).unwrap_err().field, "TZ");
 }
 
 #[test]

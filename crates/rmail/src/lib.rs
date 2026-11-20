@@ -115,8 +115,6 @@ pub mod spam_admin;
 pub mod spam_learn;
 pub mod spam_policy;
 pub mod spam_report;
-pub mod spamassassin;
-pub mod spf;
 pub mod srs;
 pub mod stats;
 pub mod stats_redis;
