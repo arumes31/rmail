@@ -2001,49 +2001,17 @@ async fn change_password(
             "password changes are unavailable",
         );
     };
-    let current = zeroize::Zeroizing::new(change.current.into_bytes());
     let new = zeroize::Zeroizing::new(change.new.into_bytes());
     if let Err(problem) = crate::admin_users::check_new_password(&new) {
         return reply(StatusCode::BAD_REQUEST, problem);
     }
     // A stolen session must not become a password-guessing oracle: the
     // current-password check shares the sign-in failure budget.
-    let throttle = state.users.throttle();
-    let keys = crate::failure_throttle::LoginKeys::new(
-        client.map(|axum::extract::Extension(addr)| addr.0),
-        &address,
-    );
-    if throttle
-        .reserve_login(&keys, crate::failure_throttle::now_ms())
-        .is_err()
+    if let Some(refused) =
+        crate::passkeys::mailbox_password(&state.users, client, &address, Some(change.current))
+            .await
     {
-        return reply(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many attempts, try again later",
-        );
-    }
-    match state
-        .users
-        .authenticator()
-        .authenticate_grant(&address, &current)
-        .await
-    {
-        Ok(Some(_)) => throttle.succeed_login(&keys),
-        Ok(None)
-        | Err(
-            crate::smtp_auth::SmtpAuthError::InvalidInput
-            | crate::smtp_auth::SmtpAuthError::LimitExceeded
-            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
-        ) => {
-            return reply(StatusCode::FORBIDDEN, "the current password is wrong");
-        }
-        Err(_) => {
-            throttle.release_login(&keys);
-            return reply(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "password check unavailable",
-            );
-        }
+        return refused;
     }
     let hash_input = new.clone();
     let hash =

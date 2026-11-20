@@ -171,6 +171,14 @@ async fn mx_directory_postgres_contract() {
             "copy@remote.example".into()
         ])
     );
+    // A trailing root dot on the domain still finds the user.
+    assert_eq!(
+        route("Alice@Example.TEST.").await,
+        Route::Deliver(vec![
+            "alice@example.test".into(),
+            "copy@remote.example".into()
+        ])
+    );
     assert_eq!(
         route("redir@example.test").await,
         Route::Deliver(vec!["a@remote.example".into(), "b@remote.example".into()])

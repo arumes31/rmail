@@ -192,6 +192,16 @@ impl PgDirectory {
 impl PgDirectory {
     /// `hops`: how many domain aliases onto local domains are followed.
     fn route_hop(&self, address: &str, hops: u8) -> Result<Route, LookupError> {
+        // `bob@example.com.` is `bob@example.com`: trim the root dot once so
+        // the user lookup and `route_from` see the same address as `domain()`.
+        let trimmed;
+        let address = match address.rsplit_once('@') {
+            Some((local, domain)) if domain.ends_with('.') => {
+                trimmed = format!("{local}@{}", domain.trim_end_matches('.'));
+                trimmed.as_str()
+            }
+            _ => address,
+        };
         let Some((_, domain)) = address.rsplit_once('@') else {
             return Ok(Route::Rejected(Failure::permanent(
                 "5.1.3",
