@@ -1356,19 +1356,13 @@ async fn update_event(
             Err(message) => return reply(StatusCode::BAD_REQUEST, message),
         }
     }
-    // A hidden temporary file renamed over the event, so a failed write never
-    // leaves a cut-off event behind.
-    // A unique name, so concurrent updates never write the same file.
     if !crate::dav_server::fits(&path, updated.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the calendar is full");
     }
-    let temporary = dir.join(format!(".{uid}.{}.ics.tmp", new_uid()));
-    match std::fs::write(&temporary, updated).and_then(|()| std::fs::rename(&temporary, &path)) {
+    // Unique fsynced temp renamed over the event: no cut-off or racing writes.
+    match crate::util::write_atomic(&path, updated.as_bytes(), 0o600) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => {
-            let _ = std::fs::remove_file(&temporary);
-            reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable")
-        }
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
 }
 

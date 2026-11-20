@@ -497,7 +497,9 @@ impl Mailbox for MaildirMailbox {
         }
         fs::rename(source, self.root.join(format!(".{to}")))
             .map_err(|_| MailboxError::Unavailable)?;
-        let was_subscribed = self.subscriptions.iter().any(|s| s == from);
+        let was_subscribed = read_subscriptions(&self.root, self.limits)?
+            .iter()
+            .any(|s| s == from);
         self.set_subscribed(from, false)?;
         if was_subscribed {
             self.set_subscribed(to, true)?;
@@ -506,6 +508,8 @@ impl Mailbox for MaildirMailbox {
     }
 
     fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
+        // Re-read so another session's (device's) changes are not overwritten.
+        self.subscriptions = read_subscriptions(&self.root, self.limits)?;
         let present = self.subscriptions.iter().any(|s| s == name);
         if present == subscribed {
             return Ok(());
@@ -521,9 +525,8 @@ impl Mailbox for MaildirMailbox {
         // Dovecot's `subscriptions` file: one name per line, replaced atomically.
         let mut text = self.subscriptions.join("\n");
         text.push('\n');
-        let temp = self.root.join("subscriptions.tmp");
-        fs::write(&temp, text).map_err(|_| MailboxError::Unavailable)?;
-        fs::rename(&temp, self.root.join("subscriptions")).map_err(|_| MailboxError::Unavailable)
+        crate::util::write_atomic(&self.root.join("subscriptions"), text.as_bytes(), 0o600)
+            .map_err(|_| MailboxError::Unavailable)
     }
 
     fn append(
@@ -966,6 +969,17 @@ mod tests {
             "14-Nov-2023 22:13:20 +0000"
         );
         assert_eq!(internal_date(UNIX_EPOCH), "01-Jan-1970 00:00:00 +0000");
+    }
+
+    #[test]
+    fn concurrent_sessions_keep_each_others_subscriptions() {
+        let (root, mut first, _maildir) = mailbox();
+        let path = root.path().join("Maildir");
+        let mut second = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+        first.set_subscribed("Work", true).unwrap();
+        second.set_subscribed("Home", true).unwrap();
+        let reopened = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+        assert_eq!(reopened.subscriptions().unwrap(), vec!["Work", "Home"]);
     }
 
     #[test]

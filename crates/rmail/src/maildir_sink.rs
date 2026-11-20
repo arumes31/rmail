@@ -813,14 +813,9 @@ impl MaildirSink {
         let Some(script) = scripts.get(&address) else {
             return self.keep(&address, junk, message);
         };
-        let view = match MessageView::new(message, self.sender.as_deref(), &address) {
-            Ok(view) => view,
-            Err(_) => {
-                return DeliveryResult::Failed(Failure::temporary(
-                    "4.3.0",
-                    "Message cannot be filtered",
-                ));
-            }
+        // Headers beyond the filter's bounds: implicit keep, as for the work budget.
+        let Ok(view) = MessageView::new(message, self.sender.as_deref(), &address) else {
+            return self.keep(&address, junk, message);
         };
         let outcome = match sieve_exec::execute(script, &view) {
             Ok(outcome) => outcome,
@@ -2120,6 +2115,38 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
             .with_sieve(sieve);
         assert_eq!(
             discarding.deliver("alice@example.test", b"Subject: x\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(files(&inbox), 1);
+    }
+
+    #[test]
+    fn sieve_filters_messages_with_raw_bytes_and_stray_header_lines() {
+        let (root, mail_root) = root();
+        let sieve = scripts(
+            &root.path().join("sieve"),
+            "alice@example.test",
+            "require [\"fileinto\"];\nif header :contains \"subject\" \"invoice\" { fileinto \"Invoices\"; }\n",
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_sieve(sieve);
+        assert_eq!(
+            sink.deliver(
+                "alice@example.test",
+                b" folded first\r\nSubject: Invoice caf\xe9\r\nnot a header\r\n\r\nbody\r\n"
+            ),
+            DeliveryResult::Delivered
+        );
+        let inbox = mail_root.join("example.test").join("alice").join("Maildir");
+        assert_eq!(files(&inbox.join(".Invoices")), 1);
+
+        // Headers past the filter's bounds: implicit keep, not a 4.3.0 defer.
+        let mut giant = b"Subject: Invoice\r\nX: ".to_vec();
+        giant.resize(crate::sieve_exec::MAX_HEADER_BYTES + 64, b'x');
+        giant.extend_from_slice(b"\r\n\r\nbody\r\n");
+        assert_eq!(
+            sink.deliver("alice@example.test", &giant),
             DeliveryResult::Delivered
         );
         assert_eq!(files(&inbox), 1);

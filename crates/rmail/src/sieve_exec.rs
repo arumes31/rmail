@@ -78,7 +78,6 @@ pub struct Outcome {
 pub enum EvalError {
     Unsupported,
     TooLarge,
-    InvalidMessage,
     InvalidScript,
     /// [`MAX_WORK`] ran out; `execute` turns this into a plain implicit keep.
     WorkBudget,
@@ -89,7 +88,6 @@ impl fmt::Display for EvalError {
         formatter.write_str(match self {
             Self::Unsupported => "sieve construct is not supported",
             Self::TooLarge => "sieve evaluation exceeds its bounds",
-            Self::InvalidMessage => "message cannot be evaluated",
             Self::InvalidScript => "sieve script cannot be evaluated",
             Self::WorkBudget => "sieve evaluation exceeds its work budget",
         })
@@ -113,50 +111,40 @@ impl<'a> MessageView<'a> {
         envelope_from: Option<&'a str>,
         envelope_to: &'a str,
     ) -> Result<Self, EvalError> {
-        let header_end = raw
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map(|index| index + 2)
-            .or_else(|| {
-                raw.windows(2)
-                    .position(|window| window == b"\n\n")
-                    .map(|index| index + 1)
-            })
-            .unwrap_or(raw.len());
-        if header_end > MAX_HEADER_BYTES {
+        let head = crate::mime::split(raw).0;
+        if head.len() > MAX_HEADER_BYTES {
             return Err(EvalError::TooLarge);
         }
-        let text =
-            std::str::from_utf8(&raw[..header_end]).map_err(|_| EvalError::InvalidMessage)?;
+        // Malformed bytes or lines are skipped, not fatal: a defer would only retry until bounce.
+        let text = String::from_utf8_lossy(head);
         let mut headers: Vec<(String, String)> = Vec::new();
         for line in text.split('\n') {
             let line = line.strip_suffix('\r').unwrap_or(line);
             if line.is_empty() {
-                break;
+                break; // An LF blank line before a later CRLF one still ends the head.
             }
             if line.starts_with([' ', '\t']) {
-                let Some((_, value)) = headers.last_mut() else {
-                    return Err(EvalError::InvalidMessage);
-                };
-                value.push(' ');
-                value.push_str(line.trim());
-            } else {
-                let Some((name, value)) = line.split_once(':') else {
-                    return Err(EvalError::InvalidMessage);
-                };
-                if headers.len() >= MAX_HEADERS {
-                    return Err(EvalError::TooLarge);
+                if let Some((_, value)) = headers.last_mut() {
+                    value.push(' ');
+                    value.push_str(line.trim());
                 }
-                let name = name.trim();
-                if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
-                    return Err(EvalError::InvalidMessage);
-                }
-                let value = value.trim();
-                if value.len() > MAX_HEADER_VALUE_BYTES {
-                    return Err(EvalError::TooLarge);
-                }
-                headers.push((name.to_ascii_lowercase(), value.to_owned()));
+                continue;
             }
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
+                continue;
+            }
+            if headers.len() >= MAX_HEADERS {
+                return Err(EvalError::TooLarge);
+            }
+            let value = value.trim();
+            if value.len() > MAX_HEADER_VALUE_BYTES {
+                return Err(EvalError::TooLarge);
+            }
+            headers.push((name.to_ascii_lowercase(), value.to_owned()));
         }
         Ok(Self {
             headers,

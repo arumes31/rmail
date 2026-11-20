@@ -145,7 +145,13 @@ impl Maildir {
         if bytes.len() as u64 > limits.max_message_bytes {
             return Err(MaildirError::TooLarge);
         }
-        let unique = unique_name();
+        // Dovecot size fields let POP3 list without reading every message.
+        let unique = format!(
+            "{},S={},W={}",
+            unique_name(),
+            bytes.len(),
+            canonical_len(bytes)
+        );
         let tmp = self.root.join("tmp").join(&unique);
         let published = self.root.join("new").join(&unique);
 
@@ -421,6 +427,37 @@ fn unique_name() -> String {
         counter,
         host
     )
+}
+
+/// CRLF-canonical length (`maildir_pop3::canonicalize` output) without building it.
+pub(crate) fn canonical_len(raw: &[u8]) -> u64 {
+    let mut len = 0u64;
+    let mut index = 0usize;
+    while index < raw.len() {
+        match raw[index] {
+            b'\r' => {
+                len += 2;
+                index += if raw.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                len += 2;
+                index += 1;
+            }
+            _ => {
+                len += 1;
+                index += 1;
+            }
+        }
+    }
+    let ends_crlf = matches!(raw.last(), Some(b'\r' | b'\n'));
+    if !raw.is_empty() && !ends_crlf {
+        len += 2;
+    }
+    len
 }
 
 fn parse_name(name: &str, max_flags: usize) -> (String, Vec<char>) {
