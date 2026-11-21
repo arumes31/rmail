@@ -693,8 +693,7 @@ All rights reserved — private repository.
 Third-party notices are in `LICENSES/` and are copied into the image under
 `/usr/share/doc/rmail/licenses/`:
 
-- Haraka, Haraka email-address and Haraka utils — MIT
-- Ada URL (IDNA tables) — MIT
+- Haraka and Haraka utils — MIT
 - Unicode data — Unicode License v3
 - Selawik font — SIL Open Font License 1.1
 - Lucide icons — ISC

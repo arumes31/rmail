@@ -2256,7 +2256,6 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "idna",
- "idna_adapter",
  "instant-acme",
  "jiff",
  "md-5",

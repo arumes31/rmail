@@ -28,7 +28,7 @@ Generated from `Cargo.toml` files, `Cargo.lock` (261 packages), `rust-toolchain.
 | md-5 | 0.11.0 | `=0.11.0` | `pkg:cargo/md-5@0.11.0` | production | yes | rmail |
 | zeroize | 1.9.1 | `=1.9.1` | `pkg:cargo/zeroize@1.9.1` | production | yes | rmail |
 | base64 | 0.22.1 | `=0.22.1` | `pkg:cargo/base64@0.22.1` | production | yes | rmail |
-| idna / idna_adapter | 1.1.0 / 1.2.1 | `=1.1.0` / `=1.2.1` | `pkg:cargo/idna@1.1.0` | production | yes | rmail |
+| idna | 1.1.0 | `=1.1.0` | `pkg:cargo/idna@1.1.0` | production | yes | rmail |
 | url | 2.5.8 | `=2.5.8` | `pkg:cargo/url@2.5.8` | production | yes | rmail |
 | tempfile | 3.27.0 | `=3.27.0` | `pkg:cargo/tempfile@3.27.0` | production | yes | rmail |
 | serde / serde_json | 1.0.229 / 1.0.154 | `1.0` | `pkg:cargo/serde@1.0.229` | production | yes | all |
