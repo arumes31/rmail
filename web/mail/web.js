@@ -3153,7 +3153,7 @@ ${state.signature}${draft.text}` : draft.text;
 
   async function openPeople() {
     const view = showView("people");
-    view.appendChild(node("h1", "web-view__title", "People"));
+    view.appendChild(node("h1", "web-view__title", "Address book"));
     const back = node("button", "mt-btn", "Back to mail");
     back.type = "button";
     back.addEventListener("click", () => showView("mail"));
