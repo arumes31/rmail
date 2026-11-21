@@ -1885,24 +1885,7 @@ async fn list_contacts(State(state): State<Arc<PimState>>, headers: HeaderMap) -
         Some(
             files(&dir, ".vcf")?
                 .into_iter()
-                .map(|(file, text)| {
-                    let fields = lines(&text);
-                    let get = |name: &str| {
-                        fields
-                            .iter()
-                            .find(|(n, _, _)| n == name)
-                            .map(|f| f.2.clone())
-                            .unwrap_or_default()
-                    };
-                    json!({
-                        "uid": file.trim_end_matches(".vcf"),
-                        "name": get("FN"),
-                        "email": get("EMAIL"),
-                        "phone": get("TEL"),
-                        "org": get("ORG").replace(';', " ").trim().to_owned(),
-                        "groups": groups_of(&text),
-                    })
-                })
+                .map(|(file, text)| contact_json(&file, &text))
                 .collect(),
         )
     })
@@ -1918,17 +1901,358 @@ async fn list_contacts(State(state): State<Arc<PimState>>, headers: HeaderMap) -
     Json(json!({ "contacts": contacts })).into_response()
 }
 
+/// One email address or phone number with its label (`Work`, `Home`,
+/// `Mobile`, `Fax`, `Other`).
+#[derive(Deserialize, Clone, Debug)]
+struct Labeled {
+    #[serde(rename = "type", default)]
+    kind: String,
+    value: String,
+}
+
+/// Contact fields the web UI edits. On update only the fields present are
+/// rewritten; everything else in the card (photos, fields other apps set)
+/// stays as it is.
+#[derive(Deserialize, Default, Debug)]
+struct ContactFields {
+    first: Option<String>,
+    last: Option<String>,
+    org: Option<String>,
+    title: Option<String>,
+    emails: Option<Vec<Labeled>>,
+    phones: Option<Vec<Labeled>>,
+    address: Option<String>,
+    birthday: Option<String>,
+    note: Option<String>,
+    favorite: Option<bool>,
+    groups: Option<Vec<String>>,
+}
+
 #[derive(Deserialize)]
 struct NewContact {
+    /// Display name for clients that send one field (first/last win).
+    #[serde(default)]
     name: String,
     #[serde(default)]
     email: String,
     #[serde(default)]
     phone: String,
-    #[serde(default)]
-    org: String,
-    #[serde(default)]
-    groups: Vec<String>,
+    #[serde(flatten)]
+    fields: ContactFields,
+}
+
+const MAX_CONTACT_VALUES: usize = 20;
+
+/// A vCard property name without its group prefix (`item1.EMAIL` -> `EMAIL`).
+fn bare_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// Unescaped components of a structured value (`N`, `ADR`): split on
+/// unescaped semicolons.
+fn components(raw: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ';' => parts.push(String::new()),
+            '\\' => {
+                if let Some(last) = parts.last_mut() {
+                    last.push(c);
+                    last.extend(chars.next());
+                }
+            }
+            _ => {
+                if let Some(last) = parts.last_mut() {
+                    last.push(c);
+                }
+            }
+        }
+    }
+    parts
+        .iter()
+        .map(|p| unescape(p).trim().to_owned())
+        .collect()
+}
+
+/// The label of an `EMAIL` or `TEL` line from its parameters.
+fn label_of(params: &str, phone: bool) -> &'static str {
+    let p = params.to_ascii_uppercase();
+    if phone && p.contains("FAX") {
+        "Fax"
+    } else if phone && p.contains("CELL") {
+        "Mobile"
+    } else if p.contains("HOME") {
+        "Home"
+    } else if p.contains("WORK") {
+        "Work"
+    } else {
+        "Other"
+    }
+}
+
+/// `YYYY-MM-DD` from a `BDAY` value (`19790211`, `1979-02-11`, with a time).
+fn birthday_of(value: &str) -> String {
+    let v = value.trim();
+    let digits: String = v
+        .chars()
+        .take_while(|c| *c != 'T')
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() == 8 && !v.starts_with("--") {
+        format!("{}-{}-{}", &digits[..4], &digits[4..6], &digits[6..8])
+    } else {
+        String::new()
+    }
+}
+
+/// One contact for the web UI. `name`, `email`, `phone` and `org` stay for
+/// older callers (autocomplete, the compose address list).
+fn contact_json(file: &str, text: &str) -> Value {
+    let raw = raw_lines(text);
+    let find = |name: &str| raw.iter().find(|(n, _, _)| bare_name(n) == name);
+    let value = |name: &str| {
+        find(name)
+            .map(|(_, _, v)| unescape(v).trim().to_owned())
+            .unwrap_or_default()
+    };
+    let labeled = |name: &str, phone: bool| -> Vec<Value> {
+        raw.iter()
+            .filter(|(n, _, v)| bare_name(n) == name && !v.trim().is_empty())
+            .map(|(_, params, v)| json!({ "type": label_of(params, phone), "value": unescape(v).trim() }))
+            .collect()
+    };
+    let n = find("N").map(|(_, _, v)| components(v)).unwrap_or_default();
+    let address = find("ADR")
+        .map(|(_, _, v)| {
+            components(v)
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let emails = labeled("EMAIL", false);
+    let phones = labeled("TEL", true);
+    let org = find("ORG")
+        .map(|(_, _, v)| {
+            components(v)
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    json!({
+        "uid": file.trim_end_matches(".vcf"),
+        "name": value("FN"),
+        "first": n.get(1).cloned().unwrap_or_default(),
+        "last": n.first().cloned().unwrap_or_default(),
+        "email": emails.first().and_then(|e| e["value"].as_str()).unwrap_or_default(),
+        "phone": phones.first().and_then(|e| e["value"].as_str()).unwrap_or_default(),
+        "emails": emails,
+        "phones": phones,
+        "org": org,
+        "title": value("TITLE"),
+        "address": address,
+        "birthday": birthday_of(&value("BDAY")),
+        "note": value("NOTE"),
+        "favorite": value("X-RMAIL-FAVORITE").eq_ignore_ascii_case("true"),
+        "groups": groups_of(text),
+    })
+}
+
+fn plain_text(value: &str, max: usize, multiline: bool) -> Result<String, &'static str> {
+    let value = value.trim();
+    if value.chars().count() > max
+        || value
+            .chars()
+            .any(|c| c.is_control() && !(multiline && (c == '\n' || c == '\r' || c == '\t')))
+    {
+        return Err("a field is too long or contains control characters");
+    }
+    Ok(value.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// The replacement lines for every field present in `f` (an empty string
+/// removes that property). `names` is `(first, last)` when either is given.
+fn contact_properties(f: &ContactFields) -> Result<Vec<(&'static str, String)>, &'static str> {
+    let mut out = Vec::new();
+    if let Some(org) = &f.org {
+        let org = plain_text(org, 200, false)?;
+        out.push((
+            "ORG",
+            if org.is_empty() {
+                String::new()
+            } else {
+                format!("ORG:{}\r\n", escape(&org))
+            },
+        ));
+    }
+    if let Some(title) = &f.title {
+        let title = plain_text(title, 200, false)?;
+        out.push((
+            "TITLE",
+            if title.is_empty() {
+                String::new()
+            } else {
+                format!("TITLE:{}\r\n", escape(&title))
+            },
+        ));
+    }
+    if let Some(emails) = &f.emails {
+        if emails.len() > MAX_CONTACT_VALUES {
+            return Err("at most 20 email addresses");
+        }
+        let mut lines = String::new();
+        for email in emails {
+            let v = email.value.trim();
+            if v.is_empty() {
+                continue;
+            }
+            let valid = v.len() <= 254
+                && v.split_once('@')
+                    .is_some_and(|(l, d)| !l.is_empty() && d.contains('.'))
+                && !v.chars().any(|c| {
+                    c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | '<' | '>' | '"')
+                });
+            if !valid {
+                return Err("check the email addresses");
+            }
+            let kind = match email.kind.as_str() {
+                "Work" => ",WORK",
+                "Home" => ",HOME",
+                _ => "",
+            };
+            lines.push_str(&format!("EMAIL;TYPE=INTERNET{kind}:{v}\r\n"));
+        }
+        out.push(("EMAIL", lines));
+    }
+    if let Some(phones) = &f.phones {
+        if phones.len() > MAX_CONTACT_VALUES {
+            return Err("at most 20 phone numbers");
+        }
+        let mut lines = String::new();
+        for phone in phones {
+            let v = phone.value.trim();
+            if v.is_empty() {
+                continue;
+            }
+            if v.len() > 40
+                || !v
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || " +()-./".contains(c))
+            {
+                return Err("check the phone numbers");
+            }
+            let kind = match phone.kind.as_str() {
+                "Mobile" => "CELL",
+                "Home" => "HOME,VOICE",
+                "Fax" => "FAX",
+                "Work" => "WORK,VOICE",
+                _ => "VOICE",
+            };
+            lines.push_str(&format!("TEL;TYPE={kind}:{v}\r\n"));
+        }
+        out.push(("TEL", lines));
+    }
+    if let Some(address) = &f.address {
+        let address = plain_text(address, 300, false)?;
+        out.push((
+            "ADR",
+            if address.is_empty() {
+                String::new()
+            } else {
+                format!("ADR;TYPE=HOME:;;{};;;;\r\n", escape(&address))
+            },
+        ));
+    }
+    if let Some(birthday) = &f.birthday {
+        let b = birthday.trim();
+        let line = if b.is_empty() {
+            String::new()
+        } else {
+            let ok = b.len() == 10
+                && b.as_bytes()[4] == b'-'
+                && b.as_bytes()[7] == b'-'
+                && time::Month::try_from(b[5..7].parse::<u8>().unwrap_or(0))
+                    .ok()
+                    .zip(b[..4].parse::<i32>().ok())
+                    .and_then(|(m, y)| {
+                        time::Date::from_calendar_date(y, m, b[8..10].parse().unwrap_or(0)).ok()
+                    })
+                    .is_some();
+            if !ok {
+                return Err("check the birthday");
+            }
+            format!("BDAY:{b}\r\n")
+        };
+        out.push(("BDAY", line));
+    }
+    if let Some(note) = &f.note {
+        let note = plain_text(note, 4000, true)?;
+        out.push((
+            "NOTE",
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!("NOTE:{}\r\n", escape(&note))
+            },
+        ));
+    }
+    if let Some(favorite) = f.favorite {
+        out.push((
+            "X-RMAIL-FAVORITE",
+            if favorite {
+                "X-RMAIL-FAVORITE:TRUE\r\n".to_owned()
+            } else {
+                String::new()
+            },
+        ));
+    }
+    if let Some(groups) = &f.groups {
+        out.push((
+            "CATEGORIES",
+            categories_line(groups).ok_or("check the group names")?,
+        ));
+    }
+    Ok(out)
+}
+
+/// `N` and `FN` for a first and last name; the display name falls back to
+/// `fallback` (company or email) when both are empty.
+fn name_properties(
+    first: &str,
+    last: &str,
+    fallback: &str,
+) -> Result<[(&'static str, String); 2], &'static str> {
+    let first = plain_text(first, 100, false)?;
+    let last = plain_text(last, 100, false)?;
+    let display = format!("{first} {last}").trim().to_owned();
+    let display = if display.is_empty() {
+        fallback.trim().to_owned()
+    } else {
+        display
+    };
+    if display.is_empty() {
+        return Err("enter a name, a company or an email address");
+    }
+    Ok([
+        (
+            "N",
+            format!("N:{};{};;;\r\n", escape(&last), escape(&first)),
+        ),
+        ("FN", format!("FN:{}\r\n", escape(&display))),
+    ])
+}
+
+/// `card` with each `(property, replacement)` applied.
+fn with_properties(card: &str, properties: &[(&'static str, String)]) -> String {
+    properties
+        .iter()
+        .fold(card.to_owned(), |card, (name, replacement)| {
+            with_property(&card, name, replacement)
+        })
 }
 
 /// The groups of a card: every `CATEGORIES` line, split on unescaped commas
@@ -1986,29 +2310,52 @@ async fn create_contact(
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    if contact.name.trim().is_empty() {
-        return reply(StatusCode::BAD_REQUEST, "enter a name");
+    let mut fields = contact.fields;
+    // Older single-field clients: name, email and phone.
+    if fields.emails.is_none() && !contact.email.trim().is_empty() {
+        fields.emails = Some(vec![Labeled {
+            kind: "Other".into(),
+            value: contact.email.clone(),
+        }]);
     }
-    let Some(categories) = categories_line(&contact.groups) else {
-        return reply(StatusCode::BAD_REQUEST, "check the group names");
+    if fields.phones.is_none() && !contact.phone.trim().is_empty() {
+        fields.phones = Some(vec![Labeled {
+            kind: "Other".into(),
+            value: contact.phone.clone(),
+        }]);
+    }
+    let (first, last) = match (&fields.first, &fields.last) {
+        (None, None) => (String::new(), contact.name.trim().to_owned()),
+        (first, last) => (
+            first.clone().unwrap_or_default(),
+            last.clone().unwrap_or_default(),
+        ),
+    };
+    let fallback = fields
+        .org
+        .clone()
+        .filter(|o| !o.trim().is_empty())
+        .or_else(|| {
+            fields
+                .emails
+                .as_ref()
+                .and_then(|e| e.iter().find(|e| !e.value.trim().is_empty()))
+                .map(|e| e.value.clone())
+        })
+        .unwrap_or_default();
+    let names = match name_properties(&first, &last, &fallback) {
+        Ok(names) => names,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+    };
+    let properties = match contact_properties(&fields) {
+        Ok(properties) => properties,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
     };
     let uid = new_uid();
-    let mut vcf = format!(
-        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{}\r\nN:{};;;;\r\n",
-        escape(contact.name.trim()),
-        escape(contact.name.trim())
+    let vcf = with_properties(
+        &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nEND:VCARD\r\n"),
+        &[names.to_vec(), properties].concat(),
     );
-    for (name, value) in [
-        ("EMAIL;TYPE=INTERNET", &contact.email),
-        ("TEL", &contact.phone),
-        ("ORG", &contact.org),
-    ] {
-        if !value.trim().is_empty() {
-            vcf.push_str(&format!("{name}:{}\r\n", escape(value.trim())));
-        }
-    }
-    vcf.push_str(&categories);
-    vcf.push_str("END:VCARD\r\n");
     let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
     if !crate::dav_server::fits(&path, vcf.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
@@ -2027,11 +2374,6 @@ async fn delete_contact(
     remove(&state, &headers, Kind::Contacts, &uid, "vcf")
 }
 
-/// `card` with its `CATEGORIES` replaced by `categories` (may be empty).
-fn with_categories(card: &str, categories: &str) -> String {
-    with_property(card, "CATEGORIES", categories)
-}
-
 /// `card` with every `property` line replaced by `replacement` (may be empty),
 /// which goes right before `END:VCARD`.
 fn with_property(card: &str, property: &str, replacement: &str) -> String {
@@ -2046,7 +2388,7 @@ fn with_property(card: &str, property: &str, replacement: &str) -> String {
             continue;
         }
         let name = line.split([':', ';']).next().unwrap_or("");
-        dropping = name.trim().eq_ignore_ascii_case(property);
+        dropping = bare_name(name.trim()).eq_ignore_ascii_case(property);
         if dropping {
             continue;
         }
@@ -2058,17 +2400,13 @@ fn with_property(card: &str, property: &str, replacement: &str) -> String {
     out
 }
 
-#[derive(Deserialize)]
-struct ContactUpdate {
-    groups: Vec<String>,
-}
-
-/// Change the groups of a contact; everything else in the card is kept.
+/// Change the fields present in the request; everything else in the card
+/// (including fields other apps set) is kept.
 async fn update_contact(
     State(state): State<Arc<PimState>>,
     headers: HeaderMap,
     UrlPath(uid): UrlPath<String>,
-    Json(update): Json<ContactUpdate>,
+    Json(update): Json<ContactFields>,
 ) -> Response {
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -2076,14 +2414,36 @@ async fn update_contact(
     if !safe_uid(&uid) {
         return reply(StatusCode::BAD_REQUEST, "invalid id");
     }
-    let Some(categories) = categories_line(&update.groups) else {
-        return reply(StatusCode::BAD_REQUEST, "check the group names");
+    let mut properties = match contact_properties(&update) {
+        Ok(properties) => properties,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
     };
     let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
     let Ok(card) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
-    let card = with_categories(&card, &categories);
+    if update.first.is_some() || update.last.is_some() {
+        let current = contact_json(&uid, &card);
+        let pick = |new: &Option<String>, key: &str| {
+            new.clone()
+                .unwrap_or_else(|| current[key].as_str().unwrap_or_default().to_owned())
+        };
+        let org = pick(&update.org, "org");
+        let fallback = if org.trim().is_empty() {
+            current["email"].as_str().unwrap_or_default().to_owned()
+        } else {
+            org
+        };
+        match name_properties(
+            &pick(&update.first, "first"),
+            &pick(&update.last, "last"),
+            &fallback,
+        ) {
+            Ok(names) => properties.extend(names),
+            Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+        }
+    }
+    let card = with_properties(&card, &properties);
     if !crate::dav_server::fits(&path, card.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
     }
@@ -2274,6 +2634,60 @@ async fn export_contacts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn contact_edits_replace_only_the_changed_fields() {
+        let card = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nN:Weber;Jonas;;;\r\nFN:Jonas Weber\r\n",
+            "item1.EMAIL;type=INTERNET;type=WORK:jonas@old.example\r\nitem1.X-ABLabel:work\r\n",
+            "TEL;TYPE=CELL:+43 664 1\r\nADR;TYPE=WORK:;;Stadtplatz 4;Wels;;4600;Austria\r\n",
+            "PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n BBBB\r\nX-CUSTOM:keep me\r\nEND:VCARD\r\n",
+        );
+        let read = contact_json("c1.vcf", card);
+        assert_eq!(read["first"], "Jonas");
+        assert_eq!(read["last"], "Weber");
+        assert_eq!(read["emails"][0]["value"], "jonas@old.example");
+        assert_eq!(read["emails"][0]["type"], "Work");
+        assert_eq!(read["phones"][0]["type"], "Mobile");
+        assert_eq!(read["address"], "Stadtplatz 4, Wels, 4600, Austria");
+        let update: ContactFields = serde_json::from_str(
+            r#"{"emails":[{"type":"Home","value":"j@new.example"},{"type":"Work","value":"jonas@work.example"}],
+                "title":"Managing Director","birthday":"1979-11-02","note":"Line 1\nLine 2; ok","favorite":true}"#,
+        )
+        .unwrap();
+        let edited = with_properties(card, &contact_properties(&update).unwrap());
+        assert!(
+            !edited.contains("jonas@old.example"),
+            "grouped item1.EMAIL replaced"
+        );
+        assert!(edited.contains("EMAIL;TYPE=INTERNET,HOME:j@new.example\r\n"));
+        assert!(
+            edited.contains("PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n BBBB\r\n"),
+            "photo kept"
+        );
+        assert!(edited.contains("X-CUSTOM:keep me"));
+        assert!(
+            edited.contains("TEL;TYPE=CELL:+43 664 1"),
+            "phones not sent, not touched"
+        );
+        let read = contact_json("c1.vcf", &edited);
+        assert_eq!(read["title"], "Managing Director");
+        assert_eq!(read["birthday"], "1979-11-02");
+        assert_eq!(read["note"], "Line 1\nLine 2; ok");
+        assert_eq!(read["favorite"], true);
+        assert_eq!(read["emails"].as_array().unwrap().len(), 2);
+        let bad: ContactFields =
+            serde_json::from_str(r#"{"emails":[{"type":"Work","value":"not an address"}]}"#)
+                .unwrap();
+        assert!(contact_properties(&bad).is_err());
+        let bad: ContactFields = serde_json::from_str(r#"{"birthday":"2026-02-30"}"#).unwrap();
+        assert!(contact_properties(&bad).is_err());
+        assert!(name_properties("", "", "").is_err());
+        assert_eq!(
+            name_properties("", "", "Acme GmbH").unwrap()[1].1,
+            "FN:Acme GmbH\r\n"
+        );
+    }
+
     fn change(json: &str) -> EventChange {
         serde_json::from_str(json).unwrap()
     }
@@ -2467,7 +2881,7 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nTEL:5\r\nEND:VCARD\r\n";
         assert!(categories_line(&["a,b".into()]).is_none());
         assert_eq!(categories_line(&[]).unwrap(), "");
         let card = "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Old,\r\n More\r\nEND:VCARD\r\n";
-        let updated = with_categories(card, &line);
+        let updated = with_property(card, "CATEGORIES", &line);
         assert_eq!(
             updated,
             "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Team,Family\r\nEND:VCARD\r\n"
@@ -2477,7 +2891,7 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nTEL:5\r\nEND:VCARD\r\n";
         let card = "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Smith\\, Inc,Team\r\ncategories:Golf\r\nEND:VCARD\r\n";
         assert_eq!(groups_of(card), vec!["Smith, Inc", "Team", "Golf"]);
         assert_eq!(
-            with_categories(card, ""),
+            with_property(card, "CATEGORIES", ""),
             "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n"
         );
     }

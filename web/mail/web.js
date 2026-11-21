@@ -3138,10 +3138,6 @@ ${state.signature}${draft.text}` : draft.text;
     summary.focus();
   }
 
-  function groupsFrom(text) {
-    return text.split(",").map((g) => g.trim()).filter(Boolean);
-  }
-
   function writeTo(addresses) {
     showView("mail");
     openCompose("new");
@@ -3149,163 +3145,563 @@ ${state.signature}${draft.text}` : draft.text;
     if (to) to.value = addresses.join(", ");
   }
 
-  let peopleGroup = "";
+  // ---- contacts (design #78: groups as tabs, list beside the details) ---------------
+
+  const ctState = { group: "all", q: "", sort: localSetting("rmail.contacts.sort") || "first", selected: null, checked: new Set(), contacts: [] };
+  const ctExtraGroups = () => { try { return JSON.parse(localSetting("rmail.contacts.groups") || "[]"); } catch (_) { return []; } };
+  const ctName = (c) => c.name || [c.first, c.last].filter(Boolean).join(" ") || c.org || c.email || "(no name)";
+  const ctInitials = (c) => {
+    const parts = [c.first, c.last].filter(Boolean);
+    return (parts.length ? parts.map((p) => p[0]) : ctName(c).split(/\s+/).slice(0, 2).map((p) => p[0])).join("").toUpperCase();
+  };
+  const ctHue = (c) => { let h = 0; for (const ch of ctName(c)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return `hsl(${200 + (h % 60)} ${45 + (h % 20)}% ${38 + (h % 10)}%)`; };
+  const ctGroups = () => [...new Set([...ctState.contacts.flatMap((c) => c.groups || []), ...ctExtraGroups()])].sort((a, b) => a.localeCompare(b));
+  const ctKey = (c) => (ctState.sort === "last" ? `${c.last || ctName(c)} ${c.first}` : ctState.sort === "company" ? `${c.org || "~"} ${ctName(c)}` : `${c.first || ctName(c)} ${c.last}`).toLowerCase();
+  const ctLetter = (c) => {
+    const ch = (ctState.sort === "company" ? c.org || "#" : ctKey(c)).trim().normalize("NFD")[0] || "#";
+    return /[a-z]/i.test(ch) ? ch.toUpperCase() : "#";
+  };
+
+  function ctVisible() {
+    const q = ctState.q.trim().toLowerCase();
+    const digits = q.replace(/\D/g, "");
+    const intl = digits.startsWith("0") ? `43${digits.slice(1)}` : digits;
+    return ctState.contacts
+      .filter((c) => ctState.group === "all" || (ctState.group === "fav" ? c.favorite : (c.groups || []).includes(ctState.group)))
+      .filter((c) => !q
+        || [ctName(c), c.org, c.title, c.address, c.note, ...(c.emails || []).map((e) => e.value), ...(c.groups || [])].join(" ").toLowerCase().includes(q)
+        || (digits.length >= 3 && (c.phones || []).some((p) => { const d = p.value.replace(/\D/g, ""); return d.includes(digits) || d.includes(intl); })))
+      .sort((a, b) => ctKey(a).localeCompare(ctKey(b), "de"));
+  }
 
   async function openPeople() {
     const view = showView("people");
-    view.appendChild(node("h1", "web-view__title", "Address book"));
-    const back = node("button", "mt-btn", "Back to mail");
-    back.type = "button";
-    back.addEventListener("click", () => showView("mail"));
-    view.appendChild(back);
+    view.classList.add("web-ct");
+    view.append(ctBar(), node("div", "web-ct__bulk"), node("div", "web-ct__tabs"));
+    const main = node("div", "web-ct__main");
+    const listPane = node("section", "web-ct__listpane");
+    listPane.setAttribute("aria-label", "Contacts");
+    listPane.append(node("div", "web-ct__listhead"), node("div", "web-ct__list"), node("nav", "web-ct__rail"));
+    listPane.lastChild.setAttribute("aria-label", "Jump to letter");
+    const detail = node("section", "web-ct__detail");
+    detail.setAttribute("aria-live", "polite");
+    main.append(listPane, detail);
+    view.appendChild(main);
+    await ctReload();
+  }
 
-    // Groups, import and export
-    const tools = node("section", "web-settings__section");
-    const groupFilter = node("select", "mt-select");
-    tools.appendChild(labelled("Group ", groupFilter));
-    const writeGroup = node("button", "mt-btn", "Write to group");
-    writeGroup.type = "button";
-    const exportVcf = node("button", "mt-btn", "Export .vcf");
-    exportVcf.type = "button";
-    exportVcf.addEventListener("click", () =>
-      download(null, { name: peopleGroup ? `${peopleGroup}.vcf` : "contacts.vcf" },
-        `/contacts/export${peopleGroup ? `?group=${encodeURIComponent(peopleGroup)}` : ""}`)
-    );
+  async function ctReload() {
+    try {
+      ctState.contacts = await loadContacts();
+    } catch (error) {
+      toast(error.message, "error");
+    }
+    if (ctState.selected && !ctState.contacts.some((c) => c.uid === ctState.selected)) ctState.selected = null;
+    ctRender();
+  }
+
+  function ctButton(label, className, onClick, iconName, title) {
+    const b = node("button", className, label);
+    b.type = "button";
+    if (iconName) b.prepend(icon(iconName));
+    if (title) { b.title = title; b.setAttribute("aria-label", title); }
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function ctBar() {
+    const bar = node("div", "web-ct__bar");
+    const search = node("input", "mt-input web-ct__search");
+    search.type = "search";
+    search.id = "web-ct-search";
+    search.placeholder = "Search name, email, company or phone";
+    search.setAttribute("aria-label", "Search contacts");
+    search.value = ctState.q;
+    search.addEventListener("input", () => { ctState.q = search.value; ctRender(); });
+    const sort = node("select", "mt-input web-ct__sort");
+    sort.setAttribute("aria-label", "Sort");
+    addOptions(sort, [["first", "Sort by first name"], ["last", "Sort by last name"], ["company", "Sort by company"]]);
+    sort.value = ctState.sort;
+    sort.addEventListener("change", () => { ctState.sort = sort.value; localSetting("rmail.contacts.sort", sort.value); ctRender(); });
     const importFile = node("input");
     importFile.type = "file";
     importFile.accept = ".vcf,text/vcard";
     importFile.hidden = true;
     importFile.addEventListener("change", async () => {
       const file = importFile.files[0];
+      importFile.value = "";
       if (!file) return;
-      if (file.size > 4 * 1024 * 1024) {
-        toast("The file is larger than 4 MB.", "error");
-        return;
-      }
+      if (file.size > 4 * 1024 * 1024) return toast("The file is larger than 4 MB.", "error");
       try {
         const result = await api("/contacts/import", { method: "POST", body: { vcf: await file.text() } });
         toast(`Imported ${result.imported} contact(s)${result.skipped ? `, skipped ${result.skipped}` : ""}.`);
-        openPeople();
+        ctReload();
       } catch (error) {
         toast(error.message, "error");
       }
     });
-    const importVcf = node("button", "mt-btn", "Import .vcf");
-    importVcf.type = "button";
-    importVcf.addEventListener("click", () => importFile.click());
-    tools.append(writeGroup, importVcf, exportVcf, importFile);
-    view.appendChild(tools);
+    bar.append(
+      ctButton("New contact", "mt-btn mt-btn--primary", () => ctEditor(null), "Add"),
+      search,
+      node("span", "web-ct__spacer"),
+      sort,
+      ctButton("Import", "mt-btn", () => importFile.click(), "Upload"),
+      ctButton("Export", "mt-btn", ctExport, "Download"),
+      ctButton("", "mt-icon-btn", () => showView("mail"), "Mail", "Back to mail"),
+      importFile,
+    );
+    return bar;
+  }
 
-    const section = node("section", "web-settings__section");
+  function ctExport() {
+    const group = ctState.group;
+    if (group === "fav") return ctDownload(ctState.contacts.filter((c) => c.favorite), "favorites.vcf");
+    download(null, { name: group === "all" ? "contacts.vcf" : `${group}.vcf` }, `/contacts/export${group === "all" ? "" : `?group=${encodeURIComponent(group)}`}`);
+  }
+
+  // A vCard of the fields shown here, for single contacts and selections.
+  function ctVcard(list) {
+    const e = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+    const tel = { Mobile: "CELL", Home: "HOME,VOICE", Work: "WORK,VOICE", Fax: "FAX" };
+    return list.map((c) => [
+      "BEGIN:VCARD", "VERSION:3.0", `N:${e(c.last)};${e(c.first)};;;`, `FN:${e(ctName(c))}`,
+      c.org && `ORG:${e(c.org)}`, c.title && `TITLE:${e(c.title)}`,
+      ...(c.emails || []).map((m) => `EMAIL;TYPE=INTERNET${m.type === "Work" ? ",WORK" : m.type === "Home" ? ",HOME" : ""}:${m.value}`),
+      ...(c.phones || []).map((p) => `TEL;TYPE=${tel[p.type] || "VOICE"}:${p.value}`),
+      c.address && `ADR;TYPE=HOME:;;${e(c.address)};;;;`, c.birthday && `BDAY:${c.birthday}`, c.note && `NOTE:${e(c.note)}`,
+      (c.groups || []).length && `CATEGORIES:${c.groups.map(e).join(",")}`, "END:VCARD",
+    ].filter(Boolean).join("\r\n")).join("\r\n") + "\r\n";
+  }
+
+  function ctDownload(list, name) {
+    const url = URL.createObjectURL(new Blob([ctVcard(list)], { type: "text/vcard" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function ctAvatar(c, large) {
+    const av = node("span", large ? "web-ct__av web-ct__av--lg" : "web-ct__av", ctInitials(c));
+    av.style.setProperty("--avc", ctHue(c));
+    av.setAttribute("aria-hidden", "true");
+    return av;
+  }
+
+  function ctStar(c) {
+    const star = ctButton("", c.favorite ? "web-ct__star is-on" : "web-ct__star", (event) => { event.stopPropagation(); ctSave(c, { favorite: !c.favorite }, c.favorite ? `${ctName(c)} removed from favorites.` : `${ctName(c)} added to favorites.`); }, c.favorite ? "FavoriteStarFill" : "FavoriteStar", c.favorite ? "Remove from favorites" : "Add to favorites");
+    return star;
+  }
+
+  async function ctSave(c, change, message) {
     try {
-      const all = await loadContacts();
-      const groups = [...new Set(all.flatMap((c) => c.groups || []))].sort((a, b) => a.localeCompare(b));
-      if (!groups.includes(peopleGroup)) peopleGroup = "";
-      for (const [value, label] of [["", "All contacts"], ...groups.map((g) => [g, g])]) {
-        const option = node("option", "", label);
-        option.value = value;
-        option.selected = value === peopleGroup;
-        groupFilter.appendChild(option);
-      }
-      groupFilter.addEventListener("change", () => {
-        peopleGroup = groupFilter.value;
-        openPeople();
-      });
-      const contacts = peopleGroup ? all.filter((c) => (c.groups || []).includes(peopleGroup)) : all;
-      const emails = contacts.map((c) => c.email).filter(Boolean);
-      writeGroup.disabled = !peopleGroup || !emails.length;
-      writeGroup.addEventListener("click", () => writeTo(emails));
-      if (!contacts.length) section.appendChild(node("p", "web-setting__hint", "No contacts yet."));
-      for (const contact of contacts) {
-        const row = node("div", "web-event");
-        row.appendChild(node("strong", "", contact.name));
-        if (contact.email) row.appendChild(node("span", "web-event__when", ` ${contact.email}`));
-        if (contact.phone) row.appendChild(node("span", "web-event__where", ` ${contact.phone}`));
-        if (contact.org) row.appendChild(node("span", "web-event__where", ` - ${contact.org}`));
-        if ((contact.groups || []).length) row.appendChild(node("span", "web-event__where", ` [${contact.groups.join(", ")}]`));
-        const editGroups = node("button", "mt-icon-btn");
-        editGroups.type = "button";
-        editGroups.title = "Edit groups";
-        editGroups.setAttribute("aria-label", "Edit groups");
-        editGroups.appendChild(icon("Group"));
-        editGroups.addEventListener("click", () => {
-          const field = node("input", "mt-input");
-          field.value = (contact.groups || []).join(", ");
-          field.placeholder = "Family, Team";
-          // Empty clears the groups.
-          dialog(`Groups of ${contact.name} (comma-separated)`, field, "Save", async () => {
-            try {
-              await api(`/contacts/${encodeURIComponent(contact.uid)}`, { method: "PUT", body: { groups: groupsFrom(field.value) } });
-              openPeople();
-              return true;
-            } catch (error) {
-              toast(error.message, "error");
-              return false;
-            }
-          }, true);
-        });
-        row.appendChild(editGroups);
-        const write = node("button", "mt-icon-btn");
-        write.type = "button";
-        write.title = "Write an email";
-        write.setAttribute("aria-label", "Write an email");
-        write.appendChild(icon("Mail"));
-        write.disabled = !contact.email;
-        write.addEventListener("click", () => writeTo([contact.email]));
-        const remove = node("button", "mt-icon-btn");
-        remove.type = "button";
-        remove.title = "Delete contact";
-        remove.setAttribute("aria-label", "Delete contact");
-        remove.appendChild(icon("Delete"));
-        remove.addEventListener("click", async () => {
-          try {
-            await api(`/contacts/${encodeURIComponent(contact.uid)}`, { method: "DELETE" });
-            openPeople();
-          } catch (error) {
-            toast(error.message, "error");
-          }
-        });
-        row.append(write, remove);
-        section.appendChild(row);
-      }
+      await api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: change });
+      if (message) toast(message);
     } catch (error) {
       toast(error.message, "error");
     }
-    view.appendChild(section);
-    const form = node("section", "web-settings__section");
-    form.appendChild(node("h3", "", "New contact"));
-    const name = node("input", "mt-input");
-    const email = node("input", "mt-input");
-    email.type = "email";
-    const phone = node("input", "mt-input");
-    const org = node("input", "mt-input");
-    const groupsInput = node("input", "mt-input");
-    groupsInput.placeholder = "Family, Team";
-    groupsInput.value = peopleGroup;
-    form.append(
-      labelled("Name ", name),
-      labelled("Email ", email),
-      labelled("Phone ", phone),
-      labelled("Company ", org),
-      labelled("Groups ", groupsInput)
-    );
-    const add = node("button", "mt-btn mt-btn--primary", "Add contact");
-    add.type = "button";
-    add.addEventListener("click", async () => {
+    ctReload();
+  }
+
+  function ctRender() {
+    const view = el("web-view");
+    if (!view || !view.classList.contains("web-ct")) return;
+    const list = ctVisible();
+    const groups = ctGroups();
+    const count = (g) => (g === "all" ? ctState.contacts.length : g === "fav" ? ctState.contacts.filter((c) => c.favorite).length : ctState.contacts.filter((c) => (c.groups || []).includes(g)).length);
+    if (ctState.group !== "all" && ctState.group !== "fav" && !groups.includes(ctState.group)) ctState.group = "all";
+
+    // Tabs: all, favorites, groups, new group. Drop a contact on a tab to add it.
+    const tabs = view.querySelector(".web-ct__tabs");
+    tabs.textContent = "";
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "Groups");
+    for (const [value, label] of [["all", "All contacts"], ["fav", "Favorites"], ...groups.map((g) => [g, g])]) {
+      const tab = ctButton(label, "web-ct__tab", () => { ctState.group = value; ctState.checked.clear(); ctRender(); });
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", String(ctState.group === value));
+      tab.appendChild(node("small", "", String(count(value))));
+      tab.dataset.group = value;
+      tabs.appendChild(tab);
+    }
+    tabs.appendChild(ctButton("", "web-ct__tab web-ct__tab--add", ctNewGroup, "Add", "New group"));
+
+    // Bulk actions for ticked contacts.
+    const picked = ctState.contacts.filter((c) => ctState.checked.has(c.uid));
+    const bulk = view.querySelector(".web-ct__bulk");
+    bulk.textContent = "";
+    bulk.hidden = !picked.length;
+    if (picked.length) {
+      const toGroup = node("select", "mt-input");
+      toGroup.setAttribute("aria-label", "Add the selected contacts to a group");
+      addOptions(toGroup, [["", "Add to group…"], ...groups.map((g) => [g, g])]);
+      toGroup.addEventListener("change", async () => {
+        const g = toGroup.value;
+        if (!g) return;
+        await Promise.all(picked.filter((c) => !(c.groups || []).includes(g)).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { groups: [...(c.groups || []), g] } }).catch((error) => toast(error.message, "error"))));
+        toast(`${picked.length} added to ${g}.`);
+        ctReload();
+      });
+      const remove = ctButton("Delete", "mt-btn", async () => {
+        if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = `Delete ${picked.length} contacts?`; remove.classList.add("mt-btn--danger"); return; }
+        await Promise.all(picked.map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "DELETE" }).catch((error) => toast(error.message, "error"))));
+        ctState.checked.clear();
+        toast(`${picked.length} contacts deleted.`);
+        ctReload();
+      }, "Delete");
+      bulk.append(
+        node("strong", "", `${picked.length} selected`), toGroup,
+        ctButton("Favorite", "mt-btn", async () => { await Promise.all(picked.filter((c) => !c.favorite).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { favorite: true } }).catch(() => {}))); ctReload(); }, "FavoriteStar"),
+        ctButton("Email", "mt-btn", () => { const to = picked.map((c) => c.email).filter(Boolean); if (to.length) writeTo(to); else toast("None of them has an email address.", "error"); }, "Mail"),
+        ctButton("Export", "mt-btn", () => ctDownload(picked, "contacts.vcf"), "Download"),
+        remove,
+        node("span", "web-ct__spacer"),
+        ctButton("Clear selection", "mt-btn mt-btn--link", () => { ctState.checked.clear(); ctRender(); }),
+      );
+    }
+
+    // List with letter headings, checkboxes and favorite stars.
+    const head = view.querySelector(".web-ct__listhead");
+    head.textContent = "";
+    const all = node("input");
+    all.type = "checkbox";
+    all.checked = list.length > 0 && list.every((c) => ctState.checked.has(c.uid));
+    all.setAttribute("aria-label", "Select all shown");
+    all.addEventListener("change", () => { list.forEach((c) => (all.checked ? ctState.checked.add(c.uid) : ctState.checked.delete(c.uid))); ctRender(); });
+    const allLabel = node("label", "web-ct__checkall");
+    allLabel.append(all, node("span", "", `${list.length} contact${list.length === 1 ? "" : "s"}`));
+    head.appendChild(allLabel);
+    const box = view.querySelector(".web-ct__list");
+    const keepScroll = box.scrollTop;
+    box.textContent = "";
+    box.setAttribute("role", "listbox");
+    box.setAttribute("aria-label", "Contacts");
+    const present = new Set();
+    let last = null;
+    for (const c of list) {
+      const letter = ctLetter(c);
+      if (letter !== last && !ctState.q) {
+        const h = node("div", "web-ct__letter", letter);
+        h.id = `web-ct-L-${letter}`;
+        box.appendChild(h);
+        present.add(letter);
+        last = letter;
+      }
+      const row = node("div", "web-ct__row");
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(ctState.selected === c.uid));
+      row.tabIndex = 0;
+      row.draggable = true;
+      row.dataset.uid = c.uid;
+      const check = node("input");
+      check.type = "checkbox";
+      check.checked = ctState.checked.has(c.uid);
+      check.setAttribute("aria-label", `Select ${ctName(c)}`);
+      check.addEventListener("click", (event) => event.stopPropagation());
+      check.addEventListener("change", () => { if (check.checked) ctState.checked.add(c.uid); else ctState.checked.delete(c.uid); ctRender(); });
+      const who = node("span", "web-ct__who");
+      who.append(node("b", "", ctName(c)), node("small", "", [c.org, c.email].filter(Boolean).join(" · ") || c.phone || ""));
+      row.append(check, ctAvatar(c), who, ctStar(c));
+      row.addEventListener("click", () => { ctState.selected = c.uid; ctRender(); });
+      row.addEventListener("keydown", (event) => { if (event.key === "Enter") { ctState.selected = c.uid; ctRender(); } });
+      box.appendChild(row);
+    }
+    if (!list.length) {
+      const empty = node("div", "web-ct__empty");
+      empty.append(icon("People"), node("p", "", ctState.q ? `No contact matches “${ctState.q}”.` : ctState.group === "all" ? "No contacts yet." : "No contacts in this group yet. Drag a contact onto the tab, or tick contacts and use Add to group."));
+      empty.appendChild(ctButton("New contact", "mt-btn mt-btn--primary", () => ctEditor(null), "Add"));
+      box.appendChild(empty);
+    }
+    box.scrollTop = keepScroll;
+    const rail = view.querySelector(".web-ct__rail");
+    rail.textContent = "";
+    if (!ctState.q && list.length > 8) {
+      for (const letter of "ABCDEFGHIJKLMNOPQRSTUVWXYZ#") {
+        const jump = ctButton(letter, "", () => el(`web-ct-L-${letter}`)?.scrollIntoView({ block: "start" }), null, `Jump to ${letter}`);
+        jump.textContent = letter;
+        jump.disabled = !present.has(letter);
+        rail.appendChild(jump);
+      }
+    }
+
+    const selected = ctState.contacts.find((c) => c.uid === ctState.selected);
+    view.classList.toggle("has-selection", Boolean(selected));
+    const detail = view.querySelector(".web-ct__detail");
+    detail.textContent = "";
+    detail.appendChild(selected ? ctDetail(selected) : ctNothing());
+  }
+
+  function ctNothing() {
+    const empty = node("div", "web-ct__empty");
+    empty.append(icon("People"), node("p", "", ctState.contacts.length ? "Select a contact to see the details." : "Your contacts appear here."));
+    empty.appendChild(node("p", "web-setting__hint", `Phones and mail apps sync these contacts with CardDAV at ${window.location.origin}/dav/ (mailbox address and password).`));
+    return empty;
+  }
+
+  function ctDetail(c) {
+    const box = node("div", "web-ct__card");
+    const head = node("div", "web-ct__dhead");
+    const titleBox = node("div", "web-ct__dtitle");
+    titleBox.append(node("h2", "", ctName(c)), node("p", "", [c.title, c.org].filter(Boolean).join(" · ")));
+    const actions = node("div", "web-ct__dacts");
+    if (c.email) actions.appendChild(ctButton("Email", "mt-btn mt-btn--primary", () => writeTo([c.email]), "Mail"));
+    if (c.phone) {
+      const call = node("a", "mt-btn", "Call");
+      call.href = `tel:${c.phone.replace(/[^\d+]/g, "")}`;
+      call.prepend(icon("Phone"));
+      actions.appendChild(call);
+    }
+    const remove = ctButton("Delete", "mt-btn", async () => {
+      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = `Delete ${ctName(c)}?`; remove.classList.add("mt-btn--danger"); return; }
       try {
-        await api("/contacts", {
-          method: "POST",
-          body: { name: name.value.trim(), email: email.value.trim(), phone: phone.value.trim(), org: org.value.trim(), groups: groupsFrom(groupsInput.value) },
-        });
-        toast("Contact added.");
-        openPeople();
+        await api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "DELETE" });
+        toast(`${ctName(c)} deleted.`);
+        ctState.selected = null;
       } catch (error) {
         toast(error.message, "error");
       }
-    });
-    form.appendChild(add);
-    view.appendChild(form);
+      ctReload();
+    }, "Delete");
+    actions.append(
+      ctButton("Edit", "mt-btn", () => ctEditor(c), "Edit"),
+      ctButton(c.favorite ? "Favorite" : "Add to favorites", "mt-btn", () => ctSave(c, { favorite: !c.favorite }), c.favorite ? "FavoriteStarFill" : "FavoriteStar"),
+      ctButton("vCard", "mt-btn", () => ctDownload([c], `${ctName(c).replace(/[^\w.-]+/g, "_")}.vcf`), "Download"),
+      remove,
+    );
+    titleBox.appendChild(actions);
+    const back = ctButton("", "mt-icon-btn web-ct__back", () => { ctState.selected = null; ctRender(); }, "ChevronLeft", "Back to the list");
+    head.append(back, ctAvatar(c, true), titleBox);
+    box.appendChild(head);
+    const cards = node("div", "web-ct__dbody");
+    const section = (title, rows) => {
+      const card = node("div", "web-ct__section");
+      card.appendChild(node("h3", "", title));
+      const kv = node("dl", "web-ct__kv");
+      for (const [label, value, href] of rows) {
+        kv.appendChild(node("dt", "", label));
+        const dd = node("dd");
+        if (href && value) {
+          const a = node("a", "", value);
+          a.href = href;
+          if (href.startsWith("#")) a.addEventListener("click", (event) => { event.preventDefault(); writeTo([value]); });
+          dd.appendChild(a);
+        } else dd.textContent = value || "—";
+        kv.appendChild(dd);
+      }
+      card.appendChild(kv);
+      return card;
+    };
+    const contactRows = [
+      ...(c.emails || []).map((m) => [`${m.type} email`, m.value, "#mail"]),
+      ...(c.phones || []).map((p) => [p.type, p.value, `tel:${p.value.replace(/[^\d+]/g, "")}`]),
+    ];
+    cards.appendChild(section("Contact", contactRows.length ? contactRows : [["Email", ""]]));
+    cards.appendChild(section("Work", [["Company", c.org], ["Job title", c.title]]));
+    const birthday = c.birthday ? new Date(`${c.birthday}T00:00:00`).toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" }) : "";
+    cards.appendChild(section("Personal", [["Address", c.address], ["Birthday", birthday]]));
+    const groupCard = node("div", "web-ct__section");
+    groupCard.appendChild(node("h3", "", "Groups"));
+    const tags = node("div", "web-ct__tags");
+    for (const g of c.groups || []) tags.appendChild(node("span", "web-ct__tag", g));
+    if (!(c.groups || []).length) tags.appendChild(node("p", "web-setting__hint", "Not in a group. Drag the contact onto a group tab, or use Edit."));
+    groupCard.appendChild(tags);
+    cards.appendChild(groupCard);
+    if (c.note) {
+      const note = node("div", "web-ct__section web-ct__section--wide");
+      note.append(node("h3", "", "Notes"), node("p", "web-ct__note", c.note));
+      cards.appendChild(note);
+    }
+    box.appendChild(cards);
+    return box;
   }
+
+  function ctNewGroup() {
+    const field = node("input", "mt-input");
+    field.maxLength = 60;
+    field.placeholder = "For example: Neighbours";
+    dialog("New group", field, "Create", () => {
+      const name = field.value.trim().replace(/,/g, " ");
+      if (!name) return false;
+      if (ctGroups().some((g) => g.toLowerCase() === name.toLowerCase())) {
+        ctState.group = ctGroups().find((g) => g.toLowerCase() === name.toLowerCase());
+      } else {
+        // A group exists on the server once a contact is in it; until then this browser keeps it.
+        localSetting("rmail.contacts.groups", JSON.stringify([...ctExtraGroups(), name]));
+        ctState.group = name;
+        toast(`Group “${name}” created. Drag contacts onto its tab or tick them and use Add to group.`);
+      }
+      ctRender();
+      return true;
+    });
+  }
+
+  // New contact (c null) or edit; only changed fields are sent on edit.
+  function ctEditor(c) {
+    const isNew = !c;
+    const data = c
+      ? { first: c.first || "", last: c.last || "", org: c.org || "", title: c.title || "", emails: (c.emails || []).map((e) => ({ ...e })), phones: (c.phones || []).map((p) => ({ ...p })), address: c.address || "", birthday: c.birthday || "", note: c.note || "", favorite: Boolean(c.favorite), groups: [...(c.groups || [])] }
+      : { first: "", last: "", org: "", title: "", emails: [{ type: "Work", value: "" }], phones: [{ type: "Mobile", value: "" }], address: "", birthday: "", note: "", favorite: ctState.group === "fav", groups: ctState.group !== "all" && ctState.group !== "fav" ? [ctState.group] : [] };
+    if (c && !c.first && !c.last && c.name) data.last = c.name;
+    const original = JSON.stringify(data);
+    const backdrop = node("div", "mt-dialog-backdrop");
+    const form = node("form", "mt-dialog web-ct__editor");
+    form.setAttribute("role", "dialog");
+    form.setAttribute("aria-modal", "true");
+    form.noValidate = true;
+    const head = node("div", "mt-dialog__head");
+    head.appendChild(node("h2", "mt-dialog__title", isNew ? "New contact" : "Edit contact"));
+    form.appendChild(head);
+    const body = node("div", "mt-dialog__body web-ct__form");
+    const text = (label, key, type, placeholder) => {
+      const input = node("input", "mt-input");
+      input.type = type || "text";
+      input.value = data[key];
+      if (placeholder) input.placeholder = placeholder;
+      input.addEventListener("input", () => { data[key] = input.value; });
+      body.appendChild(labelled(label, input));
+      return input;
+    };
+    const first = text("First name ", "first");
+    text("Last name ", "last");
+    text("Company ", "org");
+    text("Job title ", "title");
+    const multi = (label, key, types, kind) => {
+      const wrap = node("div", "web-ct__multi");
+      const draw = () => {
+        wrap.textContent = "";
+        data[key].forEach((item, index) => {
+          const row = node("div", "web-ct__multirow");
+          const type = node("select", "mt-input");
+          type.setAttribute("aria-label", `${label}type`);
+          addOptions(type, types.map((t) => [t, t]));
+          type.value = types.includes(item.type) ? item.type : types[types.length - 1];
+          item.type = type.value;
+          type.addEventListener("change", () => { item.type = type.value; });
+          const value = node("input", "mt-input");
+          value.type = kind;
+          value.value = item.value;
+          value.placeholder = kind === "email" ? "name@example.org" : "+43 …";
+          value.setAttribute("aria-label", `${label}${index + 1}`);
+          value.addEventListener("input", () => { item.value = value.value; });
+          row.append(type, value, ctButton("", "mt-icon-btn", () => { data[key].splice(index, 1); draw(); }, "Close", "Remove"));
+          wrap.appendChild(row);
+        });
+        wrap.appendChild(ctButton(kind === "email" ? "Add email" : "Add phone", "mt-btn mt-btn--link", () => { data[key].push({ type: types[0], value: "" }); draw(); wrap.querySelectorAll("input")[data[key].length - 1]?.focus(); }, "Add"));
+      };
+      draw();
+      body.appendChild(labelled(label, wrap));
+    };
+    multi("Email ", "emails", ["Work", "Home", "Other"], "email");
+    multi("Phone ", "phones", ["Mobile", "Work", "Home", "Fax", "Other"], "tel");
+    text("Address ", "address", "text", "Street, postcode, city");
+    text("Birthday ", "birthday", "date");
+    const groupsBox = node("div", "web-ct__checks");
+    const groupNames = [...new Set([...ctGroups(), ...data.groups])];
+    for (const g of groupNames) {
+      const label = node("label");
+      const box = node("input");
+      box.type = "checkbox";
+      box.checked = data.groups.includes(g);
+      box.addEventListener("change", () => { data.groups = box.checked ? [...data.groups, g] : data.groups.filter((x) => x !== g); });
+      label.append(box, node("span", "", g));
+      groupsBox.appendChild(label);
+    }
+    const favLabel = node("label");
+    const fav = node("input");
+    fav.type = "checkbox";
+    fav.checked = data.favorite;
+    fav.addEventListener("change", () => { data.favorite = fav.checked; });
+    favLabel.append(fav, node("span", "", "Favorite"));
+    groupsBox.appendChild(favLabel);
+    body.appendChild(labelled("Groups ", groupsBox));
+    const note = node("textarea", "mt-textarea");
+    note.rows = 4;
+    note.value = data.note;
+    note.addEventListener("input", () => { data.note = note.value; });
+    body.appendChild(labelled("Notes ", note));
+    const problem = node("p", "web-cal__problem");
+    problem.setAttribute("role", "alert");
+    body.appendChild(problem);
+    form.appendChild(body);
+    const foot = node("div", "mt-dialog__foot");
+    const cancel = ctButton("Cancel", "mt-btn", () => backdrop.remove());
+    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    save.type = "submit";
+    foot.append(cancel, save);
+    form.appendChild(foot);
+    backdrop.appendChild(form);
+    backdrop.addEventListener("keydown", (event) => { if (event.key === "Escape") backdrop.remove(); });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const clean = { ...data, emails: data.emails.map((m) => ({ type: m.type, value: m.value.trim() })).filter((m) => m.value), phones: data.phones.map((p) => ({ type: p.type, value: p.value.trim() })).filter((p) => p.value) };
+      for (const k of ["first", "last", "org", "title", "address", "birthday"]) clean[k] = clean[k].trim();
+      if (!clean.first && !clean.last && !clean.org && !clean.emails.length) { problem.textContent = "Enter at least a name, a company or an email address."; first.focus(); return; }
+      const bad = clean.emails.find((m) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(m.value));
+      if (bad) { problem.textContent = `“${bad.value}” is not an email address. Check it or remove the line.`; return; }
+      const before = JSON.parse(original);
+      const body = isNew ? clean : Object.fromEntries(Object.entries(clean).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[k])));
+      if (!isNew && !Object.keys(body).length) return backdrop.remove();
+      save.disabled = true;
+      try {
+        if (isNew) {
+          const created = await api("/contacts", { method: "POST", body });
+          ctState.selected = created.uid;
+        } else {
+          await api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body });
+        }
+        const twin = ctState.contacts.find((x) => x.uid !== c?.uid && clean.emails.some((m) => (x.emails || []).some((n) => n.value.toLowerCase() === m.value.toLowerCase())));
+        toast(twin ? `Saved. ${ctName(twin)} has the same email address.` : isNew ? "Contact added." : "Saved.");
+        backdrop.remove();
+        ctReload();
+      } catch (error) {
+        problem.textContent = error.message;
+        save.disabled = false;
+      }
+    });
+    document.body.appendChild(backdrop);
+    first.focus();
+  }
+
+  // Drag a contact onto a group tab (or Favorites) to add it there.
+  document.addEventListener("dragstart", (event) => {
+    const row = event.target.closest?.(".web-ct__row");
+    if (row) { event.dataTransfer.setData("text/plain", row.dataset.uid); event.dataTransfer.effectAllowed = "copy"; }
+  });
+  document.addEventListener("dragover", (event) => {
+    const tab = event.target.closest?.(".web-ct__tab[data-group]");
+    if (!tab || tab.dataset.group === "all") return;
+    event.preventDefault();
+    tab.classList.add("is-drop");
+  });
+  document.addEventListener("dragleave", (event) => event.target.closest?.(".web-ct__tab")?.classList.remove("is-drop"));
+  document.addEventListener("drop", (event) => {
+    const tab = event.target.closest?.(".web-ct__tab[data-group]");
+    if (!tab || tab.dataset.group === "all") return;
+    event.preventDefault();
+    tab.classList.remove("is-drop");
+    const c = ctState.contacts.find((x) => x.uid === event.dataTransfer.getData("text/plain"));
+    if (!c) return;
+    const g = tab.dataset.group;
+    if (g === "fav") return c.favorite ? null : ctSave(c, { favorite: true }, `${ctName(c)} added to favorites.`);
+    if (!(c.groups || []).includes(g)) ctSave(c, { groups: [...(c.groups || []), g] }, `${ctName(c)} added to ${g}.`);
+  });
+  document.addEventListener("keydown", (event) => {
+    const view = el("web-view");
+    if (!view || !view.classList.contains("web-ct") || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target.closest("input, textarea, select") || document.querySelector(".mt-dialog-backdrop")) return;
+    const list = ctVisible();
+    const index = list.findIndex((c) => c.uid === ctState.selected);
+    if (event.key === "/") { event.preventDefault(); el("web-ct-search").focus(); }
+    else if (event.key === "n") { event.preventDefault(); ctEditor(null); }
+    else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next = list[Math.max(0, Math.min(list.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)))];
+      if (next) { ctState.selected = next.uid; ctRender(); view.querySelector(`.web-ct__row[data-uid="${CSS.escape(next.uid)}"]`)?.scrollIntoView({ block: "nearest" }); }
+    }
+  });
 
   // ---- notifications, shortcuts, theme -------------------------------------------
 
