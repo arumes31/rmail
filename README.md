@@ -118,7 +118,16 @@ because they need DNS and signature downloads.
 
 - **`OUTBOUND_DNS_SERVER`** (required): resolver for outbound MX lookups,
   FCrDNS, MTA-STS and DNS health. Without it the outbound queue does not start.
-  Prefer a local DNSSEC-validating resolver (for example unbound).
+  Prefer a local DNSSEC-validating resolver (for example unbound). Use the
+  same recursive resolver for rspamd (compose `dns:`): Spamhaus refuses
+  lookups that arrive through public or ISP forwarders (answer
+  `127.255.255.254`), and then its blocklists silently score nothing. Images
+  built before the October 2026 root key rollover need the current trust
+  anchors (DS 20326 and 38696 from data.iana.org/root-anchors) in `root.key`.
+- **`MX_DNSBL_ZONES`** (optional): IP blocklists checked when a sender
+  connects, for example `zen.spamhaus.org`; a listed sender is rejected. The
+  shipped rspamd config leaves IP lists to rmail, so without this setting no
+  IP blocklist is checked at all.
 - **`HTTP_TRUSTED_PROXIES`** (required in the compose example): the reverse
   proxy's address as rmail sees it. Without it every web client shares the
   proxy's IP, so one attacker's failed logins lock everybody out of webmail,

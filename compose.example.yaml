@@ -132,6 +132,10 @@ services:
       # Resolver for MX lookups, FCrDNS, MTA-STS and DNS health; the queue
       # does not start without it. Prefer a DNSSEC-validating resolver.
       OUTBOUND_DNS_SERVER: "${OUTBOUND_DNS_SERVER:?}"
+      # Connection-time IP blocklists (rejects listed senders at MAIL), for
+      # example zen.spamhaus.org. Spamhaus answers only resolvers that query
+      # it directly: use a local recursive resolver, not a public forwarder.
+      MX_DNSBL_ZONES: "${MX_DNSBL_ZONES:-}"
       # The reverse proxy's address (as rmail sees it), so rate limits and
       # login throttling see real client IPs instead of one proxy IP.
       HTTP_TRUSTED_PROXIES: "${HTTP_TRUSTED_PROXIES:?}"
