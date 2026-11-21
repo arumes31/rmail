@@ -115,6 +115,23 @@ impl AdminUserLookup for PgAdminUsers {
         })
     }
 
+    fn has_passkey(&self, username: &str) -> crate::admin_session::SetTotpFuture<'_> {
+        let username = username.to_owned();
+        Box::pin(async move {
+            tokio::time::timeout(
+                DB_TIMEOUT,
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM rmail.admin_passkey_list($1))",
+                )
+                .bind(&username)
+                .fetch_one(&self.pool),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+        })
+    }
+
     fn totp(&self, username: &str) -> crate::admin_session::TotpFuture<'_> {
         let username = username.to_owned();
         Box::pin(async move {

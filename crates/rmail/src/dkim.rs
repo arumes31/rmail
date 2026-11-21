@@ -358,7 +358,7 @@ pub(crate) fn from_count(message: &[u8]) -> usize {
 
 /// Unfolded value of the (first) `From:` header: the one webmail and IMAP
 /// display, so policy checks act on the sender the reader sees.
-fn first_from_value(message: &[u8]) -> Option<String> {
+pub(crate) fn first_from_value(message: &[u8]) -> Option<String> {
     let (headers, _) = split_message(message)?;
     let field = headers
         .iter()

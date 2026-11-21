@@ -459,7 +459,7 @@ impl ContentFilter {
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
         hostname: Option<&str>,
-        local_sender: bool,
+        claim: SenderClaim,
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
@@ -474,15 +474,7 @@ impl ContentFilter {
         let mut verdict = match self.rspamd.as_ref() {
             Some(rspamd) => {
                 self.rspamd_verdict(
-                    rspamd,
-                    message,
-                    sender,
-                    recipients,
-                    helo,
-                    client_ip,
-                    hostname,
-                    local_sender,
-                    allowed,
+                    rspamd, message, sender, recipients, helo, client_ip, hostname, claim, allowed,
                 )
                 .await?
             }
@@ -543,7 +535,7 @@ impl ContentFilter {
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
         hostname: Option<&str>,
-        local_sender: bool,
+        claim: SenderClaim,
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         let request = crate::rspamd::CheckRequest {
@@ -560,7 +552,12 @@ impl ContentFilter {
         };
         // Forged senders: own domains must authenticate, others' DMARC holds.
         let loopback = client_ip.is_some_and(|ip| ip.is_loopback());
-        let dmarc_quarantine = sender_authentication(&result.symbols, local_sender && !loopback)?;
+        let claim = if loopback {
+            SenderClaim::default()
+        } else {
+            claim
+        };
+        let dmarc_quarantine = sender_authentication(&result.symbols, claim)?;
         use crate::rspamd::RspamdPolicy;
         let thresholds = match &self.settings {
             Some(settings) => settings.for_recipients(recipients).await,
@@ -599,34 +596,83 @@ impl ContentFilter {
     }
 }
 
+/// Which sender addresses of an MX message claim a domain hosted here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SenderClaim {
+    /// An address in `From:` is ours.
+    pub from_local: bool,
+    /// The envelope sender (`MAIL FROM`) is ours.
+    pub envelope_local: bool,
+    /// The envelope domain equals the (single) `From:` domain, so rspamd's
+    /// SPF result speaks for the From domain.
+    pub aligned: bool,
+}
+
+impl SenderClaim {
+    /// `From:` counts as local when any address in it is ours, even when it
+    /// is malformed or names several mailboxes (rspamd's DMARC skips those).
+    pub fn of(message: &[u8], sender: Option<&str>, is_local: impl Fn(&str) -> bool) -> Self {
+        let domain = |address: &str| {
+            address
+                .rsplit_once('@')
+                .map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+        };
+        let envelope = sender.and_then(domain);
+        let from = crate::dkim::from_address(message).and_then(|a| domain(&a));
+        let from_local = match &from {
+            Some(from) => is_local(from),
+            None => crate::dkim::first_from_value(message).is_some_and(|value| {
+                value
+                    .split(|c: char| c.is_whitespace() || "<>,;:()\"[]".contains(c))
+                    .filter_map(domain)
+                    .any(|d| is_local(&d))
+            }),
+        };
+        Self {
+            from_local,
+            envelope_local: envelope.as_deref().is_some_and(&is_local),
+            aligned: envelope.is_some() && envelope == from,
+        }
+    }
+}
+
 /// Sender authentication from rspamd's SPF / DKIM / DMARC symbols.
 ///
-/// A sender from a domain hosted here (`local_sender`, envelope or From) on
-/// an unauthenticated MX connection must pass DMARC, or SPF or DKIM when the
-/// domain publishes no DMARC record; anything else is a forgery of our own
-/// users and is refused. For every domain a DMARC `p=reject` failure is
-/// refused too. Returns whether a `p=quarantine` failure asks for Junk.
+/// Mail on an unauthenticated MX connection that claims one of our domains
+/// must prove it: a local `From:` needs DMARC to pass, or (no DMARC record)
+/// SPF for that very domain; a local envelope sender needs SPF, or DMARC of
+/// the same domain. Rspamd's `R_SPF_ALLOW` / `R_DKIM_ALLOW` name no domain, so
+/// they only count when aligned. A failure is refused when the domain's own
+/// DMARC policy is reject or quarantine, and filed as Junk otherwise
+/// (`p=none` or no record: mailing lists and forwarders break DKIM/SPF).
+/// For every domain a DMARC `p=reject` failure is refused. Returns whether
+/// the message goes to Junk.
 fn sender_authentication(
     symbols: &[crate::rspamd::RspamdSymbol],
-    local_sender: bool,
+    claim: SenderClaim,
 ) -> Result<bool, Failure> {
     let has = |name: &str| symbols.iter().any(|s| s.name == name);
-    if local_sender {
-        let verified = has("DMARC_POLICY_ALLOW")
-            || (has("DMARC_NA") && (has("R_SPF_ALLOW") || has("R_DKIM_ALLOW")));
-        if !verified {
-            if has("DMARC_DNSFAIL") || has("R_SPF_DNSFAIL") || has("R_DKIM_TEMPFAIL") {
-                return Err(Failure::temporary(
-                    "4.7.5",
-                    "Cannot verify the local sender right now; try again later",
-                ));
-            }
+    let dmarc_pass = has("DMARC_POLICY_ALLOW");
+    let spf_pass = has("R_SPF_ALLOW");
+    let from_ok = !claim.from_local || dmarc_pass || (has("DMARC_NA") && spf_pass && claim.aligned);
+    let envelope_ok = !claim.envelope_local || spf_pass || (dmarc_pass && claim.aligned);
+    let mut junk = false;
+    if !(from_ok && envelope_ok) {
+        if has("DMARC_DNSFAIL") || has("R_SPF_DNSFAIL") || has("R_DKIM_TEMPFAIL") {
+            return Err(Failure::temporary(
+                "4.7.5",
+                "Cannot verify the local sender right now; try again later",
+            ));
+        }
+        if has("DMARC_POLICY_REJECT") || has("DMARC_POLICY_QUARANTINE") {
             return Err(Failure::new(
                 550,
                 "5.7.1",
                 "Sender address of a local domain is not authenticated; sign in and send through port 587",
             ));
         }
+        junk = true;
     }
     if has("DMARC_POLICY_REJECT") {
         return Err(Failure::new(
@@ -635,7 +681,7 @@ fn sender_authentication(
             "Rejected by the DMARC policy of the sender's domain",
         ));
     }
-    Ok(has("DMARC_POLICY_QUARANTINE"))
+    Ok(junk || has("DMARC_POLICY_QUARANTINE"))
 }
 
 /// rspamd's verdict for both directions. With rspamd's `reject = null`
@@ -1356,16 +1402,9 @@ impl MxSink {
         let mut scan_pending = false;
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
-            // The envelope sender or the From: address claims a domain hosted here.
-            let local_sender = [self.sender.clone(), crate::dkim::from_address(message)]
-                .into_iter()
-                .flatten()
-                .filter_map(|address| {
-                    address
-                        .rsplit_once('@')
-                        .map(|(_, d)| d.to_ascii_lowercase())
-                })
-                .any(|domain| matches!(self.directory.is_local_domain(&domain), Ok(true)));
+            let claim = SenderClaim::of(message, self.sender.as_deref(), |domain| {
+                matches!(self.directory.is_local_domain(domain), Ok(true))
+            });
             let verdict = runtime.block_on(self.filter.check(
                 message,
                 self.sender.as_deref(),
@@ -1373,7 +1412,7 @@ impl MxSink {
                 Some(self.client.1.as_str()).filter(|h| !h.is_empty()),
                 self.client.0,
                 self.client_hostname.as_deref(),
-                local_sender,
+                claim,
                 self.allowed,
             ));
             match verdict {
@@ -2196,6 +2235,7 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'stati
 mod tests {
     #[test]
     fn forged_local_senders_and_dmarc_reject_are_refused() {
+        use super::SenderClaim;
         let symbols = |names: &[&str]| -> Vec<crate::rspamd::RspamdSymbol> {
             names
                 .iter()
@@ -2205,27 +2245,78 @@ mod tests {
                 })
                 .collect()
         };
-        let check =
-            |names: &[&str], local: bool| super::sender_authentication(&symbols(names), local);
+        let from = SenderClaim {
+            from_local: true,
+            ..SenderClaim::default()
+        };
+        let aligned = SenderClaim {
+            from_local: true,
+            envelope_local: true,
+            aligned: true,
+        };
+        let check = |names: &[&str], claim: SenderClaim| {
+            super::sender_authentication(&symbols(names), claim)
+        };
         // Our own domain, authenticated by DMARC: accepted.
-        assert!(!check(&["DMARC_POLICY_ALLOW", "R_SPF_ALLOW"], true).unwrap());
-        // Our own domain from outside, failing DMARC: refused even under p=quarantine.
-        let forged = check(&["DMARC_POLICY_QUARANTINE", "R_SPF_FAIL"], true).unwrap_err();
+        assert!(!check(&["DMARC_POLICY_ALLOW", "R_SPF_ALLOW"], aligned).unwrap());
+        // Our own domain from outside, failing a strict DMARC policy: refused.
+        let forged = check(&["DMARC_POLICY_QUARANTINE", "R_SPF_FAIL"], from).unwrap_err();
         assert_eq!((forged.code, forged.status.as_str()), (550, "5.7.1"));
-        // SPF passing but not aligned with From (DMARC fails): still refused.
-        assert!(check(&["DMARC_POLICY_SOFTFAIL", "R_SPF_ALLOW"], true).is_err());
+        // p=none (mailing lists break DKIM): Junk, not a bounce.
+        assert!(check(&["DMARC_POLICY_SOFTFAIL", "R_SPF_ALLOW"], from).unwrap());
         // DNS trouble: try again later, not a bounce.
-        assert_eq!(check(&["DMARC_DNSFAIL"], true).unwrap_err().code, 451);
-        // A hosted domain without a DMARC record: SPF or DKIM is enough.
-        assert!(check(&["DMARC_NA", "R_DKIM_ALLOW"], true).is_ok());
-        assert!(check(&["DMARC_NA", "R_SPF_FAIL", "R_DKIM_NA"], true).is_err());
+        assert_eq!(check(&["DMARC_DNSFAIL"], from).unwrap_err().code, 451);
+        // No DMARC record: SPF counts only for the From domain itself.
+        assert!(!check(&["DMARC_NA", "R_SPF_ALLOW"], aligned).unwrap());
+        assert!(check(&["DMARC_NA", "R_SPF_ALLOW"], from).unwrap());
+        assert!(check(&["DMARC_NA", "R_DKIM_ALLOW"], from).unwrap());
+        // A local envelope sender needs SPF (or aligned DMARC).
+        let envelope = SenderClaim {
+            envelope_local: true,
+            ..SenderClaim::default()
+        };
+        assert!(check(&["DMARC_POLICY_ALLOW", "R_SPF_FAIL"], envelope).unwrap());
+        assert!(!check(&["R_SPF_ALLOW"], envelope).unwrap());
         // Other domains: their DMARC policy decides.
+        let foreign = SenderClaim::default();
         assert_eq!(
-            check(&["DMARC_POLICY_REJECT"], false).unwrap_err().code,
+            check(&["DMARC_POLICY_REJECT"], foreign).unwrap_err().code,
             550
         );
-        assert!(check(&["DMARC_POLICY_QUARANTINE"], false).unwrap());
-        assert!(!check(&["R_SPF_FAIL", "DMARC_NA"], false).unwrap());
+        assert!(check(&["DMARC_POLICY_QUARANTINE"], foreign).unwrap());
+        assert!(!check(&["R_SPF_FAIL", "DMARC_NA"], foreign).unwrap());
+    }
+
+    #[test]
+    fn sender_claim_sees_local_addresses_in_odd_from_headers() {
+        use super::SenderClaim;
+        let local = |d: &str| d == "example.org";
+        let msg = |from: &str| format!("From: {from}\r\nSubject: s\r\n\r\nb\r\n").into_bytes();
+        let claim = SenderClaim::of(
+            &msg("CEO <ceo@example.org>"),
+            Some("x@attacker.test"),
+            local,
+        );
+        assert!(claim.from_local && !claim.envelope_local && !claim.aligned);
+        // Two mailboxes, or a malformed From: still a claim on our domain.
+        let two = SenderClaim::of(
+            &msg("\"CEO\" <ceo@example.org>, <x@attacker.test>"),
+            None,
+            local,
+        );
+        assert!(two.from_local);
+        let broken = SenderClaim::of(&msg("<ceo@Example.org> ("), None, local);
+        assert!(broken.from_local);
+        let same = SenderClaim::of(&msg("ceo@example.org"), Some("bounce@example.org"), local);
+        assert!(same.from_local && same.envelope_local && same.aligned);
+        assert_eq!(
+            SenderClaim::of(&msg("a@other.test"), Some("b@other.test"), local),
+            SenderClaim {
+                from_local: false,
+                envelope_local: false,
+                aligned: true
+            }
+        );
     }
 
     use super::*;
@@ -2962,7 +3053,7 @@ mod tests {
                 None,
                 None,
                 None,
-                false,
+                SenderClaim::default(),
                 false,
             )
             .await
@@ -3066,7 +3157,7 @@ mod tests {
                 None,
                 None,
                 None,
-                false,
+                SenderClaim::default(),
                 false,
             )
             .await
@@ -3079,7 +3170,7 @@ mod tests {
                 None,
                 None,
                 None,
-                false,
+                SenderClaim::default(),
                 true,
             )
             .await
