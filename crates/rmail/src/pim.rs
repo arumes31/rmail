@@ -180,6 +180,10 @@ pub fn escape(value: &str) -> String {
 /// iCalendar date/date-time -> ISO 8601 (`2026-11-13`, `2026-11-13T10:00:00Z`).
 fn iso(value: &str) -> String {
     let v = value.trim();
+    // The byte slices below need ASCII; stored text may hold anything.
+    if !v.is_ascii() {
+        return v.to_owned();
+    }
     if v.len() >= 8 && v[..8].chars().all(|c| c.is_ascii_digit()) {
         let date = format!("{}-{}-{}", &v[..4], &v[4..6], &v[6..8]);
         if v.len() >= 15 && v.as_bytes()[8] == b'T' {
@@ -1914,9 +1918,11 @@ fn task_properties(extras: &TaskExtras) -> Result<Vec<(&'static str, String)>, &
             String::new()
         } else {
             // UTC (`…Z`, what the web page sends) or a local wall time.
-            let utc = r.len() == 17 && r.ends_with('Z');
+            // ASCII first: the byte slices below would panic mid-character.
+            let utc = r.is_ascii() && r.len() == 17 && r.ends_with('Z');
             let r = if utc { &r[..16] } else { r };
-            let ok = r.len() == 16
+            let ok = r.is_ascii()
+                && r.len() == 16
                 && valid_day(&r[..10])
                 && r.as_bytes()[10] == b'T'
                 && r[11..13].parse::<u8>().is_ok_and(|h| h < 24)
@@ -2076,6 +2082,14 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
     .into_bytes()
 }
 
+/// Serialises read-modify-write of task files between webmail and the
+/// reminder sweep (CalDAV clients still write without it).
+static TASKS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tasks_lock() -> std::sync::MutexGuard<'static, ()> {
+    TASKS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Reminders older than this when first seen (server was down) are skipped.
 const REMINDER_GRACE_SECS: i64 = 24 * 3600;
 
@@ -2092,7 +2106,10 @@ pub fn send_due_reminders(
     let Ok(owners) = std::fs::read_dir(dav_root) else {
         return 0;
     };
-    for owner in owners.filter_map(|e| e.ok()).take(10_000) {
+    for owner in owners
+        .filter_map(|e| e.ok())
+        .take(crate::dav_server::MAX_ITEMS)
+    {
         let Ok(address) = owner.file_name().into_string() else {
             continue;
         };
@@ -2103,11 +2120,16 @@ pub fn send_due_reminders(
         let Ok(files) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for file in files.filter_map(|e| e.ok()).take(10_000) {
+        for file in files
+            .filter_map(|e| e.ok())
+            .take(crate::dav_server::MAX_ITEMS)
+        {
             let path = file.path();
             if path.extension().and_then(|e| e.to_str()) != Some("ics") {
                 continue;
             }
+            // Held from read to write so a webmail edit in between is not lost.
+            let guard = tasks_lock();
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -2151,6 +2173,7 @@ pub fn send_due_reminders(
             if crate::util::write_atomic(&path, marked.as_bytes(), 0o600).is_err() {
                 continue;
             }
+            drop(guard);
             match crate::webmail::file_copy(mail_root, &address, "INBOX", &mail, &[]) {
                 Ok(()) => sent += 1,
                 Err(_) => eprintln!("rmail: could not deliver a To Do reminder to {address}"),
@@ -2261,6 +2284,7 @@ async fn create_task(
     if !crate::dav_server::fits(&path, ics.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
     }
+    let _guard = tasks_lock();
     match std::fs::write(path, ics) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
@@ -2325,6 +2349,7 @@ async fn complete_task(
         ));
     }
     let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
+    let _guard = tasks_lock();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
@@ -2334,7 +2359,7 @@ async fn complete_task(
     if !crate::dav_server::fits(&path, out.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
     }
-    match std::fs::write(&path, out) {
+    match crate::util::write_atomic(&path, out.as_bytes(), 0o600) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
     }
@@ -2351,6 +2376,7 @@ async fn delete_task(
     if !safe_uid(&uid) {
         return reply(StatusCode::BAD_REQUEST, "invalid id");
     }
+    let _guard = tasks_lock();
     match std::fs::remove_file(state.tasks_dir(&user).join(format!("{uid}.ics"))) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::NOT_FOUND, "not found"),
@@ -2982,7 +3008,7 @@ async fn update_contact(
     if !crate::dav_server::fits(&path, card.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
     }
-    match std::fs::write(&path, card) {
+    match crate::util::write_atomic(&path, card.as_bytes(), 0o600) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
     }
@@ -3089,12 +3115,23 @@ async fn import_contacts(
             };
             let path = dir.join(format!("{uid}.vcf"));
             // Importing the same file twice must not duplicate or overwrite.
-            let created = std::fs::OpenOptions::new()
+            let created = match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
-                .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
-            if created.is_ok() {
+            {
+                // A half-written card is removed, never left behind.
+                Ok(mut file) => {
+                    let written = std::io::Write::write_all(&mut file, text.as_bytes()).is_ok();
+                    drop(file);
+                    if !written {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    written
+                }
+                Err(_) => false,
+            };
+            if created {
                 imported += 1;
             } else {
                 skipped += 1;
@@ -3308,6 +3345,28 @@ TRIGGER;VALUE=DATE-TIME:{trigger}\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\
         let bad: TaskChange = serde_json::from_str(r#"{"reminder":"2026-13-01T10:00"}"#).unwrap();
         assert!(task_properties(&bad.extras).is_err());
         assert_eq!(task_repeat("FREQ=WEEKLY;INTERVAL=2"), "custom");
+    }
+
+    #[test]
+    fn non_ascii_times_do_not_panic() {
+        assert_eq!(iso("20261201T1€0000"), "20261201T1€0000");
+        assert_eq!(iso("20261201T100000Z"), "2026-12-01T10:00:00Z");
+        // 16 bytes with `€` across byte 10: slicing `[..10]` used to panic.
+        for reminder in ["2026-12-0€T1:0", "2026-12-01T10€Z", "2026-12-01T€:00"] {
+            let bad: TaskChange =
+                serde_json::from_value(serde_json::json!({ "reminder": reminder })).unwrap();
+            assert!(task_properties(&bad.extras).is_err(), "{reminder}");
+        }
+    }
+
+    #[test]
+    fn tasks_lock_survives_a_panicking_holder() {
+        let _ = std::thread::spawn(|| {
+            let _guard = tasks_lock();
+            panic!("poison the lock");
+        })
+        .join();
+        drop(tasks_lock());
     }
 
     #[test]

@@ -1383,33 +1383,43 @@ pub struct TimeRangeFilter {
 
 impl TimeRangeFilter {
     pub fn matches(&self, ics: &str) -> bool {
-        // Extract DTSTART from ICS
-        let dtstart = ics
+        // shortcut: recurrences are not expanded, so any series matches;
+        // over-reporting is safe, dropping an event is not.
+        if ics
             .lines()
-            .find(|l| l.starts_with("DTSTART"))
-            .and_then(|l| l.split_once(':').map(|(_, val)| val.trim()));
-
-        let dtend = ics
-            .lines()
-            .find(|l| l.starts_with("DTEND"))
-            .and_then(|l| l.split_once(':').map(|(_, val)| val.trim()))
-            .or(dtstart);
-
-        if let (Some(ev_start), Some(ev_end)) = (dtstart, dtend) {
-            if let Some(ref query_start) = self.start
-                && ev_end < query_start.as_str()
-            {
-                return false;
-            }
-            if let Some(ref query_end) = self.end
-                && ev_start >= query_end.as_str()
-            {
-                return false;
-            }
-            true
-        } else {
-            true
+            .any(|l| l.starts_with("RRULE") || l.starts_with("RDATE"))
+        {
+            return true;
         }
+        // DTSTART/DTEND of the first event or task, not of a VTIMEZONE.
+        let (mut dtstart, mut dtend, mut inside) = (None, None, false);
+        for line in ics.lines() {
+            let value = || line.split_once(':').map(|(_, val)| val.trim());
+            if line.starts_with("BEGIN:VEVENT") || line.starts_with("BEGIN:VTODO") {
+                inside = true;
+            } else if line.starts_with("END:VEVENT") || line.starts_with("END:VTODO") {
+                break;
+            } else if inside && dtstart.is_none() && line.starts_with("DTSTART") {
+                dtstart = value();
+            } else if inside && dtend.is_none() && line.starts_with("DTEND") {
+                dtend = value();
+            }
+        }
+        let Some(ev_start) = dtstart else {
+            return true;
+        };
+        if let Some(ref query_end) = self.end
+            && ev_start >= query_end.as_str()
+        {
+            return false;
+        }
+        // Without DTEND (DURATION or none) the end is unknown: keep it.
+        if let (Some(ev_end), Some(query_start)) = (dtend, &self.start)
+            && ev_end < query_start.as_str()
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -3125,5 +3135,37 @@ fn build_custom_prop_response(
         href: res.path.clone(),
         propstats,
         status: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TimeRangeFilter;
+
+    fn week_2026() -> TimeRangeFilter {
+        TimeRangeFilter {
+            start: Some("20260302T000000Z".into()),
+            end: Some("20260309T000000Z".into()),
+        }
+    }
+
+    #[test]
+    fn time_range_keeps_series_and_events_without_dtend() {
+        let weekly = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:w\r\nDTSTART:20250106T100000Z\r\n\
+            DTEND:20250106T110000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(week_2026().matches(weekly));
+
+        // VTIMEZONE first: its DTSTART (1970) must not be read as the event's.
+        let zoned = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Vienna\r\n\
+            BEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+            BEGIN:VEVENT\r\nUID:z\r\nDTSTART;TZID=Europe/Vienna:20260304T100000\r\n\
+            DURATION:PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(week_2026().matches(zoned));
+        let later = zoned.replace("20260304T100000", "20260401T100000");
+        assert!(!week_2026().matches(&later));
+
+        let past = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:p\r\nDTSTART:20250106T100000Z\r\n\
+            DTEND:20250106T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(!week_2026().matches(past));
     }
 }
