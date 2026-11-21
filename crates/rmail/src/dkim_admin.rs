@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::admin_auth::AdminAuthorizer;
+use crate::admin_scope::valid_domain;
 use crate::dkim::DkimKey;
 
 const MAX_DOMAINS: usize = 4096;
@@ -271,16 +272,6 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(content);
     out
-}
-
-fn valid_domain(domain: &str) -> bool {
-    !domain.is_empty()
-        && domain.len() <= 253
-        && !domain.starts_with('.')
-        && !domain.contains("..")
-        && domain
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
 fn valid_selector(selector: &str) -> bool {

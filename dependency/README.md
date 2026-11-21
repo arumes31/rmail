@@ -32,7 +32,6 @@ Generated from `Cargo.toml` files, `Cargo.lock` (261 packages), `rust-toolchain.
 | url | 2.5.8 | `=2.5.8` | `pkg:cargo/url@2.5.8` | production | yes | rmail |
 | tempfile | 3.27.0 | `=3.27.0` | `pkg:cargo/tempfile@3.27.0` | production | yes | rmail |
 | serde / serde_json | 1.0.229 / 1.0.154 | `1.0` | `pkg:cargo/serde@1.0.229` | production | yes | all |
-| libc (Linux) | 0.2.191 | `=0.2.191` | `pkg:cargo/libc@0.2.191` | production | yes | rmail |
 | rusqlite | 0.37.0 | `0.37` (bundled) | `pkg:cargo/rusqlite@0.37.0` | production | yes | rmail-import |
 | rustls-pemfile | 2.2.0 | `2.2.0` | `pkg:cargo/rustls-pemfile@2.2.0` | production | yes | rmail-tls |
 | x509-parser | 0.18.1 | `0.18.1` | `pkg:cargo/x509-parser@0.18.1` | production | yes | rmail-tls |
@@ -43,7 +42,7 @@ Generated from `Cargo.toml` files, `Cargo.lock` (261 packages), `rust-toolchain.
 | rcgen | 0.14.10 | `0.14.10` (ring, pem, crypto) | `pkg:cargo/rcgen@0.14.10` | production | yes | rmail (ACME placeholder certificate; also used by instant-acme CSR) |
 | time | 0.3.55 | `0.3.55` | `pkg:cargo/time@0.3.55` | production | yes | rmail (placeholder validity) |
 
-Dev-only: rcgen 0.14.10 (rmail-tls tests), rsa 0.9.10, p256 0.13, rand 0.8, time 0.3.55, tower 0.5, rusqlite (tests). Full transitive set: `Cargo.lock` (261 packages).
+Dev-only: rcgen 0.14.10 (rmail-tls tests), rsa 0.9.10, p256 0.13, time 0.3.55, tower 0.5, rusqlite (tests). Full transitive set: `Cargo.lock` (261 packages).
 
 ## Codec bundle (`codec/components.json`)
 
