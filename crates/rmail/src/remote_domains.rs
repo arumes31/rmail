@@ -116,7 +116,8 @@ impl RemoteDomainsAdmin {
 
     /// Activate the stored policy (startup).
     pub async fn load(&self) {
-        if let Ok(policy) = self.stored().await {
+        let value = crate::admin_settings::startup_setting(&self.pool, KEY).await;
+        if let Some(policy) = value.and_then(|v| serde_json::from_value(v).ok()) {
             activate(policy);
         }
     }
