@@ -7,8 +7,8 @@
 //!
 //! Supported actions: `if`/`elsif`/`else`, `stop`, `keep`, `discard`,
 //! `fileinto`, `redirect` and `reject`. Supported tests: `true`, `false`,
-//! `allof`, `anyof`, `not`, `exists`, `header`, `address`, `envelope` and
-//! `size`. Everything else (including `:regex`, `:count`/`:value` relations,
+//! `allof`, `anyof`, `not`, `exists`, `header`, `address`, `envelope`,
+//! `size` and `body` (`:raw` and `:text`, over the first 512 KiB of text). Everything else (including `:regex`, `:count`/`:value` relations,
 //! `i;ascii-numeric` and the extension actions) is reported as
 //! [`EvalError::Unsupported`] so a caller can refuse the script instead of
 //! silently dropping its effect.
@@ -98,6 +98,9 @@ impl std::error::Error for EvalError {}
 
 /// The bounded facts a script may test.
 pub struct MessageView<'a> {
+    raw: &'a [u8],
+    /// The message's readable text, extracted when a `body` test first asks.
+    text: std::cell::OnceCell<String>,
     headers: Vec<(String, String)>,
     pub size: u64,
     pub envelope_from: Option<&'a str>,
@@ -107,7 +110,7 @@ pub struct MessageView<'a> {
 impl<'a> MessageView<'a> {
     /// Split the header block from `raw` and unfold continuation lines.
     pub fn new(
-        raw: &[u8],
+        raw: &'a [u8],
         envelope_from: Option<&'a str>,
         envelope_to: &'a str,
     ) -> Result<Self, EvalError> {
@@ -147,6 +150,8 @@ impl<'a> MessageView<'a> {
             headers.push((name.to_ascii_lowercase(), value.to_owned()));
         }
         Ok(Self {
+            raw,
+            text: std::cell::OnceCell::new(),
             headers,
             size: raw.len() as u64,
             envelope_from,
@@ -168,6 +173,89 @@ impl<'a> MessageView<'a> {
             .filter(move |(known, _)| *known == name)
             .map(|(_, value)| value.as_str()))
     }
+}
+
+/// Most text a `body` test searches.
+pub const MAX_BODY_TEXT: usize = 512 * 1024;
+
+impl MessageView<'_> {
+    /// Text of the plain and HTML parts (tags dropped), bounded.
+    fn body_text(&self) -> &str {
+        self.text.get_or_init(|| {
+            let mut out = String::new();
+            for part in crate::mime::parts(self.raw) {
+                if part.attachment || out.len() >= MAX_BODY_TEXT {
+                    continue;
+                }
+                let text = match part.media_type.as_str() {
+                    "text/plain" => part.text(),
+                    "text/html" => html_text(&part.text()),
+                    _ => continue,
+                };
+                out.push_str(&text);
+                out.push('\n');
+            }
+            truncate_to(out, MAX_BODY_TEXT)
+        })
+    }
+
+    /// The undecoded body, bounded.
+    fn raw_body(&self) -> String {
+        let body = crate::mime::split(self.raw).1;
+        truncate_to(
+            String::from_utf8_lossy(&body[..body.len().min(MAX_BODY_TEXT)]).into_owned(),
+            MAX_BODY_TEXT,
+        )
+    }
+}
+
+fn truncate_to(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// Visible text of HTML: tags, scripts and styles dropped, common entities decoded.
+fn html_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        let lower: String = tag.chars().take(8).collect::<String>().to_ascii_lowercase();
+        let skip_to = if lower.starts_with("<script") {
+            tag.to_ascii_lowercase().find("</script").map(|i| i + 8)
+        } else if lower.starts_with("<style") {
+            tag.to_ascii_lowercase().find("</style").map(|i| i + 7)
+        } else {
+            Some(0)
+        };
+        let after = skip_to.and_then(|i| tag[i..].find('>').map(|j| i + j + 1));
+        match after {
+            Some(end) => {
+                out.push(' ');
+                rest = &tag[end..];
+            }
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    // Runs of spaces collapse to one, as a mail client shows them.
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Reject a script that uses a construct this interpreter cannot execute.
@@ -216,6 +304,12 @@ fn check_test(test: &Test) -> Result<(), EvalError> {
         Test::Not { test, .. } => check_test(test),
         Test::Exists { .. } | Test::Header { .. } | Test::Size { .. } => Ok(()),
         Test::Address { options, .. } | Test::Envelope { options, .. } => check_options(options),
+        Test::Body {
+            options, transform, ..
+        } => match transform {
+            crate::sieve::BodyTransform::Content(_) => Err(EvalError::Unsupported),
+            _ => check_options(options),
+        },
         _ => Err(EvalError::Unsupported),
     }
 }
@@ -443,6 +537,23 @@ fn evaluate(
         } else {
             message.size < *limit
         }),
+        Test::Body {
+            options,
+            transform,
+            keys,
+            ..
+        } => {
+            check_options(options)?;
+            match transform {
+                crate::sieve::BodyTransform::Raw => {
+                    any_key(&message.raw_body(), keys, options, work)
+                }
+                crate::sieve::BodyTransform::Text => {
+                    any_key(message.body_text(), keys, options, work)
+                }
+                crate::sieve::BodyTransform::Content(_) => Err(EvalError::Unsupported),
+            }
+        }
         _ => Err(EvalError::Unsupported),
     }
 }
@@ -608,6 +719,50 @@ mod tests {
 
     const MESSAGE: &[u8] =
         b"From: sender@example.org\r\nTo: alice@example.test\r\nSubject: Hello World\r\nX-Tag: a\r\nX-Tag: b\r\n\r\nbody\r\n";
+
+    #[test]
+    fn body_tests_search_plain_and_html_text() {
+        let mail = concat!(
+            "From: shop@example.org\r\nSubject: Offer\r\nMIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n",
+            "--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour invoice number 42\r\n",
+            "--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Pay <b>NOW</b> &amp; save</p><script>hidden secret</script>\r\n",
+            "--b--\r\n"
+        );
+        let rule = |test: &str| {
+            format!("require [\"body\", \"fileinto\"];\nif {test} {{ fileinto \"Hit\"; }}\n")
+        };
+        let hit = |test: &str| {
+            run_script(&rule(test), mail.as_bytes())
+                .unwrap()
+                .actions
+                .contains(&Action::FileInto {
+                    mailbox: "Hit".into(),
+                    copy: false,
+                })
+        };
+        assert!(hit("body :text :contains \"invoice number\""));
+        assert!(
+            hit("body :text :contains \"pay now & save\""),
+            "html text, case-insensitive, entities decoded"
+        );
+        let view = MessageView::new(mail.as_bytes(), None, "a@example.test").unwrap();
+        assert!(
+            !hit("body :text :contains \"hidden secret\""),
+            "script text is not body text: {:?}",
+            view.body_text()
+        );
+        assert!(hit(
+            "allof (header :contains \"from\" \"shop\", body :contains \"invoice\")"
+        ));
+        assert!(!hit(
+            "allof (header :contains \"from\" \"bank\", body :contains \"invoice\")"
+        ));
+        assert!(hit(
+            "anyof (header :contains \"from\" \"bank\", body :contains \"invoice\")"
+        ));
+        assert!(hit("body :raw :contains \"<b>NOW</b>\""));
+    }
 
     #[test]
     fn header_and_exists_tests_route_to_a_folder() {
@@ -821,7 +976,7 @@ mod tests {
         let view = MessageView::new(MESSAGE, None, "alice@example.test").unwrap();
         for source in [
             "require [\"vacation\"];\nvacation :mime \"away\";\n",
-            "require [\"fileinto\", \"body\"];\nif body :contains \"x\" { fileinto \"B\"; }\n",
+            "require [\"fileinto\", \"body\"];\nif body :content \"image\" :contains \"x\" { fileinto \"B\"; }\n",
             "require [\"regex\"];\nif header :regex \"subject\" \"H.*\" { keep; }\n",
             "require [\"variables\"];\nset \"x\" \"y\";\n",
         ] {

@@ -631,6 +631,12 @@ async fn serve() -> Result<(), String> {
             users.clone(),
             layout.root.join("dav"),
         ));
+        // To Do reminders arrive as mail from todo@<domain>, also with no browser open.
+        tokio::spawn(rmail::pim::reminder_loop(
+            layout.root.join("dav"),
+            layout.mail.clone(),
+            config.mail_hostname.clone(),
+        ));
         // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
         // WEBAUTHN_ORIGIN. A mismatching origin turns passkeys off, not the server.
         let passkeys = match rmail::passkeys::PasskeyService::from_env(

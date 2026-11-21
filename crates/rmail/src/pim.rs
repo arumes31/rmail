@@ -1650,24 +1650,120 @@ fn remove(
     }
 }
 
-fn task_json(text: &str, file: &str) -> Option<Value> {
-    let fields = lines(text);
-    if !fields.iter().any(|(n, _, v)| n == "BEGIN" && v == "VTODO") {
-        return None;
+/// The first VTODO's own properties (nested VALARMs excluded), unfolded,
+/// values still escaped; and its first alarm's date-time trigger, if any.
+type TodoParts = (Vec<(String, String, String)>, Option<String>);
+
+fn todo_parts(text: &str) -> Option<TodoParts> {
+    let mut props = Vec::new();
+    let mut trigger = None;
+    let (mut inside, mut depth, mut seen) = (false, 0usize, false);
+    for line in crate::itip::unfold(text) {
+        let upper = line.trim().to_ascii_uppercase();
+        if !inside {
+            if upper == "BEGIN:VTODO" && !seen {
+                inside = true;
+                seen = true;
+                depth = 1;
+            }
+            continue;
+        }
+        if upper.starts_with("BEGIN:") {
+            depth += 1;
+            continue;
+        }
+        if upper.starts_with("END:") {
+            depth -= 1;
+            if depth == 0 {
+                inside = false;
+            }
+            continue;
+        }
+        if !line.contains(':') {
+            continue;
+        }
+        let (name, params, value) = crate::itip::split_line(&line);
+        if depth == 1 {
+            props.push((
+                bare_name(&name).to_ascii_uppercase(),
+                params.to_owned(),
+                value.to_owned(),
+            ));
+        } else if depth == 2
+            && trigger.is_none()
+            && name.eq_ignore_ascii_case("TRIGGER")
+            && params.to_ascii_uppercase().contains("DATE-TIME")
+        {
+            trigger = Some(value.trim().to_owned());
+        }
     }
-    let get = |name: &str| {
-        fields
+    seen.then_some((props, trigger))
+}
+
+/// The web UI's name for an `RRULE` (`custom` for rules it cannot edit).
+fn task_repeat(rule: &str) -> &'static str {
+    let rule = rule.to_ascii_uppercase();
+    let has = |part: &str| rule.split(';').any(|p| p == part);
+    let freq = rule
+        .split(';')
+        .find_map(|p| p.strip_prefix("FREQ="))
+        .unwrap_or("");
+    let plain = rule
+        .split(';')
+        .all(|p| p.starts_with("FREQ=") || p == "INTERVAL=1" || p == "BYDAY=MO,TU,WE,TH,FR");
+    match freq {
+        "WEEKLY" if has("BYDAY=MO,TU,WE,TH,FR") && plain => "weekdays",
+        "DAILY" if plain => "daily",
+        "WEEKLY" if plain => "weekly",
+        "MONTHLY" if plain => "monthly",
+        "YEARLY" if plain => "yearly",
+        _ => "custom",
+    }
+}
+
+fn task_json(text: &str, file: &str) -> Option<Value> {
+    let (props, trigger) = todo_parts(text)?;
+    let raw = |name: &str| {
+        props
             .iter()
             .find(|(n, _, _)| n == name)
-            .map(|(_, _, v)| v.clone())
+            .map(|(_, p, v)| (p.clone(), v.clone()))
     };
+    let get = |name: &str| raw(name).map(|(_, v)| unescape(&v).trim().to_owned());
     let completed = get("STATUS").is_some_and(|s| s.eq_ignore_ascii_case("COMPLETED"));
+    let priority: u8 = get("PRIORITY").and_then(|p| p.parse().ok()).unwrap_or(0);
+    let steps: Vec<Value> = props
+        .iter()
+        .filter(|(n, _, _)| n == "X-RMAIL-STEP")
+        .map(|(_, params, value)| {
+            json!({ "text": unescape(value).trim(), "done": params.to_ascii_uppercase().contains("X-DONE=TRUE") })
+        })
+        .collect();
+    let list = raw("CATEGORIES")
+        .map(|(_, v)| {
+            groups_of(&format!("CATEGORIES:{v}\r\n"))
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    // A local (floating) or UTC date-time; the page shows it in its zone.
+    let reminder = trigger.map(|t| iso(&t));
     Some(json!({
         "uid": file.trim_end_matches(".ics"),
         "summary": get("SUMMARY").unwrap_or_default(),
         "notes": get("DESCRIPTION").unwrap_or_default(),
-        "due": get("DUE").map(|d| iso(&d)),
+        "due": get("DUE").map(|d| iso(&d).chars().take(10).collect::<String>()),
         "completed": completed,
+        "completed_at": get("COMPLETED").map(|c| iso(&c)),
+        "created": get("CREATED").or_else(|| get("DTSTAMP")).map(|c| iso(&c)),
+        "important": (1..=4).contains(&priority),
+        "list": list,
+        "my_day": get("X-RMAIL-MYDAY").unwrap_or_default(),
+        "steps": steps,
+        "reminder": reminder,
+        "repeat": get("RRULE").map_or("none", |r| task_repeat(&r)),
+        "order": get("X-RMAIL-ORDER").and_then(|o| o.parse::<f64>().ok()),
     }))
 }
 
@@ -1701,6 +1797,411 @@ struct NewTask {
     due: Option<String>,
     #[serde(default)]
     notes: String,
+    #[serde(flatten)]
+    extras: TaskExtras,
+}
+
+#[derive(Deserialize, Debug)]
+struct TaskStep {
+    text: String,
+    #[serde(default)]
+    done: bool,
+}
+
+/// The To Do fields besides title, due date and notes; on update only the
+/// fields present change.
+#[derive(Deserialize, Default, Debug)]
+struct TaskExtras {
+    important: Option<bool>,
+    /// The list (stored as the task's category); empty for the default list.
+    list: Option<String>,
+    /// The day the task was added to My Day (`YYYY-MM-DD`), empty to remove.
+    my_day: Option<String>,
+    steps: Option<Vec<TaskStep>>,
+    /// Local date and time of the reminder (`YYYY-MM-DDTHH:MM`), empty to remove.
+    reminder: Option<String>,
+    /// none, daily, weekdays, weekly, monthly or yearly.
+    repeat: Option<String>,
+    /// Position in the user's own order.
+    order: Option<f64>,
+}
+
+#[derive(Deserialize, Default, Debug)]
+struct TaskChange {
+    completed: Option<bool>,
+    summary: Option<String>,
+    notes: Option<String>,
+    /// `YYYY-MM-DD`, or empty to remove the due date.
+    due: Option<String>,
+    #[serde(flatten)]
+    extras: TaskExtras,
+}
+
+/// `YYYY-MM-DD` is a real date.
+fn valid_day(day: &str) -> bool {
+    let b = day.as_bytes();
+    day.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && time::Month::try_from(day[5..7].parse::<u8>().unwrap_or(0))
+            .ok()
+            .zip(day[..4].parse::<i32>().ok())
+            .and_then(|(m, y)| {
+                time::Date::from_calendar_date(y, m, day[8..10].parse().unwrap_or(0)).ok()
+            })
+            .is_some()
+}
+
+/// Replacement lines (empty removes) for each To Do field present.
+fn task_properties(extras: &TaskExtras) -> Result<Vec<(&'static str, String)>, &'static str> {
+    let mut out = Vec::new();
+    if let Some(important) = extras.important {
+        out.push((
+            "PRIORITY",
+            if important {
+                "PRIORITY:1\r\n".to_owned()
+            } else {
+                String::new()
+            },
+        ));
+    }
+    if let Some(list) = &extras.list {
+        let list = list.trim();
+        out.push((
+            "CATEGORIES",
+            if list.is_empty() {
+                String::new()
+            } else {
+                categories_line(&[list.to_owned()]).ok_or("check the list name")?
+            },
+        ));
+    }
+    if let Some(day) = &extras.my_day {
+        let day = day.trim();
+        if !day.is_empty() && !valid_day(day) {
+            return Err("check the My Day date");
+        }
+        out.push((
+            "X-RMAIL-MYDAY",
+            if day.is_empty() {
+                String::new()
+            } else {
+                format!("X-RMAIL-MYDAY:{day}\r\n")
+            },
+        ));
+    }
+    if let Some(steps) = &extras.steps {
+        if steps.len() > 100 {
+            return Err("at most 100 steps");
+        }
+        let mut lines = String::new();
+        for step in steps {
+            let text = step.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if text.chars().count() > 300 || text.chars().any(char::is_control) {
+                return Err("check the steps");
+            }
+            let done = if step.done { ";X-DONE=TRUE" } else { "" };
+            lines.push_str(&format!("X-RMAIL-STEP{done}:{}\r\n", escape(text)));
+        }
+        out.push(("X-RMAIL-STEP", lines));
+    }
+    if let Some(reminder) = &extras.reminder {
+        let r = reminder.trim();
+        let alarm = if r.is_empty() {
+            String::new()
+        } else {
+            // UTC (`…Z`, what the web page sends) or a local wall time.
+            let utc = r.len() == 17 && r.ends_with('Z');
+            let r = if utc { &r[..16] } else { r };
+            let ok = r.len() == 16
+                && valid_day(&r[..10])
+                && r.as_bytes()[10] == b'T'
+                && r[11..13].parse::<u8>().is_ok_and(|h| h < 24)
+                && r.as_bytes()[13] == b':'
+                && r[14..16].parse::<u8>().is_ok_and(|m| m < 60);
+            if !ok {
+                return Err("check the reminder");
+            }
+            let at = format!(
+                "{}T{}{}00{}",
+                r[..10].replace('-', ""),
+                &r[11..13],
+                &r[14..16],
+                if utc { "Z" } else { "" }
+            );
+            format!(
+                "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER;VALUE=DATE-TIME:{at}\r\nEND:VALARM\r\n"
+            )
+        };
+        out.push(("VALARM", alarm));
+    }
+    if let Some(repeat) = &extras.repeat {
+        let rule = match repeat.as_str() {
+            "none" | "" => "",
+            "daily" => "FREQ=DAILY",
+            "weekdays" => "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            "weekly" => "FREQ=WEEKLY",
+            "monthly" => "FREQ=MONTHLY",
+            "yearly" => "FREQ=YEARLY",
+            _ => return Err("check the repeat"),
+        };
+        out.push((
+            "RRULE",
+            if rule.is_empty() {
+                String::new()
+            } else {
+                format!("RRULE:{rule}\r\n")
+            },
+        ));
+    }
+    if let Some(order) = extras.order {
+        if !order.is_finite() {
+            return Err("check the order");
+        }
+        out.push(("X-RMAIL-ORDER", format!("X-RMAIL-ORDER:{order}\r\n")));
+    }
+    Ok(out)
+}
+
+/// The task text with the first VTODO's `property` lines (or, for `VALARM`,
+/// its alarms) replaced by `replacement`, which goes right before
+/// `END:VTODO`. Alarms and other nested parts keep their own lines.
+fn with_todo_property(text: &str, property: &str, replacement: &str) -> String {
+    let alarm = property == "VALARM";
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    let (mut inside, mut done, mut depth, mut dropping) = (false, false, 0usize, false);
+    for line in text.split_inclusive('\n') {
+        if line.starts_with([' ', '\t']) {
+            if !dropping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        let upper = line.trim_end().to_ascii_uppercase();
+        if !inside {
+            if upper == "BEGIN:VTODO" && !done {
+                inside = true;
+                depth = 1;
+            }
+            dropping = false;
+            out.push_str(line);
+            continue;
+        }
+        if upper.starts_with("BEGIN:") {
+            depth += 1;
+            if alarm && depth == 2 && upper == "BEGIN:VALARM" {
+                dropping = true;
+                continue;
+            }
+        } else if upper.starts_with("END:") {
+            if depth == 1 {
+                out.push_str(replacement);
+                out.push_str(line);
+                inside = false;
+                done = true;
+                dropping = false;
+                continue;
+            }
+            depth -= 1;
+            if alarm && dropping && depth == 1 {
+                dropping = false;
+                continue;
+            }
+        }
+        if alarm {
+            if !dropping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        let name = line.split([':', ';']).next().unwrap_or("");
+        dropping = depth == 1 && bare_name(name.trim()).eq_ignore_ascii_case(property);
+        if !dropping {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// When a reminder trigger is due: its instant (UTC), from `20261122T173000Z`
+/// or a wall time (read as UTC: other apps write UTC or relative triggers).
+fn trigger_instant(trigger: &str) -> Option<time::OffsetDateTime> {
+    let (moment, _) = parse_ics(trigger)?;
+    moment.1?;
+    Some(at_time(moment).assume_utc())
+}
+
+/// The reminder mail for one task, from `To Do <todo@domain>` to `owner`.
+fn reminder_mail(owner: &str, task: &Value, hostname: &str, now: u64) -> Vec<u8> {
+    use base64::Engine as _;
+    let domain = owner.rsplit_once('@').map_or(hostname, |(_, d)| d);
+    let summary = task["summary"].as_str().unwrap_or("(no title)");
+    let mut body = format!("Reminder: {summary}\n");
+    if let Some(due) = task["due"].as_str() {
+        body.push_str(&format!("Due: {due}\n"));
+    }
+    if let Some(steps) = task["steps"].as_array().filter(|s| !s.is_empty()) {
+        body.push_str("\nSteps:\n");
+        for step in steps {
+            let mark = if step["done"].as_bool().unwrap_or(false) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            body.push_str(&format!("{mark} {}\n", step["text"].as_str().unwrap_or("")));
+        }
+    }
+    if let Some(notes) = task["notes"].as_str().filter(|n| !n.is_empty()) {
+        body.push_str(&format!("\n{notes}\n"));
+    }
+    body.push_str(&format!("\nOpen To Do: https://{hostname}/web/\n"));
+    let encoded = base64::engine::general_purpose::STANDARD.encode(body.replace('\n', "\r\n"));
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect();
+    format!(
+        "From: To Do <todo@{domain}>\r\nTo: <{owner}>\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <todo-{}@{domain}>\r\n\
+Auto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        crate::webmail::encode_header(&format!("Reminder: {summary}")),
+        crate::queue_dsn::rfc5322_date(now),
+        crate::util::random_hex(12).unwrap_or_else(|| now.to_string()),
+        lines.join("\r\n"),
+    )
+    .into_bytes()
+}
+
+/// Reminders older than this when first seen (server was down) are skipped.
+const REMINDER_GRACE_SECS: i64 = 24 * 3600;
+
+/// Due task reminders under `dav_root`: each open task whose alarm time has
+/// come gets one mail in its owner's inbox; `X-RMAIL-REMINDED` remembers the
+/// trigger it was sent for, so a moved reminder fires again.
+pub fn send_due_reminders(
+    dav_root: &Path,
+    mail_root: &Path,
+    hostname: &str,
+    now: time::OffsetDateTime,
+) -> usize {
+    let mut sent = 0;
+    let Ok(owners) = std::fs::read_dir(dav_root) else {
+        return 0;
+    };
+    for owner in owners.filter_map(|e| e.ok()).take(10_000) {
+        let Ok(address) = owner.file_name().into_string() else {
+            continue;
+        };
+        if !address.contains('@') {
+            continue;
+        }
+        let dir = owner.path().join("calendars").join("tasks");
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.filter_map(|e| e.ok()).take(10_000) {
+            let path = file.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ics") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some((props, Some(trigger))) = todo_parts(&text) else {
+                continue;
+            };
+            let value = |name: &str| {
+                props
+                    .iter()
+                    .find(|(n, _, _)| n == name)
+                    .map(|(_, _, v)| v.trim().to_owned())
+            };
+            if value("STATUS").is_some_and(|s| s.eq_ignore_ascii_case("COMPLETED"))
+                || value("X-RMAIL-REMINDED").as_deref() == Some(trigger.as_str())
+            {
+                continue;
+            }
+            let Some(at) = trigger_instant(&trigger) else {
+                continue;
+            };
+            let late = (now - at).whole_seconds();
+            if !(0..=REMINDER_GRACE_SECS).contains(&late) {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some(task) = task_json(&text, name) else {
+                continue;
+            };
+            let mail = reminder_mail(
+                &address,
+                &task,
+                hostname,
+                u64::try_from(now.unix_timestamp()).unwrap_or(0),
+            );
+            // Mark first: a failed write must not mail the user every minute.
+            let marked = with_todo_property(
+                &text,
+                "X-RMAIL-REMINDED",
+                &format!("X-RMAIL-REMINDED:{trigger}\r\n"),
+            );
+            if crate::util::write_atomic(&path, marked.as_bytes(), 0o600).is_err() {
+                continue;
+            }
+            match crate::webmail::file_copy(mail_root, &address, "INBOX", &mail, &[]) {
+                Ok(()) => sent += 1,
+                Err(_) => eprintln!("rmail: could not deliver a To Do reminder to {address}"),
+            }
+        }
+    }
+    sent
+}
+
+/// Checks for due task reminders once a minute.
+pub async fn reminder_loop(dav_root: PathBuf, mail_root: PathBuf, hostname: String) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let (dav, mail, host) = (dav_root.clone(), mail_root.clone(), hostname.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            send_due_reminders(&dav, &mail, &host, time::OffsetDateTime::now_utc())
+        })
+        .await;
+    }
+}
+
+/// The status lines for done / open.
+fn status_lines(completed: bool) -> [(&'static str, String); 3] {
+    [
+        (
+            "STATUS",
+            if completed {
+                "STATUS:COMPLETED\r\n".to_owned()
+            } else {
+                "STATUS:NEEDS-ACTION\r\n".to_owned()
+            },
+        ),
+        (
+            "PERCENT-COMPLETE",
+            if completed {
+                "PERCENT-COMPLETE:100\r\n".to_owned()
+            } else {
+                String::new()
+            },
+        ),
+        (
+            "COMPLETED",
+            if completed {
+                format!("COMPLETED:{}\r\n", crate::itip::stamp_now())
+            } else {
+                String::new()
+            },
+        ),
+    ]
 }
 
 fn task_ics(uid: &str, summary: &str, due: Option<&str>, notes: &str, completed: bool) -> String {
@@ -1743,8 +2244,19 @@ async fn create_task(
         },
         None => None,
     };
+    let properties = match task_properties(&task.extras) {
+        Ok(properties) => properties,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+    };
     let uid = new_uid();
-    let ics = task_ics(&uid, summary, due.as_deref(), task.notes.trim(), false);
+    let ics = properties.iter().fold(
+        with_todo_property(
+            &task_ics(&uid, summary, due.as_deref(), task.notes.trim(), false),
+            "CREATED",
+            &format!("CREATED:{}\r\n", crate::itip::stamp_now()),
+        ),
+        |ics, (name, line)| with_todo_property(&ics, name, line),
+    );
     let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
     if !crate::dav_server::fits(&path, ics.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
@@ -1755,17 +2267,14 @@ async fn create_task(
     }
 }
 
-#[derive(Deserialize)]
-struct TaskUpdate {
-    completed: bool,
-}
-
-/// Mark a task done or open again (other fields are kept).
+/// Change the fields present in the request (done, title, notes, due date,
+/// importance, list, My Day, steps, reminder, repeat, order); everything
+/// else in the task stays as other apps wrote it.
 async fn complete_task(
     State(state): State<Arc<PimState>>,
     headers: HeaderMap,
     UrlPath(uid): UrlPath<String>,
-    Json(update): Json<TaskUpdate>,
+    Json(change): Json<TaskChange>,
 ) -> Response {
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -1773,29 +2282,55 @@ async fn complete_task(
     if !safe_uid(&uid) {
         return reply(StatusCode::BAD_REQUEST, "invalid id");
     }
+    let mut properties = match task_properties(&change.extras) {
+        Ok(properties) => properties,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+    };
+    if let Some(completed) = change.completed {
+        properties.extend(status_lines(completed));
+    }
+    if let Some(summary) = &change.summary {
+        let summary = summary.trim();
+        if summary.is_empty() || summary.len() > MAX_FIELD {
+            return reply(StatusCode::BAD_REQUEST, "give the task a title");
+        }
+        properties.push(("SUMMARY", format!("SUMMARY:{}\r\n", escape(summary))));
+    }
+    if let Some(notes) = &change.notes {
+        if notes.len() > MAX_FIELD {
+            return reply(StatusCode::BAD_REQUEST, "the note is too long");
+        }
+        let notes = notes.trim();
+        properties.push((
+            "DESCRIPTION",
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("DESCRIPTION:{}\r\n", escape(notes))
+            },
+        ));
+    }
+    if let Some(due) = &change.due {
+        let due = due.trim();
+        if !due.is_empty() && !valid_day(due) {
+            return reply(StatusCode::BAD_REQUEST, "check the due date");
+        }
+        properties.push((
+            "DUE",
+            if due.is_empty() {
+                String::new()
+            } else {
+                format!("DUE;VALUE=DATE:{}\r\n", due.replace('-', ""))
+            },
+        ));
+    }
     let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
     let Ok(text) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
-    // Drop the old status lines and insert the new ones before END:VTODO.
-    let mut out = String::with_capacity(text.len() + 40);
-    for line in text.split_inclusive('\n') {
-        let upper = line.to_ascii_uppercase();
-        if upper.starts_with("STATUS")
-            || upper.starts_with("PERCENT-COMPLETE")
-            || upper.starts_with("COMPLETED")
-        {
-            continue;
-        }
-        if upper.starts_with("END:VTODO") {
-            out.push_str(if update.completed {
-                "STATUS:COMPLETED\r\nPERCENT-COMPLETE:100\r\n"
-            } else {
-                "STATUS:NEEDS-ACTION\r\n"
-            });
-        }
-        out.push_str(line);
-    }
+    let out = properties.iter().fold(text, |text, (name, line)| {
+        with_todo_property(&text, name, line)
+    });
     if !crate::dav_server::fits(&path, out.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
     }
@@ -2634,6 +3169,147 @@ async fn export_contacts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn due_task_reminders_are_mailed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let dav = dir.path().join("dav");
+        let mail = dir.path().join("mail");
+        let tasks = dav
+            .join("anna@example.test")
+            .join("calendars")
+            .join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let task = |uid: &str, trigger: &str, status: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:Pay the bill {uid}\r\nDUE;VALUE=DATE:20261122\r\n\
+X-RMAIL-STEP;X-DONE=TRUE:Scan it\r\nSTATUS:{status}\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\n\
+TRIGGER;VALUE=DATE-TIME:{trigger}\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        std::fs::write(
+            tasks.join("due.ics"),
+            task("due", "20261122T080000Z", "NEEDS-ACTION"),
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("later.ics"),
+            task("later", "20261122T100000Z", "NEEDS-ACTION"),
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("done.ics"),
+            task("done", "20261122T080000Z", "COMPLETED"),
+        )
+        .unwrap();
+        let now = trigger_instant("20261122T080030Z").unwrap();
+        assert_eq!(send_due_reminders(&dav, &mail, "mail.example.test", now), 1);
+        assert_eq!(
+            send_due_reminders(&dav, &mail, "mail.example.test", now),
+            0,
+            "only once"
+        );
+        assert!(
+            std::fs::read_to_string(tasks.join("due.ics"))
+                .unwrap()
+                .contains("X-RMAIL-REMINDED:20261122T080000Z")
+        );
+        let inbox = crate::user_mailbox::user_maildir_path(
+            &mail,
+            &crate::imap::AuthenticatedUser {
+                username: "anna".into(),
+                domain: Some("example.test".into()),
+            },
+        )
+        .unwrap();
+        // Delivered unread into the inbox itself (cur/ without the Seen flag).
+        let delivered: Vec<_> = ["new", "cur"]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(inbox.join(d)).into_iter().flatten())
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(delivered.len(), 1);
+        let name = delivered[0].file_name().to_string_lossy().into_owned();
+        let flags = name.split_once(":2,").map_or("", |(_, f)| f);
+        assert!(!flags.contains('S'), "unread: {name}");
+        let raw = std::fs::read(delivered[0].path()).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("From: To Do <todo@example.test>"));
+        assert!(text.contains("Subject: Reminder: Pay the bill due"));
+        let body = crate::mime::parts(&raw)[0].text();
+        assert!(
+            body.contains("Due: 2026-11-22") && body.contains("[x] Scan it"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn task_edits_keep_other_fields_and_alarms_apart() {
+        let ics = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20261101T080000Z\r\n",
+            "SUMMARY:Pay the bill\r\nDESCRIPTION:From the phone\r\nX-APPLE-SORT-ORDER:5\r\n",
+            "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Old alarm\r\nTRIGGER;VALUE=DATE-TIME:20261120T090000\r\nEND:VALARM\r\n",
+            "STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+        );
+        let read = task_json(ics, "t1.ics").unwrap();
+        assert_eq!(
+            read["notes"], "From the phone",
+            "the alarm's DESCRIPTION is not the note"
+        );
+        assert_eq!(read["reminder"], "2026-11-20T09:00:00");
+        let change: TaskChange = serde_json::from_str(
+            r#"{"important":true,"list":"Home","my_day":"2026-11-21","steps":[{"text":"Scan, then pay","done":true},{"text":"File it"}],
+                "reminder":"2026-11-22T18:30","repeat":"monthly","order":2.5,"due":"2026-11-22","notes":"New note"}"#,
+        )
+        .unwrap();
+        let mut properties = task_properties(&change.extras).unwrap();
+        properties.push(("DESCRIPTION", "DESCRIPTION:New note\r\n".to_owned()));
+        properties.push(("DUE", "DUE;VALUE=DATE:20261122\r\n".to_owned()));
+        properties.extend(status_lines(true));
+        let edited = properties
+            .iter()
+            .fold(ics.to_owned(), |t, (n, l)| with_todo_property(&t, n, l));
+        assert!(!edited.contains("Old alarm"));
+        assert_eq!(edited.matches("BEGIN:VALARM").count(), 1);
+        assert!(
+            edited.contains("X-APPLE-SORT-ORDER:5"),
+            "other apps' fields stay"
+        );
+        assert!(edited.find("END:VTODO") > edited.find("TRIGGER;VALUE=DATE-TIME:20261122T183000"));
+        let read = task_json(&edited, "t1.ics").unwrap();
+        assert_eq!(read["important"], true);
+        assert_eq!(read["list"], "Home");
+        assert_eq!(read["my_day"], "2026-11-21");
+        assert_eq!(read["steps"][0]["text"], "Scan, then pay");
+        assert_eq!(read["steps"][0]["done"], true);
+        assert_eq!(read["steps"][1]["done"], false);
+        assert_eq!(read["reminder"], "2026-11-22T18:30:00");
+        assert_eq!(read["repeat"], "monthly");
+        assert_eq!(read["order"], 2.5);
+        assert_eq!(read["due"], "2026-11-22");
+        assert_eq!(read["notes"], "New note");
+        assert_eq!(read["completed"], true);
+        assert!(read["completed_at"].is_string());
+        // Removing fields again.
+        let clear: TaskChange = serde_json::from_str(
+            r#"{"important":false,"list":"","my_day":"","steps":[],"reminder":"","repeat":"none"}"#,
+        )
+        .unwrap();
+        let cleared = task_properties(&clear.extras)
+            .unwrap()
+            .iter()
+            .fold(edited, |t, (n, l)| with_todo_property(&t, n, l));
+        let read = task_json(&cleared, "t1.ics").unwrap();
+        assert_eq!(read["important"], false);
+        assert_eq!(read["list"], "");
+        assert_eq!(read["steps"].as_array().unwrap().len(), 0);
+        assert!(read["reminder"].is_null());
+        assert_eq!(read["repeat"], "none");
+        assert!(!cleared.contains("VALARM"));
+        let bad: TaskChange = serde_json::from_str(r#"{"reminder":"2026-13-01T10:00"}"#).unwrap();
+        assert!(task_properties(&bad.extras).is_err());
+        assert_eq!(task_repeat("FREQ=WEEKLY;INTERVAL=2"), "custom");
+    }
+
     #[test]
     fn contact_edits_replace_only_the_changed_fields() {
         let card = concat!(

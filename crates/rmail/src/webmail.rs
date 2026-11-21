@@ -1942,7 +1942,11 @@ pub(crate) fn file_copy(
     .map_err(|_| MailboxError::Unavailable)?;
     let bytes = message.len() as u64;
     crate::maildir_sink::check_store_quota(mail_root, address, &mailbox_root, || Ok(bytes))?;
-    let path = mailbox_root.join(format!(".{folder}"));
+    let path = if folder.eq_ignore_ascii_case("INBOX") {
+        mailbox_root.clone()
+    } else {
+        mailbox_root.join(format!(".{folder}"))
+    };
     let maildir = if path.is_dir() {
         crate::maildir::Maildir::open(&path)
     } else {
@@ -2513,15 +2517,44 @@ fn default_days() -> u64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
-struct InboxRule {
-    /// `from`, `to` or `subject`.
+struct RuleCondition {
+    /// `from`, `to`, `subject` or `body`.
     field: String,
     contains: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+struct InboxRule {
+    /// The single condition of rules saved before conditions existed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    field: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    contains: String,
+    /// Conditions; all must match, or any when `match_any`.
+    #[serde(default)]
+    conditions: Vec<RuleCondition>,
+    #[serde(default)]
+    match_any: bool,
     /// `move`, `copy`, `delete` or `forward`.
     action: String,
     #[serde(default)]
     target: String,
 }
+
+impl InboxRule {
+    fn all_conditions(&self) -> Vec<RuleCondition> {
+        if self.conditions.is_empty() {
+            vec![RuleCondition {
+                field: self.field.clone(),
+                contains: self.contains.clone(),
+            }]
+        } else {
+            self.conditions.clone()
+        }
+    }
+}
+
+const MAX_RULE_CONDITIONS: usize = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 struct MailSettings {
@@ -2529,9 +2562,14 @@ struct MailSettings {
     vacation: Vacation,
     #[serde(default)]
     rules: Vec<InboxRule>,
-    /// File mail the spam filter tagged (`X-Spam: Yes`) into Junk.
-    #[serde(default)]
+    /// File mail the spam filter tagged (`X-Spam: Yes`) into Junk (on unless
+    /// the user turned it off; delivery does it for mailboxes with no script).
+    #[serde(default = "spam_to_junk_default")]
     spam_to_junk: bool,
+}
+
+fn spam_to_junk_default() -> bool {
+    true
 }
 
 fn sieve_string(value: &str) -> String {
@@ -2552,6 +2590,7 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
     let mut body = String::new();
     let mut fileinto = false;
     let mut copy = false;
+    let mut body_test = false;
     // First, so later rules and automatic replies never see spam.
     if settings.spam_to_junk {
         fileinto = true;
@@ -2561,18 +2600,38 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
         );
     }
     for rule in &settings.rules {
-        let needle = rule.contains.trim();
-        if needle.is_empty() || needle.len() > 200 {
-            return Err("every rule needs a text to look for");
+        let conditions = rule.all_conditions();
+        if conditions.is_empty() || conditions.len() > MAX_RULE_CONDITIONS {
+            return Err("a rule needs 1 to 10 conditions");
         }
-        let test = match rule.field.as_str() {
-            "from" => format!("address :contains \"from\" {}", sieve_string(needle)),
-            "to" => format!(
-                "address :contains [\"to\", \"cc\"] {}",
-                sieve_string(needle)
-            ),
-            "subject" => format!("header :contains \"subject\" {}", sieve_string(needle)),
-            _ => return Err("unknown rule condition"),
+        let mut tests = Vec::new();
+        for condition in &conditions {
+            let needle = condition.contains.trim();
+            if needle.is_empty() || needle.len() > 200 {
+                return Err("every condition needs a text to look for");
+            }
+            tests.push(match condition.field.as_str() {
+                "from" => format!("address :contains \"from\" {}", sieve_string(needle)),
+                "to" => format!(
+                    "address :contains [\"to\", \"cc\"] {}",
+                    sieve_string(needle)
+                ),
+                "subject" => format!("header :contains \"subject\" {}", sieve_string(needle)),
+                "body" => {
+                    body_test = true;
+                    format!("body :text :contains {}", sieve_string(needle))
+                }
+                _ => return Err("unknown rule condition"),
+            });
+        }
+        let test = if tests.len() == 1 {
+            tests.remove(0)
+        } else {
+            format!(
+                "{} ({})",
+                if rule.match_any { "anyof" } else { "allof" },
+                tests.join(", ")
+            )
         };
         let target = rule.target.trim();
         let folder_ok = !target.is_empty() && target.len() <= 128 && !target.contains(['/', '\\']);
@@ -2621,6 +2680,9 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
     if copy {
         extensions.push("\"copy\"");
     }
+    if body_test {
+        extensions.push("\"body\"");
+    }
     if vacation.enabled {
         extensions.push("\"vacation\"");
     }
@@ -2654,7 +2716,14 @@ async fn get_settings(State(state): State<Arc<WebmailState>>, headers: HeaderMap
             .read(&address)
             .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "mail rules unavailable"))?;
         let (settings, custom) = match script.as_deref() {
-            None => (MailSettings::default(), false),
+            // No script yet: spam goes to Junk (delivery applies this default).
+            None => (
+                MailSettings {
+                    spam_to_junk: true,
+                    ..MailSettings::default()
+                },
+                false,
+            ),
             Some(text) => match settings_of(text) {
                 Some(settings) => (settings, false),
                 None => (MailSettings::default(), true),
@@ -3186,6 +3255,25 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         crate::sieve_exec::check_supported(&parsed).unwrap();
         assert!(settings_of("keep;").is_none());
         assert_eq!(settings_script(&MailSettings::default()).unwrap(), None);
+        // Several conditions, body included, matched all or any.
+        let settings: MailSettings = serde_json::from_str(
+            r#"{"rules":[{"conditions":[{"field":"from","contains":"shop.example"},{"field":"body","contains":"invoice"}],"action":"move","target":"INBOX.Bills"},
+                         {"conditions":[{"field":"subject","contains":"sale"},{"field":"to","contains":"list@"}],"match_any":true,"action":"delete"}]}"#,
+        )
+        .unwrap();
+        assert!(settings.spam_to_junk, "on unless turned off");
+        let script = settings_script(&settings).unwrap().unwrap();
+        assert!(
+            script.contains("require [\"fileinto\", \"body\"];"),
+            "{script}"
+        );
+        assert!(script.contains("if allof (address :contains \"from\" \"shop.example\", body :text :contains \"invoice\") { fileinto \"INBOX.Bills\"; stop; }"), "{script}");
+        assert!(script.contains("if anyof (header :contains \"subject\" \"sale\", address :contains [\"to\", \"cc\"] \"list@\") { discard; stop; }"), "{script}");
+        assert_eq!(settings_of(&script).unwrap(), settings);
+        crate::sieve::Validator::new(crate::sieve::Limits::default())
+            .unwrap()
+            .validate(script.as_bytes())
+            .unwrap();
         let bad: MailSettings = serde_json::from_str(
             r#"{"rules":[{"field":"from","contains":"x","action":"forward","target":"nope"}]}"#,
         )
