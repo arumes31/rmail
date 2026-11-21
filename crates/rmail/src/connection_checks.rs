@@ -217,8 +217,9 @@ impl ConnectionChecks {
         crate::reputation_store::persist_loop("karma", stop, || self.save_karma(&path)).await
     }
 
-    /// Evaluate HELO, DNSBL and FCrDNS for one connection (async DNS).
-    pub async fn evaluate(&self, ip: IpAddr, helo: &str) -> Result<(), Failure> {
+    /// Evaluate HELO, DNSBL and FCrDNS for one connection (async DNS). On
+    /// acceptance, returns the forward-confirmed reverse DNS name, if any.
+    pub async fn evaluate(&self, ip: IpAddr, helo: &str) -> Result<Option<String>, Failure> {
         let dnsbl = if self.dnsbl_zones.is_empty() {
             Vec::new()
         } else {
@@ -245,6 +246,12 @@ impl ConnectionChecks {
             None => None,
         };
         let helo: HeloVerdict = assess_helo(helo, ip);
+        let hostname = match &fcrdns {
+            Some(crate::smtp_checks::FcrdnsVerdict::Confirmed(name)) => {
+                Some(name.trim_end_matches('.').to_owned())
+            }
+            _ => None,
+        };
         let observations = Observations {
             dnsbl: &dnsbl,
             helo: Some(helo),
@@ -274,7 +281,7 @@ impl ConnectionChecks {
                 ))
             }
             Action::Defer => Err(Failure::temporary("4.7.1", "Try again later")),
-            Action::Flag | Action::Ignore => Ok(()),
+            Action::Flag | Action::Ignore => Ok(hostname),
         }
     }
 }

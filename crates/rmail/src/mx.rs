@@ -450,6 +450,7 @@ impl ContentFilter {
     }
 
     /// Returns header lines to prepend, or the refusal.
+    #[allow(clippy::too_many_arguments)]
     pub async fn check(
         &self,
         message: &[u8],
@@ -457,6 +458,7 @@ impl ContentFilter {
         recipients: &[&str],
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
+        hostname: Option<&str>,
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
@@ -471,7 +473,7 @@ impl ContentFilter {
         let mut verdict = match self.rspamd.as_ref() {
             Some(rspamd) => {
                 self.rspamd_verdict(
-                    rspamd, message, sender, recipients, helo, client_ip, allowed,
+                    rspamd, message, sender, recipients, helo, client_ip, hostname, allowed,
                 )
                 .await?
             }
@@ -531,6 +533,7 @@ impl ContentFilter {
         recipients: &[&str],
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
+        hostname: Option<&str>,
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         let request = crate::rspamd::CheckRequest {
@@ -539,6 +542,7 @@ impl ContentFilter {
             recipients,
             helo,
             client_ip,
+            hostname,
             user: None,
         };
         let Ok(result) = rspamd.check(&request).await else {
@@ -648,6 +652,7 @@ impl ContentFilter {
             recipients: &recipients[..recipients.len().min(100)],
             helo: None,
             client_ip,
+            hostname: None,
             user: Some(user),
         };
         let Ok(result) = rspamd.check(&request).await else {
@@ -786,6 +791,8 @@ pub struct MxSink {
     checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
     /// Connection-check outcome, evaluated once per connection.
     checked: Option<Option<Failure>>,
+    /// The client's forward-confirmed reverse DNS name from those checks.
+    client_hostname: Option<String>,
     rules: Option<Arc<crate::mail_rules::MailRules>>,
     /// Daily spam / quarantine counters for the reporting charts.
     stats: Option<crate::stats::StatsRecorder>,
@@ -953,6 +960,7 @@ impl MxSink {
             allowed: false,
             checks: None,
             checked: None,
+            client_hostname: None,
             rules: None,
             stats: None,
             trace: None,
@@ -1102,7 +1110,9 @@ impl MxSink {
                 (self.checks.clone(), self.client.0, self.runtime.as_ref())
         {
             let helo = self.client.1.clone();
-            self.checked = Some(runtime.block_on(checks.evaluate(ip, &helo)).err());
+            let outcome = runtime.block_on(checks.evaluate(ip, &helo));
+            self.client_hostname = outcome.as_ref().ok().cloned().flatten();
+            self.checked = Some(outcome.err());
         }
         self.checked.clone().flatten()
     }
@@ -1295,6 +1305,7 @@ impl MxSink {
                 &rcpts,
                 Some(self.client.1.as_str()).filter(|h| !h.is_empty()),
                 self.client.0,
+                self.client_hostname.as_deref(),
                 self.allowed,
             ));
             match verdict {
@@ -2848,6 +2859,7 @@ mod tests {
                 &["a@example.test"],
                 None,
                 None,
+                None,
                 false,
             )
             .await
@@ -2944,11 +2956,19 @@ mod tests {
         ]);
         let filter = rspamd_filter(port);
         let normal = filter
-            .check(b"hi\r\n", None, &["a@example.test"], None, None, false)
+            .check(
+                b"hi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                false,
+            )
             .await
             .unwrap();
         let allowed = filter
-            .check(b"hi\r\n", None, &["a@example.test"], None, None, true)
+            .check(b"hi\r\n", None, &["a@example.test"], None, None, None, true)
             .await
             .unwrap();
         assert!(normal.headers.contains("X-Spam: Yes"), "{}", normal.headers);
