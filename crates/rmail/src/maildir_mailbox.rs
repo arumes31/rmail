@@ -102,7 +102,7 @@ impl MaildirMailbox {
         MaildirLimits {
             max_message_bytes: self.limits.max_message_bytes,
             max_entries: self.limits.max_messages,
-            max_flags: 5,
+            max_flags: crate::maildir::MAX_FLAG_COUNT,
         }
     }
 
@@ -191,7 +191,9 @@ impl MaildirMailbox {
             .collect();
         match update.mode {
             StoreMode::Replace => {
-                letters = requested.into_iter().collect();
+                // Dovecot keyword letters (a-z) are not IMAP-visible: keep them.
+                letters.retain(char::is_ascii_lowercase);
+                letters.extend(requested);
             }
             StoreMode::Add => {
                 letters.extend(requested);
@@ -300,7 +302,7 @@ impl Mailbox for MaildirMailbox {
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError> {
         let mut entries = vec![MailboxEntry {
             name: "INBOX".into(),
-            attributes: vec!["\\HasNoChildren".into()],
+            attributes: Vec::new(),
         }];
         let scan = fs::read_dir(&self.root).map_err(|_| MailboxError::Unavailable)?;
         let mut found = 0usize;
@@ -325,7 +327,8 @@ impl Mailbox for MaildirMailbox {
             found = found.saturating_add(1);
             entries.push(MailboxEntry {
                 name: folder.to_owned(),
-                attributes: vec!["\\HasNoChildren".into()],
+                // The IMAP layer derives \HasChildren from the full list.
+                attributes: Vec::new(),
             });
         }
         entries.sort_by(|a, b| {
@@ -523,8 +526,7 @@ impl Mailbox for MaildirMailbox {
         if from.eq_ignore_ascii_case("INBOX") || to.eq_ignore_ascii_case("INBOX") {
             return Err(MailboxError::ReadOnly);
         }
-        let source = self
-            .mailbox_directory(from)?
+        self.mailbox_directory(from)?
             .ok_or(MailboxError::NotFound)?;
         if !valid_mailbox_name(to) {
             return Err(MailboxError::NotFound);
@@ -532,14 +534,37 @@ impl Mailbox for MaildirMailbox {
         if self.mailbox_directory(to)?.is_some() {
             return Err(MailboxError::Exists);
         }
-        fs::rename(source, self.root.join(format!(".{to}")))
+        // Maildir++ children are sibling `.{from}.*` directories: move them too.
+        let child_prefix = format!(".{from}.");
+        let mut moves = vec![(from.to_owned(), to.to_owned())];
+        for entry in fs::read_dir(&self.root).map_err(|_| MailboxError::Unavailable)? {
+            let entry = entry.map_err(|_| MailboxError::Unavailable)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(&child_prefix) else {
+                continue;
+            };
+            let target = format!("{to}.{rest}");
+            if !valid_mailbox_name(&target) {
+                return Err(MailboxError::NotFound);
+            }
+            if self.root.join(format!(".{target}")).exists() {
+                return Err(MailboxError::Exists);
+            }
+            moves.push((name[1..].to_owned(), target));
+        }
+        for (old, new) in moves {
+            fs::rename(
+                self.root.join(format!(".{old}")),
+                self.root.join(format!(".{new}")),
+            )
             .map_err(|_| MailboxError::Unavailable)?;
-        let was_subscribed = read_subscriptions(&self.root, self.limits)?
-            .iter()
-            .any(|s| s == from);
-        self.set_subscribed(from, false)?;
-        if was_subscribed {
-            self.set_subscribed(to, true)?;
+            let was_subscribed = read_subscriptions(&self.root, self.limits)?.contains(&old);
+            self.set_subscribed(&old, false)?;
+            if was_subscribed {
+                self.set_subscribed(&new, true)?;
+            }
         }
         Ok(())
     }

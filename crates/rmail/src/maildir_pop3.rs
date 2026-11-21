@@ -122,7 +122,17 @@ impl MaildirMessageStore {
 
     /// Canonical CRLF bytes of one listed message; `None` if it vanished.
     fn load(&self, path: &Path) -> Result<Option<Vec<u8>>, MaildirStoreError> {
-        match std::fs::read(path) {
+        let raw = match std::fs::read(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match relocate(self.active()?.0.root(), path) {
+                    Ok(Some(moved)) => std::fs::read(moved),
+                    Ok(None) => return Ok(None),
+                    Err(_) => return Err(MaildirStoreError::Unavailable),
+                }
+            }
+            other => other,
+        };
+        match raw {
             Ok(raw) if raw.len() as u64 > self.limits.max_message_bytes => {
                 Err(MaildirStoreError::Limit)
             }
@@ -202,7 +212,7 @@ impl MessageStore for MaildirMessageStore {
                 .list(MaildirLimits {
                     max_message_bytes: self.limits.max_message_bytes,
                     max_entries: self.limits.max_messages.min(limit),
-                    max_flags: 5,
+                    max_flags: crate::maildir::MAX_FLAG_COUNT,
                 })
                 .map_err(|_| MaildirStoreError::Unavailable)?;
             if listing.truncated {
@@ -303,14 +313,22 @@ impl MessageStore for MaildirMessageStore {
             let Some(message) = cache.remove(uid) else {
                 continue;
             };
-            match std::fs::remove_file(&message.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    cache.insert(uid.clone(), message);
-                    result = Err(MaildirStoreError::Unavailable);
-                    break;
+            // IMAP may have renamed the file since LIST: delete it where it is
+            // now, and forget the UID only once no copy of the message is left.
+            let outcome = match std::fs::remove_file(&message.path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match relocate(maildir.root(), &message.path) {
+                        Ok(Some(moved)) => std::fs::remove_file(moved),
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    }
                 }
+                other => other,
+            };
+            if outcome.is_err() {
+                cache.insert(uid.clone(), message);
+                result = Err(MaildirStoreError::Unavailable);
+                break;
             }
             if let Some(name) = message.path.file_name().and_then(|n| n.to_str()) {
                 removed.push(name.to_owned());
@@ -321,6 +339,29 @@ impl MessageStore for MaildirMessageStore {
         let _ = crate::uidlist::forget(maildir.root(), &names);
         result
     }
+}
+
+/// Where a listed file is now, after another session (IMAP) renamed it, e.g.
+/// `new/X` to `cur/X:2,S`: same unique name, any flags. `None` when gone.
+fn relocate(root: &Path, listed: &Path) -> std::io::Result<Option<PathBuf>> {
+    let Some(name) = listed.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let unique = name.rsplit_once(":2,").map_or(name, |(unique, _)| unique);
+    for sub in ["cur", "new"] {
+        for entry in std::fs::read_dir(root.join(sub))? {
+            let entry = entry?;
+            let found = entry.file_name();
+            let Some(found) = found.to_str() else {
+                continue;
+            };
+            let same = found.rsplit_once(":2,").map_or(found, |(unique, _)| unique) == unique;
+            if same && entry.file_type()?.is_file() {
+                return Ok(Some(entry.path()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Canonical POP3 text: every LF and bare CR becomes CRLF and CRLF is
@@ -632,6 +673,34 @@ mod tests {
                 .entries
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn deletions_and_reads_follow_a_file_renamed_by_imap() {
+        let (_root, _mail_root, mut store, maildir) = setup();
+        let delivered = maildir.deliver(b"one", MaildirLimits::default()).unwrap();
+        store.activate(&user()).unwrap();
+        let uid = store.list_messages("alice", 10).unwrap()[0].uid.clone();
+        // IMAP marks it \Seen meanwhile: new/X becomes cur/X:2,S.
+        let moved = maildir
+            .set_flags(&delivered, &['S'], MaildirLimits::default())
+            .unwrap();
+        assert_eq!(
+            store.read_message("alice", &uid, 100).unwrap().unwrap(),
+            b"one\r\n"
+        );
+        assert!(store.read_top("alice", &uid, 0, 100).unwrap().is_some());
+        store
+            .commit_deletions("alice", std::slice::from_ref(&uid))
+            .unwrap();
+        assert!(!moved.path.exists());
+        assert!(
+            maildir
+                .list(MaildirLimits::default())
+                .unwrap()
+                .entries
+                .is_empty()
         );
     }
 

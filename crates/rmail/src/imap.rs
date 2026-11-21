@@ -3727,7 +3727,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let permanent = if read_only {
             ""
         } else {
-            "\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*"
+            // No `\*`: the Maildir store keeps only system flags, not keywords.
+            "\\Answered \\Flagged \\Deleted \\Seen \\Draft"
         };
         let status = if read_only { "READ-ONLY" } else { "READ-WRITE" };
         let command = if read_only { "EXAMINE" } else { "SELECT" };
