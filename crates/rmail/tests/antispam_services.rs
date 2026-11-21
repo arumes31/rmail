@@ -66,6 +66,7 @@ async fn scanners_reject_test_patterns_and_accept_learning() {
             Some("192.0.2.10".parse().unwrap()),
             Some("mx.example.org"),
             false,
+            false,
         )
     };
 

@@ -459,6 +459,7 @@ impl ContentFilter {
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
         hostname: Option<&str>,
+        local_sender: bool,
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
@@ -473,7 +474,15 @@ impl ContentFilter {
         let mut verdict = match self.rspamd.as_ref() {
             Some(rspamd) => {
                 self.rspamd_verdict(
-                    rspamd, message, sender, recipients, helo, client_ip, hostname, allowed,
+                    rspamd,
+                    message,
+                    sender,
+                    recipients,
+                    helo,
+                    client_ip,
+                    hostname,
+                    local_sender,
+                    allowed,
                 )
                 .await?
             }
@@ -534,6 +543,7 @@ impl ContentFilter {
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
         hostname: Option<&str>,
+        local_sender: bool,
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         let request = crate::rspamd::CheckRequest {
@@ -548,6 +558,9 @@ impl ContentFilter {
         let Ok(result) = rspamd.check(&request).await else {
             return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
         };
+        // Forged senders: own domains must authenticate, others' DMARC holds.
+        let loopback = client_ip.is_some_and(|ip| ip.is_loopback());
+        let dmarc_quarantine = sender_authentication(&result.symbols, local_sender && !loopback)?;
         use crate::rspamd::RspamdPolicy;
         let thresholds = match &self.settings {
             Some(settings) => settings.for_recipients(recipients).await,
@@ -563,7 +576,12 @@ impl ContentFilter {
             // An allow entry can be spoofed, so it only lowers the score.
             RspamdPolicy::Accept | RspamdPolicy::AddHeader | RspamdPolicy::Greylist => {
                 let bonus = if allowed { ALLOW_SCORE_BONUS } else { 0.0 };
-                let mut verdict = thresholds.apply(result.score - bonus, result.required_score)?;
+                let mut score = result.score - bonus;
+                // The sender domain asks receivers to quarantine failing mail: Junk.
+                if dmarc_quarantine {
+                    score = score.max(thresholds.junk_score);
+                }
+                let mut verdict = thresholds.apply(score, result.required_score)?;
                 if !self.authserv_id.is_empty() {
                     verdict.headers.insert_str(
                         0,
@@ -579,6 +597,45 @@ impl ContentFilter {
             }
         }
     }
+}
+
+/// Sender authentication from rspamd's SPF / DKIM / DMARC symbols.
+///
+/// A sender from a domain hosted here (`local_sender`, envelope or From) on
+/// an unauthenticated MX connection must pass DMARC, or SPF or DKIM when the
+/// domain publishes no DMARC record; anything else is a forgery of our own
+/// users and is refused. For every domain a DMARC `p=reject` failure is
+/// refused too. Returns whether a `p=quarantine` failure asks for Junk.
+fn sender_authentication(
+    symbols: &[crate::rspamd::RspamdSymbol],
+    local_sender: bool,
+) -> Result<bool, Failure> {
+    let has = |name: &str| symbols.iter().any(|s| s.name == name);
+    if local_sender {
+        let verified = has("DMARC_POLICY_ALLOW")
+            || (has("DMARC_NA") && (has("R_SPF_ALLOW") || has("R_DKIM_ALLOW")));
+        if !verified {
+            if has("DMARC_DNSFAIL") || has("R_SPF_DNSFAIL") || has("R_DKIM_TEMPFAIL") {
+                return Err(Failure::temporary(
+                    "4.7.5",
+                    "Cannot verify the local sender right now; try again later",
+                ));
+            }
+            return Err(Failure::new(
+                550,
+                "5.7.1",
+                "Sender address of a local domain is not authenticated; sign in and send through port 587",
+            ));
+        }
+    }
+    if has("DMARC_POLICY_REJECT") {
+        return Err(Failure::new(
+            550,
+            "5.7.1",
+            "Rejected by the DMARC policy of the sender's domain",
+        ));
+    }
+    Ok(has("DMARC_POLICY_QUARANTINE"))
 }
 
 /// rspamd's verdict for both directions. With rspamd's `reject = null`
@@ -1299,6 +1356,16 @@ impl MxSink {
         let mut scan_pending = false;
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
+            // The envelope sender or the From: address claims a domain hosted here.
+            let local_sender = [self.sender.clone(), crate::dkim::from_address(message)]
+                .into_iter()
+                .flatten()
+                .filter_map(|address| {
+                    address
+                        .rsplit_once('@')
+                        .map(|(_, d)| d.to_ascii_lowercase())
+                })
+                .any(|domain| matches!(self.directory.is_local_domain(&domain), Ok(true)));
             let verdict = runtime.block_on(self.filter.check(
                 message,
                 self.sender.as_deref(),
@@ -1306,6 +1373,7 @@ impl MxSink {
                 Some(self.client.1.as_str()).filter(|h| !h.is_empty()),
                 self.client.0,
                 self.client_hostname.as_deref(),
+                local_sender,
                 self.allowed,
             ));
             match verdict {
@@ -2126,6 +2194,40 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'stati
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forged_local_senders_and_dmarc_reject_are_refused() {
+        let symbols = |names: &[&str]| -> Vec<crate::rspamd::RspamdSymbol> {
+            names
+                .iter()
+                .map(|n| crate::rspamd::RspamdSymbol {
+                    name: (*n).into(),
+                    score: 0.0,
+                })
+                .collect()
+        };
+        let check =
+            |names: &[&str], local: bool| super::sender_authentication(&symbols(names), local);
+        // Our own domain, authenticated by DMARC: accepted.
+        assert!(!check(&["DMARC_POLICY_ALLOW", "R_SPF_ALLOW"], true).unwrap());
+        // Our own domain from outside, failing DMARC: refused even under p=quarantine.
+        let forged = check(&["DMARC_POLICY_QUARANTINE", "R_SPF_FAIL"], true).unwrap_err();
+        assert_eq!((forged.code, forged.status.as_str()), (550, "5.7.1"));
+        // SPF passing but not aligned with From (DMARC fails): still refused.
+        assert!(check(&["DMARC_POLICY_SOFTFAIL", "R_SPF_ALLOW"], true).is_err());
+        // DNS trouble: try again later, not a bounce.
+        assert_eq!(check(&["DMARC_DNSFAIL"], true).unwrap_err().code, 451);
+        // A hosted domain without a DMARC record: SPF or DKIM is enough.
+        assert!(check(&["DMARC_NA", "R_DKIM_ALLOW"], true).is_ok());
+        assert!(check(&["DMARC_NA", "R_SPF_FAIL", "R_DKIM_NA"], true).is_err());
+        // Other domains: their DMARC policy decides.
+        assert_eq!(
+            check(&["DMARC_POLICY_REJECT"], false).unwrap_err().code,
+            550
+        );
+        assert!(check(&["DMARC_POLICY_QUARANTINE"], false).unwrap());
+        assert!(!check(&["R_SPF_FAIL", "DMARC_NA"], false).unwrap());
+    }
+
     use super::*;
 
     #[test]
@@ -2861,6 +2963,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .await
             .expect("accepted for a later scan, not refused");
@@ -2964,11 +3067,21 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .await
             .unwrap();
         let allowed = filter
-            .check(b"hi\r\n", None, &["a@example.test"], None, None, None, true)
+            .check(
+                b"hi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                false,
+                true,
+            )
             .await
             .unwrap();
         assert!(normal.headers.contains("X-Spam: Yes"), "{}", normal.headers);
