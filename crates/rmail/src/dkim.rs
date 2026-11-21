@@ -412,7 +412,7 @@ fn single_mailbox(value: &str) -> bool {
 /// comments, or else the whole comment-free value, which must then be one
 /// token. Brackets inside a display name or comment are text, so
 /// `"A <x@y>" <z@w>` and `z@w (A <x@y>)` both yield `z@w`.
-fn addr_spec(value: &str) -> Option<String> {
+pub(crate) fn addr_spec(value: &str) -> Option<String> {
     addr_spec_parts(value).map(|(address, _)| address)
 }
 

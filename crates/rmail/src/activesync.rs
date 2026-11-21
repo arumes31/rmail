@@ -1696,37 +1696,16 @@ fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
     (message, recipients)
 }
 
-/// Addresses in a header value: `<a@b>` forms or bare `a@b` tokens.
+/// Lower-case addr-specs of the mailboxes in a header value.
 pub(crate) fn addresses(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut quoted = false;
-    let mut current = String::new();
-    let flush = |item: &str, out: &mut Vec<String>| {
-        let item = item.trim();
-        let address = match (item.rfind('<'), item.rfind('>')) {
-            (Some(start), Some(end)) if start < end => &item[start + 1..end],
-            _ => item,
-        };
-        let address = address.trim().to_ascii_lowercase();
-        if address.contains('@') && !address.contains([' ', '"', ',']) && address.len() <= 320 {
-            out.push(address);
-        }
-    };
-    for c in value.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                current.push(c);
-            }
-            ',' | ';' if !quoted => {
-                flush(&current, &mut out);
-                current.clear();
-            }
-            c => current.push(c),
-        }
-    }
-    flush(&current, &mut out);
-    out
+    crate::imap_mime::split_addresses(value)
+        .iter()
+        .filter_map(|item| crate::dkim::addr_spec(item))
+        .map(|address| address.trim().to_ascii_lowercase())
+        .filter(|address| {
+            address.contains('@') && !address.contains([' ', '"', ',']) && address.len() <= 320
+        })
+        .collect()
 }
 
 fn settings(address: &str, request: Option<&Element>) -> Response {

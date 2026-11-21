@@ -1765,6 +1765,16 @@ fn clean_header(value: &str) -> String {
         .collect()
 }
 
+/// A display name for an address header: a quoted string, so `Doe, Jane`
+/// stays one mailbox, or RFC 2047 words when it is not ASCII.
+fn display_name(value: &str) -> String {
+    let value = clean_header(value);
+    if !value.is_ascii() {
+        return encode_header(&value);
+    }
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// RFC 2047 for non-ASCII header text.
 pub(crate) fn encode_header(value: &str) -> String {
     let value = clean_header(value);
@@ -1997,7 +2007,7 @@ async fn send(
     let from = if prefs.display_name.trim().is_empty() {
         sender.clone()
     } else {
-        format!("{} <{sender}>", encode_header(prefs.display_name.trim()))
+        format!("{} <{sender}>", display_name(prefs.display_name.trim()))
     };
     let (message, recipients) = match compose(&from, &request, crate::util::unix_now()) {
         Ok((message, recipients)) => match autocrypt_header(&sender, &prefs.pgp_public_key) {
@@ -2583,7 +2593,7 @@ fn sieve_string(value: &str) -> String {
 }
 
 /// The Sieve script for `settings`, or the reason it cannot be built.
-fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static str> {
+fn settings_script(settings: &MailSettings) -> Result<String, &'static str> {
     if settings.rules.len() > 50 {
         return Err("at most 50 rules");
     }
@@ -2670,8 +2680,9 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
             sieve_string(message)
         ));
     }
+    // Always a script: with none, delivery files MX-marked spam in Junk.
     if body.is_empty() {
-        return Ok(None);
+        body.push_str("keep;\n");
     }
     let mut extensions = Vec::new();
     if fileinto {
@@ -2692,7 +2703,7 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
         script.push_str(&format!("require [{}];\n", extensions.join(", ")));
     }
     script.push_str(&body);
-    Ok(Some(script))
+    Ok(script)
 }
 
 /// Settings stored in a script we wrote; `None` for a hand-written script.
@@ -2760,11 +2771,7 @@ async fn put_settings(
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
     blocking(move || {
-        let result = match script {
-            Some(text) => sieve.write(&address, &text),
-            None => sieve.remove(&address),
-        };
-        result.map_err(|_| {
+        sieve.write(&address, &script).map_err(|_| {
             reply(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mail rules could not be saved",
@@ -3238,6 +3245,14 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[test]
+    fn display_names_with_commas_stay_one_mailbox() {
+        let from = format!("{} <a@example.test>", display_name("Doe, \"J\\\" Jane"));
+        assert_eq!(from, r#""Doe, \"J\\\" Jane" <a@example.test>"#);
+        assert_eq!(crate::activesync::addresses(&from), vec!["a@example.test"]);
+        assert!(display_name("Dö, Jane").starts_with("=?UTF-8?B?"));
+    }
+
+    #[test]
     fn settings_become_a_valid_round_tripping_script() {
         let settings: MailSettings = serde_json::from_str(
             r#"{"vacation":{"enabled":true,"subject":"Away \"now\"","message":"Back on Monday.\nRegards","days":5},
@@ -3245,7 +3260,7 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
                          {"field":"subject","contains":"[spam]","action":"delete"}]}"#,
         )
         .unwrap();
-        let script = settings_script(&settings).unwrap().unwrap();
+        let script = settings_script(&settings).unwrap();
         assert_eq!(settings_of(&script), Some(settings));
         // The text must parse and be executable by the delivery interpreter.
         let parsed = crate::sieve::Validator::new(crate::sieve::Limits::default())
@@ -3254,7 +3269,11 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             .unwrap();
         crate::sieve_exec::check_supported(&parsed).unwrap();
         assert!(settings_of("keep;").is_none());
-        assert_eq!(settings_script(&MailSettings::default()).unwrap(), None);
+        // Turning everything off still writes a script, or delivery would
+        // fall back to filing spam in Junk.
+        let off = settings_script(&MailSettings::default()).unwrap();
+        assert_eq!(settings_of(&off), Some(MailSettings::default()));
+        assert!(off.ends_with("\nkeep;\n"));
         // Several conditions, body included, matched all or any.
         let settings: MailSettings = serde_json::from_str(
             r#"{"rules":[{"conditions":[{"field":"from","contains":"shop.example"},{"field":"body","contains":"invoice"}],"action":"move","target":"INBOX.Bills"},
@@ -3262,7 +3281,7 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         )
         .unwrap();
         assert!(settings.spam_to_junk, "on unless turned off");
-        let script = settings_script(&settings).unwrap().unwrap();
+        let script = settings_script(&settings).unwrap();
         assert!(
             script.contains("require [\"fileinto\", \"body\"];"),
             "{script}"
@@ -3424,7 +3443,7 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
                 "rules":[{"field":"to","contains":"list@example.org","action":"copy","target":"Lists"}]}"#,
         )
         .unwrap();
-        let script = settings_script(&settings).unwrap().unwrap();
+        let script = settings_script(&settings).unwrap();
         assert!(script.contains("require [\"fileinto\", \"copy\"];"));
         assert!(script.contains("fileinto :copy \"Lists\";"));
         assert!(script.contains("header :is \"x-spam\" \"yes\""));

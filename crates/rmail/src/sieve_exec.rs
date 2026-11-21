@@ -567,52 +567,28 @@ fn address_part(address: &str, part: AddressPart) -> &str {
     }
 }
 
+/// The addr-spec of each mailbox in `value`: display names, quoted strings and
+/// comments are never read as the address.
 fn extract_addresses(value: &str) -> Result<Vec<String>, EvalError> {
     let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut angle = false;
-    for character in value.chars() {
-        match character {
-            '"' => {
-                quoted = !quoted;
-                current.push(character);
-            }
-            '<' if !quoted => angle = true,
-            '>' if !quoted => angle = false,
-            ',' | ';' if !quoted && !angle => {
-                push_address(&mut out, &current)?;
-                current.clear();
-            }
-            _ => current.push(character),
+    for item in crate::imap_mime::split_addresses(value) {
+        let Some(address) = crate::dkim::addr_spec(&item) else {
+            continue;
+        };
+        let Some((local, domain)) = address.rsplit_once('@') else {
+            continue;
+        };
+        let local = local.trim().trim_matches('"');
+        let domain = domain.trim().trim_end_matches('.');
+        if local.is_empty() || domain.is_empty() {
+            continue;
         }
+        if out.len() >= MAX_ADDRESSES_PER_VALUE {
+            return Err(EvalError::TooLarge);
+        }
+        out.push(format!("{local}@{domain}"));
     }
-    push_address(&mut out, &current)?;
     Ok(out)
-}
-
-fn push_address(out: &mut Vec<String>, candidate: &str) -> Result<(), EvalError> {
-    let candidate = candidate.trim();
-    if candidate.is_empty() {
-        return Ok(());
-    }
-    let inner = match (candidate.find('<'), candidate.rfind('>')) {
-        (Some(start), Some(end)) if end > start => candidate[start + 1..end].trim(),
-        _ => candidate,
-    };
-    let Some((local, domain)) = inner.rsplit_once('@') else {
-        return Ok(());
-    };
-    let local = local.trim().trim_matches('"');
-    let domain = domain.trim().trim_end_matches('.');
-    if local.is_empty() || domain.is_empty() {
-        return Ok(());
-    }
-    if out.len() >= MAX_ADDRESSES_PER_VALUE {
-        return Err(EvalError::TooLarge);
-    }
-    out.push(format!("{local}@{domain}"));
-    Ok(())
 }
 
 fn any_key(
@@ -762,6 +738,25 @@ mod tests {
             "anyof (header :contains \"from\" \"bank\", body :contains \"invoice\")"
         ));
         assert!(hit("body :raw :contains \"<b>NOW</b>\""));
+    }
+
+    #[test]
+    fn address_tests_read_the_addr_spec_not_the_display_name() {
+        let filed = |rule: &str, from: &str| {
+            let raw = format!("From: {from}\r\nTo: alice@example.test\r\n\r\nbody\r\n");
+            let source = format!("require [\"fileinto\"];\nif {rule} {{ fileinto \"Boss\"; }}\n");
+            !run_script(&source, raw.as_bytes()).unwrap().implicit_keep
+        };
+        let is = "address :is \"from\" \"boss@example.org\"";
+        let contains = "address :contains \"from\" \"boss@example.org\"";
+        assert!(filed(is, "Boss <boss@example.org>"));
+        assert!(filed(is, "boss@example.org (Doe, Jane)"));
+        assert!(!filed(contains, "\"boss@example.org\" <x@evil.test>"));
+        assert!(!filed(contains, "x@evil.test (boss@example.org)"));
+        assert!(!filed(
+            contains,
+            "\"a\\\", boss@example.org\" <x@evil.test>"
+        ));
     }
 
     #[test]
