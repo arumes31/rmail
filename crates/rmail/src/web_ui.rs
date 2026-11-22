@@ -26,6 +26,7 @@ const WEB_CSS: &str = include_str!("../../../web/mail/web.css");
 const WEB_JS: &str = include_str!("../../../web/mail/web.js");
 const ADM_CSS: &str = include_str!("../../../web/adm/adm.css");
 const ADM_JS: &str = include_str!("../../../web/adm/adm.js");
+const PASSKEYS_JS: &str = include_str!("../../../web/shared/passkeys.js");
 const SELAWIK_REGULAR: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-regular.ttf");
 const SELAWIK_LIGHT: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-light.ttf");
 const SELAWIK_BOLD: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-bold.ttf");
@@ -56,16 +57,62 @@ where
         .route("/assets/{*path}", get(asset))
 }
 
+/// The page with `?v=<hash of every asset>` on its asset URLs. A reverse
+/// proxy may cache scripts regardless of Cache-Control (Nginx Proxy
+/// Manager's "cache assets" keeps them 30 minutes), so without a new URL a
+/// deploy would run old scripts against the new server.
+fn versioned(page: &str) -> String {
+    use sha2::{Digest, Sha256};
+    static TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut hash = Sha256::new();
+        for asset in [
+            BASE_CSS,
+            ICONS_CSS,
+            WEB_CSS,
+            WEB_JS,
+            ADM_CSS,
+            ADM_JS,
+            PASSKEYS_JS,
+            QUARANTINE_JS,
+        ] {
+            hash.update(asset.as_bytes());
+        }
+        hash.finalize()[..5]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    });
+    let mut out = String::with_capacity(page.len() + 128);
+    let mut rest = page;
+    while let Some(at) = rest.find("\"/assets/") {
+        let start = at + 1;
+        let Some(len) = rest[start..].find('"') else {
+            break;
+        };
+        out.push_str(&rest[..start + len]);
+        out.push_str("?v=");
+        out.push_str(&TAG);
+        rest = &rest[start + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+static WEB_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| versioned(WEB_HTML));
+static ADM_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| versioned(ADM_HTML));
+static QUARANTINE_PAGE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| versioned(QUARANTINE_HTML));
+
 async fn web_page() -> Response {
-    html_response(WEB_HTML, "no-cache")
+    html_response(WEB_PAGE.as_str(), "no-cache")
 }
 
 async fn adm_page() -> Response {
-    html_response(ADM_HTML, "no-cache")
+    html_response(ADM_PAGE.as_str(), "no-cache")
 }
 
 async fn quarantine_page() -> Response {
-    html_response(QUARANTINE_HTML, "no-cache")
+    html_response(QUARANTINE_PAGE.as_str(), "no-cache")
 }
 
 async fn webmail_redirect() -> Response {
@@ -105,6 +152,11 @@ async fn asset(Path(path): Path<String>) -> Response {
         ),
         "adm.js" => static_body(
             ADM_JS.as_bytes(),
+            "text/javascript; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "passkeys.js" => static_body(
+            PASSKEYS_JS.as_bytes(),
             "text/javascript; charset=utf-8",
             "public, max-age=3600",
         ),
@@ -201,6 +253,30 @@ mod tests {
     fn static_paths_are_a_closed_whitelist() {
         let response = not_found();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn every_page_asset_is_served() {
+        for page in [WEB_HTML, ADM_HTML, QUARANTINE_HTML] {
+            for src in page.split("\"/assets/").skip(1) {
+                let path = &src[..src.find('"').unwrap()];
+                let response = asset(Path(path.to_string())).await;
+                assert_eq!(response.status(), StatusCode::OK, "/assets/{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn asset_urls_carry_a_content_version() {
+        let page = versioned(WEB_HTML);
+        assert!(page.contains("\"/assets/web.js?v="), "{page}");
+        assert!(page.contains("\"/assets/web.css?v="), "{page}");
+        assert!(!page.contains("\"/assets/web.js\""));
+        // Same length tag on every asset, nothing else in the page changed.
+        assert_eq!(
+            page.matches("?v=").count(),
+            WEB_HTML.matches("\"/assets/").count()
+        );
     }
 
     #[test]

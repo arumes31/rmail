@@ -78,6 +78,9 @@ struct Store {
     /// Pending triplets per client network (derived; rebuilt on load).
     #[serde(skip)]
     pending: HashMap<String, usize>,
+    /// When a capped network last triggered an expiry pass.
+    #[serde(skip)]
+    expired_at: u64,
 }
 
 impl Store {
@@ -164,12 +167,6 @@ fn exempt(ip: IpAddr) -> bool {
     }
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 impl Greylist {
     pub fn new(pool: PgPool) -> Arc<Self> {
         Self::with_file(pool, None)
@@ -241,13 +238,7 @@ impl Greylist {
 
     /// Load the stored settings (startup).
     pub async fn load(&self) {
-        let value: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
-                .bind(KEY)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
+        let value = crate::admin_settings::startup_setting(&self.pool, KEY).await;
         if let Some(settings) = value.and_then(|v| serde_json::from_value(v).ok())
             && let Ok(mut current) = self.settings.lock()
         {
@@ -261,7 +252,7 @@ impl Greylist {
 
     /// Seconds the client still has to wait, or `None` to accept.
     pub fn check(&self, ip: IpAddr, sender: &str, recipients: &[String]) -> Option<u64> {
-        self.check_at(ip, sender, recipients, now_secs())
+        self.check_at(ip, sender, recipients, crate::util::unix_now())
     }
 
     fn check_at(&self, ip: IpAddr, sender: &str, recipients: &[String], now: u64) -> Option<u64> {
@@ -297,7 +288,17 @@ impl Greylist {
         for recipient in recipients {
             let key = format!("{net}|{sender}|{}", recipient.to_ascii_lowercase());
             if !store.triplets.contains_key(&key) {
-                let pending = store.pending.get(&net).copied().unwrap_or(0);
+                let mut pending = store.pending.get(&net).copied().unwrap_or(0);
+                if pending >= bounds.pending_per_network {
+                    // Unretried triplets expire after PENDING_TTL; drop them
+                    // before refusing, or a network stays capped for good.
+                    // At most once a minute: the pass walks the whole table.
+                    if now.saturating_sub(store.expired_at) >= 60 {
+                        store.expired_at = now;
+                        store.prune(now, bounds.entries);
+                        pending = store.pending.get(&net).copied().unwrap_or(0);
+                    }
+                }
                 if pending >= bounds.pending_per_network {
                     // Defer without remembering yet another triplet.
                     wait = wait.max(settings.delay_secs);
@@ -522,6 +523,17 @@ mod tests {
             greylist
                 .check_bounded(flood, "new@spam.example", &rcpt, 2000, bounds)
                 .is_some()
+        );
+        // Once its stale triplets expire, the capped network may queue new
+        // ones again: a new triplet is recorded (it waits, then passes).
+        let later = 2000 + PENDING_TTL + 1;
+        assert_eq!(
+            greylist.check_bounded(flood, "fresh@spam.example", &rcpt, later, bounds),
+            Some(300)
+        );
+        assert_eq!(
+            greylist.check_bounded(flood, "fresh@spam.example", &rcpt, later + 300, bounds),
+            None
         );
     }
 }

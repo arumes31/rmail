@@ -154,15 +154,6 @@ pub struct MxRecord {
     pub exchange: String,
 }
 
-impl From<MxRecord> for crate::spf::MxRecord {
-    fn from(record: MxRecord) -> Self {
-        Self {
-            preference: record.preference,
-            exchange: record.exchange,
-        }
-    }
-}
-
 /// Why a DNS query did not produce an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnsError {
@@ -231,16 +222,6 @@ impl fmt::Display for DnsError {
 
 impl std::error::Error for DnsError {}
 
-impl From<DnsError> for crate::spf::DnsError {
-    fn from(error: DnsError) -> Self {
-        match error {
-            DnsError::NxDomain => Self::NxDomain,
-            DnsError::NoData => Self::NoData,
-            _ => Self::TempFail,
-        }
-    }
-}
-
 /// The decoded answer section of one DNS response.
 ///
 /// A NOERROR response with no answer records is valid and yields an empty
@@ -254,16 +235,14 @@ pub struct Answer {
 }
 
 /// A boxed resolver future. The trait uses boxed futures so it remains
-/// object-safe (`&dyn DnsResolver` works in the SPF-style evaluation path).
+/// object-safe (`&dyn DnsResolver` works).
 pub type DnsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DnsError>> + Send + 'a>>;
 
 /// DNS operations required by mail policy evaluation.
 ///
 /// `query` performs one wire query and returns the answer section without
 /// interpreting CNAMEs. `lookup` follows CNAMEs (bounded) and returns only
-/// records of the requested type; the typed helpers build on it. The four
-/// helpers match [`crate::spf::DnsResolver`]'s shapes so an async caller can
-/// feed SPF and DMARC without depending on their I/O-free modules.
+/// records of the requested type; the typed helpers build on it.
 pub trait DnsResolver: Send + Sync {
     /// Sends one query and decodes the answer section.
     ///
@@ -716,12 +695,6 @@ impl MemoryResolver {
         Self::default()
     }
 
-    /// Lowers or raises the CNAME depth used by [`DnsResolver::lookup`].
-    pub fn with_max_cname_depth(mut self, depth: usize) -> Self {
-        self.max_cname_depth = depth;
-        self
-    }
-
     /// Inserts the answer section for one `(name, type)` query. Inserting more
     /// than the current record bound fails without changing the map.
     pub fn insert(
@@ -1079,6 +1052,7 @@ fn parse_response(
 /// A cryptographically random query ID (RFC 5452 section 9.2).
 fn random_query_id() -> Result<u16, DnsError> {
     let mut bytes = [0u8; 2];
-    getrandom::getrandom(&mut bytes).map_err(|_| DnsError::Network)?;
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| DnsError::Network)?;
     Ok(u16::from_be_bytes(bytes))
 }

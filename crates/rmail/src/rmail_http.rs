@@ -3,6 +3,7 @@
 //! The endpoints expose only aggregate state: no mailbox, domain, message or
 //! credential data is ever rendered.
 
+use crate::dav::xml_escape;
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -180,6 +181,11 @@ fn security_headers(headers: &mut HeaderMap, tls: bool, sensitive: bool) {
     let defaults = [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
+        // Passkey sign-in needs the publickey-credentials features (left at their default).
+        (
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        ),
     ];
     for (name, value) in defaults {
         headers
@@ -336,8 +342,9 @@ async fn autoconfig(State(state): State<AppState>, request: Request) -> Response
         .uri()
         .query()
         .and_then(|query| {
+            // Thunderbird and most Android clients send `emailaddress`.
             url::form_urlencoded::parse(query.as_bytes())
-                .find(|(name, _)| name == "email")
+                .find(|(name, _)| name == "email" || name == "emailaddress")
                 .map(|(_, value)| value.into_owned())
         })
         .filter(|email| !email.is_empty())
@@ -569,7 +576,7 @@ async fn collect_report(state: &AppState) -> Value {
 
     json!({
         "schema": 1,
-        "timestamp": rfc3339_now(),
+        "timestamp": rfc3339(SystemTime::now()),
         "status": overall_status,
         "instance": {
             "id": instance_id,
@@ -964,21 +971,6 @@ fn xml_tag<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
     Some(body[start..end].trim())
 }
 
-fn xml_escape(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            _ => escaped.push(c),
-        }
-    }
-    escaped
-}
-
 fn json_response(status: StatusCode, value: Value) -> Response {
     let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
     let mut response = Response::new(Body::from(body));
@@ -1020,14 +1012,6 @@ fn harden(mut response: Response) -> Response {
     response
 }
 
-fn rfc3339_now() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    rfc3339_seconds(seconds)
-}
-
 fn rfc3339(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
@@ -1039,27 +1023,11 @@ fn rfc3339(time: SystemTime) -> String {
 fn rfc3339_seconds(seconds: u64) -> String {
     let days = seconds / 86_400;
     let remainder = seconds % 86_400;
-    let (year, month, day) = civil_from_days(days as i64);
+    let (year, month, day) = crate::util::civil_from_days(days as i64);
     let hour = remainder / 3_600;
     let minute = (remainder % 3_600) / 60;
     let second = remainder % 60;
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
-    (year, month as u32, day as u32)
 }
 
 fn parse_rfc3339(value: &str) -> Result<u64, ()> {
@@ -1073,18 +1041,8 @@ fn parse_rfc3339(value: &str) -> Result<u64, ()> {
     let hour: u64 = time.next().ok_or(())?.parse().map_err(|_| ())?;
     let minute: u64 = time.next().ok_or(())?.parse().map_err(|_| ())?;
     let second: u64 = time.next().ok_or(())?.parse().map_err(|_| ())?;
-    let days = days_from_civil(year, month, day);
+    let days = crate::util::days_from_civil(year, month.into(), day.into());
     Ok(days as u64 * 86_400 + hour * 3_600 + minute * 60 + second)
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let month = month as i64;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]
@@ -1109,6 +1067,12 @@ mod tests {
         let page = headers_for(false, "/").await;
         assert_eq!(page["x-content-type-options"], "nosniff");
         assert_eq!(page["referrer-policy"], "no-referrer");
+        assert!(
+            page["permissions-policy"]
+                .to_str()
+                .unwrap()
+                .contains("camera=()")
+        );
         assert!(page.get(header::STRICT_TRANSPORT_SECURITY).is_none());
         assert!(page.get(header::CACHE_CONTROL).is_none());
 

@@ -16,10 +16,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::alias_resolver::{AliasResolver, ResolverLimits};
 
@@ -28,8 +27,6 @@ pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 10_000;
 pub const MAX_TARGETS: usize = 64;
 const CONFIG_FILE: &str = "config";
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AliasConfig {
@@ -255,37 +252,12 @@ impl AliasStore {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(AliasStoreError::TooLarge);
         }
-        let target = self.config_path();
-        if let Ok(metadata) = fs::symlink_metadata(&target)
-            && (metadata.file_type().is_symlink() || !metadata.is_file())
-        {
-            return Err(AliasStoreError::InvalidRoot);
-        }
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp = self
-            .root
-            .join(format!(".config.{}.{}.tmp", std::process::id(), counter));
-        let _ = fs::remove_file(&temp);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file: File = options.open(&temp).map_err(|_| AliasStoreError::Io)?;
-        let outcome = (|| -> Result<(), AliasStoreError> {
-            file.write_all(bytes).map_err(|_| AliasStoreError::Io)?;
-            file.sync_all().map_err(|_| AliasStoreError::Io)?;
-            drop(file);
-            fs::rename(&temp, &target).map_err(|_| AliasStoreError::Io)?;
-            sync_dir(&self.root);
-            Ok(())
-        })();
-        if outcome.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        outcome
+        crate::util::write_atomic(&self.config_path(), bytes, 0o600).map_err(|error| {
+            match error.kind() {
+                io::ErrorKind::InvalidInput => AliasStoreError::InvalidRoot,
+                _ => AliasStoreError::Io,
+            }
+        })
     }
 }
 
@@ -306,16 +278,6 @@ fn require_dir(path: &Path) -> Result<(), AliasStoreError> {
     }
     Ok(())
 }
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {

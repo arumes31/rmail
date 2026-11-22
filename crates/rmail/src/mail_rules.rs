@@ -29,6 +29,8 @@ use crate::admin_auth::AdminAuthorizer;
 use crate::lmtp::Failure;
 
 const CACHE_TTL: Duration = Duration::from_secs(30);
+/// Wait before retrying a failed load.
+const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_RULES: i64 = 500;
 const MAX_ITEMS: usize = 20;
 const MAX_TEXT: usize = 500;
@@ -410,8 +412,13 @@ pub fn evaluate(rules: &[Rule], facts: &MessageFacts<'_>) -> Outcome {
 pub struct MailRules {
     pool: PgPool,
     runtime: tokio::runtime::Handle,
-    cache: Mutex<(Option<Instant>, Arc<Vec<Rule>>)>,
+    /// (refresh due at, rules; `None` until the first successful load).
+    cache: Mutex<(Option<Instant>, Option<Rules>)>,
+    /// Held by the one thread reloading; the others use the stale rules.
+    loader: Mutex<()>,
 }
+
+type Rules = Arc<Vec<Rule>>;
 
 impl MailRules {
     /// Must be called inside the Tokio runtime that serves lookups.
@@ -419,14 +426,17 @@ impl MailRules {
         Arc::new(Self {
             pool,
             runtime: tokio::runtime::Handle::current(),
-            cache: Mutex::new((None, Arc::new(Vec::new()))),
+            cache: Mutex::new((None, None)),
+            loader: Mutex::new(()),
         })
     }
 
     /// Enabled rules for one direction, in priority order (blocking).
-    pub fn for_direction(&self, inbound: bool) -> Vec<Rule> {
-        let all = self.all();
-        all.iter()
+    /// `None` while the rules have never been loaded (database down).
+    pub fn for_direction(&self, inbound: bool) -> Option<Vec<Rule>> {
+        let all = self.all()?;
+        let rules = all
+            .iter()
             .filter(|r| {
                 r.enabled
                     && match r.applies_to {
@@ -436,14 +446,33 @@ impl MailRules {
                     }
             })
             .cloned()
-            .collect()
+            .collect();
+        Some(rules)
     }
 
-    fn all(&self) -> Arc<Vec<Rule>> {
-        if let Ok(cache) = self.cache.lock()
-            && cache.0.is_some_and(|at| at.elapsed() < CACHE_TTL)
-        {
-            return cache.1.clone();
+    fn all(&self) -> Option<Rules> {
+        let fresh = || {
+            let cache = self.cache.lock().ok()?;
+            cache
+                .0
+                .is_some_and(|due| Instant::now() < due)
+                .then(|| cache.1.clone())
+        };
+        if let Some(rules) = fresh() {
+            return rules;
+        }
+        // Single flight: while one thread loads, the others answer from the
+        // stale cache (or `None`) instead of piling up on the database.
+        let _loading = match self.loader.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return self.cache.lock().ok().and_then(|cache| cache.1.clone());
+            }
+        };
+        // Another thread may have finished a load meanwhile.
+        if let Some(rules) = fresh() {
+            return rules;
         }
         let loaded = self.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), load(&self.pool)).await
@@ -452,9 +481,19 @@ impl MailRules {
             Ok(cache) => cache,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // On a database error keep the last good rules.
-        if let Ok(Ok(rules)) = loaded {
-            *cache = (Some(Instant::now()), Arc::new(rules));
+        match loaded {
+            Ok(Ok(rules)) => *cache = (Some(Instant::now() + CACHE_TTL), Some(Arc::new(rules))),
+            // Keep the last good rules and retry later, so a database outage
+            // does not stall every message for the load timeout.
+            // Single flight: one log line per failed load cycle.
+            Ok(Err(error)) => {
+                eprintln!("mail rules: load failed: {error}");
+                cache.0 = Some(Instant::now() + ERROR_BACKOFF);
+            }
+            Err(_) => {
+                eprintln!("mail rules: load timed out");
+                cache.0 = Some(Instant::now() + ERROR_BACKOFF);
+            }
         }
         cache.1.clone()
     }
@@ -765,5 +804,101 @@ mod tests {
         let broken: &[u8] = b"From: ok@fine.example\r\nContent-Type: multipart/mixed\r\n\r\n\
 Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
         assert!(evaluate(&rules, &facts(broken)).junk);
+    }
+
+    #[test]
+    fn seeded_attachment_rules_are_valid_and_match() {
+        let sql = include_str!("../migrations/0048_default_attachment_rules.sql");
+        let arrays: Vec<&str> = sql
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('\'')?.split_once("]'"))
+            .map(|(json, _)| json)
+            .collect();
+        let rules: Vec<Rule> = arrays
+            .chunks(2)
+            .map(|pair| Rule {
+                id: 0,
+                name: "seeded".into(),
+                priority: 10,
+                enabled: true,
+                applies_to: Direction::Inbound,
+                conditions: serde_json::from_str(&format!("{}]", pair[0])).unwrap(),
+                actions: serde_json::from_str(&format!("{}]", pair[1])).unwrap(),
+                stop: false,
+            })
+            .collect();
+        assert_eq!(rules.len(), 2);
+        rules.iter().for_each(|r| r.validate().unwrap());
+        let recipients = vec!["boss@example.test".to_owned()];
+        let attached = |name: &str| {
+            let message = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\nx\r\n--b--\r\n"
+            );
+            let outcome = evaluate(
+                &rules,
+                &MessageFacts {
+                    sender: None,
+                    recipients: &recipients,
+                    message: message.as_bytes(),
+                },
+            );
+            (outcome.quarantine, outcome.junk)
+        };
+        assert_eq!(attached("Invoice.EXE"), (true, false));
+        assert_eq!(attached("report.docm"), (true, false));
+        for name in [
+            "a.xlsb",
+            "run.PS1",
+            "x.dll",
+            "note.one",
+            "disk.vhdx",
+            "app.msix",
+            "link.url",
+            "remote.rdp",
+            "pack.cab",
+        ] {
+            assert_eq!(attached(name), (true, false), "{name}");
+        }
+        assert_eq!(attached("page.html"), (false, true));
+        assert_eq!(attached("logo.svg"), (false, true));
+        assert_eq!(attached("saved.mhtml"), (false, true));
+        assert_eq!(attached("report.pdf"), (false, false));
+    }
+
+    #[test]
+    fn a_failed_load_backs_off_and_reports_never_loaded() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rules = {
+            let _entered = runtime.enter();
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(200))
+                .connect_lazy("postgres://rmail@127.0.0.1:1/rmail")
+                .unwrap();
+            MailRules::new(pool)
+        };
+        assert!(rules.for_direction(true).is_none());
+        // The next call within the backoff does not touch the database.
+        let started = Instant::now();
+        assert!(rules.for_direction(true).is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        let due = rules.cache.lock().unwrap().0.unwrap();
+        assert!(due <= Instant::now() + ERROR_BACKOFF);
+
+        // While another thread loads, a due refresh answers from the stale
+        // rules without loading (the cache stays untouched).
+        let stale = Instant::now() - Duration::from_secs(1);
+        *rules.cache.lock().unwrap() = (
+            Some(stale),
+            Some(Arc::new(vec![rule(
+                r#"{"name":"r","conditions":[{"type":"size_over","bytes":1}],"actions":[{"type":"junk"}]}"#,
+            )])),
+        );
+        let held = rules.loader.lock().unwrap();
+        assert_eq!(rules.for_direction(true).map(|r| r.len()), Some(1));
+        assert_eq!(rules.cache.lock().unwrap().0, Some(stale));
+        drop(held);
     }
 }

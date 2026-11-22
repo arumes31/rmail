@@ -59,12 +59,7 @@ struct Sessions {
 
 impl Sessions {
     fn issue(&self, address: &str, grant: Option<Arc<SmtpAuthGrant>>) -> Option<String> {
-        let mut raw = [0u8; 32];
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut raw)
-            .ok()?;
-        let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let token = crate::util::random_hex(32)?;
         let mut map = self.map.lock().ok()?;
         let now = Instant::now();
         map.retain(|_, session| session.expiry > now);
@@ -347,7 +342,12 @@ async fn login(
         .await
     {
         Ok(Some(grant)) => grant,
-        Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => {
+        Ok(None)
+        | Err(
+            crate::smtp_auth::SmtpAuthError::InvalidInput
+            | crate::smtp_auth::SmtpAuthError::LimitExceeded
+            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
+        ) => {
             return reply(StatusCode::UNAUTHORIZED, "wrong address or password");
         }
         Err(_) => {

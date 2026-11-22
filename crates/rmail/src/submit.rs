@@ -120,7 +120,9 @@ impl LimitNotices {
         let admin = match lookup("LIMIT_NOTICE_ADMIN").map(|v| v.trim().to_owned()) {
             Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => None,
             Some(v) => Some(v),
-            None => lookup("OUTBOUND_POSTMASTER").map(|v| v.trim().to_owned()),
+            None => lookup("OUTBOUND_POSTMASTER")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
         };
         let invalid = |a: &str| {
             !a.contains('@')
@@ -130,6 +132,12 @@ impl LimitNotices {
         };
         if admin.as_deref().is_some_and(invalid) {
             return Err("LIMIT_NOTICE_ADMIN must be one mail address or off");
+        }
+        // `off` is a choice; an unset address silently drops the admin copy.
+        if admin.is_none() && lookup("LIMIT_NOTICE_ADMIN").is_none() {
+            eprintln!(
+                "rmail: warning: no admin address for limit notices; set LIMIT_NOTICE_ADMIN (or OUTBOUND_POSTMASTER), or LIMIT_NOTICE_ADMIN=off"
+            );
         }
         Ok(Self {
             hostname: hostname.to_owned(),
@@ -147,19 +155,56 @@ fn limit_notice_message(
     resets: &str,
     now: u64,
 ) -> Vec<u8> {
+    notice_message(
+        hostname,
+        recipient,
+        &format!("Sending limit reached for {user}"),
+        &format!(
+            "The mailbox {user} reached {limit}.\r\n\
+             Messages from it are refused until the limit resets at {resets}.\r\n\
+             If an administrator blocked sending for it, the block stays until it is lifted.\r\n\
+             \r\n\
+             This notice is sent once per limit and day.\r\n"
+        ),
+        now,
+    )
+}
+
+fn notice_message(hostname: &str, recipient: &str, subject: &str, body: &str, now: u64) -> Vec<u8> {
     format!(
         "From: Mail system <postmaster@{hostname}>\r\nTo: <{recipient}>\r\n\
-         Subject: Sending limit reached for {user}\r\nDate: {}\r\n\
+         Subject: {subject}\r\nDate: {}\r\n\
          Auto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n\
-         Content-Type: text/plain; charset=utf-8\r\n\r\n\
-         The mailbox {user} reached {limit}.\r\n\
-         Messages from it are refused until the limit resets at {resets}.\r\n\
-         If an administrator blocked sending for it, the block stays until it is lifted.\r\n\
-         \r\n\
-         This notice is sent once per limit and day.\r\n",
+         Content-Type: text/plain; charset=utf-8\r\n\r\n{body}",
         crate::queue_dsn::rfc5322_date(now)
     )
     .into_bytes()
+}
+
+/// Outbound scan refusals per account and UTC day.
+// shortcut: process memory; a restart or a second instance may send one more notice that day.
+static SCAN_REFUSALS: std::sync::Mutex<std::collections::BTreeMap<String, (u64, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// This many refusals in a day queue one admin notice.
+const SCAN_REFUSAL_NOTICE_AT: u32 = 5;
+
+/// Count one refusal for `user` on `day`; `true` exactly once per day, when
+/// the count reaches [`SCAN_REFUSAL_NOTICE_AT`].
+fn count_scan_refusal(
+    counts: &std::sync::Mutex<std::collections::BTreeMap<String, (u64, u32)>>,
+    user: &str,
+    day: u64,
+) -> bool {
+    let mut counts = counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    counts.retain(|_, (counted, _)| *counted == day);
+    let count = &mut counts
+        .entry(user.to_ascii_lowercase())
+        .or_insert((day, 0))
+        .1;
+    *count += 1;
+    *count == SCAN_REFUSAL_NOTICE_AT
 }
 
 /// `(recipient, once-per-day claim scope)` of each limit notice `flags` ask
@@ -238,7 +283,11 @@ impl SubmitServices {
         recipients: &[String],
         message: &[u8],
     ) -> Result<(), Failure> {
-        let mut sink = match self.prepared_sink(runtime, grant, sender, recipients, message.len()) {
+        let prepared = line_ending_failure(message).map_or_else(
+            || self.prepared_sink(runtime, grant, sender, recipients, message.len()),
+            Err,
+        );
+        let mut sink = match prepared {
             Ok(sink) => sink,
             Err(failure) => {
                 crate::message_trace::record(self.trace.as_ref(), || {
@@ -321,6 +370,30 @@ impl SubmitServices {
             scan_note: None,
         }
     }
+}
+
+/// The SMTP session refuses bare CR/LF; API-submitted MIME must not carry
+/// them either, or a lenient remote MTA may see a smuggled second message.
+fn line_ending_failure(message: &[u8]) -> Option<Failure> {
+    let bare = message.iter().enumerate().any(|(i, &byte)| match byte {
+        b'\r' => message.get(i + 1) != Some(&b'\n'),
+        b'\n' => i == 0 || message[i - 1] != b'\r',
+        _ => false,
+    });
+    bare.then(|| Failure::permanent("5.6.0", "Message contains a bare CR or LF"))
+}
+
+/// The null sender is for automatic mail only (RFC 3834 `Auto-Submitted`).
+fn null_sender_allowed(message: &[u8]) -> bool {
+    let (head, _) = crate::mime::split(message);
+    let fields = crate::mime::header_fields(head);
+    crate::mime::header(&fields, "auto-submitted")
+        .and_then(|value| {
+            value
+                .split([' ', '\t', '(', ';'])
+                .find(|token| !token.is_empty())
+        })
+        .is_some_and(|keyword| !keyword.eq_ignore_ascii_case("no"))
 }
 
 /// Webmail and ActiveSync messages get the limits SMTP submission enforces in
@@ -601,7 +674,7 @@ impl SubmitSink {
                 )
             }
         };
-        let now = crate::reputation_store::unix_now();
+        let now = crate::util::unix_now();
         let mut queued = false;
         for (recipient, scope) in notice_targets(flags, &kind, user, notices.admin.as_deref()) {
             let resets = match self.runtime.block_on(
@@ -632,6 +705,48 @@ impl SubmitSink {
         if queued {
             self.services.wake.notify_one();
         }
+    }
+
+    /// Tell the limit-notice admin, once per mailbox and day, when the
+    /// outbound scan keeps refusing an account's mail (likely compromised).
+    /// Best effort: never changes the reply.
+    fn scan_refusal_notice(&self) {
+        let (Some(account), Some(notices)) =
+            (self.account.as_ref(), self.services.notices.as_ref())
+        else {
+            return;
+        };
+        let Some(admin) = notices.admin.as_deref() else {
+            return;
+        };
+        let now = crate::util::unix_now();
+        if !count_scan_refusal(&SCAN_REFUSALS, &account.address, now / 86_400) {
+            return;
+        }
+        let user = &account.address;
+        let message = notice_message(
+            &notices.hostname,
+            admin,
+            &format!("Outbound mail refused repeatedly for {user}"),
+            &format!(
+                "The outbound scan refused {SCAN_REFUSAL_NOTICE_AT} messages from the mailbox {user} today as spam or malware.\r\n\
+                 The account may be compromised; check it and change its password if needed.\r\n\
+                 \r\n\
+                 This notice is sent once per mailbox and day.\r\n"
+            ),
+            now,
+        );
+        // Null sender: a notice never bounces back into a loop.
+        if self
+            .services
+            .queue
+            .publish(None, &[admin.to_owned()], &message)
+            .is_err()
+        {
+            eprintln!("submission scan notice to {admin} could not be queued");
+            return;
+        }
+        self.services.wake.notify_one();
     }
 
     /// Charge the day counters once the message is durably queued; the mail
@@ -800,6 +915,14 @@ impl SubmitSink {
         let Some(account) = self.account.as_ref() else {
             return DeliveryResult::Failed(Failure::new(530, "5.7.0", "Authentication required"));
         };
+        // MAIL FROM:<> skips the ownership check, so only automatic mail may use it.
+        if self.sender.is_none() && !null_sender_allowed(message) {
+            return DeliveryResult::Failed(Failure::new(
+                553,
+                "5.7.1",
+                "Null sender is only allowed with an Auto-Submitted header",
+            ));
+        }
         let may_sign = match check_from(&account.address, account.any_sender, message, |from| {
             self.services
                 .directory
@@ -819,9 +942,16 @@ impl SubmitSink {
                 self.peer,
             ));
             let spam = matches!(&verdict, crate::mx::OutboundVerdict::Refused(f) if f.code == 550);
+            // Malware and spam refusals only: rspamd's ratelimit answers 451,
+            // which is a busy sender, not a sign of a compromised account.
+            let refused =
+                matches!(&verdict, crate::mx::OutboundVerdict::Refused(f) if f.code >= 500);
             match scan_outcome(verdict, scan.fail_open) {
                 Ok(note) => self.scan_note = note,
                 Err(failure) => {
+                    if refused {
+                        self.scan_refusal_notice();
+                    }
                     if let Some(stats) = &self.services.stats {
                         stats.add(crate::stats::Counter::SmtpRejected, 1);
                         if spam {
@@ -842,8 +972,15 @@ impl SubmitSink {
         let ruled;
         let mut message = message;
         if let Some(rules) = &self.services.rules {
+            // Never loaded (database down since start): defer like inbound.
+            let Some(rules) = rules.for_direction(false) else {
+                return DeliveryResult::Failed(Failure::temporary(
+                    "4.3.0",
+                    "Mail rules unavailable",
+                ));
+            };
             let outcome = crate::mail_rules::evaluate(
-                &rules.for_direction(false),
+                &rules,
                 &crate::mail_rules::MessageFacts {
                     sender: self.sender.as_deref(),
                     recipients,
@@ -885,17 +1022,29 @@ impl SubmitSink {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        // A broken key must not stop mail: it goes out unsigned and is logged.
+        // A broken key goes out unsigned (noted in the message trace) unless
+        // DKIM_REQUIRED, which defers instead. A domain without a key is no failure.
         let signed = match self
             .services
             .dkim
             .as_ref()
             .filter(|_| may_sign)
-            .map(|dkim| dkim.sign(message, now))
+            .map(|dkim| (dkim.is_required(), dkim.sign(message, now)))
         {
-            Some(Ok(Some(signed))) => Some(signed),
-            Some(Err(error)) => {
-                eprintln!("DKIM signing skipped: {error}");
+            Some((_, Ok(Some(signed)))) => Some(signed),
+            Some((required, Err(error))) => {
+                eprintln!("DKIM signing failed: {error}");
+                if required {
+                    return DeliveryResult::Failed(Failure::temporary(
+                        "4.7.5",
+                        "DKIM signing failed, try again later",
+                    ));
+                }
+                let note = format!("DKIM signing failed ({error}), sent unsigned");
+                self.scan_note = Some(match self.scan_note.take() {
+                    Some(scan) => format!("{scan}; {note}"),
+                    None => note,
+                });
                 None
             }
             _ => None,
@@ -921,7 +1070,7 @@ impl SubmitSink {
         if let Some(known) = self.services.known.as_ref()
             && let Ok(mut known) = known.lock()
         {
-            let now = crate::reputation_store::unix_now();
+            let now = crate::util::unix_now();
             for recipient in recipients {
                 let _ = known.add(recipient, now);
             }
@@ -1243,6 +1392,39 @@ mod tests {
     }
 
     #[test]
+    fn api_messages_with_bare_cr_or_lf_are_refused() {
+        use super::line_ending_failure;
+        assert_eq!(line_ending_failure(b"Subject: x\r\n\r\nbody\r\n"), None);
+        for bad in [
+            &b"Subject: x\r\n\r\na\r.\r\nMAIL FROM:<x@y>\r\n"[..],
+            b"Subject: x\n\nbody\n",
+            b"Subject: x\r\n\r\nbody\r",
+            b"\nSubject: x\r\n\r\n",
+        ] {
+            let failure = line_ending_failure(bad).unwrap();
+            assert_eq!((failure.code, failure.status.as_str()), (550, "5.6.0"));
+        }
+    }
+
+    #[test]
+    fn null_sender_needs_an_auto_submitted_header() {
+        use super::null_sender_allowed;
+        assert!(null_sender_allowed(
+            b"Auto-Submitted: auto-replied\r\n\r\nx"
+        ));
+        assert!(null_sender_allowed(
+            b"auto-submitted: auto-generated (notice)\r\n\r\nx"
+        ));
+        assert!(!null_sender_allowed(b"Auto-Submitted: no\r\n\r\nx"));
+        assert!(!null_sender_allowed(
+            b"Auto-Submitted: No (comment)\r\n\r\nx"
+        ));
+        assert!(!null_sender_allowed(
+            b"Subject: x\r\n\r\nAuto-Submitted: auto-replied\r\n"
+        ));
+    }
+
+    #[test]
     fn webmail_and_activesync_get_the_smtp_session_limits() {
         let limits = crate::lmtp::Limits::default();
         assert_eq!(
@@ -1410,6 +1592,19 @@ mod tests {
         assert!(text.contains("\r\nAuto-Submitted: auto-generated\r\n"));
         assert!(text.contains("reached its daily sending limit."));
         assert!(text.contains("resets at 2026-11-18 00:00 Europe/Vienna."));
+    }
+
+    #[test]
+    fn scan_refusals_notify_once_per_mailbox_and_day() {
+        let counts = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let fired = |user: &str, day| super::count_scan_refusal(&counts, user, day);
+        let first: Vec<bool> = (0..7).map(|_| fired("Al@ex.test", 1)).collect();
+        assert_eq!(first, [false, false, false, false, true, false, false]);
+        assert!(!fired("bo@ex.test", 1));
+        // A new day starts the count again and drops yesterday's entries.
+        assert!(!(0..4).any(|_| fired("al@ex.test", 2)));
+        assert!(fired("al@ex.test", 2));
+        assert_eq!(counts.lock().unwrap().len(), 1);
     }
 
     #[test]

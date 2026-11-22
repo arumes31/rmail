@@ -12,7 +12,7 @@
 //! PostgreSQL is not part of these backups; dump it with `pg_dump`. Restore
 //! writes a fresh directory only, with the services stopped (CLI).
 //! After each successful backup only the newest `BACKUP_KEEP` (default 7)
-//! complete `rmail-*` backups are kept.
+//! complete `rmail-*` backups are kept, and `BACKUP_DIR/.last-ok` is touched.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,7 +96,7 @@ fn utc_stamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let (y, m, d) = crate::queue_dsn::civil_from_days((secs / 86_400) as i64);
+    let (y, m, d) = crate::util::civil_from_days((secs / 86_400) as i64);
     let s = secs % 86_400;
     format!(
         "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
@@ -165,35 +165,129 @@ async fn start(State(state): State<Arc<BackupWeb>>, headers: HeaderMap) -> Respo
     if !state.authorizer.authorize(&headers) {
         return reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if state.running.swap(true, Ordering::AcqRel) {
+    if !state.clone().spawn_backup() {
         return reply(StatusCode::CONFLICT, "a backup is already running");
     }
-    let name = format!("rmail-{}", utc_stamp());
-    let worker = state.clone();
-    tokio::task::spawn_blocking(move || {
-        let result = std::fs::create_dir_all(&worker.target)
-            .map_err(|_| "cannot create BACKUP_DIR".to_owned())
-            .and_then(|()| {
-                let includes = existing_includes(&worker.data);
-                backup::create(
-                    &worker.data,
-                    &worker.target.join(&name),
-                    &includes,
-                    BackupLimits::default(),
-                )
-                .map_err(|error| error.to_string())
-            })
-            .and_then(|_| {
-                prune(&worker.target, worker.keep)
-                    .map(|_| ())
-                    .map_err(|_| "backup done, but old backups could not be pruned".to_owned())
-            });
-        if let Ok(mut last) = worker.last_error.lock() {
-            *last = result.err();
-        }
-        worker.running.store(false, Ordering::Release);
-    });
     (StatusCode::ACCEPTED, Json(json!({ "started": true }))).into_response()
+}
+
+impl BackupWeb {
+    /// Start one backup in the background; `false` when one is running.
+    fn spawn_backup(self: Arc<Self>) -> bool {
+        if self.running.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let name = format!("rmail-{}", utc_stamp());
+        tokio::task::spawn_blocking(move || {
+            // Clears `running` however the closure ends, a panic included;
+            // otherwise every later backup would be skipped until restart.
+            struct Running<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Running<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _running = Running(&self.running);
+            let result = std::fs::create_dir_all(&self.target)
+                .map_err(|_| "cannot create BACKUP_DIR".to_owned())
+                .and_then(|()| {
+                    let includes = existing_includes(&self.data);
+                    backup::create(
+                        &self.data,
+                        &self.target.join(&name),
+                        &includes,
+                        BackupLimits::default(),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .and_then(|_| {
+                    prune(&self.target, self.keep)
+                        .map(|_| ())
+                        .map_err(|_| "backup done, but old backups could not be pruned".to_owned())
+                });
+            match &result {
+                Ok(()) => {
+                    eprintln!("rmail: file backup {name} done");
+                    if stamp(&self.target, std::time::SystemTime::now()).is_err() {
+                        eprintln!("rmail: cannot touch {STAMP} in BACKUP_DIR");
+                    }
+                }
+                Err(error) => eprintln!("rmail: file backup {name} FAILED: {error}"),
+            }
+            if let Ok(mut last) = self.last_error.lock() {
+                *last = result.err();
+            }
+        });
+        true
+    }
+
+    /// `BACKUP_INTERVAL_HOURS`: back up whenever the newest complete backup
+    /// is that old. Going by the newest backup (not by uptime) means a
+    /// restart loop cannot rotate the good backups out.
+    pub async fn schedule(
+        self: Arc<Self>,
+        interval: std::time::Duration,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), &'static str> {
+        let target = self.target.clone();
+        let _ = tokio::task::spawn_blocking(move || seed_stamp(&target)).await;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = async { let _ = stop.wait_for(|stop| *stop).await; } => return Ok(()),
+                _ = tick.tick() => {}
+            }
+            let target = self.target.clone();
+            let newest = tokio::task::spawn_blocking(move || newest_backup_age(&target))
+                .await
+                .ok()
+                .flatten();
+            if newest.is_none_or(|age| age >= interval) {
+                self.clone().spawn_backup();
+            }
+        }
+    }
+}
+
+/// Touched after each good backup; the compose healthcheck flags a stale one.
+const STAMP: &str = ".last-ok";
+
+fn stamp(target: &Path, at: std::time::SystemTime) -> std::io::Result<()> {
+    std::fs::File::create(target.join(STAMP))?.set_modified(at)
+}
+
+/// Without a stamp (first start after an upgrade), date it to the newest
+/// complete backup, so a fresh backup does not read as stale until the next run.
+fn seed_stamp(target: &Path) {
+    // Fresh install (no backup yet): stamp now, so the first backup gets the
+    // same grace as every later one instead of reading as stale at once.
+    if !target.join(STAMP).exists() {
+        let at = newest_backup_time(target).unwrap_or_else(std::time::SystemTime::now);
+        let _ = stamp(target, at);
+    }
+}
+
+/// Age of the newest complete backup (by its manifest's mtime).
+fn newest_backup_age(target: &Path) -> Option<std::time::Duration> {
+    newest_backup_time(target).map(|newest| newest.elapsed().unwrap_or_default())
+}
+
+fn newest_backup_time(target: &Path) -> Option<std::time::SystemTime> {
+    std::fs::read_dir(target)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("rmail-"))
+        .filter_map(|entry| {
+            entry
+                .path()
+                .join("manifest")
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()
+        })
+        .max()
 }
 
 /// Remove all but the newest `keep` complete backups (`rmail-<stamp>` with a
@@ -266,6 +360,46 @@ mod tests {
         // keep 0 is treated as 1: the newest backup always stays.
         assert_eq!(prune(target, 0).unwrap(), 6);
         assert!(target.join("rmail-20261109-000000/manifest").is_file());
+    }
+
+    #[test]
+    fn schedule_goes_by_the_newest_complete_backup() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(newest_backup_age(root.path()), None);
+        // Incomplete runs (no manifest) do not count.
+        std::fs::create_dir_all(root.path().join("rmail-20261101-000000")).unwrap();
+        assert_eq!(newest_backup_age(root.path()), None);
+        std::fs::write(root.path().join("rmail-20261101-000000/manifest"), b"x").unwrap();
+        let age = newest_backup_age(root.path()).unwrap();
+        assert!(age < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stamp_is_seeded_from_the_newest_backup_only_when_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let mtime = |p: &Path| p.metadata().unwrap().modified().unwrap();
+        let stamp_path = root.path().join(STAMP);
+        seed_stamp(root.path());
+        assert!(
+            stamp_path.exists(),
+            "no backup yet: stamped now, a full grace period"
+        );
+        std::fs::remove_file(&stamp_path).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        let dir = root.path().join("rmail-20261101-000000");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create(dir.join("manifest"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        seed_stamp(root.path());
+        assert_eq!(mtime(&stamp_path), old);
+        // An existing stamp is left alone; a good run moves it to now.
+        stamp(root.path(), std::time::SystemTime::now()).unwrap();
+        let now = mtime(&stamp_path);
+        seed_stamp(root.path());
+        assert_eq!(mtime(&stamp_path), now);
+        assert!(now > old);
     }
 
     #[test]

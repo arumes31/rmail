@@ -71,7 +71,7 @@ fn routers(dir: &std::path::Path) -> Router {
 #[tokio::test]
 async fn the_gate_refuses_before_the_body_is_parsed() {
     let dir = tempfile::tempdir().unwrap();
-    let app = rmail::admin_api::with_auth(routers(dir.path()), Arc::new(DenyAll));
+    let app = rmail::admin_api::with_auth_scoped(routers(dir.path()), Arc::new(DenyAll), None);
     let request = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/admin/rules")

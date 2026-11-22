@@ -192,9 +192,30 @@ impl Mailbox for UserMailbox {
         }
     }
 
+    fn uid_validity(&self, mailbox: &str) -> Result<Option<u32>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.uid_validity(mailbox),
+            None => Ok(None),
+        }
+    }
+
+    fn counts(&self, mailbox: &str) -> Result<Option<(usize, usize)>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.counts(mailbox),
+            None => Ok(None),
+        }
+    }
+
     fn load_body(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
         match &self.active {
             Some(maildir) => maildir.load_body(mailbox, message),
+            None => Err(MailboxError::Unavailable),
+        }
+    }
+
+    fn load_header(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.load_header(mailbox, message),
             None => Err(MailboxError::Unavailable),
         }
     }
@@ -225,6 +246,13 @@ impl Mailbox for UserMailbox {
 
     fn change_token(&self, mailbox: &str) -> Option<Vec<std::time::SystemTime>> {
         self.active.as_ref()?.change_token(mailbox)
+    }
+
+    fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.message_by_uid(mailbox, uid),
+            None => Ok(None),
+        }
     }
 
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {

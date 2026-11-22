@@ -69,6 +69,33 @@ pub fn free_space(_path: &Path) -> Result<FreeSpace, OpsError> {
     Err(OpsError::Unsupported)
 }
 
+/// `(total, available)` inodes; Maildir uses one file per message, so inodes
+/// can run out long before bytes do.
+#[cfg(unix)]
+pub fn free_inodes(path: &Path) -> Result<(u64, u64), OpsError> {
+    let stat = rustix::fs::statvfs(path).map_err(|_| OpsError::Io)?;
+    Ok((stat.f_files, stat.f_favail))
+}
+
+#[cfg(not(unix))]
+pub fn free_inodes(_path: &Path) -> Result<(u64, u64), OpsError> {
+    Err(OpsError::Unsupported)
+}
+
+/// Critical below 1% free inodes, warning below 5%. Filesystems without a
+/// fixed inode table (btrfs, some overlays) report 0 total: unknown.
+pub fn evaluate_free_inodes(total: u64, available: u64) -> CheckStatus {
+    if total == 0 {
+        CheckStatus::Unknown
+    } else if available < total / 100 {
+        CheckStatus::Critical
+    } else if available < total / 20 {
+        CheckStatus::Warning
+    } else {
+        CheckStatus::Ok
+    }
+}
+
 pub fn evaluate_free_space(free: FreeSpace, minimum_available: u64) -> CheckStatus {
     if free.total_bytes == 0 {
         return CheckStatus::Unknown;
@@ -283,29 +310,72 @@ pub fn evaluate_dnsbl(addresses: &[IpAddr]) -> DnsblResult {
     }
 }
 
-/// Query each operator-supplied zone via the system resolver. The caller owns
-/// the total time budget; one lookup failure is reported, not hidden.
+/// Query every operator-supplied zone at once, through `resolver` (the
+/// configured `OUTBOUND_DNS_SERVER`) or else the system resolver. `timeout`
+/// is one deadline for all zones; a zone that misses it is a lookup error,
+/// while the others keep their answers.
 pub async fn check_dnsbl(
     address: IpAddr,
     zones: &[String],
     timeout: Duration,
+    resolver: Option<&dyn crate::dns::DnsResolver>,
 ) -> Vec<(String, DnsblResult)> {
     let reversed = reverse_name(address);
-    let mut results = Vec::with_capacity(zones.len());
-    for zone in zones {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let lookups = zones.iter().map(|zone| {
         let host = format!("{reversed}.{zone}");
-        let lookup =
-            tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), 0))).await;
-        let result = match lookup {
-            Ok(Ok(addresses)) => {
-                let addresses: Vec<IpAddr> = addresses.map(|socket| socket.ip()).collect();
-                evaluate_dnsbl(&addresses)
-            }
-            _ => DnsblResult::LookupError,
+        async move {
+            let lookup = tokio::time::timeout_at(deadline, dnsbl_addresses(&host, resolver)).await;
+            let result = match lookup {
+                Ok(Ok(addresses)) => {
+                    warn_refused_once(zone, &addresses);
+                    evaluate_dnsbl(&addresses)
+                }
+                _ => DnsblResult::LookupError,
+            };
+            (zone.clone(), result)
+        }
+    });
+    futures_util::future::join_all(lookups).await
+}
+
+/// A records of one DNSBL name; NXDOMAIN or no data is "not listed".
+async fn dnsbl_addresses(
+    host: &str,
+    resolver: Option<&dyn crate::dns::DnsResolver>,
+) -> Result<Vec<IpAddr>, ()> {
+    let Some(resolver) = resolver else {
+        return match tokio::net::lookup_host((host, 0)).await {
+            Ok(addresses) => Ok(addresses.map(|socket| socket.ip()).collect()),
+            Err(_) => Err(()),
         };
-        results.push((zone.clone(), result));
+    };
+    match resolver.lookup(host, crate::dns::RecordType::A).await {
+        Ok(records) => Ok(records
+            .into_iter()
+            .filter_map(|record| match record {
+                crate::dns::Record::A(ip) => Some(IpAddr::V4(ip)),
+                _ => None,
+            })
+            .collect()),
+        Err(crate::dns::DnsError::NxDomain | crate::dns::DnsError::NoData) => Ok(Vec::new()),
+        Err(_) => Err(()),
     }
-    results
+}
+
+/// 127.255.255.x is the list operator refusing our resolver (for example
+/// Spamhaus behind a public resolver): the list then checks nothing, so say
+/// so once per process instead of failing open silently.
+fn warn_refused_once(zone: &str, addresses: &[IpAddr]) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let refused = addresses
+        .iter()
+        .any(|address| matches!(address, IpAddr::V4(v4) if v4.octets()[..3] == [127, 255, 255]));
+    if refused && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "rmail: DNSBL {zone} refused our resolver (127.255.255.x); set OUTBOUND_DNS_SERVER to a resolver the list accepts"
+        );
+    }
 }
 
 /// `rmail healthcheck dnsbl`. Requires DNSBL_CHECK_IP and DNSBL_ZONES.
@@ -324,7 +394,25 @@ pub async fn healthcheck_dnsbl() -> Result<(), String> {
     if zones.is_empty() {
         return Err("DNSBL_ZONES must contain at least one zone".into());
     }
-    let results = check_dnsbl(address, &zones, Duration::from_secs(5)).await;
+    // Same resolver as the runtime checks: a public resolver may be refused.
+    let resolver = match std::env::var("OUTBOUND_DNS_SERVER") {
+        Ok(value) => Some(
+            crate::queue_service::parse_dns_server(&value)
+                .and_then(|server| {
+                    crate::dns::UdpTcpResolver::new(crate::dns::ResolverConfig {
+                        server,
+                        ..Default::default()
+                    })
+                    .ok()
+                })
+                .ok_or("invalid OUTBOUND_DNS_SERVER")?,
+        ),
+        Err(_) => None,
+    };
+    let resolver = resolver
+        .as_ref()
+        .map(|resolver| resolver as &dyn crate::dns::DnsResolver);
+    let results = check_dnsbl(address, &zones, Duration::from_secs(5), resolver).await;
     let mut failed = false;
     for (zone, result) in results {
         println!("dnsbl {zone}: {:?}", result);
@@ -355,8 +443,17 @@ pub fn healthcheck_disk() -> Result<(), String> {
         minimum,
         status.as_str()
     );
+    let (total_inodes, free_inodes) =
+        free_inodes(Path::new(&root)).map_err(|error| error.to_string())?;
+    let inode_status = evaluate_free_inodes(total_inodes, free_inodes);
+    println!(
+        "inodes {root}: total={total_inodes} available={free_inodes} status={}",
+        inode_status.as_str()
+    );
     if status == CheckStatus::Critical {
         Err("free space below the configured minimum".into())
+    } else if inode_status == CheckStatus::Critical {
+        Err("free inodes below 1%".into())
     } else {
         Ok(())
     }
@@ -452,6 +549,14 @@ mod tests {
     }
 
     #[test]
+    fn inode_thresholds_are_relative_and_zero_total_is_unknown() {
+        assert_eq!(evaluate_free_inodes(0, 0), CheckStatus::Unknown);
+        assert_eq!(evaluate_free_inodes(1000, 9), CheckStatus::Critical);
+        assert_eq!(evaluate_free_inodes(1000, 40), CheckStatus::Warning);
+        assert_eq!(evaluate_free_inodes(1000, 50), CheckStatus::Ok);
+    }
+
+    #[test]
     fn usage_walk_sums_regular_files_and_skips_symlinks() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("a"), vec![0u8; 10]).unwrap();
@@ -490,6 +595,61 @@ mod tests {
         assert_eq!(
             evaluate_dnsbl(&["192.0.2.1".parse().unwrap()]),
             DnsblResult::LookupError
+        );
+    }
+
+    /// Answers from a [`crate::dns::MemoryResolver`]; `slow.test` never answers.
+    struct Stalling(crate::dns::MemoryResolver);
+
+    impl crate::dns::DnsResolver for Stalling {
+        fn query<'a>(
+            &'a self,
+            name: &'a str,
+            record_type: crate::dns::RecordType,
+        ) -> crate::dns::DnsFuture<'a, crate::dns::Answer> {
+            if name.ends_with("slow.test") {
+                return Box::pin(std::future::pending());
+            }
+            self.0.query(name, record_type)
+        }
+    }
+
+    #[tokio::test]
+    async fn dnsbl_zones_resolve_concurrently_through_the_configured_resolver() {
+        use crate::dns::{Record, RecordType};
+        let mut memory = crate::dns::MemoryResolver::new();
+        let a = |ip: &str| vec![Record::A(ip.parse().unwrap())];
+        memory
+            .insert("2.0.0.127.listed.test", RecordType::A, a("127.0.0.2"))
+            .unwrap();
+        memory
+            .insert(
+                "2.0.0.127.refused.test",
+                RecordType::A,
+                a("127.255.255.254"),
+            )
+            .unwrap();
+        let zones: Vec<String> = ["listed.test", "clean.test", "slow.test", "refused.test"]
+            .map(str::to_owned)
+            .into();
+        let started = std::time::Instant::now();
+        let results = check_dnsbl(
+            "127.0.0.2".parse().unwrap(),
+            &zones,
+            Duration::from_millis(300),
+            Some(&Stalling(memory)),
+        )
+        .await;
+        // One deadline for all zones; the stalled zone keeps the others' answers.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            results,
+            vec![
+                ("listed.test".to_owned(), DnsblResult::Listed),
+                ("clean.test".to_owned(), DnsblResult::NotListed),
+                ("slow.test".to_owned(), DnsblResult::LookupError),
+                ("refused.test".to_owned(), DnsblResult::LookupError),
+            ]
         );
     }
 

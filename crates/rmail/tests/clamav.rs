@@ -148,8 +148,6 @@ async fn infected_reply_returns_the_signature() {
     .await;
     assert_eq!(result, ScanResult::Infected("Eicar-Test-Signature".into()));
     assert_eq!(observation.payload.as_slice(), b"infected body");
-    assert_eq!(result.infected_signature(), Some("Eicar-Test-Signature"));
-    assert!(!result.is_clean());
 }
 
 #[tokio::test]

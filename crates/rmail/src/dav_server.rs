@@ -33,6 +33,7 @@ use axum::routing::any;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
+use crate::dav::xml_escape;
 use crate::smtp_auth::SmtpAuthenticator;
 
 pub const MAX_ITEM_BYTES: usize = 4 * 1024 * 1024;
@@ -510,14 +511,6 @@ fn invalid_sync_token() -> Response {
     )
 }
 
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 fn dav_response(status: StatusCode, body: String) -> Response {
     let mut response = (status, body).into_response();
     response.headers_mut().insert(
@@ -792,24 +785,7 @@ fn write_shares(
 
 /// Replace `dir/name` atomically (the directory must exist).
 pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !dir.is_dir() {
-        return Err(std::io::ErrorKind::NotFound.into());
-    }
-    // Unique per writer, so two processes never share (and tear) one temp file.
-    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
-    // Synced before the rename, so a crash never leaves an empty item.
-    let written = std::fs::File::create(&temp)
-        .and_then(|mut file| {
-            std::io::Write::write_all(&mut file, bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temp, dir.join(name)));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    written
+    crate::util::write_atomic(&dir.join(name), bytes, 0o600)
 }
 
 /// Adds the missing VTIMEZONE blocks ([`crate::pim::add_missing_vtimezones`])
@@ -964,50 +940,87 @@ pub(crate) fn read_collection(dir: &Path, extension: &str) -> Option<Vec<(String
     let mut budget = MAX_COLLECTION_BYTES;
     let mut out = Vec::with_capacity(entries.len());
     for (name, path) in entries {
-        let meta = match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => meta,
-            // A directory named like an item is no item.
-            Ok(_) => continue,
-            Err(e) if gone(&e) => continue,
-            Err(e) => return over(&format!("has unreadable item {name} ({e})")),
-        };
-        if meta.len() > MAX_ITEM_BYTES as u64 {
-            return over(&format!("has item {name} over MAX_ITEM_BYTES"));
+        match read_item(&path, &name, &mut budget) {
+            Ok(Some(bytes)) => out.push((name, bytes)),
+            Ok(None) => {}
+            Err(why) => return over(&why),
         }
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if gone(&e) => continue,
-            Err(e) => return over(&format!("has unreadable item {name} ({e})")),
-        };
-        // Re-checked on the bytes read, in case the file grew.
-        if bytes.len() > MAX_ITEM_BYTES {
-            return over(&format!("has item {name} over MAX_ITEM_BYTES"));
-        }
-        let Some(left) = budget.checked_sub(bytes.len() as u64) else {
-            return over("is over MAX_COLLECTION_BYTES");
-        };
-        budget = left;
-        out.push((name, bytes));
     }
     Some(out)
 }
 
-fn items(dir: &Path, kind: Kind) -> Option<Vec<Item>> {
+/// One item file charged to `budget`: `Ok(None)` when it vanished or is no
+/// file, `Err(why)` when the whole read must be refused.
+fn read_item(path: &Path, name: &str, budget: &mut u64) -> Result<Option<Vec<u8>>, String> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        // A directory named like an item is no item.
+        Ok(_) => return Ok(None),
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(format!("has unreadable item {name} ({e})")),
+    };
+    if meta.len() > MAX_ITEM_BYTES as u64 {
+        return Err(format!("has item {name} over MAX_ITEM_BYTES"));
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(format!("has unreadable item {name} ({e})")),
+    };
+    // Re-checked on the bytes read, in case the file grew.
+    if bytes.len() > MAX_ITEM_BYTES {
+        return Err(format!("has item {name} over MAX_ITEM_BYTES"));
+    }
+    *budget = budget
+        .checked_sub(bytes.len() as u64)
+        .ok_or("is over MAX_COLLECTION_BYTES")?;
+    Ok(Some(bytes))
+}
+
+fn to_items(dir: &Path, read: Vec<(String, Vec<u8>)>) -> Vec<Item> {
     let legacy = read_legacy_state(dir);
-    Some(
-        read_collection(dir, kind.extension())?
-            .into_iter()
-            .map(|(name, bytes)| {
-                let (etag, imported) = served_etag(legacy.as_ref(), &name, &bytes);
-                Item {
-                    name,
-                    etag,
-                    bytes,
-                    imported,
-                }
-            })
-            .collect(),
-    )
+    read.into_iter()
+        .map(|(name, bytes)| {
+            let (etag, imported) = served_etag(legacy.as_ref(), &name, &bytes);
+            Item {
+                name,
+                etag,
+                bytes,
+                imported,
+            }
+        })
+        .collect()
+}
+
+fn items(dir: &Path, kind: Kind) -> Option<Vec<Item>> {
+    Some(to_items(dir, read_collection(dir, kind.extension())?))
+}
+
+/// Only the `names` of a collection (multiget), sorted, under the limits of
+/// [`read_collection`]; a name that is no item is left out (reads as 404).
+fn named_items(dir: &Path, kind: Kind, names: &[String]) -> Option<Vec<Item>> {
+    let names: std::collections::BTreeSet<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| segment_ok(name) && has_extension(name, kind.extension()))
+        .collect();
+    let mut budget = MAX_COLLECTION_BYTES;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        match read_item(&dir.join(name), name, &mut budget) {
+            Ok(Some(bytes)) => out.push((name.to_owned(), bytes)),
+            Ok(None) => {}
+            Err(why) => {
+                eprintln!(
+                    "rmail: collection {} {why}; refusing to read it",
+                    dir.display()
+                );
+                return None;
+            }
+        }
+    }
+    Some(to_items(dir, out))
 }
 
 /// Collection tag / sync token: changes whenever any item changes.
@@ -1089,9 +1102,17 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
     let Some(target) = parse_target(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let body = match axum::body::to_bytes(request.into_body(), MAX_ITEM_BYTES).await {
+    // Same read rules as webmail/ActiveSync uploads: a trickled body times out.
+    let body = match crate::activesync::read_body(
+        &headers,
+        request.into_body(),
+        MAX_ITEM_BYTES,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    {
         Ok(body) => body,
-        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(status) => return status.into_response(),
     };
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {
@@ -1225,16 +1246,26 @@ fn dispatch(
             if !dir.is_dir() {
                 return StatusCode::NOT_FOUND.into_response();
             }
-            let Some(list) = items(&dir, *kind) else {
-                return StatusCode::INSUFFICIENT_STORAGE.into_response();
-            };
-            let base = format!("/dav/{}/{owner}/{name}/", kind.dir());
             let names_of = |hrefs: &[String]| -> Vec<String> {
                 hrefs
                     .iter()
                     .filter_map(|h| percent_decode(h).rsplit('/').next().map(str::to_owned))
                     .collect()
             };
+            // A multiget reads only the named files, not the whole collection.
+            let list = match &query {
+                crate::dav::DavReportQuery::CalendarMultiget(q) => {
+                    named_items(&dir, *kind, &names_of(&q.hrefs))
+                }
+                crate::dav::DavReportQuery::AddressbookMultiget(q) => {
+                    named_items(&dir, *kind, &names_of(&q.hrefs))
+                }
+                _ => items(&dir, *kind),
+            };
+            let Some(list) = list else {
+                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            };
+            let base = format!("/dav/{}/{owner}/{name}/", kind.dir());
             let all = || list.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
             let matching = |keep: &dyn Fn(&str) -> bool| {
                 list.iter()
@@ -1267,7 +1298,12 @@ fn dispatch(
             };
             let mut responses: Vec<String> = Vec::new();
             for name in wanted {
-                match list.iter().find(|i| i.name == name) {
+                // `list` is sorted by name.
+                match list
+                    .binary_search_by(|i| i.name.as_str().cmp(&name))
+                    .ok()
+                    .map(|at| &list[at])
+                {
                     Some(item) => responses.push(prop_response(&format!("{base}{}", item.name), &item_props(*kind, item, with_data))),
                     None => responses.push(format!(
                         "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>\n",
@@ -1358,9 +1394,7 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
             if !Usage::of(&dir, kind.extension()).admit(old, body.len()) {
                 return StatusCode::INSUFFICIENT_STORAGE.into_response();
             }
-            let temp = dir.join(format!(".{item}.tmp"));
-            if std::fs::write(&temp, body).is_err() || std::fs::rename(&temp, &path).is_err() {
-                let _ = std::fs::remove_file(&temp);
+            if write_atomic(&dir, item, body).is_err() {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
             let mut response = if current.is_some() {
@@ -2035,6 +2069,43 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
         let body = Bytes::from_static(b"<?xml version=\"1.0\"?><d:sync-collection xmlns:d=\"DAV:\"><d:sync-token/><d:prop><d:getetag/></d:prop></d:sync-collection>");
         let got = dispatch(&state, user, &report, &missing, &none, &body);
         assert_eq!(got.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn multiget_reads_only_the_named_items() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ann@x.test/calendars/work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let e1 = b"BEGIN:VCALENDAR\r\nUID:1\r\nEND:VCALENDAR\r\n";
+        std::fs::write(dir.join("e1.ics"), e1).unwrap();
+        // An unread item over the limit must not fail a multiget of others.
+        std::fs::write(dir.join("big.ics"), vec![b'x'; MAX_ITEM_BYTES + 1]).unwrap();
+        let state = state(root.path());
+        let user = "ann@x.test";
+        let collection = Target::Collection(Kind::Calendar, user.into(), "work".into());
+        let body = Bytes::from_static(
+            b"<?xml version=\"1.0\"?><c:calendar-multiget xmlns:d=\"DAV:\" \
+xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag/><c:calendar-data/></d:prop>\
+<d:href>/dav/calendars/ann@x.test/work/e1.ics</d:href>\
+<d:href>/dav/calendars/ann@x.test/work/missing.ics</d:href>\
+<d:href>/dav/calendars/ann@x.test/work/e1.ics</d:href></c:calendar-multiget>",
+        );
+        let got = dispatch(
+            &state,
+            user,
+            &Method::from_bytes(b"REPORT").unwrap(),
+            &collection,
+            &HeaderMap::new(),
+            &body,
+        );
+        assert_eq!(got.status(), StatusCode::MULTI_STATUS);
+        let text = body_text(got);
+        assert!(text.contains("UID:1"), "{text}");
+        assert!(text.contains(&xml_escape(&etag_of(e1))), "{text}");
+        assert!(
+            text.contains("missing.ics</d:href><d:status>HTTP/1.1 404"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

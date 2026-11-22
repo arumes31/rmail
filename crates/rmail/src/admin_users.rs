@@ -115,6 +115,23 @@ impl AdminUserLookup for PgAdminUsers {
         })
     }
 
+    fn has_passkey(&self, username: &str) -> crate::admin_session::SetTotpFuture<'_> {
+        let username = username.to_owned();
+        Box::pin(async move {
+            tokio::time::timeout(
+                DB_TIMEOUT,
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM rmail.admin_passkey_list($1))",
+                )
+                .bind(&username)
+                .fetch_one(&self.pool),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+        })
+    }
+
     fn totp(&self, username: &str) -> crate::admin_session::TotpFuture<'_> {
         let username = username.to_owned();
         Box::pin(async move {
@@ -944,20 +961,13 @@ async fn create_token(
             "a token lives 1 to 366 days",
         );
     }
-    let mut raw = [0u8; 24];
-    if rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut raw)
-        .is_err()
-    {
+    let Some(raw) = crate::util::random_hex(24) else {
         return web_reply(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "token generation failed",
         );
-    }
-    let token: String = std::iter::once(TOKEN_PREFIX.to_owned())
-        .chain(raw.iter().map(|b| format!("{b:02x}")))
-        .collect();
+    };
+    let token = format!("{TOKEN_PREFIX}{raw}");
     match sqlx::query(
         "INSERT INTO rmail.admin_api_tokens(name, token_hash, owner, expires_at)
          VALUES($1, $2, $3, clock_timestamp() + make_interval(days => $4))",

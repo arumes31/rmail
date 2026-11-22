@@ -4,7 +4,7 @@ use std::{
     cell::Cell,
     ffi::OsString,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Component, PathBuf},
 };
 
@@ -23,8 +23,9 @@ pub struct Config {
     pub pop3_bind: Option<SocketAddr>,
     pub pop3s_bind: Option<SocketAddr>,
     pub lmtp_bind: Option<SocketAddr>,
+    /// `LMTP_ALLOW`: peers LMTP accepts; `None` (unset) accepts any peer.
+    pub lmtp_allow: Option<RelayAcl>,
     pub sieve_bind: Option<SocketAddr>,
-    pub smtp_input: Option<SmtpInputProfile>,
     pub database_url: String,
     pub tls: Option<TlsFiles>,
     pub npm_sync: Option<NpmSync>,
@@ -87,59 +88,20 @@ impl MonitoringConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RmailEnvironment {
     pub https: bool,
-    pub http_port: u16,
-    pub https_port: u16,
-    pub app_env: String,
     pub timezone: Option<String>,
     pub disable_clamav: bool,
     pub disable_rspamd: bool,
-    pub disable_webmail: bool,
-    pub disable_webmail_admin_links: bool,
-    pub download_clamav_bootstrap: bool,
-    pub debug: bool,
-    pub elasticsearch: Option<String>,
-    pub redis_maxmemory: Option<String>,
-    pub redis_maxmemory_policy: Option<String>,
 }
 
 impl Default for RmailEnvironment {
     fn default() -> Self {
         Self {
             https: true,
-            http_port: 80,
-            https_port: 443,
-            app_env: "prod".into(),
             timezone: None,
             disable_clamav: false,
             disable_rspamd: false,
-            disable_webmail: false,
-            disable_webmail_admin_links: false,
-            download_clamav_bootstrap: false,
-            debug: false,
-            elasticsearch: None,
-            redis_maxmemory: None,
-            redis_maxmemory_policy: None,
         }
     }
-}
-
-/// Explicit parser configuration, independent of AUTH, relay or queue rights.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmtpAddressProfile {
-    Strict,
-    Postel,
-}
-
-/// Operator-selected input settings; none are inferred from Legacy defaults.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SmtpInputProfile {
-    /// Already resolved strictness, not a relaying decision derived from AUTH.
-    pub rfc1869_strict: bool,
-    pub address_profile: SmtpAddressProfile,
-    /// Zero explicitly disables the message-size comparison.
-    pub max_message_bytes: u64,
-    /// Full command-line budget including the terminating CRLF.
-    pub max_command_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,8 +214,8 @@ impl fmt::Debug for Config {
             .field("pop3_bind", &self.pop3_bind)
             .field("pop3s_bind", &self.pop3s_bind)
             .field("lmtp_bind", &self.lmtp_bind)
+            .field("lmtp_allow", &self.lmtp_allow)
             .field("sieve_bind", &self.sieve_bind)
-            .field("smtp_input", &self.smtp_input)
             .field("database_url", &"[REDACTED]")
             .field("tls", &self.tls)
             .field("npm_sync", &self.npm_sync)
@@ -269,19 +231,9 @@ impl fmt::Debug for Config {
             .field("heartbeat", &self.heartbeat)
             .field("cleaning", &self.cleaning)
             .field("rmail_https", &self.rmail.https)
-            .field("rmail_http_port", &self.rmail.http_port)
-            .field("rmail_https_port", &self.rmail.https_port)
-            .field("rmail_app_env", &self.rmail.app_env)
             .field(
                 "rmail_flags",
-                &(
-                    self.rmail.disable_clamav,
-                    self.rmail.disable_rspamd,
-                    self.rmail.disable_webmail,
-                    self.rmail.disable_webmail_admin_links,
-                    self.rmail.download_clamav_bootstrap,
-                    self.rmail.debug,
-                ),
+                &(self.rmail.disable_clamav, self.rmail.disable_rspamd),
             )
             .finish()
     }
@@ -413,11 +365,39 @@ impl Config {
         let pop3_bind = optional_bind(&lookup, "POP3_BIND")?;
         let pop3s_bind = optional_bind(&lookup, "POP3S_BIND")?;
         let lmtp_bind = optional_bind(&lookup, "LMTP_BIND")?;
+        // LMTP delivers to local mailboxes without authentication.
+        let lmtp_allow_public = match lookup("LMTP_ALLOW_PUBLIC").as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(error("LMTP_ALLOW_PUBLIC", "must be true or false")),
+        };
+        if let Some(bind) = lmtp_bind
+            && !lmtp_allow_public
+            && !match bind.ip() {
+                IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+                IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+            }
+        {
+            return Err(error(
+                "LMTP_BIND",
+                "must be a loopback or private address unless LMTP_ALLOW_PUBLIC=true",
+            ));
+        }
+        // An empty list would refuse every peer: reject it instead.
+        let lmtp_allow = match lookup("LMTP_ALLOW").map(|v| RelayAcl::parse(&v)) {
+            None => None,
+            Some(Ok(acl)) if !acl.is_empty() => Some(acl),
+            Some(_) => {
+                return Err(error(
+                    "LMTP_ALLOW",
+                    "must be a nonempty list of CIDR subnets or IP addresses",
+                ));
+            }
+        };
         let sieve_bind = match optional_bind(&lookup, "SIEVE_BIND")? {
             Some(bind) => Some(bind),
             None => optional_bind(&lookup, "MANAGESIEVE_BIND")?,
         };
-        let smtp_input = smtp_input_profile(&lookup)?;
         let tls_policy = tls_policy(&lookup)?;
         let cert = optional_path(&lookup, "TLS_CERT_FILE")?;
         let key = optional_path(&lookup, "TLS_KEY_FILE")?;
@@ -557,8 +537,8 @@ impl Config {
             pop3_bind,
             pop3s_bind,
             lmtp_bind,
+            lmtp_allow,
             sieve_bind,
-            smtp_input,
             database_url,
             tls,
             npm_sync,
@@ -776,48 +756,12 @@ fn rmail_environment(
         None => true,
         Some(value) => !rmail_false_word(value),
     };
-    let http_port = rmail_port(lookup, "HTTP_PORT", 80)?;
-    let https_port = rmail_port(lookup, "HTTPS_PORT", 443)?;
-    let app_env = lookup("APP_ENV").unwrap_or_else(|| "prod".into());
-    if app_env.is_empty()
-        || app_env.len() > 32
-        || app_env.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(error(
-            "APP_ENV",
-            "must be 1 to 32 bytes without whitespace or control characters",
-        ));
-    }
     Ok(RmailEnvironment {
         https,
-        http_port,
-        https_port,
-        app_env,
         timezone: optional_text(lookup, "TZ", 64)?,
         disable_clamav: rmail_flag(lookup, "DISABLE_CLAMAV"),
         disable_rspamd: rmail_flag(lookup, "DISABLE_RSPAMD"),
-        disable_webmail: rmail_flag(lookup, "DISABLE_WEBMAIL"),
-        disable_webmail_admin_links: rmail_flag(lookup, "DISABLE_WEBMAIL_ADMIN_LINKS"),
-        download_clamav_bootstrap: rmail_flag(lookup, "DOWNLOAD_CLAMAV_BOOTSTRAP"),
-        debug: rmail_flag(lookup, "DEBUG"),
-        elasticsearch: optional_text(lookup, "ELASTICSEARCH", 255)?,
-        redis_maxmemory: optional_text(lookup, "REDIS_MAXMEMORY", 64)?,
-        redis_maxmemory_policy: optional_text(lookup, "REDIS_MAXMEMORY_POLICY", 64)?,
     })
-}
-
-fn rmail_port(
-    lookup: &impl Fn(&str) -> Option<String>,
-    field: &'static str,
-    default: u16,
-) -> Result<u16, ConfigError> {
-    match lookup(field) {
-        None => Ok(default),
-        Some(value) => match value.parse::<u16>() {
-            Ok(port) if port != 0 => Ok(port),
-            _ => Err(error(field, "must be a port between 1 and 65535")),
-        },
-    }
 }
 
 fn rmail_flag(lookup: &impl Fn(&str) -> Option<String>, field: &str) -> bool {
@@ -853,74 +797,6 @@ fn optional_text(
 
 fn error(field: &'static str, reason: &'static str) -> ConfigError {
     ConfigError { field, reason }
-}
-
-fn smtp_input_profile(
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<SmtpInputProfile>, ConfigError> {
-    match lookup("SMTP_INPUT_PROFILE").as_deref() {
-        None => return Ok(None),
-        Some("haraka-3.3.5") => {}
-        Some(_) => {
-            return Err(error(
-                "SMTP_INPUT_PROFILE",
-                "must be haraka-3.3.5 when configured",
-            ));
-        }
-    }
-    let rfc1869_strict = match lookup("SMTP_RFC1869_STRICT").as_deref() {
-        Some("true") => true,
-        Some("false") => false,
-        _ => {
-            return Err(error(
-                "SMTP_RFC1869_STRICT",
-                "must be explicitly true or false",
-            ));
-        }
-    };
-    let address_profile = match lookup("SMTP_ADDRESS_PROFILE").as_deref() {
-        Some("strict") => SmtpAddressProfile::Strict,
-        Some("postel") => SmtpAddressProfile::Postel,
-        _ => {
-            return Err(error(
-                "SMTP_ADDRESS_PROFILE",
-                "must be explicitly strict or postel",
-            ));
-        }
-    };
-    let max_message_bytes =
-        canonical_unsigned(lookup, "SMTP_MAX_MESSAGE_BYTES", 0, 9_007_199_254_740_991)?;
-    let max_command_bytes = canonical_unsigned(lookup, "SMTP_COMMAND_LINE_BYTES", 2, 65_536)?;
-    Ok(Some(SmtpInputProfile {
-        rfc1869_strict,
-        address_profile,
-        max_message_bytes,
-        // The validated upper bound fits usize even on 32-bit targets.
-        max_command_bytes: max_command_bytes as usize,
-    }))
-}
-
-fn canonical_unsigned(
-    lookup: &impl Fn(&str) -> Option<String>,
-    field: &'static str,
-    minimum: u64,
-    maximum: u64,
-) -> Result<u64, ConfigError> {
-    const REASON: &str = "must be canonical unsigned decimal within the documented bounds";
-    let value = lookup(field).ok_or_else(|| error(field, REASON))?;
-    // Bound input before the decimal parser or byte scan. These configured
-    // maxima are metadata, not values copied from the environment.
-    if value.is_empty()
-        || value.len() > maximum.to_string().len()
-        || (value.len() > 1 && value.starts_with('0'))
-        || !value.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(error(field, REASON));
-    }
-    match value.parse::<u64>() {
-        Ok(number) if (minimum..=maximum).contains(&number) => Ok(number),
-        _ => Err(error(field, REASON)),
-    }
 }
 
 fn optional_bind(

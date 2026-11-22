@@ -4,6 +4,9 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
 fn main() -> ExitCode {
+    // New mail, state and key files are private unless a site sets a wider mode explicitly.
+    #[cfg(target_os = "linux")]
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -69,6 +72,9 @@ async fn serve() -> Result<(), String> {
         eprintln!("rmail: log capture unavailable; the admin log viewer stays empty");
     }
     let config = Config::from_env().map_err(|e| e.to_string())?;
+    if let Some(domain) = &config.auth_default_domain {
+        rmail::failure_throttle::set_default_domain(domain);
+    }
     // These configured the removed legacy submission parser; refuse
     // them instead of silently ignoring a setting the operator relies on.
     if std::env::var_os("QUARANTINE_MAINTENANCE_URL").is_some() {
@@ -78,7 +84,8 @@ async fn serve() -> Result<(), String> {
                 .into(),
         );
     }
-    if config.smtp_input.is_some() {
+    // The other four keys were only read with a profile set; alone they stay ignored.
+    if std::env::var_os("SMTP_INPUT_PROFILE").is_some() {
         return Err(
             "SMTP_INPUT_PROFILE (and SMTP_RFC1869_STRICT, SMTP_ADDRESS_PROFILE, \
              SMTP_MAX_MESSAGE_BYTES, SMTP_COMMAND_LINE_BYTES) are no longer used; remove them"
@@ -473,10 +480,19 @@ async fn serve() -> Result<(), String> {
         );
         services.spawn(trace_writer.run(stop.subscribe()));
         // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
-        if !rmail::secret_box::configured().map_err(|_| "RMAIL_SECRET_KEY_FILE is unusable")? {
+        if !rmail::secret_box::configured()
+            .map_err(|error| format!("RMAIL_SECRET_KEY_FILE is unusable: {error}"))?
+        {
             eprintln!(
                 "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
                  passwords are stored in the database (and its backups) as plaintext"
+            );
+        }
+        // rspamd is the only SPF/DKIM/DMARC checker on the MX path.
+        if std::env::var_os("RSPAMD_HOST").is_none_or(|host| host.is_empty()) {
+            eprintln!(
+                "rmail: WARNING: RSPAMD_HOST is not set; inbound mail gets no SPF, DKIM or \
+                 DMARC checks and spoofed sender domains are accepted"
             );
         }
         services.spawn(rmail::mailbox_admin::purge_deleted_mail_loop(
@@ -495,6 +511,8 @@ async fn serve() -> Result<(), String> {
             }
             None => None,
         };
+        // Releasing a held message trains it as ham.
+        quarantine_store.set_learner(spam_learner.clone());
         // Quarantine digests to local mailboxes (QUARANTINE_DIGEST_HOURS).
         if let Some(interval) =
             rmail::user_quarantine::digest_interval(|key| std::env::var(key).ok())?
@@ -590,7 +608,8 @@ async fn serve() -> Result<(), String> {
                 auth_throttle.clone(),
                 stop.subscribe(),
             )
-            .with_dav_root(layout.root.join("dav")),
+            .with_dav_root(layout.root.join("dav"))
+            .with_learner(spam_learner.clone()),
         );
         // DAV and ActiveSync take Basic credentials on every request: rate-limit
         // them per client IP, and the guard's client address feeds the
@@ -611,6 +630,12 @@ async fn serve() -> Result<(), String> {
         let pim = std::sync::Arc::new(rmail::pim::PimState::new(
             users.clone(),
             layout.root.join("dav"),
+        ));
+        // To Do reminders arrive as mail from todo@<domain>, also with no browser open.
+        tokio::spawn(rmail::pim::reminder_loop(
+            layout.root.join("dav"),
+            layout.mail.clone(),
+            config.mail_hostname.clone(),
         ));
         // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
         // WEBAUTHN_ORIGIN. A mismatching origin turns passkeys off, not the server.
@@ -675,9 +700,12 @@ async fn serve() -> Result<(), String> {
                 let token = raw
                     .to_str()
                     .ok_or("ADMIN_API_TOKEN must be valid Unicode")?;
+                if token.len() < rmail::admin_auth::MIN_CONFIGURED_TOKEN_BYTES {
+                    return Err("ADMIN_API_TOKEN must be 32 to 512 printable characters".into());
+                }
                 Some(std::sync::Arc::new(
                     rmail::admin_auth::StaticToken::new(token)
-                        .map_err(|_| "invalid ADMIN_API_TOKEN")?,
+                        .map_err(|_| "ADMIN_API_TOKEN must be 32 to 512 printable characters")?,
                 ))
             }
             None => None,
@@ -733,9 +761,14 @@ async fn serve() -> Result<(), String> {
         // always available; ADMIN_API_TOKEN stays an optional machine credential.
         {
             let store = std::sync::Arc::new(
-                rmail::admin_session::SessionStore::new(
-                    rmail::admin_session::SessionLimits::default(),
-                )
+                rmail::admin_session::SessionStore::new(rmail::admin_session::SessionLimits {
+                    require_mfa: match std::env::var("ADMIN_REQUIRE_MFA").as_deref() {
+                        Err(_) | Ok("true") => true,
+                        Ok("false") => false,
+                        Ok(_) => return Err("ADMIN_REQUIRE_MFA must be true or false".into()),
+                    },
+                    ..rmail::admin_session::SessionLimits::default()
+                })
                 .map_err(|_| "invalid admin session configuration")?,
             );
             let admin_lookup: std::sync::Arc<dyn rmail::admin_session::AdminUserLookup> =
@@ -982,6 +1015,20 @@ async fn serve() -> Result<(), String> {
                 login_audit.clone(),
                 gate_authorizer.clone(),
             ));
+            // Optional scheduled file backups into BACKUP_DIR (BACKUP_KEEP retention).
+            let backup_interval = match std::env::var("BACKUP_INTERVAL_HOURS") {
+                Err(_) => None,
+                Ok(hours) => match hours.trim().parse::<u64>() {
+                    Ok(hours @ 1..=720) if std::env::var_os("BACKUP_DIR").is_some() => {
+                        Some(Duration::from_secs(hours * 3600))
+                    }
+                    _ => {
+                        return Err(
+                            "BACKUP_INTERVAL_HOURS must be 1 to 720 and needs BACKUP_DIR".into(),
+                        );
+                    }
+                },
+            };
             let admin_router = admin_router
                 .merge(api_tokens.clone().router(gate_authorizer.clone()))
                 .merge(rmail::dmarc_report::admin_router(gate_authorizer.clone()))
@@ -999,7 +1046,14 @@ async fn serve() -> Result<(), String> {
                                 gate_authorizer.clone(),
                             )
                         })
-                        .map(|backups| std::sync::Arc::new(backups).router())
+                        .map(|backups| {
+                            let backups = std::sync::Arc::new(backups);
+                            if let Some(interval) = backup_interval {
+                                services
+                                    .spawn(backups.clone().schedule(interval, stop.subscribe()));
+                            }
+                            backups.router()
+                        })
                         .unwrap_or_default(),
                 )
                 .merge(
@@ -1119,9 +1173,7 @@ async fn serve() -> Result<(), String> {
                 config.auth_require_tls,
                 Some(dovecot_stats.clone()),
                 passdb.clone(),
-                std::env::var_os("SIEVE_STORE_DIR").and_then(|dir| {
-                    rmail::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
-                }),
+                sieve_library.clone(),
                 // Same per-IP blocking as IMAP/POP3, same account throttle as SMTP AUTH.
                 Some(login_audit.clone()),
                 Some(auth_throttle.clone()),
@@ -1203,7 +1255,7 @@ async fn serve() -> Result<(), String> {
             };
         let outbound =
             rmail::queue_service::QueueService::from_env(&layout.queue, &config.mail_hostname)
-                .map_err(|_| "invalid outbound queue configuration".to_string())?;
+                .map_err(|error| format!("invalid outbound queue configuration: {error}"))?;
         let outbound = outbound.map(|service| service.with_smtp_routes(smtp_routes.clone()));
         let queue = match (outbound, local_route.clone()) {
             (Some(service), Some(route)) => Some(service.with_local(route)),
@@ -1219,12 +1271,19 @@ async fn serve() -> Result<(), String> {
             ),
             (None, None) => None,
         };
-        // Bounces of mail we forwarded with SRS reach the original sender.
+        // Bounces of mail we forwarded with SRS reach the original sender;
+        // bounces to foreign senders carry no original headers.
         let queue = match queue {
-            Some(queue) => Some(queue.with_dsn_srs(rmail::mx::SrsRewriter::from_lookup(
-                |key| std::env::var(key).ok(),
-                &config.mail_hostname,
-            )?)),
+            Some(queue) => Some(
+                queue
+                    .with_dsn_srs(rmail::mx::SrsRewriter::from_lookup(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    )?)
+                    .with_dsn_local_domains(
+                        local_route.as_ref().map(|route| route.directory.clone()),
+                    ),
+            ),
             None => None,
         };
         if let (Some(route), Some(queue)) = (local_route, &queue) {
@@ -1235,6 +1294,20 @@ async fn serve() -> Result<(), String> {
                     rmail::alias_forward::QueueForwarder::new(spool, queue.config().queue_policy)
                         .map_err(|_| "invalid SMTP queue policy".to_string())?,
                 );
+            let (smtp_max_connections, smtp_max_connections_per_ip) =
+                rmail::mx::connection_caps(|key| std::env::var(key).ok())?;
+            let inflight_data_bytes =
+                rmail::lmtp::inflight_data_budget(|key| std::env::var(key).ok())?;
+            let postmaster =
+                rmail::mx::postmaster_address(|key| std::env::var(key).ok(), &config.mail_hostname);
+            {
+                let directory = route.directory.clone();
+                let postmaster = postmaster.clone();
+                // The directory blocks (Postgres): not on a runtime worker.
+                tokio::task::spawn_blocking(move || {
+                    rmail::mx::warn_unless_routed(directory.as_ref(), &postmaster)
+                });
+            }
             if let Some(listener) = lmtp_listener {
                 // Accept-then-queue: the queue worker's local route delivers, so
                 // an unavailable Maildir cannot lose accepted mail.
@@ -1258,6 +1331,7 @@ async fn serve() -> Result<(), String> {
                     greylist: None,
                     known: None,
                     urls: None,
+                    postmaster: postmaster.clone(),
                 }
                 .sink_factory(config.mail_hostname.clone());
                 services.spawn(rmail::lmtp_server::serve_with(
@@ -1267,9 +1341,11 @@ async fn serve() -> Result<(), String> {
                             layout.queue.clone(),
                             rmail::lmtp::STORAGE_RESERVE_BYTES,
                         )),
+                        max_inflight_data_bytes: inflight_data_bytes,
                         ..rmail::lmtp::Config::new(config.mail_hostname.clone())
                     },
                     rmail::lmtp_server::ListenerLimits::default(),
+                    config.lmtp_allow.clone(),
                     move || Ok(make_sink()),
                     Some(dovecot_stats.clone()),
                     Some(connections.clone()),
@@ -1300,6 +1376,30 @@ async fn serve() -> Result<(), String> {
                 } else {
                     None
                 };
+                let make_mx_sink = rmail::mx::MxServices {
+                    directory: route.directory.clone(),
+                    queue: forwarder.clone(),
+                    wake: queue.wake(),
+                    filter: mx_filter,
+                    quarantine: Some(quarantine_store.clone()),
+                    scan_hold,
+                    lists: Some(sender_lists.clone()),
+                    checks: Some(connection_checks.clone()),
+                    rules: Some(mail_rules.clone()),
+                    srs: rmail::mx::SrsRewriter::from_lookup(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    )?,
+                    stats: Some(stats_recorder.clone()),
+                    trace: Some(tracer.clone()),
+                    greylist: Some(greylist.clone()),
+                    known: Some(known_senders.clone()),
+                    urls: Some(url_policy.clone()),
+                    postmaster: postmaster.clone(),
+                }
+                .sink_factory(config.mail_hostname.clone());
+                // Full mailboxes are refused at RCPT (operator quotas).
+                let mail_root = layout.mail.clone();
                 services.spawn(rmail::mx::serve(
                     listener,
                     rmail::lmtp::Config {
@@ -1307,30 +1407,13 @@ async fn serve() -> Result<(), String> {
                             layout.queue.clone(),
                             rmail::lmtp::STORAGE_RESERVE_BYTES,
                         )),
+                        max_inflight_data_bytes: inflight_data_bytes,
+                        max_connections: smtp_max_connections,
+                        max_connections_per_ip: smtp_max_connections_per_ip,
                         ..rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true)
                     },
                     rmail::mx::TlsMode::StartTls,
-                    rmail::mx::MxServices {
-                        directory: route.directory.clone(),
-                        queue: forwarder.clone(),
-                        wake: queue.wake(),
-                        filter: mx_filter,
-                        quarantine: Some(quarantine_store.clone()),
-                        scan_hold,
-                        lists: Some(sender_lists.clone()),
-                        checks: Some(connection_checks.clone()),
-                        rules: Some(mail_rules.clone()),
-                        srs: rmail::mx::SrsRewriter::from_lookup(
-                            |key| std::env::var(key).ok(),
-                            &config.mail_hostname,
-                        )?,
-                        stats: Some(stats_recorder.clone()),
-                        trace: Some(tracer.clone()),
-                        greylist: Some(greylist.clone()),
-                        known: Some(known_senders.clone()),
-                        urls: Some(url_policy.clone()),
-                    }
-                    .sink_factory(config.mail_hostname.clone()),
+                    move || make_mx_sink().with_mail_root(Some(mail_root.clone())),
                     rmail::connection_diagnostics::Service::Smtp,
                     certificates.clone(),
                     Some(connections.clone()),
@@ -1359,14 +1442,23 @@ async fn serve() -> Result<(), String> {
                 Ok("false") | Ok("0") => false,
                 Ok(_) => return Err("SUBMISSION_HIDE_CLIENT_IP must be true or false".into()),
             };
+            // Defer (451 4.7.5) instead of sending unsigned when a key is broken.
+            let dkim_required = match std::env::var("DKIM_REQUIRED").as_deref() {
+                Err(_) | Ok("false") => false,
+                Ok("true") => true,
+                Ok(_) => return Err("DKIM_REQUIRED must be true or false".into()),
+            };
             if let Some(auth) = auth {
                 let submit = rmail::submit::SubmitServices {
                     auth: auth.clone(),
                     directory: route.directory.clone(),
                     queue: forwarder.clone(),
                     wake: queue.wake(),
-                    dkim: std::env::var_os("DKIM_KEY_DIR")
-                        .map(|dir| std::sync::Arc::new(rmail::dkim::DkimSigner::new(dir))),
+                    dkim: std::env::var_os("DKIM_KEY_DIR").map(|dir| {
+                        std::sync::Arc::new(
+                            rmail::dkim::DkimSigner::new(dir).with_required(dkim_required),
+                        )
+                    }),
                     throttle: auth_throttle.clone(),
                     rules: Some(mail_rules.clone()),
                     quarantine: Some(quarantine_store.clone()),
@@ -1374,7 +1466,12 @@ async fn serve() -> Result<(), String> {
                     mail_root: Some(layout.mail.clone()),
                     known: Some(known_senders.clone()),
                     routes: Some(smtp_routes.clone()),
-                    scan: rmail::submit::OutboundScan::from_lookup(|key| std::env::var(key).ok())?,
+                    // The admin reject tier also refuses outbound spam.
+                    scan: rmail::submit::OutboundScan::from_lookup(|key| std::env::var(key).ok())?
+                        .map(|mut scan| {
+                            scan.filter = scan.filter.with_settings(spam_settings.clone());
+                            scan
+                        }),
                     stats: Some(stats_recorder.clone()),
                     notices: Some(rmail::submit::LimitNotices::from_lookup(
                         |key| std::env::var(key).ok(),
@@ -1396,6 +1493,9 @@ async fn serve() -> Result<(), String> {
                     session.hide_authenticated_client = hide_client_ip;
                     session.storage_reserve =
                         Some((layout.queue.clone(), rmail::lmtp::STORAGE_RESERVE_BYTES));
+                    session.max_connections = smtp_max_connections;
+                    session.max_connections_per_ip = smtp_max_connections_per_ip;
+                    session.max_inflight_data_bytes = inflight_data_bytes;
                     services.spawn(rmail::mx::serve(
                         listener,
                         session,
@@ -1503,18 +1603,18 @@ async fn shutdown_signal() {
 
 async fn healthcheck(target: Option<&str>) -> Result<(), String> {
     let target_name = target.unwrap_or("server");
+    let port_name = if target_name == "managesieve" {
+        "sieve"
+    } else {
+        target_name
+    };
+    if let Some(check) = PORT_CHECKS.iter().find(|c| c.0 == port_name) {
+        return check_port(check).await;
+    }
     match target_name {
         "server" => check_server().await,
         "http" => check_http().await,
         "database" => check_database().await,
-        "smtp" => check_smtp_port().await,
-        "submission" => check_submission_port().await,
-        "smtps" => check_smtps_port().await,
-        "imap" => check_imap_port().await,
-        "imaps" => check_imaps_port().await,
-        "pop3" => check_pop3_port().await,
-        "pop3s" => check_pop3s_port().await,
-        "sieve" | "managesieve" => check_sieve_port().await,
         "clamav" | "clamd" => check_clamav().await,
         "rspamd" => check_rspamd().await,
         "redis" => check_redis().await,
@@ -1794,80 +1894,52 @@ async fn check_database() -> Result<(), String> {
     Ok(())
 }
 
-async fn check_smtp_port() -> Result<(), String> {
-    let bind_str = std::env::var("SMTP_BIND")
-        .or_else(|_| std::env::var("RMAIL_SMTP_BIND"))
-        .unwrap_or_else(|_| "127.0.0.1:25".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "SMTP_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_banner(addr, b"220", "smtp").await
-}
+/// Listener health probes, in `check_server` order: (service, bind env vars, default, banner).
+type PortCheck = (
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    Option<&'static [u8]>,
+);
+const PORT_CHECKS: &[PortCheck] = &[
+    (
+        "submission",
+        &["SUBMISSION_BIND"],
+        "127.0.0.1:587",
+        Some(b"220"),
+    ),
+    ("smtps", &["SMTPS_BIND"], "127.0.0.1:465", None),
+    (
+        "smtp",
+        &["SMTP_BIND", "RMAIL_SMTP_BIND"],
+        "127.0.0.1:25",
+        Some(b"220"),
+    ),
+    ("imap", &["IMAP_BIND"], "127.0.0.1:143", Some(b"* OK")),
+    ("imaps", &["IMAPS_BIND"], "127.0.0.1:993", None),
+    ("pop3", &["POP3_BIND"], "127.0.0.1:110", Some(b"+OK")),
+    ("pop3s", &["POP3S_BIND"], "127.0.0.1:995", None),
+    (
+        "sieve",
+        &["SIEVE_BIND", "MANAGESIEVE_BIND"],
+        "127.0.0.1:4190",
+        Some(b"\""),
+    ),
+];
 
-async fn check_submission_port() -> Result<(), String> {
-    let bind_str = std::env::var("SUBMISSION_BIND").unwrap_or_else(|_| "127.0.0.1:587".into());
+async fn check_port(&(service, vars, default, banner): &PortCheck) -> Result<(), String> {
+    let bind_str = vars
+        .iter()
+        .find_map(|v| std::env::var(v).ok())
+        .unwrap_or_else(|| default.into());
     let mut addr: std::net::SocketAddr = bind_str
         .parse()
-        .map_err(|_| "SUBMISSION_BIND must be an IP address and port".to_string())?;
+        .map_err(|_| format!("{} must be an IP address and port", vars[0]))?;
     normalize_loopback(&mut addr);
-    probe_banner(addr, b"220", "submission").await
-}
-
-async fn check_smtps_port() -> Result<(), String> {
-    let bind_str = std::env::var("SMTPS_BIND").unwrap_or_else(|_| "127.0.0.1:465".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "SMTPS_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_tcp(addr, "smtps").await
-}
-
-async fn check_imap_port() -> Result<(), String> {
-    let bind_str = std::env::var("IMAP_BIND").unwrap_or_else(|_| "127.0.0.1:143".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "IMAP_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_banner(addr, b"* OK", "imap").await
-}
-
-async fn check_imaps_port() -> Result<(), String> {
-    let bind_str = std::env::var("IMAPS_BIND").unwrap_or_else(|_| "127.0.0.1:993".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "IMAPS_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_tcp(addr, "imaps").await
-}
-
-async fn check_pop3_port() -> Result<(), String> {
-    let bind_str = std::env::var("POP3_BIND").unwrap_or_else(|_| "127.0.0.1:110".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "POP3_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_banner(addr, b"+OK", "pop3").await
-}
-
-async fn check_pop3s_port() -> Result<(), String> {
-    let bind_str = std::env::var("POP3S_BIND").unwrap_or_else(|_| "127.0.0.1:995".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "POP3S_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_tcp(addr, "pop3s").await
-}
-
-async fn check_sieve_port() -> Result<(), String> {
-    let bind_str = std::env::var("SIEVE_BIND")
-        .or_else(|_| std::env::var("MANAGESIEVE_BIND"))
-        .unwrap_or_else(|_| "127.0.0.1:4190".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "SIEVE_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_banner(addr, b"\"", "sieve").await
+    match banner {
+        Some(prefix) => probe_banner(addr, prefix, service).await,
+        None => probe_tcp(addr, service).await,
+    }
 }
 
 async fn check_clamav() -> Result<(), String> {
@@ -1913,45 +1985,12 @@ async fn check_server() -> Result<(), String> {
         .await
         .map_err(|e| format!("http readiness failed: {e}"))?;
 
-    if std::env::var("SUBMISSION_BIND").is_ok() {
-        check_submission_port()
-            .await
-            .map_err(|e| format!("submission service probe failed: {e}"))?;
-    }
-    if std::env::var("SMTPS_BIND").is_ok() {
-        check_smtps_port()
-            .await
-            .map_err(|e| format!("smtps service probe failed: {e}"))?;
-    }
-    if std::env::var("SMTP_BIND").is_ok() || std::env::var("RMAIL_SMTP_BIND").is_ok() {
-        check_smtp_port()
-            .await
-            .map_err(|e| format!("smtp service probe failed: {e}"))?;
-    }
-    if std::env::var("IMAP_BIND").is_ok() {
-        check_imap_port()
-            .await
-            .map_err(|e| format!("imap service probe failed: {e}"))?;
-    }
-    if std::env::var("IMAPS_BIND").is_ok() {
-        check_imaps_port()
-            .await
-            .map_err(|e| format!("imaps service probe failed: {e}"))?;
-    }
-    if std::env::var("POP3_BIND").is_ok() {
-        check_pop3_port()
-            .await
-            .map_err(|e| format!("pop3 service probe failed: {e}"))?;
-    }
-    if std::env::var("POP3S_BIND").is_ok() {
-        check_pop3s_port()
-            .await
-            .map_err(|e| format!("pop3s service probe failed: {e}"))?;
-    }
-    if std::env::var("SIEVE_BIND").is_ok() || std::env::var("MANAGESIEVE_BIND").is_ok() {
-        check_sieve_port()
-            .await
-            .map_err(|e| format!("sieve service probe failed: {e}"))?;
+    for check in PORT_CHECKS {
+        if check.1.iter().any(|v| std::env::var(v).is_ok()) {
+            check_port(check)
+                .await
+                .map_err(|e| format!("{} service probe failed: {e}", check.0))?;
+        }
     }
     if !is_truthy("DISABLE_CLAMAV")
         && (std::env::var("CLAMAV_HOST").is_ok() || std::env::var("CLAMAV_PORT").is_ok())

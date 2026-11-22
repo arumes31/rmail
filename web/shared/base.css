@@ -1,32 +1,73 @@
 /* Shared foundation for the Rmail web and admin surfaces. */
 
+/* Light theme (default): navy top bar and amber accent, matching the sign-in screen. */
 :root {
-  --mt-blue: #0072c6;
-  --mt-blue-dark: #005a9e;
-  --mt-blue-deep: #0067b0;
-  --mt-blue-hover: #4c9cd7;
-  --mt-blue-pale: #cde6f7;
-  --mt-blue-wash: #dfedfa;
-  --mt-text: #333333;
-  --mt-text-secondary: #666666;
-  --mt-text-tertiary: #767676;
-  --mt-text-disabled: #98a3a6;
-  --mt-border: #ccd3d6;
-  --mt-border-light: #e8e8e8;
-  --mt-rule: #eaeaea;
-  --mt-bg: #f2f2f2;
+  --mt-accent: #b45309;
+  --mt-accent-dark: #92400e;
+  --mt-accent-text: #b45309;
+  --mt-accent-hover: #f59e0b;
+  --mt-accent-pale: #fde7c7;
+  --mt-accent-wash: #fef3e2;
+  --mt-on-accent: #ffffff;
+  --mt-topbar: #0b1020;
+  --mt-topbar-ink: #e5e7eb;
+  --mt-text: #1f2937;
+  --mt-text-secondary: #556070;
+  --mt-text-tertiary: #6b7280;
+  --mt-text-disabled: #9aa3ae;
+  --mt-border: #d3d8de;
+  --mt-border-light: #e6e9ed;
+  --mt-border-strong: #a8b0ba;
+  --mt-rule: #e8ebee;
+  --mt-bg: #f3f4f6;
   --mt-surface: #ffffff;
-  --mt-hover: #f4f4f4;
-  --mt-selected: #eaecee;
+  --mt-hover: #f5f6f8;
+  --mt-selected: #eceef1;
   --mt-danger: #a10404;
+  --mt-danger-dark: #7a0303;
   --mt-warning-bg: #ffefb2;
   --mt-warning-border: #fdd981;
+  --mt-warning-text: #664d00;
   --mt-font: "Segoe UI", "Selawik Local",
     -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
   --mt-font-light: "Segoe UI Light", "Segoe UI", "Selawik Local",
     -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
   --mt-shadow-flyout: 0 2px 8px rgba(0, 0, 0, 0.24);
   --mt-shadow-panel: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+/* Dark navy theme: webmail when dark is chosen, and always in admin (which recolors the accent). */
+body.is-dark,
+body.adm {
+  --mt-accent: #d97706;
+  --mt-accent-dark: #f59e0b;
+  --mt-accent-text: #f59e0b;
+  --mt-accent-hover: #f59e0b;
+  --mt-accent-pale: rgba(217, 119, 6, 0.28);
+  --mt-accent-wash: rgba(217, 119, 6, 0.14);
+  --mt-on-accent: #0b1020;
+  --mt-topbar: #070a15;
+  --mt-topbar-ink: #e5e7eb;
+  --mt-text: #e5e7eb;
+  --mt-text-secondary: #a3afc2;
+  --mt-text-tertiary: #8b98ad;
+  --mt-text-disabled: #5b6780;
+  --mt-border: #2a3346;
+  --mt-border-light: #1f2840;
+  --mt-border-strong: #3b4660;
+  --mt-rule: #1f2840;
+  --mt-bg: #0b1020;
+  --mt-surface: #111830;
+  --mt-hover: #18213d;
+  --mt-selected: #1e2947;
+  --mt-danger: #dc2626;
+  --mt-danger-dark: #b91c1c;
+  --mt-warning-bg: #3a2e0a;
+  --mt-warning-border: #7a5c12;
+  --mt-warning-text: #fcd34d;
+  --mt-shadow-flyout: 0 4px 14px rgba(0, 0, 0, 0.5);
+  --mt-shadow-panel: 0 12px 32px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
 }
 
 *,
@@ -65,7 +106,7 @@ button {
 }
 
 a {
-  color: var(--mt-blue);
+  color: var(--mt-accent-text);
   text-decoration: none;
 }
 
@@ -82,7 +123,7 @@ img {
 }
 
 :focus-visible {
-  outline: 2px solid var(--mt-blue);
+  outline: 2px solid var(--mt-accent);
   outline-offset: 1px;
 }
 
@@ -101,7 +142,7 @@ img {
 /* Thin, quiet scrollbars across the shell. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #c8c8c8 transparent;
+  scrollbar-color: var(--mt-border-strong) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -116,12 +157,12 @@ img {
 *::-webkit-scrollbar-thumb {
   border: 4px solid transparent;
   border-radius: 8px;
-  background-color: #c8c8c8;
+  background-color: var(--mt-border-strong);
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background-color: #98a3a6;
+  background-color: var(--mt-border-strong);
 }
 
 *::-webkit-scrollbar-corner {
@@ -138,7 +179,7 @@ img {
   height: 25px;
   padding: 0 16px;
   border: 1px solid var(--mt-text-disabled);
-  background: #f8f8f8;
+  background: var(--mt-hover);
   color: var(--mt-text-secondary);
   font-family: var(--mt-font);
   font-size: 13px;
@@ -147,46 +188,46 @@ img {
 }
 
 .mt-btn:hover {
-  border-color: #92c0e0;
-  background: var(--mt-blue-pale);
+  border-color: var(--mt-accent-hover);
+  background: var(--mt-accent-pale);
   color: var(--mt-text);
 }
 
 .mt-btn:active,
 .mt-btn.is-pressed {
-  border-color: var(--mt-blue);
-  background: var(--mt-blue);
-  color: #fff;
+  border-color: var(--mt-accent);
+  background: var(--mt-accent);
+  color: var(--mt-on-accent);
 }
 
 .mt-btn:disabled {
-  border-color: #e0e1e1;
-  background: #fdfdfd;
+  border-color: var(--mt-border);
+  background: var(--mt-hover);
   color: var(--mt-text-disabled);
   cursor: default;
 }
 
 .mt-btn--primary {
-  border-color: var(--mt-blue);
-  background: var(--mt-blue);
-  color: #fff;
+  border-color: var(--mt-accent);
+  background: var(--mt-accent);
+  color: var(--mt-on-accent);
 }
 
 .mt-btn--primary:hover {
-  border-color: var(--mt-blue-dark);
-  background: var(--mt-blue-dark);
-  color: #fff;
+  border-color: var(--mt-accent-dark);
+  background: var(--mt-accent-dark);
+  color: var(--mt-on-accent);
 }
 
 .mt-btn--danger {
-  border-color: #a10404;
-  background: #a10404;
+  border-color: var(--mt-danger);
+  background: var(--mt-danger);
   color: #fff;
 }
 
 .mt-btn--danger:hover {
-  border-color: #7a0303;
-  background: #7a0303;
+  border-color: var(--mt-danger-dark);
+  background: var(--mt-danger-dark);
   color: #fff;
 }
 
@@ -196,13 +237,13 @@ img {
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--mt-blue);
+  color: var(--mt-accent-text);
   font-size: 12px;
 }
 
 .mt-btn--link:hover {
   background: transparent;
-  color: var(--mt-blue-dark);
+  color: var(--mt-accent-dark);
   text-decoration: underline;
 }
 
@@ -241,9 +282,9 @@ img {
   width: 100%;
   min-height: 28px;
   padding: 4px 8px;
-  border: 1px solid #a6a6a6;
+  border: 1px solid var(--mt-border-strong);
   border-radius: 0;
-  background: #fff;
+  background: var(--mt-surface);
   color: var(--mt-text);
   font-size: 14px;
 }
@@ -251,19 +292,19 @@ img {
 .mt-input:hover,
 .mt-select:hover,
 .mt-textarea:hover {
-  border-color: #666;
+  border-color: var(--mt-border-strong);
 }
 
 .mt-input:focus,
 .mt-select:focus,
 .mt-textarea:focus {
-  border-color: var(--mt-blue);
+  border-color: var(--mt-accent);
   outline: none;
-  box-shadow: 0 0 0 1px var(--mt-blue);
+  box-shadow: 0 0 0 1px var(--mt-accent);
 }
 
 .mt-input::placeholder {
-  color: #9da5a8;
+  color: var(--mt-text-disabled);
 }
 
 .mt-textarea {
@@ -283,7 +324,7 @@ img {
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: var(--mt-blue);
+  accent-color: var(--mt-accent);
 }
 
 /* Toggle switch, admin style */
@@ -293,9 +334,9 @@ img {
   align-items: center;
   width: 36px;
   height: 18px;
-  border: 1px solid #a6a6a6;
+  border: 1px solid var(--mt-border-strong);
   border-radius: 9px;
-  background: #fff;
+  background: var(--mt-surface);
   vertical-align: middle;
 }
 
@@ -307,18 +348,18 @@ img {
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  background: #666;
+  background: var(--mt-text-secondary);
   transition: left 0.12s ease, background 0.12s ease;
 }
 
 .mt-switch[aria-checked="true"] {
-  border-color: var(--mt-blue);
-  background: var(--mt-blue);
+  border-color: var(--mt-accent);
+  background: var(--mt-accent);
 }
 
 .mt-switch[aria-checked="true"]::after {
   left: 20px;
-  background: #fff;
+  background: var(--mt-surface);
 }
 
 /* Flyouts, dialogs, toasts */
@@ -327,9 +368,9 @@ img {
   z-index: 60;
   min-width: 180px;
   padding: 5px 0;
-  border: 1px solid #dedede;
+  border: 1px solid var(--mt-border);
   border-top: 0;
-  background: #fff;
+  background: var(--mt-surface);
   box-shadow: var(--mt-shadow-flyout);
 }
 
@@ -353,13 +394,13 @@ img {
 }
 
 .mt-flyout__item:hover {
-  background: var(--mt-blue-wash);
+  background: var(--mt-accent-wash);
   color: var(--mt-text);
 }
 
 .mt-flyout__item .icon {
   width: 16px;
-  color: var(--mt-blue);
+  color: var(--mt-accent-text);
 }
 
 .mt-flyout__sep {
@@ -383,9 +424,9 @@ img {
   width: min(560px, 100%);
   max-height: calc(100vh - 48px);
   overflow: auto;
-  border: 3px solid #d8d8d8;
+  border: 3px solid var(--mt-border);
   border-radius: 3px;
-  background: #fff;
+  background: var(--mt-surface);
   box-shadow: var(--mt-shadow-panel);
 }
 
@@ -436,8 +477,8 @@ img {
   min-width: 260px;
   max-width: 420px;
   padding: 11px 14px;
-  border-left: 4px solid var(--mt-blue);
-  background: #fff;
+  border-left: 4px solid var(--mt-accent);
+  background: var(--mt-surface);
   color: var(--mt-text);
   font-size: 13px;
   box-shadow: var(--mt-shadow-panel);
@@ -445,44 +486,150 @@ img {
   pointer-events: auto;
 }
 
-.mt-signedout {
+/* Sign-in screen (webmail and admin): dark dotted backdrop, pill controls.
+   Pages recolor it through the --login-* variables. */
+.mt-login {
+  --login-accent: #d97706;
+  --login-accent-ink: #0b1020;
+  --login-accent-text: #f59e0b;
+  --login-dot: rgba(217, 119, 6, 0.35);
+  --login-soft: rgba(217, 119, 6, 0.12);
+  --login-soft-hover: rgba(217, 119, 6, 0.22);
+  --login-muted: #94a3b8;
+  --login-line: #2a3346;
+  --login-field: #111830;
   position: fixed;
   inset: 0;
   z-index: 500;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: #f2f2f2;
+  display: grid;
+  place-items: center;
+  padding: 64px 16px;
+  overflow: auto;
+  isolation: isolate;
+  background: #0b1020;
+  color: #e5e7eb;
+  color-scheme: dark;
 }
 
-.mt-signedout__panel {
-  width: min(420px, 100%);
-  padding: 28px 30px;
-  border: 1px solid var(--mt-border);
-  background: #fff;
-  box-shadow: var(--mt-shadow-panel);
+.mt-login::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: radial-gradient(var(--login-dot) 1px, transparent 1px) 0 0 / 18px 18px;
+  pointer-events: none;
+}
+
+.mt-login i {
+  color: var(--login-accent-text);
+  font-style: normal;
+}
+
+.mt-login__brand {
+  position: absolute;
+  top: 18px;
+  left: 22px;
+  font-weight: 700;
+}
+
+.mt-login__foot {
+  position: absolute;
+  right: 0;
+  bottom: 16px;
+  left: 0;
+  color: var(--login-muted);
+  font-size: 12px;
   text-align: center;
 }
 
-.mt-signedout__panel .icon {
-  font-size: 42px;
-  color: var(--mt-blue);
+.mt-login__box,
+.mt-login__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
-.mt-signedout__panel h1 {
-  margin: 12px 0 6px;
-  color: var(--mt-text);
-  font-family: var(--mt-font-light);
-  font-size: 24px;
-  font-weight: 300;
+.mt-login__box {
+  width: min(340px, 100%);
+  text-align: center;
 }
 
-.mt-signedout__panel p {
-  margin: 0 0 18px;
-  color: var(--mt-text-secondary);
-  font-size: 13px;
-  line-height: 19px;
+.mt-login__word {
+  margin-bottom: 6px;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.3px;
+}
+
+.mt-login h1 {
+  margin: 0;
+  color: inherit;
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: -0.6px;
+}
+
+.mt-login p {
+  margin: -6px 0 10px;
+  color: var(--login-muted);
+  font-size: 14px;
+}
+
+.mt-login .mt-input {
+  height: 46px;
+  padding: 0 18px;
+  border: 1px solid var(--login-line);
+  border-radius: 999px;
+  background: var(--login-field);
+  color: #e5e7eb;
+  font-size: 15px;
+}
+
+.mt-login .mt-input::placeholder {
+  color: var(--login-muted);
+}
+
+.mt-login .mt-input:focus {
+  border-color: transparent;
+  outline: 2px solid var(--login-accent);
+  outline-offset: 1px;
+  box-shadow: none;
+}
+
+.mt-login .mt-btn {
+  width: 100%;
+  height: 46px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--login-soft);
+  color: var(--login-accent-text);
+  font-size: 15px;
+}
+
+.mt-login .mt-btn:hover {
+  background: var(--login-soft-hover);
+}
+
+.mt-login .mt-btn--primary,
+.mt-login .mt-btn--primary:hover {
+  background: var(--login-accent);
+  color: var(--login-accent-ink);
+  font-weight: 600;
+}
+
+.mt-login .mt-btn--primary:hover {
+  filter: brightness(1.1);
+}
+
+.mt-login .mt-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+@media (max-height: 560px) {
+  .mt-login__foot {
+    display: none;
+  }
 }
 
 .mt-toast--error {
@@ -494,7 +641,7 @@ img {
 }
 
 .mt-toast .icon {
-  color: var(--mt-blue);
+  color: var(--mt-accent-text);
   font-size: 16px;
 }
 
@@ -546,7 +693,7 @@ img {
 }
 
 .mt-avatar--photo {
-  background: #d8d8d8;
+  background: var(--mt-border);
 }
 
 .mt-avatar[data-tone="0"] { background: #0072c6; }
@@ -573,7 +720,7 @@ img {
 
 .mt-empty .icon {
   font-size: 44px;
-  color: #c8c8c8;
+  color: var(--mt-text-disabled);
 }
 
 .mt-empty__title {
@@ -598,14 +745,14 @@ img {
   height: 18px;
   padding: 0 5px;
   border-radius: 9px;
-  background: var(--mt-blue);
-  color: #fff;
+  background: var(--mt-accent);
+  color: var(--mt-on-accent);
   font-size: 11px;
   font-weight: 600;
 }
 
 .mt-badge--muted {
-  background: #eaeaea;
+  background: var(--mt-rule);
   color: var(--mt-text-secondary);
 }
 

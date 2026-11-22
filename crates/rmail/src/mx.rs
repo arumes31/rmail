@@ -192,6 +192,16 @@ impl PgDirectory {
 impl PgDirectory {
     /// `hops`: how many domain aliases onto local domains are followed.
     fn route_hop(&self, address: &str, hops: u8) -> Result<Route, LookupError> {
+        // `bob@example.com.` is `bob@example.com`: trim the root dot once so
+        // the user lookup and `route_from` see the same address as `domain()`.
+        let trimmed;
+        let address = match address.rsplit_once('@') {
+            Some((local, domain)) if domain.ends_with('.') => {
+                trimmed = format!("{local}@{}", domain.trim_end_matches('.'));
+                trimmed.as_str()
+            }
+            _ => address,
+        };
         let Some((_, domain)) = address.rsplit_once('@') else {
             return Ok(Route::Rejected(Failure::permanent(
                 "5.1.3",
@@ -334,15 +344,37 @@ impl ContentFilter {
                 v.trim().parse().map_err(|_| "invalid scanner port")
             })
         };
+        // Whole seconds, 1..=300 (both clients' upper bound).
+        let seconds = |key: &str, default: Duration, error: &'static str| {
+            lookup(key).map_or(Ok(default), |v| {
+                v.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|s| (1..=300).contains(s))
+                    .map(Duration::from_secs)
+                    .ok_or(error)
+            })
+        };
         let rspamd = match lookup("RSPAMD_HOST") {
-            Some(host) if !truthy("DISABLE_RSPAMD") => Some(
-                crate::rspamd::RspamdClient::new(crate::rspamd::RspamdConfig {
-                    host,
-                    port: port("RSPAMD_PORT", 11_333)?,
-                    ..Default::default()
-                })
-                .map_err(|_| "invalid rspamd configuration")?,
-            ),
+            Some(host) if !truthy("DISABLE_RSPAMD") => {
+                let defaults = crate::rspamd::RspamdConfig::default();
+                let request_timeout = seconds(
+                    "RSPAMD_TIMEOUT_SECS",
+                    defaults.request_timeout,
+                    "RSPAMD_TIMEOUT_SECS must be 1 to 300",
+                )?;
+                Some(
+                    crate::rspamd::RspamdClient::new(crate::rspamd::RspamdConfig {
+                        host,
+                        port: port("RSPAMD_PORT", 11_333)?,
+                        request_timeout,
+                        // The connect timeout may not exceed the whole request.
+                        connect_timeout: defaults.connect_timeout.min(request_timeout),
+                        ..defaults
+                    })
+                    .map_err(|_| "invalid rspamd configuration")?,
+                )
+            }
             _ => None,
         };
         let clamav = match lookup("CLAMAV_HOST") {
@@ -350,6 +382,11 @@ impl ContentFilter {
                 crate::clamav::ClamAvClient::new(crate::clamav::ClamAvConfig {
                     host,
                     port: port("CLAMAV_PORT", 3_310)?,
+                    timeout: seconds(
+                        "CLAMAV_TIMEOUT_SECS",
+                        crate::clamav::ClamAvConfig::default().timeout,
+                        "CLAMAV_TIMEOUT_SECS must be 1 to 300",
+                    )?,
                     ..Default::default()
                 })
                 .map_err(|_| "invalid ClamAV configuration")?,
@@ -413,6 +450,7 @@ impl ContentFilter {
     }
 
     /// Returns header lines to prepend, or the refusal.
+    #[allow(clippy::too_many_arguments)]
     pub async fn check(
         &self,
         message: &[u8],
@@ -420,6 +458,8 @@ impl ContentFilter {
         recipients: &[&str],
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
+        hostname: Option<&str>,
+        claim: SenderClaim,
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
@@ -434,7 +474,7 @@ impl ContentFilter {
         let mut verdict = match self.rspamd.as_ref() {
             Some(rspamd) => {
                 self.rspamd_verdict(
-                    rspamd, message, sender, recipients, helo, client_ip, allowed,
+                    rspamd, message, sender, recipients, helo, client_ip, hostname, claim, allowed,
                 )
                 .await?
             }
@@ -494,6 +534,8 @@ impl ContentFilter {
         recipients: &[&str],
         helo: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
+        hostname: Option<&str>,
+        claim: SenderClaim,
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         let request = crate::rspamd::CheckRequest {
@@ -502,35 +544,26 @@ impl ContentFilter {
             recipients,
             helo,
             client_ip,
+            hostname,
             user: None,
         };
         let Ok(result) = rspamd.check(&request).await else {
             return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
         };
+        // Forged senders: own domains must authenticate, others' DMARC holds.
+        let loopback = client_ip.is_some_and(|ip| ip.is_loopback());
+        let claim = if loopback {
+            SenderClaim::default()
+        } else {
+            claim
+        };
+        let dmarc_quarantine = sender_authentication(&result.symbols, claim)?;
         use crate::rspamd::RspamdPolicy;
         let thresholds = match &self.settings {
             Some(settings) => settings.for_recipients(recipients).await,
             None => crate::spam_policy::SpamThresholds::default(),
         };
-        // With rspamd's `reject = null` (rmail's tiers deciding), its
-        // `required_score` can be a lower action's threshold, so a high score
-        // with `add header` looks contradictory. Answering that with 451
-        // would defer the mail on every retry; the score itself is finite and
-        // the admin tiers judge it (and reject it from `reject_score`).
-        let policy = match result.effective_policy() {
-            RspamdPolicy::Unavailable
-                if result.score.is_finite()
-                    && result.required_score.is_finite()
-                    && matches!(
-                        result.action,
-                        RspamdPolicy::Accept | RspamdPolicy::AddHeader | RspamdPolicy::Greylist
-                    ) =>
-            {
-                RspamdPolicy::AddHeader
-            }
-            policy => policy,
-        };
-        match policy {
+        match rspamd_policy(&result) {
             // rspamd's own reject/soft reject stand; otherwise the admin tiers
             // decide tag / Junk / reject from the score.
             // `greylist` is only rspamd's score band (4 by default): rmail
@@ -540,7 +573,12 @@ impl ContentFilter {
             // An allow entry can be spoofed, so it only lowers the score.
             RspamdPolicy::Accept | RspamdPolicy::AddHeader | RspamdPolicy::Greylist => {
                 let bonus = if allowed { ALLOW_SCORE_BONUS } else { 0.0 };
-                let mut verdict = thresholds.apply(result.score - bonus, result.required_score)?;
+                let mut score = result.score - bonus;
+                // The sender domain asks receivers to quarantine failing mail: Junk.
+                if dmarc_quarantine {
+                    score = score.max(thresholds.junk_score);
+                }
+                let mut verdict = thresholds.apply(score, result.required_score)?;
                 if !self.authserv_id.is_empty() {
                     verdict.headers.insert_str(
                         0,
@@ -555,6 +593,113 @@ impl ContentFilter {
                 Err(Failure::temporary("4.3.0", "Spam filter unavailable"))
             }
         }
+    }
+}
+
+/// Which sender addresses of an MX message claim a domain hosted here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SenderClaim {
+    /// An address in `From:` is ours.
+    pub from_local: bool,
+    /// The envelope sender (`MAIL FROM`) is ours.
+    pub envelope_local: bool,
+    /// The envelope domain equals the (single) `From:` domain, so rspamd's
+    /// SPF result speaks for the From domain.
+    pub aligned: bool,
+}
+
+impl SenderClaim {
+    /// `From:` counts as local when any address in it is ours, even when it
+    /// is malformed or names several mailboxes (rspamd's DMARC skips those).
+    pub fn of(message: &[u8], sender: Option<&str>, is_local: impl Fn(&str) -> bool) -> Self {
+        let domain = |address: &str| {
+            address
+                .rsplit_once('@')
+                .map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+        };
+        let envelope = sender.and_then(domain);
+        let from = crate::dkim::from_address(message).and_then(|a| domain(&a));
+        let from_local = match &from {
+            Some(from) => is_local(from),
+            None => crate::dkim::first_from_value(message).is_some_and(|value| {
+                value
+                    .split(|c: char| c.is_whitespace() || "<>,;:()\"[]".contains(c))
+                    .filter_map(domain)
+                    .any(|d| is_local(&d))
+            }),
+        };
+        Self {
+            from_local,
+            envelope_local: envelope.as_deref().is_some_and(&is_local),
+            aligned: envelope.is_some() && envelope == from,
+        }
+    }
+}
+
+/// Sender authentication from rspamd's SPF / DKIM / DMARC symbols.
+///
+/// Mail on an unauthenticated MX connection that claims one of our domains
+/// must prove it: a local `From:` needs DMARC to pass, or (no DMARC record)
+/// SPF for that very domain; a local envelope sender needs SPF, or DMARC of
+/// the same domain. Rspamd's `R_SPF_ALLOW` / `R_DKIM_ALLOW` name no domain, so
+/// they only count when aligned. A failure is refused when the domain's own
+/// DMARC policy is reject or quarantine, and filed as Junk otherwise
+/// (`p=none` or no record: mailing lists and forwarders break DKIM/SPF).
+/// For every domain a DMARC `p=reject` failure is refused. Returns whether
+/// the message goes to Junk.
+fn sender_authentication(
+    symbols: &[crate::rspamd::RspamdSymbol],
+    claim: SenderClaim,
+) -> Result<bool, Failure> {
+    let has = |name: &str| symbols.iter().any(|s| s.name == name);
+    let dmarc_pass = has("DMARC_POLICY_ALLOW");
+    let spf_pass = has("R_SPF_ALLOW");
+    let from_ok = !claim.from_local || dmarc_pass || (has("DMARC_NA") && spf_pass && claim.aligned);
+    let envelope_ok = !claim.envelope_local || spf_pass || (dmarc_pass && claim.aligned);
+    let mut junk = false;
+    if !(from_ok && envelope_ok) {
+        if has("DMARC_DNSFAIL") || has("R_SPF_DNSFAIL") || has("R_DKIM_TEMPFAIL") {
+            return Err(Failure::temporary(
+                "4.7.5",
+                "Cannot verify the local sender right now; try again later",
+            ));
+        }
+        if has("DMARC_POLICY_REJECT") || has("DMARC_POLICY_QUARANTINE") {
+            return Err(Failure::new(
+                550,
+                "5.7.1",
+                "Sender address of a local domain is not authenticated; sign in and send through port 587",
+            ));
+        }
+        junk = true;
+    }
+    if has("DMARC_POLICY_REJECT") {
+        return Err(Failure::new(
+            550,
+            "5.7.1",
+            "Rejected by the DMARC policy of the sender's domain",
+        ));
+    }
+    Ok(junk || has("DMARC_POLICY_QUARANTINE"))
+}
+
+/// rspamd's verdict for both directions. With rspamd's `reject = null`
+/// (rmail's tiers deciding), its `required_score` can be a lower action's
+/// threshold, so a high score with `add header` looks contradictory.
+/// Answering that with 451 would defer the mail on every retry; the score
+/// itself is finite and the admin tiers judge it (`reject_score`).
+fn rspamd_policy(result: &crate::rspamd::RspamdResult) -> crate::rspamd::RspamdPolicy {
+    use crate::rspamd::RspamdPolicy as P;
+    match result.effective_policy() {
+        P::Unavailable
+            if result.score.is_finite()
+                && result.required_score.is_finite()
+                && matches!(result.action, P::Accept | P::AddHeader | P::Greylist) =>
+        {
+            P::AddHeader
+        }
+        policy => policy,
     }
 }
 
@@ -610,13 +755,33 @@ impl ContentFilter {
             recipients: &recipients[..recipients.len().min(100)],
             helo: None,
             client_ip,
+            hostname: None,
             user: Some(user),
         };
         let Ok(result) = rspamd.check(&request).await else {
             return OutboundVerdict::Unavailable("spam filter unavailable");
         };
         use crate::rspamd::RspamdPolicy as P;
-        match result.effective_policy() {
+        let policy = rspamd_policy(&result);
+        // Without an rspamd reject action, the admin reject tier still holds.
+        if matches!(policy, P::Accept | P::AddHeader | P::Greylist) {
+            let reject_score = match &self.settings {
+                Some(settings) => settings.current().await.reject_score,
+                None => crate::spam_policy::SpamThresholds::default().reject_score,
+            };
+            if result.score >= reject_score {
+                eprintln!(
+                    "outbound scan: score {:.2} from {user} at the reject tier",
+                    result.score
+                );
+                return OutboundVerdict::Refused(Failure::new(
+                    550,
+                    "5.7.1",
+                    "Message rejected as spam",
+                ));
+            }
+        }
+        match policy {
             P::Accept => OutboundVerdict::Clean,
             // rspamd does not greylist its own users; treat like a tag.
             policy @ (P::AddHeader | P::Greylist) => OutboundVerdict::Flagged(format!(
@@ -729,6 +894,8 @@ pub struct MxSink {
     checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
     /// Connection-check outcome, evaluated once per connection.
     checked: Option<Option<Failure>>,
+    /// The client's forward-confirmed reverse DNS name from those checks.
+    client_hostname: Option<String>,
     rules: Option<Arc<crate::mail_rules::MailRules>>,
     /// Daily spam / quarantine counters for the reporting charts.
     stats: Option<crate::stats::StatsRecorder>,
@@ -739,9 +906,52 @@ pub struct MxSink {
     /// Addresses our users wrote to: their replies skip greylisting.
     known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
     urls: Option<Arc<crate::url_policy::UrlPolicy>>,
+    /// Maildir root whose operator quotas ([`crate::maildir_sink::check_store_quota`])
+    /// refuse full mailboxes at RCPT.
+    mail_root: Option<std::path::PathBuf>,
+    /// Fallback of postmaster@ and abuse@ ([`postmaster_address`]).
+    postmaster: String,
 }
 
 impl MxSink {
+    pub fn with_postmaster(mut self, postmaster: String) -> Self {
+        self.postmaster = postmaster;
+        self
+    }
+
+    pub fn with_mail_root(mut self, mail_root: Option<std::path::PathBuf>) -> Self {
+        self.mail_root = mail_root;
+        self
+    }
+
+    /// Every target is a local mailbox at or over its quota (cached usage).
+    /// Unknown usage or a non-local target accepts; delivery decides then.
+    fn over_quota(&self, targets: &[String]) -> bool {
+        let Some(root) = &self.mail_root else {
+            return false;
+        };
+        !targets.is_empty()
+            && targets.iter().all(|target| {
+                let Some((user, domain)) = target.split_once('@') else {
+                    return false;
+                };
+                let user = crate::imap::AuthenticatedUser {
+                    username: user.to_owned(),
+                    domain: Some(domain.to_owned()),
+                };
+                // shortcut: ignores `identity_userdb.home` overrides (their
+                // default path has no usage, so they are judged at delivery).
+                let Ok(maildir) = crate::user_mailbox::user_maildir_path(root, &user) else {
+                    return false;
+                };
+                // One more byte than the usage: "at or over" the limit.
+                matches!(
+                    crate::maildir_sink::check_store_quota(root, target, &maildir, || Ok(1)),
+                    Err(crate::imap::MailboxError::OverQuota)
+                )
+            })
+    }
+
     pub fn with_stats(mut self, stats: Option<crate::stats::StatsRecorder>) -> Self {
         self.stats = stats;
         self
@@ -834,11 +1044,13 @@ impl MxSink {
         wake: Arc<Notify>,
         hostname: impl Into<String>,
     ) -> Self {
+        let hostname = hostname.into();
         Self {
             directory,
             queue,
             wake,
-            hostname: hostname.into(),
+            postmaster: format!("postmaster@{hostname}"),
+            hostname,
             sender: None,
             routes: HashMap::new(),
             filter: ContentFilter::default(),
@@ -851,6 +1063,7 @@ impl MxSink {
             allowed: false,
             checks: None,
             checked: None,
+            client_hostname: None,
             rules: None,
             stats: None,
             trace: None,
@@ -858,6 +1071,7 @@ impl MxSink {
             greylist: None,
             known: None,
             urls: None,
+            mail_root: None,
         }
     }
 }
@@ -978,7 +1192,7 @@ impl MxSink {
         };
         known
             .lock()
-            .is_ok_and(|known| known.is_known(sender, crate::reputation_store::unix_now()))
+            .is_ok_and(|known| known.is_known(sender, crate::util::unix_now()))
     }
 
     /// Sender block lists and connection checks for `MAIL FROM`.
@@ -999,7 +1213,9 @@ impl MxSink {
                 (self.checks.clone(), self.client.0, self.runtime.as_ref())
         {
             let helo = self.client.1.clone();
-            self.checked = Some(runtime.block_on(checks.evaluate(ip, &helo)).err());
+            let outcome = runtime.block_on(checks.evaluate(ip, &helo));
+            self.client_hostname = outcome.as_ref().ok().cloned().flatten();
+            self.checked = Some(outcome.err());
         }
         self.checked.clone().flatten()
     }
@@ -1023,17 +1239,48 @@ impl RecipientSink for MxSink {
             };
             vec![original]
         } else {
-            // RFC 5321 4.5.1: the bare postmaster mailbox must be accepted.
-            let lookup = if address.eq_ignore_ascii_case("postmaster") {
-                format!("postmaster@{}", self.hostname)
+            // RFC 5321 4.5.1: the bare postmaster mailbox must be accepted; it
+            // is the configured postmaster.
+            let bare = address.eq_ignore_ascii_case("postmaster");
+            let lookup = if bare {
+                self.postmaster.clone()
             } else {
                 address.to_owned()
             };
-            match self.directory.route(&lookup) {
+            let mut route = self.directory.route(&lookup);
+            // RFC 5321 4.5.1 / RFC 2142: postmaster@ and abuse@ of every
+            // hosted domain (5.1.1: hosted and enabled, no such mailbox) and
+            // of our own hostname reach the configured postmaster unless a
+            // mailbox or alias exists.
+            let role_miss = |failure: &Failure| {
+                bare || lookup.rsplit_once('@').is_some_and(|(local, domain)| {
+                    (local.eq_ignore_ascii_case("postmaster")
+                        || local.eq_ignore_ascii_case("abuse"))
+                        && (failure.status == "5.1.1"
+                            || domain
+                                .trim_end_matches('.')
+                                .eq_ignore_ascii_case(&self.hostname))
+                })
+            };
+            if let Ok(Route::Rejected(failure)) = &route
+                && role_miss(failure)
+                && !lookup.eq_ignore_ascii_case(&self.postmaster)
+            {
+                // A refused fallback keeps the original refusal.
+                let fallback = self.directory.route(&self.postmaster);
+                if !matches!(fallback, Ok(Route::Rejected(_))) {
+                    route = fallback;
+                }
+            }
+            match route {
                 Ok(Route::Deliver(targets)) => targets,
                 Ok(Route::Discard) => Vec::new(),
                 Ok(Route::Rejected(failure)) => {
-                    self.karma(crate::connection_checks::KARMA_BAD_RECIPIENT);
+                    // Reporting abuse is not address harvesting; relay probes
+                    // for postmaster@ of foreign domains still count.
+                    if !role_miss(&failure) {
+                        self.karma(crate::connection_checks::KARMA_BAD_RECIPIENT);
+                    }
                     return RcptResult::Rejected(failure);
                 }
                 Err(LookupError) => {
@@ -1044,6 +1291,10 @@ impl RecipientSink for MxSink {
                 }
             }
         };
+        // Refused now rather than queued, deferred for days and bounced.
+        if self.over_quota(&targets) {
+            return RcptResult::Rejected(Failure::new(452, "4.2.2", "Mailbox full"));
+        }
         // The queue takes at most 1,000 recipients per job: refuse further
         // recipients with 452 so the client sends them in a later transaction.
         let total: usize = self.routes.values().map(Vec::len).sum();
@@ -1151,12 +1402,17 @@ impl MxSink {
         let mut scan_pending = false;
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
+            let claim = SenderClaim::of(message, self.sender.as_deref(), |domain| {
+                matches!(self.directory.is_local_domain(domain), Ok(true))
+            });
             let verdict = runtime.block_on(self.filter.check(
                 message,
                 self.sender.as_deref(),
                 &rcpts,
                 Some(self.client.1.as_str()).filter(|h| !h.is_empty()),
                 self.client.0,
+                self.client_hostname.as_deref(),
+                claim,
                 self.allowed,
             ));
             match verdict {
@@ -1196,8 +1452,15 @@ impl MxSink {
         let mut targets = self.targets(recipients);
         let mut ruled;
         if let Some(rules) = &self.rules {
+            // Never loaded (database down since start): defer, do not skip the policy.
+            let Some(rules) = rules.for_direction(true) else {
+                return DeliveryResult::Failed(Failure::temporary(
+                    "4.3.0",
+                    "Mail rules unavailable",
+                ));
+            };
             let outcome = crate::mail_rules::evaluate(
-                &rules.for_direction(true),
+                &rules,
                 &crate::mail_rules::MessageFacts {
                     sender: self.sender.as_deref(),
                     recipients,
@@ -1273,6 +1536,32 @@ pub struct MxServices {
     pub greylist: Option<Arc<crate::greylist::Greylist>>,
     pub known: Option<Arc<std::sync::Mutex<crate::reputation_store::KnownSenders>>>,
     pub urls: Option<Arc<crate::url_policy::UrlPolicy>>,
+    /// Where postmaster@ and abuse@ of hosted domains go ([`postmaster_address`]).
+    pub postmaster: String,
+}
+
+/// `POSTMASTER_ADDRESS`, else `OUTBOUND_POSTMASTER`, else `postmaster@<hostname>`:
+/// the mailbox that takes postmaster@ and abuse@ of every hosted domain
+/// without its own mailbox or alias.
+pub fn postmaster_address(lookup: impl Fn(&str) -> Option<String>, hostname: &str) -> String {
+    ["POSTMASTER_ADDRESS", "OUTBOUND_POSTMASTER"]
+        .into_iter()
+        .filter_map(lookup)
+        .map(|value| value.trim().to_owned())
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("postmaster@{hostname}"))
+}
+
+/// Startup check (blocking): say so when the postmaster fallback is not a
+/// deliverable address, since postmaster@/abuse@ mail is then refused.
+pub fn warn_unless_routed(directory: &dyn RecipientDirectory, postmaster: &str) {
+    if matches!(directory.route(postmaster), Ok(Route::Rejected(_))) {
+        eprintln!(
+            "rmail: postmaster fallback {postmaster} is not a hosted mailbox or alias; \
+             postmaster@ and abuse@ of hosted domains without their own mailbox are refused. \
+             Set POSTMASTER_ADDRESS to a hosted address"
+        );
+    }
 }
 
 impl MxServices {
@@ -1299,6 +1588,7 @@ impl MxServices {
             .with_greylist(self.greylist.clone())
             .with_known_senders(self.known.clone())
             .with_url_policy(self.urls.clone())
+            .with_postmaster(self.postmaster.clone())
         }
     }
 }
@@ -1620,14 +1910,37 @@ fn merge_classifier(verdict: &mut crate::spam_policy::Verdict, outcome: crate::a
 /// match the envelope sender, which anyone can type, so they never skip checks.
 pub const ALLOW_SCORE_BONUS: f64 = 5.0;
 
+/// Default concurrent sessions per SMTP listener (`SMTP_MAX_CONNECTIONS`).
 pub const MAX_CONNECTIONS: usize = 128;
-/// Concurrent connections one client IP may hold on one listener (MX,
+/// Default for SMTP listeners (`SMTP_MAX_CONNECTIONS_PER_IP`), and the fixed
+/// cap of the others. Concurrent connections one client IP may hold on one listener (MX,
 /// submission, IMAP, POP3, ManageSieve, LMTP), so a single host cannot take
 /// every session slot.
 /// IMAP and POP3 count only connections not yet logged in (see
 /// `imap::LoginSlot`).
 // shortcut: keyed by exact IP; an IPv6 client can rotate within its /64, key by prefix if that is abused.
 pub const MAX_CONNECTIONS_PER_IP: usize = 16;
+
+/// `SMTP_MAX_CONNECTIONS` (1..=4096) and `SMTP_MAX_CONNECTIONS_PER_IP`
+/// (1..=total) for every SMTP listener; unset keeps the defaults above.
+pub fn connection_caps(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(usize, usize), &'static str> {
+    let read =
+        |key: &str, default: usize| lookup(key).map_or(Ok(default), |v| v.trim().parse::<usize>());
+    let total = read("SMTP_MAX_CONNECTIONS", MAX_CONNECTIONS)
+        .ok()
+        .filter(|n| (1..=4096).contains(n))
+        .ok_or("SMTP_MAX_CONNECTIONS must be 1 to 4096")?;
+    let per_ip = read(
+        "SMTP_MAX_CONNECTIONS_PER_IP",
+        MAX_CONNECTIONS_PER_IP.min(total),
+    )
+    .ok()
+    .filter(|n| (1..=total).contains(n))
+    .ok_or("SMTP_MAX_CONNECTIONS_PER_IP must be 1 to SMTP_MAX_CONNECTIONS")?;
+    Ok((total, per_ip))
+}
 
 /// Open connections per key (client IP, or user and IP); a [`PeerSlot`]
 /// gives its slot back on drop.
@@ -1708,7 +2021,8 @@ where
     }
     Session::new(config.clone(), make_sink()).map_err(|_| "invalid SMTP session policy")?;
     let make_sink = Arc::new(make_sink);
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let permits = Arc::new(Semaphore::new(config.max_connections));
+    let per_ip = config.max_connections_per_ip;
     // Every SMTP listener caps connections per client IP, so one host cannot
     // take all session slots before AUTH. Submission exempts loopback and
     // private networks, where an internal proxy or an office NAT may carry
@@ -1751,7 +2065,7 @@ where
                     continue;
                 };
                 let peer_slot = match capped(peer.ip()) {
-                    true => match peer_slots.acquire(peer.ip(), MAX_CONNECTIONS_PER_IP) {
+                    true => match peer_slots.acquire(peer.ip(), per_ip) {
                         Some(slot) => Some(slot),
                         None => {
                             if mode == TlsMode::StartTls {
@@ -1919,6 +2233,92 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'stati
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forged_local_senders_and_dmarc_reject_are_refused() {
+        use super::SenderClaim;
+        let symbols = |names: &[&str]| -> Vec<crate::rspamd::RspamdSymbol> {
+            names
+                .iter()
+                .map(|n| crate::rspamd::RspamdSymbol {
+                    name: (*n).into(),
+                    score: 0.0,
+                })
+                .collect()
+        };
+        let from = SenderClaim {
+            from_local: true,
+            ..SenderClaim::default()
+        };
+        let aligned = SenderClaim {
+            from_local: true,
+            envelope_local: true,
+            aligned: true,
+        };
+        let check = |names: &[&str], claim: SenderClaim| {
+            super::sender_authentication(&symbols(names), claim)
+        };
+        // Our own domain, authenticated by DMARC: accepted.
+        assert!(!check(&["DMARC_POLICY_ALLOW", "R_SPF_ALLOW"], aligned).unwrap());
+        // Our own domain from outside, failing a strict DMARC policy: refused.
+        let forged = check(&["DMARC_POLICY_QUARANTINE", "R_SPF_FAIL"], from).unwrap_err();
+        assert_eq!((forged.code, forged.status.as_str()), (550, "5.7.1"));
+        // p=none (mailing lists break DKIM): Junk, not a bounce.
+        assert!(check(&["DMARC_POLICY_SOFTFAIL", "R_SPF_ALLOW"], from).unwrap());
+        // DNS trouble: try again later, not a bounce.
+        assert_eq!(check(&["DMARC_DNSFAIL"], from).unwrap_err().code, 451);
+        // No DMARC record: SPF counts only for the From domain itself.
+        assert!(!check(&["DMARC_NA", "R_SPF_ALLOW"], aligned).unwrap());
+        assert!(check(&["DMARC_NA", "R_SPF_ALLOW"], from).unwrap());
+        assert!(check(&["DMARC_NA", "R_DKIM_ALLOW"], from).unwrap());
+        // A local envelope sender needs SPF (or aligned DMARC).
+        let envelope = SenderClaim {
+            envelope_local: true,
+            ..SenderClaim::default()
+        };
+        assert!(check(&["DMARC_POLICY_ALLOW", "R_SPF_FAIL"], envelope).unwrap());
+        assert!(!check(&["R_SPF_ALLOW"], envelope).unwrap());
+        // Other domains: their DMARC policy decides.
+        let foreign = SenderClaim::default();
+        assert_eq!(
+            check(&["DMARC_POLICY_REJECT"], foreign).unwrap_err().code,
+            550
+        );
+        assert!(check(&["DMARC_POLICY_QUARANTINE"], foreign).unwrap());
+        assert!(!check(&["R_SPF_FAIL", "DMARC_NA"], foreign).unwrap());
+    }
+
+    #[test]
+    fn sender_claim_sees_local_addresses_in_odd_from_headers() {
+        use super::SenderClaim;
+        let local = |d: &str| d == "example.org";
+        let msg = |from: &str| format!("From: {from}\r\nSubject: s\r\n\r\nb\r\n").into_bytes();
+        let claim = SenderClaim::of(
+            &msg("CEO <ceo@example.org>"),
+            Some("x@attacker.test"),
+            local,
+        );
+        assert!(claim.from_local && !claim.envelope_local && !claim.aligned);
+        // Two mailboxes, or a malformed From: still a claim on our domain.
+        let two = SenderClaim::of(
+            &msg("\"CEO\" <ceo@example.org>, <x@attacker.test>"),
+            None,
+            local,
+        );
+        assert!(two.from_local);
+        let broken = SenderClaim::of(&msg("<ceo@Example.org> ("), None, local);
+        assert!(broken.from_local);
+        let same = SenderClaim::of(&msg("ceo@example.org"), Some("bounce@example.org"), local);
+        assert!(same.from_local && same.envelope_local && same.aligned);
+        assert_eq!(
+            SenderClaim::of(&msg("a@other.test"), Some("b@other.test"), local),
+            SenderClaim {
+                from_local: false,
+                envelope_local: false,
+                aligned: true
+            }
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2019,6 +2419,9 @@ mod tests {
                 ]),
                 "void@example.test" => Route::Discard,
                 "down@example.test" => return Err(LookupError),
+                a if a.ends_with("@other.example") => {
+                    Route::Rejected(Failure::permanent("5.7.1", "Relay access denied"))
+                }
                 _ => Route::Rejected(Failure::permanent("5.1.1", "No such user here")),
             })
         }
@@ -2126,7 +2529,7 @@ mod tests {
         known
             .lock()
             .unwrap()
-            .add("Partner@Example.org", crate::reputation_store::unix_now())
+            .add("Partner@Example.org", crate::util::unix_now())
             .unwrap();
         let mut sink = MxSink::new(
             Arc::new(Directory),
@@ -2200,6 +2603,170 @@ mod tests {
         let jobs = queue.0.lock().unwrap();
         assert_eq!(jobs[0].0, None);
         assert_eq!(jobs[0].1, ["postmaster@mx.test"]);
+    }
+
+    #[test]
+    fn postmaster_and_abuse_of_hosted_domains_reach_the_postmaster() {
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue.clone(), false);
+        s.feed(b"EHLO client.example\r\nMAIL FROM:<a@b.example>\r\n");
+        assert!(text(s.feed(b"RCPT TO:<Abuse@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<postmaster@example.test>\r\n")).starts_with("250 "));
+        assert!(text(s.feed(b"RCPT TO:<nobody@example.test>\r\n")).starts_with("550 5.1.1"));
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"x\r\n.\r\n")).starts_with("250 "));
+        assert_eq!(queue.0.lock().unwrap()[0].1, ["postmaster@mx.test"]);
+    }
+
+    #[test]
+    fn postmaster_fallback_is_configured_and_a_refused_one_keeps_5_1_1_without_karma() {
+        assert_eq!(
+            postmaster_address(|_| None, "mx.test"),
+            "postmaster@mx.test"
+        );
+        let outbound = |key: &str| (key == "OUTBOUND_POSTMASTER").then(|| "pm@x.test".to_owned());
+        assert_eq!(postmaster_address(outbound, "mx.test"), "pm@x.test");
+        let both = |key: &str| Some(format!(" {key}@x.test "));
+        assert_eq!(
+            postmaster_address(both, "mx.test"),
+            "POSTMASTER_ADDRESS@x.test"
+        );
+
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue.clone(), false);
+        s.sink_mut().postmaster = "alice@example.test".into();
+        s.feed(b"EHLO client.example\r\nMAIL FROM:<a@b.example>\r\n");
+        assert!(text(s.feed(b"RCPT TO:<abuse@example.test>\r\n")).starts_with("250 "));
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"x\r\n.\r\n")).starts_with("250 "));
+        assert_eq!(queue.0.lock().unwrap()[0].1, ["alice@example.test"]);
+
+        let checks =
+            crate::connection_checks::ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3)
+                .unwrap();
+        let mut s = session(queue, false);
+        let sink = s.sink_mut();
+        sink.postmaster = "postmaster@unhosted.example".into();
+        sink.checks = Some(checks.clone());
+        s.feed(b"EHLO client.example\r\nMAIL FROM:<a@b.example>\r\n");
+        let reply = text(s.feed(b"RCPT TO:<postmaster@example.test>\r\n"));
+        assert!(reply.starts_with("550 5.1.1"), "{reply}");
+        assert!(checks.karma_entries(10).is_empty());
+        assert!(text(s.feed(b"RCPT TO:<nobody@example.test>\r\n")).starts_with("550 5.1.1"));
+        assert_eq!(checks.karma_entries(10).len(), 1);
+        // A relay probe for postmaster@ of a foreign domain still counts.
+        assert!(text(s.feed(b"RCPT TO:<postmaster@other.example>\r\n")).starts_with("550 5.7.1"));
+        assert_eq!(checks.karma_entries(10)[0].1, -2);
+
+        // The bare postmaster goes to the configured postmaster.
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue.clone(), false);
+        s.sink_mut().postmaster = "alice@example.test".into();
+        s.feed(b"EHLO client.example\r\nMAIL FROM:<>\r\n");
+        assert!(text(s.feed(b"RCPT TO:<postmaster>\r\n")).starts_with("250 "));
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"x\r\n.\r\n")).starts_with("250 "));
+        assert_eq!(queue.0.lock().unwrap()[0].1, ["alice@example.test"]);
+    }
+
+    #[test]
+    fn full_mailboxes_are_refused_at_rcpt() {
+        let root = tempfile::tempdir().unwrap();
+        let new = root.path().join("example.test/alice/Maildir/new");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("1.eml"), [b'x'; 100]).unwrap();
+        crate::maildir_sink::install_store_quota(
+            root.path(),
+            Arc::new(crate::quota_report::QuotaConfig {
+                users: vec![("alice@example.test".into(), 100)],
+                ..crate::quota_report::QuotaConfig::default()
+            }),
+        );
+        let sink = |root: Option<std::path::PathBuf>| {
+            MxSink::new(
+                Arc::new(Directory),
+                Arc::new(Queue::default()),
+                Arc::new(Notify::new()),
+                "mx.test",
+            )
+            .with_mail_root(root)
+        };
+        let mut full = sink(Some(root.path().to_path_buf()));
+        full.set_sender(Some("a@b.example"));
+        assert_eq!(
+            full.rcpt("alice@example.test"),
+            RcptResult::Rejected(Failure::new(452, "4.2.2", "Mailbox full"))
+        );
+        // A list with another (remote) target is still accepted; delivery decides.
+        assert_eq!(full.rcpt("list@example.test"), RcptResult::Accepted);
+        // Without a mail root (LMTP, tests) nothing changes.
+        assert_eq!(sink(None).rcpt("alice@example.test"), RcptResult::Accepted);
+    }
+
+    #[test]
+    fn connection_caps_and_scanner_timeouts_come_from_the_environment() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert_eq!(
+            connection_caps(env(&[])),
+            Ok((MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP))
+        );
+        assert_eq!(
+            connection_caps(env(&[
+                ("SMTP_MAX_CONNECTIONS", "512"),
+                ("SMTP_MAX_CONNECTIONS_PER_IP", "4")
+            ])),
+            Ok((512, 4))
+        );
+        assert_eq!(
+            connection_caps(env(&[("SMTP_MAX_CONNECTIONS", "8")])),
+            Ok((8, 8))
+        );
+        for bad in [
+            &[("SMTP_MAX_CONNECTIONS", "0")][..],
+            &[("SMTP_MAX_CONNECTIONS", "many")],
+            &[("SMTP_MAX_CONNECTIONS_PER_IP", "0")],
+            &[("SMTP_MAX_CONNECTIONS_PER_IP", "129")],
+        ] {
+            assert!(connection_caps(env(bad)).is_err(), "{bad:?}");
+        }
+
+        let filter = ContentFilter::from_lookup(env(&[
+            ("RSPAMD_HOST", "127.0.0.1"),
+            ("RSPAMD_TIMEOUT_SECS", "2"),
+            ("CLAMAV_HOST", "127.0.0.1"),
+            ("CLAMAV_TIMEOUT_SECS", "90"),
+        ]))
+        .unwrap();
+        let rspamd = filter.rspamd.as_ref().unwrap().config();
+        assert_eq!(rspamd.request_timeout, Duration::from_secs(2));
+        assert_eq!(rspamd.connect_timeout, Duration::from_secs(2));
+        let clamav = filter.clamav.as_ref().unwrap().config();
+        assert_eq!(clamav.timeout, Duration::from_secs(90));
+        let defaults =
+            ContentFilter::from_lookup(env(&[("RSPAMD_HOST", "h"), ("CLAMAV_HOST", "h")])).unwrap();
+        assert_eq!(
+            defaults.rspamd.as_ref().unwrap().config().request_timeout,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            defaults.clamav.as_ref().unwrap().config().timeout,
+            Duration::from_secs(30)
+        );
+        for bad in ["0", "301", "soon"] {
+            let lookup = move |key: &str| match key {
+                "RSPAMD_HOST" | "CLAMAV_HOST" => Some("h".to_owned()),
+                "RSPAMD_TIMEOUT_SECS" | "CLAMAV_TIMEOUT_SECS" => Some(bad.to_owned()),
+                _ => None,
+            };
+            assert!(ContentFilter::from_lookup(lookup).is_err());
+        }
     }
 
     fn test_tls() -> Arc<rustls::ServerConfig> {
@@ -2279,6 +2846,7 @@ mod tests {
                 greylist: None,
                 known: None,
                 urls: None,
+                postmaster: "postmaster@mx.test".into(),
             }
             .sink_factory("mx.test".into()),
             crate::connection_diagnostics::Service::Smtp,
@@ -2421,6 +2989,9 @@ mod tests {
             r#"{"score": 6.0, "required_score": 15.0, "action": "rewrite subject"}"#,
             r#"{"score": 20.0, "required_score": 15.0, "action": "reject"}"#,
             r#"{"score": 1.0, "required_score": 15.0, "action": "soft reject"}"#,
+            // rspamd `reject = null`: judged like inbound, refused from the reject tier.
+            r#"{"score": 8.0, "required_score": 6.0, "action": "add header"}"#,
+            r#"{"score": 15.0, "required_score": 6.0, "action": "add header"}"#,
         ]);
         assert_eq!(scan(rspamd_filter(port)).await, V::Clean);
         assert!(
@@ -2432,6 +3003,11 @@ mod tests {
             V::Refused(Failure::new(550, "5.7.1", "Message rejected as spam"))
         );
         assert!(matches!(scan(rspamd_filter(port)).await, V::Refused(f) if f.code == 451));
+        assert!(matches!(scan(rspamd_filter(port)).await, V::Flagged(_)));
+        assert_eq!(
+            scan(rspamd_filter(port)).await,
+            V::Refused(Failure::new(550, "5.7.1", "Message rejected as spam"))
+        );
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = closed.local_addr().unwrap().port();
@@ -2476,6 +3052,8 @@ mod tests {
                 &["a@example.test"],
                 None,
                 None,
+                None,
+                SenderClaim::default(),
                 false,
             )
             .await
@@ -2572,11 +3150,29 @@ mod tests {
         ]);
         let filter = rspamd_filter(port);
         let normal = filter
-            .check(b"hi\r\n", None, &["a@example.test"], None, None, false)
+            .check(
+                b"hi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                SenderClaim::default(),
+                false,
+            )
             .await
             .unwrap();
         let allowed = filter
-            .check(b"hi\r\n", None, &["a@example.test"], None, None, true)
+            .check(
+                b"hi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                SenderClaim::default(),
+                true,
+            )
             .await
             .unwrap();
         assert!(normal.headers.contains("X-Spam: Yes"), "{}", normal.headers);

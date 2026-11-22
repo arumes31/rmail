@@ -9,6 +9,7 @@
 //! entry bound instead of silently claiming a complete listing. This module
 //! owns no UID/GID logic and no IMAP session.
 
+use crate::util::sync_dir;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_MESSAGE_CEILING: u64 = 1024 * 1024 * 1024;
 pub const MAX_ENTRY_CEILING: usize = 1_000_000;
-pub const MAX_FLAG_COUNT: usize = 12;
+// The six standard flags (DFPRST) plus Dovecot keyword letters a-z.
+pub const MAX_FLAG_COUNT: usize = 32;
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -33,7 +35,7 @@ impl Default for MaildirLimits {
         Self {
             max_message_bytes: 100 * 1024 * 1024,
             max_entries: 100_000,
-            max_flags: 5,
+            max_flags: MAX_FLAG_COUNT,
         }
     }
 }
@@ -144,7 +146,18 @@ impl Maildir {
         if bytes.len() as u64 > limits.max_message_bytes {
             return Err(MaildirError::TooLarge);
         }
-        let unique = unique_name();
+        // Dovecot size fields let POP3 list without reading every message.
+        // W= is Dovecot's: the size with each bare LF as CRLF, which is what
+        // IMAP serves (maildir_mailbox::crlf).
+        let bare_lf = (0..bytes.len())
+            .filter(|&i| bytes[i] == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+            .count();
+        let unique = format!(
+            "{},S={},W={}",
+            unique_name(),
+            bytes.len(),
+            bytes.len() + bare_lf
+        );
         let tmp = self.root.join("tmp").join(&unique);
         let published = self.root.join("new").join(&unique);
 
@@ -245,6 +258,36 @@ impl Maildir {
             .entries
             .sort_by(|a, b| a.unique.cmp(&b.unique).then(a.path.cmp(&b.path)));
         Ok(listing)
+    }
+
+    /// `(messages, unseen)` from the file names in `cur/` and `new/` alone (no
+    /// per-file stat); `TooLarge` past `limits.max_entries`, as [`Self::list`]
+    /// truncates.
+    pub fn counts(&self, limits: MaildirLimits) -> Result<(usize, usize), MaildirError> {
+        limits.validate()?;
+        let mut seen = std::collections::HashMap::new();
+        let mut files = 0usize;
+        // cur/ first: a message briefly in both keeps its cur/ flags, as list() does.
+        for sub in ["cur", "new"] {
+            for entry in fs::read_dir(self.root.join(sub)).map_err(|_| MaildirError::Io)? {
+                let Ok(entry) = entry else { continue };
+                // The directory entry's type, not following symlinks, as list() skips them.
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                files += 1;
+                if files > limits.max_entries {
+                    return Err(MaildirError::TooLarge);
+                }
+                let (unique, flags) = parse_name(&name, limits.max_flags);
+                seen.entry(unique).or_insert(flags.contains(&'S'));
+            }
+        }
+        let unseen = seen.values().filter(|seen| !**seen).count();
+        Ok((seen.len(), unseen))
     }
 
     /// Move `entry` into `cur/` with exactly `flags` (sorted, de-duplicated).
@@ -392,6 +435,37 @@ fn unique_name() -> String {
     )
 }
 
+/// CRLF-canonical length (`maildir_pop3::canonicalize` output) without building it.
+pub(crate) fn canonical_len(raw: &[u8]) -> u64 {
+    let mut len = 0u64;
+    let mut index = 0usize;
+    while index < raw.len() {
+        match raw[index] {
+            b'\r' => {
+                len += 2;
+                index += if raw.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                len += 2;
+                index += 1;
+            }
+            _ => {
+                len += 1;
+                index += 1;
+            }
+        }
+    }
+    let ends_crlf = matches!(raw.last(), Some(b'\r' | b'\n'));
+    if !raw.is_empty() && !ends_crlf {
+        len += 2;
+    }
+    len
+}
+
 fn parse_name(name: &str, max_flags: usize) -> (String, Vec<char>) {
     let Some((unique, suffix)) = name.rsplit_once(":2,") else {
         return (name.to_owned(), Vec::new());
@@ -399,10 +473,10 @@ fn parse_name(name: &str, max_flags: usize) -> (String, Vec<char>) {
     let mut flags: Vec<char> = suffix
         .chars()
         .filter(|flag| flag.is_ascii_alphabetic())
-        .take(max_flags)
         .collect();
     flags.sort_unstable();
     flags.dedup();
+    flags.truncate(max_flags);
     (unique.to_owned(), flags)
 }
 
@@ -448,16 +522,6 @@ fn create_private_dir(path: &Path) -> Result<(), MaildirError> {
     }
     Ok(())
 }
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -592,7 +656,7 @@ mod tests {
         );
         assert_eq!(fs::read(&conflict).unwrap(), b"keep");
 
-        for invalid in [vec!['1'], vec!['S', '\\'], vec!['S'; 7]] {
+        for invalid in [vec!['1'], vec!['S', '\\'], vec!['S'; MAX_FLAG_COUNT + 1]] {
             assert_eq!(
                 maildir.set_flags(&fresh, &invalid, limits),
                 Err(MaildirError::InvalidFlags)
@@ -663,7 +727,7 @@ mod tests {
             maildir.deliver(
                 b"x",
                 MaildirLimits {
-                    max_flags: 13,
+                    max_flags: MAX_FLAG_COUNT + 1,
                     ..MaildirLimits::default()
                 }
             ),

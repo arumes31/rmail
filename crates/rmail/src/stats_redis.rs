@@ -14,7 +14,6 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::stats::{Counter, StatsSnapshot};
 
-pub const DEFAULT_TTL_DAYS: u32 = 8;
 pub const MAX_TTL_DAYS: u32 = 31;
 const MAX_LINE_BYTES: usize = 4096;
 

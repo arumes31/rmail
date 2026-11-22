@@ -9,14 +9,14 @@
 //! MX_KARMA_DEFER=-10        karma at or below which an IP gets 421 at connect
 //! ```
 //!
-//! Outcomes come from [`crate::smtp_hook_planner`]: a DNSBL listing or an
-//! early talker rejects; a missing/mismatched HELO or reverse DNS only lowers
-//! karma. Allow entries do not skip these checks.
+//! Outcomes come from [`crate::smtp_hook_planner`]: a DNSBL listing rejects;
+//! a missing/mismatched HELO or reverse DNS only lowers karma. The early
+//! talker pause itself is enforced by the MX listener. Allow entries do not skip these checks.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::lmtp::Failure;
 use crate::reputation_store::{KarmaStore, ReputationLimits};
@@ -107,7 +107,6 @@ impl ConnectionChecks {
             KarmaStore::new(ReputationLimits::default()).map_err(|_| "invalid karma limits")?;
         let policy = Policy::audit()
             .with(Condition::DnsblListed, Action::Reject)
-            .with(Condition::EarlyTalker, Action::Reject)
             .with(Condition::HeloMissing, Action::Flag)
             .with(Condition::HeloInvalid, Action::Flag)
             .with(Condition::HeloMismatch, Action::Flag)
@@ -129,7 +128,11 @@ impl ConnectionChecks {
 
     /// 421 for an IP whose karma has fallen to the defer threshold.
     pub fn connect(&self, ip: IpAddr) -> Option<Failure> {
-        let score = self.karma.lock().ok()?.score(&ip.to_string(), now())?;
+        let score = self
+            .karma
+            .lock()
+            .ok()?
+            .score(&ip.to_string(), crate::util::unix_now())?;
         (score <= self.defer_at())
             .then(|| Failure::new(421, "4.7.0", "Too many errors from your address, try later"))
     }
@@ -146,7 +149,7 @@ impl ConnectionChecks {
     pub fn karma_entries(&self, limit: usize) -> Vec<(String, i64)> {
         self.karma
             .lock()
-            .map(|karma| karma.live_entries(now(), limit))
+            .map(|karma| karma.live_entries(crate::util::unix_now(), limit))
             .unwrap_or_default()
     }
 
@@ -163,7 +166,7 @@ impl ConnectionChecks {
 
     pub fn record(&self, ip: IpAddr, delta: i64) {
         if let Ok(mut karma) = self.karma.lock() {
-            let _ = karma.record(&ip.to_string(), delta, now());
+            let _ = karma.record(&ip.to_string(), delta, crate::util::unix_now());
         }
     }
 
@@ -200,7 +203,7 @@ impl ConnectionChecks {
             .collect();
         let count = entries.len();
         if let Ok(mut karma) = self.karma.lock() {
-            karma.restore(entries, now());
+            karma.restore(entries, crate::util::unix_now());
         }
         Ok(count)
     }
@@ -214,12 +217,19 @@ impl ConnectionChecks {
         crate::reputation_store::persist_loop("karma", stop, || self.save_karma(&path)).await
     }
 
-    /// Evaluate HELO, DNSBL and FCrDNS for one connection (async DNS).
-    pub async fn evaluate(&self, ip: IpAddr, helo: &str) -> Result<(), Failure> {
+    /// Evaluate HELO, DNSBL and FCrDNS for one connection (async DNS). On
+    /// acceptance, returns the forward-confirmed reverse DNS name, if any.
+    pub async fn evaluate(&self, ip: IpAddr, helo: &str) -> Result<Option<String>, Failure> {
         let dnsbl = if self.dnsbl_zones.is_empty() {
             Vec::new()
         } else {
-            crate::ops_checks::check_dnsbl(ip, &self.dnsbl_zones, DNS_TIMEOUT).await
+            crate::ops_checks::check_dnsbl(
+                ip,
+                &self.dnsbl_zones,
+                DNS_TIMEOUT,
+                self.resolver.as_deref(),
+            )
+            .await
         };
         let fcrdns = match &self.resolver {
             Some(resolver) => {
@@ -236,11 +246,16 @@ impl ConnectionChecks {
             None => None,
         };
         let helo: HeloVerdict = assess_helo(helo, ip);
+        let hostname = match &fcrdns {
+            Some(crate::smtp_checks::FcrdnsVerdict::Confirmed(name)) => {
+                Some(name.trim_end_matches('.').to_owned())
+            }
+            _ => None,
+        };
         let observations = Observations {
             dnsbl: &dnsbl,
             helo: Some(helo),
             fcrdns,
-            ..Observations::default()
         };
         let outcome = decide(&observations, &self.policy);
         let flags = outcome
@@ -266,7 +281,7 @@ impl ConnectionChecks {
                 ))
             }
             Action::Defer => Err(Failure::temporary("4.7.1", "Try again later")),
-            Action::Flag | Action::Ignore => Ok(()),
+            Action::Flag | Action::Ignore => Ok(hostname),
         }
     }
 }
@@ -333,12 +348,6 @@ impl Adapter {
             _ => Err(ResolveFailure::Failed),
         }
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

@@ -190,6 +190,19 @@ async fn autoconfig_requires_a_configured_submission_listener() {
     assert!(text.contains("<port>465</port>"));
     assert!(text.contains("user&amp;name@example.test"));
     assert!(!text.contains("user&name@example.test"));
+
+    // Thunderbird and Android clients ask with `emailaddress`.
+    let response = request(
+        http_router(unavailable_database(), settings()),
+        "GET",
+        "/mail/config-v1.1.xml?emailaddress=ann%40hosted.example",
+        "",
+        None,
+    )
+    .await;
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("<domain>hosted.example</domain>"), "{text}");
 }
 
 #[tokio::test]

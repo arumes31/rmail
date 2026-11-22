@@ -415,6 +415,9 @@ pub struct CheckRequest<'a> {
     pub recipients: &'a [&'a str],
     pub helo: Option<&'a str>,
     pub client_ip: Option<IpAddr>,
+    /// The client's forward-confirmed reverse DNS name (`Hostname` header).
+    /// Without it rspamd scores every sender as having no rDNS.
+    pub hostname: Option<&'a str>,
     /// Authenticated submitter (`User` header): rspamd applies its outbound
     /// rules to the message instead of the inbound ones.
     pub user: Option<&'a str>,
@@ -429,6 +432,7 @@ impl<'a> CheckRequest<'a> {
             recipients: &[],
             helo: None,
             client_ip: None,
+            hostname: None,
             user: None,
         }
     }
@@ -638,6 +642,9 @@ impl RspamdClient {
         if let Some(helo) = request.helo {
             validate_context_value("Helo", helo)?;
         }
+        if let Some(hostname) = request.hostname {
+            validate_context_value("Hostname", hostname)?;
+        }
         for recipient in request.recipients {
             validate_context_value("Rcpt", recipient)?;
         }
@@ -665,8 +672,15 @@ impl RspamdClient {
         if let Some(client_ip) = request.client_ip {
             push_context(&mut head, "IP", &client_ip.to_string());
         }
+        if let Some(hostname) = request.hostname {
+            push_context(&mut head, "Hostname", hostname);
+        }
         if let Some(user) = request.user {
             push_context(&mut head, "User", user);
+        }
+        // rspamd autolearns only messages that carry a queue id.
+        if let Some(id) = crate::util::random_hex(8) {
+            push_context(&mut head, "Queue-Id", &id);
         }
         head.push_str("\r\n");
 

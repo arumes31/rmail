@@ -78,12 +78,7 @@ impl<T> ChallengeStore<T> {
 
     /// Keep `value` and return its new random id (`None` without randomness).
     pub fn insert(&self, value: T, now_ms: u64) -> Option<String> {
-        let mut raw = [0u8; 16];
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut raw)
-            .ok()?;
-        let id: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+        let id = crate::util::random_hex(16)?;
         let mut entries = self.entries.lock().ok()?;
         entries.retain(|_, (expires, _)| *expires > now_ms);
         while entries.len() >= self.capacity {
@@ -1032,7 +1027,7 @@ async fn mail_register_start(
 /// Check the mailbox's current password with the login-failure budget of a
 /// password sign-in; `Some` is the refusal. Wrong is 403: a 401 would end the
 /// webmail session.
-async fn mailbox_password(
+pub(crate) async fn mailbox_password(
     users: &UserQuarantineState,
     client: Client,
     address: &str,
@@ -1065,7 +1060,12 @@ async fn mailbox_password(
             throttle.succeed_login(&keys);
             None
         }
-        Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => Some(reply(
+        Ok(None)
+        | Err(
+            crate::smtp_auth::SmtpAuthError::InvalidInput
+            | crate::smtp_auth::SmtpAuthError::LimitExceeded
+            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
+        ) => Some(reply(
             StatusCode::FORBIDDEN,
             "the current password is wrong",
         )),

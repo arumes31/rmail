@@ -767,14 +767,10 @@ fn hash_token(secret: &[u8], parts: &[&str], hash_length: usize) -> String {
         message.extend(part.bytes().map(|byte| byte.to_ascii_lowercase()));
     }
     let digest = hmac_sha1(secret, &message);
-    let mut token = base64_encode(&digest);
+    use base64::Engine as _;
+    let mut token = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);
     token.truncate(hash_length);
     token
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD_NO_PAD.encode(input)
 }
 
 fn constant_time_eq_ignore_ascii_case(left: &[u8], right: &[u8]) -> bool {
@@ -1087,15 +1083,6 @@ mod tests {
         assert_eq!(decode_timestamp("A").unwrap_err(), SrsError::BadTimestamp);
         assert_eq!(decode_timestamp("A1").unwrap_err(), SrsError::BadTimestamp);
         assert_eq!(decode_timestamp("A8").unwrap_err(), SrsError::BadTimestamp);
-    }
-
-    #[test]
-    fn base64_encoding_matches_reference_prefixes() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg");
-        assert_eq!(base64_encode(b"fo"), "Zm8");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]

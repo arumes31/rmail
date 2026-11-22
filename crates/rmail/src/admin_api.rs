@@ -164,13 +164,9 @@ async fn no_store(mut response: Response) -> Response {
 /// Refuse an unauthenticated admin call before its body is read or parsed (a
 /// handler's own check only runs after JSON extraction). The session endpoint
 /// stays open because it is the login itself.
-pub fn with_auth(router: Router, authorizer: Arc<dyn AdminAuthorizer + Send + Sync>) -> Router {
-    with_auth_scoped(router, authorizer, None)
-}
-
-/// [`with_auth`] plus domain admins from `sessions`: only on a route in
-/// [`crate::admin_scope::route_allowed`] does a domain-admin session get the
-/// [`crate::admin_scope::DOMAIN_MARKER`] its authorizer requires.
+/// With `sessions`, only on a route in [`crate::admin_scope::route_allowed`]
+/// does a domain-admin session get the [`crate::admin_scope::DOMAIN_MARKER`]
+/// its authorizer requires.
 pub fn with_auth_scoped(
     router: Router,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
@@ -223,7 +219,13 @@ pub fn with_auth_scoped(
                 "/api/v1/admin/session"
                     | "/api/v1/admin/session/passkey/options"
                     | "/api/v1/admin/session/passkey"
-            ) || authorizer.authorize(request.headers());
+            ) || authorizer.authorize(request.headers())
+                // ADMIN_REQUIRE_MFA: a password-only session may enrol a second
+                // factor (those handlers re-check the session themselves).
+                || ((own_passkeys || request.uri().path() == "/api/v1/admin/session/totp")
+                    && sessions.as_ref().is_some_and(|sessions| {
+                        sessions.enroll_only(request.headers(), crate::failure_throttle::now_ms())
+                    }));
             async move {
                 if !allowed {
                     return if forbidden {
@@ -331,7 +333,7 @@ mod tests {
                 "/api/v1/admin/session/passkeys",
                 axum::routing::post(reached),
             );
-        let app = with_auth(inner, Arc::new(StaticToken::new(TOKEN).unwrap()));
+        let app = with_auth_scoped(inner, Arc::new(StaticToken::new(TOKEN).unwrap()), None);
         let post = |uri: &str| {
             Request::builder()
                 .method("POST")
@@ -364,7 +366,7 @@ mod tests {
             }
         };
         let inner = Router::new().route("/api/v1/admin/x", axum::routing::get(seen).post(seen));
-        let app = with_auth(inner, Arc::new(StaticToken::new(TOKEN).unwrap()));
+        let app = with_auth_scoped(inner, Arc::new(StaticToken::new(TOKEN).unwrap()), None);
         let call = |method: &str, forged: bool| {
             let mut builder = Request::builder()
                 .method(method)
@@ -413,7 +415,7 @@ mod tests {
         };
         let now = crate::failure_throttle::now_ms();
         let (viewer, _, _) = sessions
-            .login(&OneAdmin(record), "view", password, now, None)
+            .login_with_code(&OneAdmin(record), "view", password, None, now, None)
             .await
             .unwrap();
         let ok = || async { "ok" };
@@ -478,13 +480,13 @@ mod tests {
         };
         let now = crate::failure_throttle::now_ms();
         let (domain, _, _) = sessions
-            .login(&OneAdmin(record.clone()), "dom", password, now, None)
+            .login_with_code(&OneAdmin(record.clone()), "dom", password, None, now, None)
             .await
             .unwrap();
         record.role = Role::Admin;
         record.domains.clear();
         let (admin, _, _) = sessions
-            .login(&OneAdmin(record), "root", password, now, None)
+            .login_with_code(&OneAdmin(record), "root", password, None, now, None)
             .await
             .unwrap();
         // Echo the scope marker the handler sees.

@@ -16,6 +16,11 @@
 //! OUTBOUND_DSN=on|off                  (default on)
 //! OUTBOUND_POSTMASTER=postmaster@host
 //! OUTBOUND_MTA_STS=on|off              (default on; off when OUTBOUND_TLS=none)
+//! OUTBOUND_BIND_V4=192.0.2.10          (source address; default: any)
+//! OUTBOUND_BIND_V6=2001:db8::10        (source address; default: any)
+//! OUTBOUND_IPV6=on|off                 (default on; off skips AAAA targets)
+//! QUEUE_EXPIRY_SECS=432000             (3600..2592000; bounce after this)
+//! QUEUE_MAX_RETRY_SECS=14400           (300..86400; backoff cap)
 //! ```
 //!
 //! No vendor DNS or trust default is used: the service is disabled unless
@@ -27,7 +32,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
 
@@ -250,6 +255,23 @@ impl QueueService {
         self
     }
 
+    /// DSNs to senders outside our domains carry no original headers
+    /// (backscatter). A lookup error counts as not hosted.
+    pub fn with_dsn_local_domains(
+        mut self,
+        directory: Option<Arc<dyn RecipientDirectory>>,
+    ) -> Self {
+        let check = directory.map(|directory| -> crate::queue_dsn::LocalDomainCheck {
+            Arc::new(move |domain| directory.is_local_domain(domain).unwrap_or(false))
+        });
+        self.config.dsn = self
+            .config
+            .dsn
+            .take()
+            .map(|dsn| dsn.with_local_domains(check));
+        self
+    }
+
     /// Notify to run a cycle now instead of waiting for the poll interval.
     pub fn wake(&self) -> Arc<Notify> {
         self.wake.clone()
@@ -307,6 +329,32 @@ impl QueueService {
             Some("off") => false,
             Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_MTA_STS")),
         };
+        let source = crate::outbound_smtp::SourceAddresses {
+            v4: parse_optional(&lookup, "OUTBOUND_BIND_V4")?,
+            v6: parse_optional(&lookup, "OUTBOUND_BIND_V6")?,
+            ipv6: match lookup("OUTBOUND_IPV6").as_deref() {
+                None | Some("on") => true,
+                Some("off") => false,
+                Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_IPV6")),
+            },
+        };
+        let queue_policy = queue_policy(
+            number(
+                &lookup,
+                "QUEUE_EXPIRY_SECS",
+                QueuePolicy::default().expiry_secs,
+                3_600,
+                crate::queue_spool::MAX_EXPIRY_SECS,
+            )?,
+            number(
+                &lookup,
+                "QUEUE_MAX_RETRY_SECS",
+                QueuePolicy::default().max_retry_secs,
+                QueuePolicy::default().base_retry_secs,
+                crate::queue_spool::MAX_RETRY_SECS,
+            )?,
+        )
+        .ok_or(ServiceConfigError::Invalid("QUEUE_MAX_RETRY_SECS"))?;
         let dsn_enabled = match lookup("OUTBOUND_DSN").as_deref() {
             None | Some("on") => true,
             Some("off") => false,
@@ -328,15 +376,19 @@ impl QueueService {
             Some(SmtpClient::webpki_tls().map_err(|_| ServiceConfigError::Client)?)
         };
         let mut client = SmtpClient::new(ehlo_name, tls_config, client_limits)
-            .map_err(|_| ServiceConfigError::Invalid("MAIL_HOSTNAME"))?;
+            .map_err(|_| ServiceConfigError::Invalid("MAIL_HOSTNAME"))?
+            .with_source(source);
         if pool {
             client = client
                 .with_pool(PoolPolicy::default())
                 .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_POOL"))?;
         }
         let dsn = if dsn_enabled {
-            let postmaster =
-                lookup("OUTBOUND_POSTMASTER").unwrap_or_else(|| format!("postmaster@{ehlo_name}"));
+            // Empty counts as unset (compose passes `${OUTBOUND_POSTMASTER:-}`).
+            let postmaster = lookup("OUTBOUND_POSTMASTER")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| format!("postmaster@{ehlo_name}"));
             let policy = DsnPolicy::new(ehlo_name, postmaster);
             policy
                 .validate()
@@ -347,7 +399,7 @@ impl QueueService {
         };
         let config = QueueServiceConfig {
             poll_interval,
-            queue_policy: QueuePolicy::default(),
+            queue_policy,
             worker_limits: WorkerLimits {
                 max_jobs_per_cycle: max_jobs,
             },
@@ -444,7 +496,7 @@ impl QueueService {
             if *stop.borrow() {
                 break;
             }
-            let now = unix_now();
+            let now = crate::util::unix_now();
             match self.run_once(now).await {
                 Ok(summary) => {
                     if let Some(stats) = &self.stats {
@@ -578,7 +630,7 @@ impl fmt::Display for ServiceConfigError {
 
 impl std::error::Error for ServiceConfigError {}
 
-fn parse_dns_server(value: &str) -> Option<SocketAddr> {
+pub(crate) fn parse_dns_server(value: &str) -> Option<SocketAddr> {
     if let Ok(address) = value.parse::<SocketAddr>() {
         return (address.port() != 0).then_some(address);
     }
@@ -586,6 +638,40 @@ fn parse_dns_server(value: &str) -> Option<SocketAddr> {
         .parse::<IpAddr>()
         .ok()
         .map(|address| SocketAddr::new(address, 53))
+}
+
+fn parse_optional<F, T: std::str::FromStr>(
+    lookup: &F,
+    field: &'static str,
+) -> Result<Option<T>, ServiceConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(field)
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| ServiceConfigError::Invalid(field))
+        })
+        .transpose()
+}
+
+/// Default policy with the given expiry and backoff cap, and enough attempts
+/// that the expiry (not the attempt count) ends a deferred job; `None` when
+/// that would need more than `MAX_ATTEMPTS`.
+fn queue_policy(expiry_secs: u64, max_retry_secs: u64) -> Option<QueuePolicy> {
+    let mut policy = QueuePolicy {
+        expiry_secs,
+        max_retry_secs,
+        ..QueuePolicy::default()
+    };
+    let (mut attempts, mut spanned) = (0u32, 0u64);
+    while spanned < expiry_secs {
+        attempts += 1;
+        spanned = spanned.saturating_add(policy.retry_delay(attempts));
+    }
+    policy.max_attempts = policy.max_attempts.max(attempts + 1);
+    (policy.max_attempts <= crate::queue_spool::MAX_ATTEMPTS).then_some(policy)
 }
 
 fn number<F>(
@@ -608,13 +694,6 @@ where
         return Err(ServiceConfigError::Invalid(field));
     }
     Ok(parsed)
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// One trace event per outcome group of a delivery attempt.
@@ -928,7 +1007,32 @@ body
         .unwrap();
         assert_eq!(service.config().tls, TlsPolicy::None);
         assert!(service.config().dsn.is_none());
+        assert_eq!(service.config().queue_policy, QueuePolicy::default());
         assert_eq!(service.idle_connections().await, 0);
+
+        let mut tuned = values.clone();
+        tuned.extend([
+            ("QUEUE_EXPIRY_SECS", "864000"),
+            ("QUEUE_MAX_RETRY_SECS", "28800"),
+            ("OUTBOUND_BIND_V4", "192.0.2.10"),
+            ("OUTBOUND_BIND_V6", "2001:db8::10"),
+            ("OUTBOUND_IPV6", "off"),
+        ]);
+        let service = QueueService::from_lookup(root.path(), "mail.example.test", |key| {
+            tuned.get(key).map(|value| (*value).to_owned())
+        })
+        .unwrap()
+        .unwrap();
+        let policy = service.config().queue_policy;
+        assert_eq!(
+            (policy.expiry_secs, policy.max_retry_secs),
+            (864_000, 28_800)
+        );
+        // Attempts never end a job before its expiry.
+        let spanned: u64 = (1..policy.max_attempts)
+            .map(|n| policy.retry_delay(n))
+            .sum();
+        assert!(spanned >= policy.expiry_secs, "{policy:?}");
 
         for (field, value) in [
             ("OUTBOUND_QUEUE_ENABLED", "yes"),
@@ -937,6 +1041,13 @@ body
             ("OUTBOUND_MAX_JOBS", "0"),
             ("OUTBOUND_POOL", "maybe"),
             ("OUTBOUND_DSN", "perhaps"),
+            ("OUTBOUND_BIND_V4", "2001:db8::1"),
+            ("OUTBOUND_BIND_V6", "192.0.2.1"),
+            ("OUTBOUND_IPV6", "no"),
+            ("QUEUE_EXPIRY_SECS", "60"),
+            ("QUEUE_MAX_RETRY_SECS", "100"),
+            // A 300 s backoff cap cannot span the 5-day expiry in 100 attempts.
+            ("QUEUE_MAX_RETRY_SECS", "300"),
         ] {
             let mut values = values.clone();
             values.insert(field, value);
