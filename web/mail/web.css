@@ -55,6 +55,11 @@ body.web.is-dark {
   overflow: hidden;
 }
 
+/* Hidden until a session is confirmed, so the app never flashes before sign-in. */
+.web:not(.web--in) .web-app {
+  visibility: hidden;
+}
+
 .web-app {
   display: flex;
   flex-direction: column;

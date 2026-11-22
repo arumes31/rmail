@@ -357,6 +357,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     storage("set", token);
     const overlay = el("web-signin");
     if (overlay) overlay.remove();
+    document.body.classList.add("web--in");
     el("web-me-name").textContent = state.address || "Signed in";
     api("/mail/prefs")
       .then((prefs) => {
@@ -380,6 +381,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (revoke && state.token) await api("/session", { method: "DELETE" }).catch(() => {});
     state.token = null;
     storage("clear");
+    document.body.classList.remove("web--in");
     el("web-me-name").textContent = "Not signed in";
     el("web-nav").textContent = "";
     el("web-messages").textContent = "";
