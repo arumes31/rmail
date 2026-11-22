@@ -42,11 +42,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-/// Default classifier endpoint inside a private compose network.
-pub const DEFAULT_CLASSIFIER_PATH: &str = "/v1/systemone";
-/// Default llama.cpp completion endpoint inside a private compose network.
-pub const DEFAULT_LLM_PATH: &str = "/completion";
-
 /// Server configuration from the environment; `None` when
 /// `ANTISPAM_CLASSIFIER_URL` is unset.
 ///

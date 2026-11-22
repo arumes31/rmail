@@ -268,3 +268,115 @@ fn search_subject_matches_encoded_words_case_insensitively() {
     let found = reply_to(&mut session, "q3 SEARCH SUBJECT hello\r\n");
     assert!(found.contains("* SEARCH 2\r\n"), "{found}");
 }
+
+#[test]
+fn a_cached_listing_still_reports_new_mail_and_flag_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for subject in ["one", "two"] {
+        maildir
+            .deliver(
+                format!("Subject: {subject}\r\n\r\n{subject}\r\n").as_bytes(),
+                MaildirLimits::default(),
+            )
+            .unwrap();
+    }
+    let mut session = maildir_session(&path);
+    assert!(reply_to(&mut session, "s1 SELECT INBOX\r\n").contains("* 2 EXISTS"));
+    // Age the folder so its change token is trusted and the listing cached.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for entry in ["new", "cur", "dovecot-uidlist"] {
+        std::fs::File::open(path.join(entry))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let quiet = reply_to(&mut session, "n1 NOOP\r\n");
+    assert!(!quiet.contains("EXISTS"), "{quiet}");
+    assert!(reply_to(&mut session, "f1 FETCH 1:* (FLAGS)\r\n").contains("f1 OK"));
+    // Another client delivers: the cached listing must not hide it.
+    maildir
+        .deliver(b"Subject: three\r\n\r\nthree\r\n", MaildirLimits::default())
+        .unwrap();
+    let noop = reply_to(&mut session, "n2 NOOP\r\n");
+    assert!(noop.contains("* 3 EXISTS"), "{noop}");
+}
+
+#[test]
+fn store_keeps_dovecot_keyword_letters_and_permanentflags_has_no_keywords() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    Maildir::create(&path).unwrap();
+    // Migrated from Dovecot: keyword letters a, b beside system flags.
+    let unique = "1700000000.M1P1.old";
+    std::fs::write(
+        path.join("cur").join(format!("{unique}:2,FRSab")),
+        b"Subject: kw\r\n\r\nbody\r\n",
+    )
+    .unwrap();
+    let mut session = maildir_session(&path);
+    let selected = reply_to(&mut session, "s1 SELECT INBOX\r\n");
+    assert!(
+        selected.contains(
+            "* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)] Permanent flags"
+        ),
+        "{selected}"
+    );
+    let stored = reply_to(&mut session, "d1 STORE 1 +FLAGS (\\Deleted)\r\n");
+    assert!(stored.contains("d1 OK"), "{stored}");
+    assert!(
+        path.join("cur")
+            .join(format!("{unique}:2,FRSTab"))
+            .is_file(),
+        "keywords lost: {stored}"
+    );
+    let replaced = reply_to(&mut session, "d2 STORE 1 FLAGS (\\Seen)\r\n");
+    assert!(replaced.contains("d2 OK"), "{replaced}");
+    assert!(
+        path.join("cur").join(format!("{unique}:2,Sab")).is_file(),
+        "keywords lost on replace: {replaced}"
+    );
+}
+
+#[test]
+fn list_reports_children_and_rename_moves_subfolders() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    Maildir::create(&path).unwrap();
+    let mut session = maildir_session(&path);
+    assert!(reply_to(&mut session, "c1 CREATE Work\r\n").contains("c1 OK"));
+    assert!(reply_to(&mut session, "c2 CREATE Work.2025\r\n").contains("c2 OK"));
+    let list = reply_to(&mut session, "l1 LIST \"\" \"*\"\r\n");
+    assert!(
+        list.contains("(\\HasChildren) \".\" \"Work\"\r\n"),
+        "{list}"
+    );
+    assert!(
+        list.contains("(\\HasNoChildren) \".\" \"Work.2025\"\r\n"),
+        "{list}"
+    );
+
+    assert!(reply_to(&mut session, "r1 RENAME Work Archive\r\n").contains("r1 OK"));
+    assert!(path.join(".Archive.2025").is_dir());
+    assert!(!path.join(".Work.2025").exists());
+    let list = reply_to(&mut session, "l2 LIST \"\" \"*\"\r\n");
+    assert!(
+        list.contains("(\\Archive \\HasChildren) \".\" \"Archive\"\r\n"),
+        "{list}"
+    );
+    assert!(list.contains("Archive.2025"), "{list}");
+    assert!(!list.contains("Work"), "{list}");
+    let lsub = reply_to(&mut session, "l3 LSUB \"\" \"*\"\r\n");
+    assert!(
+        lsub.contains("Archive.2025") && !lsub.contains("Work"),
+        "{lsub}"
+    );
+
+    // A child whose new name already exists refuses the whole rename.
+    assert!(reply_to(&mut session, "c3 CREATE Old\r\n").contains("c3 OK"));
+    assert!(reply_to(&mut session, "c4 CREATE Old.2025\r\n").contains("c4 OK"));
+    assert!(reply_to(&mut session, "c5 CREATE New.2025\r\n").contains("c5 OK"));
+    assert!(reply_to(&mut session, "r2 RENAME Old New\r\n").contains("r2 NO"));
+    assert!(path.join(".Old").is_dir() && path.join(".Old.2025").is_dir());
+}

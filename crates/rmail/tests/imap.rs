@@ -1406,3 +1406,45 @@ fn search_strings_longer_than_one_kib_are_rejected() {
     );
     assert!(response.contains("x2 OK"), "{response}");
 }
+
+#[test]
+fn a_uid_set_with_thousands_of_ranges_is_accepted() {
+    // Phones fetch headers by listing UIDs; an old folder with gaps from
+    // years of deletions needs thousands of ranges (~15 KB here).
+    let mut session = session();
+    login(&mut session);
+    select_inbox(&mut session);
+    let set: Vec<String> = (0..3000).map(|i| (i * 2 + 1).to_string()).collect();
+    let response = reply(
+        &mut session,
+        &format!("f1 UID FETCH {} (FLAGS)\r\n", set.join(",")),
+    );
+    assert!(
+        response.contains("f1 OK"),
+        "{}",
+        &response[response.len().saturating_sub(200)..]
+    );
+}
+
+#[test]
+fn overlapping_reversed_and_star_ranges_still_match_exactly() {
+    let mut session = session();
+    login(&mut session);
+    select_inbox(&mut session);
+    // INBOX holds 4 messages: the merged, binary-searched set must agree
+    // with the plain definition for reversed, overlapping and * ranges.
+    for (set, expected) in [
+        ("4:2,1", 4),
+        ("3:*,2", 3),
+        ("*", 1),
+        ("2,2,2:2", 1),
+        ("1:2,3:4", 4),
+    ] {
+        let response = reply(&mut session, &format!("f1 FETCH {set} (FLAGS)\r\n"));
+        assert_eq!(
+            response.matches(" FETCH (").count(),
+            expected,
+            "{set}: {response}"
+        );
+    }
+}

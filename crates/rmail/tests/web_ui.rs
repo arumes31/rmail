@@ -161,7 +161,7 @@ async fn assets_are_a_closed_whitelist_with_local_fonts() {
         response.headers().get(header::CONTENT_TYPE).unwrap(),
         "text/css; charset=utf-8"
     );
-    assert!(body_string(response).await.contains("--mt-blue"));
+    assert!(body_string(response).await.contains("--mt-accent"));
 
     let response = get("/assets/fonts/lucide.woff2").await;
     assert_eq!(response.status(), StatusCode::OK);

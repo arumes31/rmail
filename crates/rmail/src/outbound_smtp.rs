@@ -30,9 +30,7 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
 use crate::dns::DnsResolver;
-use crate::outbound::{
-    DeliveryPlan, DomainPlan, OutboundLimits, RecipientStatus, TlsPolicy, plan_deliveries,
-};
+use crate::outbound::{DomainPlan, OutboundLimits, RecipientStatus, TlsPolicy, plan_deliveries};
 use crate::queue_spool::{QueueJob, RecipientOutcome, TLS_DEFERRAL_STATUS};
 
 pub const MAX_REPLY_BYTES: usize = 16 * 1024;
@@ -1037,11 +1035,6 @@ pub async fn deliver_job(
                 })
         })
         .collect()
-}
-
-/// Convenience for `DeliveryPlan` consumers that only need the TLS policy.
-pub fn plan_tls(plan: &DeliveryPlan) -> TlsPolicy {
-    plan.tls
 }
 
 /// A TLS deferral wins over later connect errors from other targets, so the

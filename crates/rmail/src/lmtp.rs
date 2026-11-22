@@ -300,10 +300,6 @@ impl InMemorySink {
     pub fn delivered(&self) -> &[DeliveredMessage] {
         &self.delivered
     }
-
-    pub fn delivered_count(&self) -> usize {
-        self.delivered.len()
-    }
 }
 
 impl RecipientSink for InMemorySink {

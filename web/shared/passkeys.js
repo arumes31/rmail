@@ -54,5 +54,14 @@
     };
   }
 
-  window.rmailPasskeys = Object.freeze({ createPasskey, getPasskey });
+  // `host` names the server in the SecurityError hint ("the server", "the mail server").
+  function passkeyError(error, host) {
+    if (!window.PublicKeyCredential) return "This browser does not support passkeys.";
+    if (error && error.name === "NotAllowedError") return "The passkey prompt was cancelled or timed out.";
+    if (error && error.name === "InvalidStateError") return "This passkey is already registered.";
+    if (error && error.name === "SecurityError") return `Passkeys need this page to be opened under ${host}'s host name over HTTPS.`;
+    return (error && error.message) || "The passkey could not be used.";
+  }
+
+  window.rmailPasskeys = Object.freeze({ createPasskey, getPasskey, passkeyError });
 })();

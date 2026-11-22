@@ -84,16 +84,8 @@ async fn serve() -> Result<(), String> {
                 .into(),
         );
     }
-    if [
-        "SMTP_INPUT_PROFILE",
-        "SMTP_RFC1869_STRICT",
-        "SMTP_ADDRESS_PROFILE",
-        "SMTP_MAX_MESSAGE_BYTES",
-        "SMTP_COMMAND_LINE_BYTES",
-    ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some())
-    {
+    // The other four keys were only read with a profile set; alone they stay ignored.
+    if std::env::var_os("SMTP_INPUT_PROFILE").is_some() {
         return Err(
             "SMTP_INPUT_PROFILE (and SMTP_RFC1869_STRICT, SMTP_ADDRESS_PROFILE, \
              SMTP_MAX_MESSAGE_BYTES, SMTP_COMMAND_LINE_BYTES) are no longer used; remove them"
@@ -639,6 +631,12 @@ async fn serve() -> Result<(), String> {
             users.clone(),
             layout.root.join("dav"),
         ));
+        // To Do reminders arrive as mail from todo@<domain>, also with no browser open.
+        tokio::spawn(rmail::pim::reminder_loop(
+            layout.root.join("dav"),
+            layout.mail.clone(),
+            config.mail_hostname.clone(),
+        ));
         // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
         // WEBAUTHN_ORIGIN. A mismatching origin turns passkeys off, not the server.
         let passkeys = match rmail::passkeys::PasskeyService::from_env(
@@ -1175,9 +1173,7 @@ async fn serve() -> Result<(), String> {
                 config.auth_require_tls,
                 Some(dovecot_stats.clone()),
                 passdb.clone(),
-                std::env::var_os("SIEVE_STORE_DIR").and_then(|dir| {
-                    rmail::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
-                }),
+                sieve_library.clone(),
                 // Same per-IP blocking as IMAP/POP3, same account throttle as SMTP AUTH.
                 Some(login_audit.clone()),
                 Some(auth_throttle.clone()),

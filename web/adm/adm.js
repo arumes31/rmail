@@ -3907,11 +3907,7 @@
   const { createPasskey, getPasskey } = window.rmailPasskeys;
 
   function passkeyError(error) {
-    if (!window.PublicKeyCredential) return "This browser does not support passkeys.";
-    if (error && error.name === "NotAllowedError") return "The passkey prompt was cancelled or timed out.";
-    if (error && error.name === "InvalidStateError") return "This passkey is already registered.";
-    if (error && error.name === "SecurityError") return "Passkeys need this page to be opened under the server's host name over HTTPS.";
-    return (error && error.message) || "The passkey could not be used.";
+    return window.rmailPasskeys.passkeyError(error, "the server");
   }
 
   async function loginWithPasskey() {

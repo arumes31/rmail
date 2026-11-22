@@ -237,20 +237,6 @@ pub enum ScanResult {
     Unavailable(UnavailableReason),
 }
 
-impl ScanResult {
-    pub fn is_clean(&self) -> bool {
-        matches!(self, Self::Clean)
-    }
-
-    /// The signature name for an infected verdict, without interpreting it.
-    pub fn infected_signature(&self) -> Option<&str> {
-        match self {
-            Self::Infected(signature) => Some(signature),
-            _ => None,
-        }
-    }
-}
-
 impl fmt::Display for ScanResult {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
