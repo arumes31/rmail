@@ -32,7 +32,7 @@
 //! map to exceptions (EXDATE / RECURRENCE-ID). Base64-encoded request lines
 //! (Windows clients) are decoded too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -59,8 +59,17 @@ const VERSIONS: &str = "2.5,12.0,12.1,14.0,14.1";
 const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,MoveItems,GetItemEstimate,Settings,Ping,ItemOperations,Provision,MeetingResponse";
 const WBXML: &str = "application/vnd.ms-sync.wbxml";
 const MAX_REQUEST: usize = 60 * 1024 * 1024; // 50 MiB SendMail plus WBXML framing
+/// Bodies up to this size are read without a large-body slot.
+const SMALL_REQUEST: usize = 1024 * 1024;
+/// Large request bodies buffered at once, in total and per account.
+const LARGE_BODY_PERMITS: usize = 4;
+const LARGE_BODY_PER_USER: usize = 2;
+/// Partnerships idle this long are pruned when the device cap is reached.
+const STALE_DEVICE_SECS: u64 = 90 * 24 * 3600;
 const MAX_WINDOW: usize = 200;
 const PING_CHECK: Duration = Duration::from_secs(20);
+/// Partnerships per user; each one is a state directory on disk.
+const MAX_DEVICES: usize = 50;
 
 pub struct ActiveSync {
     mail_root: PathBuf,
@@ -71,6 +80,8 @@ pub struct ActiveSync {
     stop: tokio::sync::watch::Receiver<bool>,
     /// CalDAV/CardDAV data, synced as the Contacts and Calendar folders.
     dav_root: Option<PathBuf>,
+    /// Trains rspamd on moves into and out of Junk, like IMAP and webmail.
+    learner: Option<crate::spam_learn::Learner>,
 }
 
 impl ActiveSync {
@@ -89,7 +100,13 @@ impl ActiveSync {
             submit: OnceLock::new(),
             stop,
             dav_root: None,
+            learner: None,
         }
+    }
+
+    pub fn with_learner(mut self, learner: Option<crate::spam_learn::Learner>) -> Self {
+        self.learner = learner;
+        self
     }
 
     /// Sync contacts and the default calendar from the DAV store.
@@ -274,25 +291,40 @@ fn wbxml_reply(root: &Element) -> Response {
 }
 
 /// The request body, at most `limit` bytes: 413 when it is (or declares
-/// itself) larger, 400 when it breaks off.
-async fn read_body(
+/// itself) larger, 400 when it breaks off, 408 when it misses `deadline`.
+pub(crate) async fn read_body(
     headers: &HeaderMap,
     body: axum::body::Body,
     limit: usize,
+    deadline: Duration,
 ) -> Result<Bytes, StatusCode> {
-    let declared = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|n| n > limit as u64) {
+    if declared_length(headers).is_some_and(|n| n > limit as u64) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    // The base deadline plus the declared size at a 64 KiB/s floor: a slow
+    // mobile link still gets a large attachment through, a trickling client
+    // cannot hold its slot much longer than an honest one would need.
+    const MIN_BODY_RATE: u64 = 64 * 1024;
+    let deadline = deadline
+        + declared_length(headers)
+            .map_or(Duration::ZERO, |n| Duration::from_secs(n / MIN_BODY_RATE));
     use http_body_util::BodyExt;
-    match http_body_util::Limited::new(body, limit).collect().await {
-        Ok(collected) => Ok(collected.to_bytes()),
-        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => Err(StatusCode::BAD_REQUEST),
+    let collect = http_body_util::Limited::new(body, limit).collect();
+    match tokio::time::timeout(deadline, collect).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        }
+        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
     }
+}
+
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
 }
 
 async fn endpoint(
@@ -309,8 +341,30 @@ async fn endpoint(
     else {
         return unauthorized();
     };
+    // Large or unsized bodies (SendMail with attachments) take a slot from
+    // a global and per-account cap: each is copied several times on submit.
+    static LARGE_BODIES: crate::webmail::BodySlots =
+        crate::webmail::BodySlots::new(LARGE_BODY_PERMITS, LARGE_BODY_PER_USER);
+    let small = axum::body::HttpBody::size_hint(&body)
+        .upper()
+        .is_some_and(|n| n <= SMALL_REQUEST as u64);
+    let slot = if !small {
+        match LARGE_BODIES.try_acquire(&address) {
+            Some(slot) => Some(slot),
+            None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
     // Read the body only after sign-in: anonymous peers never get it buffered.
-    let body = match read_body(&headers, body, MAX_REQUEST).await {
+    let body = match read_body(
+        &headers,
+        body,
+        MAX_REQUEST,
+        crate::webmail::BODY_READ_DEADLINE,
+    )
+    .await
+    {
         Ok(body) => body,
         Err(status) => return status.into_response(),
     };
@@ -334,7 +388,7 @@ async fn endpoint(
     let Some(device_dir) = state.device_dir(&address, &query.device_id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if device_dir.join("blocked").exists() {
+    if device_dir.join("blocked").exists() || !device_admitted(&device_dir) {
         return StatusCode::FORBIDDEN.into_response();
     }
     // Pending wipe or a policy the device has not accepted: provision first.
@@ -368,6 +422,13 @@ async fn endpoint(
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         }
     };
+    // Only submissions keep their slot (Ping may hold the request for minutes).
+    let _slot = slot.filter(|_| {
+        matches!(
+            query.cmd.as_str(),
+            "SendMail" | "SmartReply" | "SmartForward"
+        )
+    });
     let session = Session {
         state: state.clone(),
         address,
@@ -429,16 +490,10 @@ struct DeviceRecord {
     last_command: String,
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 fn touch_device(dir: &Path, query: &EasQuery, user_agent: &str) {
     let path = dir.join("device.json");
     let mut record: DeviceRecord = read_json(&path).unwrap_or_default();
-    let now = now_secs();
+    let now = crate::util::unix_now();
     if record.first_seen == 0 {
         record.first_seen = now;
     }
@@ -453,21 +508,59 @@ fn touch_device(dir: &Path, query: &EasQuery, user_agent: &str) {
     let _ = write_json(&path, &record);
 }
 
+/// Known devices always; a new one only while the user has fewer than
+/// [`MAX_DEVICES`] partnerships; at the cap, stale ones are pruned first.
+fn device_admitted(device_dir: &Path) -> bool {
+    let under_cap = |user: &Path| {
+        std::fs::read_dir(user).map_or(true, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|e| e.path().is_dir())
+                .take(MAX_DEVICES)
+                .count()
+                < MAX_DEVICES
+        })
+    };
+    device_dir.is_dir()
+        || device_dir
+            .parent()
+            .is_none_or(|user| under_cap(user) || (prune_stale_devices(user) && under_cap(user)))
+}
+
+/// Remove partnerships not seen for [`STALE_DEVICE_SECS`]; blocked or
+/// wipe-pending ones stay so the block cannot be shed by idling. True if any
+/// was removed.
+fn prune_stale_devices(user: &Path) -> bool {
+    let cutoff = crate::util::unix_now().saturating_sub(STALE_DEVICE_SECS);
+    let mut pruned = false;
+    for entry in std::fs::read_dir(user).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        let stale = read_json::<DeviceRecord>(&dir.join("device.json"))
+            .is_some_and(|r| r.last_seen != 0 && r.last_seen < cutoff);
+        if stale
+            && !dir.join("blocked").exists()
+            && !dir.join("wipe").exists()
+            && std::fs::remove_dir_all(&dir).is_ok()
+        {
+            pruned = true;
+        }
+    }
+    pruned
+}
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Atomic write (temp file + rename).
+/// Atomic write (unique temp file, fsync, rename).
 fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temp = path.with_extension("tmp");
-    std::fs::write(
-        &temp,
-        serde_json::to_vec(value).map_err(std::io::Error::other)?,
-    )?;
-    std::fs::rename(temp, path)
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    std::fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    crate::dav_server::write_atomic(parent, name, &bytes)
 }
 
 /// Sync state of one folder: what the phone holds after `key`.
@@ -698,36 +791,38 @@ impl Session {
                 match command.name {
                     "AirSync:Change" => {
                         let data = command.child("AirSync:ApplicationData");
+                        // The snapshot's path spares a folder listing per change.
+                        let message = snapshot
+                            .messages
+                            .binary_search_by_key(&uid, |m| m.uid)
+                            .ok()
+                            .map(|at| &snapshot.messages[at]);
+                        let mut store = |update: FlagUpdate| match message {
+                            Some(message) => mailbox.store_flags_at(folder, message, &update),
+                            None => mailbox.store_flags(folder, uid, &update),
+                        };
                         if let Some(read) = data.and_then(|d| d.child_text("Email:Read")) {
                             let read = read == "1";
-                            let _ = mailbox.store_flags(
-                                folder,
-                                uid,
-                                &FlagUpdate {
-                                    mode: if read {
-                                        StoreMode::Add
-                                    } else {
-                                        StoreMode::Remove
-                                    },
-                                    flags: vec!["\\Seen".into()],
+                            let _ = store(FlagUpdate {
+                                mode: if read {
+                                    StoreMode::Add
+                                } else {
+                                    StoreMode::Remove
                                 },
-                            );
+                                flags: vec!["\\Seen".into()],
+                            });
                             held.insert(uid, read);
                         }
                         if let Some(flag) = data.and_then(|d| d.child("Email:Flag")) {
                             let flagged = flag.child_text("Email:FlagStatus") == Some("2");
-                            let _ = mailbox.store_flags(
-                                folder,
-                                uid,
-                                &FlagUpdate {
-                                    mode: if flagged {
-                                        StoreMode::Add
-                                    } else {
-                                        StoreMode::Remove
-                                    },
-                                    flags: vec!["\\Flagged".into()],
+                            let _ = store(FlagUpdate {
+                                mode: if flagged {
+                                    StoreMode::Add
+                                } else {
+                                    StoreMode::Remove
                                 },
-                            );
+                                flags: vec!["\\Flagged".into()],
+                            });
                         }
                     }
                     "AirSync:Delete" => {
@@ -764,7 +859,7 @@ impl Session {
         };
         let since = state
             .filter_days
-            .map(|days| now_secs().saturating_sub(days * 86_400));
+            .map(|days| crate::util::unix_now().saturating_sub(days * 86_400));
         let visible: Vec<&Message> = snapshot
             .messages
             .iter()
@@ -903,6 +998,7 @@ impl Session {
             }
             match mailbox.snapshot(folder) {
                 Ok(Some(snapshot)) => {
+                    let live: HashSet<u32> = snapshot.messages.iter().map(|m| m.uid).collect();
                     let pending = snapshot
                         .messages
                         .iter()
@@ -912,7 +1008,7 @@ impl Session {
                             .current
                             .items
                             .keys()
-                            .filter(|uid| !snapshot.messages.iter().any(|m| m.uid == **uid))
+                            .filter(|uid| !live.contains(uid))
                             .count();
                     response.push(Element::text("GetItemEstimate:Status", "1"));
                     response.push(
@@ -938,24 +1034,42 @@ impl Session {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let mut root = Element::new("Move:MoveItems");
+        // Destination uid_next, read once per folder and advanced after each move.
+        let mut next_uids: HashMap<String, Option<u32>> = HashMap::new();
         for item in request.iter().flat_map(|r| r.children_named("Move:Move")) {
             let source_id = item.child_text("Move:SrcMsgId").unwrap_or("");
             let from = item.child_text("Move:SrcFldId").unwrap_or("");
             let to = item.child_text("Move:DstFldId").unwrap_or("");
             let mut response =
                 Element::new("Move:Response").with(Element::text("Move:SrcMsgId", source_id));
-            let next_uid = mailbox.snapshot(to).ok().flatten().map(|s| s.uid_next);
+            let next_uid = *next_uids
+                .entry(to.to_owned())
+                .or_insert_with(|| mailbox.snapshot(to).ok().flatten().map(|s| s.uid_next));
             let status = match (uid_of(source_id, from), next_uid) {
                 (None, _) => "1",       // invalid source
                 (_, None) => "2",       // invalid destination
                 _ if from == to => "4", // same folder
-                (Some(uid), Some(next)) => match mailbox.copy(from, &[uid], to, true) {
-                    Ok(moved) if moved.contains(&uid) => {
-                        response.push(Element::text("Move:DstMsgId", server_id(to, next)));
-                        "3"
+                (Some(uid), Some(next)) => {
+                    // Body read before the move, as webmail's move_and_learn does.
+                    let learn = self.state.learner.as_ref().and_then(|learner| {
+                        let spam = crate::spam_learn::learn_class(from, to)?;
+                        Some((learner, spam, load_message(&mailbox, from, uid)?.raw))
+                    });
+                    match mailbox.copy(from, &[uid], to, true) {
+                        Ok(moved) if moved.contains(&uid) => {
+                            if let Some((learner, spam, raw)) = learn {
+                                learner.offer(spam, &raw);
+                            }
+                            response.push(Element::text("Move:DstMsgId", server_id(to, next)));
+                            next_uids.insert(to.to_owned(), Some(next + 1));
+                            "3"
+                        }
+                        _ => {
+                            next_uids.remove(to); // unknown state: re-read next time
+                            "5"
+                        }
                     }
-                    _ => "5",
-                },
+                }
             };
             response
                 .children
@@ -1094,12 +1208,17 @@ impl Session {
             tokio::time::Instant::now() + Duration::from_secs(settings.heartbeat.min(540));
         let session = Arc::new(self);
         let mut stop = session.state.stop.clone();
+        let mut tokens = HashMap::new();
         loop {
             let folders = settings.folders.clone();
             let check = session.clone();
-            let changed = tokio::task::spawn_blocking(move || check.changed_folders(&folders))
-                .await
-                .unwrap_or_default();
+            let changed;
+            (changed, tokens) = tokio::task::spawn_blocking(move || {
+                let changed = check.changed_folders(&folders, &mut tokens);
+                (changed, tokens)
+            })
+            .await
+            .unwrap_or_default();
             if !changed.is_empty() {
                 let mut list = Element::new("Ping:Folders");
                 for folder in changed {
@@ -1124,7 +1243,13 @@ impl Session {
     }
 
     /// Folders whose messages or read flags differ from what the phone has.
-    fn changed_folders(&self, folders: &[String]) -> Vec<String> {
+    /// `tokens` holds each mail folder's change token from its last check
+    /// without a change; while it stays equal the folder is not listed again.
+    fn changed_folders(
+        &self,
+        folders: &[String],
+        tokens: &mut HashMap<String, Vec<std::time::SystemTime>>,
+    ) -> Vec<String> {
         let Some(mailbox) = self.mailbox() else {
             return Vec::new();
         };
@@ -1134,6 +1259,13 @@ impl Session {
                 if self.pim_dir(folder).is_some() {
                     return self.pim_pending(folder) > 0;
                 }
+                // Taken before the snapshot: a change in between shows there.
+                // shortcut: a skipped folder misses phone-side state changes and
+                // filter_days ageing until the next Ping (tokens live per request).
+                let token = mailbox.change_token(folder);
+                if token.is_some() && tokens.get(folder.as_str()) == token.as_ref() {
+                    return false;
+                }
                 let state: CollectionState =
                     read_json(&self.collection_path(folder)).unwrap_or_default();
                 let Ok(Some(snapshot)) = mailbox.snapshot(folder) else {
@@ -1141,14 +1273,18 @@ impl Session {
                 };
                 let since = state
                     .filter_days
-                    .map(|days| now_secs().saturating_sub(days * 86_400));
+                    .map(|days| crate::util::unix_now().saturating_sub(days * 86_400));
                 let present: BTreeMap<u32, bool> = snapshot
                     .messages
                     .iter()
                     .filter(|m| since.is_none_or(|s| internal_date_secs(&m.internal_date) >= s))
                     .map(|m| (m.uid, m.flags.iter().any(|f| f == "\\Seen")))
                     .collect();
-                present != state.current.items
+                let changed = present != state.current.items;
+                if let (false, Some(token)) = (changed, token) {
+                    tokens.insert(folder.to_string(), token);
+                }
+                changed
             })
             .cloned()
             .collect()
@@ -1190,7 +1326,8 @@ impl Session {
         let Some((services, runtime)) = self.state.submit.get().cloned() else {
             return status_reply("110");
         };
-        let (message, recipients) = strip_bcc(&mime);
+        let (message, recipients) = strip_bcc(&crlf_lines(&mime));
+        drop(mime);
         if recipients.is_empty() {
             return status_reply("103");
         }
@@ -1257,8 +1394,7 @@ fn split_id(id: &str) -> Option<(&str, u32)> {
 }
 
 fn load_message(mailbox: &UserMailbox, folder: &str, uid: u32) -> Option<Message> {
-    let snapshot = mailbox.snapshot(folder).ok()??;
-    let mut message = snapshot.messages.into_iter().find(|m| m.uid == uid)?;
+    let mut message = mailbox.message_by_uid(folder, uid).ok()??;
     mailbox.load_body(folder, &mut message).ok()?;
     Some(message)
 }
@@ -1438,7 +1574,7 @@ fn application_data(message: &Message, state: &CollectionState, folder: &str) ->
     data
 }
 
-fn escape_html(text: &str) -> String {
+pub(crate) fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1489,24 +1625,15 @@ fn internal_date_secs(value: &str) -> u64 {
         let digits = zone.trim_start_matches(['+', '-']);
         let offset = digits.get(..2)?.parse::<i64>().ok()? * 3600
             + digits.get(2..4)?.parse::<i64>().ok()? * 60;
-        let days = days_from_civil(year, month, day);
+        let days = crate::util::days_from_civil(year, month, day);
         let secs = days * 86_400 + h * 3600 + m * 60 + s - sign * offset;
         u64::try_from(secs).ok()
     };
     parse().unwrap_or(0)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 fn iso_time(secs: u64) -> String {
-    let (y, m, d) = crate::queue_dsn::civil_from_days((secs / 86_400) as i64);
+    let (y, m, d) = crate::util::civil_from_days((secs / 86_400) as i64);
     let s = secs % 86_400;
     format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z",
@@ -1514,6 +1641,20 @@ fn iso_time(secs: u64) -> String {
         s / 60 % 60,
         s % 60
     )
+}
+
+/// Phones often send LF-only MIME: lone LF becomes CRLF and lone CR is
+/// dropped, so submission (which refuses bare CR/LF) accepts it.
+fn crlf_lines(mime: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(mime.len() + mime.len() / 32);
+    for (i, &byte) in mime.iter().enumerate() {
+        match byte {
+            b'\r' if mime.get(i + 1) != Some(&b'\n') => {}
+            b'\n' if i == 0 || mime[i - 1] != b'\r' => out.extend_from_slice(b"\r\n"),
+            _ => out.push(byte),
+        }
+    }
+    out
 }
 
 /// Recipients from To/Cc/Bcc, and the message without its Bcc header.
@@ -1534,7 +1675,13 @@ fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
     for line in text.split_inclusive('\n') {
         let continuation = line.starts_with([' ', '\t']);
         if !continuation {
-            skipping = line.len() >= 4 && line[..4].eq_ignore_ascii_case("bcc:");
+            // Same name rule as `header_fields` (which collected the Bcc
+            // recipients above): `Bcc :` is a Bcc field too, and so is
+            // `Resent-Bcc`. Never slice by bytes: the line may be non-ASCII.
+            skipping = line.split_once(':').is_some_and(|(name, _)| {
+                let name = name.trim();
+                name.eq_ignore_ascii_case("bcc") || name.eq_ignore_ascii_case("resent-bcc")
+            });
         }
         if !skipping {
             kept.push_str(line);
@@ -1549,37 +1696,16 @@ fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
     (message, recipients)
 }
 
-/// Addresses in a header value: `<a@b>` forms or bare `a@b` tokens.
+/// Lower-case addr-specs of the mailboxes in a header value.
 pub(crate) fn addresses(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut quoted = false;
-    let mut current = String::new();
-    let flush = |item: &str, out: &mut Vec<String>| {
-        let item = item.trim();
-        let address = match (item.rfind('<'), item.rfind('>')) {
-            (Some(start), Some(end)) if start < end => &item[start + 1..end],
-            _ => item,
-        };
-        let address = address.trim().to_ascii_lowercase();
-        if address.contains('@') && !address.contains([' ', '"', ',']) && address.len() <= 320 {
-            out.push(address);
-        }
-    };
-    for c in value.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                current.push(c);
-            }
-            ',' | ';' if !quoted => {
-                flush(&current, &mut out);
-                current.clear();
-            }
-            c => current.push(c),
-        }
-    }
-    flush(&current, &mut out);
-    out
+    crate::imap_mime::split_addresses(value)
+        .iter()
+        .filter_map(|item| crate::dkim::addr_spec(item))
+        .map(|address| address.trim().to_ascii_lowercase())
+        .filter(|address| {
+            address.contains('@') && !address.contains([' ', '"', ',']) && address.len() <= 320
+        })
+        .collect()
 }
 
 fn settings(address: &str, request: Option<&Element>) -> Response {
@@ -1846,9 +1972,13 @@ impl Session {
                             .filter(|t| usage.admit(None, t.len()));
                         let mut added = Element::new("AirSync:Add")
                             .with(Element::text("AirSync:ClientId", client_id));
-                        match text
-                            .map(|t| (std::fs::write(dir.join(format!("{uid}{extension}")), &t), t))
-                        {
+                        match text.map(|t| {
+                            let name = format!("{uid}{extension}");
+                            (
+                                crate::dav_server::write_atomic(&dir, &name, t.as_bytes()),
+                                t,
+                            )
+                        }) {
                             Some((Ok(()), text)) => {
                                 held.insert(uid.clone(), content_hash(&text));
                                 added.push(Element::text(
@@ -1869,13 +1999,44 @@ impl Session {
                         else {
                             continue;
                         };
-                        let text = if calendar {
+                        let file = dir.join(format!("{stem}{extension}"));
+                        let fresh = if calendar {
                             ics_from(data, &stem)
                         } else {
                             vcard_from(data, &stem)
                         };
-                        if usage.admit(old_len(&stem), text.len())
-                            && std::fs::write(dir.join(format!("{stem}{extension}")), &text).is_ok()
+                        let stored = match std::fs::read_to_string(&file) {
+                            Ok(old) => Some(Some(old)),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                            Err(_) => None,
+                        };
+                        // Edited on the server since the phone's copy: the server
+                        // wins, and its version goes back with this Sync.
+                        if let Some(Some(old)) = &stored
+                            && held.get(&stem) != Some(&content_hash(old))
+                        {
+                            responses.push(
+                                Element::new("AirSync:Change")
+                                    .with(Element::text(
+                                        "AirSync:ServerId",
+                                        server_pim_id(folder, &stem),
+                                    ))
+                                    .with(Element::text("AirSync:Status", "7")),
+                            );
+                            continue;
+                        }
+                        let text = stored.map(|old| match old {
+                            Some(old) => merge_pim(&old, &fresh, calendar),
+                            None => fresh,
+                        });
+                        if let Some(text) = text
+                            && usage.admit(old_len(&stem), text.len())
+                            && crate::dav_server::write_atomic(
+                                &dir,
+                                &format!("{stem}{extension}"),
+                                text.as_bytes(),
+                            )
+                            .is_ok()
                         {
                             held.insert(stem, content_hash(&text));
                         } else {
@@ -2085,7 +2246,7 @@ impl Session {
         let Some(mailbox) = self.mailbox() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let calendar = self.pim_dir(CALENDAR_ID);
+        let identities = [self.address.clone()];
         let mut root = Element::new("MeetingResponse:MeetingResponse");
         for item in request
             .iter()
@@ -2103,51 +2264,44 @@ impl Session {
             let event = uid_of(id, folder)
                 .and_then(|uid| load_message(&mailbox, folder, uid))
                 .and_then(|message| invitation(&crate::mime::parts(&message.raw)));
-            match (event, &calendar, answer) {
-                (Some(text), Some((dir, extension)), "1" | "2" | "3") => {
-                    let uid = props(&text, "VEVENT")
-                        .into_iter()
-                        .find(|(n, _, _)| n == "UID")
-                        .map(|(_, _, v)| v)
-                        .unwrap_or_default();
-                    let stem = if safe_stem(&uid) {
-                        uid
-                    } else {
-                        content_hash(&uid)
-                    };
-                    let path = dir.join(format!("{stem}{extension}"));
-                    let stored = if answer == "3" {
-                        match std::fs::remove_file(&path) {
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                            _ => Ok(()),
-                        }
-                    } else {
-                        // Keep the event, without the iTIP method.
-                        let event: String = text
-                            .lines()
-                            .filter(|l| !l.to_ascii_uppercase().starts_with("METHOD:"))
-                            .map(|l| format!("{}\r\n", l.trim_end_matches('\r')))
-                            .collect();
-                        let old = std::fs::metadata(&path).ok().map(|m| m.len());
-                        if crate::dav_server::Usage::of(dir, extension).admit(old, event.len()) {
-                            std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, event))
-                        } else {
-                            Err(std::io::Error::other("calendar full"))
-                        }
-                    };
-                    match stored {
-                        Ok(()) => {
-                            result.push(Element::text("MeetingResponse:Status", "1"));
-                            if answer != "3" {
-                                result.push(Element::text(
-                                    "MeetingResponse:CalendarId",
-                                    server_pim_id(CALENDAR_ID, &stem),
-                                ));
-                            }
-                        }
-                        Err(_) => result.push(Element::text("MeetingResponse:Status", "4")),
+            let partstat = match answer {
+                "1" => Some("ACCEPTED"),
+                "2" => Some("TENTATIVE"),
+                "3" => Some("DECLINED"),
+                _ => None,
+            };
+            // The webmail's checks: not organised by us, no other organiser's
+            // event under that UID, not older than the copy. The phone mails
+            // the reply itself, so an alias/list invitation is still filed.
+            let filed = event
+                .zip(self.state.dav_root.as_ref())
+                .zip(partstat)
+                .and_then(|((ics, dav_root), partstat)| {
+                    let me = crate::itip::invited_as(&ics, &identities)
+                        .unwrap_or_else(|| self.address.clone());
+                    let path = crate::itip::invite_path(dav_root, &self.address, &ics, &identities)
+                        .ok()?;
+                    Some((crate::itip::file_invite(&path, &ics, &me, partstat), path))
+                });
+            match filed {
+                Some((Ok(()), path)) => {
+                    result.push(Element::text("MeetingResponse:Status", "1"));
+                    // Only the default calendar is synced to the phone.
+                    let synced = path.parent() == self.pim_dir(CALENDAR_ID).map(|d| d.0).as_deref();
+                    if let (false, true, Some(stem)) = (
+                        answer == "3",
+                        synced,
+                        path.file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| safe_stem(s)),
+                    ) {
+                        result.push(Element::text(
+                            "MeetingResponse:CalendarId",
+                            server_pim_id(CALENDAR_ID, stem),
+                        ));
                     }
                 }
+                Some((Err(_), _)) => result.push(Element::text("MeetingResponse:Status", "4")),
                 _ => result.push(Element::text("MeetingResponse:Status", "2")),
             }
             root.push(result);
@@ -2608,6 +2762,174 @@ fn ics_from(data: &Element, uid: &str) -> String {
     ics
 }
 
+/// The stored item with only what `pim_data` showed the phone replaced by
+/// `fresh` (from `vcard_from`/`ics_from`): ADR, PHOTO, VALARM, VTIMEZONE,
+/// ATTENDEE parameters and the like survive a phone edit.
+fn merge_pim(stored: &str, fresh: &str, calendar: bool) -> String {
+    let (old, new) = (logical_lines(stored), logical_lines(fresh));
+    let mut dropped = std::collections::BTreeSet::new();
+    let mut inserts: Vec<(usize, Vec<&String>)> = Vec::new();
+    if calendar {
+        let ranges = vevent_ranges(&old);
+        let is_override = |lines: &[String], range| {
+            top_level(lines, range)
+                .into_iter()
+                .any(|i| prop_name(&lines[i]) == "RECURRENCE-ID")
+        };
+        let Some(&master) = ranges.iter().find(|&&r| !is_override(&old, r)) else {
+            return fresh.to_owned(); // the phone saw no event to edit
+        };
+        // A rule the phone cannot show came back without it: keep it, its
+        // EXDATEs and its edited occurrences.
+        let series = top_level(&old, master)
+            .into_iter()
+            .find(|&i| prop_name(&old[i]) == "RRULE")
+            .is_none_or(|i| {
+                crate::pim::lines(&old[i])
+                    .first()
+                    .and_then(|(_, _, rule)| recurrence_from(rule))
+                    .is_some()
+            });
+        let mut mapped = vec![
+            "SUMMARY",
+            "DTSTART",
+            "DTEND",
+            "DURATION",
+            "LOCATION",
+            "DESCRIPTION",
+        ];
+        if series {
+            mapped.extend(["RRULE", "EXDATE"]);
+        }
+        let mine = |l: &String| mapped.contains(&prop_name(l).as_str());
+        dropped.extend(
+            top_level(&old, master)
+                .into_iter()
+                .filter(|&i| mine(&old[i])),
+        );
+        let new_ranges = vevent_ranges(&new);
+        let new_master = new_ranges
+            .first()
+            .map(|&r| top_level(&new, r))
+            .unwrap_or_default();
+        inserts.push((
+            master.1,
+            new_master
+                .into_iter()
+                .map(|i| &new[i])
+                .filter(|l| mine(l))
+                .collect(),
+        ));
+        if series {
+            for &(start, end) in ranges.iter().filter(|&&r| is_override(&old, r)) {
+                dropped.extend(start..=end);
+            }
+            let overrides = new_ranges.iter().skip(1).flat_map(|&(s, e)| &new[s..=e]);
+            inserts.push((master.1 + 1, overrides.collect()));
+        }
+    } else {
+        let end = old
+            .iter()
+            .position(|l| l.eq_ignore_ascii_case("END:VCARD"))
+            .unwrap_or(old.len());
+        let mapped = ["FN", "N", "EMAIL", "TEL", "ORG", "TITLE", "NOTE"];
+        // What pim_data sends: three EMAILs, one TEL per kind, else the first.
+        let mut shown = BTreeMap::new();
+        for (i, line) in old.iter().enumerate().take(end) {
+            let name = prop_name(line);
+            if !mapped.contains(&name.as_str()) {
+                continue;
+            }
+            let head = line.split(':').next().unwrap_or("").to_ascii_uppercase();
+            let kind = match name.as_str() {
+                "TEL" if head.contains("CELL") => "TEL CELL".to_owned(),
+                "TEL" if head.contains("WORK") => "TEL WORK".to_owned(),
+                _ => name.clone(),
+            };
+            let count = shown.entry(kind).or_insert(0);
+            if *count < if name == "EMAIL" { 3 } else { 1 } {
+                *count += 1;
+                dropped.insert(i);
+            }
+        }
+        let lines = new
+            .iter()
+            .filter(|l| mapped.contains(&prop_name(l).as_str()));
+        // At the first replaced line, so the phone's values stay the ones it sees.
+        let at = dropped.first().copied().unwrap_or(end);
+        inserts.push((at, lines.collect()));
+    }
+    let mut out = String::new();
+    for i in 0..=old.len() {
+        for line in inserts
+            .iter()
+            .filter(|(at, _)| *at == i)
+            .flat_map(|(_, l)| l)
+        {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        if let Some(line) = old.get(i).filter(|_| !dropped.contains(&i)) {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+/// Content lines, each with its folded continuation lines (CRLF-joined).
+fn logical_lines(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+        match out.last_mut() {
+            Some(last) if line.starts_with([' ', '\t']) => {
+                last.push_str("\r\n");
+                last.push_str(line);
+            }
+            _ if line.is_empty() => {}
+            _ => out.push(line.to_owned()),
+        }
+    }
+    out
+}
+
+/// Upper-case property name, as `crate::pim::lines` reads it.
+fn prop_name(line: &str) -> String {
+    let head = line.split(':').next().unwrap_or("");
+    head.split(';').next().unwrap_or("").to_ascii_uppercase()
+}
+
+/// `(BEGIN, END)` line indices of each VEVENT.
+fn vevent_ranges(lines: &[String]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            start = Some(i);
+        } else if line.eq_ignore_ascii_case("END:VEVENT")
+            && let Some(begin) = start.take()
+        {
+            out.push((begin, i));
+        }
+    }
+    out
+}
+
+/// Indices of a VEVENT's own properties (not those of a nested VALARM).
+fn top_level(lines: &[String], (start, end): (usize, usize)) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+        match prop_name(line).as_str() {
+            "BEGIN" => depth += 1,
+            "END" => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(i),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Every VEVENT's properties, in file order.
 fn vevents(text: &str) -> Vec<Vec<(String, String, String)>> {
     let mut events = Vec::new();
@@ -2950,12 +3272,13 @@ mod tests {
     #[tokio::test]
     async fn body_read_errors_map_to_413_or_400() {
         use axum::body::Body;
+        const LONG: Duration = Duration::from_secs(5);
         let none = HeaderMap::new();
         assert_eq!(
-            read_body(&none, Body::from("abc"), 3).await.unwrap(),
+            read_body(&none, Body::from("abc"), 3, LONG).await.unwrap(),
             Bytes::from("abc")
         );
-        let too_big = read_body(&none, Body::from("abcd"), 3).await;
+        let too_big = read_body(&none, Body::from("abcd"), 3, LONG).await;
         assert_eq!(too_big.unwrap_err(), StatusCode::PAYLOAD_TOO_LARGE);
         let mut declared = HeaderMap::new();
         declared.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
@@ -2963,16 +3286,56 @@ mod tests {
         let pending =
             Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
         assert_eq!(
-            read_body(&declared, pending, 3).await.unwrap_err(),
+            read_body(&declared, pending, 3, LONG).await.unwrap_err(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
         let broken = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
             std::io::Error::other("aborted"),
         )]));
         assert_eq!(
-            read_body(&none, broken, 3).await.unwrap_err(),
+            read_body(&none, broken, 3, LONG).await.unwrap_err(),
             StatusCode::BAD_REQUEST
         );
+        // A trickled body is cut off at the deadline.
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        assert_eq!(
+            read_body(&none, pending, 3, Duration::from_millis(20))
+                .await
+                .unwrap_err(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn lone_line_ends_are_normalised_for_submission() {
+        assert_eq!(
+            crlf_lines(b"\nSubject: a\nTo: b\r\n\r\nx\ry\r\r\nz\n"),
+            b"\r\nSubject: a\r\nTo: b\r\n\r\nxy\r\nz\r\n"
+        );
+    }
+
+    #[test]
+    fn stale_devices_are_pruned_at_the_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("ann@example.test");
+        let old = DeviceRecord {
+            last_seen: crate::util::unix_now() - STALE_DEVICE_SECS - 10,
+            ..Default::default()
+        };
+        for n in 0..MAX_DEVICES {
+            let dir = user.join(format!("dev{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            if n < 2 {
+                write_json(&dir.join("device.json"), &old).unwrap();
+            }
+        }
+        // dev0 is stale but blocked: it stays.
+        std::fs::write(user.join("dev0/blocked"), b"").unwrap();
+        assert!(device_admitted(&user.join("new")));
+        assert!(user.join("dev0").is_dir(), "blocked device kept");
+        assert!(!user.join("dev1").exists(), "stale device pruned");
+        assert!(user.join("dev2").is_dir(), "no record: kept");
     }
 
     async fn decoded(response: Response) -> Element {
@@ -3109,7 +3472,231 @@ mod tests {
         assert_eq!(collection(&retry).child_text("AirSync:Status"), Some("1"));
         let bad = decoded(session.sync(Some(&sync_request("99", None)))).await;
         assert_eq!(collection(&bad).child_text("AirSync:Status"), Some("3"));
-        assert!(session.changed_folders(&["INBOX".into()]).is_empty());
+        let inbox_only = ["INBOX".to_owned()];
+        let mut tokens = HashMap::new();
+        assert!(session.changed_folders(&inbox_only, &mut tokens).is_empty());
+
+        // Ping skips a folder whose change token stayed equal since its last
+        // check without a change, and lists it again once the token moves.
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for path in ["new", "cur", "dovecot-uidlist"] {
+            std::fs::File::open(inbox.join(path))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(session.changed_folders(&inbox_only, &mut tokens).is_empty());
+        assert!(tokens.contains_key("INBOX"));
+        // The phone's state now differs, but the folder did not change.
+        write_json(
+            &session.collection_path("INBOX"),
+            &CollectionState::default(),
+        )
+        .unwrap();
+        assert!(session.changed_folders(&inbox_only, &mut tokens).is_empty());
+        assert_eq!(
+            session.changed_folders(&inbox_only, &mut HashMap::new()),
+            inbox_only
+        );
+        maildir
+            .deliver(b"Subject: four\r\n\r\nx\r\n", limits)
+            .unwrap();
+        assert_eq!(
+            session.changed_folders(&inbox_only, &mut tokens),
+            inbox_only
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_into_junk_trains_rspamd() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.ends_with(b"cheap pills\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"success\":true}")
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let (learner, worker) = crate::spam_learn::from_lookup(|key| match key {
+            "RSPAMD_HOST" => Some("127.0.0.1".into()),
+            "RSPAMD_CONTROLLER_PORT" => Some(port.clone()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        tokio::spawn(worker.run(stop.clone()));
+
+        let root = tempfile::tempdir().unwrap();
+        let mail_root = root.path().join("mail");
+        crate::maildir::Maildir::create(mail_root.join("example.test/ann/Maildir"))
+            .unwrap()
+            .deliver(
+                b"Subject: offer\r\n\r\ncheap pills\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        let state = Arc::new(
+            ActiveSync::new(
+                mail_root,
+                root.path().join("activesync"),
+                SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+                crate::submit::default_throttle(),
+                stop,
+            )
+            .with_learner(Some(learner)),
+        );
+        let session = Session {
+            state,
+            address: "ann@example.test".into(),
+            device_dir: root.path().join("activesync/ann@example.test/dev1"),
+        };
+        let mut mailbox = session.mailbox().unwrap();
+        mailbox.create_mailbox("Junk").unwrap();
+        let uid = mailbox.snapshot("INBOX").unwrap().unwrap().messages[0].uid;
+        let request = Element::new("Move:MoveItems").with(
+            Element::new("Move:Move")
+                .with(Element::text("Move:SrcMsgId", server_id("INBOX", uid)))
+                .with(Element::text("Move:SrcFldId", "INBOX"))
+                .with(Element::text("Move:DstFldId", "Junk")),
+        );
+        let moved = tokio::task::spawn_blocking(move || session.move_items(Some(&request)))
+            .await
+            .unwrap();
+        let moved = decoded(moved).await;
+        assert_eq!(
+            moved
+                .child("Move:Response")
+                .unwrap()
+                .child_text("Move:Status"),
+            Some("3")
+        );
+        let request = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("learned")
+            .unwrap();
+        assert!(request.starts_with("POST /learnspam "), "{request}");
+    }
+
+    #[test]
+    fn new_devices_beyond_the_cap_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("ann@example.test");
+        for n in 0..MAX_DEVICES {
+            std::fs::create_dir_all(user.join(format!("dev{n}"))).unwrap();
+        }
+        assert!(device_admitted(&user.join("dev0")), "known device");
+        assert!(!device_admitted(&user.join("new")), "over the cap");
+        std::fs::remove_dir(user.join("dev1")).unwrap();
+        assert!(device_admitted(&user.join("new")));
+        assert!(device_admitted(&root.path().join("bob@example.test/first")));
+    }
+
+    #[tokio::test]
+    async fn phone_edits_merge_into_the_stored_item_and_lose_to_newer_server_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let session = Session {
+            state: Arc::new(
+                ActiveSync::new(
+                    root.path().join("mail"),
+                    root.path().join("activesync"),
+                    SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default())
+                        .unwrap(),
+                    crate::submit::default_throttle(),
+                    stop,
+                )
+                .with_dav_root(root.path().join("dav")),
+            ),
+            address: "ann@example.test".into(),
+            device_dir: root.path().join("activesync/ann@example.test/dev1"),
+        };
+        let book = root
+            .path()
+            .join("dav/ann@example.test/addressbooks/default");
+        std::fs::create_dir_all(&book).unwrap();
+        std::fs::write(
+            book.join("bob.vcf"),
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bob\r\nFN:Bob Builder\r\nN:Builder;Bob;;;\r\nTEL;TYPE=CELL:+43 1\r\nTEL;TYPE=CELL:+43 9\r\nADR;TYPE=HOME:;;Main St 1\r\n ;Vienna;;;\r\nBDAY:1980-01-02\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        let request = |key: &str, commands: Option<Element>| {
+            let mut c = Element::new("AirSync:Collection")
+                .with(Element::text("AirSync:SyncKey", key))
+                .with(Element::text("AirSync:CollectionId", CONTACTS_ID));
+            if let Some(commands) = commands {
+                c.push(commands);
+            }
+            c
+        };
+        let change = |mobile: &str| {
+            Element::new("AirSync:Commands").with(
+                Element::new("AirSync:Change")
+                    .with(Element::text("AirSync:ServerId", "@contacts:bob"))
+                    .with(
+                        Element::new("AirSync:ApplicationData")
+                            .with(Element::text("Contacts:FileAs", "Bob Builder"))
+                            .with(Element::text("Contacts:FirstName", "Bob"))
+                            .with(Element::text("Contacts:LastName", "Builder"))
+                            .with(Element::text("Contacts:MobilePhoneNumber", mobile)),
+                    ),
+            )
+        };
+        session.sync_pim(&request("0", None), None);
+        session.sync_pim(&request("1", None), None); // the phone gets bob
+        session.sync_pim(&request("2", Some(change("+43 2"))), None);
+        let card = std::fs::read_to_string(book.join("bob.vcf")).unwrap();
+        assert!(card.contains("TEL;TYPE=CELL:+43 2") && !card.contains("+43 1"));
+        assert!(card.contains("ADR;TYPE=HOME:;;Main St 1\r\n ;Vienna;;;\r\n"));
+        assert!(card.contains("BDAY:1980-01-02") && card.ends_with("END:VCARD\r\n"));
+        // The second mobile number, never shown to the phone, stays behind it.
+        assert!(card.contains("TEL;TYPE=CELL:+43 9"));
+        assert_eq!(
+            pim_data(&card, false).child_text("Contacts:MobilePhoneNumber"),
+            Some("+43 2")
+        );
+
+        // Events keep alarms and attendee answers; only shown fields change.
+        let stored = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e1\r\nSUMMARY:Old\r\nDTSTART:20261120T090000Z\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let fresh = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e1\r\nSUMMARY:New\r\nDTSTART:20261121T090000Z\r\nATTENDEE;ROLE=REQ-PARTICIPANT:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let merged = merge_pim(stored, fresh, true);
+        assert!(merged.contains("ATTENDEE;PARTSTAT=ACCEPTED") && !merged.contains("ROLE="));
+        assert!(merged.contains("BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\n"));
+        assert_eq!(merged.matches("SUMMARY:").count(), 1);
+        assert!(
+            merged.contains("SUMMARY:New\r\nDTSTART:20261121T090000Z\r\nEND:VEVENT"),
+            "{merged}"
+        );
+
+        // A server edit the phone has not seen wins over a phone edit.
+        let server = card.replace("BDAY:1980-01-02", "BDAY:1981-01-02");
+        std::fs::write(book.join("bob.vcf"), &server).unwrap();
+        let reply = session.sync_pim(&request("3", Some(change("+43 3"))), None);
+        assert_eq!(
+            std::fs::read_to_string(book.join("bob.vcf")).unwrap(),
+            server
+        );
+        let status = reply.child("AirSync:Responses").unwrap().children[0]
+            .child_text("AirSync:Status")
+            .map(str::to_owned);
+        assert_eq!(status.as_deref(), Some("7"));
+        assert!(
+            reply
+                .child("AirSync:Commands")
+                .unwrap()
+                .child("AirSync:Change")
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -3408,7 +3995,7 @@ mod tests {
         let mail_root = root.path().join("mail");
         let maildir =
             crate::maildir::Maildir::create(mail_root.join("example.test/ann/Maildir")).unwrap();
-        let invite = "From: Bob <bob@example.org>\r\nTo: ann@example.test\r\nSubject: Planning\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nJoin us\r\n--b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:plan-42@example.org\r\nSUMMARY:Planning\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nORGANIZER;CN=Bob:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b--\r\n";
+        let invite = "From: Bob <bob@example.org>\r\nTo: ann@example.test\r\nSubject: Planning\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nJoin us\r\n--b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:plan-42@example.org\r\nSUMMARY:Planning\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nORGANIZER;CN=Bob:mailto:bob@example.org\r\nATTENDEE:mailto:ann@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b--\r\n";
         maildir
             .deliver(invite.as_bytes(), crate::maildir::MaildirLimits::default())
             .unwrap();
@@ -3484,6 +4071,52 @@ mod tests {
         )
         .unwrap();
         assert!(event.contains("SUMMARY:Planning") && !event.contains("METHOD:"));
+        assert!(event.contains("PARTSTAT=ACCEPTED"), "{event}");
+
+        // A forged REQUEST for the same UID from another organiser can neither
+        // overwrite nor (declined) delete Bob's event.
+        let forged = invite
+            .replace("bob@example.org", "eve@evil.test")
+            .replace("SUMMARY:Planning", "SUMMARY:Forged");
+        maildir
+            .deliver(forged.as_bytes(), crate::maildir::MaildirLimits::default())
+            .unwrap();
+        let eve = mailbox
+            .snapshot("INBOX")
+            .unwrap()
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| m.uid)
+            .max()
+            .unwrap();
+        for answer in ["1", "3"] {
+            let request = Element::new("MeetingResponse:MeetingResponse").with(
+                Element::new("MeetingResponse:Request")
+                    .with(Element::text("MeetingResponse:UserResponse", answer))
+                    .with(Element::text("MeetingResponse:CollectionId", "INBOX"))
+                    .with(Element::text(
+                        "MeetingResponse:RequestId",
+                        format!("INBOX:{eve}"),
+                    )),
+            );
+            let refused = decoded(session.meeting_response(Some(&request))).await;
+            assert_eq!(
+                refused
+                    .child("MeetingResponse:Result")
+                    .unwrap()
+                    .child_text("MeetingResponse:Status"),
+                Some("2")
+            );
+            assert_eq!(
+                std::fs::read_to_string(
+                    root.path()
+                        .join("dav/ann@example.test/calendars/default/plan-42@example.org.ics"),
+                )
+                .unwrap(),
+                event
+            );
+        }
         let declined = decoded(session.meeting_response(Some(&respond("3")))).await;
         assert_eq!(
             declined
@@ -3551,6 +4184,19 @@ mod tests {
         let text = String::from_utf8(message).unwrap();
         assert!(!text.to_ascii_lowercase().contains("hidden"));
         assert!(text.contains("Subject: s\r\n\r\nbody"));
+
+        // Odd spacing, Resent-Bcc and a non-ASCII header must not leak or panic.
+        let (message, recipients) = strip_bcc(
+            "X-N\u{e4}me\u{20ac}: v\r\nTo: b@example.com\r\nBcc : hidden@example.com\r\nResent-Bcc: r@example.com\r\n\r\nbody"
+                .as_bytes(),
+        );
+        assert!(recipients.contains(&"hidden@example.com".to_owned()));
+        let text = String::from_utf8(message).unwrap().to_ascii_lowercase();
+        assert!(
+            !text.contains("hidden") && !text.contains("r@example.com"),
+            "{text}"
+        );
+        assert!(text.contains("to: b@example.com"));
     }
 
     #[test]

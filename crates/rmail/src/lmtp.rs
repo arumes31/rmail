@@ -14,7 +14,7 @@
 //! message-level failures return one failure reply per accepted recipient.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub const DEFAULT_MAX_COMMAND_LINE_BYTES: usize = 510;
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 52_428_800; // 50 MiB, SMTP SIZE
@@ -80,10 +80,63 @@ pub struct Config {
     /// with 452 4.3.1 while that filesystem has less than the reserve plus
     /// one maximum-size message free, so intake never fills the data volume.
     pub storage_reserve: Option<(std::path::PathBuf, u64)>,
+    /// DATA bytes all sessions of this process may buffer at once; a new
+    /// `DATA` (or a message that would cross it) gets 451 4.3.2. At least
+    /// `limits.max_message_bytes`. Unauthenticated SMTP sessions leave one
+    /// maximum-size message of it to authenticated ones, and one client IP
+    /// may hold at most [`PEER_DATA_MESSAGES`] maximum-size messages of it.
+    pub max_inflight_data_bytes: usize,
+    /// SMTP listeners ([`crate::mx::serve`]): concurrent sessions in total
+    /// and per client IP.
+    pub max_connections: usize,
+    pub max_connections_per_ip: usize,
 }
 
 /// Free space kept on the data volume beyond one maximum-size message.
 pub const STORAGE_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Default [`Config::max_inflight_data_bytes`]: five maximum-size messages,
+/// well inside the 2 GiB container limit even with the per-message copies.
+pub const DEFAULT_MAX_INFLIGHT_DATA_BYTES: usize = 5 * DEFAULT_MAX_MESSAGE_BYTES;
+/// Rejected (5xx) recipients plus unknown commands after which an SMTP
+/// session is closed with 421, so one connection cannot harvest addresses.
+const MAX_SESSION_ERRORS: u8 = 10;
+
+/// DATA bytes buffered right now by all sessions of this process.
+static INFLIGHT_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// DATA bytes buffered right now per unauthenticated SMTP client IP.
+static INFLIGHT_PEER_BYTES: std::sync::Mutex<std::collections::BTreeMap<std::net::IpAddr, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Maximum-size messages one unauthenticated client IP may buffer at once,
+/// so a few trickling sessions of one host cannot fill the process budget.
+pub const PEER_DATA_MESSAGES: usize = 2;
+/// From the 354 to the final dot; a trickling client gets 421 after it.
+const DATA_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Bytes per second a declared `SIZE` is granted on top of [`DATA_DEADLINE`].
+const MIN_DATA_RATE: u64 = 64 * 1024;
+
+fn peer_bytes()
+-> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::net::IpAddr, usize>> {
+    INFLIGHT_PEER_BYTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `SMTP_MAX_INFLIGHT_DATA_MB` (50..=16384 MiB, at least one maximum-size
+/// message): [`Config::max_inflight_data_bytes`]; unset keeps the default.
+pub fn inflight_data_budget(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<usize, &'static str> {
+    let Some(value) = lookup("SMTP_MAX_INFLIGHT_DATA_MB") else {
+        return Ok(DEFAULT_MAX_INFLIGHT_DATA_BYTES);
+    };
+    value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|mb| (50..=16_384).contains(mb))
+        .map(|mb| mb * 1024 * 1024)
+        .ok_or("SMTP_MAX_INFLIGHT_DATA_MB must be 50 to 16384")
+}
 
 impl Config {
     pub fn new(hostname: impl Into<String>) -> Self {
@@ -95,6 +148,9 @@ impl Config {
             auth_requires_tls: true,
             hide_authenticated_client: false,
             storage_reserve: None,
+            max_inflight_data_bytes: DEFAULT_MAX_INFLIGHT_DATA_BYTES,
+            max_connections: crate::mx::MAX_CONNECTIONS,
+            max_connections_per_ip: crate::mx::MAX_CONNECTIONS_PER_IP,
         }
     }
 
@@ -244,10 +300,6 @@ impl InMemorySink {
     pub fn delivered(&self) -> &[DeliveredMessage] {
         &self.delivered
     }
-
-    pub fn delivered_count(&self) -> usize {
-        self.delivered.len()
-    }
 }
 
 impl RecipientSink for InMemorySink {
@@ -282,6 +334,8 @@ impl RecipientSink for InMemorySink {
 struct Transaction {
     mail_from: Option<String>,
     recipients: Vec<String>,
+    /// `SIZE=` from MAIL FROM: a large declared message gets more DATA time.
+    declared_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -292,10 +346,37 @@ struct DataState {
     bare_line_ending: bool,
     too_large: bool,
     line_too_long: bool,
+    /// The process-wide DATA budget ran out while buffering.
+    over_budget: bool,
+    /// Bytes of `message` charged to [`INFLIGHT_DATA_BYTES`] (and to `peer`
+    /// in [`INFLIGHT_PEER_BYTES`]); released on drop.
+    charged: usize,
+    /// Process budget this session may fill: [`Session::data_budget`].
+    budget: usize,
+    /// Unauthenticated SMTP client and its cap.
+    peer: Option<(std::net::IpAddr, usize)>,
+    started: std::time::Instant,
+    /// [`DATA_DEADLINE`] plus the declared size at [`MIN_DATA_RATE`].
+    deadline: std::time::Duration,
+}
+
+impl Drop for DataState {
+    fn drop(&mut self) {
+        INFLIGHT_DATA_BYTES.fetch_sub(self.charged, Ordering::Relaxed);
+        if let Some((ip, _)) = self.peer {
+            let mut held = peer_bytes();
+            if let Some(bytes) = held.get_mut(&ip) {
+                *bytes = bytes.saturating_sub(self.charged);
+                if *bytes == 0 {
+                    held.remove(&ip);
+                }
+            }
+        }
+    }
 }
 
 impl DataState {
-    fn new() -> Self {
+    fn new(budget: usize, peer: Option<(std::net::IpAddr, usize)>) -> Self {
         Self {
             message: Vec::new(),
             line: Vec::new(),
@@ -303,10 +384,19 @@ impl DataState {
             bare_line_ending: false,
             too_large: false,
             line_too_long: false,
+            over_budget: false,
+            charged: 0,
+            budget,
+            peer,
+            started: std::time::Instant::now(),
+            deadline: DATA_DEADLINE,
         }
     }
 
     fn append_line(&mut self, line: &[u8], limits: Limits) {
+        if self.over_budget {
+            return;
+        }
         let line = if line.first() == Some(&b'.') {
             &line[1..]
         } else {
@@ -320,6 +410,24 @@ impl DataState {
             self.too_large = true;
             return;
         }
+        let bytes = line.len() + 2;
+        if INFLIGHT_DATA_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes > self.budget {
+            INFLIGHT_DATA_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            self.over_budget = true;
+            return;
+        }
+        if let Some((ip, cap)) = self.peer {
+            let mut held = peer_bytes();
+            let entry = held.entry(ip).or_default();
+            if *entry + bytes > cap {
+                drop(held);
+                INFLIGHT_DATA_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                self.over_budget = true;
+                return;
+            }
+            *entry += bytes;
+        }
+        self.charged += bytes;
         self.message.extend_from_slice(line);
         self.message.extend_from_slice(b"\r\n");
     }
@@ -345,6 +453,8 @@ pub struct Session<S> {
     authenticated: bool,
     auth_step: Option<AuthStep>,
     auth_failures: u8,
+    /// SMTP: rejected (5xx) recipients and unknown commands so far.
+    errors: u8,
     recorder: Option<crate::stats::StatsRecorder>,
 }
 
@@ -365,6 +475,13 @@ where
     pub fn new(config: Config, sink: S) -> Result<Self, ConfigError> {
         config.limits.validate()?;
         validate_hostname(&config.hostname)?;
+        // A smaller budget could never take one maximum-size message.
+        if config.max_inflight_data_bytes < config.limits.max_message_bytes
+            || config.max_connections == 0
+            || config.max_connections_per_ip == 0
+        {
+            return Err(ConfigError::InvalidLimits);
+        }
         Ok(Self {
             config,
             sink,
@@ -382,6 +499,7 @@ where
             authenticated: false,
             auth_step: None,
             auth_failures: 0,
+            errors: 0,
             recorder: None,
         })
     }
@@ -439,6 +557,22 @@ where
     /// line, one data line and one bounded message are retained.
     pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
+        if self
+            .data
+            .as_ref()
+            .is_some_and(|data| data.started.elapsed() > data.deadline)
+        {
+            reply(
+                &mut out,
+                421,
+                "4.4.2",
+                "DATA time limit exceeded, closing connection",
+            );
+            self.closed = true;
+            self.data = None;
+            self.transaction = Transaction::default();
+            return out;
+        }
         for &byte in input {
             // STARTTLS ends cleartext parsing; pipelined bytes are discarded.
             if self.closed || self.starttls_pending {
@@ -480,12 +614,30 @@ where
             b'\r' => self.line_cr = true,
             b'\n' => self.fail_and_close(out, "Bare LF in command line."),
             _ => {
-                if self.line.len() >= self.config.limits.max_command_line_bytes {
+                if self.line.len() >= self.command_line_limit() {
                     self.fail_and_close(out, "Command line too long.");
                     return;
                 }
                 self.line.push(byte);
             }
+        }
+    }
+
+    /// RFC 4954 4: an `AUTH` command and the responses to its challenges may
+    /// be up to 12288 octets (a long password in base64); other commands keep
+    /// the configured limit.
+    fn command_line_limit(&self) -> usize {
+        const AUTH_LINE_BYTES: usize = 12_288;
+        let auth = self.config.smtp
+            && (self.auth_step.is_some()
+                || self
+                    .line
+                    .get(..5)
+                    .is_some_and(|verb| verb.eq_ignore_ascii_case(b"AUTH ")));
+        if auth {
+            AUTH_LINE_BYTES.max(self.config.limits.max_command_line_bytes)
+        } else {
+            self.config.limits.max_command_line_bytes
         }
     }
 
@@ -498,7 +650,7 @@ where
             return self.handle_auth_line(text, out);
         }
         if text.is_empty() {
-            reply(out, 500, "5.5.1", "Command unrecognized");
+            self.unrecognized(out);
             return;
         }
         let (verb, rest) = match text.find(' ') {
@@ -506,7 +658,7 @@ where
             None => (text, ""),
         };
         if !verb.is_ascii() {
-            reply(out, 500, "5.5.1", "Command unrecognized");
+            self.unrecognized(out);
             return;
         }
         match verb.to_ascii_uppercase().as_str() {
@@ -535,7 +687,7 @@ where
             "HELO" | "EHLO" => {
                 reply(out, 500, "5.5.1", "This service requires LHLO");
             }
-            _ => reply(out, 500, "5.5.1", "Command unrecognized"),
+            _ => self.unrecognized(out),
         }
     }
 
@@ -720,6 +872,26 @@ where
         }
     }
 
+    fn unrecognized(&mut self, out: &mut Vec<u8>) {
+        reply(out, 500, "5.5.1", "Command unrecognized");
+        self.session_error(out);
+    }
+
+    /// SMTP: count one session error; at the cap, 421 and close. Temporary
+    /// (4xx) refusals do not count, so greylisting or a full mailbox never
+    /// cuts off a legitimate sender.
+    fn session_error(&mut self, out: &mut Vec<u8>) {
+        if !self.config.smtp || self.closed {
+            return;
+        }
+        self.errors = self.errors.saturating_add(1);
+        if self.errors >= MAX_SESSION_ERRORS {
+            reply(out, 421, "4.7.0", "Too many errors, closing connection");
+            self.closed = true;
+            self.transaction = Transaction::default();
+        }
+    }
+
     fn handle_mail(&mut self, rest: &str, out: &mut Vec<u8>) {
         if !self.saw_lhlo {
             reply(out, 503, "5.5.1", self.greet_first());
@@ -758,6 +930,7 @@ where
             return reply(out, failure.code, &failure.status, &failure.text);
         }
         self.transaction.mail_from = Some(parsed.address);
+        self.transaction.declared_size = parsed.declared_size;
         self.sink.set_sender(self.transaction.mail_from.as_deref());
         self.transaction.recipients.clear();
         reply(out, 250, "2.1.0", "Ok");
@@ -791,7 +964,10 @@ where
             }
             RcptResult::Rejected(failure) => {
                 self.count(crate::stats::Counter::SmtpRejected);
-                write_failure(out, &failure, &parsed.address)
+                write_failure(out, &failure, &parsed.address);
+                if (500..600).contains(&failure.code) {
+                    self.session_error(out);
+                }
             }
         }
     }
@@ -809,13 +985,45 @@ where
             reply(out, 503, "5.5.1", "No valid recipients");
             return;
         }
+        let budget = self.data_budget();
+        let peer = self.data_peer();
+        if INFLIGHT_DATA_BYTES.load(Ordering::Relaxed) >= budget
+            || peer.is_some_and(|(ip, cap)| peer_bytes().get(&ip).is_some_and(|held| *held >= cap))
+        {
+            self.transaction = Transaction::default();
+            return reply(out, 451, "4.3.2", "System busy, try again later");
+        }
         if let Some(failure) = self.sink.check_data(&self.transaction.recipients) {
             self.transaction = Transaction::default();
             self.count(crate::stats::Counter::SmtpRejected);
             return reply(out, failure.code, &failure.status, &failure.text);
         }
-        self.data = Some(DataState::new());
+        let mut data = DataState::new(budget, peer);
+        // A slow but honest uplink still gets a declared large message in.
+        data.deadline += std::time::Duration::from_secs(
+            self.transaction.declared_size.unwrap_or(0) / MIN_DATA_RATE,
+        );
+        self.data = Some(data);
         out.extend_from_slice(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n");
+    }
+
+    /// Authenticated SMTP and LMTP may fill the whole process budget;
+    /// unauthenticated SMTP leaves one maximum-size message of it free.
+    fn data_budget(&self) -> usize {
+        let budget = self.config.max_inflight_data_bytes;
+        if self.authenticated || !self.config.smtp {
+            return budget;
+        }
+        budget
+            .saturating_sub(self.config.limits.max_message_bytes)
+            .max(self.config.limits.max_message_bytes)
+    }
+
+    fn data_peer(&self) -> Option<(std::net::IpAddr, usize)> {
+        let cap = PEER_DATA_MESSAGES.saturating_mul(self.config.limits.max_message_bytes);
+        self.peer
+            .filter(|_| self.config.smtp && !self.authenticated)
+            .map(|ip| (ip, cap))
     }
 
     fn handle_rset(&mut self, out: &mut Vec<u8>) {
@@ -910,6 +1118,12 @@ where
             }
             return;
         }
+        if data.over_budget {
+            for recipient in &recipients {
+                write_message_failure(out, recipient, "451 4.3.2", "System busy, try again later");
+            }
+            return;
+        }
         for recipient in &recipients {
             match self.sink.deliver(recipient, &data.message) {
                 DeliveryResult::Delivered => {
@@ -968,6 +1182,9 @@ where
         }
         if data.line_too_long {
             return reply(out, 550, "5.5.2", "Message line too long");
+        }
+        if data.over_budget {
+            return reply(out, 451, "4.3.2", "System busy, try again later");
         }
         // Checked again: sessions that passed MAIL together may have used it up.
         // shortcut: concurrent publishes can still race past this by a few
@@ -1219,4 +1436,241 @@ fn write_message_failure(out: &mut Vec<u8>, recipient: &str, code_status: &str, 
         )
         .as_bytes(),
     );
+}
+
+#[cfg(test)]
+mod auth_line_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// Accepts one login with any password of the right length.
+    struct LongPassword(usize);
+
+    impl RecipientSink for LongPassword {
+        fn rcpt(&mut self, _: &str) -> RcptResult {
+            RcptResult::Accepted
+        }
+        fn deliver(&mut self, _: &str, _: &[u8]) -> DeliveryResult {
+            DeliveryResult::Delivered
+        }
+        fn auth_offered(&self) -> bool {
+            true
+        }
+        fn authenticate(&mut self, login: &str, password: &[u8]) -> AuthResult {
+            if login == "ann@example.test" && password.len() == self.0 {
+                AuthResult::Accepted
+            } else {
+                AuthResult::Rejected
+            }
+        }
+    }
+
+    #[test]
+    fn auth_lines_carry_a_1024_byte_password_but_other_commands_stay_bounded() {
+        let config = Config {
+            auth_requires_tls: false,
+            ..Config::smtp("mx.test", false)
+        };
+        let password = "p".repeat(1024);
+        let plain = base64::engine::general_purpose::STANDARD
+            .encode(format!("\0ann@example.test\0{password}"));
+        let mut session = Session::new(config.clone(), LongPassword(1024)).unwrap();
+        session.feed(b"EHLO c.example\r\n");
+        let reply = session.feed(format!("AUTH PLAIN {plain}\r\n").as_bytes());
+        assert_eq!(
+            String::from_utf8(reply).unwrap(),
+            "235 2.7.0 Authentication successful\r\n"
+        );
+
+        // Same via the 334 continuation line.
+        let mut session = Session::new(config.clone(), LongPassword(1024)).unwrap();
+        session.feed(b"EHLO c.example\r\nAUTH PLAIN\r\n");
+        let reply = session.feed(format!("{plain}\r\n").as_bytes());
+        assert!(String::from_utf8(reply).unwrap().starts_with("235 "));
+
+        let mut session = Session::new(config, LongPassword(1024)).unwrap();
+        session.feed(b"EHLO c.example\r\n");
+        let reply = session.feed(format!("NOOP {}\r\n", "x".repeat(600)).as_bytes());
+        assert!(
+            String::from_utf8(reply)
+                .unwrap()
+                .starts_with("500 5.5.2 Command line too long")
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_limit_tests {
+    use super::*;
+
+    fn text(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn open(config: &Config) -> Session<InMemorySink> {
+        let mut session = Session::new(config.clone(), InMemorySink::new(["a@x.test"])).unwrap();
+        let greeting: &[u8] = if config.smtp {
+            b"EHLO c.example\r\n"
+        } else {
+            b"LHLO c.example\r\n"
+        };
+        session.feed(greeting);
+        session.feed(b"MAIL FROM:<s@y.test>\r\nRCPT TO:<a@x.test>\r\n");
+        session
+    }
+
+    #[test]
+    fn ten_rejected_recipients_or_unknown_commands_close_with_421() {
+        let mut session = open(&Config::smtp("mx.test", false));
+        for n in 1..=8 {
+            let reply = text(session.feed(format!("RCPT TO:<n{n}@x.test>\r\n").as_bytes()));
+            assert!(reply.starts_with("550 "), "{reply}");
+        }
+        assert!(text(session.feed(b"BOGUS\r\n")).starts_with("500 "));
+        assert!(!session.is_closed());
+        let reply = text(session.feed(b"RCPT TO:<n9@x.test>\r\n"));
+        assert!(
+            reply.ends_with("421 4.7.0 Too many errors, closing connection\r\n"),
+            "{reply}"
+        );
+        assert!(session.is_closed());
+
+        // LMTP (local, trusted) keeps no cap.
+        let mut session = open(&Config::new("mx.test"));
+        for n in 0..20 {
+            session.feed(format!("RCPT TO:<n{n}@x.test>\r\n").as_bytes());
+        }
+        assert!(!session.is_closed());
+    }
+
+    /// The DATA budget tests share the process-wide counters.
+    static BUDGET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn one_peer_at_its_cap_stops_neither_other_peers_nor_authenticated_sessions() {
+        let _serial = BUDGET
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peer = |config: &Config, ip: [u8; 4], authenticated: bool| {
+            let mut session = open(config);
+            session.peer = Some(std::net::IpAddr::from(ip));
+            session.authenticated = authenticated;
+            assert!(text(session.feed(b"DATA\r\n")).starts_with("354 "));
+            session
+        };
+        let line = format!("{}\r\n", "x".repeat(8_998));
+        // Cap per IP: two 10,000-byte messages.
+        let roomy = Config {
+            limits: Limits {
+                max_message_bytes: 10_000,
+                max_line_bytes: 9_000,
+                ..Limits::default()
+            },
+            ..Config::smtp("mx.test", false)
+        };
+        let mut first = peer(&roomy, [192, 0, 2, 1], false);
+        let mut second = peer(&roomy, [192, 0, 2, 1], false);
+        first.feed(line.as_bytes());
+        second.feed(line.as_bytes());
+        let mut third = peer(&roomy, [192, 0, 2, 1], false);
+        third.feed(line.as_bytes());
+        assert_eq!(
+            text(third.feed(b".\r\n")),
+            "451 4.3.2 System busy, try again later\r\n"
+        );
+        let mut other = peer(&roomy, [192, 0, 2, 2], false);
+        other.feed(line.as_bytes());
+        assert!(text(other.feed(b".\r\n")).starts_with("250 "));
+        let mut submitter = peer(&roomy, [192, 0, 2, 1], true);
+        submitter.feed(line.as_bytes());
+        assert!(text(submitter.feed(b".\r\n")).starts_with("250 "));
+        drop((first, second));
+
+        // Unauthenticated sessions leave one message of the budget free.
+        let tight = Config {
+            max_inflight_data_bytes: 20_000,
+            ..roomy
+        };
+        let mut holder = peer(&tight, [192, 0, 2, 3], false);
+        holder.feed(line.as_bytes());
+        let mut stranger = peer(&tight, [192, 0, 2, 4], false);
+        stranger.feed(line.as_bytes());
+        assert!(text(stranger.feed(b".\r\n")).starts_with("451 "));
+        let mut submitter = peer(&tight, [192, 0, 2, 4], true);
+        submitter.feed(line.as_bytes());
+        assert!(text(submitter.feed(b".\r\n")).starts_with("250 "));
+    }
+
+    #[test]
+    fn data_phase_has_a_deadline() {
+        let mut session = open(&Config::smtp("mx.test", false));
+        assert!(text(session.feed(b"DATA\r\n")).starts_with("354 "));
+        session.data.as_mut().unwrap().started = std::time::Instant::now()
+            .checked_sub(DATA_DEADLINE + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(text(session.feed(b"x\r\n")).starts_with("421 4.4.2"));
+        assert!(session.is_closed());
+
+        // A declared 50 MiB message gets its size at 64 KiB/s on top.
+        let mut session = open(&Config::smtp("mx.test", false));
+        session.transaction.declared_size = Some(50 * 1024 * 1024);
+        assert!(text(session.feed(b"DATA\r\n")).starts_with("354 "));
+        let deadline = session.data.as_ref().unwrap().deadline;
+        assert_eq!(
+            deadline,
+            DATA_DEADLINE + std::time::Duration::from_secs(800)
+        );
+        session.data.as_mut().unwrap().started = std::time::Instant::now()
+            .checked_sub(DATA_DEADLINE + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(!text(session.feed(b"x\r\n")).starts_with("421"));
+    }
+
+    #[test]
+    fn inflight_budget_comes_from_the_environment() {
+        let env = |value: &'static str| move |_: &str| Some(value.to_owned());
+        assert_eq!(
+            inflight_data_budget(|_| None),
+            Ok(DEFAULT_MAX_INFLIGHT_DATA_BYTES)
+        );
+        assert_eq!(inflight_data_budget(env("100")), Ok(100 * 1024 * 1024));
+        assert!(inflight_data_budget(env("49")).is_err());
+        assert!(inflight_data_budget(env("lots")).is_err());
+    }
+
+    #[test]
+    fn data_over_the_process_budget_is_deferred() {
+        let _serial = BUDGET
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tight = Config {
+            limits: Limits {
+                max_message_bytes: 100,
+                ..Limits::default()
+            },
+            max_inflight_data_bytes: 100,
+            ..Config::smtp("mx.test", false)
+        };
+        let below_one_message = Config {
+            max_inflight_data_bytes: 99,
+            ..tight.clone()
+        };
+        assert!(Session::new(below_one_message, InMemorySink::new(["a@x.test"])).is_err());
+        // `small` enters DATA before another session buffers 200 bytes.
+        let mut small = open(&tight);
+        assert!(text(small.feed(b"DATA\r\n")).starts_with("354 "));
+        let mut big = open(&Config::smtp("mx.test", false));
+        big.feed(b"DATA\r\n");
+        big.feed(format!("{}\r\n", "x".repeat(198)).as_bytes());
+        // Over budget: a new DATA and a message that would cross it get 451.
+        assert_eq!(
+            text(open(&tight).feed(b"DATA\r\n")),
+            "451 4.3.2 System busy, try again later\r\n"
+        );
+        assert_eq!(
+            text(small.feed(b"hi\r\n.\r\n")),
+            "451 4.3.2 System busy, try again later\r\n"
+        );
+        assert!(text(big.feed(b".\r\n")).starts_with("250 "));
+    }
 }

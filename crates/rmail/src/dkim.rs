@@ -33,6 +33,8 @@ const SIGNED_HEADERS: &[&str] = &[
     "content-type",
     "content-transfer-encoding",
 ];
+/// Listed once more in `h=` than they occur (RFC 6376 8.15).
+const OVERSIGNED_HEADERS: [&str; 4] = ["from", "reply-to", "cc", "subject"];
 const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,11 +107,26 @@ impl DkimKey {
 /// Signs with the key of the message's `From:` domain, when one exists.
 pub struct DkimSigner {
     dir: PathBuf,
+    required: bool,
 }
 
 impl DkimSigner {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            required: false,
+        }
+    }
+
+    /// `DKIM_REQUIRED`: a signing failure defers the message instead of
+    /// sending it unsigned.
+    pub fn with_required(mut self, required: bool) -> Self {
+        self.required = required;
+        self
+    }
+
+    pub fn is_required(&self) -> bool {
+        self.required
     }
 
     /// Returns the message with a `DKIM-Signature` prepended, or `None` when
@@ -204,7 +221,9 @@ pub fn signature_header(
     if !names.contains(&"from") {
         return Err(DkimError::InvalidMessage);
     }
-    names.push("from");
+    // Over-sign: one listing more than present, so a second From (or an
+    // added Reply-To/Cc/Subject when absent) breaks the signature.
+    names.extend(OVERSIGNED_HEADERS);
     let unsigned = format!(
         "DKIM-Signature: v=1; a={}; c=relaxed/relaxed; d={domain}; s={selector};\r\n\tt={now}; h={};\r\n\tbh={body_hash};\r\n\tb=",
         key.algorithm(),
@@ -339,7 +358,7 @@ pub(crate) fn from_count(message: &[u8]) -> usize {
 
 /// Unfolded value of the (first) `From:` header: the one webmail and IMAP
 /// display, so policy checks act on the sender the reader sees.
-fn first_from_value(message: &[u8]) -> Option<String> {
+pub(crate) fn first_from_value(message: &[u8]) -> Option<String> {
     let (headers, _) = split_message(message)?;
     let field = headers
         .iter()
@@ -351,12 +370,19 @@ fn first_from_value(message: &[u8]) -> Option<String> {
 /// or `:` outside quoted strings, comments and angle brackets, or an
 /// unterminated quote, comment or angle bracket. Such a From could show one
 /// address to the reader while another one is checked or signed.
+///
+/// Text after the angle-addr (`<a@ok.example> b@victim.example`) counts too:
+/// it is no part of one mailbox and a reader may show it. Only submission
+/// refuses on this; inbound checks still match the angle-addr.
 pub(crate) fn from_has_multiple_mailboxes(message: &[u8]) -> bool {
-    first_from_value(message).is_some_and(|value| !single_mailbox(&value))
+    first_from_value(message).is_some_and(|value| {
+        !single_mailbox(&value) || addr_spec_parts(&value).is_some_and(|(_, trailing)| trailing)
+    })
 }
 
 fn single_mailbox(value: &str) -> bool {
     let (mut quoted, mut escaped, mut comment, mut angle) = (false, false, 0usize, false);
+    let mut closed = false;
     for c in value.chars() {
         if escaped {
             escaped = false;
@@ -367,7 +393,13 @@ fn single_mailbox(value: &str) -> bool {
             '"' if comment == 0 => quoted = !quoted,
             '(' if !quoted => comment += 1,
             ')' if !quoted && comment > 0 => comment -= 1,
+            // A second angle-addr (`A <a@x> B <b@y>`) is a second mailbox.
+            '<' if !quoted && comment == 0 && closed => return false,
             '<' if !quoted && comment == 0 => angle = true,
+            '>' if !quoted && comment == 0 && angle => {
+                angle = false;
+                closed = true;
+            }
             '>' if !quoted && comment == 0 => angle = false,
             ',' | ':' if !quoted && comment == 0 && !angle => return false,
             _ => {}
@@ -380,7 +412,13 @@ fn single_mailbox(value: &str) -> bool {
 /// comments, or else the whole comment-free value, which must then be one
 /// token. Brackets inside a display name or comment are text, so
 /// `"A <x@y>" <z@w>` and `z@w (A <x@y>)` both yield `z@w`.
-fn addr_spec(value: &str) -> Option<String> {
+pub(crate) fn addr_spec(value: &str) -> Option<String> {
+    addr_spec_parts(value).map(|(address, _)| address)
+}
+
+/// [`addr_spec`] and whether non-comment text follows the angle-addr.
+fn addr_spec_parts(value: &str) -> Option<(String, bool)> {
+    let mut trailing = false;
     let (mut quoted, mut escaped, mut comment) = (false, false, 0usize);
     let (mut bare, mut angle, mut in_angle) = (String::new(), None::<String>, false);
     for c in value.chars() {
@@ -423,15 +461,19 @@ fn addr_spec(value: &str) -> Option<String> {
         if keep {
             match angle.as_mut() {
                 Some(inner) if in_angle => inner.push(c),
+                Some(_) if !c.is_whitespace() => {
+                    trailing = true;
+                    bare.push(c);
+                }
                 _ => bare.push(c),
             }
         }
     }
     if let Some(inner) = angle {
-        return Some(inner);
+        return Some((inner, trailing));
     }
     let bare = bare.trim();
-    (!bare.contains(char::is_whitespace)).then(|| bare.to_owned())
+    (!bare.contains(char::is_whitespace)).then(|| (bare.to_owned(), false))
 }
 
 /// Lower-case address of the (first) `From:` header, if it names exactly one
@@ -449,6 +491,41 @@ pub(crate) fn from_address(message: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_with_text_after_the_angle_addr_or_two_angle_addrs_is_refused() {
+        let from = |value: &str| format!("From: {value}\r\nSubject: s\r\n\r\nb\r\n").into_bytes();
+        assert_eq!(
+            from_address(&from("Alice <alice@ok.example>")).as_deref(),
+            Some("alice@ok.example")
+        );
+        assert_eq!(
+            from_address(&from("<alice@ok.example> (comment)  ")).as_deref(),
+            Some("alice@ok.example")
+        );
+        // Submission refuses text after the angle-addr ...
+        assert!(from_has_multiple_mailboxes(&from(
+            "<alice@ok.example> admin@victim.example"
+        )));
+        assert!(from_has_multiple_mailboxes(&from(
+            "<alice@ok.example> \"x\""
+        )));
+        assert!(!from_has_multiple_mailboxes(&from(
+            "<alice@ok.example> (c)"
+        )));
+        // ... while inbound checks (rules, block lists) still see the
+        // angle-addr, so a block on it cannot be dodged this way.
+        assert_eq!(
+            from_address(&from("<spam@bad.example> x")).as_deref(),
+            Some("spam@bad.example")
+        );
+        assert!(from_has_multiple_mailboxes(&from(
+            "A <a@ok.example> B <b@victim.example>"
+        )));
+        assert!(!from_has_multiple_mailboxes(&from(
+            "\"A <x@y>\" <a@ok.example>"
+        )));
+    }
 
     #[test]
     fn check_all_reports_each_key_directory() {
@@ -576,12 +653,25 @@ mod tests {
             1,
         )
         .unwrap();
-        assert!(header.contains("h=from:to:subject:from;"), "{header}");
+        assert!(
+            header.contains("h=from:to:subject:from:reply-to:cc:subject;"),
+            "{header}"
+        );
         assert!(header.lines().all(|line| line.len() < 998));
         let signed = format!("{header}{message}");
         assert!(verify(signed.as_bytes(), &b64(RFC8463_ED25519_PUB), false));
         // Adding a second From header (an injection) breaks it.
         let injected = signed.replace("To: a@b.example", "To: a@b.example\r\nFrom: evil@x.example");
+        assert!(!verify(
+            injected.as_bytes(),
+            &b64(RFC8463_ED25519_PUB),
+            false
+        ));
+        // So does adding the absent Reply-To.
+        let injected = signed.replace(
+            "To: a@b.example",
+            "To: a@b.example\r\nReply-To: evil@x.example",
+        );
         assert!(!verify(
             injected.as_bytes(),
             &b64(RFC8463_ED25519_PUB),

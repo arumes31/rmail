@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::admin_auth::AdminAuthorizer;
+use crate::admin_scope::valid_domain;
 use crate::dkim::DkimKey;
 
 const MAX_DOMAINS: usize = 4096;
@@ -156,7 +157,8 @@ impl DkimStore {
         if !valid_domain(&domain) {
             return Err(DkimAdminError::InvalidDomain);
         }
-        if !matches!(bits, 1024 | 2048 | 4096) || !valid_selector(selector) {
+        // 1024-bit RSA is too weak to generate (existing keys still sign).
+        if !matches!(bits, 2048 | 4096) || !valid_selector(selector) {
             return Err(DkimAdminError::InvalidRequest);
         }
         // rsa is used only to generate the key; signing stays on ring, so its
@@ -238,25 +240,8 @@ impl DkimStore {
 }
 
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8], secret: bool) -> Result<(), DkimAdminError> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    // A unique temp name per write: concurrent admin actions never share one.
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(if secret { 0o600 } else { 0o644 });
-    }
-    #[cfg(not(unix))]
-    let _ = secret;
-    let mut file = options.open(&tmp).map_err(|_| DkimAdminError::Io)?;
-    file.write_all(bytes).map_err(|_| DkimAdminError::Io)?;
-    file.sync_all().map_err(|_| DkimAdminError::Io)?;
-    std::fs::rename(&tmp, dir.join(name)).map_err(|_| DkimAdminError::Io)
+    let mode = if secret { 0o600 } else { 0o644 };
+    crate::util::write_atomic(&dir.join(name), bytes, mode).map_err(|_| DkimAdminError::Io)
 }
 
 /// SubjectPublicKeyInfo DER for an RSAPublicKey (what DNS `p=` carries).
@@ -287,16 +272,6 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(content);
     out
-}
-
-fn valid_domain(domain: &str) -> bool {
-    !domain.is_empty()
-        && domain.len() <= 253
-        && !domain.starts_with('.')
-        && !domain.contains("..")
-        && domain
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
 fn valid_selector(selector: &str) -> bool {
@@ -425,7 +400,7 @@ fn default_selector() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let days = (now / 86_400) as i64;
-    let (year, month, day) = crate::queue_dsn::civil_from_days(days);
+    let (year, month, day) = crate::util::civil_from_days(days);
     format!("s{year:04}{month:02}{day:02}")
 }
 
@@ -528,10 +503,12 @@ mod tests {
             store.generate("../etc", 2048, "s"),
             Err(DkimAdminError::InvalidDomain)
         );
-        assert_eq!(
-            store.generate("a.test", 512, "s"),
-            Err(DkimAdminError::InvalidRequest)
-        );
+        for bits in [512, 1024, 3072] {
+            assert_eq!(
+                store.generate("a.test", bits, "s"),
+                Err(DkimAdminError::InvalidRequest)
+            );
+        }
         assert_eq!(
             store.generate("a.test", 2048, "bad sel"),
             Err(DkimAdminError::InvalidRequest)

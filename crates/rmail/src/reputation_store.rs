@@ -18,12 +18,6 @@ use std::fmt;
 pub const MAX_ENTRIES_CEILING: usize = 100_000;
 pub const MAX_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 
-/// Seconds since the Unix epoch, the clock these stores are fed with.
-pub fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
 pub const MAX_KEY_BYTES: usize = 320;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,7 +322,7 @@ pub fn load_known_senders(
     known
         .lock()
         .map_err(|_| std::io::Error::other("known senders lock poisoned"))?
-        .restore(&text, unix_now())
+        .restore(&text, crate::util::unix_now())
         .map_err(std::io::Error::other)
 }
 
@@ -356,10 +350,9 @@ pub async fn persist_loop(
 struct GuardEntry {
     window_start: u64,
     hits: u64,
-    notified: bool,
 }
 
-/// Fixed-window hit counters with one notice per key and window.
+/// Fixed-window hit counters.
 #[derive(Debug)]
 pub struct GuardCounters {
     max_entries: usize,
@@ -407,46 +400,13 @@ impl GuardCounters {
         let entry = self.entries.entry(key.to_owned()).or_insert(GuardEntry {
             window_start: now,
             hits: 0,
-            notified: false,
         });
         if now.saturating_sub(entry.window_start) >= self.window_secs {
             entry.window_start = now;
             entry.hits = 0;
-            entry.notified = false;
         }
         entry.hits = entry.hits.saturating_add(1);
         Ok(entry.hits)
-    }
-
-    /// True exactly once per key and window.
-    pub fn notice_once(&mut self, key: &str, now: u64) -> Result<bool, ReputationError> {
-        validate_key(key)?;
-        self.prune(now);
-        if !self.entries.contains_key(key)
-            && self.entries.len() >= self.max_entries
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.window_start)
-                .map(|(key, _)| key.clone())
-        {
-            self.entries.remove(&oldest);
-        }
-        let entry = self.entries.entry(key.to_owned()).or_insert(GuardEntry {
-            window_start: now,
-            hits: 0,
-            notified: false,
-        });
-        if now.saturating_sub(entry.window_start) >= self.window_secs {
-            entry.window_start = now;
-            entry.hits = 0;
-            entry.notified = false;
-        }
-        if entry.notified {
-            return Ok(false);
-        }
-        entry.notified = true;
-        Ok(true)
     }
 
     pub fn prune(&mut self, now: u64) {
@@ -567,14 +527,11 @@ mod tests {
     }
 
     #[test]
-    fn guard_counts_reset_per_window_and_notices_once() {
+    fn guard_counts_reset_per_window() {
         let mut guard = GuardCounters::new(2, 10).unwrap();
         assert_eq!(guard.hit("user", 0).unwrap(), 1);
         assert_eq!(guard.hit("user", 5).unwrap(), 2);
-        assert!(guard.notice_once("user", 5).unwrap());
-        assert!(!guard.notice_once("user", 5).unwrap());
         assert_eq!(guard.hit("user", 10).unwrap(), 1);
-        assert!(guard.notice_once("user", 10).unwrap());
         assert_eq!(guard.hit("b", 11).unwrap(), 1);
         assert_eq!(guard.hit("c", 12).unwrap(), 1);
         assert_eq!(guard.len(), 2);
@@ -618,7 +575,7 @@ mod tests {
     fn known_senders_survive_a_save_and_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("known_senders.state");
-        let now = unix_now();
+        let now = crate::util::unix_now();
         let known = std::sync::Mutex::new(KnownSenders::new(16, 3600).unwrap());
         known.lock().unwrap().add("Bob@Example.org", now).unwrap();
         known.lock().unwrap().add("carol@example.net", now).unwrap();
@@ -641,7 +598,7 @@ mod tests {
     fn a_damaged_known_senders_file_loads_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("known_senders.state");
-        let now = unix_now();
+        let now = crate::util::unix_now();
         std::fs::write(
             &path,
             format!(

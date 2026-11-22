@@ -2127,7 +2127,6 @@ version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
- "libc",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
 ]
@@ -2253,15 +2252,12 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "futures-util",
- "getrandom 0.2.17",
  "http-body-util",
  "hyper-rustls",
  "hyper-util",
  "idna",
- "idna_adapter",
  "instant-acme",
  "jiff",
- "libc",
  "md-5",
  "memchr",
  "rcgen",
@@ -2311,7 +2307,6 @@ dependencies = [
  "libc",
  "p256",
  "pem",
- "rand 0.8.8",
  "rcgen",
  "rmail-config",
  "rustix",

@@ -304,14 +304,25 @@ fn llm_upgrades_and_downgrades_the_gray_band() {
         Verdict::Spam
     );
 
-    let downgrade = llm(false, false, 3);
+    let downgrade = llm(false, false, 0);
     assert_eq!(
-        policy_verdict(&thresholds, &heuristics, 0.90, 0.0, None),
+        policy_verdict(&thresholds, &heuristics, 0.70, 0.0, None),
         Verdict::Spam
     );
     assert_eq!(
-        policy_verdict(&thresholds, &heuristics, 0.90, 0.0, Some(&downgrade)),
+        policy_verdict(&thresholds, &heuristics, 0.70, 0.0, Some(&downgrade)),
         Verdict::Suspect
+    );
+    // "Not spam" with severe risk clears no harder than with none.
+    assert_eq!(
+        policy_verdict(
+            &thresholds,
+            &heuristics,
+            0.90,
+            0.0,
+            Some(&llm(false, false, 3))
+        ),
+        Verdict::Spam
     );
 }
 

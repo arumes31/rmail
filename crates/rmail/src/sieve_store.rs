@@ -77,13 +77,22 @@ impl SieveScripts {
         self.scripts.is_empty()
     }
 
-    /// Load every `*.sieve` file in `root`.
+    /// Load every `*.sieve` file in `root`. A file that is not a valid,
+    /// supported script for one address is skipped with a warning (that
+    /// mailbox then gets plain delivery, as Dovecot does on a compile
+    /// error), so one bad file cannot stop the server. Two files for the
+    /// same address are both skipped: which one applies would be a guess.
+    /// A symlink or too many scripts still fail the whole load.
     pub fn load(root: &Path) -> Result<Self, SieveStoreError> {
         let metadata = fs::symlink_metadata(root).map_err(|_| SieveStoreError::InvalidRoot)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(SieveStoreError::InvalidRoot);
         }
         let mut scripts = BTreeMap::new();
+        let mut duplicates = std::collections::BTreeSet::new();
+        let skip = |name: &str, error: SieveStoreError| {
+            eprintln!("rmail: sieve script {name:?} skipped: {error}");
+        };
         for entry in fs::read_dir(root).map_err(|_| SieveStoreError::Io)? {
             let entry = entry.map_err(|_| SieveStoreError::Io)?;
             let file = entry.file_type().map_err(|_| SieveStoreError::Io)?;
@@ -93,27 +102,45 @@ impl SieveScripts {
             if !file.is_file() {
                 continue;
             }
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| SieveStoreError::InvalidName)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                skip(
+                    &entry.file_name().to_string_lossy(),
+                    SieveStoreError::InvalidName,
+                );
+                continue;
+            };
             let Some(address) = name.strip_suffix(".sieve") else {
                 continue;
             };
-            let address = normalize(address).map_err(|_| SieveStoreError::InvalidName)?;
-            if scripts.contains_key(&address) {
-                return Err(SieveStoreError::Duplicate);
+            let Ok(address) = normalize(address) else {
+                skip(&name, SieveStoreError::InvalidName);
+                continue;
+            };
+            if duplicates.contains(&address) || scripts.remove(&address).is_some() {
+                duplicates.insert(address);
+                skip(&name, SieveStoreError::Duplicate);
+                continue;
             }
             let size = entry.metadata().map_err(|_| SieveStoreError::Io)?.len();
             if size > MAX_SCRIPT_BYTES as u64 {
-                return Err(SieveStoreError::TooMany);
+                skip(&name, SieveStoreError::TooMany);
+                continue;
             }
             let bytes = fs::read(entry.path()).map_err(|_| SieveStoreError::Io)?;
-            let script = sieve::Validator::new(Limits::default())
+            let script = match sieve::Validator::new(Limits::default())
                 .map_err(|_| SieveStoreError::InvalidScript)?
                 .validate(&bytes)
-                .map_err(|_| SieveStoreError::InvalidScript)?;
-            check_supported(&script).map_err(|_| SieveStoreError::Unsupported)?;
+            {
+                Ok(script) => script,
+                Err(_) => {
+                    skip(&name, SieveStoreError::InvalidScript);
+                    continue;
+                }
+            };
+            if check_supported(&script).is_err() {
+                skip(&name, SieveStoreError::Unsupported);
+                continue;
+            }
             scripts.insert(address, script);
             if scripts.len() > MAX_SCRIPTS {
                 return Err(SieveStoreError::TooMany);
@@ -121,6 +148,23 @@ impl SieveScripts {
         }
         Ok(Self { scripts })
     }
+}
+
+/// Subdirectory with each user's ManageSieve state; [`SieveScripts::load`]
+/// skips directories, so delivery never runs these scripts.
+const STATE_DIR: &str = "managesieve";
+/// Upper bound for one user's stored ManageSieve state.
+const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What ManageSieve keeps beyond the active script (which lives in
+/// `<address>.sieve` for delivery): the active script's name and the user's
+/// inactive scripts, so they survive the end of the session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ManageSieveState {
+    #[serde(default)]
+    pub active_name: Option<String>,
+    #[serde(default)]
+    pub inactive: Vec<(String, String)>,
 }
 
 /// The scripts of one directory, shared by delivery, webmail and ManageSieve:
@@ -221,13 +265,59 @@ impl SieveLibrary {
             .validate(text.as_bytes())
             .map_err(|_| SieveStoreError::InvalidScript)?;
         check_supported(&script).map_err(|_| SieveStoreError::Unsupported)?;
-        let temp = path.with_extension("sieve.tmp");
-        fs::write(&temp, text).map_err(|_| SieveStoreError::Io)?;
-        fs::rename(&temp, &path).map_err(|_| {
-            let _ = fs::remove_file(&temp);
-            SieveStoreError::Io
-        })?;
+        crate::util::write_atomic(&path, text.as_bytes(), 0o600)
+            .map_err(|_| SieveStoreError::Io)?;
         self.reload()
+    }
+
+    fn state_file(&self, address: &str) -> Result<std::path::PathBuf, SieveStoreError> {
+        let file = self.file_for(address)?;
+        let name = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or(SieveStoreError::InvalidName)?;
+        Ok(self.root.join(STATE_DIR).join(format!("{name}.json")))
+    }
+
+    /// The ManageSieve state of `address` beyond its active script (empty
+    /// when none was stored).
+    pub fn read_state(&self, address: &str) -> Result<ManageSieveState, SieveStoreError> {
+        let path = self.state_file(address)?;
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_STATE_BYTES => return Err(SieveStoreError::TooMany),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ManageSieveState::default());
+            }
+            Err(_) => return Err(SieveStoreError::Io),
+        }
+        let bytes = fs::read(&path).map_err(|_| SieveStoreError::Io)?;
+        serde_json::from_slice(&bytes).map_err(|_| SieveStoreError::InvalidScript)
+    }
+
+    /// Store (atomically) or, when empty, remove the ManageSieve state of
+    /// `address`. Delivery never reads it.
+    pub fn write_state(
+        &self,
+        address: &str,
+        state: &ManageSieveState,
+    ) -> Result<(), SieveStoreError> {
+        let path = self.state_file(address)?;
+        if state.active_name.is_none() && state.inactive.is_empty() {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(SieveStoreError::Io),
+            };
+        }
+        let bytes = serde_json::to_vec(state).map_err(|_| SieveStoreError::Io)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(SieveStoreError::TooMany);
+        }
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|_| SieveStoreError::Io)?;
+        }
+        crate::util::write_atomic(&path, &bytes, 0o600).map_err(|_| SieveStoreError::Io)
     }
 
     /// Remove the script of `address` (no error when there is none), then reload.
@@ -359,50 +449,30 @@ fileinto \"Archive\";
     }
 
     #[test]
-    fn invalid_unsupported_and_duplicate_scripts_fail_closed() {
+    fn invalid_unsupported_and_duplicate_scripts_are_skipped() {
+        // One bad file must not stop the server: it is skipped, the valid
+        // scripts next to it still load.
         let directory = root();
+        fs::write(directory.path().join("ok@b.sieve"), "keep;\n").unwrap();
         fs::write(directory.path().join("a@b.sieve"), "this is not sieve;\n").unwrap();
-        assert_eq!(
-            SieveScripts::load(directory.path()).err(),
-            Some(SieveStoreError::InvalidScript)
-        );
-
-        let directory = root();
         fs::write(
-            directory.path().join("a@b.sieve"),
+            directory.path().join("v@b.sieve"),
             "require [\"vacation\"];\nvacation :mime \"away\";\n",
         )
         .unwrap();
-        assert_eq!(
-            SieveScripts::load(directory.path()).err(),
-            Some(SieveStoreError::Unsupported)
-        );
-
-        let directory = root();
-        fs::write(directory.path().join("A@b.sieve"), "keep;\n").unwrap();
-        fs::write(directory.path().join("a@b.sieve"), "keep;\n").unwrap();
-        assert_eq!(
-            SieveScripts::load(directory.path()).err(),
-            Some(SieveStoreError::Duplicate)
-        );
-
-        let directory = root();
         fs::write(directory.path().join("no-at.sieve"), "keep;\n").unwrap();
-        assert_eq!(
-            SieveScripts::load(directory.path()).err(),
-            Some(SieveStoreError::InvalidName)
-        );
-
-        let directory = root();
         fs::write(
-            directory.path().join("a@b.sieve"),
+            directory.path().join("big@b.sieve"),
             vec![b'x'; MAX_SCRIPT_BYTES + 1],
         )
         .unwrap();
-        assert_eq!(
-            SieveScripts::load(directory.path()).err(),
-            Some(SieveStoreError::TooMany)
-        );
+        // Two files for one address: neither is used.
+        fs::write(directory.path().join("D@b.sieve"), "discard;\n").unwrap();
+        fs::write(directory.path().join("d@b.sieve"), "keep;\n").unwrap();
+        let scripts = SieveScripts::load(directory.path()).unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts.get("ok@b").is_some());
+        assert!(scripts.get("d@b").is_none());
 
         assert_eq!(
             SieveScripts::load(&PathBuf::from("relative")).err(),

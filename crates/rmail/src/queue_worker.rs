@@ -9,9 +9,10 @@
 //! saved, so a crash in between can redeliver. Duplicate suppression belongs to
 //! the downstream delivery layer.
 
+use futures_util::StreamExt as _;
 use std::future::Future;
 
-use crate::queue_dsn::{DsnError, DsnPolicy, enqueue_dsns};
+use crate::queue_dsn::{DsnError, DsnPolicy, DsnSummary, enqueue_delay_dsns, enqueue_dsns};
 use crate::queue_spool::{
     QueueError, QueueJob, QueuePolicy, QueueSpool, QueueState, RecipientOutcome,
 };
@@ -152,10 +153,16 @@ where
             } else if state == QueueState::Failed
                 && let Some(dsn) = dsn
             {
-                let generated = enqueue_dsns(spool, &job, now, policy, dsn)?;
-                summary.dsns_enqueued += generated.enqueued;
-                summary.dsn_duplicates += generated.duplicates;
-                spool.remove(&job.id)?;
+                // One job whose DSN cannot be built must not stop the cycle
+                // for every other job; it stays and is retried next cycle.
+                match publish_dsns(spool, &job, now, policy, dsn, false).await {
+                    Ok(generated) => {
+                        summary.dsns_enqueued += generated.enqueued;
+                        summary.dsn_duplicates += generated.duplicates;
+                        spool.remove(&job.id)?;
+                    }
+                    Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
+                }
             } else if state == QueueState::Failed && failed_retention_over(&job, now) {
                 spool.remove(&job.id)?;
             }
@@ -163,57 +170,74 @@ where
         }
         due.push(job);
     }
-    // A few deliveries at once, so one slow or blackholed domain does not hold
-    // up every other job in the cycle.
-    let mut due = due.into_iter().peekable();
-    while due.peek().is_some() {
-        let batch: Vec<QueueJob> = due.by_ref().take(DELIVERY_CONCURRENCY).collect();
-        let results = futures_util::future::join_all(batch.iter().map(|job| {
-            let attempt = (received_hops(&job.payload) <= MAX_RECEIVED_HOPS).then(|| deliver(job));
-            async move {
-                match attempt {
-                    Some(attempt) => attempt.await,
-                    None => Ok(loop_results(job)),
-                }
-            }
-        }))
-        .await;
-        for (mut job, result) in batch.into_iter().zip(results) {
-            summary.attempted += 1;
-            match result {
-                Ok(results) => {
-                    apply_results(&mut job, &results)?;
-                    if job.all_delivered() {
-                        // Terminal jobs leave the spool: the listing is bounded, so
-                        // retained jobs would eventually starve new ones.
-                        if save_unless_deleted(spool, &job)? {
-                            spool.remove(&job.id)?;
-                        }
-                        summary.delivered += 1;
-                        continue;
+    // A few deliveries at once, each result saved as soon as it is in: a slow
+    // or blackholed domain holds one slot, not the rest of the cycle.
+    let mut finished = futures_util::stream::iter(due.into_iter().map(|job| {
+        let attempt = (received_hops(&job.payload) <= MAX_RECEIVED_HOPS).then(|| deliver(&job));
+        async move {
+            let result = match attempt {
+                Some(attempt) => attempt.await,
+                None => Ok(loop_results(&job)),
+            };
+            (job, result)
+        }
+    }))
+    .buffer_unordered(DELIVERY_CONCURRENCY);
+    while let Some((mut job, result)) = finished.next().await {
+        summary.attempted += 1;
+        match result {
+            Ok(results) => {
+                apply_results(&mut job, &results)?;
+                if job.all_delivered() {
+                    // Terminal jobs leave the spool: the listing is bounded, so
+                    // retained jobs would eventually starve new ones.
+                    if save_unless_deleted(spool, &job)? {
+                        spool.remove(&job.id)?;
                     }
-                }
-                Err(()) => {
-                    // Temporary failure: keep recorded outcomes and reschedule.
+                    summary.delivered += 1;
+                    continue;
                 }
             }
-            let scheduled = job.schedule_next(now, policy)?;
-            if !save_unless_deleted(spool, &job)? {
-                summary.skipped += 1;
-                continue;
+            Err(()) => {
+                // Temporary failure: keep recorded outcomes and reschedule.
             }
-            if job.all_delivered() {
-                spool.remove(&job.id)?;
-                summary.delivered += 1;
-            } else if scheduled {
-                summary.deferred += 1;
-            } else {
-                summary.failed += 1;
-                if let Some(dsn) = dsn {
-                    let generated = enqueue_dsns(spool, &job, now, policy, dsn)?;
+        }
+        let scheduled = job.schedule_next(now, policy)?;
+        // One "delayed" warning per job once it has waited DELAY_DSN_SECS;
+        // the flag is saved with the job, so a delivered warning is not resent.
+        if scheduled
+            && !job.delay_warned
+            && now >= job.created_at.saturating_add(DELAY_DSN_SECS)
+            && let Some(dsn) = dsn
+        {
+            match publish_dsns(spool, &job, now, policy, dsn, true).await {
+                Ok(generated) => {
+                    job.delay_warned = true;
                     summary.dsns_enqueued += generated.enqueued;
                     summary.dsn_duplicates += generated.duplicates;
-                    spool.remove(&job.id)?;
+                }
+                Err(error) => eprintln!("rmail: delay DSN for job {} failed: {error}", job.id),
+            }
+        }
+        if !save_unless_deleted(spool, &job)? {
+            summary.skipped += 1;
+            continue;
+        }
+        if job.all_delivered() {
+            spool.remove(&job.id)?;
+            summary.delivered += 1;
+        } else if scheduled {
+            summary.deferred += 1;
+        } else {
+            summary.failed += 1;
+            if let Some(dsn) = dsn {
+                match publish_dsns(spool, &job, now, policy, dsn, false).await {
+                    Ok(generated) => {
+                        summary.dsns_enqueued += generated.enqueued;
+                        summary.dsn_duplicates += generated.duplicates;
+                        spool.remove(&job.id)?;
+                    }
+                    Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
                 }
             }
         }
@@ -223,6 +247,31 @@ where
 
 /// Deliveries run concurrently within one cycle.
 const DELIVERY_CONCURRENCY: usize = 4;
+
+/// A job still deferred this long after it was queued gets one "delayed" DSN.
+pub const DELAY_DSN_SECS: u64 = 4 * 60 * 60;
+
+/// Build and publish DSNs off the async workers: the policy's hosted-domain
+/// check may be a blocking directory lookup.
+async fn publish_dsns(
+    spool: &QueueSpool,
+    job: &QueueJob,
+    now: u64,
+    policy: QueuePolicy,
+    dsn: &DsnPolicy,
+    delayed: bool,
+) -> Result<DsnSummary, DsnError> {
+    let (spool, job, dsn) = (spool.clone(), job.clone(), dsn.clone());
+    tokio::task::spawn_blocking(move || {
+        if delayed {
+            enqueue_delay_dsns(&spool, &job, now, policy, &dsn)
+        } else {
+            enqueue_dsns(&spool, &job, now, policy, &dsn)
+        }
+    })
+    .await
+    .unwrap_or(Err(DsnError::Queue(QueueError::Io)))
+}
 
 /// Save a job unless an admin deleted it while it was being delivered: that
 /// save is refused on purpose and must not abort the rest of the cycle.
@@ -369,6 +418,52 @@ mod tests {
     fn delivered_to_lines_count_as_hops() {
         let message = b"Delivered-To: a@x.test\r\nReceived: from x\r\nDELIVERED-TO: b@x.test\r\n\r\nDelivered-To: body\r\n";
         assert_eq!(received_hops(message), 3);
+    }
+
+    #[tokio::test]
+    async fn long_deferred_jobs_get_one_delay_dsn() {
+        let (_root, spool) = make_spool();
+        let policy = QueuePolicy::default();
+        let queued = QueueJob::new(
+            "slow",
+            "sender@example.org",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            b"Subject: s\r\n\r\nbody\r\n".to_vec(),
+            0,
+            policy,
+        )
+        .unwrap();
+        spool.publish(&queued).unwrap();
+        let dsn = DsnPolicy::new("mail.example.test", "postmaster@example.org");
+        let defer = |_: &QueueJob| async {
+            Ok(vec![RecipientResult {
+                index: 0,
+                outcome: RecipientOutcome::Deferred,
+                status: Some("4.4.1 connect failed".to_owned()),
+            }])
+        };
+        // Before the threshold: no warning.
+        let early = run_cycle(&spool, policy, limits(), 60, Some(&dsn), defer)
+            .await
+            .unwrap();
+        assert_eq!(early.dsns_enqueued, 0);
+        for now in [DELAY_DSN_SECS, DELAY_DSN_SECS * 2] {
+            let mut job = spool.load("slow").unwrap();
+            job.next_attempt_at = now;
+            spool.save(&job).unwrap();
+            run_cycle(&spool, policy, limits(), now, Some(&dsn), defer)
+                .await
+                .unwrap();
+        }
+        assert!(spool.load("slow").unwrap().delay_warned);
+        let warnings: Vec<_> = spool
+            .list(10)
+            .unwrap()
+            .jobs
+            .into_iter()
+            .filter(|(_, job)| job.id.starts_with("delay-"))
+            .collect();
+        assert_eq!(warnings.len(), 1);
     }
 
     #[tokio::test]

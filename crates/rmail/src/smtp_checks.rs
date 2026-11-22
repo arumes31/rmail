@@ -1,4 +1,4 @@
-//! Pure SMTP connection checks: early talker, HELO validation and FCrDNS.
+//! Pure SMTP connection checks: HELO validation and FCrDNS.
 //!
 //! These are policy decisions with no I/O of their own. DNS is supplied through
 //! [`DnsResolver`], so tests and future listeners can use a deterministic
@@ -6,7 +6,6 @@
 //! an SMTP reply.
 
 use std::net::IpAddr;
-use std::time::Duration;
 
 /// Longest accepted HELO argument, matching the SMTP command budget.
 pub const MAX_HELO_BYTES: usize = 255;
@@ -70,45 +69,6 @@ pub fn valid_hostname(value: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EarlyTalkerPolicy {
-    /// Bytes a client may send before the server banner; 0 rejects any.
-    pub grace_bytes: usize,
-    /// Time a client may talk before the banner; zero disables the timing rule.
-    pub grace: Duration,
-}
-
-impl Default for EarlyTalkerPolicy {
-    fn default() -> Self {
-        Self {
-            grace_bytes: 0,
-            grace: Duration::ZERO,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EarlyTalkerVerdict {
-    Clean,
-    BytesBeforeBanner,
-    BeforeGrace,
-}
-
-/// Evaluate bytes (and optionally elapsed time) observed before the banner.
-pub fn assess_early_talker(
-    policy: EarlyTalkerPolicy,
-    bytes_before_banner: usize,
-    elapsed_before_banner: Duration,
-) -> EarlyTalkerVerdict {
-    if bytes_before_banner > policy.grace_bytes {
-        return EarlyTalkerVerdict::BytesBeforeBanner;
-    }
-    if !policy.grace.is_zero() && elapsed_before_banner < policy.grace {
-        return EarlyTalkerVerdict::BeforeGrace;
-    }
-    EarlyTalkerVerdict::Clean
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,35 +225,6 @@ mod tests {
         }
         assert_eq!(assess_helo("[999.0.0.1]", peer), HeloVerdict::NotHostname);
         assert_eq!(assess_helo(&"a".repeat(64), peer), HeloVerdict::NotHostname);
-    }
-
-    #[test]
-    fn early_talker_thresholds_are_explicit() {
-        let strict = EarlyTalkerPolicy::default();
-        assert_eq!(
-            assess_early_talker(strict, 0, Duration::ZERO),
-            EarlyTalkerVerdict::Clean
-        );
-        assert_eq!(
-            assess_early_talker(strict, 1, Duration::from_millis(1)),
-            EarlyTalkerVerdict::BytesBeforeBanner
-        );
-        let timed = EarlyTalkerPolicy {
-            grace_bytes: 4,
-            grace: Duration::from_millis(200),
-        };
-        assert_eq!(
-            assess_early_talker(timed, 4, Duration::from_millis(100)),
-            EarlyTalkerVerdict::BeforeGrace
-        );
-        assert_eq!(
-            assess_early_talker(timed, 4, Duration::from_millis(200)),
-            EarlyTalkerVerdict::Clean
-        );
-        assert_eq!(
-            assess_early_talker(timed, 5, Duration::from_millis(200)),
-            EarlyTalkerVerdict::BytesBeforeBanner
-        );
     }
 
     struct FakeResolver {

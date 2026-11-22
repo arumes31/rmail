@@ -484,14 +484,23 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 const CLASSIFIER_BODY_CHARS: usize = 2_000;
 /// Hard cap for the compact classifier state.
 const CLASSIFIER_STATE_BYTES: usize = 4_096;
+/// Subject and From characters in the compact classifier state, so a padded
+/// header cannot push the body out of the byte cap.
+const CLASSIFIER_HEADER_CHARS: usize = 256;
 
 fn classifier_text(parts: &SnapshotParts) -> String {
     let mut text = String::new();
     text.push_str("Subject: ");
-    text.push_str(&single_line(parts.subject.as_deref().unwrap_or("")));
+    text.push_str(&truncate_chars(
+        &single_line(&visible(parts.subject.as_deref().unwrap_or(""))),
+        CLASSIFIER_HEADER_CHARS,
+    ));
     text.push('\n');
     text.push_str("From: ");
-    text.push_str(&single_line(&parts.from.join("; ")));
+    text.push_str(&truncate_chars(
+        &single_line(&visible(&parts.from.join("; "))),
+        CLASSIFIER_HEADER_CHARS,
+    ));
     text.push('\n');
     if parts.auth_results_trusted && !parts.auth_results.is_empty() {
         text.push_str("Authentication-Results: ");
@@ -500,13 +509,43 @@ fn classifier_text(parts: &SnapshotParts) -> String {
     }
     text.push('\n');
     if let Some(body) = parts.body_text.as_deref() {
-        text.push_str(&truncate_chars(body, CLASSIFIER_BODY_CHARS));
+        text.push_str(&truncate_chars(&visible(body), CLASSIFIER_BODY_CHARS));
     }
     if text.len() > CLASSIFIER_STATE_BYTES {
         truncate_bytes(&text, CLASSIFIER_STATE_BYTES)
     } else {
         text
     }
+}
+
+/// Drop invisible format characters (zero-width spaces and joiners, bidi
+/// marks, soft hyphens, BOM) and collapse whitespace runs, so padding cannot
+/// fill the classifier window with nothing a reader sees.
+fn visible(value: &str) -> String {
+    let mut out = String::with_capacity(value.len().min(64 * 1024));
+    let mut pending: Option<char> = None;
+    for character in value.chars() {
+        if matches!(
+            character,
+            '\u{00AD}' | '\u{034F}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        if character.is_whitespace() {
+            if character == '\n' || pending.is_none() {
+                pending = Some(if character == '\n' { '\n' } else { ' ' });
+            }
+            continue;
+        }
+        if let Some(space) = pending.take()
+            && !out.is_empty()
+        {
+            out.push(space);
+        }
+        out.push(character);
+    }
+    out
 }
 
 /// Header-like fields are one line in the classifier state; body newlines stay.

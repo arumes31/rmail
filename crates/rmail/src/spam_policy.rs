@@ -108,14 +108,20 @@ pub const DOMAIN_OVERRIDES_KEY: &str = "spam-domain-overrides";
 
 /// The strictest of two tier sets (each score the lower one).
 fn strictest(a: SpamThresholds, b: SpamThresholds) -> SpamThresholds {
+    let reject_score = a.reject_score.min(b.reject_score);
+    let junk_score = a.junk_score.min(b.junk_score);
     SpamThresholds {
         tag_score: a.tag_score.min(b.tag_score),
-        junk_score: a.junk_score.min(b.junk_score),
+        junk_score,
+        // One domain's quarantine tier may sit above the other's reject tier;
+        // keep it inside the combined range instead of making the whole set
+        // invalid (which would fall back to the laxer base tiers).
         quarantine_score: match (a.quarantine_score, b.quarantine_score) {
             (Some(x), Some(y)) => Some(x.min(y)),
             (x, y) => x.or(y),
-        },
-        reject_score: a.reject_score.min(b.reject_score),
+        }
+        .map(|q| q.max(junk_score).min(reject_score)),
+        reject_score,
     }
 }
 
@@ -158,12 +164,22 @@ impl SpamSettings {
             return map.clone();
         }
         let loaded: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
+            match sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
                 .bind(DOMAIN_OVERRIDES_KEY)
                 .fetch_optional(&self.pool)
                 .await
-                .ok()
-                .flatten();
+            {
+                Ok(loaded) => loaded,
+                // Database unreachable: keep the last known overrides (like
+                // the base tiers) instead of caching none for a while.
+                Err(_) => {
+                    return self
+                        .overrides
+                        .lock()
+                        .map(|cache| cache.1.clone())
+                        .unwrap_or_default();
+                }
+            };
         let map: std::collections::HashMap<String, SpamThresholds> = loaded
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
@@ -319,6 +335,24 @@ mod tests {
         assert_eq!(mixed.tag_score, base.tag_score.min(lax.tag_score));
         assert!(mixed.is_valid());
         assert_eq!(tiers_for(base, &overrides, &[]), base);
+    }
+
+    #[test]
+    fn a_quarantine_tier_above_the_other_domains_reject_stays_strict() {
+        let base = SpamThresholds::default(); // reject 15
+        let strict = SpamThresholds {
+            tag_score: 2.0,
+            junk_score: 3.0,
+            quarantine_score: Some(20.0),
+            reject_score: 25.0,
+        };
+        let overrides = std::collections::HashMap::from([("strict.example".to_owned(), strict)]);
+        let mixed = tiers_for(base, &overrides, &["a@strict.example", "b@other.example"]);
+        // Not the laxer base set: the strict tag/junk scores survive.
+        assert_eq!(mixed.tag_score, 2.0);
+        assert_eq!(mixed.junk_score, 3.0);
+        assert_eq!(mixed.quarantine_score, Some(15.0));
+        assert_eq!(mixed.reject_score, 15.0);
     }
 
     #[test]

@@ -1156,8 +1156,17 @@ pub fn read_accounts(users_db: &Path) -> Result<LegacyAccounts, String> {
                 .or_else(|| password.strip_prefix("{CRYPT}"))
                 .unwrap_or(&password)
                 .to_owned();
+            let address = r.get::<_, String>(0)?.to_ascii_lowercase();
+            // Only SHA512-crypt is verifiable here; say which accounts arrive
+            // without a usable password instead of importing them silently.
+            if !hash.is_empty() && !hash.starts_with("$6$") {
+                eprintln!(
+                    "rmail-import: {address}: password hash scheme is not SHA512-CRYPT; \
+                     imported without a password (set a new one)"
+                );
+            }
             Ok(LegacyUser {
-                address: r.get::<_, String>(0)?.to_ascii_lowercase(),
+                address,
                 name: r
                     .get::<_, Option<String>>(1)?
                     .filter(|n| !n.trim().is_empty()),

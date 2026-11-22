@@ -387,6 +387,13 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
         }
         at = start + delimiter.len();
     }
+    // A last part without a closing delimiter still counts (clients show it).
+    if starts.len() <= MAX_PARTS
+        && let Some(&last) = starts.last()
+        && !body[last + delimiter.len()..].starts_with(b"--")
+    {
+        starts.push(body.len());
+    }
     let mut parts = Vec::new();
     for pair in starts.windows(2) {
         let part = &body[pair[0] + delimiter.len()..pair[1]];
@@ -411,14 +418,26 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
 pub fn decode(body: &[u8], encoding: &str) -> Vec<u8> {
     match encoding.trim().to_ascii_lowercase().as_str() {
         "base64" => {
-            let compact: Vec<u8> = body
+            // Lenient like mail clients: skip bytes outside the alphabet,
+            // ignore padding, drop a dangling sextet. A strict decoder turns
+            // one stray byte or missing `=` into an empty body, which filters
+            // would then judge instead of the text the reader sees.
+            use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+            const LENIENT: GeneralPurpose = GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                GeneralPurposeConfig::new()
+                    .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+                    .with_decode_allow_trailing_bits(true),
+            );
+            let mut compact: Vec<u8> = body
                 .iter()
                 .copied()
-                .filter(|b| !b.is_ascii_whitespace())
+                .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
                 .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(&compact)
-                .unwrap_or_default()
+            if compact.len() % 4 == 1 {
+                compact.pop();
+            }
+            LENIENT.decode(&compact).unwrap_or_default()
         }
         "quoted-printable" => decode_qp(body),
         _ => body.to_vec(),
@@ -468,6 +487,32 @@ mod tests {
         assert_eq!(decode_words("plain =? not a word"), "plain =? not a word");
         assert_eq!(to_text(&[0x80, b'5'], Some("windows-1252")), "€5");
         assert_eq!(to_text(&[0xA4], Some("ISO-8859-15")), "€");
+    }
+
+    #[test]
+    fn an_unterminated_last_part_is_kept() {
+        let message = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nfirst\r\n\
+--b\r\nContent-Type: text/html\r\n\r\n<p>last</p>\r\n";
+        let leaves = parts(message);
+        assert_eq!(leaves.len(), 2);
+        assert_eq!(leaves[1].media_type, "text/html");
+        assert_eq!(leaves[1].text(), "<p>last</p>");
+        // A closed multipart still ends at its closing delimiter.
+        let closed = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\n\r\nonly\r\n--b--\r\nepilogue\r\n";
+        assert_eq!(parts(closed).len(), 1);
+    }
+
+    #[test]
+    fn base64_is_decoded_leniently() {
+        assert_eq!(decode(b"aGVsbG8=", "base64"), b"hello");
+        // Missing padding, a stray byte, line breaks: still the text.
+        assert_eq!(decode(b"aGVsbG8", "base64"), b"hello");
+        assert_eq!(decode(b"aGV*sbG8=\r\n", "base64"), b"hello");
+        assert_eq!(decode(b"aGVs\r\nbG8=", "base64"), b"hello");
+        // A dangling sextet (length % 4 == 1) is dropped, not fatal.
+        assert_eq!(decode(b"aGVsbG8gd", "base64"), b"hello ");
     }
 
     #[test]

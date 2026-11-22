@@ -377,16 +377,34 @@ impl SettingsAdminState {
     }
 }
 
-/// Apply a stored karma defer threshold over the environment default.
-pub async fn load_karma(pool: &PgPool, checks: &ConnectionChecks) {
-    let stored: Option<Value> =
-        sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
-            .bind(KARMA_KEY)
+/// A stored server setting for a startup loader (run in the background). A
+/// database that is still starting is retried for about 30 seconds, so a
+/// transient error does not leave the defaults in force until the next save.
+pub async fn startup_setting(pool: &PgPool, key: &str) -> Option<Value> {
+    const ATTEMPTS: u32 = 10;
+    for attempt in 1..=ATTEMPTS {
+        match sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
+            .bind(key)
             .fetch_optional(pool)
             .await
-            .ok()
-            .flatten();
-    if let Some(value) = stored
+        {
+            Ok(value) => return value,
+            Err(error) => {
+                eprintln!("rmail: setting {key} could not be read ({attempt}/{ATTEMPTS}): {error}");
+            }
+        }
+        if attempt < ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+    }
+    eprintln!("rmail: setting {key} unavailable; using defaults until it is saved again");
+    None
+}
+
+/// Apply a stored karma defer threshold over the environment default.
+pub async fn load_karma(pool: &PgPool, checks: &ConnectionChecks) {
+    if let Some(value) = startup_setting(pool, KARMA_KEY)
+        .await
         .and_then(|v| v.get("defer_at").and_then(Value::as_i64))
         .filter(|v| DEFER_RANGE.contains(v))
     {

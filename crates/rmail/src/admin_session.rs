@@ -93,6 +93,10 @@ pub trait AdminUserLookup: Send + Sync {
     fn totp_accept(&self, _username: &str, _step: u64) -> SetTotpFuture<'_> {
         Box::pin(async { Err(()) })
     }
+    /// Whether `username` has at least one registered passkey.
+    fn has_passkey(&self, _username: &str) -> SetTotpFuture<'_> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// The verified account a session is bound to.
@@ -133,7 +137,7 @@ impl Role {
     }
 }
 
-/// Set by the admin API layer ([`crate::admin_api::with_auth`]) on GET/HEAD
+/// Set by the admin API layer ([`crate::admin_api::with_auth_scoped`]) on GET/HEAD
 /// requests only, after removing any client-supplied copy. A viewer session
 /// is accepted only on requests that carry it.
 pub const READ_ONLY_MARKER: &str = "x-rmail-read-only";
@@ -150,6 +154,10 @@ pub struct SessionLimits {
     pub ttl: Duration,
     pub max_failures: u32,
     pub failure_window: Duration,
+    /// `ADMIN_REQUIRE_MFA`: a password-only login (no TOTP on the account)
+    /// gets a session that can only enrol TOTP or a passkey. Off here so
+    /// library callers keep the old behavior; `serve` turns it on by default.
+    pub require_mfa: bool,
 }
 
 impl Default for SessionLimits {
@@ -159,6 +167,7 @@ impl Default for SessionLimits {
             ttl: Duration::from_secs(8 * 60 * 60),
             max_failures: 5,
             failure_window: Duration::from_secs(15 * 60),
+            require_mfa: false,
         }
     }
 }
@@ -189,6 +198,9 @@ pub enum SessionError {
     Verifier,
     /// Password right; the account needs its authenticator code too.
     CodeRequired,
+    /// Password right; two-factor is required and the account's second
+    /// factor is a passkey, so it must sign in with that passkey.
+    PasskeyRequired,
 }
 
 impl std::fmt::Display for SessionError {
@@ -203,6 +215,7 @@ impl std::fmt::Display for SessionError {
             Self::Unauthorized => "admin session is missing or expired",
             Self::Verifier => "admin login verifier is unavailable",
             Self::CodeRequired => "enter the code from your authenticator app",
+            Self::PasskeyRequired => "sign in with your passkey",
         })
     }
 }
@@ -216,6 +229,9 @@ struct Session {
     checked_at: u64,
     /// Last authorized request; [`IDLE_TIMEOUT`] after it the session ends.
     last_seen: u64,
+    /// Signed in with a password alone while MFA is required: only
+    /// [`SessionStore::recheck`] (whoami, TOTP and passkey enrolment) accepts it.
+    enroll_only: bool,
 }
 
 impl Session {
@@ -252,21 +268,8 @@ impl SessionStore {
         })
     }
 
-    /// Verify credentials and create a session token (returned exactly once).
-    pub async fn login(
-        &self,
-        lookup: &dyn AdminUserLookup,
-        username: &str,
-        password: &[u8],
-        now_ms: u64,
-        client: Option<std::net::IpAddr>,
-    ) -> Result<(String, Role, u64), SessionError> {
-        self.login_with_code(lookup, username, password, None, now_ms, client)
-            .await
-    }
-
-    /// [`Self::login`] plus the authenticator code for accounts with
-    /// two-factor sign-in.
+    /// Verify credentials (plus the authenticator code for accounts with
+    /// two-factor sign-in) and create a session token (returned exactly once).
     pub async fn login_with_code(
         &self,
         lookup: &dyn AdminUserLookup,
@@ -292,8 +295,23 @@ impl SessionStore {
         let release = || self.failures.release_login(&keys);
         match verify_admin(lookup, &username, password).await {
             Ok(Some(identity)) => {
-                match lookup.totp(&username).await {
-                    Ok(None) => {}
+                let enroll_only = match lookup.totp(&username).await {
+                    // An enrol-only session could add the caller's own factor:
+                    // an account that already has a passkey signs in with it.
+                    Ok(None) if self.limits.require_mfa => {
+                        match lookup.has_passkey(&username).await {
+                            Ok(false) => true,
+                            Ok(true) => {
+                                release();
+                                return Err(SessionError::PasskeyRequired);
+                            }
+                            Err(()) => {
+                                release();
+                                return Err(SessionError::Verifier);
+                            }
+                        }
+                    }
+                    Ok(None) => false,
                     Ok(Some(secret)) => {
                         let now = now_ms / 1000;
                         let step = match code {
@@ -318,16 +336,17 @@ impl SessionStore {
                                 return Err(SessionError::Verifier);
                             }
                         }
+                        false
                     }
                     Err(()) => {
                         release();
                         return Err(SessionError::Verifier);
                     }
-                }
+                };
                 self.failures.succeed_login(&keys);
                 lookup.record_login(identity.id).await;
                 let role = identity.role;
-                self.grant(role, Some(identity), now_ms)
+                self.grant_session(role, Some(identity), now_ms, enroll_only)
             }
             Ok(None) => Err(SessionError::InvalidCredentials),
             Err(error) => {
@@ -344,20 +363,22 @@ impl SessionStore {
         user: Option<AdminIdentity>,
         now_ms: u64,
     ) -> Result<(String, Role, u64), SessionError> {
+        self.grant_session(role, user, now_ms, false)
+    }
+
+    fn grant_session(
+        &self,
+        role: Role,
+        user: Option<AdminIdentity>,
+        now_ms: u64,
+        enroll_only: bool,
+    ) -> Result<(String, Role, u64), SessionError> {
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
         state.sessions.retain(|_, session| session.live(now_ms));
         if state.sessions.len() >= self.limits.max_sessions {
             return Err(SessionError::StoreFull);
         }
-        let mut token = [0u8; TOKEN_BYTES];
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut token)
-            .map_err(|_| SessionError::Verifier)?;
-        let mut encoded = String::with_capacity(TOKEN_BYTES * 2);
-        for byte in token {
-            encoded.push_str(&format!("{byte:02x}"));
-        }
+        let encoded = crate::util::random_hex(TOKEN_BYTES).ok_or(SessionError::Verifier)?;
         let expires_at = now_ms.saturating_add(self.limits.ttl.as_millis() as u64);
         state.sessions.insert(
             hash(&encoded),
@@ -367,6 +388,7 @@ impl SessionStore {
                 user,
                 checked_at: now_ms,
                 last_seen: now_ms,
+                enroll_only,
             },
         );
         Ok((encoded, role, expires_at))
@@ -478,6 +500,16 @@ impl SessionStore {
         minimum: Role,
         now_ms: u64,
     ) -> Result<Role, SessionError> {
+        self.authorize_session(headers, minimum, now_ms, false)
+    }
+
+    fn authorize_session(
+        &self,
+        headers: &HeaderMap,
+        minimum: Role,
+        now_ms: u64,
+        allow_enroll_only: bool,
+    ) -> Result<Role, SessionError> {
         let token = bearer(headers).ok_or(SessionError::Unauthorized)?;
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
         let key = hash(token);
@@ -488,11 +520,25 @@ impl SessionStore {
             state.sessions.remove(&key);
             return Err(SessionError::Unauthorized);
         }
-        if session.role < minimum {
+        if session.role < minimum || (session.enroll_only && !allow_enroll_only) {
             return Err(SessionError::Unauthorized);
         }
         session.last_seen = session.last_seen.max(now_ms);
         Ok(session.role)
+    }
+
+    /// True for a live session restricted to enrolling a second factor.
+    pub fn enroll_only(&self, headers: &HeaderMap, now_ms: u64) -> bool {
+        bearer(headers).is_some_and(|token| self.token_enroll_only(token, now_ms))
+    }
+
+    fn token_enroll_only(&self, token: &str, now_ms: u64) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .sessions
+                .get(&hash(token))
+                .is_some_and(|session| session.enroll_only && session.live(now_ms))
+        })
     }
 
     /// The account username of a live admin *session* (never a machine
@@ -526,7 +572,7 @@ impl SessionStore {
     fn token_domains(&self, token: &str, now_ms: u64) -> Option<Vec<String>> {
         let state = self.state.lock().ok()?;
         let session = state.sessions.get(&hash(token))?;
-        (session.role == Role::Domain && session.live(now_ms)).then(|| {
+        (session.role == Role::Domain && session.live(now_ms) && !session.enroll_only).then(|| {
             session
                 .user
                 .as_ref()
@@ -544,7 +590,7 @@ impl SessionStore {
         headers: &HeaderMap,
         now_ms: u64,
     ) -> Result<(Role, Option<String>), SessionError> {
-        let role = self.authorize(headers, Role::Viewer, now_ms)?;
+        let role = self.authorize_session(headers, Role::Viewer, now_ms, true)?;
         let key = hash(bearer(headers).ok_or(SessionError::Unauthorized)?);
         let user = {
             let state = self.state.lock().map_err(|_| SessionError::Verifier)?;
@@ -828,6 +874,7 @@ async fn login(
         .await
     {
         Ok((token, role, expires_at)) => Json(json!({
+            "mfa_enrollment_required": state.store.token_enroll_only(&token, now),
             "domains": state.store.token_domains(&token, now).unwrap_or_default(),
             "token": token,
             "role": role.as_str(),
@@ -846,6 +893,7 @@ async fn whoami(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -
         .await
     {
         Ok((role, username)) => Json(json!({
+            "mfa_enrollment_required": state.store.enroll_only(&headers, unix_ms()),
             "role": role.as_str(),
             "username": username,
             "domains": state.store.domain_scope(&headers, unix_ms()).unwrap_or_default(),
@@ -1025,7 +1073,7 @@ pub(crate) fn error_response(error: SessionError) -> Response {
         SessionError::StoreFull => StatusCode::SERVICE_UNAVAILABLE,
         SessionError::Unauthorized => StatusCode::UNAUTHORIZED,
         SessionError::Verifier => StatusCode::SERVICE_UNAVAILABLE,
-        SessionError::CodeRequired => StatusCode::UNAUTHORIZED,
+        SessionError::CodeRequired | SessionError::PasskeyRequired => StatusCode::UNAUTHORIZED,
     };
     let message = error.to_string();
     let code_required = error == SessionError::CodeRequired;
@@ -1131,19 +1179,26 @@ mod tests {
         let admin: std::net::IpAddr = "192.0.2.10".parse().unwrap();
         for attempt in 0..10 {
             let _ = store
-                .login(lookup.as_ref(), ADMIN, b"wrong", attempt, Some(stranger))
+                .login_with_code(
+                    lookup.as_ref(),
+                    ADMIN,
+                    b"wrong",
+                    None,
+                    attempt,
+                    Some(stranger),
+                )
                 .await;
         }
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(stranger))
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 20, Some(stranger))
                 .await
                 .err(),
             Some(SessionError::Throttled)
         );
         assert!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(admin))
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 20, Some(admin))
                 .await
                 .is_ok()
         );
@@ -1166,6 +1221,7 @@ mod tests {
         fail: std::sync::atomic::AtomicBool,
         totp: Mutex<Option<String>>,
         totp_step: Mutex<Option<u64>>,
+        passkey: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -1177,6 +1233,7 @@ mod tests {
                 fail: std::sync::atomic::AtomicBool::new(false),
                 totp: Mutex::new(None),
                 totp_step: Mutex::new(None),
+                passkey: std::sync::atomic::AtomicBool::new(false),
             });
             fake.put(ADMIN, 1, PASSWORD, false);
             fake
@@ -1207,7 +1264,7 @@ mod tests {
             record.domains = vec!["example.test".into()];
         }
         let (token, role, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 0, None)
             .await
             .unwrap();
         assert_eq!(role, Role::Domain);
@@ -1235,7 +1292,7 @@ mod tests {
         // Another account's admin session has no domain scope.
         lookup.put("root", 2, PASSWORD, false);
         let (admin, _, _) = store
-            .login(lookup.as_ref(), "root", PASSWORD, 0, None)
+            .login_with_code(lookup.as_ref(), "root", PASSWORD, None, 0, None)
             .await
             .unwrap();
         assert_eq!(store.domain_scope(&bearer_headers(&admin), 1), None);
@@ -1267,6 +1324,11 @@ mod tests {
         fn record_login(&self, id: i64) -> RecordFuture<'_> {
             self.logins.lock().unwrap().push(id);
             Box::pin(async {})
+        }
+
+        fn has_passkey(&self, _username: &str) -> SetTotpFuture<'_> {
+            let has = self.passkey.load(Ordering::Relaxed);
+            Box::pin(async move { Ok(has) })
         }
 
         fn totp(&self, _username: &str) -> TotpFuture<'_> {
@@ -1327,13 +1389,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_mfa_limits_password_only_logins_to_enrolment() {
+        let limits = SessionLimits {
+            require_mfa: true,
+            ..SessionLimits::default()
+        };
+        let (store, lookup) = store(limits);
+        let (token, _, _) = store
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 1_000, None)
+            .await
+            .unwrap();
+        let headers = bearer_headers(&token);
+        assert!(store.enroll_only(&headers, 1_000));
+        // Every admin route goes through `authorize`: refused.
+        assert_eq!(
+            store.authorize(&headers, Role::Viewer, 1_000).unwrap_err(),
+            SessionError::Unauthorized
+        );
+        assert!(store.session_admin(&headers, 1_000).is_none());
+        assert!(!SessionAuthorizer::new(store.clone(), Role::Viewer).authorize_at(&headers, 1_000));
+        // whoami and the TOTP/passkey enrolment handlers (`recheck`) accept it.
+        assert_eq!(
+            store
+                .recheck(lookup.as_ref(), &headers, 1_000)
+                .await
+                .unwrap()
+                .1,
+            Some(ADMIN.to_owned())
+        );
+
+        // Password plus TOTP is a full session.
+        *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        let (token, _, _) = store
+            .login_with_code(
+                lookup.as_ref(),
+                ADMIN,
+                PASSWORD,
+                Some("287082"),
+                59_000,
+                None,
+            )
+            .await
+            .unwrap();
+        let headers = bearer_headers(&token);
+        assert!(!store.enroll_only(&headers, 59_000));
+        assert!(store.authorize(&headers, Role::Admin, 59_000).is_ok());
+
+        // A passkey sign-in is a full session.
+        *lookup.totp.lock().unwrap() = None;
+        // With a passkey enrolled, the password alone gets no enrol-only
+        // session (it could add the attacker's own factor).
+        lookup.passkey.store(true, Ordering::Relaxed);
+        assert_eq!(
+            store
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 60_000, None)
+                .await
+                .unwrap_err(),
+            SessionError::PasskeyRequired
+        );
+        let (token, _, _) = store
+            .grant_passkey(lookup.as_ref(), ADMIN, 60_000)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .authorize(&bearer_headers(&token), Role::Admin, 60_000)
+                .is_ok()
+        );
+
+        // Off: a password alone is a full session, as before.
+        let (plain, lookup) = (
+            SessionStore::new(SessionLimits::default()).unwrap(),
+            Fake::new(),
+        );
+        let (token, _, _) = plain
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 1_000, None)
+            .await
+            .unwrap();
+        assert!(
+            plain
+                .authorize(&bearer_headers(&token), Role::Admin, 1_000)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
     async fn two_factor_accounts_need_the_current_code() {
         let (store, lookup) = store(SessionLimits::default());
         // RFC 6238 test secret; at t=59 s the code is 287082.
         *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 59_000, None)
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 59_000, None)
                 .await
                 .unwrap_err(),
             SessionError::CodeRequired
@@ -1368,7 +1515,7 @@ mod tests {
         // A wrong password never reveals whether a code is needed.
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, b"wrong", 59_000, None)
+                .login_with_code(lookup.as_ref(), ADMIN, b"wrong", None, 59_000, None)
                 .await
                 .unwrap_err(),
             SessionError::InvalidCredentials
@@ -1394,7 +1541,7 @@ mod tests {
     async fn idle_sessions_end_and_requests_keep_them_alive() {
         let (store, lookup) = store(SessionLimits::default());
         let (token, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 0, None)
             .await
             .unwrap();
         let headers = bearer_headers(&token);
@@ -1426,13 +1573,13 @@ mod tests {
         for n in 0..50u8 {
             let client = std::net::IpAddr::from([203, 0, 113, n]);
             let _ = store
-                .login(lookup.as_ref(), ADMIN, b"wrong", 10, Some(client))
+                .login_with_code(lookup.as_ref(), ADMIN, b"wrong", None, 10, Some(client))
                 .await;
         }
         let fresh = std::net::IpAddr::from([198, 51, 100, 9]);
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 20, Some(fresh))
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 20, Some(fresh))
                 .await
                 .unwrap_err(),
             SessionError::Throttled
@@ -1441,7 +1588,7 @@ mod tests {
         lookup.put("ops2", 2, PASSWORD, false);
         assert!(
             store
-                .login(lookup.as_ref(), "ops2", PASSWORD, 20, Some(fresh))
+                .login_with_code(lookup.as_ref(), "ops2", PASSWORD, None, 20, Some(fresh))
                 .await
                 .is_ok()
         );
@@ -1455,7 +1602,7 @@ mod tests {
     async fn login_grants_a_hashed_bounded_session() {
         let (store, lookup) = store(SessionLimits::default());
         let (token, role, expires_at) = store
-            .login(lookup.as_ref(), "OPS", PASSWORD, 1_000, None)
+            .login_with_code(lookup.as_ref(), "OPS", PASSWORD, None, 1_000, None)
             .await
             .unwrap();
         assert_eq!(role, Role::Admin);
@@ -1522,7 +1669,7 @@ mod tests {
         for username in ["ops@example.test", "", "a b", &"a".repeat(65)] {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), username, PASSWORD, 0, None)
+                    .login_with_code(lookup.as_ref(), username, PASSWORD, None, 0, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidUsername,
@@ -1532,7 +1679,7 @@ mod tests {
         assert_eq!(lookup.lookups.load(Ordering::Relaxed), 0);
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, b"", 0, None)
+                .login_with_code(lookup.as_ref(), ADMIN, b"", None, 0, None)
                 .await
                 .unwrap_err(),
             SessionError::InvalidPassword
@@ -1550,7 +1697,7 @@ mod tests {
         ] {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), username, password, 0, None)
+                    .login_with_code(lookup.as_ref(), username, password, None, 0, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidCredentials,
@@ -1561,7 +1708,7 @@ mod tests {
         lookup.fail.store(true, Ordering::Relaxed);
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 0, None)
                 .await
                 .unwrap_err(),
             SessionError::Verifier
@@ -1574,7 +1721,7 @@ mod tests {
         for attempt in 0..5 {
             assert_eq!(
                 store
-                    .login(lookup.as_ref(), ADMIN, b"wrong", 100 + attempt, None)
+                    .login_with_code(lookup.as_ref(), ADMIN, b"wrong", None, 100 + attempt, None)
                     .await
                     .unwrap_err(),
                 SessionError::InvalidCredentials
@@ -1582,17 +1729,18 @@ mod tests {
         }
         assert_eq!(
             store
-                .login(lookup.as_ref(), ADMIN, PASSWORD, 200, None)
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 200, None)
                 .await
                 .unwrap_err(),
             SessionError::Throttled
         );
         // A later window allows a fresh attempt.
         let (token, _, _) = store
-            .login(
+            .login_with_code(
                 lookup.as_ref(),
                 ADMIN,
                 PASSWORD,
+                None,
                 100 + 15 * 60 * 1000 + 10,
                 None,
             )
@@ -1647,7 +1795,7 @@ mod tests {
     async fn disabling_deleting_or_rekeying_an_account_revokes_its_sessions() {
         let (store, lookup) = store(SessionLimits::default());
         let (first, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 0, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 0, None)
             .await
             .unwrap();
         let first = bearer_headers(&first);
@@ -1676,7 +1824,7 @@ mod tests {
         // Password change: the sweep drops it once the interval has passed.
         lookup.put(ADMIN, 1, PASSWORD, false);
         let (second, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, 10, None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 10, None)
             .await
             .unwrap();
         let second = bearer_headers(&second);
@@ -1691,7 +1839,14 @@ mod tests {
 
         // Delete and a lookup outage.
         let (third, _, _) = store
-            .login(lookup.as_ref(), ADMIN, b"another password", 70_000, None)
+            .login_with_code(
+                lookup.as_ref(),
+                ADMIN,
+                b"another password",
+                None,
+                70_000,
+                None,
+            )
             .await
             .unwrap();
         let third = bearer_headers(&third);
@@ -1801,7 +1956,7 @@ mod tests {
     async fn totp_enable_refuses_to_replace_an_enrolled_secret() {
         let (store, lookup) = store(SessionLimits::default());
         let (token, _, _) = store
-            .login(lookup.as_ref(), ADMIN, PASSWORD, unix_ms(), None)
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, unix_ms(), None)
             .await
             .unwrap();
         const ENROLLED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

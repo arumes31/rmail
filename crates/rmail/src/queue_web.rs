@@ -13,7 +13,6 @@
 //! ```
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -130,7 +129,7 @@ async fn list(State(state): State<Arc<QueueWebState>>, headers: HeaderMap) -> Re
         Ok(listing) => listing,
         Err(error) => return error_response(error.into()),
     };
-    let now = unix_now();
+    let now = crate::util::unix_now();
     let jobs: Vec<Value> = listing
         .jobs
         .iter()
@@ -154,7 +153,7 @@ async fn show(
         return unauthorized();
     }
     match state.spool.load(&id) {
-        Ok(job) => Json(job_json(&job, unix_now(), state.policy)).into_response(),
+        Ok(job) => Json(job_json(&job, crate::util::unix_now(), state.policy)).into_response(),
         Err(QueueError::Io) => error_response(QueueWebError::NotFound),
         Err(error) => error_response(error.into()),
     }
@@ -168,7 +167,7 @@ async fn retry(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let now = unix_now();
+    let now = crate::util::unix_now();
     let policy = state.policy;
     // Only `next_attempt_at` changes, on a fresh copy under the spool's write
     // lock, so outcomes the worker saved meanwhile are kept.
@@ -190,7 +189,7 @@ async fn retry_all(State(state): State<Arc<QueueWebState>>, headers: HeaderMap) 
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let now = unix_now();
+    let now = crate::util::unix_now();
     let policy = state.policy;
     let listing = match state
         .spool
@@ -252,13 +251,6 @@ fn job_json(job: &QueueJob, now: u64, policy: QueuePolicy) -> Value {
     })
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -310,7 +302,7 @@ mod tests {
             "sender@example.org",
             vec![RecipientState::new("alice@example.test").unwrap()],
             format!("Subject: {id}\r\n\r\nbody\r\n").into_bytes(),
-            unix_now().saturating_sub(10),
+            crate::util::unix_now().saturating_sub(10),
             policy(),
         )
         .unwrap()
@@ -437,7 +429,7 @@ mod tests {
     async fn retry_all_makes_every_waiting_job_due() {
         let (_root, state, spool) = state();
         let mut later = spool.load("deferred").unwrap();
-        later.next_attempt_at = unix_now() + 3600;
+        later.next_attempt_at = crate::util::unix_now() + 3600;
         spool.save(&later).unwrap();
         let router = state.router();
         let response = router
@@ -450,7 +442,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(spool.load("deferred").unwrap().next_attempt_at <= unix_now());
+        assert!(spool.load("deferred").unwrap().next_attempt_at <= crate::util::unix_now());
     }
 
     #[tokio::test]
@@ -465,7 +457,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{value:?}");
         assert_eq!(value["state"], "deferred");
         let loaded = spool.load("deferred").unwrap();
-        assert!(loaded.next_attempt_at <= unix_now());
+        assert!(loaded.next_attempt_at <= crate::util::unix_now());
 
         for id in ["delivered", "failed"] {
             let (status, value) = call(

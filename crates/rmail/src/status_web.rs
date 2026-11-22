@@ -9,7 +9,6 @@
 //! ```
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -102,7 +101,7 @@ async fn status(State(state): State<Arc<StatusWebState>>, headers: HeaderMap) ->
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let now = unix_now();
+    let now = crate::util::unix_now();
     let spool = state.spool.clone();
     let daily = state.daily.clone();
     let policy = state.policy;
@@ -191,13 +190,6 @@ fn dovecot_json(stats: &DovecotStats) -> Value {
     Value::Object(services)
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -246,7 +238,7 @@ mod tests {
             "sender@example.org",
             vec![RecipientState::new("alice@example.test").unwrap()],
             b"Subject: x\r\n\r\nbody\r\n".to_vec(),
-            unix_now().saturating_sub(10),
+            crate::util::unix_now().saturating_sub(10),
             policy(),
         )
         .unwrap()

@@ -5,19 +5,13 @@ mod auth_upgrade_probe;
 mod auth_version_probe;
 #[path = "support/credential_projection_probe.rs"]
 mod credential_projection_probe;
-#[path = "support/recipient_context_probe.rs"]
-mod recipient_context_probe;
-#[path = "support/recipient_resolver_probe.rs"]
-mod recipient_resolver_probe;
-#[path = "support/recipient_source_probe.rs"]
-mod recipient_source_probe;
 #[path = "support/sender_context_probe.rs"]
 mod sender_context_probe;
 #[path = "support/sender_policy_context_probe.rs"]
 mod sender_policy_context_probe;
 #[path = "support/smtp_grant_probe.rs"]
 mod smtp_grant_probe;
-use rmail::smtp_auth::{SmtpAuthError, SmtpAuthPolicy, SmtpAuthenticator, SmtpPasswordCheck};
+use rmail::smtp_auth::{SmtpAuthError, SmtpAuthPolicy, SmtpAuthenticator};
 use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 use std::time::Duration;
 
@@ -275,59 +269,57 @@ async fn smtp_auth_postgres_contract() {
     .await;
     assert_eq!(owner_count(&mut owner, "a@example.invalid").await, 0);
     execute(&mut owner, "ROLLBACK").await;
-    recipient_context_probe::run(&mut owner, &mut app, &mut dovecot).await;
-    recipient_resolver_probe::run(&mut owner, generation).await;
-    recipient_source_probe::run(&mut owner).await;
     auth_upgrade_probe::run(&mut owner).await;
     auth_version_probe::run(&mut owner, &mut app, &mut dovecot).await;
     credential_projection_probe::run(&mut owner, &mut app, &mut dovecot).await;
     sender_policy_context_probe::run(&mut owner, generation).await;
     sender_context_probe::run(&mut owner, generation).await;
     smtp_grant_probe::run(&mut owner, generation).await;
-    password_backend_contract(&mut owner, generation).await;
+    password_backend_contract(&mut owner).await;
 }
 
+/// A valid password yields a grant whose fresh sender context is the expected
+/// enabled account snapshot.
 async fn verified(
     auth: &SmtpAuthenticator,
     login: &str,
     password: &[u8],
     address: &str,
-    disabled: Option<bool>,
-    generation: i64,
     revision: i64,
 ) {
-    let result = auth.authenticate(login, password).await;
-    if let Err(error) = &result {
-        panic!("SMTP proof backend returned {error:?}");
-    }
-    let shown = match &result {
-        Ok(SmtpPasswordCheck::PasswordVerified {
-            disabled,
-            generation_id,
-            user_revision,
-            ..
-        }) => format!("disabled={disabled:?} generation={generation_id} revision={user_revision}"),
-        _ => "not verified".into(),
+    let grant = match auth.authenticate_grant(login, password).await {
+        Ok(Some(grant)) => grant,
+        Ok(None) => panic!(
+            "valid SMTP password for {login} (password of {} bytes) was rejected",
+            password.len()
+        ),
+        Err(error) => panic!("SMTP grant backend returned {error:?}"),
     };
+    let context = auth
+        .read_sender_context(&grant)
+        .await
+        .unwrap_or_else(|error| panic!("SMTP sender context returned {error:?}"))
+        .unwrap_or_else(|| panic!("fresh SMTP grant for {login} has no sender context"));
     assert!(
-        matches!(result, Ok(SmtpPasswordCheck::PasswordVerified {
-        address: ref actual, disabled: state, generation_id, user_revision
-    }) if actual == address && state == disabled && generation_id == generation && user_revision == revision),
-        "SMTP password proof did not preserve the account snapshot for {login} (password of {} bytes): {shown}",
-        password.len()
+        context.address() == address
+            && context.disabled() == Some(false)
+            && context.user_revision() == revision,
+        "SMTP grant did not preserve the account snapshot for {login}: disabled={:?} revision={}",
+        context.disabled(),
+        context.user_revision()
     );
 }
 
 async fn rejected(auth: &SmtpAuthenticator, login: &str, password: &[u8]) {
-    let shown = match auth.authenticate(login, password).await {
-        Ok(SmtpPasswordCheck::Rejected) => return,
-        Ok(SmtpPasswordCheck::PasswordVerified { .. }) => "verified".to_owned(),
+    let shown = match auth.authenticate_grant(login, password).await {
+        Ok(None) => return,
+        Ok(Some(_)) => "granted".to_owned(),
         Err(error) => format!("{error:?}"),
     };
-    panic!("invalid SMTP password proof for {login:?} was not rejected: {shown}");
+    panic!("invalid SMTP password for {login:?} was not rejected: {shown}");
 }
 
-async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
+async fn password_backend_contract(owner: &mut PgConnection) {
     const MAIN_PASSWORD: &[u8] = b"Rmail-synthetic-login-42";
     const MAIN_HASH: &str = "$6$RmailTest$A0HFsx5HTY7xieXJ0p3aMY31hsWNK5ERSne/qOtV49iqc6XNG/omJ1r85z8gh/S5wltC15YoffoBdMMv3Ne5N.";
     let app_url = required("RMAIL_TEST_APP_URL");
@@ -351,8 +343,6 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "a@example.invalid",
         MAIN_PASSWORD,
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;
@@ -361,26 +351,13 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "a@example.invalid",
         SESSION_PASSWORD.as_bytes(),
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;
-    for (address, state) in [
-        ("z@example.invalid", Some(true)),
-        ("m@example.invalid", None),
-    ] {
-        verified(&auth, address, MAIN_PASSWORD, address, state, generation, 1).await;
-        verified(
-            &auth,
-            address,
-            SESSION_PASSWORD.as_bytes(),
-            address,
-            state,
-            generation,
-            1,
-        )
-        .await;
+    // Disabled (true) and unknown (NULL) accounts never get a grant.
+    for address in ["z@example.invalid", "m@example.invalid"] {
+        rejected(&auth, address, MAIN_PASSWORD).await;
+        rejected(&auth, address, SESSION_PASSWORD.as_bytes()).await;
     }
     for login in [
         "Active@ExAmPle.invalid",
@@ -409,23 +386,12 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         },
     )
     .expect("default-domain authenticator configuration");
-    verified(
-        &default_domain,
-        "a",
-        MAIN_PASSWORD,
-        "a@example.invalid",
-        Some(false),
-        generation,
-        2,
-    )
-    .await;
+    verified(&default_domain, "a", MAIN_PASSWORD, "a@example.invalid", 2).await;
     verified(
         &default_domain,
         "a@example.invalid",
         MAIN_PASSWORD,
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;
@@ -442,7 +408,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     assert!(
         matches!(
             limited
-                .authenticate("a@example.invalid", MAIN_PASSWORD)
+                .authenticate_grant("a@example.invalid", MAIN_PASSWORD)
                 .await,
             Err(SmtpAuthError::LimitExceeded)
         ),
@@ -450,19 +416,20 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     );
     execute(
         owner,
-        "REVOKE EXECUTE ON FUNCTION rmail.identity_smtp_candidates_for(text) FROM rmail_app",
+        "REVOKE EXECUTE ON FUNCTION rmail.identity_smtp_credentials_for(text) FROM rmail_app",
     )
     .await;
     assert!(
         matches!(
-            auth.authenticate("a@example.invalid", MAIN_PASSWORD).await,
+            auth.authenticate_grant("a@example.invalid", MAIN_PASSWORD)
+                .await,
             Err(SmtpAuthError::Unavailable)
         ),
         "database permission failures must remain distinguishable from wrong passwords"
     );
     execute(
         owner,
-        "GRANT EXECUTE ON FUNCTION rmail.identity_smtp_candidates_for(text) TO rmail_app",
+        "GRANT EXECUTE ON FUNCTION rmail.identity_smtp_credentials_for(text) TO rmail_app",
     )
     .await;
     verified(
@@ -470,8 +437,6 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "a@example.invalid",
         MAIN_PASSWORD,
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;
@@ -493,8 +458,6 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "a@example.invalid",
         MAIN_PASSWORD,
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;
@@ -503,8 +466,6 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "a@example.invalid",
         SESSION_PASSWORD.as_bytes(),
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;
@@ -529,8 +490,6 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "a@example.invalid",
         MAIN_PASSWORD,
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;
@@ -545,14 +504,12 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "a@example.invalid",
         SESSION_PASSWORD.as_bytes(),
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;
     assert!(
         matches!(
-            auth.authenticate("a@example.invalid", b"wrong-synthetic-password")
+            auth.authenticate_grant("a@example.invalid", b"wrong-synthetic-password")
                 .await,
             Err(SmtpAuthError::UnsupportedCredential)
         ),
@@ -566,7 +523,8 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     execute(owner, "UPDATE rmail.identity_users SET password='invalid-synthetic-hash' WHERE address='a@example.invalid'").await;
     assert!(
         matches!(
-            auth.authenticate("a@example.invalid", MAIN_PASSWORD).await,
+            auth.authenticate_grant("a@example.invalid", MAIN_PASSWORD)
+                .await,
             Err(SmtpAuthError::UnsupportedCredential)
         ),
         "an unsupported stored credential must not be reported as a wrong password"
@@ -578,7 +536,8 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         .expect("install oversized synthetic hash");
     assert!(
         matches!(
-            auth.authenticate("a@example.invalid", MAIN_PASSWORD).await,
+            auth.authenticate_grant("a@example.invalid", MAIN_PASSWORD)
+                .await,
             Err(SmtpAuthError::LimitExceeded)
         ),
         "oversized stored hash must be bounded before decoding"
@@ -605,7 +564,7 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
     assert!(
         matches!(
             cost_limited
-                .authenticate("a@example.invalid", MAIN_PASSWORD)
+                .authenticate_grant("a@example.invalid", MAIN_PASSWORD)
                 .await,
             Err(SmtpAuthError::LimitExceeded)
         ),
@@ -624,8 +583,6 @@ async fn password_backend_contract(owner: &mut PgConnection, generation: i64) {
         "a@example.invalid",
         MAIN_PASSWORD,
         "a@example.invalid",
-        Some(false),
-        generation,
         2,
     )
     .await;

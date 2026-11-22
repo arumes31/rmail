@@ -20,7 +20,9 @@ use zeroize::Zeroizing;
 use crate::password_verify::{PasswordError, prepare_sha512};
 
 pub const MAX_LOGIN_BYTES: usize = 320;
-pub const MAX_PASSWORD_BYTES: usize = 256;
+/// Same as `admin_users::MAX_PASSWORD_BYTES`: every password an admin may set
+/// must also be accepted at login.
+pub const MAX_PASSWORD_BYTES: usize = crate::admin_users::MAX_PASSWORD_BYTES;
 pub const MAX_HASH_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

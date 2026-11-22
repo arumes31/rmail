@@ -1,15 +1,8 @@
 //! SMTP password proof is distinct from permission to relay or send as an address.
-mod recipient;
-#[cfg(test)]
-mod recipient_race_tests;
 mod submission_limits;
 mod submission_limits_service;
 use crate::password_verify::{PasswordError, prepare_sha512};
 use crate::redirect_membership::MatchProfile;
-pub use recipient::{
-    RecipientError, RecipientLimits, RecipientPlan, RecipientRejection, RecipientResolution,
-    RecipientTarget, RecipientTargetKind,
-};
 use sqlx::{ConnectOptions, Connection, PgConnection, Row, postgres::PgConnectOptions};
 use std::{
     future::Future,
@@ -42,23 +35,12 @@ impl Default for SmtpAuthPolicy {
             default_domain: None,
             max_inflight: 4,
             max_candidates: 32,
-            max_password_bytes: 256,
+            // Every password an admin may set (`admin_users::MAX_PASSWORD_BYTES`).
+            max_password_bytes: crate::admin_users::MAX_PASSWORD_BYTES,
             max_rounds_total: 1_000_000,
             total_timeout: Duration::from_secs(5),
         }
     }
-}
-
-/// A password proof against a database snapshot, not a session or relay grant.
-/// Deliberately does not expose account identifiers through Debug/Serialize.
-pub enum SmtpPasswordCheck {
-    Rejected,
-    PasswordVerified {
-        address: String,
-        disabled: Option<bool>,
-        generation_id: i64,
-        user_revision: i64,
-    },
 }
 
 /// A current SMTP authentication proof for one concrete credential source.
@@ -783,171 +765,6 @@ impl SmtpAuthenticator {
             .fetch_optional(&mut connection).await.map_err(|_| SmtpAuthError::Unavailable)?;
         row.as_ref().map(origin_from_row).transpose()
     }
-    pub async fn authenticate(
-        &self,
-        login: &str,
-        password: &[u8],
-    ) -> Result<SmtpPasswordCheck, SmtpAuthError> {
-        let started = std::time::Instant::now();
-        let result = self.authenticate_unpadded(login, password).await;
-        crate::admin_session::pad_verification(started).await;
-        result
-    }
-
-    async fn authenticate_unpadded(
-        &self,
-        login: &str,
-        password: &[u8],
-    ) -> Result<SmtpPasswordCheck, SmtpAuthError> {
-        let deadline = Instant::now() + self.policy.total_timeout;
-        if login.is_empty() || login.len() > 320 || login.bytes().any(|b| b.is_ascii_control()) {
-            return Err(SmtpAuthError::InvalidInput);
-        }
-        if password.len() > self.policy.max_password_bytes {
-            return Err(SmtpAuthError::LimitExceeded);
-        }
-        let address = if !login.contains('@') {
-            match &self.policy.default_domain {
-                Some(domain) => format!("{login}@{domain}"),
-                None => login.to_owned(),
-            }
-        } else {
-            login.to_owned()
-        };
-        if address.len() > 320 {
-            return Err(SmtpAuthError::InvalidInput);
-        }
-        // No unbounded queue: lookup and CPU work share this permit.
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| SmtpAuthError::Busy)?;
-        let candidates = timeout_at(deadline, self.lookup(&address))
-            .await
-            .map_err(|_| SmtpAuthError::Timeout)??;
-        if Instant::now() >= deadline {
-            return Err(SmtpAuthError::Timeout);
-        }
-        if candidates.is_empty() {
-            dummy_verify(permit, deadline, password).await?;
-            return Ok(SmtpPasswordCheck::Rejected);
-        }
-        let metadata = (
-            candidates[0].generation_id,
-            candidates[0].user_revision,
-            candidates[0].disabled,
-        );
-        let mut total_rounds = 0u32;
-        let mut unsupported = false;
-        let mut supported = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            if (
-                candidate.generation_id,
-                candidate.user_revision,
-                candidate.disabled,
-            ) != metadata
-            {
-                return Err(SmtpAuthError::Unavailable);
-            }
-            if let Some(hash) = candidate.password.as_ref().filter(|h| !h.is_empty()) {
-                let prepared = match prepare_sha512(hash, self.policy.max_rounds_total) {
-                    Ok(prepared) => prepared,
-                    Err(PasswordError::CostExceeded) => return Err(SmtpAuthError::LimitExceeded),
-                    Err(_) => {
-                        unsupported = true;
-                        continue;
-                    }
-                };
-                total_rounds = total_rounds
-                    .checked_add(prepared.rounds())
-                    .filter(|n| *n <= self.policy.max_rounds_total)
-                    .ok_or(SmtpAuthError::LimitExceeded)?;
-                supported.push(candidate);
-            }
-        }
-        let password = Zeroizing::new(password.to_vec());
-        let max_rounds = self.policy.max_rounds_total;
-        run_worker(permit, deadline, move |cancelled| {
-            if supported.is_empty() {
-                burn_dummy_hash(&password);
-            }
-            for candidate in supported {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(SmtpAuthError::Timeout);
-                }
-                if let Some(hash) = candidate.password.as_ref().filter(|h| !h.is_empty()) {
-                    let prepared = prepare_sha512(hash, max_rounds).map_err(password_error)?;
-                    match prepared.verify(&password) {
-                        Ok(true) => {
-                            return Ok(SmtpPasswordCheck::PasswordVerified {
-                                address,
-                                disabled: metadata.2,
-                                generation_id: metadata.0,
-                                user_revision: metadata.1,
-                            });
-                        }
-                        Ok(false) => {}
-                        Err(PasswordError::CostExceeded) => {
-                            return Err(SmtpAuthError::LimitExceeded);
-                        }
-                        Err(_) => unsupported = true,
-                    }
-                }
-            }
-            if unsupported {
-                Err(SmtpAuthError::UnsupportedCredential)
-            } else {
-                Ok(SmtpPasswordCheck::Rejected)
-            }
-        })
-        .await
-    }
-
-    async fn lookup(&self, address: &str) -> Result<Vec<Candidate>, SmtpAuthError> {
-        // Owned connection closes on cancellation. SQL timeout also bounds work;
-        // fetched row/field caps do not bound PostgreSQL's internal UNION memory.
-        let mut connection = PgConnection::connect_with(&self.options)
-            .await
-            .map_err(|_| SmtpAuthError::Unavailable)?;
-        let rows=sqlx::query("SELECT generation_id,user_revision,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM rmail.identity_smtp_candidates_for($1) WHERE address=$1 LIMIT $2")
-            .bind(address).bind((self.policy.max_candidates+1) as i64).fetch_all(&mut connection).await.map_err(|_|SmtpAuthError::Unavailable)?;
-        if rows.len() > self.policy.max_candidates {
-            return Err(SmtpAuthError::LimitExceeded);
-        }
-        rows.into_iter()
-            .map(|row| {
-                if row
-                    .try_get::<bool, _>("oversized")
-                    .map_err(|_| SmtpAuthError::Unavailable)?
-                {
-                    return Err(SmtpAuthError::LimitExceeded);
-                }
-                Ok(Candidate {
-                    password: row
-                        .try_get::<Option<String>, _>("password")
-                        .map_err(|_| SmtpAuthError::Unavailable)?
-                        .map(Zeroizing::new),
-                    disabled: row
-                        .try_get("disabled")
-                        .map_err(|_| SmtpAuthError::Unavailable)?,
-                    generation_id: row
-                        .try_get("generation_id")
-                        .map_err(|_| SmtpAuthError::Unavailable)?,
-                    user_revision: row
-                        .try_get("user_revision")
-                        .map_err(|_| SmtpAuthError::Unavailable)?,
-                })
-            })
-            .collect()
-    }
-}
-
-struct Candidate {
-    password: Option<Zeroizing<String>>,
-    disabled: Option<bool>,
-    generation_id: i64,
-    user_revision: i64,
 }
 
 fn origin_from_row(row: &sqlx::postgres::PgRow) -> Result<CredentialOrigin, SmtpAuthError> {
@@ -1368,7 +1185,7 @@ mod tests {
         .unwrap();
         let _held = auth.permits.clone().acquire_owned().await.unwrap();
         assert!(matches!(
-            auth.clone().authenticate("a@b", b"pass").await,
+            auth.clone().authenticate_grant("a@b", b"pass").await,
             Err(SmtpAuthError::Busy)
         ));
     }
@@ -1496,16 +1313,20 @@ mod tests {
         .unwrap();
         for login in ["", "a\0@b", "a\r\n@b"] {
             assert!(matches!(
-                auth.authenticate(login, b"pass").await,
+                auth.authenticate_grant(login, b"pass").await,
                 Err(SmtpAuthError::InvalidInput)
             ));
         }
         assert!(matches!(
-            auth.authenticate(&"a".repeat(321), b"pass").await,
+            auth.authenticate_grant(&"a".repeat(321), b"pass").await,
             Err(SmtpAuthError::InvalidInput)
         ));
         assert!(matches!(
-            auth.authenticate("a@b", &vec![b'x'; 257]).await,
+            auth.authenticate_grant(
+                "a@b",
+                &vec![b'x'; crate::admin_users::MAX_PASSWORD_BYTES + 1]
+            )
+            .await,
             Err(SmtpAuthError::LimitExceeded)
         ));
     }

@@ -54,11 +54,12 @@ All base images are pinned by digest.
   `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`, `POP3_BIND`,
   `POP3S_BIND`, `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
   and checked for address collisions at start-up. LMTP has no authentication
-  and delivers to any local mailbox: bind it to loopback or an internal network
-  only. MX, IMAP, POP3, ManageSieve and LMTP accept at most 16 connections per
-  client IP (not submission). On IMAP and POP3 that counts only connections not
+  and delivers to any local mailbox: it must bind to loopback or a private
+  network unless `LMTP_ALLOW_PUBLIC=true`. MX, submission, IMAP, POP3,
+  ManageSieve and LMTP accept at most 16 connections per client IP. On IMAP
+  and POP3 that counts only connections not
   yet logged in; after login the limit is 20 per user and IP. Loopback clients
-  are exempt, and LMTP also exempts private networks.
+  are exempt, and LMTP and submission also exempt private networks.
   For authenticated senders the `Received` header leaves out the client's name
   and IP (`SUBMISSION_HIDE_CLIENT_IP=false` keeps them).
 - **HTTP** serves webmail (`/web/`), the admin center and its API (`/adm/`,
@@ -97,6 +98,9 @@ docker build -t rmail:latest .
 cp rmail.compose.env.example rmail.compose.env   # fill in secrets, chmod 600
 mkdir -p data backups/files backups/db certs postgres
 sudo chown 10001:10001 data backups/files         # = RMAIL_UID:RMAIL_GID
+sudo chown 999:999 backups/db                     # pg-backup runs as uid 999
+openssl rand -base64 32 > secret.key              # RMAIL_SECRET_KEY
+sudo chown 10001:10001 secret.key && chmod 400 secret.key
 cp /path/to/fullchain.pem /path/to/privkey.pem certs/
 docker compose -f compose.example.yaml --env-file rmail.compose.env up -d --build
 ```
@@ -105,7 +109,131 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env up -d --buil
 rspamd, Redis, ClamAV and a daily `pg_dump`. Database and Redis sit on an
 internal network. The web listener is published on `127.0.0.1:8443` for a
 reverse proxy (`RMAIL_HTTP_PUBLISH`). Every variable the compose file uses is
-documented in `rmail.compose.env.example`.
+documented in `rmail.compose.env.example`. All services drop capabilities and
+set `no-new-privileges`; rmail, rspamd, Redis and pg-backup also run with a
+read-only root filesystem. rspamd and ClamAV stay on the `front` network
+because they need DNS and signature downloads.
+
+### Production settings
+
+- **`OUTBOUND_DNS_SERVER`** (required): resolver for outbound MX lookups,
+  FCrDNS, MTA-STS and DNS health. Without it the outbound queue does not start.
+  Prefer a local DNSSEC-validating resolver (for example unbound). Use the
+  same recursive resolver for rspamd (compose `dns:`): Spamhaus refuses
+  lookups that arrive through public or ISP forwarders (answer
+  `127.255.255.254`), and then its blocklists silently score nothing. Images
+  built before the October 2026 root key rollover need the current trust
+  anchors (DS 20326 and 38696 from data.iana.org/root-anchors) in `root.key`.
+- **`MX_DNSBL_ZONES`** (optional): IP blocklists checked when a sender
+  connects, for example `zen.spamhaus.org`; a listed sender is rejected. The
+  shipped rspamd config leaves IP lists to rmail, so without this setting no
+  IP blocklist is checked at all.
+- **`HTTP_TRUSTED_PROXIES`** (required in the compose example): the reverse
+  proxy's address as rmail sees it. Without it every web client shares the
+  proxy's IP, so one attacker's failed logins lock everybody out of webmail,
+  admin and DAV. rmail logs a warning the first time a private address sends
+  `X-Forwarded-For` without being trusted. With the proxy on the host, use the
+  gateway of the compose network (`docker network inspect rmail_front`).
+  Without a proxy in front, set `HTTP_TRUSTED_PROXIES=127.0.0.1`.
+  The mail ports (25, 465, 587, 143, 993, 110, 995, 4190) have no PROXY
+  protocol: publish them so rmail sees the real client address (Docker's
+  normal port publishing does; a TCP stream proxy, NAT in front, or rootless
+  / Desktop networking does not). Otherwise every client shares one address,
+  and ten failed logins from one device lock everyone out for 15 minutes.
+- **`LIMIT_NOTICE_ADMIN`** (required in the compose example): the admin
+  address that gets sending-limit notices, or `off` for none.
+- **`RMAIL_SECRET_KEY_FILE`**: the compose example mounts `./secret.key` as a
+  secret. rmail refuses to start when the file is accessible by group or
+  others. The key is in no backup; keep a copy off the host together with
+  `rmail.compose.env`, or the sealed values in every database dump are lost.
+- **`ADMIN_REQUIRE_MFA`** (default `true`): an admin who signs in with a
+  password and has no TOTP gets a session that can only turn on TOTP or add a
+  passkey; after that they sign in again (with the code, or the passkey). Admins
+  with TOTP and passkey sign-ins are unchanged. `false` restores password-only
+  admin sessions.
+- **rspamd is required for inbound authentication.** rmail itself does not
+  check SPF, DKIM or DMARC on inbound mail; without `RSPAMD_HOST` (startup
+  warning) spoofed sender domains, including your own, are accepted and DMARC
+  `p=reject` is not enforced. `lab/rspamd/local.d/ratelimit.conf` caps each
+  authenticated user at 100 recipients per hour: rspamd adds one per envelope
+  recipient (rmail passes up to 100 per message), so a single message to 100
+  people uses the whole hour; over it submission answers 451. Redis needs
+  `REDIS_PASSWORD` (hex, `openssl rand -hex 24`: it goes into a quoted string
+  in rspamd's config) and uses `noeviction`, so Bayes data is never dropped
+  silently: watch its memory.
+- **ClamAV** reports files over its scan limits and password-protected
+  archives; rmail rejects those with 554. Encrypted PDFs still pass.
+- **`LMTP_BIND`** must be a loopback or private address; set
+  `LMTP_ALLOW_PUBLIC=true` to bind anything else (LMTP has no authentication).
+  `LMTP_ALLOW=<CIDR list>` (e.g. `172.18.0.0/16, 127.0.0.1`) refuses every
+  other peer with `554` at connect; unset, any peer that reaches the port is
+  served.
+- **Quota at RCPT**: the MX refuses a recipient for a full mailbox only when
+  every target of that address (all alias and forward targets) is a local
+  mailbox at or over its quota; otherwise it accepts and delivery decides.
+- **Message trace** keeps sender, recipients and status for 30 days. The
+  compose example sets `MESSAGE_TRACE_SUBJECTS=false` (the binary's default is
+  `true`). Login audit lines with user names and IPs go to the container log,
+  which is rotated (5 x 20 MB per service).
+
+### Reverse proxy, MTA-STS and TLS-RPT
+
+- Let the proxy accept large bodies and stream them: ActiveSync sends up to
+  60 MiB, webmail attachments up to 52 MiB (only on send and draft; other
+  webmail routes take 1 MiB). rmail gives such a body 120 s plus its declared
+  size at 64 KiB/s to arrive, then drops the request. With nginx: `client_max_body_size 64m;` and, for
+  `/Microsoft-Server-ActiveSync` and `/dav/`, `proxy_request_buffering off;`.
+  Nginx Proxy Manager defaults to 1 MiB: add both to the host's custom config.
+- Always pass `X-Forwarded-For` (`proxy_set_header X-Forwarded-For
+  $remote_addr;`) and list the proxy in `HTTP_TRUSTED_PROXIES`.
+- MTA-STS for your domains: publish `_mta-sts.example.com. TXT "v=STSv1;
+  id=20261120"` and serve `https://mta-sts.example.com/.well-known/mta-sts.txt`
+  from the proxy (a static file, valid certificate for `mta-sts.<domain>`):
+
+  ```text
+  version: STSv1
+  mode: testing
+  mx: mail.example.com
+  max_age: 604800
+  ```
+
+  Switch to `mode: enforce` once TLS-RPT reports are clean, and change the
+  `id` whenever the file changes.
+- TLS-RPT: `_smtp._tls.example.com. TXT "v=TLSRPTv1;
+  rua=mailto:tlsrpt@example.com"`.
+
+### Backups and monitoring
+
+- **Database**: `pg-backup` (uid 999, so `backups/db` must be owned by
+  `999:999`) dumps daily and prunes dumps older than 14 days
+  only after a successful dump, so failing dumps never delete good ones. Each
+  good dump touches `backups/db/.last-ok`; the container turns unhealthy when it
+  is older than 26 hours. Alert on that (or on the file's age from the host).
+- **Files**: with `BACKUP_INTERVAL_HOURS` (compose default 24) rmail backs up
+  mail, DKIM keys, DAV, Sieve, TLS files and quarantine into
+  `backups/files/rmail-<time>` whenever the newest backup is that old, keeping
+  `BACKUP_KEEP` (default 7). Every backup is a full copy (up to 1,000,000
+  files and 500 GiB), so size the disk for `BACKUP_KEEP` copies of the mail
+  store or lower `BACKUP_KEEP`. Each good run touches `backups/files/.last-ok`;
+  the rmail healthcheck fails when it is older than the interval plus 2 hours.
+  Files are created under umask 077, so only uid 10001 (`RMAIL_UID`) and root
+  can read them. These are not encrypted and the directory is
+  writable by rmail, so a compromised host reaches them: copy `backups/` off
+  the host with separate credentials (for example `restic` or `age` +
+  `rclone` from cron), together with `secret.key` and `rmail.compose.env`.
+  Restore-test them regularly (`rmail backup restore`).
+- **Health**: the rmail container's healthcheck runs `rmail healthcheck` and
+  `rmail healthcheck disk`, which fails below `MIN_FREE_BYTES` free on `/data`
+  (compose default 2 GiB) or below 1% free inodes.
+- **Push alerts**: set `HEARTBEAT_URL` to an external dead-man's switch (for
+  example a healthchecks.io check); rmail pings it every `HEARTBEAT_INTERVAL`
+  seconds (default 60) and the service alerts when the pings stop.
+- **Pull alerts**: with `MONITORING_ENABLED=true` and `MONITORING_TOKEN`, poll
+  `/api/v1/monitoring/health` and `/api/v1/monitoring/metrics`; the admin API
+  `GET /api/v1/admin/status/thresholds` reports breaches of the queue
+  thresholds (defaults: 1000 active, oldest 24 h, 100 failed, 500 deferred,
+  0 skipped, 1000 SMTP rejections today). Also watch certificate expiry and
+  RBL listings (`rmail healthcheck dnsbl`).
 
 ### Run migrations
 
@@ -153,6 +281,20 @@ before the 2026-11-18 stamping change carries no stamp of ours and counts as
 submitted when delivered; let the queue drain before upgrading if that
 matters. `import-legacy` stamps imported quarantine and needs `MAIL_HOSTNAME`
 (set in `compose.example.yaml`).
+
+Upgrade note (hardening, 2026-11): the compose example now requires
+`OUTBOUND_DNS_SERVER`, `HTTP_TRUSTED_PROXIES`, `REDIS_PASSWORD` and the
+`secret.key` file (see "Production settings"). rmail refuses a key file that
+group or others can access (`chmod 400`), an `ADMIN_API_TOKEN` shorter than 32
+characters, and a public `LMTP_BIND` without `LMTP_ALLOW_PUBLIC=true`. Admins
+without TOTP get an enrolment-only session until they add TOTP or a passkey
+(`ADMIN_REQUIRE_MFA=false` turns that off).
+
+Upgrade note (ops, 2026-11): the compose example now requires
+`LIMIT_NOTICE_ADMIN` (an address, or `off`). `pg-backup` runs as uid 999
+instead of root: run `sudo chown -R 999:999 backups/db` before updating, or
+dumps fail (its healthcheck turns unhealthy). Redis has a healthcheck and
+rspamd waits for it.
 
 `scripts/test-update.sh` exercises both paths against a real PostgreSQL in a
 throwaway compose project (needs Docker; removes everything afterwards): a
@@ -215,8 +357,32 @@ without a limit rule notifies the admin only.
 |---|---|---|
 | `OUTBOUND_SCAN` | `on` when rspamd or ClamAV is configured | `off` sends outbound mail unscanned |
 | `OUTBOUND_SCAN_FAIL` | `defer` | Scanner down: `defer` answers `451 4.3.0` (the client retries), `accept` sends unscanned |
+| `SMTP_MAX_INFLIGHT_DATA_MB` | `250` | Process-wide budget (50–16384) for message bodies being received; one unauthenticated client IP may hold 2 × the maximum message size, one message's worth stays reserved for authenticated and LMTP sessions, and the DATA phase has a 10-minute deadline |
+| `POSTMASTER_ADDRESS` | `OUTBOUND_POSTMASTER`, then `postmaster@<MAIL_HOSTNAME>` | Where `postmaster@` and `abuse@` of every hosted domain go when not provisioned; startup warns if that address is refused |
+| `IMAP_SEARCH_MAX_BYTES` | `1073741824` (1 GiB) | Bytes one IMAP SEARCH may read; over it the command answers `NO [LIMIT]` |
+| `RSPAMD_TIMEOUT_SECS` / `CLAMAV_TIMEOUT_SECS` | `30` | Scanner request timeout (1–300 s); a timeout answers `451` |
+| `SMTP_MAX_CONNECTIONS` / `SMTP_MAX_CONNECTIONS_PER_IP` | `128` / `16` | Concurrent SMTP sessions per listener, total and per client IP |
+| `DKIM_REQUIRED` | `false` | `true` defers mail (`451 4.7.5`) when signing fails instead of sending it unsigned |
+| `OUTBOUND_BIND_V4` / `OUTBOUND_BIND_V6` | unset | Source address for outbound SMTP (must have a matching PTR and SPF) |
+| `OUTBOUND_IPV6` | `on` | `off` never delivers over IPv6 |
+| `QUEUE_EXPIRY_SECS` / `QUEUE_MAX_RETRY_SECS` | `432000` / `14400` | Outbound queue lifetime and longest retry gap; a "delayed" DSN goes out once after 4 h |
+| `ANTISPAM_SUSPECT_THRESHOLD` / `ANTISPAM_SPAM_THRESHOLD` / `ANTISPAM_PHISHING_THRESHOLD` | `0.35` / `0.65` / `0.90` | Local classifier cut-offs; calibrate on your own labelled mail (`antispam-eval`) before relying on them |
 | `LIMIT_NOTICE_ADMIN` | `OUTBOUND_POSTMASTER`, if set | Admin copy of limit notices; `off` sends none |
 | `ITIP_CLIENT_AGENTS` | `Thunderbird,Evolution,eM Client` | CalDAV clients (User-Agent substrings, case-insensitive) that mail meeting invitations themselves; the server sends none for their changes. `none` makes the server schedule for every client |
+
+New installs get default sending limits (migration 0047): 500 recipients a
+day per mailbox and 2000 per domain; past that, mail is refused for the rest
+of the day and the admin is notified. Tune the `*` rows (or add per-mailbox /
+per-domain rows) in `rmail.smtp_submission_box_limits` and
+`rmail.smtp_submission_domain_limits`. They also get a default inbound rule
+(migration 0048) that quarantines executable, script, disk-image and macro
+Office attachments and files HTML attachments to Junk; edit it in the admin
+center's mail flow rules. These rules, the URL block list and the local
+classifier check inbound mail; mail between local mailboxes is scanned by
+ClamAV and rspamd only. Spam training (Junk moves over IMAP, webmail and
+ActiveSync, and quarantine releases) feeds one shared Bayes database, so any
+user's moves train it for everyone; the rspamd Redis data is not part of the
+backups (losing it means retraining).
 
 ### Import from an existing server
 
@@ -238,6 +404,11 @@ docker compose -f compose.example.yaml --env-file rmail.compose.env \
 docker compose -f compose.example.yaml --env-file rmail.compose.env \
   --profile tools run --rm import import-legacy /data /data/dav /data/sieve /data/quarantine
 ```
+
+Imported password hashes keep their cost (often SHA512-CRYPT with the default
+5000 rounds; rmail creates new ones with 100000). They are strengthened only
+when the password is changed: rmail does not rehash at login, because a hash
+change deletes the account's passkeys. Ask users to change their password.
 
 Webmail settings from the legacy webmail database: the default identity's
 name and signature (HTML signatures become plain text) and canned responses
@@ -263,6 +434,20 @@ clients resync them once.
 Mail itself is used in place (same Maildir layout, UIDs from
 `dovecot-uidlist`). Set `RMAIL_UID`/`RMAIL_GID` to the owner of the imported
 mailbox directory.
+
+A Poste.io data copy needs three fixes before rmail starts on it (all in the
+copy, as root; the import does not change them). Delete the symlinks only
+**after** `import-legacy`: it finds each mailbox's active Sieve script through
+them, and without them it imports none.
+
+- `queue/` is Poste.io's spool, owned by another uid. Check that it holds no
+  files, then delete it; rmail creates its own queue there.
+- Each mailbox has a `.dovecot.sieve` symlink. rmail uses the imported Sieve
+  store instead, and the file backup refuses symlinks, so delete them once
+  the import has run:
+  `find data -type l -name .dovecot.sieve -delete`.
+- `quarantine/` and `roundcube/` belong to other uids; `chown -R` them to
+  `RMAIL_UID:RMAIL_GID`, or the file backup cannot read them.
 
 Calendar and contact clients do not need a full resync after the import:
 
@@ -326,7 +511,7 @@ dependency/            Dependency inventory and CVE audit
 - **SMTP**: inbound MX on 25, authenticated submission on 587 (STARTTLS) and
   465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits
   with notice mails, rspamd/ClamAV scanning of outbound mail, relay ACLs,
-  connection checks, DNSBL and URIBL lookups.
+  connection checks (early talker, HELO, FCrDNS, karma) and DNSBL lookups.
 - **Sender authentication and policy**: SPF, DKIM signing and verification,
   DMARC with aggregate reports, SRS for forwarded mail, MTA-STS, greylisting,
   sender allow/block lists and mail flow rules.
@@ -335,12 +520,19 @@ dependency/            Dependency inventory and CVE audit
   and admin release. When rspamd or ClamAV give no verdict the message is
   deferred with `451`. When the classifier gives none, the message is accepted
   and held; the scan is retried every 5 minutes for up to 24 hours, then the
-  message goes to Junk marked `X-Rmail-Antispam: unscanned`.
+  message goes to Junk marked `X-Rmail-Antispam: unscanned`. A message the
+  classifier can never scan (it exceeds the snapshot limits) goes to Junk
+  marked `unscanned` right away. The classifier judges the HTML part when
+  there is one (what mail clients show), and it sees rmail's own
+  SPF/DKIM/DMARC results.
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.
 - **Mail access**: IMAP and POP3 over Maildir, ManageSieve, LMTP, per-user and
-  per-domain quotas.
+  per-domain quotas. ManageSieve keeps inactive scripts too (under
+  `SIEVE_STORE_DIR/managesieve/`); only the active one runs at delivery. A
+  stored script that no longer validates is skipped with a log line (that
+  mailbox gets plain delivery) instead of stopping the server.
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
   attachments, all attachments as one ZIP, folder subscriptions shared with
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
@@ -501,8 +693,7 @@ All rights reserved — private repository.
 Third-party notices are in `LICENSES/` and are copied into the image under
 `/usr/share/doc/rmail/licenses/`:
 
-- Haraka, Haraka email-address and Haraka utils — MIT
-- Ada URL (IDNA tables) — MIT
+- Haraka and Haraka utils — MIT
 - Unicode data — Unicode License v3
 - Selawik font — SIL Open Font License 1.1
 - Lucide icons — ISC

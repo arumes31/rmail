@@ -29,6 +29,8 @@ use crate::admin_auth::AdminAuthorizer;
 use crate::lmtp::Failure;
 
 const CACHE_TTL: Duration = Duration::from_secs(30);
+/// Wait before retrying a failed load.
+const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_RULES: i64 = 500;
 const MAX_ITEMS: usize = 20;
 const MAX_TEXT: usize = 500;
@@ -212,9 +214,11 @@ pub struct MessageFacts<'a> {
 
 /// Attachment file names, lowercase: the decoded names (RFC 2231 / 2047) of
 /// every part in the webmail and the (deeper) IMAP view, bounded by their
-/// part budgets, plus up to 200 raw `filename=` / `name=` values found
-/// anywhere in the message (RFC 2231 `name*=` forms come from the decoded
-/// names only).
+/// part budgets, plus up to 200 raw `filename=` / `name=` values from any
+/// `Content-*` header line (or its continuation) in the message, so names in
+/// MIME too broken for the parsers still count while body text such as
+/// "set filename=x.exe" does not (RFC 2231 `name*=` forms come from the
+/// decoded names only).
 fn attachment_names(message: &[u8]) -> Vec<String> {
     let mut names: Vec<String> = crate::mime::parts(message)
         .into_iter()
@@ -226,23 +230,41 @@ fn attachment_names(message: &[u8]) -> Vec<String> {
         }
     });
     let raw_limit = names.len() + 200;
-    let text = String::from_utf8_lossy(message).to_ascii_lowercase();
-    for key in ["filename=", "name="] {
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find(key) {
-            let after = &rest[at + key.len()..];
-            let value: String = if let Some(quoted) = after.strip_prefix('"') {
-                quoted.chars().take_while(|c| *c != '"').collect()
-            } else {
-                after
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && *c != ';')
-                    .collect()
-            };
-            if !value.is_empty() && names.len() < raw_limit {
-                names.push(value);
+    // Line by line, so the message is never copied whole. Base64 bodies never
+    // hold `content-` (`-` is not in the alphabet).
+    let mut in_content_header = false;
+    'lines: for line in message.split(|&byte| byte == b'\n') {
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            in_content_header = line
+                .get(..8)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"content-"));
+        }
+        if !in_content_header {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line[..line.len().min(4096)]).to_ascii_lowercase();
+        for key in ["filename=", "name="] {
+            let mut rest = line.as_str();
+            while let Some(at) = rest.find(key) {
+                let after = &rest[at + key.len()..];
+                // Names are at most 255 characters.
+                let value: String = if let Some(quoted) = after.strip_prefix('"') {
+                    quoted.chars().take_while(|c| *c != '"').take(255).collect()
+                } else {
+                    after
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && *c != ';')
+                        .take(255)
+                        .collect()
+                };
+                if !value.is_empty() {
+                    names.push(value);
+                    if names.len() >= raw_limit {
+                        break 'lines;
+                    }
+                }
+                rest = after;
             }
-            rest = after;
         }
     }
     names
@@ -250,7 +272,7 @@ fn attachment_names(message: &[u8]) -> Vec<String> {
 
 fn address_matches(pattern: &str, address: &str) -> bool {
     let pattern = pattern.trim().to_ascii_lowercase();
-    let address = address.trim().to_ascii_lowercase();
+    let address = address.trim().trim_end_matches('.').to_ascii_lowercase();
     if let Some(domain) = pattern.strip_prefix('@') {
         return address
             .rsplit_once('@')
@@ -287,9 +309,20 @@ impl View<'_> {
     /// Header fields with lowercase values.
     fn fields(&self) -> &[(String, String)] {
         self.fields.get_or_init(|| {
+            // Conditions see the value as readers show it (RFC 2047 encoded
+            // words decoded, so `=?UTF-8?B?...?=` cannot hide a word) and the
+            // raw value; unfolded values hold no `\n`, so no match spans both.
             crate::mime::header_fields(crate::mime::split(self.facts.message).0)
                 .into_iter()
-                .map(|(name, value)| (name, value.to_lowercase()))
+                .map(|(name, value)| {
+                    let decoded = crate::mime::decode_words(&value);
+                    let value = if decoded == value {
+                        value
+                    } else {
+                        format!("{value}\n{decoded}")
+                    };
+                    (name, value.to_lowercase())
+                })
                 .collect()
         })
     }
@@ -323,7 +356,10 @@ fn condition_matches(condition: &Condition, view: &View<'_>) -> bool {
             let names = view.names.get_or_init(|| attachment_names(facts.message));
             extensions.iter().any(|ext| {
                 let ext = format!(".{}", ext.trim_start_matches('.').to_ascii_lowercase());
-                names.iter().any(|n| n.ends_with(&ext))
+                // Windows drops trailing dots and spaces: `x.exe.` saves as `x.exe`.
+                names
+                    .iter()
+                    .any(|n| n.trim_end_matches(['.', ' ']).ends_with(&ext))
             })
         }
         Condition::SizeOver { bytes } => facts.message.len() as u64 > *bytes,
@@ -376,8 +412,13 @@ pub fn evaluate(rules: &[Rule], facts: &MessageFacts<'_>) -> Outcome {
 pub struct MailRules {
     pool: PgPool,
     runtime: tokio::runtime::Handle,
-    cache: Mutex<(Option<Instant>, Arc<Vec<Rule>>)>,
+    /// (refresh due at, rules; `None` until the first successful load).
+    cache: Mutex<(Option<Instant>, Option<Rules>)>,
+    /// Held by the one thread reloading; the others use the stale rules.
+    loader: Mutex<()>,
 }
+
+type Rules = Arc<Vec<Rule>>;
 
 impl MailRules {
     /// Must be called inside the Tokio runtime that serves lookups.
@@ -385,14 +426,17 @@ impl MailRules {
         Arc::new(Self {
             pool,
             runtime: tokio::runtime::Handle::current(),
-            cache: Mutex::new((None, Arc::new(Vec::new()))),
+            cache: Mutex::new((None, None)),
+            loader: Mutex::new(()),
         })
     }
 
     /// Enabled rules for one direction, in priority order (blocking).
-    pub fn for_direction(&self, inbound: bool) -> Vec<Rule> {
-        let all = self.all();
-        all.iter()
+    /// `None` while the rules have never been loaded (database down).
+    pub fn for_direction(&self, inbound: bool) -> Option<Vec<Rule>> {
+        let all = self.all()?;
+        let rules = all
+            .iter()
             .filter(|r| {
                 r.enabled
                     && match r.applies_to {
@@ -402,14 +446,33 @@ impl MailRules {
                     }
             })
             .cloned()
-            .collect()
+            .collect();
+        Some(rules)
     }
 
-    fn all(&self) -> Arc<Vec<Rule>> {
-        if let Ok(cache) = self.cache.lock()
-            && cache.0.is_some_and(|at| at.elapsed() < CACHE_TTL)
-        {
-            return cache.1.clone();
+    fn all(&self) -> Option<Rules> {
+        let fresh = || {
+            let cache = self.cache.lock().ok()?;
+            cache
+                .0
+                .is_some_and(|due| Instant::now() < due)
+                .then(|| cache.1.clone())
+        };
+        if let Some(rules) = fresh() {
+            return rules;
+        }
+        // Single flight: while one thread loads, the others answer from the
+        // stale cache (or `None`) instead of piling up on the database.
+        let _loading = match self.loader.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return self.cache.lock().ok().and_then(|cache| cache.1.clone());
+            }
+        };
+        // Another thread may have finished a load meanwhile.
+        if let Some(rules) = fresh() {
+            return rules;
         }
         let loaded = self.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), load(&self.pool)).await
@@ -418,9 +481,19 @@ impl MailRules {
             Ok(cache) => cache,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // On a database error keep the last good rules.
-        if let Ok(Ok(rules)) = loaded {
-            *cache = (Some(Instant::now()), Arc::new(rules));
+        match loaded {
+            Ok(Ok(rules)) => *cache = (Some(Instant::now() + CACHE_TTL), Some(Arc::new(rules))),
+            // Keep the last good rules and retry later, so a database outage
+            // does not stall every message for the load timeout.
+            // Single flight: one log line per failed load cycle.
+            Ok(Err(error)) => {
+                eprintln!("mail rules: load failed: {error}");
+                cache.0 = Some(Instant::now() + ERROR_BACKOFF);
+            }
+            Err(_) => {
+                eprintln!("mail rules: load timed out");
+                cache.0 = Some(Instant::now() + ERROR_BACKOFF);
+            }
         }
         cache.1.clone()
     }
@@ -704,6 +777,9 @@ mod tests {
             b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"safe.txt\"; filename*=UTF-8''evil.exe\r\n\r\nMZ\r\n--b--\r\n",
             // Inside a forwarded message, which IMAP clients open.
             b"Content-Type: message/rfc822\r\n\r\nContent-Type: application/octet-stream; name*=''x%2eexe\r\n\r\nMZ\r\n",
+            // Windows saves `x.exe.` and `x.exe ` as `x.exe`.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"x.exe.\"\r\n\r\nMZ\r\n--b--\r\n",
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"x.exe \"\r\n\r\nMZ\r\n--b--\r\n",
         ] {
             let outcome = evaluate(&rules, &facts(message));
             assert!(outcome.junk, "{}", String::from_utf8_lossy(message));
@@ -712,5 +788,117 @@ mod tests {
         let two_from: &[u8] =
             b"From: x@blocked.example\r\nFrom: ok@fine.example\r\nSubject: s\r\n\r\nbody\r\n";
         assert!(evaluate(&rules, &facts(two_from)).reject.is_some());
+        // An encoded-word subject is matched decoded.
+        let subject_rule = vec![rule(
+            r#"{"name":"s","conditions":[{"type":"subject_contains","value":"invoice"}],"actions":[{"type":"junk"}]}"#,
+        )];
+        // "=?UTF-8?B?SW52b2ljZSBkdWU=?=" is "Invoice due".
+        let encoded: &[u8] =
+            b"From: ok@fine.example\r\nSubject: =?UTF-8?B?SW52b2ljZSBkdWU=?=\r\n\r\nbody\r\n";
+        assert!(evaluate(&subject_rule, &facts(encoded)).junk);
+        // Body text naming a file is no attachment.
+        let prose: &[u8] =
+            b"From: ok@fine.example\r\nSubject: s\r\n\r\nRun it with filename=setup.exe or name=\"x.exe\"\r\n";
+        assert!(!evaluate(&rules, &facts(prose)).junk);
+        // A header the MIME parsers cannot place still counts.
+        let broken: &[u8] = b"From: ok@fine.example\r\nContent-Type: multipart/mixed\r\n\r\n\
+Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
+        assert!(evaluate(&rules, &facts(broken)).junk);
+    }
+
+    #[test]
+    fn seeded_attachment_rules_are_valid_and_match() {
+        let sql = include_str!("../migrations/0048_default_attachment_rules.sql");
+        let arrays: Vec<&str> = sql
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('\'')?.split_once("]'"))
+            .map(|(json, _)| json)
+            .collect();
+        let rules: Vec<Rule> = arrays
+            .chunks(2)
+            .map(|pair| Rule {
+                id: 0,
+                name: "seeded".into(),
+                priority: 10,
+                enabled: true,
+                applies_to: Direction::Inbound,
+                conditions: serde_json::from_str(&format!("{}]", pair[0])).unwrap(),
+                actions: serde_json::from_str(&format!("{}]", pair[1])).unwrap(),
+                stop: false,
+            })
+            .collect();
+        assert_eq!(rules.len(), 2);
+        rules.iter().for_each(|r| r.validate().unwrap());
+        let recipients = vec!["boss@example.test".to_owned()];
+        let attached = |name: &str| {
+            let message = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\nx\r\n--b--\r\n"
+            );
+            let outcome = evaluate(
+                &rules,
+                &MessageFacts {
+                    sender: None,
+                    recipients: &recipients,
+                    message: message.as_bytes(),
+                },
+            );
+            (outcome.quarantine, outcome.junk)
+        };
+        assert_eq!(attached("Invoice.EXE"), (true, false));
+        assert_eq!(attached("report.docm"), (true, false));
+        for name in [
+            "a.xlsb",
+            "run.PS1",
+            "x.dll",
+            "note.one",
+            "disk.vhdx",
+            "app.msix",
+            "link.url",
+            "remote.rdp",
+            "pack.cab",
+        ] {
+            assert_eq!(attached(name), (true, false), "{name}");
+        }
+        assert_eq!(attached("page.html"), (false, true));
+        assert_eq!(attached("logo.svg"), (false, true));
+        assert_eq!(attached("saved.mhtml"), (false, true));
+        assert_eq!(attached("report.pdf"), (false, false));
+    }
+
+    #[test]
+    fn a_failed_load_backs_off_and_reports_never_loaded() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rules = {
+            let _entered = runtime.enter();
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(200))
+                .connect_lazy("postgres://rmail@127.0.0.1:1/rmail")
+                .unwrap();
+            MailRules::new(pool)
+        };
+        assert!(rules.for_direction(true).is_none());
+        // The next call within the backoff does not touch the database.
+        let started = Instant::now();
+        assert!(rules.for_direction(true).is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        let due = rules.cache.lock().unwrap().0.unwrap();
+        assert!(due <= Instant::now() + ERROR_BACKOFF);
+
+        // While another thread loads, a due refresh answers from the stale
+        // rules without loading (the cache stays untouched).
+        let stale = Instant::now() - Duration::from_secs(1);
+        *rules.cache.lock().unwrap() = (
+            Some(stale),
+            Some(Arc::new(vec![rule(
+                r#"{"name":"r","conditions":[{"type":"size_over","bytes":1}],"actions":[{"type":"junk"}]}"#,
+            )])),
+        );
+        let held = rules.loader.lock().unwrap();
+        assert_eq!(rules.for_direction(true).map(|r| r.len()), Some(1));
+        assert_eq!(rules.cache.lock().unwrap().0, Some(stale));
+        drop(held);
     }
 }

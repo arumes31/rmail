@@ -120,10 +120,15 @@ fn in_net(ip: IpAddr, net: IpAddr, bits: u8) -> bool {
 }
 
 fn matches(pattern: &Pattern, ip: Option<IpAddr>, senders: &[String]) -> bool {
+    // `user@example.org.` (a trailing root dot is accepted at MAIL) is the
+    // same sender as `user@example.org`; `user+tag@` is also `user@`.
+    let senders = senders.iter().map(|s| s.trim_end_matches('.'));
     match pattern {
         Pattern::Net(net, bits) => ip.is_some_and(|ip| in_net(ip, *net, *bits)),
-        Pattern::Address(address) => senders.iter().any(|s| s == address),
-        Pattern::Domain(domain) => senders.iter().any(|s| {
+        Pattern::Address(address) => senders.into_iter().any(|s| {
+            s == address || crate::mx::without_plus_tag(s).is_some_and(|base| base == *address)
+        }),
+        Pattern::Domain(domain) => senders.into_iter().any(|s| {
             s.rsplit_once('@').is_some_and(|(_, d)| {
                 d == domain
                     || d.strip_suffix(domain.as_str())
@@ -384,6 +389,11 @@ mod tests {
         assert!(!matches(&domain, None, &senders(&["a@badexample.com"])));
         let (_, address) = parse_pattern("Boss@Example.com").unwrap();
         assert!(matches(&address, None, &senders(&["boss@example.com"])));
+        // A trailing root dot or a subaddress does not slip past the list.
+        assert!(matches(&address, None, &senders(&["boss@example.com."])));
+        assert!(matches(&address, None, &senders(&["boss+x@example.com"])));
+        assert!(matches(&domain, None, &senders(&["a@example.com."])));
+        assert!(matches(&domain, None, &senders(&["a@mail.example.com."])));
         assert!(!matches(&address, None, &senders(&["other@example.com"])));
         for bad in ["", "not a pattern", "1.2.3.4/33", "@", "a@b", "x/24"] {
             assert!(parse_pattern(bad).is_none(), "{bad}");

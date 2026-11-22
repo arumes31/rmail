@@ -323,7 +323,9 @@ impl AcmeManager {
         {
             let status = self.lock_status();
             if status.consecutive_failures > 0
-                && status.next_check.is_some_and(|next| unix_now() < next)
+                && status
+                    .next_check
+                    .is_some_and(|next| crate::util::unix_now() < next)
             {
                 return false;
             }
@@ -339,8 +341,8 @@ impl AcmeManager {
         let not_after_secs = not_after
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
-        let days_remaining =
-            not_after_secs.map(|secs| (secs as i64 - unix_now() as i64).div_euclid(86_400));
+        let days_remaining = not_after_secs
+            .map(|secs| (secs as i64 - crate::util::unix_now() as i64).div_euclid(86_400));
         json!({
             "enabled": true,
             "directory_url": self.config.directory_url,
@@ -384,7 +386,7 @@ impl AcmeManager {
                 self.config.renew_before_days,
             )
         };
-        self.lock_status().last_check = Some(unix_now());
+        self.lock_status().last_check = Some(crate::util::unix_now());
         let Some(reason) = reason else {
             self.lock_status().last_result = Some("not_due");
             return Ok(CheckOutcome::NotDue);
@@ -395,7 +397,7 @@ impl AcmeManager {
         {
             let mut status = self.lock_status();
             status.running = true;
-            status.last_attempt = Some(unix_now());
+            status.last_attempt = Some(crate::util::unix_now());
         }
         let result = self.issue().await;
         self.running.store(false, Ordering::SeqCst);
@@ -607,7 +609,7 @@ impl AcmeManager {
                 Ok(_) => CHECK_INTERVAL,
                 Err(_) => failure_backoff(self.lock_status().consecutive_failures),
             };
-            self.lock_status().next_check = Some(unix_now() + wait.as_secs());
+            self.lock_status().next_check = Some(crate::util::unix_now() + wait.as_secs());
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.trigger.notified() => force = true,
@@ -687,12 +689,6 @@ fn acme_error(error: instant_acme::Error) -> String {
         .chars()
         .take(MAX_ERROR_CHARS)
         .collect()
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
 }
 
 #[cfg(test)]
@@ -861,7 +857,7 @@ mod tests {
         assert_eq!(status["running"], false);
         assert!(!directory.path().join("acme").join("account.json").exists());
         // A manual renew waits out the failure backoff.
-        manager.lock_status().next_check = Some(unix_now() + 3600);
+        manager.lock_status().next_check = Some(crate::util::unix_now() + 3600);
         assert!(!manager.trigger());
         manager.lock_status().next_check = Some(0);
         assert!(manager.trigger());

@@ -42,11 +42,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-/// Default classifier endpoint inside a private compose network.
-pub const DEFAULT_CLASSIFIER_PATH: &str = "/v1/systemone";
-/// Default llama.cpp completion endpoint inside a private compose network.
-pub const DEFAULT_LLM_PATH: &str = "/completion";
-
 /// Server configuration from the environment; `None` when
 /// `ANTISPAM_CLASSIFIER_URL` is unset.
 ///
@@ -56,6 +51,7 @@ pub const DEFAULT_LLM_PATH: &str = "/completion";
 /// ANTISPAM_TOKEN_FILE=/run/secrets/laya-token             classifier bearer
 /// ANTISPAM_CA_FILE / ANTISPAM_CLIENT_CERT_FILE / ANTISPAM_CLIENT_KEY_FILE   https
 /// ANTISPAM_GRAY_BAND=0.35-0.65                            scores the LLM reviews
+/// ANTISPAM_SUSPECT_THRESHOLD / _SPAM_ / _PHISHING_THRESHOLD   0..1, ascending
 /// ```
 pub fn config_from_lookup(
     lookup: impl Fn(&str) -> Option<String>,
@@ -102,6 +98,10 @@ pub fn config_from_lookup(
     };
     let mut classifier = endpoint(&classifier_url)?;
     if let Some(token) = read("ANTISPAM_TOKEN_FILE")? {
+        // A bearer over plain http may only travel to a local sidecar.
+        if classifier.tls().is_none() && !private_host(classifier.host()) {
+            return Err("ANTISPAM_TOKEN_FILE needs https unless the classifier host is private");
+        }
         let token = String::from_utf8(token).map_err(|_| "ANTISPAM_TOKEN_FILE is not UTF-8")?;
         classifier = classifier
             .with_bearer(token.trim().trim_start_matches('\u{feff}'))
@@ -114,11 +114,41 @@ pub fn config_from_lookup(
     AntispamConfig::new(
         Some(classifier),
         llm,
-        gray_band(lookup("ANTISPAM_GRAY_BAND").as_deref())?,
+        thresholds(&lookup)?,
         Limits::default(),
     )
     .map(Some)
     .map_err(|_| "invalid antispam configuration")
+}
+
+/// [`gray_band`] plus the `ANTISPAM_*_THRESHOLD` overrides, validated.
+fn thresholds(lookup: &impl Fn(&str) -> Option<String>) -> Result<Thresholds, &'static str> {
+    let mut thresholds = gray_band(lookup("ANTISPAM_GRAY_BAND").as_deref())?;
+    for (key, slot) in [
+        ("ANTISPAM_SUSPECT_THRESHOLD", &mut thresholds.suspect),
+        ("ANTISPAM_SPAM_THRESHOLD", &mut thresholds.spam),
+        ("ANTISPAM_PHISHING_THRESHOLD", &mut thresholds.phishing),
+    ] {
+        if let Some(value) = lookup(key).filter(|v| !v.trim().is_empty()) {
+            *slot = value
+                .trim()
+                .parse()
+                .map_err(|_| "ANTISPAM_*_THRESHOLD must be a number between 0 and 1")?;
+        }
+    }
+    thresholds
+        .validate()
+        .map_err(|_| "ANTISPAM thresholds must satisfy 0 <= suspect < spam < phishing <= 1")?;
+    Ok(thresholds)
+}
+
+/// Loopback or private IP, or a single-label (compose service) name.
+fn private_host(host: &str) -> bool {
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+        Err(_) => !host.contains('.'),
+    }
 }
 
 /// Default thresholds with the uncertain band from `ANTISPAM_GRAY_BAND`
@@ -1033,6 +1063,66 @@ mod tests {
         for bad in ["0.7-0.3", "x-1", "0.5", "-0.1-0.5", "0.2-1.5"] {
             assert!(gray_band(Some(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn thresholds_come_from_the_environment() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert_eq!(thresholds(&env(&[])).unwrap(), Thresholds::default());
+        let set = thresholds(&env(&[
+            ("ANTISPAM_SUSPECT_THRESHOLD", "0.5"),
+            ("ANTISPAM_SPAM_THRESHOLD", " 0.95 "),
+            ("ANTISPAM_PHISHING_THRESHOLD", "0.99"),
+        ]))
+        .unwrap();
+        assert_eq!((set.suspect, set.spam, set.phishing), (0.5, 0.95, 0.99));
+        for bad in [
+            &[("ANTISPAM_SPAM_THRESHOLD", "0.95")][..],
+            &[("ANTISPAM_SPAM_THRESHOLD", "x")],
+            &[("ANTISPAM_PHISHING_THRESHOLD", "1.5")],
+            &[("ANTISPAM_SUSPECT_THRESHOLD", "0.7")],
+        ] {
+            assert!(thresholds(&env(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn plain_http_token_needs_a_private_host() {
+        for host in [
+            "laya",
+            "localhost",
+            "127.0.0.1",
+            "10.0.0.5",
+            "192.168.1.2",
+            "[::1]",
+            "[fd00::1]",
+        ] {
+            assert!(private_host(host), "{host}");
+        }
+        for host in ["laya.example.com", "8.8.8.8", "[2001:db8::1]"] {
+            assert!(!private_host(host), "{host}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "secret").unwrap();
+        let token = token.to_str().unwrap().to_owned();
+        let config = |url: &'static str| {
+            let token = token.clone();
+            config_from_lookup(move |key| match key {
+                "ANTISPAM_CLASSIFIER_URL" => Some(url.to_owned()),
+                "ANTISPAM_TOKEN_FILE" => Some(token.clone()),
+                _ => None,
+            })
+        };
+        assert!(config("http://laya:8080/v1/systemone").is_ok());
+        assert!(config("http://laya.example.com:8080/v1/systemone").is_err());
     }
 
     #[test]

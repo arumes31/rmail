@@ -665,6 +665,11 @@ where
         }
     }
 
+    /// Put in one of the user's stored inactive scripts (after login).
+    pub fn seed_script(&mut self, name: &str, content: &[u8]) {
+        let _ = self.store.put(name, content);
+    }
+
     pub fn store(&self) -> &ScriptStore {
         &self.store
     }
@@ -1439,7 +1444,7 @@ fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
 pub async fn serve(
     listener: tokio::net::TcpListener,
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
+    stop: tokio::sync::watch::Receiver<bool>,
     require_tls: bool,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     passdb: Option<crate::login_passdb::PassdbAuth>,
@@ -1448,72 +1453,46 @@ pub async fn serve(
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
 ) -> Result<(), &'static str> {
     let _ = tls; // Available for ManageSieve STARTTLS capability
-    let mut sessions = tokio::task::JoinSet::new();
-    let permits = session_permits();
-    let slots = std::sync::Arc::new(crate::imap::ConnectionSlots::default());
-
-    loop {
-        if *stop.borrow() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
-                }
+    // shortcut: logged-in sessions keep their per-IP slot (sessions end after 300 s).
+    let busy = Some(&b"BYE \"Too many connections from your address\"\r\n"[..]);
+    crate::imap::serve_sessions(
+        listener,
+        stop,
+        session_permits(),
+        auditor.as_deref(),
+        "managesieve",
+        busy,
+        |stream, peer, slot| {
+            let tls = tls.clone();
+            let stats = stats.clone();
+            let passdb = passdb.clone();
+            let library = library.clone();
+            let guard = LoginGuard {
+                peer: Some(peer.ip()),
+                auditor: auditor.clone(),
+                throttle: throttle.clone(),
+                secure: Default::default(),
+            };
+            async move {
+                let _slot = slot;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    handle_sieve_session(
+                        stream,
+                        tls,
+                        require_tls,
+                        stats,
+                        passdb,
+                        library,
+                        guard,
+                        deadline,
+                    ),
+                )
+                .await;
             }
-            joined = sessions.join_next(), if !sessions.is_empty() => {
-                // A panicked session is contained; the listener keeps serving.
-                // Panic text may carry session data, so only the event is logged.
-                if matches!(joined, Some(Err(_))) {
-                    eprintln!("managesieve session panicked");
-                }
-            }
-            accepted = listener.accept() => {
-                // accept() also reports per-connection network errors and
-                // EMFILE; one bad client must not stop the listener.
-                let Ok((stream, peer)) = accepted else {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                };
-                // Addresses with too many failed logins are refused for a while.
-                if auditor.as_ref().is_some_and(|a| a.is_blocked(peer.ip())) {
-                    continue;
-                }
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    continue;
-                };
-                // shortcut: logged-in sessions keep their per-IP slot (sessions end after 300 s).
-                let Some(slot) = crate::imap::LoginSlot::acquire(&slots, peer.ip()) else {
-                    let mut stream = stream;
-                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"BYE \"Too many connections from your address\"\r\n").await;
-                    continue;
-                };
-                let tls = tls.clone();
-                let stats = stats.clone();
-                let passdb = passdb.clone();
-                let library = library.clone();
-                let guard = LoginGuard {
-                    peer: Some(peer.ip()),
-                    auditor: auditor.clone(),
-                    throttle: throttle.clone(),
-                    secure: Default::default(),
-                };
-                sessions.spawn(async move {
-                    let _permit = permit;
-                    let _slot = slot;
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-                    let _ = tokio::time::timeout_at(deadline, handle_sieve_session(stream, tls, require_tls, stats, passdb, library, guard, deadline)).await;
-                });
-            }
-        }
-    }
-
-    sessions.abort_all();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while sessions.join_next().await.is_some() {}
-    })
+        },
+    )
     .await;
     Ok(())
 }
@@ -1561,6 +1540,7 @@ async fn handle_sieve_session(
         library,
         loaded: false,
         synced: None,
+        synced_state: crate::sieve_store::ManageSieveState::default(),
     };
     let outcome = run_sieve_session(&mut stream, &mut session, &mut sync, deadline, true).await?;
     let SieveLoopEnd::StartTls = outcome else {
@@ -1578,11 +1558,14 @@ async fn handle_sieve_session(
     Ok(())
 }
 
-/// Keeps the session's active script and the user's stored script equal.
+/// Keeps the session's scripts and the user's stored ones equal: the active
+/// script in the delivery library, its name and the inactive scripts in the
+/// ManageSieve state, so nothing a client uploads is lost at disconnect.
 struct LibrarySync {
     library: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
     loaded: bool,
     synced: Option<Vec<u8>>,
+    synced_state: crate::sieve_store::ManageSieveState,
 }
 
 impl LibrarySync {
@@ -1595,25 +1578,67 @@ impl LibrarySync {
         };
         if !self.loaded {
             self.loaded = true;
+            let state = library.read_state(&identity).unwrap_or_else(|_| {
+                eprintln!("managesieve: stored scripts of a user are unreadable");
+                crate::sieve_store::ManageSieveState::default()
+            });
+            for (name, text) in &state.inactive {
+                session.seed_script(name, text.as_bytes());
+            }
             if let Ok(Some(text)) = library.read(&identity) {
-                session.seed_active("rmail", text.as_bytes());
+                let name = state.active_name.as_deref().unwrap_or("rmail");
+                session.seed_active(name, text.as_bytes());
             }
             self.synced = active_script(session);
+            self.synced_state = session_state(session);
             return;
         }
         let active = active_script(session);
-        if active == self.synced {
-            return;
+        if active != self.synced {
+            let saved = match &active {
+                Some(content) => library.write(&identity, &String::from_utf8_lossy(content)),
+                None => library.remove(&identity),
+            };
+            if saved.is_ok() {
+                self.synced = active;
+            } else {
+                // Keep the stored state as it was too: otherwise the old
+                // active script would be in neither place. Both are retried
+                // after the next command.
+                eprintln!("managesieve: could not store the active script");
+                return;
+            }
         }
-        let saved = match &active {
-            Some(content) => library.write(&identity, &String::from_utf8_lossy(content)),
-            None => library.remove(&identity),
-        };
-        if saved.is_ok() {
-            self.synced = active;
-        } else {
-            eprintln!("managesieve: could not store the active script");
+        let state = session_state(session);
+        if state != self.synced_state {
+            if library.write_state(&identity, &state).is_ok() {
+                self.synced_state = state;
+            } else {
+                eprintln!("managesieve: could not store the inactive scripts");
+            }
         }
+    }
+}
+
+/// The session's scripts other than the active one, and the active name.
+fn session_state<A: Authenticator, V: ScriptValidator>(
+    session: &Session<A, V>,
+) -> crate::sieve_store::ManageSieveState {
+    let store = session.store();
+    crate::sieve_store::ManageSieveState {
+        active_name: store.active().map(str::to_owned),
+        inactive: store
+            .list()
+            .into_iter()
+            .filter(|(_, active)| !active)
+            .filter_map(|(name, _)| {
+                let content = store.get(name)?;
+                Some((
+                    name.to_owned(),
+                    String::from_utf8_lossy(content).into_owned(),
+                ))
+            })
+            .collect(),
     }
 }
 
@@ -1682,6 +1707,72 @@ where
         }
     }
     Ok(SieveLoopEnd::Closed)
+}
+
+#[cfg(test)]
+mod library_sync_tests {
+    use super::*;
+
+    fn signed_in() -> Session<InMemoryAuthenticator, Utf8ScriptValidator> {
+        let mut session = Session::new(
+            Limits::default(),
+            InMemoryAuthenticator::new().add_user("alice@example.test", "secret"),
+            Utf8ScriptValidator,
+        )
+        .unwrap()
+        .with_tls_policy(true, true);
+        let plain = base64::engine::general_purpose::STANDARD
+            .encode("alice@example.test\0alice@example.test\0secret");
+        let reply = session.feed(format!("AUTHENTICATE \"PLAIN\" \"{plain}\"\r\n").as_bytes());
+        assert!(String::from_utf8_lossy(&reply).contains("OK"));
+        session
+    }
+
+    fn put(
+        session: &mut Session<InMemoryAuthenticator, Utf8ScriptValidator>,
+        name: &str,
+        body: &str,
+    ) {
+        let wire = format!("PUTSCRIPT \"{name}\" {{{}+}}\r\n{body}\r\n", body.len());
+        let reply = String::from_utf8_lossy(&session.feed(wire.as_bytes())).into_owned();
+        assert!(reply.starts_with("OK"), "{reply}");
+    }
+
+    #[test]
+    fn inactive_scripts_and_the_active_name_survive_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let library = crate::sieve_store::SieveLibrary::shared(root.path()).unwrap();
+        let sync = || LibrarySync {
+            library: Some(library.clone()),
+            loaded: false,
+            synced: None,
+            synced_state: crate::sieve_store::ManageSieveState::default(),
+        };
+
+        let mut first = signed_in();
+        let mut state = sync();
+        state.after(&mut first);
+        put(&mut first, "draft", "discard;\n");
+        put(&mut first, "main", "keep;\n");
+        let reply = String::from_utf8_lossy(&first.feed(b"SETACTIVE \"main\"\r\n")).into_owned();
+        assert!(reply.starts_with("OK"), "{reply}");
+        state.after(&mut first);
+        drop(first);
+
+        // A new session sees both, with `main` still the active one.
+        let mut second = signed_in();
+        sync().after(&mut second);
+        assert_eq!(
+            second.store().list(),
+            vec![("draft", false), ("main", true)]
+        );
+        assert_eq!(second.store().get("draft"), Some(b"discard;\n".as_slice()));
+        // Delivery only ever loads the active script.
+        assert_eq!(
+            library.read("alice@example.test").unwrap().as_deref(),
+            Some("keep;\n")
+        );
+    }
 }
 
 #[cfg(test)]

@@ -225,6 +225,7 @@ pub async fn serve(
         listener,
         config,
         limits,
+        None,
         move || delivery.sink(),
         stats,
         registry,
@@ -234,11 +235,14 @@ pub async fn serve(
 }
 
 /// Accept LMTP connections until `stop` fires, with one sink from `make_sink`
-/// per connection (direct Maildir delivery, or accept-then-queue).
+/// per connection (direct Maildir delivery, or accept-then-queue). With
+/// `allow` (`LMTP_ALLOW`), peers outside it are refused at accept.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_with<S, F>(
     listener: TcpListener,
     config: Config,
     limits: ListenerLimits,
+    allow: Option<rmail_config::RelayAcl>,
     make_sink: F,
     stats: Option<Arc<DovecotStats>>,
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
@@ -280,9 +284,24 @@ where
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
+                if allow.as_ref().is_some_and(|acl| !acl.contains(peer.ip())) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        stream.write_all(b"554 5.7.1 Access denied\r\n"),
+                    )
+                    .await;
+                    continue;
+                }
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    // Bounded: refuse excess clients instead of queueing.
+                    // Bounded: refuse excess clients instead of queueing, with
+                    // a proper 4xx so the client defers instead of seeing a
+                    // reset (like the MX listener).
                     let _ = stream.set_nodelay(true);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        stream.write_all(b"421 4.3.2 Too many connections\r\n"),
+                    )
+                    .await;
                     continue;
                 };
                 let peer_slot = match trusted_network(peer.ip()) {
@@ -331,7 +350,7 @@ where
 
 /// Loopback and private-network peers (the MTAs LMTP is meant for, e.g. on an
 /// internal Docker network) are not held to the per-IP cap.
-fn trusted_network(ip: std::net::IpAddr) -> bool {
+pub(crate) fn trusted_network(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         std::net::IpAddr::V6(ip) => {
@@ -436,6 +455,34 @@ mod tests {
         }
         for ip in ["192.0.2.7", "2001:db8::1", "::ffff:192.0.2.7"] {
             assert!(!trusted_network(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lmtp_allow_refuses_peers_outside_the_list() {
+        let (_root, mail_root) = root();
+        let delivery =
+            Arc::new(LocalDelivery::open(mail_root, None, None, None, None, None).unwrap());
+        for (acl, expected) in [("10.0.0.0/8", "554 "), ("127.0.0.1", "220 ")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let delivery = delivery.clone();
+            let server = tokio::spawn(serve_with(
+                listener,
+                Config::new("mx.test"),
+                limits(),
+                Some(rmail_config::RelayAcl::parse(acl).unwrap()),
+                move || delivery.sink(),
+                None,
+                None,
+                stop_rx,
+            ));
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let reply = read_reply(&mut client).await;
+            assert!(reply.starts_with(expected), "{acl}: {reply}");
+            stop_tx.send_replace(true);
+            let _ = server.await;
         }
     }
 

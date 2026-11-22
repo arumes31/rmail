@@ -2,14 +2,32 @@
 //! out of Junk (except into Trash) trains it as ham. IMAP sessions only queue
 //! the message; one background worker talks to the rspamd controller.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use tokio::sync::mpsc;
 
 use crate::rspamd::{RspamdClient, RspamdConfig};
 
 /// Queued messages; further moves are dropped while the queue is full.
-const QUEUE: usize = 16;
+pub(crate) const QUEUE: usize = 256;
 /// Larger messages are skipped: they say little about spam and cost memory.
-const MAX_LEARN_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_LEARN_BYTES: usize = 2 * 1024 * 1024;
+/// Wait before the one retry of a failed learn.
+const RETRY_AFTER: Duration = Duration::from_secs(2);
+
+/// Learns dropped on a full queue, and learns that failed after the retry.
+pub static DROPPED: AtomicU64 = AtomicU64::new(0);
+pub static FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// Count one lost learn; logs the 1st, 2nd, 4th, 8th, ... so a long outage
+/// cannot flood the log.
+fn lost(counter: &AtomicU64, what: &str) {
+    let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if total.is_power_of_two() {
+        eprintln!("rspamd learn {what} ({total} so far)");
+    }
+}
 
 struct Learn {
     spam: bool,
@@ -26,11 +44,19 @@ impl Learner {
     /// Queue one message without waiting; a full queue drops it.
     pub fn offer(&self, spam: bool, message: &[u8]) {
         if message.len() <= MAX_LEARN_BYTES {
-            let _ = self.tx.try_send(Learn {
+            let queued = self.tx.try_send(Learn {
                 spam,
                 message: message.to_vec(),
             });
+            if matches!(queued, Err(mpsc::error::TrySendError::Full(_))) {
+                lost(&DROPPED, "dropped: queue full");
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        QUEUE - self.tx.capacity()
     }
 }
 
@@ -65,12 +91,14 @@ impl LearnWorker {
                 }
                 item = self.rx.recv() => {
                     let Some(item) = item else { return Ok(()) };
-                    if let Err(error) = self
-                        .client
-                        .learn(&item.message, item.spam, self.password.as_deref())
-                        .await
-                    {
-                        eprintln!("rspamd learn failed: {error}");
+                    let password = self.password.as_deref();
+                    if self.client.learn(&item.message, item.spam, password).await.is_err() {
+                        tokio::time::sleep(RETRY_AFTER).await;
+                        if let Err(error) =
+                            self.client.learn(&item.message, item.spam, password).await
+                        {
+                            lost(&FAILED, &format!("failed: {error}"));
+                        }
                     }
                 }
             }
@@ -169,6 +197,56 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_full_queue_counts_drops() {
+        let (learner, _worker) = from_lookup(|key| (key == "RSPAMD_HOST").then(|| "rspamd".into()))
+            .unwrap()
+            .unwrap();
+        let before = DROPPED.load(Ordering::Relaxed);
+        for _ in 0..=QUEUE {
+            learner.offer(true, b"x");
+        }
+        assert!(DROPPED.load(Ordering::Relaxed) > before);
+    }
+
+    #[tokio::test]
+    async fn a_failed_learn_is_retried_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let server = tokio::spawn(async move {
+            // First attempt: the connection is closed without a reply.
+            drop(listener.accept().await.unwrap());
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.ends_with(b"ham body") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"success\":true}")
+                .await
+                .unwrap();
+        });
+        let (learner, worker) = from_lookup(|key| match key {
+            "RSPAMD_HOST" => Some("127.0.0.1".into()),
+            "RSPAMD_CONTROLLER_PORT" => Some(port.clone()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(worker.run(stop));
+        learner.offer(false, b"ham body");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("retried")
+            .unwrap();
+        running.abort();
     }
 
     #[tokio::test]
