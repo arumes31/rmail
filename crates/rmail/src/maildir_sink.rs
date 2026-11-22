@@ -803,15 +803,17 @@ impl MaildirSink {
                 .map_or(0, |d| d.as_secs());
             crate::itip::apply_update(&root, &owner, owns, organiser_home, authserv, message, now);
         }
+        // Without a filter script, "Move mail marked as spam to Junk" is the
+        // default: mail the filter tagged (X-Spam: Yes) goes to Junk too.
         let Some(scripts) = self.sieve.clone() else {
-            return self.keep(address, junk, message);
+            return self.keep(address, junk || spam_tagged(message), message);
         };
         let Ok((resolved, maildir_path)) = self.resolve(address) else {
             return DeliveryResult::Failed(Failure::permanent("5.1.1", "No such user here"));
         };
         let address = resolved;
         let Some(script) = scripts.get(&address) else {
-            return self.keep(&address, junk, message);
+            return self.keep(&address, junk || spam_tagged(message), message);
         };
         // Headers beyond the filter's bounds: implicit keep, as for the work budget.
         let Ok(view) = MessageView::new(message, self.sender.as_deref(), &address) else {
@@ -1423,6 +1425,29 @@ Message-ID: <vacation.{now}.{}@{domain}>\r\nAuto-Submitted: auto-replied (vacati
 Content-Transfer-Encoding: base64\r\n\r\n{wrapped}"
     )
     .into_bytes()
+}
+
+/// The spam filter tagged the message (`X-Spam: Yes` / `X-Spam-Flag: YES`).
+fn spam_tagged(message: &[u8]) -> bool {
+    crate::mime::header_fields(crate::mime::split(message).0)
+        .iter()
+        .any(|(name, value)| {
+            (name == "x-spam" || name == "x-spam-flag") && value.trim().eq_ignore_ascii_case("yes")
+        })
+}
+
+#[cfg(test)]
+mod spam_tag_tests {
+    #[test]
+    fn spam_tags_are_recognised() {
+        assert!(super::spam_tagged(b"X-Spam: Yes\r\nSubject: x\r\n\r\nbody"));
+        assert!(super::spam_tagged(
+            b"Subject: x\r\nX-Spam-Flag: YES\r\n\r\nbody"
+        ));
+        assert!(!super::spam_tagged(
+            b"Subject: X-Spam: Yes\r\n\r\nX-Spam: Yes"
+        ));
+    }
 }
 
 #[cfg(test)]

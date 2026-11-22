@@ -342,8 +342,9 @@ async fn autoconfig(State(state): State<AppState>, request: Request) -> Response
         .uri()
         .query()
         .and_then(|query| {
+            // Thunderbird and most Android clients send `emailaddress`.
             url::form_urlencoded::parse(query.as_bytes())
-                .find(|(name, _)| name == "email")
+                .find(|(name, _)| name == "email" || name == "emailaddress")
                 .map(|(_, value)| value.into_owned())
         })
         .filter(|email| !email.is_empty())

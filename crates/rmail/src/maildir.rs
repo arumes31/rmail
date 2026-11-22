@@ -18,7 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_MESSAGE_CEILING: u64 = 1024 * 1024 * 1024;
 pub const MAX_ENTRY_CEILING: usize = 1_000_000;
-pub const MAX_FLAG_COUNT: usize = 12;
+// The six standard flags (DFPRST) plus Dovecot keyword letters a-z.
+pub const MAX_FLAG_COUNT: usize = 32;
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -34,7 +35,7 @@ impl Default for MaildirLimits {
         Self {
             max_message_bytes: 100 * 1024 * 1024,
             max_entries: 100_000,
-            max_flags: 5,
+            max_flags: MAX_FLAG_COUNT,
         }
     }
 }
@@ -146,11 +147,16 @@ impl Maildir {
             return Err(MaildirError::TooLarge);
         }
         // Dovecot size fields let POP3 list without reading every message.
+        // W= is Dovecot's: the size with each bare LF as CRLF, which is what
+        // IMAP serves (maildir_mailbox::crlf).
+        let bare_lf = (0..bytes.len())
+            .filter(|&i| bytes[i] == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+            .count();
         let unique = format!(
             "{},S={},W={}",
             unique_name(),
             bytes.len(),
-            canonical_len(bytes)
+            bytes.len() + bare_lf
         );
         let tmp = self.root.join("tmp").join(&unique);
         let published = self.root.join("new").join(&unique);
@@ -467,10 +473,10 @@ fn parse_name(name: &str, max_flags: usize) -> (String, Vec<char>) {
     let mut flags: Vec<char> = suffix
         .chars()
         .filter(|flag| flag.is_ascii_alphabetic())
-        .take(max_flags)
         .collect();
     flags.sort_unstable();
     flags.dedup();
+    flags.truncate(max_flags);
     (unique.to_owned(), flags)
 }
 
@@ -650,7 +656,7 @@ mod tests {
         );
         assert_eq!(fs::read(&conflict).unwrap(), b"keep");
 
-        for invalid in [vec!['1'], vec!['S', '\\'], vec!['S'; 7]] {
+        for invalid in [vec!['1'], vec!['S', '\\'], vec!['S'; MAX_FLAG_COUNT + 1]] {
             assert_eq!(
                 maildir.set_flags(&fresh, &invalid, limits),
                 Err(MaildirError::InvalidFlags)
@@ -721,7 +727,7 @@ mod tests {
             maildir.deliver(
                 b"x",
                 MaildirLimits {
-                    max_flags: 13,
+                    max_flags: MAX_FLAG_COUNT + 1,
                     ..MaildirLimits::default()
                 }
             ),

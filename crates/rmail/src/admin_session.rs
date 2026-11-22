@@ -93,6 +93,10 @@ pub trait AdminUserLookup: Send + Sync {
     fn totp_accept(&self, _username: &str, _step: u64) -> SetTotpFuture<'_> {
         Box::pin(async { Err(()) })
     }
+    /// Whether `username` has at least one registered passkey.
+    fn has_passkey(&self, _username: &str) -> SetTotpFuture<'_> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// The verified account a session is bound to.
@@ -194,6 +198,9 @@ pub enum SessionError {
     Verifier,
     /// Password right; the account needs its authenticator code too.
     CodeRequired,
+    /// Password right; two-factor is required and the account's second
+    /// factor is a passkey, so it must sign in with that passkey.
+    PasskeyRequired,
 }
 
 impl std::fmt::Display for SessionError {
@@ -208,6 +215,7 @@ impl std::fmt::Display for SessionError {
             Self::Unauthorized => "admin session is missing or expired",
             Self::Verifier => "admin login verifier is unavailable",
             Self::CodeRequired => "enter the code from your authenticator app",
+            Self::PasskeyRequired => "sign in with your passkey",
         })
     }
 }
@@ -288,7 +296,22 @@ impl SessionStore {
         match verify_admin(lookup, &username, password).await {
             Ok(Some(identity)) => {
                 let enroll_only = match lookup.totp(&username).await {
-                    Ok(None) => self.limits.require_mfa,
+                    // An enrol-only session could add the caller's own factor:
+                    // an account that already has a passkey signs in with it.
+                    Ok(None) if self.limits.require_mfa => {
+                        match lookup.has_passkey(&username).await {
+                            Ok(false) => true,
+                            Ok(true) => {
+                                release();
+                                return Err(SessionError::PasskeyRequired);
+                            }
+                            Err(()) => {
+                                release();
+                                return Err(SessionError::Verifier);
+                            }
+                        }
+                    }
+                    Ok(None) => false,
                     Ok(Some(secret)) => {
                         let now = now_ms / 1000;
                         let step = match code {
@@ -1050,7 +1073,7 @@ pub(crate) fn error_response(error: SessionError) -> Response {
         SessionError::StoreFull => StatusCode::SERVICE_UNAVAILABLE,
         SessionError::Unauthorized => StatusCode::UNAUTHORIZED,
         SessionError::Verifier => StatusCode::SERVICE_UNAVAILABLE,
-        SessionError::CodeRequired => StatusCode::UNAUTHORIZED,
+        SessionError::CodeRequired | SessionError::PasskeyRequired => StatusCode::UNAUTHORIZED,
     };
     let message = error.to_string();
     let code_required = error == SessionError::CodeRequired;
@@ -1198,6 +1221,7 @@ mod tests {
         fail: std::sync::atomic::AtomicBool,
         totp: Mutex<Option<String>>,
         totp_step: Mutex<Option<u64>>,
+        passkey: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -1209,6 +1233,7 @@ mod tests {
                 fail: std::sync::atomic::AtomicBool::new(false),
                 totp: Mutex::new(None),
                 totp_step: Mutex::new(None),
+                passkey: std::sync::atomic::AtomicBool::new(false),
             });
             fake.put(ADMIN, 1, PASSWORD, false);
             fake
@@ -1299,6 +1324,11 @@ mod tests {
         fn record_login(&self, id: i64) -> RecordFuture<'_> {
             self.logins.lock().unwrap().push(id);
             Box::pin(async {})
+        }
+
+        fn has_passkey(&self, _username: &str) -> SetTotpFuture<'_> {
+            let has = self.passkey.load(Ordering::Relaxed);
+            Box::pin(async move { Ok(has) })
         }
 
         fn totp(&self, _username: &str) -> TotpFuture<'_> {
@@ -1407,6 +1437,16 @@ mod tests {
 
         // A passkey sign-in is a full session.
         *lookup.totp.lock().unwrap() = None;
+        // With a passkey enrolled, the password alone gets no enrol-only
+        // session (it could add the attacker's own factor).
+        lookup.passkey.store(true, Ordering::Relaxed);
+        assert_eq!(
+            store
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 60_000, None)
+                .await
+                .unwrap_err(),
+            SessionError::PasskeyRequired
+        );
         let (token, _, _) = store
             .grant_passkey(lookup.as_ref(), ADMIN, 60_000)
             .await

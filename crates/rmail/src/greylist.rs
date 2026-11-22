@@ -238,13 +238,7 @@ impl Greylist {
 
     /// Load the stored settings (startup).
     pub async fn load(&self) {
-        let value: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
-                .bind(KEY)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
+        let value = crate::admin_settings::startup_setting(&self.pool, KEY).await;
         if let Some(settings) = value.and_then(|v| serde_json::from_value(v).ok())
             && let Ok(mut current) = self.settings.lock()
         {

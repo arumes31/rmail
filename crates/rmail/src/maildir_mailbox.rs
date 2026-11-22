@@ -102,7 +102,7 @@ impl MaildirMailbox {
         MaildirLimits {
             max_message_bytes: self.limits.max_message_bytes,
             max_entries: self.limits.max_messages,
-            max_flags: 5,
+            max_flags: crate::maildir::MAX_FLAG_COUNT,
         }
     }
 
@@ -191,7 +191,9 @@ impl MaildirMailbox {
             .collect();
         match update.mode {
             StoreMode::Replace => {
-                letters = requested.into_iter().collect();
+                // Dovecot keyword letters (a-z) are not IMAP-visible: keep them.
+                letters.retain(char::is_ascii_lowercase);
+                letters.extend(requested);
             }
             StoreMode::Add => {
                 letters.extend(requested);
@@ -255,9 +257,39 @@ fn summary(uid: u32, entry: &MaildirEntry) -> Message {
         flags: letters_to_flags(&entry.flags),
         internal_date: internal_date(entry.modified),
         raw: Vec::new(),
-        size: entry.bytes,
+        // The size as served (CRLF lines, see `crlf`): Dovecot and rmail
+        // record it as `W=` in the name; the file length is right only for
+        // files that are already CRLF.
+        size: virtual_size(&entry.unique).unwrap_or(entry.bytes),
         source: Some(entry.path.clone()),
     }
+}
+
+fn virtual_size(unique: &str) -> Option<u64> {
+    unique
+        .split(',')
+        .find_map(|field| field.strip_prefix("W="))
+        .and_then(|v| v.parse().ok())
+}
+
+/// IMAP and every other reader get CRLF lines. Dovecot stores mail with
+/// bare LF (imported Poste.io mail does) and converts when serving; sent as
+/// is, clients such as iOS Mail fail to parse the header and show an empty
+/// message from 1970. Only bare LF changes, so the result matches `W=`.
+fn crlf(raw: Vec<u8>) -> Vec<u8> {
+    let bare_lf = |i: usize| raw[i] == b'\n' && (i == 0 || raw[i - 1] != b'\r');
+    let bare = (0..raw.len()).filter(|&i| bare_lf(i)).count();
+    if bare == 0 {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len() + bare);
+    for (i, &byte) in raw.iter().enumerate() {
+        if bare_lf(i) {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out
 }
 
 impl Mailbox for MaildirMailbox {
@@ -270,7 +302,7 @@ impl Mailbox for MaildirMailbox {
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError> {
         let mut entries = vec![MailboxEntry {
             name: "INBOX".into(),
-            attributes: vec!["\\HasNoChildren".into()],
+            attributes: Vec::new(),
         }];
         let scan = fs::read_dir(&self.root).map_err(|_| MailboxError::Unavailable)?;
         let mut found = 0usize;
@@ -295,7 +327,8 @@ impl Mailbox for MaildirMailbox {
             found = found.saturating_add(1);
             entries.push(MailboxEntry {
                 name: folder.to_owned(),
-                attributes: vec!["\\HasNoChildren".into()],
+                // The IMAP layer derives \HasChildren from the full list.
+                attributes: Vec::new(),
             });
         }
         entries.sort_by(|a, b| {
@@ -356,7 +389,7 @@ impl Mailbox for MaildirMailbox {
         if message.size > self.limits.max_message_bytes {
             return Err(MailboxError::Limit);
         }
-        let raw = self.read_file(mailbox, message, |path| fs::read(path))?;
+        let raw = crlf(self.read_file(mailbox, message, |path| fs::read(path))?);
         if raw.len() as u64 > self.limits.max_message_bytes {
             return Err(MailboxError::Limit);
         }
@@ -369,7 +402,7 @@ impl Mailbox for MaildirMailbox {
         if !message.raw.is_empty() || message.size == 0 {
             return Ok(());
         }
-        message.raw = self.read_file(mailbox, message, read_header)?;
+        message.raw = crlf(self.read_file(mailbox, message, read_header)?);
         Ok(())
     }
 
@@ -493,8 +526,7 @@ impl Mailbox for MaildirMailbox {
         if from.eq_ignore_ascii_case("INBOX") || to.eq_ignore_ascii_case("INBOX") {
             return Err(MailboxError::ReadOnly);
         }
-        let source = self
-            .mailbox_directory(from)?
+        self.mailbox_directory(from)?
             .ok_or(MailboxError::NotFound)?;
         if !valid_mailbox_name(to) {
             return Err(MailboxError::NotFound);
@@ -502,14 +534,37 @@ impl Mailbox for MaildirMailbox {
         if self.mailbox_directory(to)?.is_some() {
             return Err(MailboxError::Exists);
         }
-        fs::rename(source, self.root.join(format!(".{to}")))
+        // Maildir++ children are sibling `.{from}.*` directories: move them too.
+        let child_prefix = format!(".{from}.");
+        let mut moves = vec![(from.to_owned(), to.to_owned())];
+        for entry in fs::read_dir(&self.root).map_err(|_| MailboxError::Unavailable)? {
+            let entry = entry.map_err(|_| MailboxError::Unavailable)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(&child_prefix) else {
+                continue;
+            };
+            let target = format!("{to}.{rest}");
+            if !valid_mailbox_name(&target) {
+                return Err(MailboxError::NotFound);
+            }
+            if self.root.join(format!(".{target}")).exists() {
+                return Err(MailboxError::Exists);
+            }
+            moves.push((name[1..].to_owned(), target));
+        }
+        for (old, new) in moves {
+            fs::rename(
+                self.root.join(format!(".{old}")),
+                self.root.join(format!(".{new}")),
+            )
             .map_err(|_| MailboxError::Unavailable)?;
-        let was_subscribed = read_subscriptions(&self.root, self.limits)?
-            .iter()
-            .any(|s| s == from);
-        self.set_subscribed(from, false)?;
-        if was_subscribed {
-            self.set_subscribed(to, true)?;
+            let was_subscribed = read_subscriptions(&self.root, self.limits)?.contains(&old);
+            self.set_subscribed(&old, false)?;
+            if was_subscribed {
+                self.set_subscribed(&new, true)?;
+            }
         }
         Ok(())
     }
@@ -1080,6 +1135,37 @@ mod tests {
         assert_eq!(
             mailbox.copy("Junk", &uids, "Nope", true),
             Err(MailboxError::NotFound)
+        );
+    }
+
+    #[test]
+    fn dovecot_lf_only_mail_is_served_with_crlf_and_its_virtual_size() {
+        let (root, mailbox, _maildir) = mailbox();
+        // As Dovecot (Poste.io) stores it: bare LF, S= file size, W= CRLF size.
+        let raw =
+            b"Date: Thu, 20 Nov 2026 10:00:00 +0000\nFrom: a@example.com\nSubject: hi\n\nbody\n";
+        let crlf_len = raw.len() + raw.iter().filter(|&&b| b == b'\n').count();
+        let name = format!("1763632800.M1P1.host,S={},W={crlf_len}:2,S", raw.len());
+        fs::write(root.path().join("Maildir/cur").join(name), raw).unwrap();
+
+        let snapshot = mailbox.snapshot("INBOX").unwrap().unwrap();
+        let mut message = snapshot.messages[0].clone();
+        assert_eq!(message.size, crlf_len as u64, "RFC822.SIZE before loading");
+        let mut header = message.clone();
+        mailbox.load_header("INBOX", &mut header).unwrap();
+        assert!(
+            header
+                .raw
+                .starts_with(b"Date: Thu, 20 Nov 2026 10:00:00 +0000\r\nFrom:")
+        );
+        mailbox.load_body("INBOX", &mut message).unwrap();
+        assert_eq!(message.raw.len(), crlf_len);
+        assert!(message.raw.ends_with(b"\r\n\r\nbody\r\n"));
+        assert!(
+            !message
+                .raw
+                .windows(2)
+                .any(|w| w[1] == b'\n' && w[0] != b'\r')
         );
     }
 

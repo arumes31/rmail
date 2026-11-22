@@ -180,6 +180,10 @@ pub fn escape(value: &str) -> String {
 /// iCalendar date/date-time -> ISO 8601 (`2026-11-13`, `2026-11-13T10:00:00Z`).
 fn iso(value: &str) -> String {
     let v = value.trim();
+    // The byte slices below need ASCII; stored text may hold anything.
+    if !v.is_ascii() {
+        return v.to_owned();
+    }
     if v.len() >= 8 && v[..8].chars().all(|c| c.is_ascii_digit()) {
         let date = format!("{}-{}-{}", &v[..4], &v[4..6], &v[6..8]);
         if v.len() >= 15 && v.as_bytes()[8] == b'T' {
@@ -1250,6 +1254,245 @@ struct EventChange {
     start: Option<String>,
     #[serde(default)]
     end: Option<String>,
+    /// New title, place or notes; absent keeps them, empty removes place and notes.
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    /// Move the whole event (every occurrence of a series) by this many minutes.
+    #[serde(default)]
+    shift_minutes: Option<i64>,
+    /// Make the event this many minutes longer (negative: shorter).
+    #[serde(default)]
+    extend_minutes: Option<i64>,
+}
+
+/// Longest move or length change the calendar accepts (ten years).
+const MAX_SHIFT_MINUTES: i64 = 10 * 366 * 1440;
+
+/// `value` (one date or a comma list) moved by `minutes`; all-day dates move
+/// only by whole days.
+fn shifted_values(value: &str, minutes: i64) -> Result<String, &'static str> {
+    value
+        .split(',')
+        .map(|one| {
+            let ((date, clock), utc) = parse_ics(one).ok_or("not an event")?;
+            if clock.is_none() && minutes % 1440 != 0 {
+                return Err("all-day events move by whole days");
+            }
+            let moved = shift((date, clock), time::Duration::minutes(minutes))
+                .ok_or("check the new time")?;
+            Ok(format_ics(moved, utc))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|values| values.join(","))
+}
+
+/// Physical lines for `name` + `rest` (params and value), folded at 75 octets.
+fn folded(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut width = 0;
+    for c in line.chars() {
+        if width + c.len_utf8() > 75 {
+            out.push_str("\r\n ");
+            width = 1;
+        }
+        out.push(c);
+        width += c.len_utf8();
+    }
+    out.push_str("\r\n");
+    out
+}
+
+/// The calendar text with the title, place, notes, time or length of the
+/// event changed. A move shifts the series start, its exceptions and its
+/// overrides together, so every occurrence keeps its place in the series.
+fn edited_event(text: &str, change: &EventChange) -> Result<String, &'static str> {
+    let shift_by = change.shift_minutes.filter(|m| *m != 0);
+    let extend_by = change.extend_minutes.filter(|m| *m != 0);
+    // Logical (unfolded) lines, each with its original physical text.
+    let mut logical: Vec<(String, String)> = Vec::new();
+    for line in text.split('\n') {
+        let raw = line.trim_end_matches('\r');
+        if raw.starts_with([' ', '\t'])
+            && let Some(last) = logical.last_mut()
+        {
+            last.0.push_str(&raw[1..]);
+            last.1.push_str("\r\n");
+            last.1.push_str(raw);
+            continue;
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        logical.push((raw.to_owned(), raw.to_owned()));
+    }
+    let name_of = |line: &str| -> String {
+        line.split([':', ';'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    };
+    // VEVENT blocks: (first, last) line index; the master has no RECURRENCE-ID.
+    let mut blocks = Vec::new();
+    let (mut start, mut depth) = (None, 0usize);
+    for (i, (line, _)) in logical.iter().enumerate() {
+        let upper = line.to_ascii_uppercase();
+        if start.is_none() && upper == "BEGIN:VEVENT" {
+            start = Some(i);
+            depth = 0;
+        }
+        if start.is_some() {
+            if upper.starts_with("BEGIN:") {
+                depth += 1;
+            } else if upper.starts_with("END:") {
+                depth -= 1;
+                if depth == 0 {
+                    blocks.push((start.take().unwrap_or(i), i));
+                }
+            }
+        }
+    }
+    let top_level = |first: usize, last: usize| {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        for (i, (line, _)) in logical.iter().enumerate().take(last + 1).skip(first) {
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("BEGIN:") {
+                depth += 1;
+            } else if upper.starts_with("END:") {
+                depth -= 1;
+            } else if depth == 1 {
+                out.push(i);
+            }
+        }
+        out
+    };
+    let master = blocks
+        .iter()
+        .copied()
+        .find(|&(a, b)| {
+            !top_level(a, b)
+                .iter()
+                .any(|&i| name_of(&logical[i].0) == "RECURRENCE-ID")
+        })
+        .ok_or("not an event")?;
+    let master_lines = top_level(master.0, master.1);
+    if master_lines
+        .iter()
+        .any(|&i| matches!(name_of(&logical[i].0).as_str(), "ORGANIZER" | "ATTENDEE"))
+    {
+        return Err("this is a meeting: change it in the organiser's calendar app");
+    }
+    let mut replaced: Vec<Option<String>> = logical.iter().map(|_| None).collect();
+    let mut removed = vec![false; logical.len()];
+    let mut inserts: Vec<String> = Vec::new();
+    let split_value = |line: &str| -> (String, String) {
+        // The value starts after the first colon outside quoted parameters.
+        let mut quoted = false;
+        for (at, c) in line.char_indices() {
+            match c {
+                '"' => quoted = !quoted,
+                ':' if !quoted => return (line[..at].to_owned(), line[at + 1..].to_owned()),
+                _ => {}
+            }
+        }
+        (line.to_owned(), String::new())
+    };
+    if let Some(minutes) = shift_by {
+        for &(a, b) in &blocks {
+            for i in top_level(a, b) {
+                if matches!(
+                    name_of(&logical[i].0).as_str(),
+                    "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE"
+                ) {
+                    let (head, value) = split_value(&logical[i].0);
+                    replaced[i] = Some(format!("{head}:{}", shifted_values(&value, minutes)?));
+                }
+            }
+        }
+    }
+    if let Some(minutes) = extend_by {
+        let current = |name: &str| {
+            master_lines
+                .iter()
+                .copied()
+                .find(|&i| name_of(&logical[i].0) == name)
+                .map(|i| {
+                    let line = replaced[i].clone().unwrap_or_else(|| logical[i].0.clone());
+                    (i, split_value(&line))
+                })
+        };
+        let (_, (start_head, start_value)) = current("DTSTART").ok_or("not an event")?;
+        if current("DURATION").is_some() {
+            return Err("this event's length is set as a duration: change it in a calendar app");
+        }
+        let start_at = parse_ics(&start_value).ok_or("not an event")?;
+        let (index, end_head, end_value) = match current("DTEND") {
+            Some((i, (head, value))) => (Some(i), head, value),
+            // No end: an all-day event lasts its day, a timed one has no length.
+            None => {
+                let end = if start_at.0.1.is_none() {
+                    shifted_values(&start_value, 1440)?
+                } else {
+                    start_value.clone()
+                };
+                (None, start_head.replacen("DTSTART", "DTEND", 1), end)
+            }
+        };
+        let new_end = shifted_values(&end_value, minutes)?;
+        let end_at = parse_ics(&new_end).ok_or("check the new time")?;
+        if at_time(end_at.0) <= at_time(start_at.0) {
+            return Err("the end must be after the start");
+        }
+        let line = format!("{end_head}:{new_end}");
+        match index {
+            Some(i) => replaced[i] = Some(line),
+            None => inserts.push(line),
+        }
+    }
+    for (name, value, required) in [
+        ("SUMMARY", &change.summary, true),
+        ("LOCATION", &change.location, false),
+        ("DESCRIPTION", &change.description, false),
+    ] {
+        let Some(value) = value else { continue };
+        let value = value.trim();
+        if required && value.is_empty() {
+            return Err("give the event a title");
+        }
+        let existing = master_lines
+            .iter()
+            .copied()
+            .find(|&i| name_of(&logical[i].0) == name);
+        match (existing, value.is_empty()) {
+            (Some(i), true) => removed[i] = true,
+            (Some(i), false) => replaced[i] = Some(format!("{name}:{}", escape(value))),
+            (None, true) => {}
+            (None, false) => inserts.push(format!("{name}:{}", escape(value))),
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    for (i, (_, raw)) in logical.iter().enumerate() {
+        if removed[i] {
+            continue;
+        }
+        if i == master.1 {
+            for line in &inserts {
+                out.push_str(&folded(line));
+            }
+        }
+        match &replaced[i] {
+            Some(line) => out.push_str(&folded(line)),
+            None => {
+                out.push_str(raw);
+                out.push_str("\r\n");
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The calendar text with the series' repeat set to `repeat`. A one-off
@@ -1328,6 +1571,13 @@ async fn update_event(
     {
         return reply(StatusCode::BAD_REQUEST, "check the reminder");
     }
+    if [change.shift_minutes, change.extend_minutes]
+        .iter()
+        .flatten()
+        .any(|m| m.abs() > MAX_SHIFT_MINUTES)
+    {
+        return reply(StatusCode::BAD_REQUEST, "check the new time");
+    }
     let dir = state.dir(&user, Kind::Calendar);
     let path = dir.join(format!("{uid}.ics"));
     let Ok(mut updated) = std::fs::read_to_string(&path) else {
@@ -1338,6 +1588,17 @@ async fn update_event(
             return reply(StatusCode::BAD_REQUEST, "not an event");
         };
         updated = text;
+    }
+    if change.summary.is_some()
+        || change.location.is_some()
+        || change.description.is_some()
+        || change.shift_minutes.is_some()
+        || change.extend_minutes.is_some()
+    {
+        match edited_event(&updated, &change) {
+            Ok(text) => updated = text,
+            Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+        }
     }
     if let Some(repeat) = &change.repeat {
         let zone = match change.zone.as_deref() {
@@ -1393,24 +1654,120 @@ fn remove(
     }
 }
 
-fn task_json(text: &str, file: &str) -> Option<Value> {
-    let fields = lines(text);
-    if !fields.iter().any(|(n, _, v)| n == "BEGIN" && v == "VTODO") {
-        return None;
+/// The first VTODO's own properties (nested VALARMs excluded), unfolded,
+/// values still escaped; and its first alarm's date-time trigger, if any.
+type TodoParts = (Vec<(String, String, String)>, Option<String>);
+
+fn todo_parts(text: &str) -> Option<TodoParts> {
+    let mut props = Vec::new();
+    let mut trigger = None;
+    let (mut inside, mut depth, mut seen) = (false, 0usize, false);
+    for line in crate::itip::unfold(text) {
+        let upper = line.trim().to_ascii_uppercase();
+        if !inside {
+            if upper == "BEGIN:VTODO" && !seen {
+                inside = true;
+                seen = true;
+                depth = 1;
+            }
+            continue;
+        }
+        if upper.starts_with("BEGIN:") {
+            depth += 1;
+            continue;
+        }
+        if upper.starts_with("END:") {
+            depth -= 1;
+            if depth == 0 {
+                inside = false;
+            }
+            continue;
+        }
+        if !line.contains(':') {
+            continue;
+        }
+        let (name, params, value) = crate::itip::split_line(&line);
+        if depth == 1 {
+            props.push((
+                bare_name(&name).to_ascii_uppercase(),
+                params.to_owned(),
+                value.to_owned(),
+            ));
+        } else if depth == 2
+            && trigger.is_none()
+            && name.eq_ignore_ascii_case("TRIGGER")
+            && params.to_ascii_uppercase().contains("DATE-TIME")
+        {
+            trigger = Some(value.trim().to_owned());
+        }
     }
-    let get = |name: &str| {
-        fields
+    seen.then_some((props, trigger))
+}
+
+/// The web UI's name for an `RRULE` (`custom` for rules it cannot edit).
+fn task_repeat(rule: &str) -> &'static str {
+    let rule = rule.to_ascii_uppercase();
+    let has = |part: &str| rule.split(';').any(|p| p == part);
+    let freq = rule
+        .split(';')
+        .find_map(|p| p.strip_prefix("FREQ="))
+        .unwrap_or("");
+    let plain = rule
+        .split(';')
+        .all(|p| p.starts_with("FREQ=") || p == "INTERVAL=1" || p == "BYDAY=MO,TU,WE,TH,FR");
+    match freq {
+        "WEEKLY" if has("BYDAY=MO,TU,WE,TH,FR") && plain => "weekdays",
+        "DAILY" if plain => "daily",
+        "WEEKLY" if plain => "weekly",
+        "MONTHLY" if plain => "monthly",
+        "YEARLY" if plain => "yearly",
+        _ => "custom",
+    }
+}
+
+fn task_json(text: &str, file: &str) -> Option<Value> {
+    let (props, trigger) = todo_parts(text)?;
+    let raw = |name: &str| {
+        props
             .iter()
             .find(|(n, _, _)| n == name)
-            .map(|(_, _, v)| v.clone())
+            .map(|(_, p, v)| (p.clone(), v.clone()))
     };
+    let get = |name: &str| raw(name).map(|(_, v)| unescape(&v).trim().to_owned());
     let completed = get("STATUS").is_some_and(|s| s.eq_ignore_ascii_case("COMPLETED"));
+    let priority: u8 = get("PRIORITY").and_then(|p| p.parse().ok()).unwrap_or(0);
+    let steps: Vec<Value> = props
+        .iter()
+        .filter(|(n, _, _)| n == "X-RMAIL-STEP")
+        .map(|(_, params, value)| {
+            json!({ "text": unescape(value).trim(), "done": params.to_ascii_uppercase().contains("X-DONE=TRUE") })
+        })
+        .collect();
+    let list = raw("CATEGORIES")
+        .map(|(_, v)| {
+            groups_of(&format!("CATEGORIES:{v}\r\n"))
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    // A local (floating) or UTC date-time; the page shows it in its zone.
+    let reminder = trigger.map(|t| iso(&t));
     Some(json!({
         "uid": file.trim_end_matches(".ics"),
         "summary": get("SUMMARY").unwrap_or_default(),
         "notes": get("DESCRIPTION").unwrap_or_default(),
-        "due": get("DUE").map(|d| iso(&d)),
+        "due": get("DUE").map(|d| iso(&d).chars().take(10).collect::<String>()),
         "completed": completed,
+        "completed_at": get("COMPLETED").map(|c| iso(&c)),
+        "created": get("CREATED").or_else(|| get("DTSTAMP")).map(|c| iso(&c)),
+        "important": (1..=4).contains(&priority),
+        "list": list,
+        "my_day": get("X-RMAIL-MYDAY").unwrap_or_default(),
+        "steps": steps,
+        "reminder": reminder,
+        "repeat": get("RRULE").map_or("none", |r| task_repeat(&r)),
+        "order": get("X-RMAIL-ORDER").and_then(|o| o.parse::<f64>().ok()),
     }))
 }
 
@@ -1444,6 +1801,430 @@ struct NewTask {
     due: Option<String>,
     #[serde(default)]
     notes: String,
+    #[serde(flatten)]
+    extras: TaskExtras,
+}
+
+#[derive(Deserialize, Debug)]
+struct TaskStep {
+    text: String,
+    #[serde(default)]
+    done: bool,
+}
+
+/// The To Do fields besides title, due date and notes; on update only the
+/// fields present change.
+#[derive(Deserialize, Default, Debug)]
+struct TaskExtras {
+    important: Option<bool>,
+    /// The list (stored as the task's category); empty for the default list.
+    list: Option<String>,
+    /// The day the task was added to My Day (`YYYY-MM-DD`), empty to remove.
+    my_day: Option<String>,
+    steps: Option<Vec<TaskStep>>,
+    /// Local date and time of the reminder (`YYYY-MM-DDTHH:MM`), empty to remove.
+    reminder: Option<String>,
+    /// none, daily, weekdays, weekly, monthly or yearly.
+    repeat: Option<String>,
+    /// Position in the user's own order.
+    order: Option<f64>,
+}
+
+#[derive(Deserialize, Default, Debug)]
+struct TaskChange {
+    completed: Option<bool>,
+    summary: Option<String>,
+    notes: Option<String>,
+    /// `YYYY-MM-DD`, or empty to remove the due date.
+    due: Option<String>,
+    #[serde(flatten)]
+    extras: TaskExtras,
+}
+
+/// `YYYY-MM-DD` is a real date.
+fn valid_day(day: &str) -> bool {
+    let b = day.as_bytes();
+    day.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && time::Month::try_from(day[5..7].parse::<u8>().unwrap_or(0))
+            .ok()
+            .zip(day[..4].parse::<i32>().ok())
+            .and_then(|(m, y)| {
+                time::Date::from_calendar_date(y, m, day[8..10].parse().unwrap_or(0)).ok()
+            })
+            .is_some()
+}
+
+/// Replacement lines (empty removes) for each To Do field present.
+fn task_properties(extras: &TaskExtras) -> Result<Vec<(&'static str, String)>, &'static str> {
+    let mut out = Vec::new();
+    if let Some(important) = extras.important {
+        out.push((
+            "PRIORITY",
+            if important {
+                "PRIORITY:1\r\n".to_owned()
+            } else {
+                String::new()
+            },
+        ));
+    }
+    if let Some(list) = &extras.list {
+        let list = list.trim();
+        out.push((
+            "CATEGORIES",
+            if list.is_empty() {
+                String::new()
+            } else {
+                categories_line(&[list.to_owned()]).ok_or("check the list name")?
+            },
+        ));
+    }
+    if let Some(day) = &extras.my_day {
+        let day = day.trim();
+        if !day.is_empty() && !valid_day(day) {
+            return Err("check the My Day date");
+        }
+        out.push((
+            "X-RMAIL-MYDAY",
+            if day.is_empty() {
+                String::new()
+            } else {
+                format!("X-RMAIL-MYDAY:{day}\r\n")
+            },
+        ));
+    }
+    if let Some(steps) = &extras.steps {
+        if steps.len() > 100 {
+            return Err("at most 100 steps");
+        }
+        let mut lines = String::new();
+        for step in steps {
+            let text = step.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if text.chars().count() > 300 || text.chars().any(char::is_control) {
+                return Err("check the steps");
+            }
+            let done = if step.done { ";X-DONE=TRUE" } else { "" };
+            lines.push_str(&format!("X-RMAIL-STEP{done}:{}\r\n", escape(text)));
+        }
+        out.push(("X-RMAIL-STEP", lines));
+    }
+    if let Some(reminder) = &extras.reminder {
+        let r = reminder.trim();
+        let alarm = if r.is_empty() {
+            String::new()
+        } else {
+            // UTC (`…Z`, what the web page sends) or a local wall time.
+            // ASCII first: the byte slices below would panic mid-character.
+            let utc = r.is_ascii() && r.len() == 17 && r.ends_with('Z');
+            let r = if utc { &r[..16] } else { r };
+            let ok = r.is_ascii()
+                && r.len() == 16
+                && valid_day(&r[..10])
+                && r.as_bytes()[10] == b'T'
+                && r[11..13].parse::<u8>().is_ok_and(|h| h < 24)
+                && r.as_bytes()[13] == b':'
+                && r[14..16].parse::<u8>().is_ok_and(|m| m < 60);
+            if !ok {
+                return Err("check the reminder");
+            }
+            let at = format!(
+                "{}T{}{}00{}",
+                r[..10].replace('-', ""),
+                &r[11..13],
+                &r[14..16],
+                if utc { "Z" } else { "" }
+            );
+            format!(
+                "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER;VALUE=DATE-TIME:{at}\r\nEND:VALARM\r\n"
+            )
+        };
+        out.push(("VALARM", alarm));
+    }
+    if let Some(repeat) = &extras.repeat {
+        let rule = match repeat.as_str() {
+            "none" | "" => "",
+            "daily" => "FREQ=DAILY",
+            "weekdays" => "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            "weekly" => "FREQ=WEEKLY",
+            "monthly" => "FREQ=MONTHLY",
+            "yearly" => "FREQ=YEARLY",
+            _ => return Err("check the repeat"),
+        };
+        out.push((
+            "RRULE",
+            if rule.is_empty() {
+                String::new()
+            } else {
+                format!("RRULE:{rule}\r\n")
+            },
+        ));
+    }
+    if let Some(order) = extras.order {
+        if !order.is_finite() {
+            return Err("check the order");
+        }
+        out.push(("X-RMAIL-ORDER", format!("X-RMAIL-ORDER:{order}\r\n")));
+    }
+    Ok(out)
+}
+
+/// The task text with the first VTODO's `property` lines (or, for `VALARM`,
+/// its alarms) replaced by `replacement`, which goes right before
+/// `END:VTODO`. Alarms and other nested parts keep their own lines.
+fn with_todo_property(text: &str, property: &str, replacement: &str) -> String {
+    let alarm = property == "VALARM";
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    let (mut inside, mut done, mut depth, mut dropping) = (false, false, 0usize, false);
+    for line in text.split_inclusive('\n') {
+        if line.starts_with([' ', '\t']) {
+            if !dropping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        let upper = line.trim_end().to_ascii_uppercase();
+        if !inside {
+            if upper == "BEGIN:VTODO" && !done {
+                inside = true;
+                depth = 1;
+            }
+            dropping = false;
+            out.push_str(line);
+            continue;
+        }
+        if upper.starts_with("BEGIN:") {
+            depth += 1;
+            if alarm && depth == 2 && upper == "BEGIN:VALARM" {
+                dropping = true;
+                continue;
+            }
+        } else if upper.starts_with("END:") {
+            if depth == 1 {
+                out.push_str(replacement);
+                out.push_str(line);
+                inside = false;
+                done = true;
+                dropping = false;
+                continue;
+            }
+            depth -= 1;
+            if alarm && dropping && depth == 1 {
+                dropping = false;
+                continue;
+            }
+        }
+        if alarm {
+            if !dropping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        let name = line.split([':', ';']).next().unwrap_or("");
+        dropping = depth == 1 && bare_name(name.trim()).eq_ignore_ascii_case(property);
+        if !dropping {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// When a reminder trigger is due: its instant (UTC), from `20261122T173000Z`
+/// or a wall time (read as UTC: other apps write UTC or relative triggers).
+fn trigger_instant(trigger: &str) -> Option<time::OffsetDateTime> {
+    let (moment, _) = parse_ics(trigger)?;
+    moment.1?;
+    Some(at_time(moment).assume_utc())
+}
+
+/// The reminder mail for one task, from `To Do <todo@domain>` to `owner`.
+fn reminder_mail(owner: &str, task: &Value, hostname: &str, now: u64) -> Vec<u8> {
+    use base64::Engine as _;
+    let domain = owner.rsplit_once('@').map_or(hostname, |(_, d)| d);
+    let summary = task["summary"].as_str().unwrap_or("(no title)");
+    let mut body = format!("Reminder: {summary}\n");
+    if let Some(due) = task["due"].as_str() {
+        body.push_str(&format!("Due: {due}\n"));
+    }
+    if let Some(steps) = task["steps"].as_array().filter(|s| !s.is_empty()) {
+        body.push_str("\nSteps:\n");
+        for step in steps {
+            let mark = if step["done"].as_bool().unwrap_or(false) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            body.push_str(&format!("{mark} {}\n", step["text"].as_str().unwrap_or("")));
+        }
+    }
+    if let Some(notes) = task["notes"].as_str().filter(|n| !n.is_empty()) {
+        body.push_str(&format!("\n{notes}\n"));
+    }
+    body.push_str(&format!("\nOpen To Do: https://{hostname}/web/\n"));
+    let encoded = base64::engine::general_purpose::STANDARD.encode(body.replace('\n', "\r\n"));
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect();
+    format!(
+        "From: To Do <todo@{domain}>\r\nTo: <{owner}>\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <todo-{}@{domain}>\r\n\
+Auto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        crate::webmail::encode_header(&format!("Reminder: {summary}")),
+        crate::queue_dsn::rfc5322_date(now),
+        crate::util::random_hex(12).unwrap_or_else(|| now.to_string()),
+        lines.join("\r\n"),
+    )
+    .into_bytes()
+}
+
+/// Serialises read-modify-write of task files between webmail and the
+/// reminder sweep (CalDAV clients still write without it).
+static TASKS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tasks_lock() -> std::sync::MutexGuard<'static, ()> {
+    TASKS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reminders older than this when first seen (server was down) are skipped.
+const REMINDER_GRACE_SECS: i64 = 24 * 3600;
+
+/// Due task reminders under `dav_root`: each open task whose alarm time has
+/// come gets one mail in its owner's inbox; `X-RMAIL-REMINDED` remembers the
+/// trigger it was sent for, so a moved reminder fires again.
+pub fn send_due_reminders(
+    dav_root: &Path,
+    mail_root: &Path,
+    hostname: &str,
+    now: time::OffsetDateTime,
+) -> usize {
+    let mut sent = 0;
+    let Ok(owners) = std::fs::read_dir(dav_root) else {
+        return 0;
+    };
+    for owner in owners
+        .filter_map(|e| e.ok())
+        .take(crate::dav_server::MAX_ITEMS)
+    {
+        let Ok(address) = owner.file_name().into_string() else {
+            continue;
+        };
+        if !address.contains('@') {
+            continue;
+        }
+        let dir = owner.path().join("calendars").join("tasks");
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files
+            .filter_map(|e| e.ok())
+            .take(crate::dav_server::MAX_ITEMS)
+        {
+            let path = file.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ics") {
+                continue;
+            }
+            // Held from read to write so a webmail edit in between is not lost.
+            let guard = tasks_lock();
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some((props, Some(trigger))) = todo_parts(&text) else {
+                continue;
+            };
+            let value = |name: &str| {
+                props
+                    .iter()
+                    .find(|(n, _, _)| n == name)
+                    .map(|(_, _, v)| v.trim().to_owned())
+            };
+            if value("STATUS").is_some_and(|s| s.eq_ignore_ascii_case("COMPLETED"))
+                || value("X-RMAIL-REMINDED").as_deref() == Some(trigger.as_str())
+            {
+                continue;
+            }
+            let Some(at) = trigger_instant(&trigger) else {
+                continue;
+            };
+            let late = (now - at).whole_seconds();
+            if !(0..=REMINDER_GRACE_SECS).contains(&late) {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some(task) = task_json(&text, name) else {
+                continue;
+            };
+            let mail = reminder_mail(
+                &address,
+                &task,
+                hostname,
+                u64::try_from(now.unix_timestamp()).unwrap_or(0),
+            );
+            // Mark first: a failed write must not mail the user every minute.
+            let marked = with_todo_property(
+                &text,
+                "X-RMAIL-REMINDED",
+                &format!("X-RMAIL-REMINDED:{trigger}\r\n"),
+            );
+            if crate::util::write_atomic(&path, marked.as_bytes(), 0o600).is_err() {
+                continue;
+            }
+            drop(guard);
+            match crate::webmail::file_copy(mail_root, &address, "INBOX", &mail, &[]) {
+                Ok(()) => sent += 1,
+                Err(_) => eprintln!("rmail: could not deliver a To Do reminder to {address}"),
+            }
+        }
+    }
+    sent
+}
+
+/// Checks for due task reminders once a minute.
+pub async fn reminder_loop(dav_root: PathBuf, mail_root: PathBuf, hostname: String) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let (dav, mail, host) = (dav_root.clone(), mail_root.clone(), hostname.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            send_due_reminders(&dav, &mail, &host, time::OffsetDateTime::now_utc())
+        })
+        .await;
+    }
+}
+
+/// The status lines for done / open.
+fn status_lines(completed: bool) -> [(&'static str, String); 3] {
+    [
+        (
+            "STATUS",
+            if completed {
+                "STATUS:COMPLETED\r\n".to_owned()
+            } else {
+                "STATUS:NEEDS-ACTION\r\n".to_owned()
+            },
+        ),
+        (
+            "PERCENT-COMPLETE",
+            if completed {
+                "PERCENT-COMPLETE:100\r\n".to_owned()
+            } else {
+                String::new()
+            },
+        ),
+        (
+            "COMPLETED",
+            if completed {
+                format!("COMPLETED:{}\r\n", crate::itip::stamp_now())
+            } else {
+                String::new()
+            },
+        ),
+    ]
 }
 
 fn task_ics(uid: &str, summary: &str, due: Option<&str>, notes: &str, completed: bool) -> String {
@@ -1486,29 +2267,38 @@ async fn create_task(
         },
         None => None,
     };
+    let properties = match task_properties(&task.extras) {
+        Ok(properties) => properties,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+    };
     let uid = new_uid();
-    let ics = task_ics(&uid, summary, due.as_deref(), task.notes.trim(), false);
+    let ics = properties.iter().fold(
+        with_todo_property(
+            &task_ics(&uid, summary, due.as_deref(), task.notes.trim(), false),
+            "CREATED",
+            &format!("CREATED:{}\r\n", crate::itip::stamp_now()),
+        ),
+        |ics, (name, line)| with_todo_property(&ics, name, line),
+    );
     let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
     if !crate::dav_server::fits(&path, ics.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
     }
+    let _guard = tasks_lock();
     match std::fs::write(path, ics) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
     }
 }
 
-#[derive(Deserialize)]
-struct TaskUpdate {
-    completed: bool,
-}
-
-/// Mark a task done or open again (other fields are kept).
+/// Change the fields present in the request (done, title, notes, due date,
+/// importance, list, My Day, steps, reminder, repeat, order); everything
+/// else in the task stays as other apps wrote it.
 async fn complete_task(
     State(state): State<Arc<PimState>>,
     headers: HeaderMap,
     UrlPath(uid): UrlPath<String>,
-    Json(update): Json<TaskUpdate>,
+    Json(change): Json<TaskChange>,
 ) -> Response {
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -1516,33 +2306,60 @@ async fn complete_task(
     if !safe_uid(&uid) {
         return reply(StatusCode::BAD_REQUEST, "invalid id");
     }
+    let mut properties = match task_properties(&change.extras) {
+        Ok(properties) => properties,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+    };
+    if let Some(completed) = change.completed {
+        properties.extend(status_lines(completed));
+    }
+    if let Some(summary) = &change.summary {
+        let summary = summary.trim();
+        if summary.is_empty() || summary.len() > MAX_FIELD {
+            return reply(StatusCode::BAD_REQUEST, "give the task a title");
+        }
+        properties.push(("SUMMARY", format!("SUMMARY:{}\r\n", escape(summary))));
+    }
+    if let Some(notes) = &change.notes {
+        if notes.len() > MAX_FIELD {
+            return reply(StatusCode::BAD_REQUEST, "the note is too long");
+        }
+        let notes = notes.trim();
+        properties.push((
+            "DESCRIPTION",
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("DESCRIPTION:{}\r\n", escape(notes))
+            },
+        ));
+    }
+    if let Some(due) = &change.due {
+        let due = due.trim();
+        if !due.is_empty() && !valid_day(due) {
+            return reply(StatusCode::BAD_REQUEST, "check the due date");
+        }
+        properties.push((
+            "DUE",
+            if due.is_empty() {
+                String::new()
+            } else {
+                format!("DUE;VALUE=DATE:{}\r\n", due.replace('-', ""))
+            },
+        ));
+    }
     let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
+    let _guard = tasks_lock();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
-    // Drop the old status lines and insert the new ones before END:VTODO.
-    let mut out = String::with_capacity(text.len() + 40);
-    for line in text.split_inclusive('\n') {
-        let upper = line.to_ascii_uppercase();
-        if upper.starts_with("STATUS")
-            || upper.starts_with("PERCENT-COMPLETE")
-            || upper.starts_with("COMPLETED")
-        {
-            continue;
-        }
-        if upper.starts_with("END:VTODO") {
-            out.push_str(if update.completed {
-                "STATUS:COMPLETED\r\nPERCENT-COMPLETE:100\r\n"
-            } else {
-                "STATUS:NEEDS-ACTION\r\n"
-            });
-        }
-        out.push_str(line);
-    }
+    let out = properties.iter().fold(text, |text, (name, line)| {
+        with_todo_property(&text, name, line)
+    });
     if !crate::dav_server::fits(&path, out.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
     }
-    match std::fs::write(&path, out) {
+    match crate::util::write_atomic(&path, out.as_bytes(), 0o600) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
     }
@@ -1559,6 +2376,7 @@ async fn delete_task(
     if !safe_uid(&uid) {
         return reply(StatusCode::BAD_REQUEST, "invalid id");
     }
+    let _guard = tasks_lock();
     match std::fs::remove_file(state.tasks_dir(&user).join(format!("{uid}.ics"))) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::NOT_FOUND, "not found"),
@@ -1628,24 +2446,7 @@ async fn list_contacts(State(state): State<Arc<PimState>>, headers: HeaderMap) -
         Some(
             files(&dir, ".vcf")?
                 .into_iter()
-                .map(|(file, text)| {
-                    let fields = lines(&text);
-                    let get = |name: &str| {
-                        fields
-                            .iter()
-                            .find(|(n, _, _)| n == name)
-                            .map(|f| f.2.clone())
-                            .unwrap_or_default()
-                    };
-                    json!({
-                        "uid": file.trim_end_matches(".vcf"),
-                        "name": get("FN"),
-                        "email": get("EMAIL"),
-                        "phone": get("TEL"),
-                        "org": get("ORG").replace(';', " ").trim().to_owned(),
-                        "groups": groups_of(&text),
-                    })
-                })
+                .map(|(file, text)| contact_json(&file, &text))
                 .collect(),
         )
     })
@@ -1661,17 +2462,358 @@ async fn list_contacts(State(state): State<Arc<PimState>>, headers: HeaderMap) -
     Json(json!({ "contacts": contacts })).into_response()
 }
 
+/// One email address or phone number with its label (`Work`, `Home`,
+/// `Mobile`, `Fax`, `Other`).
+#[derive(Deserialize, Clone, Debug)]
+struct Labeled {
+    #[serde(rename = "type", default)]
+    kind: String,
+    value: String,
+}
+
+/// Contact fields the web UI edits. On update only the fields present are
+/// rewritten; everything else in the card (photos, fields other apps set)
+/// stays as it is.
+#[derive(Deserialize, Default, Debug)]
+struct ContactFields {
+    first: Option<String>,
+    last: Option<String>,
+    org: Option<String>,
+    title: Option<String>,
+    emails: Option<Vec<Labeled>>,
+    phones: Option<Vec<Labeled>>,
+    address: Option<String>,
+    birthday: Option<String>,
+    note: Option<String>,
+    favorite: Option<bool>,
+    groups: Option<Vec<String>>,
+}
+
 #[derive(Deserialize)]
 struct NewContact {
+    /// Display name for clients that send one field (first/last win).
+    #[serde(default)]
     name: String,
     #[serde(default)]
     email: String,
     #[serde(default)]
     phone: String,
-    #[serde(default)]
-    org: String,
-    #[serde(default)]
-    groups: Vec<String>,
+    #[serde(flatten)]
+    fields: ContactFields,
+}
+
+const MAX_CONTACT_VALUES: usize = 20;
+
+/// A vCard property name without its group prefix (`item1.EMAIL` -> `EMAIL`).
+fn bare_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// Unescaped components of a structured value (`N`, `ADR`): split on
+/// unescaped semicolons.
+fn components(raw: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ';' => parts.push(String::new()),
+            '\\' => {
+                if let Some(last) = parts.last_mut() {
+                    last.push(c);
+                    last.extend(chars.next());
+                }
+            }
+            _ => {
+                if let Some(last) = parts.last_mut() {
+                    last.push(c);
+                }
+            }
+        }
+    }
+    parts
+        .iter()
+        .map(|p| unescape(p).trim().to_owned())
+        .collect()
+}
+
+/// The label of an `EMAIL` or `TEL` line from its parameters.
+fn label_of(params: &str, phone: bool) -> &'static str {
+    let p = params.to_ascii_uppercase();
+    if phone && p.contains("FAX") {
+        "Fax"
+    } else if phone && p.contains("CELL") {
+        "Mobile"
+    } else if p.contains("HOME") {
+        "Home"
+    } else if p.contains("WORK") {
+        "Work"
+    } else {
+        "Other"
+    }
+}
+
+/// `YYYY-MM-DD` from a `BDAY` value (`19790211`, `1979-02-11`, with a time).
+fn birthday_of(value: &str) -> String {
+    let v = value.trim();
+    let digits: String = v
+        .chars()
+        .take_while(|c| *c != 'T')
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() == 8 && !v.starts_with("--") {
+        format!("{}-{}-{}", &digits[..4], &digits[4..6], &digits[6..8])
+    } else {
+        String::new()
+    }
+}
+
+/// One contact for the web UI. `name`, `email`, `phone` and `org` stay for
+/// older callers (autocomplete, the compose address list).
+fn contact_json(file: &str, text: &str) -> Value {
+    let raw = raw_lines(text);
+    let find = |name: &str| raw.iter().find(|(n, _, _)| bare_name(n) == name);
+    let value = |name: &str| {
+        find(name)
+            .map(|(_, _, v)| unescape(v).trim().to_owned())
+            .unwrap_or_default()
+    };
+    let labeled = |name: &str, phone: bool| -> Vec<Value> {
+        raw.iter()
+            .filter(|(n, _, v)| bare_name(n) == name && !v.trim().is_empty())
+            .map(|(_, params, v)| json!({ "type": label_of(params, phone), "value": unescape(v).trim() }))
+            .collect()
+    };
+    let n = find("N").map(|(_, _, v)| components(v)).unwrap_or_default();
+    let address = find("ADR")
+        .map(|(_, _, v)| {
+            components(v)
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let emails = labeled("EMAIL", false);
+    let phones = labeled("TEL", true);
+    let org = find("ORG")
+        .map(|(_, _, v)| {
+            components(v)
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    json!({
+        "uid": file.trim_end_matches(".vcf"),
+        "name": value("FN"),
+        "first": n.get(1).cloned().unwrap_or_default(),
+        "last": n.first().cloned().unwrap_or_default(),
+        "email": emails.first().and_then(|e| e["value"].as_str()).unwrap_or_default(),
+        "phone": phones.first().and_then(|e| e["value"].as_str()).unwrap_or_default(),
+        "emails": emails,
+        "phones": phones,
+        "org": org,
+        "title": value("TITLE"),
+        "address": address,
+        "birthday": birthday_of(&value("BDAY")),
+        "note": value("NOTE"),
+        "favorite": value("X-RMAIL-FAVORITE").eq_ignore_ascii_case("true"),
+        "groups": groups_of(text),
+    })
+}
+
+fn plain_text(value: &str, max: usize, multiline: bool) -> Result<String, &'static str> {
+    let value = value.trim();
+    if value.chars().count() > max
+        || value
+            .chars()
+            .any(|c| c.is_control() && !(multiline && (c == '\n' || c == '\r' || c == '\t')))
+    {
+        return Err("a field is too long or contains control characters");
+    }
+    Ok(value.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// The replacement lines for every field present in `f` (an empty string
+/// removes that property). `names` is `(first, last)` when either is given.
+fn contact_properties(f: &ContactFields) -> Result<Vec<(&'static str, String)>, &'static str> {
+    let mut out = Vec::new();
+    if let Some(org) = &f.org {
+        let org = plain_text(org, 200, false)?;
+        out.push((
+            "ORG",
+            if org.is_empty() {
+                String::new()
+            } else {
+                format!("ORG:{}\r\n", escape(&org))
+            },
+        ));
+    }
+    if let Some(title) = &f.title {
+        let title = plain_text(title, 200, false)?;
+        out.push((
+            "TITLE",
+            if title.is_empty() {
+                String::new()
+            } else {
+                format!("TITLE:{}\r\n", escape(&title))
+            },
+        ));
+    }
+    if let Some(emails) = &f.emails {
+        if emails.len() > MAX_CONTACT_VALUES {
+            return Err("at most 20 email addresses");
+        }
+        let mut lines = String::new();
+        for email in emails {
+            let v = email.value.trim();
+            if v.is_empty() {
+                continue;
+            }
+            let valid = v.len() <= 254
+                && v.split_once('@')
+                    .is_some_and(|(l, d)| !l.is_empty() && d.contains('.'))
+                && !v.chars().any(|c| {
+                    c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | '<' | '>' | '"')
+                });
+            if !valid {
+                return Err("check the email addresses");
+            }
+            let kind = match email.kind.as_str() {
+                "Work" => ",WORK",
+                "Home" => ",HOME",
+                _ => "",
+            };
+            lines.push_str(&format!("EMAIL;TYPE=INTERNET{kind}:{v}\r\n"));
+        }
+        out.push(("EMAIL", lines));
+    }
+    if let Some(phones) = &f.phones {
+        if phones.len() > MAX_CONTACT_VALUES {
+            return Err("at most 20 phone numbers");
+        }
+        let mut lines = String::new();
+        for phone in phones {
+            let v = phone.value.trim();
+            if v.is_empty() {
+                continue;
+            }
+            if v.len() > 40
+                || !v
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || " +()-./".contains(c))
+            {
+                return Err("check the phone numbers");
+            }
+            let kind = match phone.kind.as_str() {
+                "Mobile" => "CELL",
+                "Home" => "HOME,VOICE",
+                "Fax" => "FAX",
+                "Work" => "WORK,VOICE",
+                _ => "VOICE",
+            };
+            lines.push_str(&format!("TEL;TYPE={kind}:{v}\r\n"));
+        }
+        out.push(("TEL", lines));
+    }
+    if let Some(address) = &f.address {
+        let address = plain_text(address, 300, false)?;
+        out.push((
+            "ADR",
+            if address.is_empty() {
+                String::new()
+            } else {
+                format!("ADR;TYPE=HOME:;;{};;;;\r\n", escape(&address))
+            },
+        ));
+    }
+    if let Some(birthday) = &f.birthday {
+        let b = birthday.trim();
+        let line = if b.is_empty() {
+            String::new()
+        } else {
+            let ok = b.len() == 10
+                && b.as_bytes()[4] == b'-'
+                && b.as_bytes()[7] == b'-'
+                && time::Month::try_from(b[5..7].parse::<u8>().unwrap_or(0))
+                    .ok()
+                    .zip(b[..4].parse::<i32>().ok())
+                    .and_then(|(m, y)| {
+                        time::Date::from_calendar_date(y, m, b[8..10].parse().unwrap_or(0)).ok()
+                    })
+                    .is_some();
+            if !ok {
+                return Err("check the birthday");
+            }
+            format!("BDAY:{b}\r\n")
+        };
+        out.push(("BDAY", line));
+    }
+    if let Some(note) = &f.note {
+        let note = plain_text(note, 4000, true)?;
+        out.push((
+            "NOTE",
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!("NOTE:{}\r\n", escape(&note))
+            },
+        ));
+    }
+    if let Some(favorite) = f.favorite {
+        out.push((
+            "X-RMAIL-FAVORITE",
+            if favorite {
+                "X-RMAIL-FAVORITE:TRUE\r\n".to_owned()
+            } else {
+                String::new()
+            },
+        ));
+    }
+    if let Some(groups) = &f.groups {
+        out.push((
+            "CATEGORIES",
+            categories_line(groups).ok_or("check the group names")?,
+        ));
+    }
+    Ok(out)
+}
+
+/// `N` and `FN` for a first and last name; the display name falls back to
+/// `fallback` (company or email) when both are empty.
+fn name_properties(
+    first: &str,
+    last: &str,
+    fallback: &str,
+) -> Result<[(&'static str, String); 2], &'static str> {
+    let first = plain_text(first, 100, false)?;
+    let last = plain_text(last, 100, false)?;
+    let display = format!("{first} {last}").trim().to_owned();
+    let display = if display.is_empty() {
+        fallback.trim().to_owned()
+    } else {
+        display
+    };
+    if display.is_empty() {
+        return Err("enter a name, a company or an email address");
+    }
+    Ok([
+        (
+            "N",
+            format!("N:{};{};;;\r\n", escape(&last), escape(&first)),
+        ),
+        ("FN", format!("FN:{}\r\n", escape(&display))),
+    ])
+}
+
+/// `card` with each `(property, replacement)` applied.
+fn with_properties(card: &str, properties: &[(&'static str, String)]) -> String {
+    properties
+        .iter()
+        .fold(card.to_owned(), |card, (name, replacement)| {
+            with_property(&card, name, replacement)
+        })
 }
 
 /// The groups of a card: every `CATEGORIES` line, split on unescaped commas
@@ -1729,29 +2871,52 @@ async fn create_contact(
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    if contact.name.trim().is_empty() {
-        return reply(StatusCode::BAD_REQUEST, "enter a name");
+    let mut fields = contact.fields;
+    // Older single-field clients: name, email and phone.
+    if fields.emails.is_none() && !contact.email.trim().is_empty() {
+        fields.emails = Some(vec![Labeled {
+            kind: "Other".into(),
+            value: contact.email.clone(),
+        }]);
     }
-    let Some(categories) = categories_line(&contact.groups) else {
-        return reply(StatusCode::BAD_REQUEST, "check the group names");
+    if fields.phones.is_none() && !contact.phone.trim().is_empty() {
+        fields.phones = Some(vec![Labeled {
+            kind: "Other".into(),
+            value: contact.phone.clone(),
+        }]);
+    }
+    let (first, last) = match (&fields.first, &fields.last) {
+        (None, None) => (String::new(), contact.name.trim().to_owned()),
+        (first, last) => (
+            first.clone().unwrap_or_default(),
+            last.clone().unwrap_or_default(),
+        ),
+    };
+    let fallback = fields
+        .org
+        .clone()
+        .filter(|o| !o.trim().is_empty())
+        .or_else(|| {
+            fields
+                .emails
+                .as_ref()
+                .and_then(|e| e.iter().find(|e| !e.value.trim().is_empty()))
+                .map(|e| e.value.clone())
+        })
+        .unwrap_or_default();
+    let names = match name_properties(&first, &last, &fallback) {
+        Ok(names) => names,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+    };
+    let properties = match contact_properties(&fields) {
+        Ok(properties) => properties,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
     };
     let uid = new_uid();
-    let mut vcf = format!(
-        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{}\r\nN:{};;;;\r\n",
-        escape(contact.name.trim()),
-        escape(contact.name.trim())
+    let vcf = with_properties(
+        &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nEND:VCARD\r\n"),
+        &[names.to_vec(), properties].concat(),
     );
-    for (name, value) in [
-        ("EMAIL;TYPE=INTERNET", &contact.email),
-        ("TEL", &contact.phone),
-        ("ORG", &contact.org),
-    ] {
-        if !value.trim().is_empty() {
-            vcf.push_str(&format!("{name}:{}\r\n", escape(value.trim())));
-        }
-    }
-    vcf.push_str(&categories);
-    vcf.push_str("END:VCARD\r\n");
     let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
     if !crate::dav_server::fits(&path, vcf.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
@@ -1770,11 +2935,6 @@ async fn delete_contact(
     remove(&state, &headers, Kind::Contacts, &uid, "vcf")
 }
 
-/// `card` with its `CATEGORIES` replaced by `categories` (may be empty).
-fn with_categories(card: &str, categories: &str) -> String {
-    with_property(card, "CATEGORIES", categories)
-}
-
 /// `card` with every `property` line replaced by `replacement` (may be empty),
 /// which goes right before `END:VCARD`.
 fn with_property(card: &str, property: &str, replacement: &str) -> String {
@@ -1789,7 +2949,7 @@ fn with_property(card: &str, property: &str, replacement: &str) -> String {
             continue;
         }
         let name = line.split([':', ';']).next().unwrap_or("");
-        dropping = name.trim().eq_ignore_ascii_case(property);
+        dropping = bare_name(name.trim()).eq_ignore_ascii_case(property);
         if dropping {
             continue;
         }
@@ -1801,17 +2961,13 @@ fn with_property(card: &str, property: &str, replacement: &str) -> String {
     out
 }
 
-#[derive(Deserialize)]
-struct ContactUpdate {
-    groups: Vec<String>,
-}
-
-/// Change the groups of a contact; everything else in the card is kept.
+/// Change the fields present in the request; everything else in the card
+/// (including fields other apps set) is kept.
 async fn update_contact(
     State(state): State<Arc<PimState>>,
     headers: HeaderMap,
     UrlPath(uid): UrlPath<String>,
-    Json(update): Json<ContactUpdate>,
+    Json(update): Json<ContactFields>,
 ) -> Response {
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -1819,18 +2975,40 @@ async fn update_contact(
     if !safe_uid(&uid) {
         return reply(StatusCode::BAD_REQUEST, "invalid id");
     }
-    let Some(categories) = categories_line(&update.groups) else {
-        return reply(StatusCode::BAD_REQUEST, "check the group names");
+    let mut properties = match contact_properties(&update) {
+        Ok(properties) => properties,
+        Err(message) => return reply(StatusCode::BAD_REQUEST, message),
     };
     let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
     let Ok(card) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
-    let card = with_categories(&card, &categories);
+    if update.first.is_some() || update.last.is_some() {
+        let current = contact_json(&uid, &card);
+        let pick = |new: &Option<String>, key: &str| {
+            new.clone()
+                .unwrap_or_else(|| current[key].as_str().unwrap_or_default().to_owned())
+        };
+        let org = pick(&update.org, "org");
+        let fallback = if org.trim().is_empty() {
+            current["email"].as_str().unwrap_or_default().to_owned()
+        } else {
+            org
+        };
+        match name_properties(
+            &pick(&update.first, "first"),
+            &pick(&update.last, "last"),
+            &fallback,
+        ) {
+            Ok(names) => properties.extend(names),
+            Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+        }
+    }
+    let card = with_properties(&card, &properties);
     if !crate::dav_server::fits(&path, card.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
     }
-    match std::fs::write(&path, card) {
+    match crate::util::write_atomic(&path, card.as_bytes(), 0o600) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
     }
@@ -1937,12 +3115,23 @@ async fn import_contacts(
             };
             let path = dir.join(format!("{uid}.vcf"));
             // Importing the same file twice must not duplicate or overwrite.
-            let created = std::fs::OpenOptions::new()
+            let created = match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
-                .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
-            if created.is_ok() {
+            {
+                // A half-written card is removed, never left behind.
+                Ok(mut file) => {
+                    let written = std::io::Write::write_all(&mut file, text.as_bytes()).is_ok();
+                    drop(file);
+                    if !written {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    written
+                }
+                Err(_) => false,
+            };
+            if created {
                 imported += 1;
             } else {
                 skipped += 1;
@@ -2017,6 +3206,282 @@ async fn export_contacts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn due_task_reminders_are_mailed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let dav = dir.path().join("dav");
+        let mail = dir.path().join("mail");
+        let tasks = dav
+            .join("anna@example.test")
+            .join("calendars")
+            .join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let task = |uid: &str, trigger: &str, status: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:Pay the bill {uid}\r\nDUE;VALUE=DATE:20261122\r\n\
+X-RMAIL-STEP;X-DONE=TRUE:Scan it\r\nSTATUS:{status}\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\n\
+TRIGGER;VALUE=DATE-TIME:{trigger}\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        std::fs::write(
+            tasks.join("due.ics"),
+            task("due", "20261122T080000Z", "NEEDS-ACTION"),
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("later.ics"),
+            task("later", "20261122T100000Z", "NEEDS-ACTION"),
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("done.ics"),
+            task("done", "20261122T080000Z", "COMPLETED"),
+        )
+        .unwrap();
+        let now = trigger_instant("20261122T080030Z").unwrap();
+        assert_eq!(send_due_reminders(&dav, &mail, "mail.example.test", now), 1);
+        assert_eq!(
+            send_due_reminders(&dav, &mail, "mail.example.test", now),
+            0,
+            "only once"
+        );
+        assert!(
+            std::fs::read_to_string(tasks.join("due.ics"))
+                .unwrap()
+                .contains("X-RMAIL-REMINDED:20261122T080000Z")
+        );
+        let inbox = crate::user_mailbox::user_maildir_path(
+            &mail,
+            &crate::imap::AuthenticatedUser {
+                username: "anna".into(),
+                domain: Some("example.test".into()),
+            },
+        )
+        .unwrap();
+        // Delivered unread into the inbox itself (cur/ without the Seen flag).
+        let delivered: Vec<_> = ["new", "cur"]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(inbox.join(d)).into_iter().flatten())
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(delivered.len(), 1);
+        let name = delivered[0].file_name().to_string_lossy().into_owned();
+        let flags = name.split_once(":2,").map_or("", |(_, f)| f);
+        assert!(!flags.contains('S'), "unread: {name}");
+        let raw = std::fs::read(delivered[0].path()).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("From: To Do <todo@example.test>"));
+        assert!(text.contains("Subject: Reminder: Pay the bill due"));
+        let body = crate::mime::parts(&raw)[0].text();
+        assert!(
+            body.contains("Due: 2026-11-22") && body.contains("[x] Scan it"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn task_edits_keep_other_fields_and_alarms_apart() {
+        let ics = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20261101T080000Z\r\n",
+            "SUMMARY:Pay the bill\r\nDESCRIPTION:From the phone\r\nX-APPLE-SORT-ORDER:5\r\n",
+            "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Old alarm\r\nTRIGGER;VALUE=DATE-TIME:20261120T090000\r\nEND:VALARM\r\n",
+            "STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+        );
+        let read = task_json(ics, "t1.ics").unwrap();
+        assert_eq!(
+            read["notes"], "From the phone",
+            "the alarm's DESCRIPTION is not the note"
+        );
+        assert_eq!(read["reminder"], "2026-11-20T09:00:00");
+        let change: TaskChange = serde_json::from_str(
+            r#"{"important":true,"list":"Home","my_day":"2026-11-21","steps":[{"text":"Scan, then pay","done":true},{"text":"File it"}],
+                "reminder":"2026-11-22T18:30","repeat":"monthly","order":2.5,"due":"2026-11-22","notes":"New note"}"#,
+        )
+        .unwrap();
+        let mut properties = task_properties(&change.extras).unwrap();
+        properties.push(("DESCRIPTION", "DESCRIPTION:New note\r\n".to_owned()));
+        properties.push(("DUE", "DUE;VALUE=DATE:20261122\r\n".to_owned()));
+        properties.extend(status_lines(true));
+        let edited = properties
+            .iter()
+            .fold(ics.to_owned(), |t, (n, l)| with_todo_property(&t, n, l));
+        assert!(!edited.contains("Old alarm"));
+        assert_eq!(edited.matches("BEGIN:VALARM").count(), 1);
+        assert!(
+            edited.contains("X-APPLE-SORT-ORDER:5"),
+            "other apps' fields stay"
+        );
+        assert!(edited.find("END:VTODO") > edited.find("TRIGGER;VALUE=DATE-TIME:20261122T183000"));
+        let read = task_json(&edited, "t1.ics").unwrap();
+        assert_eq!(read["important"], true);
+        assert_eq!(read["list"], "Home");
+        assert_eq!(read["my_day"], "2026-11-21");
+        assert_eq!(read["steps"][0]["text"], "Scan, then pay");
+        assert_eq!(read["steps"][0]["done"], true);
+        assert_eq!(read["steps"][1]["done"], false);
+        assert_eq!(read["reminder"], "2026-11-22T18:30:00");
+        assert_eq!(read["repeat"], "monthly");
+        assert_eq!(read["order"], 2.5);
+        assert_eq!(read["due"], "2026-11-22");
+        assert_eq!(read["notes"], "New note");
+        assert_eq!(read["completed"], true);
+        assert!(read["completed_at"].is_string());
+        // Removing fields again.
+        let clear: TaskChange = serde_json::from_str(
+            r#"{"important":false,"list":"","my_day":"","steps":[],"reminder":"","repeat":"none"}"#,
+        )
+        .unwrap();
+        let cleared = task_properties(&clear.extras)
+            .unwrap()
+            .iter()
+            .fold(edited, |t, (n, l)| with_todo_property(&t, n, l));
+        let read = task_json(&cleared, "t1.ics").unwrap();
+        assert_eq!(read["important"], false);
+        assert_eq!(read["list"], "");
+        assert_eq!(read["steps"].as_array().unwrap().len(), 0);
+        assert!(read["reminder"].is_null());
+        assert_eq!(read["repeat"], "none");
+        assert!(!cleared.contains("VALARM"));
+        let bad: TaskChange = serde_json::from_str(r#"{"reminder":"2026-13-01T10:00"}"#).unwrap();
+        assert!(task_properties(&bad.extras).is_err());
+        assert_eq!(task_repeat("FREQ=WEEKLY;INTERVAL=2"), "custom");
+    }
+
+    #[test]
+    fn non_ascii_times_do_not_panic() {
+        assert_eq!(iso("20261201T1€0000"), "20261201T1€0000");
+        assert_eq!(iso("20261201T100000Z"), "2026-12-01T10:00:00Z");
+        // 16 bytes with `€` across byte 10: slicing `[..10]` used to panic.
+        for reminder in ["2026-12-0€T1:0", "2026-12-01T10€Z", "2026-12-01T€:00"] {
+            let bad: TaskChange =
+                serde_json::from_value(serde_json::json!({ "reminder": reminder })).unwrap();
+            assert!(task_properties(&bad.extras).is_err(), "{reminder}");
+        }
+    }
+
+    #[test]
+    fn tasks_lock_survives_a_panicking_holder() {
+        let _ = std::thread::spawn(|| {
+            let _guard = tasks_lock();
+            panic!("poison the lock");
+        })
+        .join();
+        drop(tasks_lock());
+    }
+
+    #[test]
+    fn contact_edits_replace_only_the_changed_fields() {
+        let card = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nN:Weber;Jonas;;;\r\nFN:Jonas Weber\r\n",
+            "item1.EMAIL;type=INTERNET;type=WORK:jonas@old.example\r\nitem1.X-ABLabel:work\r\n",
+            "TEL;TYPE=CELL:+43 664 1\r\nADR;TYPE=WORK:;;Stadtplatz 4;Wels;;4600;Austria\r\n",
+            "PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n BBBB\r\nX-CUSTOM:keep me\r\nEND:VCARD\r\n",
+        );
+        let read = contact_json("c1.vcf", card);
+        assert_eq!(read["first"], "Jonas");
+        assert_eq!(read["last"], "Weber");
+        assert_eq!(read["emails"][0]["value"], "jonas@old.example");
+        assert_eq!(read["emails"][0]["type"], "Work");
+        assert_eq!(read["phones"][0]["type"], "Mobile");
+        assert_eq!(read["address"], "Stadtplatz 4, Wels, 4600, Austria");
+        let update: ContactFields = serde_json::from_str(
+            r#"{"emails":[{"type":"Home","value":"j@new.example"},{"type":"Work","value":"jonas@work.example"}],
+                "title":"Managing Director","birthday":"1979-11-02","note":"Line 1\nLine 2; ok","favorite":true}"#,
+        )
+        .unwrap();
+        let edited = with_properties(card, &contact_properties(&update).unwrap());
+        assert!(
+            !edited.contains("jonas@old.example"),
+            "grouped item1.EMAIL replaced"
+        );
+        assert!(edited.contains("EMAIL;TYPE=INTERNET,HOME:j@new.example\r\n"));
+        assert!(
+            edited.contains("PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n BBBB\r\n"),
+            "photo kept"
+        );
+        assert!(edited.contains("X-CUSTOM:keep me"));
+        assert!(
+            edited.contains("TEL;TYPE=CELL:+43 664 1"),
+            "phones not sent, not touched"
+        );
+        let read = contact_json("c1.vcf", &edited);
+        assert_eq!(read["title"], "Managing Director");
+        assert_eq!(read["birthday"], "1979-11-02");
+        assert_eq!(read["note"], "Line 1\nLine 2; ok");
+        assert_eq!(read["favorite"], true);
+        assert_eq!(read["emails"].as_array().unwrap().len(), 2);
+        let bad: ContactFields =
+            serde_json::from_str(r#"{"emails":[{"type":"Work","value":"not an address"}]}"#)
+                .unwrap();
+        assert!(contact_properties(&bad).is_err());
+        let bad: ContactFields = serde_json::from_str(r#"{"birthday":"2026-02-30"}"#).unwrap();
+        assert!(contact_properties(&bad).is_err());
+        assert!(name_properties("", "", "").is_err());
+        assert_eq!(
+            name_properties("", "", "Acme GmbH").unwrap()[1].1,
+            "FN:Acme GmbH\r\n"
+        );
+    }
+
+    fn change(json: &str) -> EventChange {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn editing_an_event_moves_resizes_and_renames_it() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Old\r\n\
+DTSTART;TZID=Europe/Vienna:20261118T140000\r\nDTEND;TZID=Europe/Vienna:20261118T150000\r\n\
+RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Europe/Vienna:20261125T140000\r\nLOCATION:Room\r\n\
+BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID;TZID=Europe/Vienna:20261202T140000\r\n\
+DTSTART;TZID=Europe/Vienna:20261202T160000\r\nDTEND;TZID=Europe/Vienna:20261202T170000\r\n\
+SUMMARY:Moved once\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        // A day later and 30 minutes earlier: series, exception and override move together.
+        let moved = edited_event(
+            ics,
+            &change(r#"{"shift_minutes":1410,"summary":"New, title"}"#),
+        )
+        .unwrap();
+        assert!(moved.contains("DTSTART;TZID=Europe/Vienna:20261119T133000\r\n"));
+        assert!(moved.contains("DTEND;TZID=Europe/Vienna:20261119T143000\r\n"));
+        assert!(moved.contains("EXDATE;TZID=Europe/Vienna:20261126T133000\r\n"));
+        assert!(moved.contains("RECURRENCE-ID;TZID=Europe/Vienna:20261203T133000\r\n"));
+        assert!(moved.contains("DTSTART;TZID=Europe/Vienna:20261203T153000\r\n"));
+        assert!(moved.contains("SUMMARY:New\\, title\r\n"));
+        assert!(
+            moved.contains("SUMMARY:Moved once\r\n"),
+            "the override keeps its own title"
+        );
+        assert!(moved.contains("TRIGGER:-PT15M\r\n"), "alarms stay");
+        // Longer by 45 minutes, place removed, notes added.
+        let longer = edited_event(
+            &moved,
+            &change(r#"{"extend_minutes":45,"location":"","description":"Agenda"}"#),
+        )
+        .unwrap();
+        assert!(longer.contains("DTEND;TZID=Europe/Vienna:20261119T151500\r\n"));
+        assert!(!longer.contains("LOCATION:"));
+        assert!(longer.contains("DESCRIPTION:Agenda\r\nEND:VEVENT"));
+        assert!(
+            edited_event(&longer, &change(r#"{"extend_minutes":-200}"#)).is_err(),
+            "end before start"
+        );
+        let all_day = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:b\r\nSUMMARY:Trip\r\nDTSTART;VALUE=DATE:20261118\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(edited_event(all_day, &change(r#"{"shift_minutes":30}"#)).is_err());
+        let two_days = edited_event(
+            all_day,
+            &change(r#"{"shift_minutes":1440,"extend_minutes":1440}"#),
+        )
+        .unwrap();
+        assert!(two_days.contains("DTSTART;VALUE=DATE:20261119\r\n"));
+        assert!(two_days.contains("DTEND;VALUE=DATE:20261121\r\n"));
+        let meeting = all_day.replace(
+            "SUMMARY:Trip",
+            "SUMMARY:Trip\r\nORGANIZER:mailto:boss@example.org",
+        );
+        assert!(edited_event(&meeting, &change(r#"{"summary":"Mine"}"#)).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -2151,7 +3616,7 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nTEL:5\r\nEND:VCARD\r\n";
         assert!(categories_line(&["a,b".into()]).is_none());
         assert_eq!(categories_line(&[]).unwrap(), "");
         let card = "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Old,\r\n More\r\nEND:VCARD\r\n";
-        let updated = with_categories(card, &line);
+        let updated = with_property(card, "CATEGORIES", &line);
         assert_eq!(
             updated,
             "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Team,Family\r\nEND:VCARD\r\n"
@@ -2161,7 +3626,7 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nTEL:5\r\nEND:VCARD\r\n";
         let card = "BEGIN:VCARD\r\nFN:A\r\nCATEGORIES:Smith\\, Inc,Team\r\ncategories:Golf\r\nEND:VCARD\r\n";
         assert_eq!(groups_of(card), vec!["Smith, Inc", "Team", "Golf"]);
         assert_eq!(
-            with_categories(card, ""),
+            with_property(card, "CATEGORIES", ""),
             "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n"
         );
     }

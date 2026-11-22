@@ -64,6 +64,8 @@ async fn scanners_reject_test_patterns_and_accept_learning() {
             &["bob@example.test"],
             Some("mx.example.org"),
             Some("192.0.2.10".parse().unwrap()),
+            Some("mx.example.org"),
+            rmail::mx::SenderClaim::default(),
             false,
         )
     };

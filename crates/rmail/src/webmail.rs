@@ -126,6 +126,8 @@ impl WebmailState {
     }
 
     pub fn router(self: Arc<Self>) -> Router {
+        // Send and draft share one set of large-body slots per router.
+        let slots = Arc::new(BodySlots::new(LARGE_BODY_PERMITS, LARGE_BODY_PER_USER));
         Router::new()
             .route(
                 "/api/v1/user/mail/folders",
@@ -149,11 +151,11 @@ impl WebmailState {
             .route("/api/v1/user/mail/delete", post(delete))
             .route(
                 "/api/v1/user/mail/send",
-                large_body(&self.users, post(send)),
+                large_body(&self.users, &slots, post(send)),
             )
             .route(
                 "/api/v1/user/mail/draft",
-                large_body(&self.users, post(draft)),
+                large_body(&self.users, &slots, post(draft)),
             )
             .route(
                 "/api/v1/user/mail/settings",
@@ -161,6 +163,7 @@ impl WebmailState {
             )
             .route("/api/v1/user/mail/sieve", axum::routing::put(put_sieve))
             .route("/api/v1/user/mail/prefs", get(get_prefs).put(put_prefs))
+            .route("/api/v1/user/mail/trusted", post(set_trusted))
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/password", post(change_password))
             .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
@@ -170,6 +173,9 @@ impl WebmailState {
                 self.users.clone(),
                 crate::user_quarantine::require_session,
             ))
+            // Outside the session layer: the reading pane's sandboxed frame
+            // cannot send the token; the link's own HMAC authorizes it.
+            .route("/api/v1/user/mail/view", get(view))
             .with_state(self)
     }
 
@@ -179,6 +185,10 @@ impl WebmailState {
             .users
             .signed_in(headers)
             .ok_or_else(|| reply(StatusCode::UNAUTHORIZED, "sign in first"))?;
+        self.open_address(&address)
+    }
+
+    fn open_address(&self, address: &str) -> Result<UserMailbox, Response> {
         let (username, domain) = address
             .split_once('@')
             .ok_or_else(|| reply(StatusCode::UNAUTHORIZED, "sign in first"))?;
@@ -268,20 +278,20 @@ impl Drop for BodySlot<'_> {
 /// [`BODY_READ_DEADLINE`]) before the `Json` extractor sees it.
 fn large_body(
     users: &Arc<UserQuarantineState>,
+    slots: &Arc<BodySlots>,
     route: axum::routing::MethodRouter<Arc<WebmailState>>,
 ) -> axum::routing::MethodRouter<Arc<WebmailState>> {
-    static SLOTS: BodySlots = BodySlots::new(LARGE_BODY_PERMITS, LARGE_BODY_PER_USER);
     route
         .layer::<_, std::convert::Infallible>(axum::middleware::from_fn_with_state(
-            users.clone(),
-            |State(users): State<Arc<UserQuarantineState>>,
+            (users.clone(), slots.clone()),
+            |State((users, slots)): State<(Arc<UserQuarantineState>, Arc<BodySlots>)>,
              request: axum::extract::Request,
              next: axum::middleware::Next| async move {
                 // Never buffer a large body for someone who is not signed in.
                 let Some(user) = users.signed_in(request.headers()) else {
                     return reply(StatusCode::UNAUTHORIZED, "sign in first");
                 };
-                let Some(_slot) = SLOTS.try_acquire(&user) else {
+                let Some(_slot) = slots.try_acquire(&user) else {
                     return reply(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "the server is busy sending other messages; try again",
@@ -809,9 +819,16 @@ async fn message(
     headers: HeaderMap,
     Query(query): Query<MessageQuery>,
 ) -> Response {
-    let mut mailbox = match state.open(&headers) {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let mut mailbox = match state.open_address(&address) {
         Ok(mailbox) => mailbox,
         Err(response) => return response,
+    };
+    let trusted_senders = match &state.pool {
+        Some(pool) => load_prefs(pool, &address).await.trusted_senders,
+        None => Vec::new(),
     };
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;
@@ -836,6 +853,10 @@ async fn message(
             }
             None => (None, 0),
         };
+        let html_view = html
+            .as_ref()
+            .and_then(|_| view_link(&address, &query.folder, message.uid));
+        let remote_images = html.as_deref().is_some_and(has_remote_images);
         let attachments: Vec<Value> = parts
             .iter()
             .enumerate()
@@ -872,12 +893,164 @@ async fn message(
             "flagged": has(&message.flags, "\\Flagged"),
             "text": body("text/plain"),
             "html": html,
+            "html_view": html_view,
+            "remote_images": remote_images,
+            "from_address": sender_address(&field("from")),
+            "trusted": is_trusted(&trusted_senders, &sender_address(&field("from"))),
             "inline_images": inline_images,
             "attachments": attachments,
             "security": security_of(&message.raw),
             "invite": parts.iter().any(crate::itip::is_invite),
         }))
         .into_response())
+    })
+    .await
+}
+
+/// How long a formatted-view link works after the message was opened.
+const VIEW_LINK_SECS: u64 = 600;
+
+fn view_key() -> &'static ring::hmac::Key {
+    static KEY: std::sync::LazyLock<ring::hmac::Key> = std::sync::LazyLock::new(|| {
+        let mut secret = [0u8; 32];
+        crate::util::fill_random(&mut secret).expect("system RNG");
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret)
+    });
+    &KEY
+}
+
+fn view_signed(address: &str, folder: &str, uid: u32, expires: u64) -> String {
+    format!("{address}\n{folder}\n{uid}\n{expires}")
+}
+
+/// A link that shows one message's HTML in the reading pane's frame. The
+/// sandboxed frame cannot send the session token, so the link carries an
+/// HMAC (per-process key) over who, which message and until when.
+fn view_link(address: &str, folder: &str, uid: u32) -> Option<String> {
+    let expires = crate::util::unix_now().checked_add(VIEW_LINK_SECS)?;
+    let tag = ring::hmac::sign(
+        view_key(),
+        view_signed(address, folder, uid, expires).as_bytes(),
+    );
+    let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "/api/v1/user/mail/view?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("a", address)
+            .append_pair("f", folder)
+            .append_pair("u", &uid.to_string())
+            .append_pair("e", &expires.to_string())
+            .append_pair("s", &hex)
+            .finish()
+    ))
+}
+
+/// `src`/`background`/`url(...)` pointing at http(s): images the formatted
+/// view blocks until the reader asks for them.
+fn has_remote_images(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    [
+        "src=\"http",
+        "src='http",
+        "src=http",
+        "background=\"http",
+        "url(http",
+        "url(\"http",
+        "url('http",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[derive(Deserialize)]
+struct ViewQuery {
+    a: String,
+    f: String,
+    u: u32,
+    e: u64,
+    s: String,
+    remote: Option<u8>,
+}
+
+/// The message HTML as its own document, for the reading pane's sandboxed
+/// frame. Its policy allows the inline styles and `data:` images and fonts
+/// email depends on (the page's own policy, which a `srcdoc` frame inherits,
+/// blocks them), never scripts, and remote images only with `remote=1`.
+async fn view(State(state): State<Arc<WebmailState>>, Query(query): Query<ViewQuery>) -> Response {
+    let signature = (0..query.s.len())
+        .step_by(2)
+        .map(|i| {
+            query
+                .s
+                .get(i..i + 2)
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>();
+    let valid = query.e >= crate::util::unix_now()
+        && signature.is_some_and(|signature| {
+            ring::hmac::verify(
+                view_key(),
+                view_signed(&query.a, &query.f, query.u, query.e).as_bytes(),
+                &signature,
+            )
+            .is_ok()
+        });
+    if !valid {
+        return reply(
+            StatusCode::FORBIDDEN,
+            "this view link has expired; open the message again",
+        );
+    }
+    let mailbox = match state.open_address(&query.a) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let remote = query.remote == Some(1);
+    blocking(move || {
+        let message = load(&mailbox, &query.f, query.u)?;
+        let parts = crate::mime::parts(&message.raw);
+        let html = parts
+            .iter()
+            .find(|p| !p.attachment && p.media_type == "text/html")
+            .map(|p| p.text().chars().take(MAX_BODY_CHARS).collect::<String>())
+            .ok_or_else(|| reply(StatusCode::NOT_FOUND, "no formatted version"))?;
+        let (html, _) = inline_cid_images(&html, &parts);
+        let html = strip_navigation_tags(&html);
+        // Links open in a new tab (the frame may open popups, nothing else).
+        let document =
+            format!("<!doctype html><meta charset=\"utf-8\"><base target=\"_blank\">{html}");
+        let images = if remote {
+            "data: https: http:"
+        } else {
+            "data:"
+        };
+        let policy = format!(
+            "default-src 'none'; style-src 'unsafe-inline'; img-src {images}; font-src data:; \
+             media-src data:; form-action 'none'; frame-ancestors 'self'; \
+             sandbox allow-popups allow-popups-to-escape-sandbox"
+        );
+        let mut response = document.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
+        if let Ok(policy) = HeaderValue::from_str(&policy) {
+            headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+        }
+        Ok(response)
     })
     .await
 }
@@ -1404,12 +1577,62 @@ struct SendRequest {
     from: Option<String>,
     /// Forwarding: the original message, whose attachments are added.
     forward: Option<MessageRef>,
+    /// Set by `add_forwarded`: the formatted version of a forwarded HTML mail.
+    #[serde(skip)]
+    forwarded_html: Option<ForwardedHtml>,
 }
 
 #[derive(Deserialize)]
 struct MessageRef {
     folder: String,
     uid: u32,
+    /// Whether the original's attachments go along (the compose checkbox).
+    #[serde(default = "default_true")]
+    attachments: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The HTML body of a forward and the inline images it references.
+struct ForwardedHtml {
+    html: String,
+    inline: Vec<crate::mime::Part>,
+}
+
+/// The line the compose window puts above the quoted original.
+const FORWARD_MARKER: &str = "---------- Forwarded message ----------";
+
+/// The original's HTML with the user's text and the forward header placed at
+/// the top of its body (so its own styles still apply). `None` when the user
+/// removed the forward marker, which leaves a plain-text forward.
+fn forward_html(text: &str, original: &str) -> Option<String> {
+    use crate::activesync::escape_html;
+    let at = text.find(FORWARD_MARKER)?;
+    let (mine, rest) = text.split_at(at);
+    let header: Vec<String> = rest
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .map(escape_html)
+        .collect();
+    let mine = escape_html(mine.trim_end()).replace('\n', "<br>\n");
+    let block = format!(
+        "<div style=\"font-family:sans-serif;font-size:14px\">{mine}</div><br>\
+<div style=\"font-family:sans-serif;font-size:13px;color:#555;border-top:1px solid #ccc;\
+padding-top:8px;margin-bottom:16px\">{FORWARD_MARKER}<br>{}</div>",
+        header.join("<br>")
+    );
+    // ASCII lowercasing keeps byte offsets, so positions map back to `original`.
+    let lower = original.to_ascii_lowercase();
+    let body_end = lower
+        .find("<body")
+        .and_then(|start| lower[start..].find('>').map(|end| start + end + 1));
+    Some(match body_end {
+        Some(at) => format!("{}{block}{}", &original[..at], &original[at..]),
+        None => format!("{block}{original}"),
+    })
 }
 
 /// Add the attachments of the message being forwarded to `request`.
@@ -1423,25 +1646,99 @@ async fn add_forwarded(
         return Ok(());
     };
     let mailbox = state.open(headers)?;
-    let uploads = tokio::task::spawn_blocking(move || {
+    let (uploads, html, inline) = tokio::task::spawn_blocking(move || {
         let message = load(&mailbox, &source.folder, source.uid)?;
-        Ok::<_, Response>(
-            crate::mime::parts(&message.raw)
-                .into_iter()
-                .enumerate()
-                .filter(|(_, p)| listed_attachment(p))
-                .map(|(index, p)| Upload {
-                    name: p.filename.unwrap_or_else(|| format!("attachment-{index}")),
-                    content_type: Some(p.media_type),
-                    data: base64::engine::general_purpose::STANDARD.encode(&p.body),
-                })
-                .collect::<Vec<_>>(),
-        )
+        let mut uploads = Vec::new();
+        let mut html = None;
+        let mut inline = Vec::new();
+        let mut inline_bytes = 0usize;
+        for (index, part) in crate::mime::parts(&message.raw).into_iter().enumerate() {
+            if listed_attachment(&part) {
+                if source.attachments {
+                    uploads.push(Upload {
+                        name: part
+                            .filename
+                            .unwrap_or_else(|| format!("attachment-{index}")),
+                        content_type: Some(part.media_type),
+                        data: base64::engine::general_purpose::STANDARD.encode(&part.body),
+                    });
+                }
+            } else if part.content_id.is_some() && part.media_type.starts_with("image/") {
+                inline_bytes = inline_bytes.saturating_add(part.body.len());
+                if inline_bytes <= MAX_INLINE_IMAGE_BYTES {
+                    inline.push(part);
+                }
+            } else if html.is_none() && !part.attachment && part.media_type == "text/html" {
+                html = Some(part.text().chars().take(MAX_BODY_CHARS).collect::<String>());
+            }
+        }
+        Ok::<_, Response>((uploads, html, inline))
     })
     .await
     .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"))??;
     request.attachments.extend(uploads);
+    request.forwarded_html = html
+        .and_then(|original| forward_html(&request.text, &original))
+        .map(|html| ForwardedHtml {
+            // Only the images the HTML still refers to.
+            inline: inline
+                .into_iter()
+                .filter(|p| {
+                    p.content_id
+                        .as_deref()
+                        .is_some_and(|id| html.contains(&format!("cid:{id}")))
+                })
+                .collect(),
+            html,
+        });
     Ok(())
+}
+
+/// `multipart/alternative` of the plain text and the forwarded HTML (with its
+/// inline images in `multipart/related`).
+fn alternative_body(text_part: &str, forwarded: &ForwardedHtml) -> Result<String, &'static str> {
+    let boundary = || {
+        crate::util::random_hex(16)
+            .map(|hex| format!("=_rmail_{hex}"))
+            .ok_or("random numbers are unavailable")
+    };
+    let mut html_part = format!(
+        "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+        base64_lines(forwarded.html.as_bytes())
+    );
+    if !forwarded.inline.is_empty() {
+        let related = boundary()?;
+        let mut out = format!(
+            "Content-Type: multipart/related; boundary=\"{related}\"\r\n\r\n--{related}\r\n{html_part}"
+        );
+        for part in &forwarded.inline {
+            let id: String = clean_header(part.content_id.as_deref().unwrap_or_default())
+                .chars()
+                .filter(|c| !matches!(c, '<' | '>' | '"'))
+                .collect();
+            let media_type = if part
+                .media_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/.+-".contains(&b))
+            {
+                part.media_type.as_str()
+            } else {
+                "application/octet-stream"
+            };
+            out.push_str(&format!(
+                "\r\n--{related}\r\nContent-Type: {media_type}\r\nContent-ID: <{id}>\r\n\
+Content-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                base64_lines(&part.body)
+            ));
+        }
+        out.push_str(&format!("\r\n--{related}--\r\n"));
+        html_part = out;
+    }
+    let alternative = boundary()?;
+    Ok(format!(
+        "Content-Type: multipart/alternative; boundary=\"{alternative}\"\r\n\r\n\
+--{alternative}\r\n{text_part}\r\n--{alternative}\r\n{html_part}\r\n--{alternative}--\r\n"
+    ))
 }
 
 const MAX_RECIPIENTS: usize = 100;
@@ -1466,6 +1763,16 @@ fn clean_header(value: &str) -> String {
         .filter(|c| !c.is_control())
         .take(998)
         .collect()
+}
+
+/// A display name for an address header: a quoted string, so `Doe, Jane`
+/// stays one mailbox, or RFC 2047 words when it is not ASCII.
+fn display_name(value: &str) -> String {
+    let value = clean_header(value);
+    if !value.is_ascii() {
+        return encode_header(&value);
+    }
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// RFC 2047 for non-ASCII header text.
@@ -1560,6 +1867,10 @@ fn compose(
         "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
         base64_lines(text.as_bytes())
     );
+    let text_part = match &request.forwarded_html {
+        Some(forwarded) => alternative_body(&text_part, forwarded)?,
+        None => text_part,
+    };
     let mut message = head.into_bytes();
     if request.attachments.is_empty() {
         message.extend_from_slice(text_part.as_bytes());
@@ -1641,7 +1952,11 @@ pub(crate) fn file_copy(
     .map_err(|_| MailboxError::Unavailable)?;
     let bytes = message.len() as u64;
     crate::maildir_sink::check_store_quota(mail_root, address, &mailbox_root, || Ok(bytes))?;
-    let path = mailbox_root.join(format!(".{folder}"));
+    let path = if folder.eq_ignore_ascii_case("INBOX") {
+        mailbox_root.clone()
+    } else {
+        mailbox_root.join(format!(".{folder}"))
+    };
     let maildir = if path.is_dir() {
         crate::maildir::Maildir::open(&path)
     } else {
@@ -1692,7 +2007,7 @@ async fn send(
     let from = if prefs.display_name.trim().is_empty() {
         sender.clone()
     } else {
-        format!("{} <{sender}>", encode_header(prefs.display_name.trim()))
+        format!("{} <{sender}>", display_name(prefs.display_name.trim()))
     };
     let (message, recipients) = match compose(&from, &request, crate::util::unix_now()) {
         Ok((message, recipients)) => match autocrypt_header(&sender, &prefs.pgp_public_key) {
@@ -1762,6 +2077,87 @@ struct Prefs {
     /// Saved text snippets to insert while writing.
     #[serde(default)]
     canned: Vec<Canned>,
+    /// Senders (`user@example.com`) or domains (`@example.com`) whose
+    /// messages show remote images. Changed only through `/mail/trusted`.
+    #[serde(default)]
+    trusted_senders: Vec<String>,
+}
+
+const MAX_TRUSTED_SENDERS: usize = 1000;
+
+/// `sender` (address or `@domain`) normalized, or `None` when it is not one.
+fn trusted_entry(sender: &str) -> Option<String> {
+    let entry = sender.trim().to_ascii_lowercase();
+    let (local, domain) = entry.rsplit_once('@')?;
+    let ok = entry.len() <= 254
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !local.contains('@')
+        && !entry
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | ','));
+    ok.then_some(entry)
+}
+
+fn is_trusted(list: &[String], sender: &str) -> bool {
+    let sender = sender.to_ascii_lowercase();
+    let domain = sender.rsplit_once('@').map(|(_, d)| format!("@{d}"));
+    list.iter()
+        .any(|t| *t == sender || Some(t) == domain.as_ref())
+}
+
+/// The bare address of a From header (`Name <a@b>` or `a@b`), lowercased.
+fn sender_address(from: &str) -> String {
+    // Drop comments and quoted strings first: `evil@x.example
+    // (<trusted@bank.example>)` must not read as the trusted address.
+    let mut plain = String::with_capacity(from.len());
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for c in from.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => escaped = true,
+            '"' if depth == 0 => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted && depth > 0 => depth -= 1,
+            _ if quoted || depth > 0 => {}
+            _ => plain.push(c),
+        }
+    }
+    let inner = match (plain.find('<'), plain.find('>')) {
+        (Some(open), Some(close)) if open < close => &plain[open + 1..close],
+        _ => plain.as_str(),
+    };
+    inner.trim().to_ascii_lowercase()
+}
+
+/// `<meta http-equiv=...>` (refresh would navigate the frame to a remote
+/// page, a tracker past the image block) and `<base>` removed from mail HTML.
+fn strip_navigation_tags(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut rest = 0;
+    let mut at = 0;
+    while let Some(found) = lower[at..].find('<').map(|i| at + i) {
+        let tag = &lower[found + 1..];
+        let named = |name: &str| {
+            tag.starts_with(name)
+                && tag[name.len()..]
+                    .starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        };
+        let Some(end) = lower[found..].find('>').map(|i| found + i + 1) else {
+            break;
+        };
+        if named("base") || (named("meta") && lower[found..end].contains("http-equiv")) {
+            out.push_str(&html[rest..found]);
+            rest = end;
+        }
+        at = end;
+    }
+    out.push_str(&html[rest..]);
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -1895,13 +2291,37 @@ async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -
     let Some(pool) = &state.pool else {
         return Json(Prefs::default()).into_response();
     };
-    Json(load_prefs(pool, &address).await).into_response()
+    let mut value = serde_json::to_value(load_prefs(pool, &address).await).unwrap_or_default();
+    // The top bar shows who is signed in: the display name, else the
+    // mailbox name an admin set (imported from the old server), else the
+    // address. A restored session knows only its token, so send both.
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM rmail.admin_mailbox_list($2) WHERE lower(address) = lower($1) LIMIT 1",
+    )
+    .bind(&address)
+    // Only this domain's mailboxes are listed (the function caps a list).
+    .bind(
+        address
+            .rsplit_once('@')
+            .map(|(_, domain)| domain.to_ascii_lowercase()),
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("address".into(), json!(address));
+        let name = name.filter(|n| !n.trim().is_empty() && !n.eq_ignore_ascii_case(&address));
+        object.insert("mailbox_name".into(), json!(name));
+    }
+    Json(value).into_response()
 }
 
 async fn put_prefs(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
-    Json(prefs): Json<Prefs>,
+    Json(mut prefs): Json<Prefs>,
 ) -> Response {
     let Some(address) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -1932,13 +2352,19 @@ async fn put_prefs(
             "paste an ASCII-armored PGP public key (BEGIN PGP PUBLIC KEY BLOCK)",
         );
     }
-    let value = serde_json::to_value(&prefs).unwrap_or_default();
+    // The settings page does not send the trusted senders; keep them.
+    prefs.trusted_senders = load_prefs(pool, &address).await.trusted_senders;
+    save_prefs(pool, &address, &prefs).await
+}
+
+async fn save_prefs(pool: &sqlx::PgPool, address: &str, prefs: &Prefs) -> Response {
+    let value = serde_json::to_value(prefs).unwrap_or_default();
     match sqlx::query(
         "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
             revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
     )
-    .bind(prefs_key(&address))
+    .bind(prefs_key(address))
     .bind(value)
     .execute(pool)
     .await
@@ -1946,6 +2372,41 @@ async fn put_prefs(
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
     }
+}
+
+#[derive(Deserialize)]
+struct TrustedRequest {
+    sender: String,
+    trusted: bool,
+}
+
+/// Add or remove one trusted sender (address or `@domain`).
+async fn set_trusted(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<TrustedRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = &state.pool else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    let Some(entry) = trusted_entry(&request.sender) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "enter an address (name@example.com) or a domain (@example.com)",
+        );
+    };
+    let mut prefs = load_prefs(pool, &address).await;
+    prefs.trusted_senders.retain(|t| *t != entry);
+    if request.trusted {
+        if prefs.trusted_senders.len() >= MAX_TRUSTED_SENDERS {
+            return reply(StatusCode::BAD_REQUEST, "at most 1000 trusted senders");
+        }
+        prefs.trusted_senders.push(entry);
+    }
+    save_prefs(pool, &address, &prefs).await
 }
 
 /// The mailbox address plus forward-only aliases (groups) that deliver to it.
@@ -2066,15 +2527,44 @@ fn default_days() -> u64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
-struct InboxRule {
-    /// `from`, `to` or `subject`.
+struct RuleCondition {
+    /// `from`, `to`, `subject` or `body`.
     field: String,
     contains: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+struct InboxRule {
+    /// The single condition of rules saved before conditions existed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    field: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    contains: String,
+    /// Conditions; all must match, or any when `match_any`.
+    #[serde(default)]
+    conditions: Vec<RuleCondition>,
+    #[serde(default)]
+    match_any: bool,
     /// `move`, `copy`, `delete` or `forward`.
     action: String,
     #[serde(default)]
     target: String,
 }
+
+impl InboxRule {
+    fn all_conditions(&self) -> Vec<RuleCondition> {
+        if self.conditions.is_empty() {
+            vec![RuleCondition {
+                field: self.field.clone(),
+                contains: self.contains.clone(),
+            }]
+        } else {
+            self.conditions.clone()
+        }
+    }
+}
+
+const MAX_RULE_CONDITIONS: usize = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 struct MailSettings {
@@ -2082,9 +2572,14 @@ struct MailSettings {
     vacation: Vacation,
     #[serde(default)]
     rules: Vec<InboxRule>,
-    /// File mail the spam filter tagged (`X-Spam: Yes`) into Junk.
-    #[serde(default)]
+    /// File mail the spam filter tagged (`X-Spam: Yes`) into Junk (on unless
+    /// the user turned it off; delivery does it for mailboxes with no script).
+    #[serde(default = "spam_to_junk_default")]
     spam_to_junk: bool,
+}
+
+fn spam_to_junk_default() -> bool {
+    true
 }
 
 fn sieve_string(value: &str) -> String {
@@ -2098,13 +2593,14 @@ fn sieve_string(value: &str) -> String {
 }
 
 /// The Sieve script for `settings`, or the reason it cannot be built.
-fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static str> {
+fn settings_script(settings: &MailSettings) -> Result<String, &'static str> {
     if settings.rules.len() > 50 {
         return Err("at most 50 rules");
     }
     let mut body = String::new();
     let mut fileinto = false;
     let mut copy = false;
+    let mut body_test = false;
     // First, so later rules and automatic replies never see spam.
     if settings.spam_to_junk {
         fileinto = true;
@@ -2114,18 +2610,38 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
         );
     }
     for rule in &settings.rules {
-        let needle = rule.contains.trim();
-        if needle.is_empty() || needle.len() > 200 {
-            return Err("every rule needs a text to look for");
+        let conditions = rule.all_conditions();
+        if conditions.is_empty() || conditions.len() > MAX_RULE_CONDITIONS {
+            return Err("a rule needs 1 to 10 conditions");
         }
-        let test = match rule.field.as_str() {
-            "from" => format!("address :contains \"from\" {}", sieve_string(needle)),
-            "to" => format!(
-                "address :contains [\"to\", \"cc\"] {}",
-                sieve_string(needle)
-            ),
-            "subject" => format!("header :contains \"subject\" {}", sieve_string(needle)),
-            _ => return Err("unknown rule condition"),
+        let mut tests = Vec::new();
+        for condition in &conditions {
+            let needle = condition.contains.trim();
+            if needle.is_empty() || needle.len() > 200 {
+                return Err("every condition needs a text to look for");
+            }
+            tests.push(match condition.field.as_str() {
+                "from" => format!("address :contains \"from\" {}", sieve_string(needle)),
+                "to" => format!(
+                    "address :contains [\"to\", \"cc\"] {}",
+                    sieve_string(needle)
+                ),
+                "subject" => format!("header :contains \"subject\" {}", sieve_string(needle)),
+                "body" => {
+                    body_test = true;
+                    format!("body :text :contains {}", sieve_string(needle))
+                }
+                _ => return Err("unknown rule condition"),
+            });
+        }
+        let test = if tests.len() == 1 {
+            tests.remove(0)
+        } else {
+            format!(
+                "{} ({})",
+                if rule.match_any { "anyof" } else { "allof" },
+                tests.join(", ")
+            )
         };
         let target = rule.target.trim();
         let folder_ok = !target.is_empty() && target.len() <= 128 && !target.contains(['/', '\\']);
@@ -2164,8 +2680,9 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
             sieve_string(message)
         ));
     }
+    // Always a script: with none, delivery files MX-marked spam in Junk.
     if body.is_empty() {
-        return Ok(None);
+        body.push_str("keep;\n");
     }
     let mut extensions = Vec::new();
     if fileinto {
@@ -2173,6 +2690,9 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
     }
     if copy {
         extensions.push("\"copy\"");
+    }
+    if body_test {
+        extensions.push("\"body\"");
     }
     if vacation.enabled {
         extensions.push("\"vacation\"");
@@ -2183,7 +2703,7 @@ fn settings_script(settings: &MailSettings) -> Result<Option<String>, &'static s
         script.push_str(&format!("require [{}];\n", extensions.join(", ")));
     }
     script.push_str(&body);
-    Ok(Some(script))
+    Ok(script)
 }
 
 /// Settings stored in a script we wrote; `None` for a hand-written script.
@@ -2207,7 +2727,14 @@ async fn get_settings(State(state): State<Arc<WebmailState>>, headers: HeaderMap
             .read(&address)
             .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "mail rules unavailable"))?;
         let (settings, custom) = match script.as_deref() {
-            None => (MailSettings::default(), false),
+            // No script yet: spam goes to Junk (delivery applies this default).
+            None => (
+                MailSettings {
+                    spam_to_junk: true,
+                    ..MailSettings::default()
+                },
+                false,
+            ),
             Some(text) => match settings_of(text) {
                 Some(settings) => (settings, false),
                 None => (MailSettings::default(), true),
@@ -2244,11 +2771,7 @@ async fn put_settings(
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
     blocking(move || {
-        let result = match script {
-            Some(text) => sieve.write(&address, &text),
-            None => sieve.remove(&address),
-        };
-        result.map_err(|_| {
+        sieve.write(&address, &script).map_err(|_| {
             reply(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mail rules could not be saved",
@@ -2441,6 +2964,75 @@ async fn answer_invite(
 mod tests {
     use super::*;
     use crate::maildir::{Maildir, MaildirLimits};
+
+    #[test]
+    fn trusted_senders_match_an_address_or_its_domain() {
+        assert_eq!(
+            trusted_entry(" News@Shop.Example "),
+            Some("news@shop.example".into())
+        );
+        assert_eq!(trusted_entry("@shop.example"), Some("@shop.example".into()));
+        for bad in [
+            "",
+            "shop.example",
+            "a@b",
+            "a b@c.example",
+            "<a@c.example>",
+            "a@@c.example",
+        ] {
+            assert_eq!(trusted_entry(bad), None, "{bad}");
+        }
+        let list = vec!["news@shop.example".to_owned(), "@bank.example".to_owned()];
+        assert!(is_trusted(&list, "News@Shop.Example"));
+        assert!(is_trusted(&list, "alerts@bank.example"));
+        assert!(!is_trusted(&list, "other@shop.example"));
+        assert!(!is_trusted(&list, "x@evilbank.example"));
+        assert_eq!(
+            sender_address("Shop News <News@Shop.Example>"),
+            "news@shop.example"
+        );
+        assert_eq!(sender_address(" a@b.example "), "a@b.example");
+        // A trusted address hidden in a comment or display name is not the sender.
+        assert_eq!(
+            sender_address("evil@x.example (<trusted@bank.example>)"),
+            "evil@x.example"
+        );
+        assert_eq!(
+            sender_address("\"<trusted@bank.example>\" <evil@x.example>"),
+            "evil@x.example"
+        );
+        assert_eq!(
+            strip_navigation_tags(
+                "<META HTTP-EQUIV=\"refresh\" content=\"0;url=https://t.example\"><BASE href=\"https://x\"><meta charset=utf-8><p>hi</p>"
+            ),
+            "<meta charset=utf-8><p>hi</p>"
+        );
+    }
+
+    #[test]
+    fn remote_images_are_detected_and_view_links_verify() {
+        assert!(has_remote_images(r#"<img SRC="https://t.example/p.gif">"#));
+        assert!(has_remote_images(
+            r#"<td style="background:url('http://x.example/b.png')">"#
+        ));
+        assert!(!has_remote_images(
+            r#"<img src="data:image/png;base64,AA=="><a href="https://x.example">"#
+        ));
+        let link = view_link("ann@example.com", "INBOX.IT", 7).unwrap();
+        let query: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(link.split_once('?').unwrap().1.as_bytes())
+                .into_owned()
+                .collect();
+        let expires: u64 = query["e"].parse().unwrap();
+        let tag: Vec<u8> = (0..query["s"].len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&query["s"][i..i + 2], 16).unwrap())
+            .collect();
+        let signed = |folder: &str, uid| view_signed("ann@example.com", folder, uid, expires);
+        assert!(ring::hmac::verify(view_key(), signed("INBOX.IT", 7).as_bytes(), &tag).is_ok());
+        assert!(ring::hmac::verify(view_key(), signed("INBOX.IT", 8).as_bytes(), &tag).is_err());
+        assert!(ring::hmac::verify(view_key(), signed("INBOX", 7).as_bytes(), &tag).is_err());
+    }
 
     #[test]
     fn sent_and_draft_copies_respect_the_operator_quota() {
@@ -2653,6 +3245,14 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[test]
+    fn display_names_with_commas_stay_one_mailbox() {
+        let from = format!("{} <a@example.test>", display_name("Doe, \"J\\\" Jane"));
+        assert_eq!(from, r#""Doe, \"J\\\" Jane" <a@example.test>"#);
+        assert_eq!(crate::activesync::addresses(&from), vec!["a@example.test"]);
+        assert!(display_name("Dö, Jane").starts_with("=?UTF-8?B?"));
+    }
+
+    #[test]
     fn settings_become_a_valid_round_tripping_script() {
         let settings: MailSettings = serde_json::from_str(
             r#"{"vacation":{"enabled":true,"subject":"Away \"now\"","message":"Back on Monday.\nRegards","days":5},
@@ -2660,7 +3260,7 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
                          {"field":"subject","contains":"[spam]","action":"delete"}]}"#,
         )
         .unwrap();
-        let script = settings_script(&settings).unwrap().unwrap();
+        let script = settings_script(&settings).unwrap();
         assert_eq!(settings_of(&script), Some(settings));
         // The text must parse and be executable by the delivery interpreter.
         let parsed = crate::sieve::Validator::new(crate::sieve::Limits::default())
@@ -2669,7 +3269,30 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             .unwrap();
         crate::sieve_exec::check_supported(&parsed).unwrap();
         assert!(settings_of("keep;").is_none());
-        assert_eq!(settings_script(&MailSettings::default()).unwrap(), None);
+        // Turning everything off still writes a script, or delivery would
+        // fall back to filing spam in Junk.
+        let off = settings_script(&MailSettings::default()).unwrap();
+        assert_eq!(settings_of(&off), Some(MailSettings::default()));
+        assert!(off.ends_with("\nkeep;\n"));
+        // Several conditions, body included, matched all or any.
+        let settings: MailSettings = serde_json::from_str(
+            r#"{"rules":[{"conditions":[{"field":"from","contains":"shop.example"},{"field":"body","contains":"invoice"}],"action":"move","target":"INBOX.Bills"},
+                         {"conditions":[{"field":"subject","contains":"sale"},{"field":"to","contains":"list@"}],"match_any":true,"action":"delete"}]}"#,
+        )
+        .unwrap();
+        assert!(settings.spam_to_junk, "on unless turned off");
+        let script = settings_script(&settings).unwrap();
+        assert!(
+            script.contains("require [\"fileinto\", \"body\"];"),
+            "{script}"
+        );
+        assert!(script.contains("if allof (address :contains \"from\" \"shop.example\", body :text :contains \"invoice\") { fileinto \"INBOX.Bills\"; stop; }"), "{script}");
+        assert!(script.contains("if anyof (header :contains \"subject\" \"sale\", address :contains [\"to\", \"cc\"] \"list@\") { discard; stop; }"), "{script}");
+        assert_eq!(settings_of(&script).unwrap(), settings);
+        crate::sieve::Validator::new(crate::sieve::Limits::default())
+            .unwrap()
+            .validate(script.as_bytes())
+            .unwrap();
         let bad: MailSettings = serde_json::from_str(
             r#"{"rules":[{"field":"from","contains":"x","action":"forward","target":"nope"}]}"#,
         )
@@ -2820,7 +3443,7 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
                 "rules":[{"field":"to","contains":"list@example.org","action":"copy","target":"Lists"}]}"#,
         )
         .unwrap();
-        let script = settings_script(&settings).unwrap().unwrap();
+        let script = settings_script(&settings).unwrap();
         assert!(script.contains("require [\"fileinto\", \"copy\"];"));
         assert!(script.contains("fileinto :copy \"Lists\";"));
         assert!(script.contains("header :is \"x-spam\" \"yes\""));
@@ -2872,6 +3495,57 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[test]
+    fn forwarding_html_mail_keeps_the_formatted_version_and_inline_images() {
+        let original = "<html><head><style>p{color:red}</style></head><body class=\"x\"><p>Sale <img src=\"cid:logo1\"></p></body></html>";
+        let text = "FYI <b>see</b>\n\n---------- Forwarded message ----------\nFrom: Shop <shop@example.org>\nSubject: Sale\n\nSale";
+        let html = forward_html(text, original).unwrap();
+        // The user's text and the forward header sit at the top of the original body.
+        let body_at = html.find("<body class=\"x\">").unwrap();
+        let mine_at = html.find("FYI &lt;b&gt;see&lt;/b&gt;").unwrap();
+        assert!(body_at < mine_at && mine_at < html.find("<p>Sale").unwrap());
+        assert!(html.contains("From: Shop &lt;shop@example.org&gt;<br>Subject: Sale</div>"));
+        assert!(html.contains("<style>p{color:red}</style>"));
+        assert!(forward_html("marker removed", original).is_none());
+
+        let mut request: SendRequest = serde_json::from_str(
+            &json!({"to": ["bob@example.org"], "subject": "Fw: Sale", "text": text}).to_string(),
+        )
+        .unwrap();
+        request.forwarded_html = Some(ForwardedHtml {
+            html,
+            inline: vec![crate::mime::Part {
+                media_type: "image/png".into(),
+                charset: None,
+                filename: None,
+                attachment: false,
+                content_id: Some("logo1".into()),
+                body: b"PNG".to_vec(),
+            }],
+        });
+        let (message, _) = compose("alice@example.test", &request, 0).unwrap();
+        let raw = String::from_utf8(message).unwrap();
+        assert!(raw.contains("Content-Type: multipart/alternative;"));
+        assert!(raw.contains("Content-Type: multipart/related;"));
+        assert!(raw.contains("Content-ID: <logo1>"));
+        let parts = crate::mime::parts(raw.as_bytes());
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.media_type == "text/plain" && p.text().contains("Forwarded message"))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.media_type == "text/html" && p.text().contains("cid:logo1"))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.content_id.as_deref() == Some("logo1") && p.body == b"PNG")
+        );
+    }
+
+    #[test]
     fn non_ascii_attachment_names_use_rfc2231() {
         let long = format!("Rechnung_März_{}.pdf", "ü".repeat(40));
         for name in ["Rechnung_März.pdf", long.as_str()] {
@@ -2915,6 +3589,82 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         let (status, _, _) =
             call(&router, "POST", "/api/v1/user/mail/send", token, Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn html_mail_opens_in_the_signed_view_with_remote_content_blocked() {
+        let (_dir, router, token, maildir_path) = setup();
+        Maildir::open(&maildir_path)
+            .unwrap()
+            .deliver(
+                b"From: Shop <news@shop.example>\r\nSubject: Sale\r\n\
+Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+--a\r\nContent-Type: text/plain\r\n\r\nSale!\r\n\
+--a\r\nContent-Type: text/html\r\n\r\n<p style=\"color:red\">Sale!</p><img src=\"https://t.shop.example/p.gif\">\r\n--a--\r\n",
+                MaildirLimits::default(),
+            )
+            .unwrap();
+        let token = Some(token.as_str());
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/messages?folder=INBOX",
+            token,
+            None,
+        )
+        .await;
+        let list = json_of(&body);
+        let uid = list["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["subject"] == "Sale")
+            .unwrap()["uid"]
+            .as_u64()
+            .unwrap();
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            &format!("/api/v1/user/mail/message?folder=INBOX&uid={uid}"),
+            token,
+            None,
+        )
+        .await;
+        let message = json_of(&body);
+        assert_eq!(message["remote_images"], true);
+        assert_eq!(message["trusted"], false);
+        assert_eq!(message["from_address"], "news@shop.example");
+        let link = message["html_view"].as_str().unwrap().to_owned();
+
+        // No session: the frame cannot send one; the signature is enough.
+        let (status, html, headers) = call(&router, "GET", &link, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&html).contains("<p style=\"color:red\">Sale!</p>"));
+        let policy = headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            policy.contains("style-src 'unsafe-inline'") && policy.contains("img-src data:;"),
+            "{policy}"
+        );
+        assert!(
+            policy.contains("sandbox") && !policy.contains("allow-scripts"),
+            "{policy}"
+        );
+        let (_, _, headers) = call(&router, "GET", &format!("{link}&remote=1"), None, None).await;
+        assert!(
+            headers[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("img-src data: https:")
+        );
+        // A changed message number is refused.
+        let tampered = link.replace(&format!("u={uid}"), &format!("u={}", uid + 1));
+        assert_eq!(
+            call(&router, "GET", &tampered, None, None).await.0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1574,7 +1574,7 @@ fn application_data(message: &Message, state: &CollectionState, folder: &str) ->
     data
 }
 
-fn escape_html(text: &str) -> String {
+pub(crate) fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1696,37 +1696,16 @@ fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
     (message, recipients)
 }
 
-/// Addresses in a header value: `<a@b>` forms or bare `a@b` tokens.
+/// Lower-case addr-specs of the mailboxes in a header value.
 pub(crate) fn addresses(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut quoted = false;
-    let mut current = String::new();
-    let flush = |item: &str, out: &mut Vec<String>| {
-        let item = item.trim();
-        let address = match (item.rfind('<'), item.rfind('>')) {
-            (Some(start), Some(end)) if start < end => &item[start + 1..end],
-            _ => item,
-        };
-        let address = address.trim().to_ascii_lowercase();
-        if address.contains('@') && !address.contains([' ', '"', ',']) && address.len() <= 320 {
-            out.push(address);
-        }
-    };
-    for c in value.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                current.push(c);
-            }
-            ',' | ';' if !quoted => {
-                flush(&current, &mut out);
-                current.clear();
-            }
-            c => current.push(c),
-        }
-    }
-    flush(&current, &mut out);
-    out
+    crate::imap_mime::split_addresses(value)
+        .iter()
+        .filter_map(|item| crate::dkim::addr_spec(item))
+        .map(|address| address.trim().to_ascii_lowercase())
+        .filter(|address| {
+            address.contains('@') && !address.contains([' ', '"', ',']) && address.len() <= 320
+        })
+        .collect()
 }
 
 fn settings(address: &str, request: Option<&Element>) -> Response {
@@ -2020,12 +1999,38 @@ impl Session {
                         else {
                             continue;
                         };
-                        let text = if calendar {
+                        let file = dir.join(format!("{stem}{extension}"));
+                        let fresh = if calendar {
                             ics_from(data, &stem)
                         } else {
                             vcard_from(data, &stem)
                         };
-                        if usage.admit(old_len(&stem), text.len())
+                        let stored = match std::fs::read_to_string(&file) {
+                            Ok(old) => Some(Some(old)),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                            Err(_) => None,
+                        };
+                        // Edited on the server since the phone's copy: the server
+                        // wins, and its version goes back with this Sync.
+                        if let Some(Some(old)) = &stored
+                            && held.get(&stem) != Some(&content_hash(old))
+                        {
+                            responses.push(
+                                Element::new("AirSync:Change")
+                                    .with(Element::text(
+                                        "AirSync:ServerId",
+                                        server_pim_id(folder, &stem),
+                                    ))
+                                    .with(Element::text("AirSync:Status", "7")),
+                            );
+                            continue;
+                        }
+                        let text = stored.map(|old| match old {
+                            Some(old) => merge_pim(&old, &fresh, calendar),
+                            None => fresh,
+                        });
+                        if let Some(text) = text
+                            && usage.admit(old_len(&stem), text.len())
                             && crate::dav_server::write_atomic(
                                 &dir,
                                 &format!("{stem}{extension}"),
@@ -2241,7 +2246,7 @@ impl Session {
         let Some(mailbox) = self.mailbox() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let calendar = self.pim_dir(CALENDAR_ID);
+        let identities = [self.address.clone()];
         let mut root = Element::new("MeetingResponse:MeetingResponse");
         for item in request
             .iter()
@@ -2259,57 +2264,44 @@ impl Session {
             let event = uid_of(id, folder)
                 .and_then(|uid| load_message(&mailbox, folder, uid))
                 .and_then(|message| invitation(&crate::mime::parts(&message.raw)));
-            match (event, &calendar, answer) {
-                (Some(text), Some((dir, extension)), "1" | "2" | "3") => {
-                    let uid = props(&text, "VEVENT")
-                        .into_iter()
-                        .find(|(n, _, _)| n == "UID")
-                        .map(|(_, _, v)| v)
-                        .unwrap_or_default();
-                    let stem = if safe_stem(&uid) {
-                        uid
-                    } else {
-                        content_hash(&uid)
-                    };
-                    let path = dir.join(format!("{stem}{extension}"));
-                    let stored = if answer == "3" {
-                        match std::fs::remove_file(&path) {
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                            _ => Ok(()),
-                        }
-                    } else {
-                        // Keep the event, without the iTIP method.
-                        let event: String = text
-                            .lines()
-                            .filter(|l| !l.to_ascii_uppercase().starts_with("METHOD:"))
-                            .map(|l| format!("{}\r\n", l.trim_end_matches('\r')))
-                            .collect();
-                        let old = std::fs::metadata(&path).ok().map(|m| m.len());
-                        if crate::dav_server::Usage::of(dir, extension).admit(old, event.len()) {
-                            std::fs::create_dir_all(dir).and_then(|()| {
-                                crate::dav_server::write_atomic(
-                                    dir,
-                                    &format!("{stem}{extension}"),
-                                    event.as_bytes(),
-                                )
-                            })
-                        } else {
-                            Err(std::io::Error::other("calendar full"))
-                        }
-                    };
-                    match stored {
-                        Ok(()) => {
-                            result.push(Element::text("MeetingResponse:Status", "1"));
-                            if answer != "3" {
-                                result.push(Element::text(
-                                    "MeetingResponse:CalendarId",
-                                    server_pim_id(CALENDAR_ID, &stem),
-                                ));
-                            }
-                        }
-                        Err(_) => result.push(Element::text("MeetingResponse:Status", "4")),
+            let partstat = match answer {
+                "1" => Some("ACCEPTED"),
+                "2" => Some("TENTATIVE"),
+                "3" => Some("DECLINED"),
+                _ => None,
+            };
+            // The webmail's checks: not organised by us, no other organiser's
+            // event under that UID, not older than the copy. The phone mails
+            // the reply itself, so an alias/list invitation is still filed.
+            let filed = event
+                .zip(self.state.dav_root.as_ref())
+                .zip(partstat)
+                .and_then(|((ics, dav_root), partstat)| {
+                    let me = crate::itip::invited_as(&ics, &identities)
+                        .unwrap_or_else(|| self.address.clone());
+                    let path = crate::itip::invite_path(dav_root, &self.address, &ics, &identities)
+                        .ok()?;
+                    Some((crate::itip::file_invite(&path, &ics, &me, partstat), path))
+                });
+            match filed {
+                Some((Ok(()), path)) => {
+                    result.push(Element::text("MeetingResponse:Status", "1"));
+                    // Only the default calendar is synced to the phone.
+                    let synced = path.parent() == self.pim_dir(CALENDAR_ID).map(|d| d.0).as_deref();
+                    if let (false, true, Some(stem)) = (
+                        answer == "3",
+                        synced,
+                        path.file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| safe_stem(s)),
+                    ) {
+                        result.push(Element::text(
+                            "MeetingResponse:CalendarId",
+                            server_pim_id(CALENDAR_ID, stem),
+                        ));
                     }
                 }
+                Some((Err(_), _)) => result.push(Element::text("MeetingResponse:Status", "4")),
                 _ => result.push(Element::text("MeetingResponse:Status", "2")),
             }
             root.push(result);
@@ -2768,6 +2760,174 @@ fn ics_from(data: &Element, uid: &str) -> String {
     }
     ics.push_str("END:VCALENDAR\r\n");
     ics
+}
+
+/// The stored item with only what `pim_data` showed the phone replaced by
+/// `fresh` (from `vcard_from`/`ics_from`): ADR, PHOTO, VALARM, VTIMEZONE,
+/// ATTENDEE parameters and the like survive a phone edit.
+fn merge_pim(stored: &str, fresh: &str, calendar: bool) -> String {
+    let (old, new) = (logical_lines(stored), logical_lines(fresh));
+    let mut dropped = std::collections::BTreeSet::new();
+    let mut inserts: Vec<(usize, Vec<&String>)> = Vec::new();
+    if calendar {
+        let ranges = vevent_ranges(&old);
+        let is_override = |lines: &[String], range| {
+            top_level(lines, range)
+                .into_iter()
+                .any(|i| prop_name(&lines[i]) == "RECURRENCE-ID")
+        };
+        let Some(&master) = ranges.iter().find(|&&r| !is_override(&old, r)) else {
+            return fresh.to_owned(); // the phone saw no event to edit
+        };
+        // A rule the phone cannot show came back without it: keep it, its
+        // EXDATEs and its edited occurrences.
+        let series = top_level(&old, master)
+            .into_iter()
+            .find(|&i| prop_name(&old[i]) == "RRULE")
+            .is_none_or(|i| {
+                crate::pim::lines(&old[i])
+                    .first()
+                    .and_then(|(_, _, rule)| recurrence_from(rule))
+                    .is_some()
+            });
+        let mut mapped = vec![
+            "SUMMARY",
+            "DTSTART",
+            "DTEND",
+            "DURATION",
+            "LOCATION",
+            "DESCRIPTION",
+        ];
+        if series {
+            mapped.extend(["RRULE", "EXDATE"]);
+        }
+        let mine = |l: &String| mapped.contains(&prop_name(l).as_str());
+        dropped.extend(
+            top_level(&old, master)
+                .into_iter()
+                .filter(|&i| mine(&old[i])),
+        );
+        let new_ranges = vevent_ranges(&new);
+        let new_master = new_ranges
+            .first()
+            .map(|&r| top_level(&new, r))
+            .unwrap_or_default();
+        inserts.push((
+            master.1,
+            new_master
+                .into_iter()
+                .map(|i| &new[i])
+                .filter(|l| mine(l))
+                .collect(),
+        ));
+        if series {
+            for &(start, end) in ranges.iter().filter(|&&r| is_override(&old, r)) {
+                dropped.extend(start..=end);
+            }
+            let overrides = new_ranges.iter().skip(1).flat_map(|&(s, e)| &new[s..=e]);
+            inserts.push((master.1 + 1, overrides.collect()));
+        }
+    } else {
+        let end = old
+            .iter()
+            .position(|l| l.eq_ignore_ascii_case("END:VCARD"))
+            .unwrap_or(old.len());
+        let mapped = ["FN", "N", "EMAIL", "TEL", "ORG", "TITLE", "NOTE"];
+        // What pim_data sends: three EMAILs, one TEL per kind, else the first.
+        let mut shown = BTreeMap::new();
+        for (i, line) in old.iter().enumerate().take(end) {
+            let name = prop_name(line);
+            if !mapped.contains(&name.as_str()) {
+                continue;
+            }
+            let head = line.split(':').next().unwrap_or("").to_ascii_uppercase();
+            let kind = match name.as_str() {
+                "TEL" if head.contains("CELL") => "TEL CELL".to_owned(),
+                "TEL" if head.contains("WORK") => "TEL WORK".to_owned(),
+                _ => name.clone(),
+            };
+            let count = shown.entry(kind).or_insert(0);
+            if *count < if name == "EMAIL" { 3 } else { 1 } {
+                *count += 1;
+                dropped.insert(i);
+            }
+        }
+        let lines = new
+            .iter()
+            .filter(|l| mapped.contains(&prop_name(l).as_str()));
+        // At the first replaced line, so the phone's values stay the ones it sees.
+        let at = dropped.first().copied().unwrap_or(end);
+        inserts.push((at, lines.collect()));
+    }
+    let mut out = String::new();
+    for i in 0..=old.len() {
+        for line in inserts
+            .iter()
+            .filter(|(at, _)| *at == i)
+            .flat_map(|(_, l)| l)
+        {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        if let Some(line) = old.get(i).filter(|_| !dropped.contains(&i)) {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+/// Content lines, each with its folded continuation lines (CRLF-joined).
+fn logical_lines(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+        match out.last_mut() {
+            Some(last) if line.starts_with([' ', '\t']) => {
+                last.push_str("\r\n");
+                last.push_str(line);
+            }
+            _ if line.is_empty() => {}
+            _ => out.push(line.to_owned()),
+        }
+    }
+    out
+}
+
+/// Upper-case property name, as `crate::pim::lines` reads it.
+fn prop_name(line: &str) -> String {
+    let head = line.split(':').next().unwrap_or("");
+    head.split(';').next().unwrap_or("").to_ascii_uppercase()
+}
+
+/// `(BEGIN, END)` line indices of each VEVENT.
+fn vevent_ranges(lines: &[String]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            start = Some(i);
+        } else if line.eq_ignore_ascii_case("END:VEVENT")
+            && let Some(begin) = start.take()
+        {
+            out.push((begin, i));
+        }
+    }
+    out
+}
+
+/// Indices of a VEVENT's own properties (not those of a nested VALARM).
+fn top_level(lines: &[String], (start, end): (usize, usize)) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+        match prop_name(line).as_str() {
+            "BEGIN" => depth += 1,
+            "END" => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(i),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every VEVENT's properties, in file order.
@@ -3443,6 +3603,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phone_edits_merge_into_the_stored_item_and_lose_to_newer_server_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let session = Session {
+            state: Arc::new(
+                ActiveSync::new(
+                    root.path().join("mail"),
+                    root.path().join("activesync"),
+                    SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default())
+                        .unwrap(),
+                    crate::submit::default_throttle(),
+                    stop,
+                )
+                .with_dav_root(root.path().join("dav")),
+            ),
+            address: "ann@example.test".into(),
+            device_dir: root.path().join("activesync/ann@example.test/dev1"),
+        };
+        let book = root
+            .path()
+            .join("dav/ann@example.test/addressbooks/default");
+        std::fs::create_dir_all(&book).unwrap();
+        std::fs::write(
+            book.join("bob.vcf"),
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bob\r\nFN:Bob Builder\r\nN:Builder;Bob;;;\r\nTEL;TYPE=CELL:+43 1\r\nTEL;TYPE=CELL:+43 9\r\nADR;TYPE=HOME:;;Main St 1\r\n ;Vienna;;;\r\nBDAY:1980-01-02\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        let request = |key: &str, commands: Option<Element>| {
+            let mut c = Element::new("AirSync:Collection")
+                .with(Element::text("AirSync:SyncKey", key))
+                .with(Element::text("AirSync:CollectionId", CONTACTS_ID));
+            if let Some(commands) = commands {
+                c.push(commands);
+            }
+            c
+        };
+        let change = |mobile: &str| {
+            Element::new("AirSync:Commands").with(
+                Element::new("AirSync:Change")
+                    .with(Element::text("AirSync:ServerId", "@contacts:bob"))
+                    .with(
+                        Element::new("AirSync:ApplicationData")
+                            .with(Element::text("Contacts:FileAs", "Bob Builder"))
+                            .with(Element::text("Contacts:FirstName", "Bob"))
+                            .with(Element::text("Contacts:LastName", "Builder"))
+                            .with(Element::text("Contacts:MobilePhoneNumber", mobile)),
+                    ),
+            )
+        };
+        session.sync_pim(&request("0", None), None);
+        session.sync_pim(&request("1", None), None); // the phone gets bob
+        session.sync_pim(&request("2", Some(change("+43 2"))), None);
+        let card = std::fs::read_to_string(book.join("bob.vcf")).unwrap();
+        assert!(card.contains("TEL;TYPE=CELL:+43 2") && !card.contains("+43 1"));
+        assert!(card.contains("ADR;TYPE=HOME:;;Main St 1\r\n ;Vienna;;;\r\n"));
+        assert!(card.contains("BDAY:1980-01-02") && card.ends_with("END:VCARD\r\n"));
+        // The second mobile number, never shown to the phone, stays behind it.
+        assert!(card.contains("TEL;TYPE=CELL:+43 9"));
+        assert_eq!(
+            pim_data(&card, false).child_text("Contacts:MobilePhoneNumber"),
+            Some("+43 2")
+        );
+
+        // Events keep alarms and attendee answers; only shown fields change.
+        let stored = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e1\r\nSUMMARY:Old\r\nDTSTART:20261120T090000Z\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let fresh = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e1\r\nSUMMARY:New\r\nDTSTART:20261121T090000Z\r\nATTENDEE;ROLE=REQ-PARTICIPANT:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let merged = merge_pim(stored, fresh, true);
+        assert!(merged.contains("ATTENDEE;PARTSTAT=ACCEPTED") && !merged.contains("ROLE="));
+        assert!(merged.contains("BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\n"));
+        assert_eq!(merged.matches("SUMMARY:").count(), 1);
+        assert!(
+            merged.contains("SUMMARY:New\r\nDTSTART:20261121T090000Z\r\nEND:VEVENT"),
+            "{merged}"
+        );
+
+        // A server edit the phone has not seen wins over a phone edit.
+        let server = card.replace("BDAY:1980-01-02", "BDAY:1981-01-02");
+        std::fs::write(book.join("bob.vcf"), &server).unwrap();
+        let reply = session.sync_pim(&request("3", Some(change("+43 3"))), None);
+        assert_eq!(
+            std::fs::read_to_string(book.join("bob.vcf")).unwrap(),
+            server
+        );
+        let status = reply.child("AirSync:Responses").unwrap().children[0]
+            .child_text("AirSync:Status")
+            .map(str::to_owned);
+        assert_eq!(status.as_deref(), Some("7"));
+        assert!(
+            reply
+                .child("AirSync:Commands")
+                .unwrap()
+                .child("AirSync:Change")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn contacts_and_calendar_sync_both_ways() {
         let root = tempfile::tempdir().unwrap();
         let (_stop_tx, stop) = tokio::sync::watch::channel(false);
@@ -3738,7 +3995,7 @@ mod tests {
         let mail_root = root.path().join("mail");
         let maildir =
             crate::maildir::Maildir::create(mail_root.join("example.test/ann/Maildir")).unwrap();
-        let invite = "From: Bob <bob@example.org>\r\nTo: ann@example.test\r\nSubject: Planning\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nJoin us\r\n--b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:plan-42@example.org\r\nSUMMARY:Planning\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nORGANIZER;CN=Bob:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b--\r\n";
+        let invite = "From: Bob <bob@example.org>\r\nTo: ann@example.test\r\nSubject: Planning\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nJoin us\r\n--b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:plan-42@example.org\r\nSUMMARY:Planning\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nORGANIZER;CN=Bob:mailto:bob@example.org\r\nATTENDEE:mailto:ann@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b--\r\n";
         maildir
             .deliver(invite.as_bytes(), crate::maildir::MaildirLimits::default())
             .unwrap();
@@ -3814,6 +4071,52 @@ mod tests {
         )
         .unwrap();
         assert!(event.contains("SUMMARY:Planning") && !event.contains("METHOD:"));
+        assert!(event.contains("PARTSTAT=ACCEPTED"), "{event}");
+
+        // A forged REQUEST for the same UID from another organiser can neither
+        // overwrite nor (declined) delete Bob's event.
+        let forged = invite
+            .replace("bob@example.org", "eve@evil.test")
+            .replace("SUMMARY:Planning", "SUMMARY:Forged");
+        maildir
+            .deliver(forged.as_bytes(), crate::maildir::MaildirLimits::default())
+            .unwrap();
+        let eve = mailbox
+            .snapshot("INBOX")
+            .unwrap()
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| m.uid)
+            .max()
+            .unwrap();
+        for answer in ["1", "3"] {
+            let request = Element::new("MeetingResponse:MeetingResponse").with(
+                Element::new("MeetingResponse:Request")
+                    .with(Element::text("MeetingResponse:UserResponse", answer))
+                    .with(Element::text("MeetingResponse:CollectionId", "INBOX"))
+                    .with(Element::text(
+                        "MeetingResponse:RequestId",
+                        format!("INBOX:{eve}"),
+                    )),
+            );
+            let refused = decoded(session.meeting_response(Some(&request))).await;
+            assert_eq!(
+                refused
+                    .child("MeetingResponse:Result")
+                    .unwrap()
+                    .child_text("MeetingResponse:Status"),
+                Some("2")
+            );
+            assert_eq!(
+                std::fs::read_to_string(
+                    root.path()
+                        .join("dav/ann@example.test/calendars/default/plan-42@example.org.ics"),
+                )
+                .unwrap(),
+                event
+            );
+        }
         let declined = decoded(session.meeting_response(Some(&respond("3")))).await;
         assert_eq!(
             declined

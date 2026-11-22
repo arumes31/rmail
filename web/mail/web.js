@@ -102,13 +102,18 @@
 
   function showSignIn() {
     if (el("web-signin")) return;
-    const overlay = node("div", "mt-signedout");
+    const overlay = node("div", "mt-login");
     overlay.id = "web-signin";
-    const panel = node("div", "mt-signedout__panel");
-    panel.appendChild(icon("Mail"));
-    panel.appendChild(node("h1", "", "Sign in to Rmail"));
+    const brand = node("div", "mt-login__brand", "Rmail");
+    brand.appendChild(node("i", "", "."));
+    overlay.append(brand, node("div", "mt-login__foot", "Mail · Calendar · Contacts"));
+    const panel = node("div", "mt-login__box");
+    const word = node("div", "mt-login__word", "Rmail");
+    word.appendChild(node("i", "", "."));
+    panel.appendChild(word);
+    panel.appendChild(node("h1", "", "Hello again"));
     panel.appendChild(node("p", "", "Use your mailbox address and password."));
-    const form = node("form", "web-signin");
+    const form = node("form", "mt-login__fields");
     const address = node("input", "mt-input");
     address.type = "email";
     address.required = true;
@@ -161,7 +166,84 @@
     panel.appendChild(passkey);
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
+    loginScene(overlay);
     address.focus();
+  }
+
+  // Sign-in backdrop: drifting topographic contour lines in Arctic blue, drawn on
+  // the GPU. Without WebGL the dotted backdrop stays; with reduced motion it is a still.
+  const SCENE_SHADER = `precision mediump float;
+uniform vec2 R; uniform float T;
+float h1(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);
+ return mix(mix(h1(i),h1(i+vec2(1.,0.)),u.x),mix(h1(i+vec2(0.,1.)),h1(i+1.),u.x),u.y);}
+float fbm(vec2 p){float v=0.,a=.5;mat2 m=mat2(1.6,1.2,-1.2,1.6);for(int i=0;i<5;i++){v+=a*noise(p);p=m*p;a*=.5;}return v;}
+vec3 arctic(float t){t=clamp(t,0.,1.);
+ vec3 c0=vec3(.03,.055,.1),c1=vec3(.025,.17,.38),c2=vec3(.043,.42,.8),c3=vec3(.29,.62,.94),c4=vec3(.82,.92,1.);
+ return t<.25?mix(c0,c1,t*4.):t<.5?mix(c1,c2,(t-.25)*4.):t<.75?mix(c2,c3,(t-.5)*4.):mix(c3,c4,(t-.75)*4.);}
+void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
+ vec2 q=p*2.3;float hgt=fbm(q*.8+vec2(T*.04,T*.02))+.15*fbm(q*1.8-T*.03);float lv=hgt*12.;
+ float f=abs(fract(lv)-.5);float line=smoothstep(.09,0.,f);float major=mod(floor(lv+.5),5.)<.5?1.:0.;
+ vec3 col=(arctic(.05+hgt*.2)+arctic(.78)*line*(.22+.5*major))*.72;
+ col*=1.-.55*pow(length(uv-.5)*1.15,2.2);
+ col+=(h1(gl_FragCoord.xy+fract(T)*61.)-.5)*.03;
+ gl_FragColor=vec4(max(col,0.),1.);}`;
+
+  function loginScene(overlay) {
+    const canvas = node("canvas", "mt-login__scene");
+    canvas.setAttribute("aria-hidden", "true");
+    const gl = canvas.getContext("webgl", { antialias: false, alpha: false });
+    if (!gl) return;
+    const shader = (type, source) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, source);
+      gl.compileShader(s);
+      return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
+    };
+    const vs = shader(gl.VERTEX_SHADER, "attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}");
+    const fs = shader(gl.FRAGMENT_SHADER, SCENE_SHADER);
+    if (!vs || !fs) return;
+    const program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.bindAttribLocation(program, 0, "a");
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    const res = gl.getUniformLocation(program, "R");
+    const time = gl.getUniformLocation(program, "T");
+    overlay.prepend(canvas);
+    overlay.classList.add("has-scene");
+    const still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const started = performance.now();
+    const draw = (now) => {
+      // The scene ends with the sign-in screen; free the GPU context.
+      if (!canvas.isConnected) {
+        const lose = gl.getExtension("WEBGL_lose_context");
+        if (lose) lose.loseContext();
+        return;
+      }
+      // shortcut: renders at 3/4 of the screen's pixels and caps at 1x density to stay light on laptops.
+      const scale = 0.75;
+      const width = Math.round(canvas.clientWidth * scale);
+      const height = Math.round(canvas.clientHeight * scale);
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      if (!document.hidden) {
+        gl.viewport(0, 0, width, height);
+        gl.uniform2f(res, width, height);
+        gl.uniform1f(time, 77 + ((now - started) / 1000) * 0.5);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      if (!still) requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
   }
 
   // ---- passkeys (WebAuthn) ---------------------------------------------------
@@ -280,7 +362,8 @@
       .then((prefs) => {
         state.signature = prefs.signature || "";
         state.canned = prefs.canned || [];
-        if (prefs.display_name) el("web-me-name").textContent = prefs.display_name;
+        if (!state.address && prefs.address) state.address = prefs.address;
+        el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || "Signed in";
       })
       .catch(() => {});
     el("web-search").disabled = false;
@@ -306,8 +389,20 @@
 
   // ---- folders -------------------------------------------------------------
 
+  // "INBOX.IT" -> "Inbox / IT": subfolders use "." as the separator.
   function folderLabel(name) {
-    return name === "INBOX" ? "Inbox" : name;
+    return name.split(".").map((part, i) => (i === 0 && part.toUpperCase() === "INBOX" ? "Inbox" : part)).join(" / ");
+  }
+
+  // Children directly under their parent, parents in the server's order.
+  function folderTree(folders) {
+    const rank = new Map();
+    folders.forEach((folder, i) => {
+      const top = folder.name.split(".")[0].toLowerCase();
+      if (!rank.has(top)) rank.set(top, i);
+    });
+    const key = (folder) => rank.get(folder.name.split(".")[0].toLowerCase());
+    return folders.slice().sort((a, b) => key(a) - key(b) || a.name.localeCompare(b.name));
   }
 
   async function loadFolders() {
@@ -324,18 +419,24 @@
       folder.name === state.folder ||
       FOLDER_ICONS[folder.name.toLowerCase()];
     const hidden = data.folders.filter((folder) => !shown(folder)).length;
-    for (const folder of data.folders) {
+    for (const folder of folderTree(data.folders)) {
       if (!shown(folder)) continue;
       const item = node("button", "web-nav__item");
       item.type = "button";
       item.dataset.folder = folder.name;
+      const depth = folder.name.split(".").length - 1;
+      if (depth) item.style.paddingLeft = `calc(18px + ${depth * 16}px)`;
       if (folder.name === state.folder) item.classList.add("is-selected");
       if (folder.unread > 0) item.classList.add("is-unread");
       item.appendChild(icon(FOLDER_ICONS[folder.name.toLowerCase()] || "Folder"));
-      item.appendChild(node("span", "web-nav__name", folderLabel(folder.name)));
+      item.appendChild(node("span", "web-nav__name", depth ? folder.name.split(".").pop() : folderLabel(folder.name)));
       if (folder.unread > 0) item.appendChild(node("span", "web-nav__count", String(folder.unread)));
       if (!folder.subscribed) item.classList.add("is-unsubscribed");
       item.addEventListener("click", () => openFolder(folder.name));
+      item.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        folderMenu(null, folder.name, { x: event.clientX, y: event.clientY });
+      });
       nav.appendChild(item);
     }
     if (hidden || state.allFolders) {
@@ -465,22 +566,48 @@
       main.appendChild(subjectLine);
       row.appendChild(main);
       row.addEventListener("click", () => openMessage(message.uid, group.map((m) => m.uid)));
+      row.addEventListener("contextmenu", async (event) => {
+        event.preventDefault();
+        const at = { x: event.clientX, y: event.clientY };
+        if (state.selected !== message.uid) await openMessage(message.uid, group.map((m) => m.uid));
+        moreMenu(null, at);
+      });
       list.appendChild(row);
     }
     if (state.offset + pageSize() < state.total) {
       const more = node("button", "mt-btn mt-btn--link", "Load more");
       more.type = "button";
-      more.addEventListener("click", async () => {
-        state.offset += pageSize();
+      const folder = state.folder;
+      let loading = false;
+      const loadMore = async () => {
+        if (loading || folder !== state.folder) return;
+        loading = true;
+        more.textContent = "Loading…";
+        const offset = state.offset + pageSize();
         const data = await api(
-          `/mail/messages?folder=${encodeURIComponent(state.folder)}&offset=${state.offset}&limit=${pageSize()}`
+          `/mail/messages?folder=${encodeURIComponent(folder)}&offset=${offset}&limit=${pageSize()}`
         ).catch((error) => toast(error.message, "error"));
-        if (data) {
+        if (data && folder === state.folder) {
+          state.offset = offset;
           state.messages = state.messages.concat(data.messages);
           renderList();
+        } else {
+          loading = false;
+          more.textContent = "Load more";
         }
-      });
+      };
+      more.addEventListener("click", loadMore);
       list.appendChild(more);
+      // Scrolling to the end of the list loads the next page by itself.
+      if ("IntersectionObserver" in window) {
+        const watch = new IntersectionObserver((seen) => {
+          if (seen.some((entry) => entry.isIntersecting)) {
+            watch.disconnect();
+            loadMore();
+          }
+        }, { rootMargin: "300px" });
+        watch.observe(more);
+      }
     }
     const empty = el("web-list-empty");
     empty.hidden = shown.length > 0;
@@ -652,29 +779,62 @@
     }
 
     const content = node("div", "web-reading__content");
-    // Formatted view when there is no plain text or it has inline images;
-    // the frame stays sandboxed and the page CSP blocks remote content.
+    // Formatted view by default, from its own URL (a sandboxed frame with an
+    // email policy: inline styles and embedded images, never scripts).
+    // Remote images and other external content load only for trusted
+    // senders or when the reader asks, as in Outlook.
+    let remote = Boolean(data.trusted);
     const showBody = (html) => {
       content.textContent = "";
-      if (html) {
+      if (html && data.html_view) {
+        if (data.remote_images && !remote) {
+          const bar = node("div", "web-reading__blocked");
+          bar.appendChild(node("span", "", "Images and external content in this message were blocked to protect your privacy."));
+          const load = node("button", "mt-btn mt-btn--link", "Load images");
+          load.type = "button";
+          load.addEventListener("click", () => {
+            remote = true;
+            showBody(true);
+          });
+          bar.appendChild(load);
+          if (data.from_address) {
+            const trust = node("button", "mt-btn mt-btn--link", `Always trust ${data.from_address}`);
+            trust.type = "button";
+            trust.addEventListener("click", async () => {
+              try {
+                await api("/mail/trusted", { method: "POST", body: { sender: data.from_address, trusted: true } });
+                data.trusted = true;
+                remote = true;
+                toast(`Images from ${data.from_address} will load.`);
+                showBody(true);
+              } catch (error) {
+                toast(error.message, "error");
+              }
+            });
+            bar.appendChild(trust);
+          }
+          content.appendChild(bar);
+        }
         const frame = document.createElement("iframe");
         frame.className = "web-reading__frame";
-        frame.setAttribute("sandbox", "");
+        frame.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
         frame.setAttribute("referrerpolicy", "no-referrer");
         frame.title = "Message content";
-        frame.srcdoc = data.html;
+        frame.src = data.html_view + (remote ? "&remote=1" : "");
         content.appendChild(frame);
+        content.classList.add("has-frame");
       } else {
+        content.classList.remove("has-frame");
         content.appendChild(node("div", "web-reading__text", data.text || "(This message has no text.)"));
       }
-      if (data.text && data.html) {
+      if (data.text && data.html_view) {
         const toggle = node("button", "mt-btn mt-btn--link", html ? "Show plain text" : "Show formatted");
         toggle.type = "button";
         toggle.addEventListener("click", () => showBody(!html));
         content.prepend(toggle);
       }
     };
-    showBody(Boolean(data.html) && (!data.text || data.inline_images > 0));
+    showBody(Boolean(data.html_view));
     reading.appendChild(content);
     return reading;
   }
@@ -782,19 +942,70 @@
     if (menu) menu.remove();
   }
 
-  function moreMenu(anchor) {
+  // A menu opened from a button (anchor) or by right-click (at = {x, y}).
+  function placeMenu(menu, anchor, at, width) {
+    menu.style.position = "fixed";
+    if (at) {
+      menu.style.top = `${Math.min(at.y, window.innerHeight - 40)}px`;
+      menu.style.left = `${Math.max(8, Math.min(at.x, window.innerWidth - width - 8))}px`;
+    } else {
+      const rect = anchor.getBoundingClientRect();
+      menu.style.top = `${rect.bottom + 4}px`;
+      menu.style.left = `${Math.max(8, rect.right - width)}px`;
+    }
+    document.body.appendChild(menu);
+    // Keep a long menu (many "Move to" entries) on screen.
+    const overflow = menu.getBoundingClientRect().bottom - window.innerHeight + 8;
+    if (overflow > 0) menu.style.top = `${Math.max(8, parseFloat(menu.style.top) - overflow)}px`;
+  }
+
+  // The account button opens a menu; signing out is one of its entries.
+  function accountMenu(anchor) {
+    const open = el("web-more-menu");
+    closeMenus();
+    if (open && open.dataset.owner === "account") return; // second click closes it
+    const menu = node("div", "mt-flyout mt-flyout--context");
+    menu.id = "web-more-menu";
+    menu.dataset.owner = "account";
+    const name = el("web-me-name").textContent;
+    menu.appendChild(node("div", "mt-flyout__item web-account__who", name));
+    if (state.address && state.address !== name) {
+      menu.appendChild(node("div", "mt-flyout__item web-account__address", state.address));
+    }
+    for (const [label, run] of [["Settings", openSettings], ["Sign out", () => signOut(true)]]) {
+      const item = node("button", "mt-flyout__item", label);
+      item.type = "button";
+      item.addEventListener("click", () => {
+        closeMenus();
+        run();
+      });
+      menu.appendChild(item);
+    }
+    placeMenu(menu, anchor, null, 240);
+  }
+
+  function moreMenu(anchor, at) {
     closeMenus();
     const message = state.messages.find((m) => m.uid === state.selected);
     if (!message) return;
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
-    const entries = [
+    const entries = [];
+    if (at) {
+      entries.push(
+        ["Reply", () => openCompose("reply")],
+        ["Reply all", () => openCompose("reply-all")],
+        ["Forward", () => openCompose("forward")],
+        ["Delete", () => act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.")],
+      );
+    }
+    entries.push(
       [message.seen ? "Mark as unread" : "Mark as read", () => setFlag("\\Seen", !message.seen)],
       [message.flagged ? "Clear flag" : "Flag", () => setFlag("\\Flagged", !message.flagged)],
       [state.folder.toLowerCase() === "junk" ? "Not junk" : "Move to Junk", () =>
         state.folder.toLowerCase() === "junk" ? moveTo("INBOX", "Moved to Inbox.") : moveTo("Junk", "Moved to Junk.")],
       ["Copy to folder…", copyTo],
-    ];
+    );
     for (const folder of state.folders) {
       if (folder.name !== state.folder) {
         entries.push([`Move to ${folderLabel(folder.name)}`, () => moveTo(folder.name, `Moved to ${folderLabel(folder.name)}.`)]);
@@ -809,11 +1020,7 @@
       });
       menu.appendChild(item);
     }
-    const rect = anchor.getBoundingClientRect();
-    menu.style.position = "fixed";
-    menu.style.top = `${rect.bottom + 4}px`;
-    menu.style.left = `${Math.max(8, rect.left - 120)}px`;
-    document.body.appendChild(menu);
+    placeMenu(menu, anchor, at, 200);
   }
 
   document.addEventListener("click", (event) => {
@@ -836,12 +1043,15 @@
       folderMenu(target);
       return;
     }
+    if (action === "me") {
+      accountMenu(target);
+      return;
+    }
     closeMenus();
     if (action === "compose") openCompose("new");
     else if (action === "reply" || action === "reply-all" || action === "forward") openCompose(action);
     else if (action === "delete") act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.");
     else if (action === "archive") moveTo("Archive", "Archived.");
-    else if (action === "me") signOut(true);
     else if (action === "settings") openSettings();
     else if (action === "new-folder") newFolder();
     else if (action === "clear-search") {
@@ -893,7 +1103,7 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeMenus();
-    if (event.target.closest("input, textarea")) return;
+    if (event.target.closest("input, textarea") || el("web-view")) return;
     if (event.key === "Delete" && state.selected !== null) {
       act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.");
     }
@@ -928,7 +1138,7 @@
     const draft = { to: "", cc: "", subject: "", text: "", inReplyTo: "", references: "", forward: null };
     if (current && mode !== "new") {
       if (mode === "forward") {
-        if (current.attachments.length) draft.forward = { folder: current.folder, uid: current.uid, attachments: current.attachments };
+        draft.forward = { folder: current.folder, uid: current.uid, attachments: current.attachments };
         draft.subject = prefixed("Fw:", current.subject);
         draft.text = `\n\n---------- Forwarded message ----------\nFrom: ${current.from}\nDate: ${current.date}\nSubject: ${current.subject}\nTo: ${current.to}\n\n${current.text || ""}`;
       } else {
@@ -1028,7 +1238,7 @@ ${state.signature}${draft.text}` : draft.text;
     const keepOriginal = node("input");
     keepOriginal.type = "checkbox";
     keepOriginal.checked = true;
-    if (draft.forward) {
+    if (draft.forward && draft.forward.attachments.length) {
       const original = node("div", "web-attachments");
       const label = node("label", "web-setting");
       label.append(keepOriginal, node("span", "web-setting__label", " Include the original attachments:"));
@@ -1095,7 +1305,8 @@ ${state.signature}${draft.text}` : draft.text;
         in_reply_to: draft.inReplyTo || null,
         references: draft.references || null,
         attachments,
-        forward: draft.forward && keepOriginal.checked ? { folder: draft.forward.folder, uid: draft.forward.uid } : null,
+        // The original goes along for its formatted (HTML) version; its attachments only when ticked.
+        forward: draft.forward ? { folder: draft.forward.folder, uid: draft.forward.uid, attachments: keepOriginal.checked } : null,
       };
     }
 
@@ -1154,7 +1365,8 @@ ${state.signature}${draft.text}` : draft.text;
       filterError = error.message;
     }
     const panel = node("aside", "web-settings");
-    panel.id = "web-settings";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
     panel.setAttribute("aria-label", "Settings");
     const head = node("header", "web-settings__head");
     head.appendChild(node("h2", "", "Settings"));
@@ -1171,18 +1383,27 @@ ${state.signature}${draft.text}` : draft.text;
     // Appearance and notifications
     const look = node("section", "web-settings__section");
     look.appendChild(node("h3", "", "Appearance"));
-    const theme = node("select", "mt-select");
-    for (const [value, label] of [["", "Follow the system"], ["light", "Light"], ["dark", "Dark"]]) {
-      const option = node("option", "", label);
-      option.value = value;
-      option.selected = (localSetting("rmail.web.theme") || "") === value;
-      theme.appendChild(option);
+    const theme = node("div", "web-segmented");
+    theme.setAttribute("role", "radiogroup");
+    theme.setAttribute("aria-label", "Theme");
+    const markTheme = () => {
+      for (const item of theme.children) item.setAttribute("aria-checked", String((localSetting("rmail.web.theme") || "") === item.value));
+    };
+    for (const [value, label] of [["", "System"], ["light", "Light"], ["dark", "Dark"]]) {
+      const choice = node("button", "web-segmented__item", label);
+      choice.type = "button";
+      choice.value = value;
+      choice.setAttribute("role", "radio");
+      choice.addEventListener("click", () => {
+        localSetting("rmail.web.theme", value);
+        applyTheme();
+        markTheme();
+      });
+      theme.appendChild(choice);
     }
-    theme.addEventListener("change", () => {
-      localSetting("rmail.web.theme", theme.value);
-      applyTheme();
-    });
-    look.appendChild(labelled("Theme ", theme));
+    markTheme();
+    look.appendChild(node("span", "web-setting__label", "Theme"));
+    look.appendChild(theme);
     if (window.Notification && Notification.permission !== "granted") {
       const notify = node("button", "mt-btn", "Show desktop notifications for new mail and reminders");
       notify.type = "button";
@@ -1238,9 +1459,10 @@ ${state.signature}${draft.text}` : draft.text;
       cannedList.appendChild(row);
     };
     for (const entry of prefs.canned || []) addCanned(entry);
-    const savePrefs = node("button", "mt-btn", "Save account settings");
+    const savePrefs = node("button", "mt-btn mt-btn--primary", "Save account settings");
     savePrefs.type = "button";
-    savePrefs.addEventListener("click", async () => {
+    // The name and signature also save when the field is left, so closing Settings never loses them.
+    const saveAccount = async () => {
       const canned = Array.from(cannedList.children).map((row) => row.read()).filter((c) => c.name || c.text);
       try {
         await api("/mail/prefs", {
@@ -1249,11 +1471,15 @@ ${state.signature}${draft.text}` : draft.text;
         });
         state.signature = signature.value;
         state.canned = canned;
+        el("web-me-name").textContent = displayName.value.trim() || prefs.mailbox_name || state.address || "Signed in";
         toast("Saved.");
       } catch (error) {
         toast(error.message, "error");
       }
-    });
+    };
+    savePrefs.addEventListener("click", saveAccount);
+    displayName.addEventListener("change", saveAccount);
+    signature.addEventListener("change", saveAccount);
     personal.appendChild(node("span", "web-setting__label", "Canned responses"));
     personal.appendChild(cannedList);
     const newCanned = node("button", "mt-btn", "Add canned response");
@@ -1262,6 +1488,31 @@ ${state.signature}${draft.text}` : draft.text;
     personal.appendChild(newCanned);
     personal.appendChild(node("p", "web-setting__hint", "Insert them while writing from the list next to Send."));
     personal.appendChild(savePrefs);
+    // Senders whose messages load remote images ("Always trust" in a message).
+    personal.appendChild(node("span", "web-setting__label", "Trusted senders"));
+    const trusted = node("div", "web-trusted");
+    const renderTrusted = (list) => {
+      trusted.textContent = "";
+      if (!list.length) trusted.appendChild(node("p", "web-setting__hint", "None yet. Use “Always trust” above a message to add one."));
+      for (const sender of list) {
+        const row = node("div", "web-trusted__row");
+        row.appendChild(node("span", "", sender));
+        const remove = node("button", "mt-btn mt-btn--link", "Remove");
+        remove.type = "button";
+        remove.addEventListener("click", async () => {
+          try {
+            await api("/mail/trusted", { method: "POST", body: { sender, trusted: false } });
+            renderTrusted(list.filter((s) => s !== sender));
+          } catch (error) {
+            toast(error.message, "error");
+          }
+        });
+        row.appendChild(remove);
+        trusted.appendChild(row);
+      }
+    };
+    renderTrusted(prefs.trusted_senders || []);
+    personal.appendChild(trusted);
     const currentPassword = node("input", "mt-input");
     currentPassword.type = "password";
     currentPassword.autocomplete = "current-password";
@@ -1287,8 +1538,7 @@ ${state.signature}${draft.text}` : draft.text;
 
     if (!data) {
       body.appendChild(node("p", "web-setting__hint", `Automatic replies and filters are not available: ${filterError}`));
-      panel.appendChild(body);
-      document.body.appendChild(panel);
+      mountSettings(panel, body);
       return;
     }
 
@@ -1333,12 +1583,12 @@ ${state.signature}${draft.text}` : draft.text;
     const rulesSection = node("section", "web-settings__section");
     rulesSection.appendChild(node("h3", "", "Inbox rules"));
     const list = node("div", "web-rules");
-    const fieldOptions = [["from", "From contains"], ["to", "To or Cc contains"], ["subject", "Subject contains"]];
+    const fieldOptions = [["from", "From contains"], ["to", "To or Cc contains"], ["subject", "Subject contains"], ["body", "Body contains"]];
     const actionOptions = [["move", "Move to folder"], ["copy", "Copy to folder"], ["delete", "Delete"], ["forward", "Forward to"]];
     const spamRow = node("label", "web-setting");
     const spamToJunk = node("input");
     spamToJunk.type = "checkbox";
-    spamToJunk.checked = Boolean(data.spam_to_junk);
+    spamToJunk.checked = data.spam_to_junk !== false;
     spamRow.append(spamToJunk, node("span", "web-setting__label", " Move mail marked as spam to Junk"));
     rulesSection.appendChild(spamRow);
     const select = (options, value) => {
@@ -1351,26 +1601,80 @@ ${state.signature}${draft.text}` : draft.text;
       }
       return element;
     };
+    // Folders to move or copy into: the mailbox's own, by their display path.
+    const folderChoices = () => {
+      const names = (state.folders || []).map((f) => f.name).filter((n) => n.toUpperCase() !== "INBOX");
+      return [["INBOX", "Inbox"], ...names.map((n) => [n, folderLabel(n)])];
+    };
     const addRule = (rule) => {
-      const row = node("div", "web-setting web-rule");
-      const field = select(fieldOptions, rule.field || "from");
-      const contains = node("input", "mt-input");
-      contains.placeholder = "text";
-      contains.value = rule.contains || "";
-      contains.setAttribute("aria-label", "Text to look for");
-      const action = select(actionOptions, rule.action || "move");
-      const target = node("input", "mt-input");
-      target.placeholder = "folder or address";
-      target.value = rule.target || "";
-      target.setAttribute("aria-label", "Folder or address");
+      const row = node("div", "web-rule");
+      const head = node("div", "web-rule__head");
+      const matchAny = select([["all", "All of these match"], ["any", "Any of these match"]], rule.match_any ? "any" : "all");
+      matchAny.setAttribute("aria-label", "How conditions combine");
       const remove = node("button", "mt-icon-btn");
       remove.type = "button";
       remove.title = "Remove rule";
       remove.setAttribute("aria-label", "Remove rule");
       remove.appendChild(icon("Delete"));
       remove.addEventListener("click", () => row.remove());
-      row.append(field, contains, action, target, remove);
-      row.read = () => ({ field: field.value, contains: contains.value.trim(), action: action.value, target: target.value.trim() });
+      head.append(node("span", "web-rule__when", "When"), matchAny, node("span", "web-rule__spacer"), remove);
+      const conditions = node("div", "web-rule__conditions");
+      const addCondition = (condition) => {
+        const line = node("div", "web-rule__condition");
+        const field = select(fieldOptions, condition.field || "from");
+        field.setAttribute("aria-label", "Condition");
+        const contains = node("input", "mt-input");
+        contains.placeholder = "text to look for";
+        contains.value = condition.contains || "";
+        contains.setAttribute("aria-label", "Text to look for");
+        const drop = node("button", "mt-icon-btn");
+        drop.type = "button";
+        drop.title = "Remove condition";
+        drop.setAttribute("aria-label", "Remove condition");
+        drop.appendChild(icon("Close"));
+        drop.addEventListener("click", () => { if (conditions.children.length > 1) line.remove(); });
+        line.append(field, contains, drop);
+        line.read = () => ({ field: field.value, contains: contains.value.trim() });
+        conditions.appendChild(line);
+        return contains;
+      };
+      const saved = rule.conditions && rule.conditions.length ? rule.conditions : [{ field: rule.field, contains: rule.contains }];
+      for (const condition of saved) addCondition(condition);
+      const more = node("button", "mt-btn mt-btn--link", "Add condition");
+      more.type = "button";
+      more.prepend(icon("Add"));
+      more.addEventListener("click", () => { if (conditions.children.length < 10) addCondition({ field: "body" }).focus(); });
+      const then = node("div", "web-rule__then");
+      const action = select(actionOptions, rule.action || "move");
+      action.setAttribute("aria-label", "Action");
+      const folder = select(folderChoices(), rule.target || "");
+      folder.setAttribute("aria-label", "Folder");
+      // A folder saved earlier that no longer exists stays selectable.
+      if (rule.target && !folderChoices().some(([n]) => n === rule.target)) {
+        const option = node("option", "", `${folderLabel(rule.target)} (missing)`);
+        option.value = rule.target;
+        option.selected = true;
+        folder.appendChild(option);
+      }
+      const address = node("input", "mt-input");
+      address.type = "email";
+      address.placeholder = "name@example.org";
+      address.value = rule.action === "forward" ? rule.target || "" : "";
+      address.setAttribute("aria-label", "Forward to address");
+      const sync = () => {
+        folder.hidden = !["move", "copy"].includes(action.value);
+        address.hidden = action.value !== "forward";
+      };
+      action.addEventListener("change", sync);
+      sync();
+      then.append(node("span", "web-rule__when", "Then"), action, folder, address);
+      row.append(head, conditions, more, then);
+      row.read = () => ({
+        conditions: Array.from(conditions.children).map((line) => line.read()),
+        match_any: matchAny.value === "any",
+        action: action.value,
+        target: action.value === "forward" ? address.value.trim() : ["move", "copy"].includes(action.value) ? folder.value : "",
+      });
       list.appendChild(row);
     };
     for (const rule of data.rules || []) addRule(rule);
@@ -1425,8 +1729,46 @@ ${state.signature}${draft.text}` : draft.text;
     });
     raw.appendChild(saveScript);
     body.appendChild(raw);
-    panel.appendChild(body);
-    document.body.appendChild(panel);
+    mountSettings(panel, body);
+  }
+
+  // Settings opens as a centered window: one topic at a time, picked from the menu on the left.
+  function mountSettings(panel, body) {
+    const nav = node("nav", "web-settings__nav");
+    nav.setAttribute("aria-label", "Settings topics");
+    const sections = [...body.querySelectorAll(":scope > .web-settings__section")];
+    const show = (index) => {
+      sections.forEach((section, i) => {
+        section.hidden = i !== index;
+        nav.children[i].classList.toggle("is-active", i === index);
+        nav.children[i].setAttribute("aria-current", i === index ? "page" : "false");
+      });
+      body.scrollTop = 0;
+    };
+    sections.forEach((section, i) => {
+      const tab = node("button", "web-settings__tab", section.querySelector("h3").textContent);
+      tab.type = "button";
+      tab.addEventListener("click", () => show(i));
+      nav.appendChild(tab);
+    });
+    const main = node("div", "web-settings__main");
+    main.append(nav, body);
+    panel.appendChild(main);
+    const backdrop = node("div", "web-settings-backdrop");
+    backdrop.id = "web-settings";
+    backdrop.appendChild(panel);
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) closeSettings();
+    });
+    backdrop.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeSettings();
+    });
+    for (const button of body.querySelectorAll(".mt-btn:not(.mt-btn--link):not(.mt-btn--danger)")) {
+      if (/^(Save|Change password)/.test(button.textContent)) button.classList.add("mt-btn--primary");
+    }
+    document.body.appendChild(backdrop);
+    if (sections.length) show(0);
+    (nav.firstChild || panel.querySelector("button")).focus();
   }
 
   function closeSettings() {
@@ -1490,20 +1832,25 @@ ${state.signature}${draft.text}` : draft.text;
     }
   }
 
-  function newFolder() {
-    askText("New folder", "", "Create", (name) => folderAction("/mail/folders", { name }, "Folder created."));
+  // Subfolders are "Parent.Child" (the Maildir hierarchy separator); "/" is
+  // accepted as the separator people usually type.
+  function folderPath(parent, name) {
+    const child = name.trim().replace(/\//g, ".").replace(/^\.+|\.+$/g, "");
+    return parent ? `${parent}.${child}` : child;
   }
 
-  function folderMenu(anchor) {
+  function newFolder(parent) {
+    askText(parent ? `New subfolder of ${folderLabel(parent)}` : "New folder", "", "Create", (name) =>
+      folderAction("/mail/folders", { name: folderPath(parent, name) }, "Folder created."));
+  }
+
+  function folderMenu(anchor, name = state.folder, at) {
     closeMenus();
-    if (state.folder === "INBOX") {
-      toast("The Inbox cannot be renamed or deleted.");
-      return;
-    }
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
-    const folder = findFolder(state.folder) || { name: state.folder, subscribed: true };
-    const entries = [
+    const folder = findFolder(name) || { name, subscribed: true };
+    const entries = [["New subfolder", () => newFolder(folder.name)]];
+    if (folder.name.toUpperCase() !== "INBOX") entries.push(
       [folder.subscribed ? "Unsubscribe" : "Subscribe", async () => {
         if (await folderAction("/mail/folders/subscribe", { name: folder.name, subscribed: !folder.subscribed },
           folder.subscribed ? "Unsubscribed. Mail apps hide the folder." : "Subscribed.")) {
@@ -1511,27 +1858,28 @@ ${state.signature}${draft.text}` : draft.text;
         }
       }],
       ["Rename folder", () =>
-        askText("Rename folder", state.folder, "Rename", async (to) => {
-          const ok = await folderAction("/mail/folders/rename", { from: state.folder, to }, "Folder renamed.");
-          if (ok) openFolder(to);
+        askText("Rename folder", folder.name, "Rename", async (to) => {
+          to = folderPath("", to);
+          const ok = await folderAction("/mail/folders/rename", { from: folder.name, to }, "Folder renamed.");
+          if (ok && folder.name === state.folder) openFolder(to);
           return ok;
         })],
       ["Delete folder", () =>
-        askText(`Type the folder name to delete it and its messages`, "", "Delete", async (typed) => {
-          if (typed !== state.folder) {
+        askText(`Type ${folderLabel(folder.name)} to delete the folder and its messages`, "", "Delete", async (typed) => {
+          if (typed !== folder.name && typed !== folderLabel(folder.name)) {
             toast("The name does not match.", "error");
             return false;
           }
-          const ok = await folderAction("/mail/folders/delete", { name: state.folder }, "Folder deleted.");
-          if (ok) openFolder("INBOX");
+          const ok = await folderAction("/mail/folders/delete", { name: folder.name }, "Folder deleted.");
+          if (ok && folder.name === state.folder) openFolder("INBOX");
           return ok;
         })],
-    ];
-    if (["trash", "junk"].includes(state.folder.toLowerCase())) {
+    );
+    if (["trash", "junk"].includes(folder.name.toLowerCase())) {
       entries.unshift(["Empty folder", () =>
-        dialog(`Empty ${state.folder}`, node("p", "", "All messages in this folder are deleted for good."), "Empty", async () => {
-          const ok = await folderAction("/mail/folders/empty", { name: state.folder }, "Folder emptied.");
-          if (ok) openFolder(state.folder);
+        dialog(`Empty ${folder.name}`, node("p", "", "All messages in this folder are deleted for good."), "Empty", async () => {
+          const ok = await folderAction("/mail/folders/empty", { name: folder.name }, "Folder emptied.");
+          if (ok && folder.name === state.folder) openFolder(state.folder);
           return ok;
         })]);
     }
@@ -1544,11 +1892,7 @@ ${state.signature}${draft.text}` : draft.text;
       });
       menu.appendChild(item);
     }
-    const rect = anchor.getBoundingClientRect();
-    menu.style.position = "fixed";
-    menu.style.top = `${rect.bottom + 4}px`;
-    menu.style.left = `${Math.max(8, rect.right - 180)}px`;
-    document.body.appendChild(menu);
+    placeMenu(menu, anchor, at, 180);
   }
 
   // ---- calendar and people -------------------------------------------------------
@@ -1573,6 +1917,7 @@ ${state.signature}${draft.text}` : draft.text;
       main.after(view);
     }
     view.textContent = "";
+    view.className = "web-view";
     return view;
   }
 
@@ -1691,209 +2036,1067 @@ ${state.signature}${draft.text}` : draft.text;
     return controls;
   }
 
+  // ---- calendar: Outlook-style day / week / month / agenda views ------------------
+  // Events come from /calendar/events per visible range (the server expands
+  // series). Moves and length changes apply to the whole series; meetings and
+  // calendars shared by others are read-only here.
+
+  const CAL_COLORS = ["var(--cal-1)", "var(--cal-2)", "var(--cal-3)", "var(--cal-4)", "var(--cal-5)", "var(--cal-6)"];
+  const calState = { date: null, view: null, mini: null, search: "", hidden: new Set(), occ: [], scroll: undefined, sideClosed: false, owners: [], load: 0 };
+  const calDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const calAddDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const calAddMinutes = (d, n) => new Date(d.getTime() + n * 60000);
+  const calAddMonths = (d, n) => { const x = new Date(d); const day = x.getDate(); x.setDate(1); x.setMonth(x.getMonth() + n); x.setDate(Math.min(day, new Date(x.getFullYear(), x.getMonth() + 1, 0).getDate())); return x; };
+  const calSame = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const calIso = (d) => wallTime(d).slice(0, 10);
+  const calFromIso = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+  const calHm = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const calFmt = (d, options) => d.toLocaleDateString([], options);
+  const calMinutes = (d) => d.getHours() * 60 + d.getMinutes();
+  // Wall-clock minutes between two local times (a move keeps the local time across DST).
+  const calWallDelta = (from, to) => Math.round((calDay(to) - calDay(from)) / 86400000) * 1440 + calMinutes(to) - calMinutes(from);
+  const calWeek = (d) => { const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())); const day = t.getUTCDay() || 7; t.setUTCDate(t.getUTCDate() + 4 - day); const y = new Date(Date.UTC(t.getUTCFullYear(), 0, 1)); return Math.ceil(((t - y) / 86400000 + 1) / 7); };
+  const calOpt = (key, fallback) => { const v = localSetting(`rmail.cal.${key}`); return v === null ? fallback : v; };
+  const calWeekStart = () => Number(calOpt("weekstart", "1"));
+  const calWorkHours = () => calOpt("work", "8-17").split("-").map(Number);
+  const calStartOfWeek = (d) => { const x = calDay(d); return calAddDays(x, -((x.getDay() - calWeekStart() + 7) % 7)); };
+  const calMonday = (d) => { const x = calDay(d); return calAddDays(x, -((x.getDay() + 6) % 7)); };
+
+  function calRange() {
+    const d = calState.date;
+    if (calState.view === "day") return [calDay(d), calAddDays(calDay(d), 1)];
+    if (calState.view === "workweek") { const m = calMonday(d); return [m, calAddDays(m, 5)]; }
+    if (calState.view === "week") { const s = calStartOfWeek(d); return [s, calAddDays(s, 7)]; }
+    if (calState.view === "month") { const s = calStartOfWeek(new Date(d.getFullYear(), d.getMonth(), 1)); return [s, calAddDays(s, 42)]; }
+    return [calDay(d), calAddDays(calDay(d), 30)];
+  }
+
+  // Server event -> occurrence with local Date start/end.
+  function calOccurrence(event) {
+    let start, end;
+    if (event.all_day) {
+      start = calFromIso(event.start.slice(0, 10));
+      end = event.end ? calFromIso(event.end.slice(0, 10)) : calAddDays(start, 1);
+      if (end <= start) end = calAddDays(start, 1);
+    } else {
+      start = new Date(event.start);
+      end = event.end ? new Date(event.end) : calAddMinutes(start, 30);
+      if (Number.isNaN(start.getTime())) return null;
+      if (!(end > start)) end = calAddMinutes(start, 30);
+    }
+    const mine = !state.address || event.owner === state.address;
+    return { event, start, end, key: `${event.uid}@${start.getTime()}`, mine, editable: mine && !event.scheduled, allDay: event.all_day || end - start >= 86400000 };
+  }
+  const calColor = (occ) => CAL_COLORS[Math.max(0, calState.owners.indexOf(occ.event.owner)) % CAL_COLORS.length];
+  const calOwnerName = (owner) => (owner === state.address || !owner ? "Calendar" : owner);
+
+  function calVisible() {
+    const q = calState.search.trim().toLowerCase();
+    return calState.occ.filter((o) => !calState.hidden.has(o.event.owner) && (!q || `${o.event.summary} ${o.event.location}`.toLowerCase().includes(q)));
+  }
+
   async function openCalendar() {
     const view = showView("calendar");
-    view.appendChild(node("h1", "web-view__title", "Calendar"));
-    const back = node("button", "mt-btn", "Back to mail");
-    back.type = "button";
-    back.addEventListener("click", () => showView("mail"));
-    view.appendChild(back);
+    view.classList.add("web-cal");
+    if (!calState.date) {
+      calState.date = calDay(new Date());
+      calState.mini = calState.date;
+      calState.view = calOpt("view", window.innerWidth < 700 ? "day" : "week");
+      calState.sideClosed = calOpt("side", "open") === "closed";
+    }
+    view.appendChild(calCommandBar());
+    const main = node("div", "web-cal__main");
+    main.append(node("aside", "web-cal__side"), node("section", "web-cal__view"));
+    main.querySelector(".web-cal__view").setAttribute("aria-label", "Calendar");
+    view.appendChild(main);
+    view.classList.toggle("is-side-closed", calState.sideClosed);
+    calPointer(main.querySelector(".web-cal__view"));
+    await calLoad();
+  }
 
-    const today = new Date();
-    const from = today.toISOString().slice(0, 10);
-    const until = new Date(today.getTime() + 60 * 86400000).toISOString().slice(0, 10);
-    const agenda = node("section", "web-settings__section");
-    agenda.appendChild(node("h3", "", "Next 60 days"));
-    try {
-      const data = await api(`/calendar/events?from=${from}&to=${until}`);
-      noteReminders(data.events);
-      if (!data.events.length) agenda.appendChild(node("p", "web-setting__hint", "No events."));
-      for (const event of data.events) {
-        const row = node("div", "web-event");
-        row.appendChild(node("strong", "", event.summary || "(no title)"));
-        row.appendChild(node("span", "web-event__when", ` ${when(event)}${event.recurring ? " (repeats)" : ""}`));
-        if (event.location) row.appendChild(node("span", "web-event__where", ` - ${event.location}`));
-        if (event.owner !== state.address && state.address) row.appendChild(node("span", "web-event__where", ` (${event.owner})`));
-        if (!state.address || event.owner === state.address) {
-          const reminder = reminderSelect(event.reminder);
-          reminder.title = "Reminder";
-          reminder.setAttribute("aria-label", "Reminder");
-          reminder.addEventListener("change", async () => {
-            try {
-              await api(`/calendar/events/${encodeURIComponent(event.uid)}`, { method: "PUT", body: { reminder: reminderValue(reminder) } });
-              toast("Reminder saved.");
-              openCalendar();
-            } catch (error) {
-              toast(error.message, "error");
-            }
-          });
-          row.appendChild(reminder);
-          // Every occurrence carries the series uid, so this edits the one file.
-          // Meetings change through their organiser (iTIP), not here.
-          const repeatButton = node("button", "mt-icon-btn");
-          repeatButton.type = "button";
-          repeatButton.title = "Change repeat";
-          repeatButton.setAttribute("aria-label", "Change repeat");
-          repeatButton.setAttribute("aria-expanded", "false");
-          repeatButton.appendChild(icon("Sync"));
-          repeatButton.addEventListener("click", () => {
-            const open = row.querySelector(".web-event__edit");
-            repeatButton.setAttribute("aria-expanded", String(!open));
-            if (open) {
-              open.remove();
-              return;
-            }
-            const edit = node("div", "web-event__edit");
-            const repeat = repeatControls(event.repeat);
-            edit.append(...repeat.rows);
-            if (event.repeat) edit.appendChild(node("p", "web-setting__hint", "Changes apply to every occurrence in the series."));
-            const save = node("button", "mt-btn mt-btn--primary", "Save repeat");
-            save.type = "button";
-            save.addEventListener("click", async () => {
-              const begins = new Date(event.all_day ? `${event.start}T00:00:00` : event.start);
-              const value = repeat.value(event.all_day ? null : wallTime(begins).slice(11));
-              if (!repeat.changed || !value) {
-                edit.remove();
-                repeatButton.setAttribute("aria-expanded", "false");
-                return;
-              }
-              try {
-                const body = { repeat: value };
-                // A one-off stored in UTC moves to this browser's zone when it starts repeating.
-                if (!event.all_day && event.start.endsWith("Z") && browserZone()) {
-                  Object.assign(body, { zone: browserZone(), start: wallTime(begins), end: event.end ? wallTime(new Date(event.end)) : undefined });
-                }
-                await api(`/calendar/events/${encodeURIComponent(event.uid)}`, { method: "PUT", body });
-                toast("Repeat saved.");
-                openCalendar();
-              } catch (error) {
-                toast(error.message, "error");
-              }
-            });
-            edit.appendChild(save);
-            row.appendChild(edit);
-          });
-          if (!event.scheduled) row.appendChild(repeatButton);
-          const remove = node("button", "mt-icon-btn");
-          remove.type = "button";
-          remove.title = "Delete event";
-          remove.setAttribute("aria-label", "Delete event");
-          remove.appendChild(icon("Delete"));
-          remove.addEventListener("click", async () => {
-            try {
-              await api(`/calendar/events/${encodeURIComponent(event.uid)}`, { method: "DELETE" });
-              openCalendar();
-            } catch (error) {
-              toast(error.message, "error");
-            }
-          });
-          row.appendChild(remove);
+  function calCommandBar() {
+    const bar = node("div", "web-cal__cmd");
+    const button = (label, className, onClick, iconName, title) => {
+      const b = node("button", className, label);
+      b.type = "button";
+      if (iconName) b.prepend(icon(iconName));
+      if (title) { b.title = title; b.setAttribute("aria-label", title); }
+      b.addEventListener("click", onClick);
+      return b;
+    };
+    bar.append(
+      button("", "mt-icon-btn", () => {
+        const view = el("web-view");
+        if (window.innerWidth <= 760) view.classList.toggle("is-side-open");
+        else {
+          calState.sideClosed = !calState.sideClosed;
+          localSetting("rmail.cal.side", calState.sideClosed ? "closed" : "open");
+          view.classList.toggle("is-side-closed", calState.sideClosed);
+          calRender();
         }
-        agenda.appendChild(row);
-      }
+      }, "GlobalNavButton", "Show or hide the side panel"),
+      button("New event", "mt-btn mt-btn--primary", () => calNewEvent(), "Add"),
+      button("Today", "mt-btn", () => { calState.date = calDay(new Date()); calState.mini = calState.date; calLoad(); }),
+      button("", "mt-icon-btn", () => calGo(-1), "ChevronLeft", "Previous"),
+      button("", "mt-icon-btn", () => calGo(1), "ChevronRight", "Next"),
+    );
+    const title = node("h1", "web-cal__title");
+    title.id = "web-cal-title";
+    title.setAttribute("aria-live", "polite");
+    bar.appendChild(title);
+    bar.appendChild(node("span", "web-cal__spacer"));
+    const search = node("input", "mt-input web-cal__search");
+    search.type = "search";
+    search.placeholder = "Search calendar";
+    search.setAttribute("aria-label", "Search calendar");
+    search.value = calState.search;
+    search.addEventListener("input", () => { calState.search = search.value; calRender(); });
+    bar.appendChild(search);
+    const views = node("div", "web-cal__views");
+    views.setAttribute("role", "group");
+    views.setAttribute("aria-label", "View");
+    for (const [value, label] of [["day", "Day"], ["workweek", "Work week"], ["week", "Week"], ["month", "Month"], ["agenda", "Agenda"]]) {
+      const b = node("button", "", label);
+      b.type = "button";
+      b.dataset.calView = value;
+      b.addEventListener("click", () => calSetView(value));
+      views.appendChild(b);
+    }
+    bar.appendChild(views);
+    bar.append(
+      button("Share", "mt-btn", calShare, "SharedFolder"),
+      button("", "mt-icon-btn", (e) => calSettingsMenu(e.currentTarget), "Settings", "Calendar settings"),
+      button("", "mt-icon-btn", () => showView("mail"), "Mail", "Back to mail"),
+    );
+    return bar;
+  }
+
+  function calGo(step) {
+    const d = calState.date;
+    calState.date = calState.view === "day" ? calAddDays(d, step) : calState.view === "month" ? calAddMonths(d, step) : calAddDays(d, 7 * step);
+    calState.mini = calState.date;
+    calLoad();
+  }
+
+  function calSetView(value) {
+    calState.view = value;
+    calState.scroll = undefined;
+    localSetting("rmail.cal.view", value);
+    calLoad();
+  }
+
+  async function calLoad() {
+    const [from, to] = calRange();
+    const miniFrom = calStartOfWeek(new Date(calState.mini.getFullYear(), calState.mini.getMonth(), 1));
+    const a = from < miniFrom ? from : miniFrom;
+    const b = to > calAddDays(miniFrom, 42) ? to : calAddDays(miniFrom, 42);
+    const load = ++calState.load;
+    try {
+      const data = await api(`/calendar/events?from=${calIso(calAddDays(a, -1))}&to=${calIso(calAddDays(b, 1))}`);
+      if (load !== calState.load || !el("web-view")) return;
+      noteReminders(data.events);
+      calState.occ = data.events.map(calOccurrence).filter(Boolean).sort((x, y) => x.start - y.start || (y.end - y.start) - (x.end - x.start));
+      const owners = [state.address, ...new Set(data.events.map((e) => e.owner))].filter(Boolean);
+      calState.owners = [...new Set(owners)];
+      if (data.note) toast(`Some shared calendars are too large to show: ${(data.too_large || []).join(", ")}`, "error");
     } catch (error) {
       toast(error.message, "error");
     }
-    view.appendChild(agenda);
+    calRender();
+  }
 
-    // New event
-    const form = node("section", "web-settings__section");
-    form.appendChild(node("h3", "", "New event"));
-    const title = node("input", "mt-input");
-    const allDay = node("input");
-    allDay.type = "checkbox";
-    const start = node("input", "mt-input");
-    start.type = "datetime-local";
-    const end = node("input", "mt-input");
-    end.type = "datetime-local";
-    const location = node("input", "mt-input");
-    const reminder = reminderSelect(null);
-    const repeat = repeatControls(null);
-    allDay.addEventListener("change", () => {
-      start.type = allDay.checked ? "date" : "datetime-local";
-      end.type = allDay.checked ? "date" : "datetime-local";
+  function calRender() {
+    calClosePop();
+    const view = el("web-view");
+    if (!view || !view.classList.contains("web-cal")) return;
+    const [a, b] = calRange();
+    const d = calState.date;
+    for (const button of view.querySelectorAll("[data-cal-view]")) button.setAttribute("aria-pressed", String(button.dataset.calView === calState.view));
+    const last = calAddDays(b, -1);
+    el("web-cal-title").textContent = calState.view === "day" ? calFmt(d, { weekday: "long", day: "numeric", month: "long", year: "numeric" })
+      : calState.view === "month" ? calFmt(d, { month: "long", year: "numeric" })
+      : calState.view === "agenda" ? `From ${calFmt(d, { day: "numeric", month: "long", year: "numeric" })}`
+      : `${calFmt(a, a.getMonth() === last.getMonth() ? { day: "numeric" } : { day: "numeric", month: "short" })} – ${calFmt(last, { day: "numeric", month: "long", year: "numeric" })}`;
+    calSide(view.querySelector(".web-cal__side"));
+    const pane = view.querySelector(".web-cal__view");
+    pane.textContent = "";
+    if (calState.view === "month") calMonth(pane, a);
+    else if (calState.view === "agenda") calAgenda(pane, a, b);
+    else calGrid(pane, a, b);
+  }
+
+  function calSide(side) {
+    side.textContent = "";
+    const m = calState.mini;
+    const first = calStartOfWeek(new Date(m.getFullYear(), m.getMonth(), 1));
+    const [a, b] = calRange();
+    const busy = new Set(calVisible().map((o) => calIso(o.start)));
+    const today = new Date();
+    const weekNumbers = calOpt("weeknums", "1") === "1";
+    const mini = node("div", "web-cal__mini");
+    const head = node("div", "web-cal__mini-head");
+    const move = (step, label, iconName) => {
+      const b2 = node("button", "mt-icon-btn");
+      b2.type = "button";
+      b2.title = label;
+      b2.setAttribute("aria-label", label);
+      b2.appendChild(icon(iconName));
+      b2.addEventListener("click", () => { calState.mini = calAddMonths(calState.mini, step); calLoad(); });
+      return b2;
+    };
+    head.append(move(-1, "Previous month", "ChevronLeft"), node("span", "", calFmt(m, { month: "long", year: "numeric" })), move(1, "Next month", "ChevronRight"));
+    mini.appendChild(head);
+    const grid = node("div", weekNumbers ? "web-cal__mini-grid has-weeks" : "web-cal__mini-grid");
+    if (weekNumbers) grid.appendChild(node("span"));
+    for (let i = 0; i < 7; i++) grid.appendChild(node("span", "web-cal__mini-dh", calFmt(calAddDays(first, i), { weekday: "narrow" })));
+    for (let w = 0; w < 6; w++) {
+      if (weekNumbers) grid.appendChild(node("span", "web-cal__mini-wn", String(calWeek(calAddDays(first, w * 7 + 3)))));
+      for (let i = 0; i < 7; i++) {
+        const day = calAddDays(first, w * 7 + i);
+        const cell = node("button", "", String(day.getDate()));
+        cell.type = "button";
+        cell.setAttribute("aria-label", calFmt(day, { weekday: "long", day: "numeric", month: "long" }));
+        cell.classList.toggle("is-out", day.getMonth() !== m.getMonth());
+        cell.classList.toggle("is-today", calSame(day, today));
+        cell.classList.toggle("is-range", ["day", "workweek", "week"].includes(calState.view) && day >= a && day < b);
+        cell.classList.toggle("has-events", busy.has(calIso(day)));
+        cell.addEventListener("click", () => {
+          calState.date = day;
+          calState.mini = day;
+          el("web-view").classList.remove("is-side-open");
+          calLoad();
+        });
+        grid.appendChild(cell);
+      }
+    }
+    mini.appendChild(grid);
+    side.appendChild(mini);
+    const list = node("div", "web-cal__cals");
+    list.appendChild(node("h2", "", "Calendars"));
+    for (const owner of calState.owners) {
+      const row = node("label", "web-cal__cal");
+      row.style.setProperty("--c", CAL_COLORS[calState.owners.indexOf(owner) % CAL_COLORS.length]);
+      const check = node("input");
+      check.type = "checkbox";
+      check.checked = !calState.hidden.has(owner);
+      check.addEventListener("change", () => {
+        if (check.checked) calState.hidden.delete(owner);
+        else calState.hidden.add(owner);
+        calRender();
+      });
+      const name = node("span", "web-cal__calname", calOwnerName(owner));
+      if (owner !== state.address) name.appendChild(node("small", "", " shared with you"));
+      row.append(check, name);
+      list.appendChild(row);
+    }
+    side.appendChild(list);
+    side.appendChild(node("p", "web-setting__hint", `Calendar apps: CalDAV at ${window.location.origin}/dav/ with your mailbox address and password.`));
+  }
+
+  function calEventFlags(occ, target) {
+    const flags = node("span", "web-cal__flags");
+    if (occ.event.recurring) flags.appendChild(icon("Sync"));
+    if (occ.event.reminder !== null && occ.event.reminder !== undefined) flags.appendChild(icon("Ringer"));
+    if (!occ.mine || occ.event.scheduled) flags.appendChild(icon("Lock"));
+    if (flags.childNodes.length) target.appendChild(flags);
+  }
+
+  function calGrid(pane, a, b) {
+    const days = [];
+    for (let d = new Date(a); d < b; d = calAddDays(d, 1)) days.push(d);
+    const hour = calHourHeight();
+    const today = new Date();
+    const list = calVisible().filter((o) => o.start < b && o.end > a);
+    const allDay = list.filter((o) => o.allDay);
+    const timed = list.filter((o) => !o.allDay);
+    const wrap = node("div", "web-cal__grid");
+    wrap.style.setProperty("--n", String(days.length));
+    wrap.style.setProperty("--hh", `${hour}px`);
+    const head = node("div", "web-cal__head");
+    const weekNumbers = calOpt("weeknums", "1") === "1";
+    head.appendChild(node("div", "web-cal__gut", weekNumbers ? `W${calWeek(calAddDays(a, Math.min(3, days.length - 1)))}` : ""));
+    const allRow = node("div", "web-cal__allday");
+    allRow.appendChild(node("div", "web-cal__gut", "All day"));
+    const body = node("div", "web-cal__body");
+    body.style.height = `${24 * hour}px`;
+    const hours = node("div", "web-cal__hours");
+    for (let h = 1; h < 24; h++) {
+      const label = node("span", "", calHm(new Date(2000, 0, 1, h)));
+      label.style.top = `${h * hour}px`;
+      hours.appendChild(label);
+    }
+    body.appendChild(hours);
+    const [workStart, workEnd] = calWorkHours();
+    for (const d of days) {
+      const isToday = calSame(d, today);
+      const dayHead = node("button", isToday ? "web-cal__day is-today" : "web-cal__day");
+      dayHead.type = "button";
+      dayHead.append(node("span", "web-cal__wd", calFmt(d, { weekday: "short" })), node("span", "web-cal__dn", String(d.getDate())));
+      dayHead.title = "Open this day";
+      dayHead.addEventListener("click", () => { calState.date = d; calState.mini = d; calSetView("day"); });
+      head.appendChild(dayHead);
+      const cell = node("div", "web-cal__allcell");
+      cell.dataset.day = calIso(d);
+      for (const occ of allDay.filter((o) => o.start < calAddDays(d, 1) && o.end > d)) cell.appendChild(calChip(occ, true));
+      allRow.appendChild(cell);
+      const col = node("div", isToday ? "web-cal__col is-today" : "web-cal__col");
+      col.dataset.day = calIso(d);
+      if (calOpt("shade", "1") === "1") {
+        for (const [top, height] of [[0, workStart], [workEnd, 24 - workEnd]]) {
+          const off = node("i", "web-cal__off");
+          off.style.top = `${top * hour}px`;
+          off.style.height = `${height * hour}px`;
+          col.appendChild(off);
+        }
+      }
+      // Overlapping events share the column side by side.
+      const items = timed.filter((o) => o.start < calAddDays(d, 1) && o.end > d).map((o) => ({ o, s: Math.max(0, (o.start - d) / 60000), e: Math.min(1440, (o.end - d) / 60000) }));
+      items.sort((x, y) => x.s - y.s || y.e - x.e);
+      let group = [];
+      let groupEnd = -1;
+      const groups = [];
+      for (const it of items) {
+        if (it.s >= groupEnd && group.length) { groups.push(group); group = []; }
+        group.push(it);
+        groupEnd = Math.max(groupEnd, it.e);
+      }
+      if (group.length) groups.push(group);
+      for (const g of groups) {
+        const lanes = [];
+        for (const it of g) {
+          let lane = lanes.findIndex((end) => end <= it.s);
+          if (lane < 0) { lane = lanes.length; lanes.push(0); }
+          lanes[lane] = it.e;
+          it.lane = lane;
+        }
+        for (const it of g) it.lanes = lanes.length;
+      }
+      for (const it of items) {
+        const height = Math.max(((it.e - it.s) / 60) * hour - 2, 16);
+        const ev = node("div", height < 32 ? "web-cal__ev is-short" : "web-cal__ev");
+        ev.dataset.key = it.o.key;
+        ev.tabIndex = 0;
+        ev.setAttribute("role", "button");
+        ev.style.setProperty("--c", calColor(it.o));
+        ev.style.top = `${(it.s / 60) * hour}px`;
+        ev.style.height = `${height}px`;
+        ev.style.left = `calc(${(it.lane / it.lanes) * 100}% + 2px)`;
+        ev.style.width = `calc(${100 / it.lanes}% - 5px)`;
+        calEventFlags(it.o, ev);
+        ev.appendChild(node("b", "", it.o.event.summary || "(no title)"));
+        ev.appendChild(node("span", "web-cal__when", `${calHm(it.o.start)} – ${calHm(it.o.end)}${it.o.event.location ? ` · ${it.o.event.location}` : ""}`));
+        ev.setAttribute("aria-label", `${it.o.event.summary}, ${calHm(it.o.start)} to ${calHm(it.o.end)}`);
+        if (it.o.editable) ev.appendChild(node("i", "web-cal__resize"));
+        col.appendChild(ev);
+      }
+      if (isToday) {
+        const now = node("i", "web-cal__now");
+        now.style.top = `${(calMinutes(today) / 60) * hour}px`;
+        col.appendChild(now);
+      }
+      body.appendChild(col);
+    }
+    const scroller = node("div", "web-cal__scroll");
+    scroller.appendChild(body);
+    wrap.append(head, allRow, scroller);
+    pane.appendChild(wrap);
+    wrap.style.setProperty("--sbw", `${scroller.offsetWidth - scroller.clientWidth}px`);
+    const top = calState.scroll ?? Math.max(0, (workStart - 0.5) * hour);
+    // After layout, so the scroller has its final height.
+    requestAnimationFrame(() => {
+      scroller.scrollTop = top;
+      scroller.addEventListener("scroll", () => { calState.scroll = scroller.scrollTop; }, { passive: true });
     });
-    form.append(
-      labelled("Title ", title),
-      labelled("All day ", allDay),
-      labelled("Starts ", start),
-      labelled("Ends ", end),
-      labelled("Location ", location),
-      labelled("Reminder ", reminder),
-      ...repeat.rows
-    );
-    const add = node("button", "mt-btn mt-btn--primary", "Add event");
-    add.type = "button";
-    add.addEventListener("click", async () => {
-      if (!title.value.trim() || !start.value) {
-        toast("Enter a title and a start.", "error");
+  }
+
+  function calChip(occ, allDay) {
+    const chip = node("div", allDay ? "web-cal__chip is-all" : "web-cal__chip");
+    chip.dataset.key = occ.key;
+    chip.tabIndex = 0;
+    chip.setAttribute("role", "button");
+    chip.style.setProperty("--c", calColor(occ));
+    chip.title = occ.event.summary;
+    if (!allDay) chip.appendChild(node("span", "web-cal__tm", calHm(occ.start)));
+    chip.appendChild(node("b", "", occ.event.summary || "(no title)"));
+    return chip;
+  }
+
+  function calMonth(pane, a) {
+    const list = calVisible();
+    const today = new Date();
+    const month = calState.date.getMonth();
+    const weekNumbers = calOpt("weeknums", "1") === "1";
+    const grid = node("div", weekNumbers ? "web-cal__month has-weeks" : "web-cal__month");
+    const head = node("div", "web-cal__mhead");
+    if (weekNumbers) head.appendChild(node("span"));
+    for (let i = 0; i < 7; i++) head.appendChild(node("span", "", calFmt(calAddDays(a, i), { weekday: "long" })));
+    grid.appendChild(head);
+    const rowHeight = ((pane.clientHeight || 600) - 30) / 6;
+    const fits = Math.max(1, Math.floor((rowHeight - 26) / 22));
+    for (let w = 0; w < 6; w++) {
+      const row = node("div", "web-cal__mrow");
+      if (weekNumbers) row.appendChild(node("span", "web-cal__mwn", String(calWeek(calAddDays(a, w * 7 + 3)))));
+      for (let i = 0; i < 7; i++) {
+        const d = calAddDays(a, w * 7 + i);
+        const cell = node("div", "web-cal__mcell");
+        cell.dataset.day = calIso(d);
+        cell.classList.toggle("is-out", d.getMonth() !== month);
+        cell.classList.toggle("is-today", calSame(d, today));
+        const number = node("button", "web-cal__mdn", d.getDate() === 1 ? calFmt(d, { day: "numeric", month: "short" }) : String(d.getDate()));
+        number.type = "button";
+        number.title = "Open this day";
+        number.addEventListener("click", () => { calState.date = d; calState.mini = d; calSetView("day"); });
+        cell.appendChild(number);
+        const items = list.filter((o) => o.start < calAddDays(d, 1) && o.end > d);
+        const shown = items.length > fits ? items.slice(0, fits - 1) : items;
+        for (const occ of shown) cell.appendChild(calChip(occ, occ.allDay));
+        if (items.length > shown.length) {
+          const more = node("button", "web-cal__more", `+${items.length - shown.length} more`);
+          more.type = "button";
+          more.addEventListener("click", () => { calState.date = d; calState.mini = d; calSetView("day"); });
+          cell.appendChild(more);
+        }
+        row.appendChild(cell);
+      }
+      grid.appendChild(row);
+    }
+    pane.appendChild(grid);
+  }
+
+  function calAgenda(pane, a, b) {
+    const list = calVisible();
+    const box = node("div", "web-cal__agenda");
+    const today = new Date();
+    for (let d = new Date(a); d < b; d = calAddDays(d, 1)) {
+      const items = list.filter((o) => o.start < calAddDays(d, 1) && o.end > d);
+      if (!items.length) continue;
+      const day = node("div", calSame(d, today) ? "web-cal__aday is-today" : "web-cal__aday");
+      const date = node("div", "web-cal__adate");
+      date.append(node("b", "", String(d.getDate())), node("span", "", calFmt(d, { weekday: "long", month: "long" })));
+      const rows = node("div", "web-cal__alist");
+      for (const occ of items) {
+        const row = node("div", "web-cal__aev");
+        row.dataset.key = occ.key;
+        row.tabIndex = 0;
+        row.setAttribute("role", "button");
+        row.style.setProperty("--c", calColor(occ));
+        row.appendChild(node("span", "web-cal__tm", occ.allDay ? "All day" : `${calHm(occ.start)} – ${calHm(occ.end)}`));
+        const text = node("div");
+        text.append(node("b", "", occ.event.summary || "(no title)"), node("small", "", [occ.event.location, calOwnerName(occ.event.owner)].filter(Boolean).join(" · ")));
+        row.appendChild(text);
+        rows.appendChild(row);
+      }
+      day.append(date, rows);
+      box.appendChild(day);
+    }
+    if (!box.childNodes.length) box.appendChild(node("p", "web-cal__empty", calState.search ? `Nothing matches “${calState.search}” in the next 30 days.` : "Nothing planned in the next 30 days."));
+    pane.appendChild(box);
+  }
+
+  const calHourHeight = () => Math.round(36 * Number(calOpt("zoom", "1")));
+  const calFind = (key) => calState.occ.find((o) => o.key === key);
+
+  // Pointer: drag events to move or resize them, drag empty time to create,
+  // drag month chips to another day; a plain click opens the details.
+  function calPointer(pane) {
+    pane.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      const hour = calHourHeight();
+      const evEl = event.target.closest(".web-cal__col .web-cal__ev");
+      if (evEl) return calDragEvent(event, evEl, hour);
+      const col = event.target.closest(".web-cal__col");
+      if (col) return calDragCreate(event, col, hour);
+      const chip = event.target.closest(".web-cal__mcell .web-cal__chip");
+      if (chip) return calDragChip(event, chip);
+      const cell = event.target.closest(".web-cal__mcell, .web-cal__allcell");
+      if (cell && !event.target.closest("button, .web-cal__chip")) {
+        const day = calFromIso(cell.dataset.day);
+        cell.addEventListener("pointerup", (up) => calQuick(day, calAddDays(day, 1), true, up.clientX, up.clientY), { once: true });
+      }
+    });
+    pane.addEventListener("click", (event) => {
+      const item = event.target.closest(".web-cal__allcell .web-cal__chip, .web-cal__aev");
+      if (!item) return;
+      const occ = calFind(item.dataset.key);
+      if (occ) calPeek(occ, event.clientX, event.clientY);
+    });
+    pane.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const item = event.target.closest("[data-key]");
+      if (!item) return;
+      event.preventDefault();
+      const occ = calFind(item.dataset.key);
+      const rect = item.getBoundingClientRect();
+      if (occ) calPeek(occ, rect.right, rect.top + 10);
+    });
+  }
+
+  function calTrack(target, pointerId, move, up) {
+    try { target.setPointerCapture(pointerId); } catch (_) { /* synthetic pointer */ }
+    const end = (event) => {
+      target.removeEventListener("pointermove", move);
+      target.removeEventListener("pointerup", end);
+      target.removeEventListener("pointercancel", end);
+      up(event);
+    };
+    target.addEventListener("pointermove", move);
+    target.addEventListener("pointerup", end);
+    target.addEventListener("pointercancel", end);
+  }
+
+  function calDragEvent(start, evEl, hour) {
+    const occ = calFind(evEl.dataset.key);
+    if (!occ) return;
+    const resize = start.target.classList.contains("web-cal__resize");
+    const col = evEl.parentElement;
+    const cols = [...col.parentElement.querySelectorAll(".web-cal__col")];
+    const index = cols.indexOf(col);
+    const width = col.getBoundingClientRect().width;
+    const height = evEl.offsetHeight;
+    const label = evEl.querySelector(".web-cal__when");
+    let moved = false;
+    let minutes = 0;
+    let days = 0;
+    calTrack(evEl, start.pointerId, (move) => {
+      const dx = move.clientX - start.clientX;
+      const dy = move.clientY - start.clientY;
+      if (!occ.editable || (!moved && Math.hypot(dx, dy) < 5)) return;
+      moved = true;
+      calClosePop();
+      evEl.classList.add("is-dragging");
+      minutes = Math.round((dy / hour) * 4) * 15;
+      if (resize) {
+        minutes = Math.max(minutes, 15 - (occ.end - occ.start) / 60000);
+        evEl.style.height = `${height + (minutes / 60) * hour}px`;
+        if (label) label.textContent = `${calHm(occ.start)} – ${calHm(calAddMinutes(occ.end, minutes))}`;
+      } else {
+        days = Math.max(-index, Math.min(cols.length - 1 - index, Math.round(dx / width)));
+        evEl.style.transform = `translate(${days * width}px, ${(minutes / 60) * hour}px)`;
+        if (label) label.textContent = `${calHm(calAddMinutes(occ.start, minutes))} – ${calHm(calAddMinutes(occ.end, minutes))}`;
+      }
+    }, async (up) => {
+      if (!moved) {
+        calPeek(occ, up.clientX, up.clientY);
         return;
       }
-      const series = repeat.value(allDay.checked ? null : `${start.value.slice(11, 16)}:00`);
-      // A timed series is stored in this browser's zone (wall-clock times), so
-      // it keeps its local time across daylight saving changes.
-      const zone = !allDay.checked && series.freq !== "none" ? browserZone() : "";
-      const iso = (value) => (allDay.checked || zone ? value : new Date(value).toISOString());
+      const body = resize ? { extend_minutes: minutes } : { shift_minutes: days * 1440 + minutes };
+      await calSave(occ, body, resize ? "Length changed." : occ.event.recurring ? "Series moved." : "Event moved.", resize ? { extend_minutes: -minutes } : { shift_minutes: -(days * 1440 + minutes) });
+    });
+  }
+
+  function calDragCreate(start, col, hour) {
+    calClosePop();
+    const rect = col.getBoundingClientRect();
+    const day = calFromIso(col.dataset.day);
+    const snap = (y) => Math.max(0, Math.min(1440, Math.round(((y - rect.top) / hour) * 2) * 30));
+    const first = Math.min(1410, Math.floor(((start.clientY - rect.top) / hour) * 2) * 30);
+    let from = first;
+    let to = first + 30;
+    const box = node("div", "web-cal__sel");
+    col.appendChild(box);
+    const paint = () => {
+      box.style.top = `${(from / 60) * hour}px`;
+      box.style.height = `${((to - from) / 60) * hour}px`;
+      box.textContent = `${calHm(calAddMinutes(day, from))} – ${calHm(calAddMinutes(day, to))}`;
+    };
+    paint();
+    calTrack(col, start.pointerId, (move) => {
+      const y = snap(move.clientY);
+      if (y > first) { from = first; to = Math.max(first + 30, y); } else { from = Math.min(y, first); to = first + 30; }
+      paint();
+    }, (up) => {
+      calQuick(calAddMinutes(day, from), calAddMinutes(day, to), false, up.clientX, up.clientY, box);
+    });
+  }
+
+  function calDragChip(start, chip) {
+    const occ = calFind(chip.dataset.key);
+    if (!occ) return;
+    let moved = false;
+    let target = null;
+    calTrack(chip, start.pointerId, (move) => {
+      if (!occ.editable || (!moved && Math.hypot(move.clientX - start.clientX, move.clientY - start.clientY) < 5)) return;
+      moved = true;
+      chip.classList.add("is-dragging");
+      const cell = document.elementFromPoint(move.clientX, move.clientY)?.closest(".web-cal__mcell");
+      if (target && target !== cell) target.classList.remove("is-drop");
+      target = cell;
+      if (target) target.classList.add("is-drop");
+    }, async (up) => {
+      if (!moved) {
+        calPeek(occ, up.clientX, up.clientY);
+        return;
+      }
+      const days = target ? Math.round((calFromIso(target.dataset.day) - calDay(occ.start)) / 86400000) : 0;
+      if (!days) {
+        calRender();
+        return;
+      }
+      await calSave(occ, { shift_minutes: days * 1440 }, occ.event.recurring ? "Series moved." : "Event moved.", { shift_minutes: -days * 1440 });
+    });
+  }
+
+  async function calSave(occ, body, message, undo) {
+    try {
+      await api(`/calendar/events/${encodeURIComponent(occ.event.uid)}`, { method: "PUT", body });
+      calToast(message, undo ? async () => {
+        try {
+          await api(`/calendar/events/${encodeURIComponent(occ.event.uid)}`, { method: "PUT", body: undo });
+          calLoad();
+        } catch (error) {
+          toast(error.message, "error");
+        }
+      } : null);
+    } catch (error) {
+      toast(error.message, "error");
+    }
+    calLoad();
+  }
+
+  function calToast(message, undo) {
+    if (!undo) return toast(message);
+    const item = node("div", "mt-toast");
+    item.appendChild(icon("Info"));
+    item.appendChild(node("span", "", message));
+    const button = node("button", "mt-btn mt-btn--link", "Undo");
+    button.type = "button";
+    button.addEventListener("click", () => { item.remove(); undo(); });
+    item.appendChild(button);
+    item.classList.add("web-cal__undo");
+    el("web-toast-host").appendChild(item);
+    setTimeout(() => item.remove(), 6000);
+  }
+
+  // ---- calendar popovers --------------------------------------------------------
+
+  let calPopover = null;
+  let calSelection = null;
+  function calClosePop() {
+    if (calPopover) calPopover.remove();
+    if (calSelection) calSelection.remove();
+    calPopover = null;
+    calSelection = null;
+  }
+  document.addEventListener("pointerdown", (event) => {
+    if (calPopover && !calPopover.contains(event.target) && !event.target.closest(".web-cal__col, .web-cal__mcell, .web-cal__allcell, .web-cal__ev, .web-cal__chip, .web-cal__aev")) calClosePop();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && calPopover) calClosePop();
+  });
+
+  function calPlace(pop, x, y) {
+    const view = el("web-view");
+    const box = view.getBoundingClientRect();
+    view.appendChild(pop);
+    const w = pop.offsetWidth;
+    const h = pop.offsetHeight;
+    let left = x - box.left + 12;
+    if (left + w > box.width - 8) left = x - box.left - w - 12;
+    left = Math.max(8, Math.min(left, box.width - w - 8));
+    const top = Math.max(8, Math.min(y - box.top - 20, box.height - h - 8));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    calPopover = pop;
+  }
+
+  function calWhen(occ) {
+    if (occ.allDay) {
+      const last = calAddDays(occ.end, -1);
+      return calSame(occ.start, last) ? `${calFmt(occ.start, { weekday: "long", day: "numeric", month: "long" })}, all day` : `${calFmt(occ.start, { day: "numeric", month: "short" })} – ${calFmt(last, { day: "numeric", month: "short", year: "numeric" })}, all day`;
+    }
+    return `${calFmt(occ.start, { weekday: "long", day: "numeric", month: "long" })}, ${calHm(occ.start)} – ${calHm(occ.end)}`;
+  }
+
+  const CAL_REPEAT_TEXT = { daily: "Repeats every day", weekly: "Repeats every week", monthly: "Repeats every month", yearly: "Repeats every year", custom: "Repeats (custom rule)" };
+
+  function calPeek(occ, x, y) {
+    calClosePop();
+    const pop = node("div", "web-cal__pop");
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", occ.event.summary || "Event");
+    pop.style.setProperty("--c", calColor(occ));
+    const head = node("div", "web-cal__pophead");
+    head.append(node("i", "web-cal__swatch"), node("h3", "", occ.event.summary || "(no title)"));
+    const close = node("button", "mt-icon-btn");
+    close.type = "button";
+    close.title = "Close";
+    close.setAttribute("aria-label", "Close");
+    close.appendChild(icon("Close"));
+    close.addEventListener("click", calClosePop);
+    head.appendChild(close);
+    pop.appendChild(head);
+    const line = (iconName, text, extra) => {
+      const row = node("div", "web-cal__poprow");
+      row.append(icon(iconName), node("span", "", text));
+      if (extra) row.lastChild.appendChild(node("small", "", extra));
+      pop.appendChild(row);
+    };
+    const repeat = occ.event.repeat && occ.event.repeat.freq && occ.event.repeat.freq !== "none" ? CAL_REPEAT_TEXT[occ.event.repeat.freq] : "";
+    line("Clock", calWhen(occ), repeat);
+    if (occ.event.location) line("Globe", occ.event.location);
+    line("Calendar", calOwnerName(occ.event.owner));
+    if (occ.event.reminder !== null && occ.event.reminder !== undefined) line("Ringer", (REMINDERS.find(([v]) => v === String(occ.event.reminder)) || [0, `${occ.event.reminder} minutes before`])[1]);
+    if (occ.event.description) line("TextDocument", occ.event.description);
+    if (occ.event.scheduled) pop.appendChild(node("p", "web-setting__hint", "This is a meeting: time and details change through its organiser. You can still set your reminder."));
+    else if (!occ.mine) pop.appendChild(node("p", "web-setting__hint", "This calendar is shared with you to read."));
+    const actions = node("div", "web-cal__popacts");
+    if (occ.mine) {
+      const remove = node("button", "mt-btn", "Delete");
+      remove.type = "button";
+      remove.addEventListener("click", async () => {
+        if (!remove.dataset.sure) {
+          remove.dataset.sure = "1";
+          remove.textContent = occ.event.recurring ? "Delete the whole series?" : "Delete this event?";
+          remove.classList.add("mt-btn--danger");
+          return;
+        }
+        try {
+          await api(`/calendar/events/${encodeURIComponent(occ.event.uid)}`, { method: "DELETE" });
+          toast("Event deleted.");
+        } catch (error) {
+          toast(error.message, "error");
+        }
+        calLoad();
+      });
+      const edit = node("button", "mt-btn mt-btn--primary", occ.editable ? "Edit" : "Reminder");
+      edit.type = "button";
+      edit.addEventListener("click", () => { calClosePop(); calEditor(occ); });
+      actions.append(remove, edit);
+    }
+    pop.appendChild(actions);
+    calPlace(pop, x, y);
+    (actions.querySelector(".mt-btn--primary") || close).focus();
+  }
+
+  function calQuick(start, end, allDay, x, y, selection) {
+    calClosePop();
+    calSelection = selection || null;
+    const pop = node("div", "web-cal__pop");
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "New event");
+    const title = node("input", "mt-input web-cal__titlefield");
+    title.placeholder = "Add a title";
+    title.maxLength = 200;
+    title.setAttribute("aria-label", "Title");
+    pop.appendChild(title);
+    const last = calAddDays(end, -1);
+    const text = allDay
+      ? `${calFmt(start, { weekday: "short", day: "numeric", month: "short" })}${last > start ? ` – ${calFmt(last, { weekday: "short", day: "numeric", month: "short" })}` : ""}, all day`
+      : `${calFmt(start, { weekday: "short", day: "numeric", month: "short" })}, ${calHm(start)} – ${calHm(end)}`;
+    const when = node("div", "web-cal__poprow");
+    when.append(icon("Clock"), node("span", "", text));
+    pop.appendChild(when);
+    const location = node("input", "mt-input");
+    location.placeholder = "Add a location";
+    location.setAttribute("aria-label", "Location");
+    const where = node("div", "web-cal__poprow");
+    where.append(icon("Globe"), location);
+    pop.appendChild(where);
+    const actions = node("div", "web-cal__popacts");
+    const more = node("button", "mt-btn", "More options");
+    more.type = "button";
+    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    save.type = "button";
+    actions.append(more, save);
+    pop.appendChild(actions);
+    const draft = () => ({ summary: title.value.trim(), location: location.value.trim(), start, end, allDay });
+    const commit = () => calCreate({ ...draft(), summary: draft().summary || "(no title)", reminder: allDay ? 1440 : 15, repeat: null, description: "" });
+    save.addEventListener("click", commit);
+    title.addEventListener("keydown", (event) => { if (event.key === "Enter") commit(); });
+    location.addEventListener("keydown", (event) => { if (event.key === "Enter") commit(); });
+    more.addEventListener("click", () => { const d = draft(); calClosePop(); calEditor(null, d); });
+    calPlace(pop, x, y);
+    title.focus();
+  }
+
+  function calNewEvent() {
+    const start = new Date();
+    if (calSame(calState.date, start)) start.setMinutes(start.getMinutes() < 30 ? 30 : 60, 0, 0);
+    else { start.setTime(calState.date.getTime()); start.setHours(9, 0, 0, 0); }
+    calEditor(null, { summary: "", location: "", start, end: calAddMinutes(start, 30), allDay: false });
+  }
+
+  // POST body: timed events are stored in the browser's zone (wall-clock times).
+  function calTimes(start, end, allDay) {
+    if (allDay) return { start: calIso(start), end: calIso(end), all_day: true };
+    const zone = browserZone();
+    return zone ? { start: wallTime(start), end: wallTime(end), all_day: false, zone } : { start: start.toISOString(), end: end.toISOString(), all_day: false };
+  }
+
+  async function calCreate(draft) {
+    try {
+      await api("/calendar/events", {
+        method: "POST",
+        body: { summary: draft.summary, location: draft.location, description: draft.description || "", reminder: draft.reminder, repeat: draft.repeat || undefined, ...calTimes(draft.start, draft.end, draft.allDay) },
+      });
+      toast(`Added “${draft.summary}”.`);
+    } catch (error) {
+      toast(error.message, "error");
+    }
+    calLoad();
+  }
+
+  // Full editor: a new event (occ null, draft given) or one of the user's own.
+  function calEditor(occ, draft) {
+    const existing = Boolean(occ);
+    const data = existing
+      ? { summary: occ.event.summary, location: occ.event.location || "", description: occ.event.description || "", start: occ.start, end: occ.end, allDay: occ.allDay, reminder: occ.event.reminder, repeat: occ.event.repeat }
+      : { description: "", reminder: draft.allDay ? 1440 : 15, repeat: null, ...draft };
+    const readOnly = existing && !occ.editable;
+    const backdrop = node("div", "mt-dialog-backdrop");
+    const box = node("form", "mt-dialog web-cal__editor");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    const head = node("div", "mt-dialog__head");
+    head.appendChild(node("h2", "mt-dialog__title", existing ? (readOnly ? "Reminder" : "Edit event") : "New event"));
+    box.appendChild(head);
+    const body = node("div", "mt-dialog__body web-cal__form");
+    const title = node("input", "mt-input web-cal__titlefield");
+    title.value = data.summary === "(no title)" ? "" : data.summary || "";
+    title.placeholder = "Add a title";
+    title.maxLength = 200;
+    title.required = true;
+    title.disabled = readOnly;
+    title.setAttribute("aria-label", "Title");
+    body.appendChild(title);
+    const allDay = node("input");
+    allDay.type = "checkbox";
+    allDay.checked = data.allDay;
+    // The server keeps all-day and timed events apart once created.
+    allDay.disabled = existing;
+    const startDate = node("input", "mt-input");
+    startDate.type = "date";
+    startDate.value = calIso(data.start);
+    const startTime = node("input", "mt-input");
+    startTime.type = "time";
+    startTime.step = 900;
+    startTime.value = wallTime(data.start).slice(11, 16);
+    startTime.setAttribute("aria-label", "Start time");
+    const endShown = data.allDay ? calAddDays(data.end, -1) : data.end;
+    const endDate = node("input", "mt-input");
+    endDate.type = "date";
+    endDate.value = calIso(endShown);
+    const endTime = node("input", "mt-input");
+    endTime.type = "time";
+    endTime.step = 900;
+    endTime.value = wallTime(data.end).slice(11, 16);
+    endTime.setAttribute("aria-label", "End time");
+    for (const field of [startDate, startTime, endDate, endTime]) field.disabled = readOnly;
+    const pair = (a, b) => { const span = node("span", "web-cal__pair"); span.append(a, b); return span; };
+    const location = node("input", "mt-input");
+    location.value = data.location || "";
+    location.placeholder = "Room, address or call link";
+    location.disabled = readOnly;
+    const notes = node("textarea", "mt-textarea");
+    notes.rows = 4;
+    notes.value = data.description || "";
+    notes.placeholder = "Agenda, links, details";
+    notes.disabled = readOnly;
+    const reminder = reminderSelect(data.reminder);
+    const repeat = repeatControls(existing ? data.repeat : null);
+    body.append(labelled("All day ", allDay), labelled("Starts ", pair(startDate, startTime)), labelled("Ends ", pair(endDate, endTime)));
+    if (!readOnly && !(existing && occ.event.scheduled)) body.append(...repeat.rows);
+    body.append(labelled("Reminder ", reminder), labelled("Location ", location), labelled("Notes ", notes));
+    if (existing && occ.event.recurring && !readOnly) body.appendChild(node("p", "web-setting__hint", "Changes apply to every event in the series."));
+    const problem = node("p", "web-cal__problem");
+    problem.setAttribute("role", "alert");
+    body.appendChild(problem);
+    box.appendChild(body);
+    const sync = () => { startTime.hidden = allDay.checked; endTime.hidden = allDay.checked; };
+    allDay.addEventListener("change", sync);
+    sync();
+    const foot = node("div", "mt-dialog__foot");
+    const cancel = node("button", "mt-btn", "Cancel");
+    cancel.type = "button";
+    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    save.type = "submit";
+    foot.append(cancel, save);
+    box.appendChild(foot);
+    backdrop.appendChild(box);
+    const closeEditor = () => backdrop.remove();
+    cancel.addEventListener("click", closeEditor);
+    backdrop.addEventListener("click", (event) => { if (event.target === backdrop) closeEditor(); });
+    backdrop.addEventListener("keydown", (event) => { if (event.key === "Escape") closeEditor(); });
+    box.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const isAllDay = allDay.checked;
+      const start = isAllDay ? calFromIso(startDate.value) : new Date(`${startDate.value}T${startTime.value || "09:00"}`);
+      const end = isAllDay ? calAddDays(calFromIso(endDate.value || startDate.value), 1) : new Date(`${endDate.value || startDate.value}T${endTime.value || "09:30"}`);
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) { problem.textContent = "Enter a start and an end."; return; }
+      if (end <= start) { problem.textContent = "The end must be after the start. Change the end date or time."; return; }
+      if (!readOnly && !title.value.trim()) { problem.textContent = "Give the event a title."; title.focus(); return; }
+      save.disabled = true;
       try {
-        await api("/calendar/events", {
-          method: "POST",
-          body: {
-            summary: title.value.trim(),
-            start: iso(start.value),
-            end: end.value ? iso(end.value) : null,
-            all_day: allDay.checked,
-            location: location.value.trim(),
-            reminder: reminderValue(reminder),
-            repeat: series,
-            zone: zone || undefined,
-          },
-        });
-        toast("Event added.");
-        openCalendar();
+        if (!existing) {
+          const series = repeat.value(isAllDay ? null : `${wallTime(start).slice(11)}`);
+          await api("/calendar/events", {
+            method: "POST",
+            body: { summary: title.value.trim(), location: location.value.trim(), description: notes.value, reminder: reminderValue(reminder), repeat: series && series.freq !== "none" ? series : undefined, ...calTimes(start, end, isAllDay) },
+          });
+          toast(`Added “${title.value.trim()}”.`);
+        } else {
+          const change = { reminder: reminderValue(reminder) };
+          if (!readOnly) {
+            Object.assign(change, { summary: title.value.trim(), location: location.value.trim(), description: notes.value });
+            const shift = isAllDay ? Math.round((calDay(start) - calDay(occ.start)) / 86400000) * 1440 : calWallDelta(occ.start, start);
+            const extend = isAllDay ? Math.round((end - start - (occ.end - occ.start)) / 86400000) * 1440 : Math.round((end - start - (occ.end - occ.start)) / 60000);
+            if (shift) change.shift_minutes = shift;
+            if (extend) change.extend_minutes = extend;
+            const series = repeat.changed && !occ.event.scheduled ? repeat.value(isAllDay ? null : `${wallTime(start).slice(11)}`) : null;
+            if (series) {
+              change.repeat = series;
+              // A one-off stored in UTC moves to this browser's zone when it starts repeating.
+              if (!isAllDay && occ.event.start.endsWith("Z") && browserZone()) Object.assign(change, { zone: browserZone(), start: wallTime(start), end: wallTime(end) });
+            }
+          }
+          await api(`/calendar/events/${encodeURIComponent(occ.event.uid)}`, { method: "PUT", body: change });
+          toast("Saved.");
+        }
+        closeEditor();
+        calLoad();
       } catch (error) {
-        toast(error.message, "error");
+        problem.textContent = error.message;
+        save.disabled = false;
       }
     });
-    form.appendChild(add);
-    view.appendChild(form);
+    document.body.appendChild(backdrop);
+    (readOnly ? reminder : title).focus();
+  }
 
-    // Sharing
-    const sharing = node("section", "web-settings__section");
-    sharing.appendChild(node("h3", "", "Share my calendar"));
-    sharing.appendChild(node("p", "web-setting__hint", "People you share with see your calendar in their web mail and calendar apps. One address per line; add \" edit\" to let them change events."));
-    const list = node("textarea", "mt-textarea");
-    list.rows = 4;
+  async function calShare() {
+    const backdrop = node("div", "mt-dialog-backdrop");
+    const box = node("div", "mt-dialog");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    const head = node("div", "mt-dialog__head");
+    head.appendChild(node("h2", "mt-dialog__title", "Share my calendar"));
+    box.appendChild(head);
+    const body = node("div", "mt-dialog__body web-cal__form");
+    body.appendChild(node("p", "web-setting__hint", "People you share with see your calendar in their webmail and calendar apps."));
+    let shares = [];
     try {
-      const data = await api("/calendar/shares");
-      list.value = data.shares.map((s) => `${s.address}${s.write ? " edit" : ""}`).join("\n");
-    } catch (_) {
-      // Shown empty; saving reports the problem.
+      shares = (await api("/calendar/shares")).shares || [];
+    } catch (error) {
+      toast(error.message, "error");
     }
-    sharing.appendChild(list);
-    const saveShares = node("button", "mt-btn", "Save sharing");
-    saveShares.type = "button";
-    saveShares.addEventListener("click", async () => {
-      const shares = list.value
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => {
-          const [address, mode] = line.split(/\s+/);
-          return { address, write: mode === "edit" };
-        });
+    const who = node("input", "mt-input");
+    who.type = "email";
+    who.placeholder = "name@example.org";
+    who.setAttribute("aria-label", "Share with");
+    const mode = node("select", "mt-input");
+    mode.setAttribute("aria-label", "Permission");
+    addOptions(mode, [["read", "Can view"], ["write", "Can edit"]]);
+    const add = node("button", "mt-btn mt-btn--primary", "Add");
+    add.type = "button";
+    const row = node("span", "web-cal__pair");
+    row.append(who, mode, add);
+    body.appendChild(row);
+    const list = node("div", "web-cal__shares");
+    body.appendChild(list);
+    const store = async () => {
       try {
         await api("/calendar/shares", { method: "PUT", body: { shares } });
         toast("Sharing saved.");
       } catch (error) {
         toast(error.message, "error");
       }
+    };
+    const draw = () => {
+      list.textContent = "";
+      if (!shares.length) list.appendChild(node("p", "web-setting__hint", "Not shared with anyone."));
+      shares.forEach((share, index) => {
+        const item = node("div", "web-cal__share");
+        item.append(node("span", "", share.address), node("small", "", share.write ? "Can edit" : "Can view"));
+        const remove = node("button", "mt-icon-btn");
+        remove.type = "button";
+        remove.title = `Stop sharing with ${share.address}`;
+        remove.setAttribute("aria-label", remove.title);
+        remove.appendChild(icon("Close"));
+        remove.addEventListener("click", async () => { shares.splice(index, 1); draw(); await store(); });
+        item.appendChild(remove);
+        list.appendChild(item);
+      });
+    };
+    add.addEventListener("click", async () => {
+      const address = who.value.trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) { who.focus(); return; }
+      shares = shares.filter((s) => s.address.toLowerCase() !== address.toLowerCase()).concat([{ address, write: mode.value === "write" }]);
+      who.value = "";
+      draw();
+      await store();
     });
-    sharing.appendChild(saveShares);
-    sharing.appendChild(
-      node("p", "web-setting__hint", `Calendar apps: CalDAV / CardDAV at ${window.location.origin}/dav/ with your mailbox address and password.`)
-    );
-    view.appendChild(sharing);
+    draw();
+    box.appendChild(body);
+    const foot = node("div", "mt-dialog__foot");
+    const done = node("button", "mt-btn", "Done");
+    done.type = "button";
+    done.addEventListener("click", () => backdrop.remove());
+    foot.appendChild(done);
+    box.appendChild(foot);
+    backdrop.appendChild(box);
+    backdrop.addEventListener("click", (event) => { if (event.target === backdrop) backdrop.remove(); });
+    backdrop.addEventListener("keydown", (event) => { if (event.key === "Escape") backdrop.remove(); });
+    document.body.appendChild(backdrop);
+    who.focus();
   }
+
+  function calSettingsMenu(anchor) {
+    calClosePop();
+    const pop = node("div", "web-cal__pop web-cal__menu");
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "Calendar settings");
+    pop.appendChild(node("h3", "", "Calendar settings"));
+    const select = (label, key, fallback, options) => {
+      const control = node("select", "mt-input");
+      addOptions(control, options);
+      control.value = calOpt(key, fallback);
+      control.addEventListener("change", () => { localSetting(`rmail.cal.${key}`, control.value); calState.scroll = undefined; calLoad(); });
+      pop.appendChild(labelled(label, control));
+    };
+    const toggle = (label, key) => {
+      const control = node("input");
+      control.type = "checkbox";
+      control.checked = calOpt(key, "1") === "1";
+      control.addEventListener("change", () => { localSetting(`rmail.cal.${key}`, control.checked ? "1" : "0"); calLoad(); });
+      pop.appendChild(labelled(label, control));
+    };
+    select("Week starts on ", "weekstart", "1", [["1", "Monday"], ["0", "Sunday"]]);
+    select("Working hours ", "work", "8-17", [["7-16", "7:00 – 16:00"], ["8-17", "8:00 – 17:00"], ["9-18", "9:00 – 18:00"]]);
+    select("Time scale ", "zoom", "1", [["0.8", "Compact"], ["1", "Normal"], ["1.4", "Large"]]);
+    toggle("Week numbers ", "weeknums");
+    toggle("Shade non-working hours ", "shade");
+    pop.appendChild(node("p", "web-setting__hint", "Keys: N new event, T today, ← → previous/next, 1 day, 2 work week, 3 week, 4 month, 5 agenda."));
+    const rect = anchor.getBoundingClientRect();
+    calPlace(pop, rect.left - 300, rect.bottom);
+  }
+
+  document.addEventListener("keydown", (event) => {
+    const view = el("web-view");
+    if (!view || !view.classList.contains("web-cal") || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target.closest("input, textarea, select") || document.querySelector(".mt-dialog-backdrop")) return;
+    const keys = {
+      n: calNewEvent,
+      t: () => { calState.date = calDay(new Date()); calState.mini = calState.date; calLoad(); },
+      ArrowLeft: () => calGo(-1),
+      ArrowRight: () => calGo(1),
+      1: () => calSetView("day"),
+      2: () => calSetView("workweek"),
+      3: () => calSetView("week"),
+      4: () => calSetView("month"),
+      5: () => calSetView("agenda"),
+    };
+    if (keys[event.key]) {
+      event.preventDefault();
+      keys[event.key]();
+    }
+  });
+  window.setInterval(() => {
+    const now = document.querySelector(".web-cal__now");
+    if (now) now.style.top = `${(calMinutes(new Date()) / 60) * calHourHeight()}px`;
+  }, 60000);
+  window.addEventListener("resize", () => {
+    if (calState.view === "month" && document.querySelector(".web-cal__month")) calRender();
+  });
 
   async function loadContacts() {
     const data = await api("/contacts");
@@ -1914,84 +3117,596 @@ ${state.signature}${draft.text}` : draft.text;
     return contactsCache;
   }
 
+  // ---- To Do (design #7: lists on the left, a board of due-date columns) ----------
+
+  const TD_COLORS = ["#0b6bcb", "#0f8a7e", "#c2410c", "#a21caf", "#4d7c0f", "#b45309", "#0e7490"];
+  const TD_SMART = [["myday", "My Day", "Clock"], ["important", "Important", "FavoriteStar"], ["planned", "Planned", "Calendar"], ["all", "All", "CheckList"], ["completed", "Completed", "CheckMark"]];
+  const TD_BUCKETS = [["over", "Overdue"], ["today", "Today"], ["tomorrow", "Tomorrow"], ["week", "This week"], ["later", "Later"], ["none", "No date"]];
+  const TD_BUCKET_DAYS = { today: 0, tomorrow: 1, week: 4, later: 14, none: null };
+  const TD_REPEAT = [["none", "Doesn't repeat"], ["daily", "Daily"], ["weekdays", "Weekdays"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["yearly", "Yearly"]];
+  const tdState = { list: localSetting("rmail.todo.list") || "myday", q: "", sort: "custom", showDone: false, selected: null, tasks: [], addDue: "", addImportant: false };
+  const tdDay = (offset = 0) => { const d = new Date(); d.setDate(d.getDate() + offset); return wallTime(d).slice(0, 10); };
+  const tdDays = (day) => Math.round((new Date(`${day}T00:00:00`) - new Date(`${tdDay()}T00:00:00`)) / 86400000);
+  const tdDueText = (day) => {
+    const n = tdDays(day);
+    if (n === 0) return "Today";
+    if (n === 1) return "Tomorrow";
+    if (n === -1) return "Yesterday";
+    const d = new Date(`${day}T00:00:00`);
+    return d.toLocaleDateString([], { weekday: n > 1 && n < 7 ? "short" : undefined, day: "numeric", month: "short", year: d.getFullYear() !== new Date().getFullYear() ? "numeric" : undefined });
+  };
+  const tdExtraLists = () => { try { return JSON.parse(localSetting("rmail.todo.lists") || "[]"); } catch (_) { return []; } };
+  const tdLists = () => [...new Set([...tdState.tasks.map((t) => t.list).filter(Boolean), ...tdExtraLists()])].sort((a, b) => a.localeCompare(b));
+  const tdColor = (list) => { if (!list) return TD_COLORS[0]; let h = 0; for (const ch of list) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return TD_COLORS[1 + (h % (TD_COLORS.length - 1))]; };
+  const tdListName = (list) => list || "Tasks";
+  const tdMyDay = (t) => t.my_day === tdDay() || t.due === tdDay();
+  const tdFind = (uid) => tdState.tasks.find((t) => t.uid === uid);
+  // Reminders travel as UTC ("…Z") so the server can mail them on time; shown in local time.
+  const tdRemHm = (t) => (t.reminder ? wallTime(new Date(t.reminder)).slice(11, 16) : "");
+  const tdRemAt = (day, hm) => `${new Date(`${day}T${hm}`).toISOString().slice(0, 16)}Z`;
+
+  function tdIn(t, list) {
+    if (list === "myday") return tdMyDay(t);
+    if (list === "important") return t.important;
+    if (list === "planned") return Boolean(t.due);
+    if (list === "all") return true;
+    if (list === "completed") return t.completed;
+    if (list === "tasks") return !t.list;
+    return t.list === list;
+  }
+  const tdCount = (list) => tdState.tasks.filter((t) => tdIn(t, list) && (list === "completed" || !t.completed)).length;
+  function tdShown() {
+    const q = tdState.q.trim().toLowerCase();
+    const sorts = {
+      custom: (a, b) => (a.order ?? Infinity) - (b.order ?? Infinity) || (a.due || "~").localeCompare(b.due || "~"),
+      due: (a, b) => (a.due || "~").localeCompare(b.due || "~"),
+      important: (a, b) => b.important - a.important,
+      alpha: (a, b) => a.summary.localeCompare(b.summary),
+      created: (a, b) => (b.created || "").localeCompare(a.created || ""),
+    };
+    return tdState.tasks
+      .filter((t) => (q ? `${t.summary} ${t.notes} ${t.steps.map((s) => s.text).join(" ")}`.toLowerCase().includes(q) : tdIn(t, tdState.list)))
+      .sort(sorts[tdState.sort]);
+  }
+  function tdBucket(t) {
+    if (!t.due) return "none";
+    const n = tdDays(t.due);
+    return n < 0 ? "over" : n === 0 ? "today" : n === 1 ? "tomorrow" : n <= 7 ? "week" : "later";
+  }
+
   async function openTasks() {
     const view = showView("tasks");
-    view.appendChild(node("h1", "web-view__title", "To Do"));
-    const back = node("button", "mt-btn", "Back to mail");
-    back.type = "button";
-    back.addEventListener("click", () => showView("mail"));
-    view.appendChild(back);
-    const form = node("section", "web-settings__section");
-    const summary = node("input", "mt-input");
-    summary.placeholder = "Add a task";
-    summary.setAttribute("aria-label", "New task");
-    const due = node("input", "mt-input");
-    due.type = "date";
-    due.setAttribute("aria-label", "Due date");
-    const add = node("button", "mt-btn mt-btn--primary", "Add");
-    add.type = "button";
-    const create = async () => {
-      if (!summary.value.trim()) return;
-      try {
-        await api("/tasks", { method: "POST", body: { summary: summary.value.trim(), due: due.value || null } });
-        openTasks();
-      } catch (error) {
-        toast(error.message, "error");
-      }
-    };
-    add.addEventListener("click", create);
-    summary.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") create();
-    });
-    form.append(summary, due, add);
-    view.appendChild(form);
-    const list = node("section", "web-settings__section");
+    view.classList.add("web-td");
+    const side = node("nav", "web-td__side");
+    side.setAttribute("aria-label", "Lists");
+    const center = node("section", "web-td__center");
+    center.setAttribute("aria-label", "Tasks");
+    center.append(node("div", "web-td__head"), tdAddForm(), node("div", "web-td__scroll"));
+    const detail = node("aside", "web-td__detail");
+    detail.setAttribute("aria-label", "Task details");
+    detail.hidden = true;
+    view.append(side, center, detail);
+    await tdReload();
+    view.querySelector(".web-td__add input").focus();
+  }
+
+  async function tdReload() {
     try {
       const data = await api("/tasks");
-      const tasks = data.tasks || [];
-      if (!tasks.length) list.appendChild(node("p", "web-setting__hint", "Nothing to do. Tasks also sync to calendar apps (CalDAV list \"tasks\")."));
-      for (const task of tasks) {
-        const row = node("div", task.completed ? "web-event web-task--done" : "web-event");
-        const done = node("input");
-        done.type = "checkbox";
-        done.checked = task.completed;
-        done.setAttribute("aria-label", task.completed ? "Mark as not done" : "Mark as done");
-        done.addEventListener("change", async () => {
-          try {
-            await api(`/tasks/${encodeURIComponent(task.uid)}`, { method: "PUT", body: { completed: done.checked } });
-            openTasks();
-          } catch (error) {
-            toast(error.message, "error");
-          }
-        });
-        row.append(done, node("strong", "", ` ${task.summary}`));
-        if (task.due) row.appendChild(node("span", "web-event__when", ` due ${task.due.slice(0, 10)}`));
-        const remove = node("button", "mt-icon-btn");
-        remove.type = "button";
-        remove.title = "Delete task";
-        remove.setAttribute("aria-label", "Delete task");
-        remove.appendChild(icon("Delete"));
-        remove.addEventListener("click", async () => {
-          try {
-            await api(`/tasks/${encodeURIComponent(task.uid)}`, { method: "DELETE" });
-            openTasks();
-          } catch (error) {
-            toast(error.message, "error");
-          }
-        });
-        row.appendChild(remove);
-        list.appendChild(row);
-      }
+      tdState.tasks = (data.tasks || []).map((t) => ({ steps: [], notes: "", list: "", my_day: "", repeat: "none", ...t }));
+      noteTaskReminders(tdState.tasks);
     } catch (error) {
       toast(error.message, "error");
     }
-    view.appendChild(list);
-    summary.focus();
+    if (tdState.selected && !tdFind(tdState.selected)) tdState.selected = null;
+    tdRender();
   }
 
-  function groupsFrom(text) {
-    return text.split(",").map((g) => g.trim()).filter(Boolean);
+  function tdButton(label, className, onClick, iconName, title) {
+    const b = node("button", className, label);
+    b.type = "button";
+    if (iconName) b.prepend(icon(iconName));
+    if (title) { b.title = title; b.setAttribute("aria-label", title); }
+    if (onClick) b.addEventListener("click", onClick);
+    return b;
   }
+
+  function tdAddForm() {
+    const form = node("form", "web-td__add");
+    form.autocomplete = "off";
+    const title = node("input");
+    title.type = "text";
+    title.maxLength = 250;
+    title.placeholder = "Add a task";
+    title.setAttribute("aria-label", "Add a task");
+    const star = tdButton("", "web-td__chip", () => { tdState.addImportant = !tdState.addImportant; star.classList.toggle("is-on", tdState.addImportant); }, "FavoriteStar", "Mark as important");
+    const due = node("input");
+    due.type = "date";
+    due.setAttribute("aria-label", "Due date");
+    due.addEventListener("change", () => { tdState.addDue = due.value; });
+    const add = node("button", "mt-btn mt-btn--primary", "Add");
+    add.type = "submit";
+    form.append(icon("Add"), title, star, due, add);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const summary = title.value.trim();
+      if (!summary) return;
+      const list = tdState.list;
+      const custom = !TD_SMART.some(([id]) => id === list) && list !== "tasks";
+      const orders = tdState.tasks.map((t) => t.order).filter((o) => typeof o === "number");
+      const body = {
+        summary,
+        due: tdState.addDue || (list === "planned" || list === "myday" ? null : null),
+        list: custom ? list : "",
+        important: tdState.addImportant || list === "important",
+        my_day: list === "myday" ? tdDay() : "",
+        order: (orders.length ? Math.min(...orders) : 0) - 1,
+      };
+      try {
+        await api("/tasks", { method: "POST", body });
+        title.value = "";
+        due.value = "";
+        tdState.addDue = "";
+        tdState.addImportant = false;
+        star.classList.remove("is-on");
+        await tdReload();
+        title.focus();
+      } catch (error) {
+        toast(error.message, "error");
+      }
+    });
+    return form;
+  }
+
+  async function tdChange(t, change, message, undo) {
+    try {
+      await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: change });
+      if (message) tdToast(message, undo);
+    } catch (error) {
+      toast(error.message, "error");
+    }
+    await tdReload();
+  }
+
+  function tdToast(message, undo) {
+    if (!undo) return toast(message);
+    const item = node("div", "mt-toast web-cal__undo");
+    item.append(icon("Info"), node("span", "", message));
+    const button = node("button", "mt-btn mt-btn--link", "Undo");
+    button.type = "button";
+    button.addEventListener("click", async () => { item.remove(); await undo(); tdReload(); });
+    item.appendChild(button);
+    el("web-toast-host").appendChild(item);
+    setTimeout(() => item.remove(), 6000);
+  }
+
+  function tdNextDue(due, repeat) {
+    const d = new Date(`${due || tdDay()}T00:00:00`);
+    if (repeat === "daily") d.setDate(d.getDate() + 1);
+    else if (repeat === "weekdays") { do d.setDate(d.getDate() + 1); while (d.getDay() === 0 || d.getDay() === 6); }
+    else if (repeat === "weekly") d.setDate(d.getDate() + 7);
+    else if (repeat === "monthly") d.setMonth(d.getMonth() + 1);
+    else d.setFullYear(d.getFullYear() + 1);
+    return wallTime(d).slice(0, 10);
+  }
+
+  // Done / open; a repeating task plans its next one when done.
+  async function tdToggle(t) {
+    if (!t.completed && t.repeat !== "none" && t.repeat !== "custom") {
+      const due = tdNextDue(t.due, t.repeat);
+      const reminder = t.reminder ? tdRemAt(due, tdRemHm(t)) : "";
+      try {
+        const created = await api("/tasks", {
+          method: "POST",
+          body: { summary: t.summary, notes: t.notes, due, list: t.list, important: t.important, steps: t.steps.map((s) => ({ text: s.text, done: false })), reminder, repeat: t.repeat, order: t.order ?? undefined },
+        });
+        await tdChange(t, { completed: true, repeat: "none" }, `Completed. Next one planned for ${tdDueText(due)}.`, async () => {
+          await api(`/tasks/${encodeURIComponent(created.uid)}`, { method: "DELETE" });
+          await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat: t.repeat } });
+        });
+      } catch (error) {
+        toast(error.message, "error");
+      }
+      return;
+    }
+    const done = !t.completed;
+    await tdChange(t, { completed: done }, done ? "Task completed." : "Task marked as not done.", () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: !done } }));
+  }
+
+  async function tdDelete(t) {
+    try {
+      await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "DELETE" });
+      if (tdState.selected === t.uid) tdState.selected = null;
+      tdToast(`Deleted “${t.summary}”.`, () => api("/tasks", {
+        method: "POST",
+        body: { summary: t.summary, notes: t.notes, due: t.due, list: t.list, important: t.important, my_day: t.my_day, steps: t.steps, reminder: t.reminder ? `${new Date(t.reminder).toISOString().slice(0, 16)}Z` : "", repeat: t.repeat === "custom" ? "none" : t.repeat, order: t.order ?? undefined },
+      }));
+    } catch (error) {
+      toast(error.message, "error");
+    }
+    await tdReload();
+  }
+
+  function tdRender() {
+    const view = el("web-view");
+    if (!view || !view.classList.contains("web-td")) return;
+    tdRenderSide(view.querySelector(".web-td__side"));
+    tdRenderHead(view.querySelector(".web-td__head"));
+    view.querySelector(".web-td__add").hidden = tdState.list === "completed" && !tdState.q;
+    const box = view.querySelector(".web-td__scroll");
+    const keep = [box.scrollTop, box.scrollLeft];
+    box.textContent = "";
+    const shown = tdShown();
+    const open = tdState.list === "completed" && !tdState.q ? shown : shown.filter((t) => !t.completed);
+    const done = tdState.list === "completed" && !tdState.q ? [] : shown.filter((t) => t.completed);
+    if (!shown.length) {
+      const empty = node("div", "web-td__empty");
+      empty.append(icon(tdState.list === "myday" ? "Clock" : "CheckList"), node("strong", "", tdState.q ? `Nothing matches “${tdState.q}”.` : tdState.list === "myday" ? "Focus on your day" : "No tasks here"));
+      empty.appendChild(node("p", "", tdState.q ? "Try another word." : tdState.list === "myday" ? "Add tasks for today above. Tasks due today show here too." : "Add a task above."));
+      box.appendChild(empty);
+    } else if (tdState.list === "completed" && !tdState.q) {
+      const list = node("div", "web-td__plain");
+      for (const t of open) list.appendChild(tdCard(t));
+      box.appendChild(list);
+    } else {
+      const board = node("div", "web-td__board");
+      for (const [key, name] of TD_BUCKETS) {
+        const items = open.filter((t) => tdBucket(t) === key);
+        if (key === "over" && !items.length) continue;
+        const col = node("section", key === "over" ? "web-td__col is-over" : "web-td__col");
+        col.dataset.bucket = key;
+        col.setAttribute("aria-label", name);
+        const h = node("h3", "", name);
+        h.appendChild(node("small", "", String(items.length)));
+        col.appendChild(h);
+        for (const t of items) col.appendChild(tdCard(t));
+        board.appendChild(col);
+      }
+      box.appendChild(board);
+    }
+    if (done.length) {
+      const toggle = tdButton(`Completed ${done.length}`, "web-td__donetoggle", () => { tdState.showDone = !tdState.showDone; tdRender(); }, tdState.showDone ? "ChevronDown" : "ChevronRight");
+      toggle.setAttribute("aria-expanded", String(tdState.showDone));
+      box.appendChild(toggle);
+      if (tdState.showDone) {
+        const list = node("div", "web-td__plain");
+        for (const t of done) list.appendChild(tdCard(t));
+        box.appendChild(list);
+      }
+    }
+    [box.scrollTop, box.scrollLeft] = keep;
+    tdRenderDetail(view.querySelector(".web-td__detail"));
+  }
+
+  function tdRenderSide(side) {
+    side.textContent = "";
+    const item = (id, name, iconName, color) => {
+      const b = tdButton("", "web-td__list", () => { tdState.list = id; tdState.q = ""; tdState.selected = null; localSetting("rmail.todo.list", id); const s = el("web-td-search"); if (s) s.value = ""; tdRender(); }, iconName);
+      if (color) { const dot = node("i", "web-td__dot"); dot.style.setProperty("--c", color); b.prepend(dot); }
+      b.append(node("span", "", name), node("small", "", String(tdCount(id) || "")));
+      b.title = name;
+      b.dataset.list = id;
+      b.setAttribute("aria-pressed", String(tdState.list === id && !tdState.q));
+      side.appendChild(b);
+    };
+    for (const [id, name, ic] of TD_SMART) item(id, name, ic);
+    side.appendChild(node("h4", "", "My lists"));
+    item("tasks", "Tasks", null, tdColor(""));
+    for (const list of tdLists()) item(list, list, null, tdColor(list));
+    side.appendChild(tdButton("New list", "web-td__list web-td__newlist", tdNewList, "Add"));
+  }
+
+  function tdRenderHead(head) {
+    head.textContent = "";
+    const smart = TD_SMART.find(([id]) => id === tdState.list);
+    const name = tdState.q ? `Search: “${tdState.q}”` : smart ? smart[1] : tdListName(tdState.list === "tasks" ? "" : tdState.list);
+    const h = node("h1", "web-td__title", name);
+    if (smart && !tdState.q) h.prepend(icon(smart[2]));
+    const sub = tdState.list === "myday" && !tdState.q
+      ? new Date().toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })
+      : `${tdCount(tdState.list)} open task${tdCount(tdState.list) === 1 ? "" : "s"}`;
+    const search = node("input", "mt-input web-td__search");
+    search.type = "search";
+    search.id = "web-td-search";
+    search.placeholder = "Search tasks";
+    search.setAttribute("aria-label", "Search tasks");
+    search.value = tdState.q;
+    search.addEventListener("input", () => { tdState.q = search.value; tdRender(); el("web-td-search")?.focus(); });
+    const sort = node("select", "mt-input web-td__sort");
+    sort.setAttribute("aria-label", "Sort");
+    addOptions(sort, [["custom", "My order"], ["due", "Due date"], ["important", "Importance"], ["alpha", "Alphabetical"], ["created", "Newest first"]]);
+    sort.value = tdState.sort;
+    sort.addEventListener("change", () => { tdState.sort = sort.value; tdRender(); });
+    const titleBox = node("div", "web-td__titlebox");
+    titleBox.append(h, node("p", "web-td__sub", sub));
+    // Narrow screens hide the side panel; the lists come from this menu.
+    const lists = node("select", "mt-input web-td__listsel");
+    lists.setAttribute("aria-label", "List");
+    addOptions(lists, [...TD_SMART.map(([id, n]) => [id, n]), ["tasks", "Tasks"], ...tdLists().map((l) => [l, l])]);
+    lists.value = tdState.list;
+    lists.addEventListener("change", () => { tdState.list = lists.value; tdState.selected = null; localSetting("rmail.todo.list", lists.value); tdRender(); });
+    head.append(titleBox, node("span", "web-td__spacer"), lists, search, sort);
+    const custom = tdLists().includes(tdState.list);
+    if (custom && !tdState.q) head.appendChild(tdButton("List", "mt-btn", () => tdEditList(tdState.list), "Edit", null));
+    head.appendChild(tdButton("", "mt-icon-btn", () => showView("mail"), "Mail", "Back to mail"));
+    // Focus stays in the search box while typing.
+    if (document.activeElement?.id === "web-td-search") search.focus();
+  }
+
+  function tdCard(t) {
+    const card = node("div", t.completed ? "web-td__card is-done" : "web-td__card");
+    card.dataset.uid = t.uid;
+    card.tabIndex = 0;
+    card.draggable = !t.completed;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-selected", String(tdState.selected === t.uid));
+    const check = tdButton("", "web-td__check", (event) => { event.stopPropagation(); tdToggle(t); }, "CheckMark", t.completed ? `Mark as not done: ${t.summary}` : `Mark as done: ${t.summary}`);
+    const body = node("span", "web-td__body");
+    body.appendChild(node("span", "web-td__name", t.summary));
+    const meta = node("span", "web-td__meta");
+    const bit = (iconName, text, cls) => { const s = node("span", cls || ""); if (iconName) s.appendChild(icon(iconName)); s.appendChild(document.createTextNode(text)); meta.appendChild(s); };
+    if (tdState.list !== (t.list || "tasks")) { const s = node("span", "web-td__listname", tdListName(t.list)); s.style.setProperty("--c", tdColor(t.list)); meta.appendChild(s); }
+    if (t.my_day === tdDay() && tdState.list !== "myday") bit("Clock", "My Day");
+    if (t.steps.length) bit("CheckList", `${t.steps.filter((s) => s.done).length} of ${t.steps.length}`);
+    if (t.due) bit("Calendar", tdDueText(t.due), !t.completed && tdDays(t.due) < 0 ? "is-over" : tdDays(t.due) === 0 ? "is-today" : "");
+    if (t.reminder) bit("Ringer", new Date(t.reminder).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+    if (t.repeat !== "none") bit("Sync", t.repeat);
+    if (t.notes) bit("TextDocument", "Note");
+    if (meta.childNodes.length) body.appendChild(meta);
+    const star = tdButton("", t.important ? "web-td__star is-on" : "web-td__star", (event) => { event.stopPropagation(); tdChange(t, { important: !t.important }, t.important ? "Importance removed." : "Marked as important."); }, t.important ? "FavoriteStarFill" : "FavoriteStar", t.important ? "Remove importance" : "Mark as important");
+    card.append(check, body, star);
+    card.addEventListener("click", () => { tdState.selected = tdState.selected === t.uid ? null : t.uid; tdRender(); });
+    card.addEventListener("keydown", (event) => { if (event.key === "Enter") { tdState.selected = t.uid; tdRender(); } });
+    return card;
+  }
+
+  function tdRenderDetail(panel) {
+    const t = tdFind(tdState.selected);
+    panel.hidden = !t;
+    panel.textContent = "";
+    if (!t) return;
+    const scroll = node("div", "web-td__dscroll");
+    // Title, done, important, steps
+    const top = node("div", "web-td__dbox");
+    const titleRow = node("div", t.completed ? "web-td__dtitle is-done" : "web-td__dtitle");
+    const title = node("textarea");
+    title.rows = 1;
+    title.maxLength = 250;
+    title.value = t.summary;
+    title.setAttribute("aria-label", "Task title");
+    title.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); title.blur(); } });
+    title.addEventListener("change", () => { const v = title.value.trim(); if (v && v !== t.summary) tdChange(t, { summary: v }); else title.value = t.summary; });
+    titleRow.append(
+      tdButton("", "web-td__check", () => tdToggle(t), "CheckMark", t.completed ? "Mark as not done" : "Mark as done"),
+      title,
+      tdButton("", t.important ? "web-td__star is-on" : "web-td__star", () => tdChange(t, { important: !t.important }), t.important ? "FavoriteStarFill" : "FavoriteStar", "Important"),
+    );
+    top.appendChild(titleRow);
+    t.steps.forEach((step, index) => {
+      const row = node("div", step.done ? "web-td__step is-done" : "web-td__step");
+      const steps = () => t.steps.map((s) => ({ text: s.text, done: s.done }));
+      row.append(
+        tdButton("", "web-td__check web-td__check--sm", () => { const s = steps(); s[index].done = !s[index].done; tdChange(t, { steps: s }); }, "CheckMark", step.done ? "Mark step as not done" : "Mark step as done"),
+        node("span", "", step.text),
+        tdButton("", "mt-icon-btn web-td__stepx", () => { const s = steps(); s.splice(index, 1); tdChange(t, { steps: s }); }, "Close", "Remove step"),
+      );
+      top.appendChild(row);
+    });
+    const addStep = node("label", "web-td__addstep");
+    const stepInput = node("input");
+    stepInput.maxLength = 300;
+    stepInput.placeholder = t.steps.length ? "Next step" : "Add step";
+    stepInput.setAttribute("aria-label", "Add a step");
+    stepInput.addEventListener("keydown", async (event) => {
+      if (event.key !== "Enter" || !stepInput.value.trim()) return;
+      event.preventDefault();
+      await tdChange(t, { steps: [...t.steps.map((s) => ({ text: s.text, done: s.done })), { text: stepInput.value.trim(), done: false }] });
+      el("web-view")?.querySelector(".web-td__addstep input")?.focus();
+    });
+    addStep.append(icon("Add"), stepInput);
+    top.appendChild(addStep);
+    scroll.appendChild(top);
+    // My Day
+    const dayBox = node("div", "web-td__dbox");
+    const inDay = t.my_day === tdDay();
+    dayBox.appendChild(tdButton(inDay ? "Added to My Day" : "Add to My Day", inDay ? "web-td__drow is-on" : "web-td__drow", () => tdChange(t, { my_day: inDay ? "" : tdDay() }, inDay ? "Removed from My Day." : "Added to My Day."), "Clock"));
+    scroll.appendChild(dayBox);
+    // Reminder, due, repeat, list
+    const box = node("div", "web-td__dbox");
+    const row = (iconName, control, on, clearLabel, clear) => {
+      const r = node("label", on ? "web-td__drow is-on" : "web-td__drow");
+      r.append(icon(iconName), control);
+      if (on && clear) r.appendChild(tdButton("", "mt-icon-btn", (event) => { event.preventDefault(); clear(); }, "Close", clearLabel));
+      box.appendChild(r);
+    };
+    const reminder = node("input");
+    reminder.type = "time";
+    reminder.value = tdRemHm(t);
+    reminder.setAttribute("aria-label", t.due ? "Reminder time on the due date" : "Reminder time today");
+    reminder.addEventListener("change", () => {
+      if (reminder.value && window.Notification && Notification.permission === "default") Notification.requestPermission();
+    });
+    reminder.addEventListener("change", () => tdChange(t, { reminder: reminder.value ? tdRemAt(t.due || tdDay(), reminder.value) : "" }, reminder.value ? `Reminder at ${reminder.value} ${t.due ? tdDueText(t.due).toLowerCase() : "today"}: a notification here and a mail from To Do.` : "Reminder removed."));
+    row("Ringer", reminder, Boolean(t.reminder), "Remove reminder", () => tdChange(t, { reminder: "" }));
+    const due = node("input");
+    due.type = "date";
+    due.value = t.due || "";
+    due.setAttribute("aria-label", "Due date");
+    due.addEventListener("change", () => {
+      const change = { due: due.value };
+      // The reminder moves with the due date.
+      if (t.reminder && due.value) change.reminder = tdRemAt(due.value, tdRemHm(t));
+      tdChange(t, change);
+    });
+    row("Calendar", due, Boolean(t.due), "Remove due date", () => tdChange(t, { due: "" }));
+    const repeat = node("select");
+    repeat.setAttribute("aria-label", "Repeat");
+    addOptions(repeat, t.repeat === "custom" ? [...TD_REPEAT, ["custom", "Custom (set in another app)"]] : TD_REPEAT);
+    repeat.value = t.repeat;
+    repeat.addEventListener("change", () => tdChange(t, repeat.value !== "none" && !t.due ? { repeat: repeat.value, due: tdDay() } : { repeat: repeat.value }));
+    row("Sync", repeat, t.repeat !== "none");
+    const list = node("select");
+    list.setAttribute("aria-label", "List");
+    addOptions(list, [["", "Tasks"], ...tdLists().map((l) => [l, l])]);
+    list.value = t.list || "";
+    list.addEventListener("change", () => tdChange(t, { list: list.value }, `Moved to ${tdListName(list.value)}.`));
+    row("CheckList", list, false);
+    scroll.appendChild(box);
+    // Notes
+    const notesBox = node("div", "web-td__dbox");
+    const notes = node("textarea", "web-td__notes");
+    notes.maxLength = 2000;
+    notes.placeholder = "Add a note";
+    notes.value = t.notes;
+    notes.setAttribute("aria-label", "Note");
+    notes.addEventListener("change", () => { if (notes.value !== t.notes) tdChange(t, { notes: notes.value }); });
+    notesBox.appendChild(notes);
+    scroll.appendChild(notesBox);
+    panel.appendChild(scroll);
+    // Footer: close, dates, delete
+    const foot = node("div", "web-td__dfoot");
+    const when = t.completed && t.completed_at ? `Completed ${new Date(t.completed_at).toLocaleDateString([], { day: "numeric", month: "short" })}` : t.created ? `Created ${new Date(t.created).toLocaleDateString([], { day: "numeric", month: "short" })}` : "";
+    const remove = tdButton("", "mt-icon-btn", () => {
+      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.className = "mt-btn mt-btn--danger"; remove.textContent = "Delete task?"; return; }
+      tdDelete(t);
+    }, "Delete", "Delete task");
+    foot.append(tdButton("", "mt-icon-btn", () => { tdState.selected = null; tdRender(); }, "Close", "Close details"), node("span", "web-td__spacer"), node("span", "", when), node("span", "web-td__spacer"), remove);
+    panel.appendChild(foot);
+  }
+
+  function tdNewList() {
+    const field = node("input", "mt-input");
+    field.maxLength = 50;
+    field.placeholder = "For example: Garden";
+    dialog("New list", field, "Create", () => {
+      const name = field.value.trim().replace(/,/g, " ");
+      if (!name) return false;
+      if (["tasks", ...TD_SMART.map(([, n]) => n.toLowerCase())].includes(name.toLowerCase())) { toast("That name is taken by a built-in list.", "error"); return false; }
+      if (!tdLists().some((l) => l.toLowerCase() === name.toLowerCase())) localSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists(), name]));
+      tdState.list = tdLists().find((l) => l.toLowerCase() === name.toLowerCase()) || name;
+      tdRender();
+      return true;
+    });
+  }
+
+  function tdEditList(list) {
+    const field = node("input", "mt-input");
+    field.maxLength = 50;
+    field.value = list;
+    const backdrop = node("div", "mt-dialog-backdrop");
+    const box = node("div", "mt-dialog");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    const head = node("div", "mt-dialog__head");
+    head.appendChild(node("h2", "mt-dialog__title", "Edit list"));
+    const body = node("div", "mt-dialog__body");
+    field.setAttribute("aria-label", "List name");
+    const count = tdState.tasks.filter((t) => t.list === list).length;
+    body.append(field, node("p", "web-setting__hint", `${count} task${count === 1 ? "" : "s"} in this list. The list name is saved with each task, so phones see it as the task's category.`));
+    const foot = node("div", "mt-dialog__foot");
+    const close = () => backdrop.remove();
+    const remove = tdButton("Delete list", "mt-btn", async () => {
+      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = count ? `Delete the list and ${count} tasks?` : "Delete this list?"; remove.classList.add("mt-btn--danger"); return; }
+      await Promise.all(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "DELETE" }).catch((error) => toast(error.message, "error"))));
+      localSetting("rmail.todo.lists", JSON.stringify(tdExtraLists().filter((l) => l !== list)));
+      tdState.list = "tasks";
+      close();
+      toast(`List “${list}” deleted.`);
+      tdReload();
+    });
+    const save = tdButton("Save", "mt-btn mt-btn--primary", async () => {
+      const name = field.value.trim().replace(/,/g, " ");
+      if (!name || name === list) return close();
+      await Promise.all(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { list: name } }).catch((error) => toast(error.message, "error"))));
+      localSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists().filter((l) => l !== list), name]));
+      tdState.list = name;
+      close();
+      tdReload();
+    });
+    foot.append(remove, node("span", "web-td__spacer"), tdButton("Cancel", "mt-btn", close), save);
+    box.append(head, body, foot);
+    backdrop.appendChild(box);
+    backdrop.addEventListener("keydown", (event) => { if (event.key === "Escape") close(); if (event.key === "Enter" && event.target === field) save.click(); });
+    el("web-dialog-host").appendChild(backdrop);
+    field.focus();
+  }
+
+  // Drag: onto a column (due date), a list (move, My Day, Important) or a card (order).
+  let tdDragging = null;
+  document.addEventListener("dragstart", (event) => {
+    const card = event.target.closest?.(".web-td__card");
+    if (!card) return;
+    tdDragging = card.dataset.uid;
+    card.classList.add("is-dragging");
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", tdDragging);
+  });
+  document.addEventListener("dragend", () => {
+    tdDragging = null;
+    document.querySelectorAll(".web-td .is-dragging, .web-td .is-drop, .web-td .is-before").forEach((x) => x.classList.remove("is-dragging", "is-drop", "is-before"));
+  });
+  document.addEventListener("dragover", (event) => {
+    if (!tdDragging) return;
+    const target = event.target.closest?.(".web-td__card, .web-td__col, .web-td__list[data-list]");
+    if (!target || target.dataset.bucket === "over" || ["all", "completed", "planned"].includes(target.dataset.list)) return;
+    event.preventDefault();
+    document.querySelectorAll(".web-td .is-drop, .web-td .is-before").forEach((x) => x !== target && x.classList.remove("is-drop", "is-before"));
+    target.classList.add(target.classList.contains("web-td__card") ? "is-before" : "is-drop");
+  });
+  document.addEventListener("drop", (event) => {
+    if (!tdDragging) return;
+    const t = tdFind(tdDragging);
+    const list = event.target.closest?.(".web-td__list[data-list]");
+    const card = event.target.closest?.(".web-td__card");
+    const col = event.target.closest?.(".web-td__col");
+    if (!t || !(list || card || col)) return;
+    event.preventDefault();
+    if (list) {
+      const id = list.dataset.list;
+      if (id === "myday") tdChange(t, { my_day: tdDay() }, "Added to My Day.");
+      else if (id === "important") tdChange(t, { important: true }, "Marked as important.");
+      else if (!["all", "completed", "planned"].includes(id)) tdChange(t, { list: id === "tasks" ? "" : id }, `Moved to ${id === "tasks" ? "Tasks" : id}.`, () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { list: t.list } }));
+      return;
+    }
+    const bucket = col?.dataset.bucket;
+    if (card && card.dataset.uid !== t.uid && (!col || tdBucket(tdFind(card.dataset.uid)) === tdBucket(t))) {
+      // Reorder: between the card dropped on and the one above it.
+      const ordered = tdShown().filter((x) => !x.completed && tdBucket(x) === tdBucket(t));
+      const index = ordered.findIndex((x) => x.uid === card.dataset.uid);
+      const above = ordered[index - 1];
+      const below = ordered[index];
+      const at = (x, fallback) => (typeof x?.order === "number" ? x.order : fallback);
+      const order = above ? (at(above, index - 1) + at(below, index)) / 2 : at(below, 0) - 1;
+      tdState.sort = "custom";
+      tdChange(t, { order });
+      return;
+    }
+    if (bucket && bucket !== "over" && bucket !== tdBucket(t)) {
+      const n = TD_BUCKET_DAYS[bucket];
+      const due = n === null ? "" : tdDay(n);
+      const change = { due };
+      if (t.reminder && due) change.reminder = tdRemAt(due, tdRemHm(t));
+      tdChange(t, change, due ? `Due ${tdDueText(due).toLowerCase()}.` : "Due date removed.", () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { due: t.due || "" } }));
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    const view = el("web-view");
+    if (!view || !view.classList.contains("web-td") || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target.closest("input, textarea, select") || document.querySelector(".mt-dialog-backdrop")) return;
+    const cards = [...view.querySelectorAll(".web-td__card")].map((c) => c.dataset.uid);
+    const index = cards.indexOf(tdState.selected);
+    const t = tdFind(tdState.selected);
+    if (event.key === "n") { event.preventDefault(); view.querySelector(".web-td__add input").focus(); }
+    else if (event.key === "/") { event.preventDefault(); el("web-td-search").focus(); }
+    else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && cards.length) {
+      event.preventDefault();
+      tdState.selected = cards[Math.max(0, Math.min(cards.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)))];
+      tdRender();
+      view.querySelector(`.web-td__card[data-uid="${CSS.escape(tdState.selected)}"]`)?.focus();
+    } else if (event.key === " " && t) { event.preventDefault(); tdToggle(t); }
+    else if (event.key === "Delete" && t) tdDelete(t);
+    else if (event.key === "Escape" && t) { tdState.selected = null; tdRender(); }
+  });
 
   function writeTo(addresses) {
     showView("mail");
@@ -2000,163 +3715,563 @@ ${state.signature}${draft.text}` : draft.text;
     if (to) to.value = addresses.join(", ");
   }
 
-  let peopleGroup = "";
+  // ---- contacts (design #78: groups as tabs, list beside the details) ---------------
+
+  const ctState = { group: "all", q: "", sort: localSetting("rmail.contacts.sort") || "first", selected: null, checked: new Set(), contacts: [] };
+  const ctExtraGroups = () => { try { return JSON.parse(localSetting("rmail.contacts.groups") || "[]"); } catch (_) { return []; } };
+  const ctName = (c) => c.name || [c.first, c.last].filter(Boolean).join(" ") || c.org || c.email || "(no name)";
+  const ctInitials = (c) => {
+    const parts = [c.first, c.last].filter(Boolean);
+    return (parts.length ? parts.map((p) => p[0]) : ctName(c).split(/\s+/).slice(0, 2).map((p) => p[0])).join("").toUpperCase();
+  };
+  const ctHue = (c) => { let h = 0; for (const ch of ctName(c)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return `hsl(${200 + (h % 60)} ${45 + (h % 20)}% ${38 + (h % 10)}%)`; };
+  const ctGroups = () => [...new Set([...ctState.contacts.flatMap((c) => c.groups || []), ...ctExtraGroups()])].sort((a, b) => a.localeCompare(b));
+  const ctKey = (c) => (ctState.sort === "last" ? `${c.last || ctName(c)} ${c.first}` : ctState.sort === "company" ? `${c.org || "~"} ${ctName(c)}` : `${c.first || ctName(c)} ${c.last}`).toLowerCase();
+  const ctLetter = (c) => {
+    const ch = (ctState.sort === "company" ? c.org || "#" : ctKey(c)).trim().normalize("NFD")[0] || "#";
+    return /[a-z]/i.test(ch) ? ch.toUpperCase() : "#";
+  };
+
+  function ctVisible() {
+    const q = ctState.q.trim().toLowerCase();
+    const digits = q.replace(/\D/g, "");
+    const intl = digits.startsWith("0") ? `43${digits.slice(1)}` : digits;
+    return ctState.contacts
+      .filter((c) => ctState.group === "all" || (ctState.group === "fav" ? c.favorite : (c.groups || []).includes(ctState.group)))
+      .filter((c) => !q
+        || [ctName(c), c.org, c.title, c.address, c.note, ...(c.emails || []).map((e) => e.value), ...(c.groups || [])].join(" ").toLowerCase().includes(q)
+        || (digits.length >= 3 && (c.phones || []).some((p) => { const d = p.value.replace(/\D/g, ""); return d.includes(digits) || d.includes(intl); })))
+      .sort((a, b) => ctKey(a).localeCompare(ctKey(b), "de"));
+  }
 
   async function openPeople() {
     const view = showView("people");
-    view.appendChild(node("h1", "web-view__title", "People"));
-    const back = node("button", "mt-btn", "Back to mail");
-    back.type = "button";
-    back.addEventListener("click", () => showView("mail"));
-    view.appendChild(back);
+    view.classList.add("web-ct");
+    view.append(ctBar(), node("div", "web-ct__bulk"), node("div", "web-ct__tabs"));
+    const main = node("div", "web-ct__main");
+    const listPane = node("section", "web-ct__listpane");
+    listPane.setAttribute("aria-label", "Contacts");
+    listPane.append(node("div", "web-ct__listhead"), node("div", "web-ct__list"), node("nav", "web-ct__rail"));
+    listPane.lastChild.setAttribute("aria-label", "Jump to letter");
+    const detail = node("section", "web-ct__detail");
+    detail.setAttribute("aria-live", "polite");
+    main.append(listPane, detail);
+    view.appendChild(main);
+    await ctReload();
+  }
 
-    // Groups, import and export
-    const tools = node("section", "web-settings__section");
-    const groupFilter = node("select", "mt-select");
-    tools.appendChild(labelled("Group ", groupFilter));
-    const writeGroup = node("button", "mt-btn", "Write to group");
-    writeGroup.type = "button";
-    const exportVcf = node("button", "mt-btn", "Export .vcf");
-    exportVcf.type = "button";
-    exportVcf.addEventListener("click", () =>
-      download(null, { name: peopleGroup ? `${peopleGroup}.vcf` : "contacts.vcf" },
-        `/contacts/export${peopleGroup ? `?group=${encodeURIComponent(peopleGroup)}` : ""}`)
-    );
+  async function ctReload() {
+    try {
+      ctState.contacts = await loadContacts();
+    } catch (error) {
+      toast(error.message, "error");
+    }
+    if (ctState.selected && !ctState.contacts.some((c) => c.uid === ctState.selected)) ctState.selected = null;
+    ctRender();
+  }
+
+  function ctButton(label, className, onClick, iconName, title) {
+    const b = node("button", className, label);
+    b.type = "button";
+    if (iconName) b.prepend(icon(iconName));
+    if (title) { b.title = title; b.setAttribute("aria-label", title); }
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function ctBar() {
+    const bar = node("div", "web-ct__bar");
+    const search = node("input", "mt-input web-ct__search");
+    search.type = "search";
+    search.id = "web-ct-search";
+    search.placeholder = "Search name, email, company or phone";
+    search.setAttribute("aria-label", "Search contacts");
+    search.value = ctState.q;
+    search.addEventListener("input", () => { ctState.q = search.value; ctRender(); });
+    const sort = node("select", "mt-input web-ct__sort");
+    sort.setAttribute("aria-label", "Sort");
+    addOptions(sort, [["first", "Sort by first name"], ["last", "Sort by last name"], ["company", "Sort by company"]]);
+    sort.value = ctState.sort;
+    sort.addEventListener("change", () => { ctState.sort = sort.value; localSetting("rmail.contacts.sort", sort.value); ctRender(); });
     const importFile = node("input");
     importFile.type = "file";
     importFile.accept = ".vcf,text/vcard";
     importFile.hidden = true;
     importFile.addEventListener("change", async () => {
       const file = importFile.files[0];
+      importFile.value = "";
       if (!file) return;
-      if (file.size > 4 * 1024 * 1024) {
-        toast("The file is larger than 4 MB.", "error");
-        return;
-      }
+      if (file.size > 4 * 1024 * 1024) return toast("The file is larger than 4 MB.", "error");
       try {
         const result = await api("/contacts/import", { method: "POST", body: { vcf: await file.text() } });
         toast(`Imported ${result.imported} contact(s)${result.skipped ? `, skipped ${result.skipped}` : ""}.`);
-        openPeople();
+        ctReload();
       } catch (error) {
         toast(error.message, "error");
       }
     });
-    const importVcf = node("button", "mt-btn", "Import .vcf");
-    importVcf.type = "button";
-    importVcf.addEventListener("click", () => importFile.click());
-    tools.append(writeGroup, importVcf, exportVcf, importFile);
-    view.appendChild(tools);
+    bar.append(
+      ctButton("New contact", "mt-btn mt-btn--primary", () => ctEditor(null), "Add"),
+      search,
+      node("span", "web-ct__spacer"),
+      sort,
+      ctButton("Import", "mt-btn", () => importFile.click(), "Upload"),
+      ctButton("Export", "mt-btn", ctExport, "Download"),
+      ctButton("", "mt-icon-btn", () => showView("mail"), "Mail", "Back to mail"),
+      importFile,
+    );
+    return bar;
+  }
 
-    const section = node("section", "web-settings__section");
+  function ctExport() {
+    const group = ctState.group;
+    if (group === "fav") return ctDownload(ctState.contacts.filter((c) => c.favorite), "favorites.vcf");
+    download(null, { name: group === "all" ? "contacts.vcf" : `${group}.vcf` }, `/contacts/export${group === "all" ? "" : `?group=${encodeURIComponent(group)}`}`);
+  }
+
+  // A vCard of the fields shown here, for single contacts and selections.
+  function ctVcard(list) {
+    const e = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+    const tel = { Mobile: "CELL", Home: "HOME,VOICE", Work: "WORK,VOICE", Fax: "FAX" };
+    return list.map((c) => [
+      "BEGIN:VCARD", "VERSION:3.0", `N:${e(c.last)};${e(c.first)};;;`, `FN:${e(ctName(c))}`,
+      c.org && `ORG:${e(c.org)}`, c.title && `TITLE:${e(c.title)}`,
+      ...(c.emails || []).map((m) => `EMAIL;TYPE=INTERNET${m.type === "Work" ? ",WORK" : m.type === "Home" ? ",HOME" : ""}:${m.value}`),
+      ...(c.phones || []).map((p) => `TEL;TYPE=${tel[p.type] || "VOICE"}:${p.value}`),
+      c.address && `ADR;TYPE=HOME:;;${e(c.address)};;;;`, c.birthday && `BDAY:${c.birthday}`, c.note && `NOTE:${e(c.note)}`,
+      (c.groups || []).length && `CATEGORIES:${c.groups.map(e).join(",")}`, "END:VCARD",
+    ].filter(Boolean).join("\r\n")).join("\r\n") + "\r\n";
+  }
+
+  function ctDownload(list, name) {
+    const url = URL.createObjectURL(new Blob([ctVcard(list)], { type: "text/vcard" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function ctAvatar(c, large) {
+    const av = node("span", large ? "web-ct__av web-ct__av--lg" : "web-ct__av", ctInitials(c));
+    av.style.setProperty("--avc", ctHue(c));
+    av.setAttribute("aria-hidden", "true");
+    return av;
+  }
+
+  function ctStar(c) {
+    const star = ctButton("", c.favorite ? "web-ct__star is-on" : "web-ct__star", (event) => { event.stopPropagation(); ctSave(c, { favorite: !c.favorite }, c.favorite ? `${ctName(c)} removed from favorites.` : `${ctName(c)} added to favorites.`); }, c.favorite ? "FavoriteStarFill" : "FavoriteStar", c.favorite ? "Remove from favorites" : "Add to favorites");
+    return star;
+  }
+
+  async function ctSave(c, change, message) {
     try {
-      const all = await loadContacts();
-      const groups = [...new Set(all.flatMap((c) => c.groups || []))].sort((a, b) => a.localeCompare(b));
-      if (!groups.includes(peopleGroup)) peopleGroup = "";
-      for (const [value, label] of [["", "All contacts"], ...groups.map((g) => [g, g])]) {
-        const option = node("option", "", label);
-        option.value = value;
-        option.selected = value === peopleGroup;
-        groupFilter.appendChild(option);
-      }
-      groupFilter.addEventListener("change", () => {
-        peopleGroup = groupFilter.value;
-        openPeople();
-      });
-      const contacts = peopleGroup ? all.filter((c) => (c.groups || []).includes(peopleGroup)) : all;
-      const emails = contacts.map((c) => c.email).filter(Boolean);
-      writeGroup.disabled = !peopleGroup || !emails.length;
-      writeGroup.addEventListener("click", () => writeTo(emails));
-      if (!contacts.length) section.appendChild(node("p", "web-setting__hint", "No contacts yet."));
-      for (const contact of contacts) {
-        const row = node("div", "web-event");
-        row.appendChild(node("strong", "", contact.name));
-        if (contact.email) row.appendChild(node("span", "web-event__when", ` ${contact.email}`));
-        if (contact.phone) row.appendChild(node("span", "web-event__where", ` ${contact.phone}`));
-        if (contact.org) row.appendChild(node("span", "web-event__where", ` - ${contact.org}`));
-        if ((contact.groups || []).length) row.appendChild(node("span", "web-event__where", ` [${contact.groups.join(", ")}]`));
-        const editGroups = node("button", "mt-icon-btn");
-        editGroups.type = "button";
-        editGroups.title = "Edit groups";
-        editGroups.setAttribute("aria-label", "Edit groups");
-        editGroups.appendChild(icon("Group"));
-        editGroups.addEventListener("click", () => {
-          const field = node("input", "mt-input");
-          field.value = (contact.groups || []).join(", ");
-          field.placeholder = "Family, Team";
-          // Empty clears the groups.
-          dialog(`Groups of ${contact.name} (comma-separated)`, field, "Save", async () => {
-            try {
-              await api(`/contacts/${encodeURIComponent(contact.uid)}`, { method: "PUT", body: { groups: groupsFrom(field.value) } });
-              openPeople();
-              return true;
-            } catch (error) {
-              toast(error.message, "error");
-              return false;
-            }
-          }, true);
-        });
-        row.appendChild(editGroups);
-        const write = node("button", "mt-icon-btn");
-        write.type = "button";
-        write.title = "Write an email";
-        write.setAttribute("aria-label", "Write an email");
-        write.appendChild(icon("Mail"));
-        write.disabled = !contact.email;
-        write.addEventListener("click", () => writeTo([contact.email]));
-        const remove = node("button", "mt-icon-btn");
-        remove.type = "button";
-        remove.title = "Delete contact";
-        remove.setAttribute("aria-label", "Delete contact");
-        remove.appendChild(icon("Delete"));
-        remove.addEventListener("click", async () => {
-          try {
-            await api(`/contacts/${encodeURIComponent(contact.uid)}`, { method: "DELETE" });
-            openPeople();
-          } catch (error) {
-            toast(error.message, "error");
-          }
-        });
-        row.append(write, remove);
-        section.appendChild(row);
-      }
+      await api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: change });
+      if (message) toast(message);
     } catch (error) {
       toast(error.message, "error");
     }
-    view.appendChild(section);
-    const form = node("section", "web-settings__section");
-    form.appendChild(node("h3", "", "New contact"));
-    const name = node("input", "mt-input");
-    const email = node("input", "mt-input");
-    email.type = "email";
-    const phone = node("input", "mt-input");
-    const org = node("input", "mt-input");
-    const groupsInput = node("input", "mt-input");
-    groupsInput.placeholder = "Family, Team";
-    groupsInput.value = peopleGroup;
-    form.append(
-      labelled("Name ", name),
-      labelled("Email ", email),
-      labelled("Phone ", phone),
-      labelled("Company ", org),
-      labelled("Groups ", groupsInput)
-    );
-    const add = node("button", "mt-btn mt-btn--primary", "Add contact");
-    add.type = "button";
-    add.addEventListener("click", async () => {
+    ctReload();
+  }
+
+  function ctRender() {
+    const view = el("web-view");
+    if (!view || !view.classList.contains("web-ct")) return;
+    const list = ctVisible();
+    const groups = ctGroups();
+    const count = (g) => (g === "all" ? ctState.contacts.length : g === "fav" ? ctState.contacts.filter((c) => c.favorite).length : ctState.contacts.filter((c) => (c.groups || []).includes(g)).length);
+    if (ctState.group !== "all" && ctState.group !== "fav" && !groups.includes(ctState.group)) ctState.group = "all";
+
+    // Tabs: all, favorites, groups, new group. Drop a contact on a tab to add it.
+    const tabs = view.querySelector(".web-ct__tabs");
+    tabs.textContent = "";
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "Groups");
+    for (const [value, label] of [["all", "All contacts"], ["fav", "Favorites"], ...groups.map((g) => [g, g])]) {
+      const tab = ctButton(label, "web-ct__tab", () => { ctState.group = value; ctState.checked.clear(); ctRender(); });
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", String(ctState.group === value));
+      tab.appendChild(node("small", "", String(count(value))));
+      tab.dataset.group = value;
+      tabs.appendChild(tab);
+    }
+    tabs.appendChild(ctButton("", "web-ct__tab web-ct__tab--add", ctNewGroup, "Add", "New group"));
+
+    // Bulk actions for ticked contacts.
+    const picked = ctState.contacts.filter((c) => ctState.checked.has(c.uid));
+    const bulk = view.querySelector(".web-ct__bulk");
+    bulk.textContent = "";
+    bulk.hidden = !picked.length;
+    if (picked.length) {
+      const toGroup = node("select", "mt-input");
+      toGroup.setAttribute("aria-label", "Add the selected contacts to a group");
+      addOptions(toGroup, [["", "Add to group…"], ...groups.map((g) => [g, g])]);
+      toGroup.addEventListener("change", async () => {
+        const g = toGroup.value;
+        if (!g) return;
+        await Promise.all(picked.filter((c) => !(c.groups || []).includes(g)).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { groups: [...(c.groups || []), g] } }).catch((error) => toast(error.message, "error"))));
+        toast(`${picked.length} added to ${g}.`);
+        ctReload();
+      });
+      const remove = ctButton("Delete", "mt-btn", async () => {
+        if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = `Delete ${picked.length} contacts?`; remove.classList.add("mt-btn--danger"); return; }
+        await Promise.all(picked.map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "DELETE" }).catch((error) => toast(error.message, "error"))));
+        ctState.checked.clear();
+        toast(`${picked.length} contacts deleted.`);
+        ctReload();
+      }, "Delete");
+      bulk.append(
+        node("strong", "", `${picked.length} selected`), toGroup,
+        ctButton("Favorite", "mt-btn", async () => { await Promise.all(picked.filter((c) => !c.favorite).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { favorite: true } }).catch(() => {}))); ctReload(); }, "FavoriteStar"),
+        ctButton("Email", "mt-btn", () => { const to = picked.map((c) => c.email).filter(Boolean); if (to.length) writeTo(to); else toast("None of them has an email address.", "error"); }, "Mail"),
+        ctButton("Export", "mt-btn", () => ctDownload(picked, "contacts.vcf"), "Download"),
+        remove,
+        node("span", "web-ct__spacer"),
+        ctButton("Clear selection", "mt-btn mt-btn--link", () => { ctState.checked.clear(); ctRender(); }),
+      );
+    }
+
+    // List with letter headings, checkboxes and favorite stars.
+    const head = view.querySelector(".web-ct__listhead");
+    head.textContent = "";
+    const all = node("input");
+    all.type = "checkbox";
+    all.checked = list.length > 0 && list.every((c) => ctState.checked.has(c.uid));
+    all.setAttribute("aria-label", "Select all shown");
+    all.addEventListener("change", () => { list.forEach((c) => (all.checked ? ctState.checked.add(c.uid) : ctState.checked.delete(c.uid))); ctRender(); });
+    const allLabel = node("label", "web-ct__checkall");
+    allLabel.append(all, node("span", "", `${list.length} contact${list.length === 1 ? "" : "s"}`));
+    head.appendChild(allLabel);
+    const box = view.querySelector(".web-ct__list");
+    const keepScroll = box.scrollTop;
+    box.textContent = "";
+    box.setAttribute("role", "listbox");
+    box.setAttribute("aria-label", "Contacts");
+    const present = new Set();
+    let last = null;
+    for (const c of list) {
+      const letter = ctLetter(c);
+      if (letter !== last && !ctState.q) {
+        const h = node("div", "web-ct__letter", letter);
+        h.id = `web-ct-L-${letter}`;
+        box.appendChild(h);
+        present.add(letter);
+        last = letter;
+      }
+      const row = node("div", "web-ct__row");
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(ctState.selected === c.uid));
+      row.tabIndex = 0;
+      row.draggable = true;
+      row.dataset.uid = c.uid;
+      const check = node("input");
+      check.type = "checkbox";
+      check.checked = ctState.checked.has(c.uid);
+      check.setAttribute("aria-label", `Select ${ctName(c)}`);
+      check.addEventListener("click", (event) => event.stopPropagation());
+      check.addEventListener("change", () => { if (check.checked) ctState.checked.add(c.uid); else ctState.checked.delete(c.uid); ctRender(); });
+      const who = node("span", "web-ct__who");
+      who.append(node("b", "", ctName(c)), node("small", "", [c.org, c.email].filter(Boolean).join(" · ") || c.phone || ""));
+      row.append(check, ctAvatar(c), who, ctStar(c));
+      row.addEventListener("click", () => { ctState.selected = c.uid; ctRender(); });
+      row.addEventListener("keydown", (event) => { if (event.key === "Enter") { ctState.selected = c.uid; ctRender(); } });
+      box.appendChild(row);
+    }
+    if (!list.length) {
+      const empty = node("div", "web-ct__empty");
+      empty.append(icon("People"), node("p", "", ctState.q ? `No contact matches “${ctState.q}”.` : ctState.group === "all" ? "No contacts yet." : "No contacts in this group yet. Drag a contact onto the tab, or tick contacts and use Add to group."));
+      empty.appendChild(ctButton("New contact", "mt-btn mt-btn--primary", () => ctEditor(null), "Add"));
+      box.appendChild(empty);
+    }
+    box.scrollTop = keepScroll;
+    const rail = view.querySelector(".web-ct__rail");
+    rail.textContent = "";
+    if (!ctState.q && list.length > 8) {
+      for (const letter of "ABCDEFGHIJKLMNOPQRSTUVWXYZ#") {
+        const jump = ctButton(letter, "", () => el(`web-ct-L-${letter}`)?.scrollIntoView({ block: "start" }), null, `Jump to ${letter}`);
+        jump.textContent = letter;
+        jump.disabled = !present.has(letter);
+        rail.appendChild(jump);
+      }
+    }
+
+    const selected = ctState.contacts.find((c) => c.uid === ctState.selected);
+    view.classList.toggle("has-selection", Boolean(selected));
+    const detail = view.querySelector(".web-ct__detail");
+    detail.textContent = "";
+    detail.appendChild(selected ? ctDetail(selected) : ctNothing());
+  }
+
+  function ctNothing() {
+    const empty = node("div", "web-ct__empty");
+    empty.append(icon("People"), node("p", "", ctState.contacts.length ? "Select a contact to see the details." : "Your contacts appear here."));
+    empty.appendChild(node("p", "web-setting__hint", `Phones and mail apps sync these contacts with CardDAV at ${window.location.origin}/dav/ (mailbox address and password).`));
+    return empty;
+  }
+
+  function ctDetail(c) {
+    const box = node("div", "web-ct__card");
+    const head = node("div", "web-ct__dhead");
+    const titleBox = node("div", "web-ct__dtitle");
+    titleBox.append(node("h2", "", ctName(c)), node("p", "", [c.title, c.org].filter(Boolean).join(" · ")));
+    const actions = node("div", "web-ct__dacts");
+    if (c.email) actions.appendChild(ctButton("Email", "mt-btn mt-btn--primary", () => writeTo([c.email]), "Mail"));
+    if (c.phone) {
+      const call = node("a", "mt-btn", "Call");
+      call.href = `tel:${c.phone.replace(/[^\d+]/g, "")}`;
+      call.prepend(icon("Phone"));
+      actions.appendChild(call);
+    }
+    const remove = ctButton("Delete", "mt-btn", async () => {
+      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = `Delete ${ctName(c)}?`; remove.classList.add("mt-btn--danger"); return; }
       try {
-        await api("/contacts", {
-          method: "POST",
-          body: { name: name.value.trim(), email: email.value.trim(), phone: phone.value.trim(), org: org.value.trim(), groups: groupsFrom(groupsInput.value) },
-        });
-        toast("Contact added.");
-        openPeople();
+        await api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "DELETE" });
+        toast(`${ctName(c)} deleted.`);
+        ctState.selected = null;
       } catch (error) {
         toast(error.message, "error");
       }
-    });
-    form.appendChild(add);
-    view.appendChild(form);
+      ctReload();
+    }, "Delete");
+    actions.append(
+      ctButton("Edit", "mt-btn", () => ctEditor(c), "Edit"),
+      ctButton(c.favorite ? "Favorite" : "Add to favorites", "mt-btn", () => ctSave(c, { favorite: !c.favorite }), c.favorite ? "FavoriteStarFill" : "FavoriteStar"),
+      ctButton("vCard", "mt-btn", () => ctDownload([c], `${ctName(c).replace(/[^\w.-]+/g, "_")}.vcf`), "Download"),
+      remove,
+    );
+    titleBox.appendChild(actions);
+    const back = ctButton("", "mt-icon-btn web-ct__back", () => { ctState.selected = null; ctRender(); }, "ChevronLeft", "Back to the list");
+    head.append(back, ctAvatar(c, true), titleBox);
+    box.appendChild(head);
+    const cards = node("div", "web-ct__dbody");
+    const section = (title, rows) => {
+      const card = node("div", "web-ct__section");
+      card.appendChild(node("h3", "", title));
+      const kv = node("dl", "web-ct__kv");
+      for (const [label, value, href] of rows) {
+        kv.appendChild(node("dt", "", label));
+        const dd = node("dd");
+        if (href && value) {
+          const a = node("a", "", value);
+          a.href = href;
+          if (href.startsWith("#")) a.addEventListener("click", (event) => { event.preventDefault(); writeTo([value]); });
+          dd.appendChild(a);
+        } else dd.textContent = value || "—";
+        kv.appendChild(dd);
+      }
+      card.appendChild(kv);
+      return card;
+    };
+    const contactRows = [
+      ...(c.emails || []).map((m) => [`${m.type} email`, m.value, "#mail"]),
+      ...(c.phones || []).map((p) => [p.type, p.value, `tel:${p.value.replace(/[^\d+]/g, "")}`]),
+    ];
+    cards.appendChild(section("Contact", contactRows.length ? contactRows : [["Email", ""]]));
+    cards.appendChild(section("Work", [["Company", c.org], ["Job title", c.title]]));
+    const birthday = c.birthday ? new Date(`${c.birthday}T00:00:00`).toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" }) : "";
+    cards.appendChild(section("Personal", [["Address", c.address], ["Birthday", birthday]]));
+    const groupCard = node("div", "web-ct__section");
+    groupCard.appendChild(node("h3", "", "Groups"));
+    const tags = node("div", "web-ct__tags");
+    for (const g of c.groups || []) tags.appendChild(node("span", "web-ct__tag", g));
+    if (!(c.groups || []).length) tags.appendChild(node("p", "web-setting__hint", "Not in a group. Drag the contact onto a group tab, or use Edit."));
+    groupCard.appendChild(tags);
+    cards.appendChild(groupCard);
+    if (c.note) {
+      const note = node("div", "web-ct__section web-ct__section--wide");
+      note.append(node("h3", "", "Notes"), node("p", "web-ct__note", c.note));
+      cards.appendChild(note);
+    }
+    box.appendChild(cards);
+    return box;
   }
+
+  function ctNewGroup() {
+    const field = node("input", "mt-input");
+    field.maxLength = 60;
+    field.placeholder = "For example: Neighbours";
+    dialog("New group", field, "Create", () => {
+      const name = field.value.trim().replace(/,/g, " ");
+      if (!name) return false;
+      if (ctGroups().some((g) => g.toLowerCase() === name.toLowerCase())) {
+        ctState.group = ctGroups().find((g) => g.toLowerCase() === name.toLowerCase());
+      } else {
+        // A group exists on the server once a contact is in it; until then this browser keeps it.
+        localSetting("rmail.contacts.groups", JSON.stringify([...ctExtraGroups(), name]));
+        ctState.group = name;
+        toast(`Group “${name}” created. Drag contacts onto its tab or tick them and use Add to group.`);
+      }
+      ctRender();
+      return true;
+    });
+  }
+
+  // New contact (c null) or edit; only changed fields are sent on edit.
+  function ctEditor(c) {
+    const isNew = !c;
+    const data = c
+      ? { first: c.first || "", last: c.last || "", org: c.org || "", title: c.title || "", emails: (c.emails || []).map((e) => ({ ...e })), phones: (c.phones || []).map((p) => ({ ...p })), address: c.address || "", birthday: c.birthday || "", note: c.note || "", favorite: Boolean(c.favorite), groups: [...(c.groups || [])] }
+      : { first: "", last: "", org: "", title: "", emails: [{ type: "Work", value: "" }], phones: [{ type: "Mobile", value: "" }], address: "", birthday: "", note: "", favorite: ctState.group === "fav", groups: ctState.group !== "all" && ctState.group !== "fav" ? [ctState.group] : [] };
+    if (c && !c.first && !c.last && c.name) data.last = c.name;
+    const original = JSON.stringify(data);
+    const backdrop = node("div", "mt-dialog-backdrop");
+    const form = node("form", "mt-dialog web-ct__editor");
+    form.setAttribute("role", "dialog");
+    form.setAttribute("aria-modal", "true");
+    form.noValidate = true;
+    const head = node("div", "mt-dialog__head");
+    head.appendChild(node("h2", "mt-dialog__title", isNew ? "New contact" : "Edit contact"));
+    form.appendChild(head);
+    const body = node("div", "mt-dialog__body web-ct__form");
+    const text = (label, key, type, placeholder) => {
+      const input = node("input", "mt-input");
+      input.type = type || "text";
+      input.value = data[key];
+      if (placeholder) input.placeholder = placeholder;
+      input.addEventListener("input", () => { data[key] = input.value; });
+      body.appendChild(labelled(label, input));
+      return input;
+    };
+    const first = text("First name ", "first");
+    text("Last name ", "last");
+    text("Company ", "org");
+    text("Job title ", "title");
+    const multi = (label, key, types, kind) => {
+      const wrap = node("div", "web-ct__multi");
+      const draw = () => {
+        wrap.textContent = "";
+        data[key].forEach((item, index) => {
+          const row = node("div", "web-ct__multirow");
+          const type = node("select", "mt-input");
+          type.setAttribute("aria-label", `${label}type`);
+          addOptions(type, types.map((t) => [t, t]));
+          type.value = types.includes(item.type) ? item.type : types[types.length - 1];
+          item.type = type.value;
+          type.addEventListener("change", () => { item.type = type.value; });
+          const value = node("input", "mt-input");
+          value.type = kind;
+          value.value = item.value;
+          value.placeholder = kind === "email" ? "name@example.org" : "+43 …";
+          value.setAttribute("aria-label", `${label}${index + 1}`);
+          value.addEventListener("input", () => { item.value = value.value; });
+          row.append(type, value, ctButton("", "mt-icon-btn", () => { data[key].splice(index, 1); draw(); }, "Close", "Remove"));
+          wrap.appendChild(row);
+        });
+        wrap.appendChild(ctButton(kind === "email" ? "Add email" : "Add phone", "mt-btn mt-btn--link", () => { data[key].push({ type: types[0], value: "" }); draw(); wrap.querySelectorAll("input")[data[key].length - 1]?.focus(); }, "Add"));
+      };
+      draw();
+      body.appendChild(labelled(label, wrap));
+    };
+    multi("Email ", "emails", ["Work", "Home", "Other"], "email");
+    multi("Phone ", "phones", ["Mobile", "Work", "Home", "Fax", "Other"], "tel");
+    text("Address ", "address", "text", "Street, postcode, city");
+    text("Birthday ", "birthday", "date");
+    const groupsBox = node("div", "web-ct__checks");
+    const groupNames = [...new Set([...ctGroups(), ...data.groups])];
+    for (const g of groupNames) {
+      const label = node("label");
+      const box = node("input");
+      box.type = "checkbox";
+      box.checked = data.groups.includes(g);
+      box.addEventListener("change", () => { data.groups = box.checked ? [...data.groups, g] : data.groups.filter((x) => x !== g); });
+      label.append(box, node("span", "", g));
+      groupsBox.appendChild(label);
+    }
+    const favLabel = node("label");
+    const fav = node("input");
+    fav.type = "checkbox";
+    fav.checked = data.favorite;
+    fav.addEventListener("change", () => { data.favorite = fav.checked; });
+    favLabel.append(fav, node("span", "", "Favorite"));
+    groupsBox.appendChild(favLabel);
+    body.appendChild(labelled("Groups ", groupsBox));
+    const note = node("textarea", "mt-textarea");
+    note.rows = 4;
+    note.value = data.note;
+    note.addEventListener("input", () => { data.note = note.value; });
+    body.appendChild(labelled("Notes ", note));
+    const problem = node("p", "web-cal__problem");
+    problem.setAttribute("role", "alert");
+    body.appendChild(problem);
+    form.appendChild(body);
+    const foot = node("div", "mt-dialog__foot");
+    const cancel = ctButton("Cancel", "mt-btn", () => backdrop.remove());
+    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    save.type = "submit";
+    foot.append(cancel, save);
+    form.appendChild(foot);
+    backdrop.appendChild(form);
+    backdrop.addEventListener("keydown", (event) => { if (event.key === "Escape") backdrop.remove(); });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const clean = { ...data, emails: data.emails.map((m) => ({ type: m.type, value: m.value.trim() })).filter((m) => m.value), phones: data.phones.map((p) => ({ type: p.type, value: p.value.trim() })).filter((p) => p.value) };
+      for (const k of ["first", "last", "org", "title", "address", "birthday"]) clean[k] = clean[k].trim();
+      if (!clean.first && !clean.last && !clean.org && !clean.emails.length) { problem.textContent = "Enter at least a name, a company or an email address."; first.focus(); return; }
+      const bad = clean.emails.find((m) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(m.value));
+      if (bad) { problem.textContent = `“${bad.value}” is not an email address. Check it or remove the line.`; return; }
+      const before = JSON.parse(original);
+      const body = isNew ? clean : Object.fromEntries(Object.entries(clean).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[k])));
+      if (!isNew && !Object.keys(body).length) return backdrop.remove();
+      save.disabled = true;
+      try {
+        if (isNew) {
+          const created = await api("/contacts", { method: "POST", body });
+          ctState.selected = created.uid;
+        } else {
+          await api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body });
+        }
+        const twin = ctState.contacts.find((x) => x.uid !== c?.uid && clean.emails.some((m) => (x.emails || []).some((n) => n.value.toLowerCase() === m.value.toLowerCase())));
+        toast(twin ? `Saved. ${ctName(twin)} has the same email address.` : isNew ? "Contact added." : "Saved.");
+        backdrop.remove();
+        ctReload();
+      } catch (error) {
+        problem.textContent = error.message;
+        save.disabled = false;
+      }
+    });
+    document.body.appendChild(backdrop);
+    first.focus();
+  }
+
+  // Drag a contact onto a group tab (or Favorites) to add it there.
+  document.addEventListener("dragstart", (event) => {
+    const row = event.target.closest?.(".web-ct__row");
+    if (row) { event.dataTransfer.setData("text/plain", row.dataset.uid); event.dataTransfer.effectAllowed = "copy"; }
+  });
+  document.addEventListener("dragover", (event) => {
+    const tab = event.target.closest?.(".web-ct__tab[data-group]");
+    if (!tab || tab.dataset.group === "all") return;
+    event.preventDefault();
+    tab.classList.add("is-drop");
+  });
+  document.addEventListener("dragleave", (event) => event.target.closest?.(".web-ct__tab")?.classList.remove("is-drop"));
+  document.addEventListener("drop", (event) => {
+    const tab = event.target.closest?.(".web-ct__tab[data-group]");
+    if (!tab || tab.dataset.group === "all") return;
+    event.preventDefault();
+    tab.classList.remove("is-drop");
+    const c = ctState.contacts.find((x) => x.uid === event.dataTransfer.getData("text/plain"));
+    if (!c) return;
+    const g = tab.dataset.group;
+    if (g === "fav") return c.favorite ? null : ctSave(c, { favorite: true }, `${ctName(c)} added to favorites.`);
+    if (!(c.groups || []).includes(g)) ctSave(c, { groups: [...(c.groups || []), g] }, `${ctName(c)} added to ${g}.`);
+  });
+  document.addEventListener("keydown", (event) => {
+    const view = el("web-view");
+    if (!view || !view.classList.contains("web-ct") || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target.closest("input, textarea, select") || document.querySelector(".mt-dialog-backdrop")) return;
+    const list = ctVisible();
+    const index = list.findIndex((c) => c.uid === ctState.selected);
+    if (event.key === "/") { event.preventDefault(); el("web-ct-search").focus(); }
+    else if (event.key === "n") { event.preventDefault(); ctEditor(null); }
+    else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next = list[Math.max(0, Math.min(list.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)))];
+      if (next) { ctState.selected = next.uid; ctRender(); view.querySelector(`.web-ct__row[data-uid="${CSS.escape(next.uid)}"]`)?.scrollIntoView({ block: "nearest" }); }
+    }
+  });
 
   // ---- notifications, shortcuts, theme -------------------------------------------
 
@@ -2193,6 +4308,12 @@ ${state.signature}${draft.text}` : draft.text;
     reminders = events.filter((event) => event.reminder !== null && event.reminder !== undefined);
   }
 
+  // To Do reminders (the server also mails them from todo@<domain>).
+  let taskReminders = [];
+  function noteTaskReminders(tasks) {
+    taskReminders = tasks.filter((task) => task.reminder && !task.completed);
+  }
+
   async function checkReminders() {
     if (!state.token) {
       // Signed out: the next session loads its own events.
@@ -2208,6 +4329,11 @@ ${state.signature}${draft.text}` : draft.text;
       } catch (_) {
         // Next check tries again.
       }
+      try {
+        noteTaskReminders((await api("/tasks")).tasks || []);
+      } catch (_) {
+        // Next check tries again.
+      }
     }
     const now = Date.now();
     for (const event of reminders) {
@@ -2219,6 +4345,15 @@ ${state.signature}${draft.text}` : draft.text;
       const text = `${event.summary || "(no title)"} - ${when(event)}`;
       if (window.Notification && Notification.permission === "granted") new Notification("Reminder", { body: text });
       else toast(`Reminder: ${text}`);
+    }
+    for (const task of taskReminders) {
+      const at = new Date(task.reminder).getTime();
+      const key = `task ${task.uid} ${task.reminder}`;
+      if (reminded.has(key) || Number.isNaN(at) || now < at || now > at + 15 * 60000) continue;
+      reminded.add(key);
+      const text = `${task.summary}${task.due ? ` - due ${tdDueText(task.due).toLowerCase()}` : ""}`;
+      if (window.Notification && Notification.permission === "granted") new Notification("To Do", { body: text, tag: key });
+      else toast(`To Do: ${text}`);
     }
   }
   window.setInterval(checkReminders, 30000);
@@ -2240,7 +4375,7 @@ ${state.signature}${draft.text}` : draft.text;
 
   document.addEventListener("keydown", (event) => {
     if (!state.token || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.target.closest("input, textarea, select") || el("web-compose") || el("web-settings")) return;
+    if (event.target.closest("input, textarea, select") || el("web-compose") || el("web-settings") || el("web-view")) return;
     const keys = {
       n: () => openCompose("new"),
       r: () => current && openCompose("reply"),
