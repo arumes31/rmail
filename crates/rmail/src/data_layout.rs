@@ -228,7 +228,8 @@ impl DataLayout {
         }
 
         let new_id = generate_instance_id();
-        write_atomically(&self.instance_id, format!("{new_id}\n").as_bytes()).map_err(io)?;
+        crate::util::write_atomic(&self.instance_id, format!("{new_id}\n").as_bytes(), 0o600)
+            .map_err(io)?;
         Ok(new_id)
     }
 
@@ -242,38 +243,6 @@ impl DataLayout {
         }
         None
     }
-}
-
-/// Write via same-directory temp file, fsync, rename and (Unix) directory
-/// fsync, so a crash leaves either the old file or the complete new one.
-fn write_atomically(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut file = options.open(&tmp)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
-    #[cfg(unix)]
-    {
-        if let Some(dir) = path.parent() {
-            fs::File::open(dir)?.sync_all()?;
-        }
-    }
-    Ok(())
 }
 
 /// Validate that an instance ID follows expected format (non-empty alphanumeric, hyphens, <= 64 chars).

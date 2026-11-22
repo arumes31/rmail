@@ -265,12 +265,8 @@ impl SieveLibrary {
             .validate(text.as_bytes())
             .map_err(|_| SieveStoreError::InvalidScript)?;
         check_supported(&script).map_err(|_| SieveStoreError::Unsupported)?;
-        let temp = path.with_extension("sieve.tmp");
-        fs::write(&temp, text).map_err(|_| SieveStoreError::Io)?;
-        fs::rename(&temp, &path).map_err(|_| {
-            let _ = fs::remove_file(&temp);
-            SieveStoreError::Io
-        })?;
+        crate::util::write_atomic(&path, text.as_bytes(), 0o600)
+            .map_err(|_| SieveStoreError::Io)?;
         self.reload()
     }
 
@@ -321,12 +317,7 @@ impl SieveLibrary {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|_| SieveStoreError::Io)?;
         }
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, bytes).map_err(|_| SieveStoreError::Io)?;
-        fs::rename(&temp, &path).map_err(|_| {
-            let _ = fs::remove_file(&temp);
-            SieveStoreError::Io
-        })
+        crate::util::write_atomic(&path, &bytes, 0o600).map_err(|_| SieveStoreError::Io)
     }
 
     /// Remove the script of `address` (no error when there is none), then reload.

@@ -123,6 +123,7 @@ async fn posts_to_checkv2_and_parses_response() {
     let message = b"From: sender@example.test\r\nSubject: test\r\n\r\nbody\r\n";
     let recipients = ["rcpt@example.test"];
     let request = CheckRequest {
+        hostname: Some("mail-out.example.test"),
         message,
         sender: Some("sender@example.test"),
         recipients: &recipients,
@@ -162,7 +163,12 @@ async fn posts_to_checkv2_and_parses_response() {
     assert!(head.contains("\r\nRcpt: rcpt@example.test\r\n"), "{head}");
     assert!(head.contains("\r\nHelo: mx.example.test\r\n"), "{head}");
     assert!(head.contains("\r\nIP: 192.0.2.10\r\n"), "{head}");
-    assert!(head.ends_with("\r\nUser: alice@example.test"), "{head}");
+    assert!(
+        head.contains("\r\nHostname: mail-out.example.test\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("\r\nUser: alice@example.test\r\n"), "{head}");
+    assert!(head.contains("\r\nQueue-Id: "), "{head}");
     assert_eq!(&raw[body_start..], message);
 }
 
@@ -297,6 +303,7 @@ async fn oversized_request_is_rejected_before_network_io() {
 async fn control_characters_in_context_headers_are_rejected() {
     let client = RspamdClient::new(RspamdConfig::default()).unwrap();
     let request = CheckRequest {
+        hostname: None,
         message: b"message",
         sender: Some("sender@example.test\r\nX-Injected: 1"),
         recipients: &[],

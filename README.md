@@ -118,7 +118,16 @@ because they need DNS and signature downloads.
 
 - **`OUTBOUND_DNS_SERVER`** (required): resolver for outbound MX lookups,
   FCrDNS, MTA-STS and DNS health. Without it the outbound queue does not start.
-  Prefer a local DNSSEC-validating resolver (for example unbound).
+  Prefer a local DNSSEC-validating resolver (for example unbound). Use the
+  same recursive resolver for rspamd (compose `dns:`): Spamhaus refuses
+  lookups that arrive through public or ISP forwarders (answer
+  `127.255.255.254`), and then its blocklists silently score nothing. Images
+  built before the October 2026 root key rollover need the current trust
+  anchors (DS 20326 and 38696 from data.iana.org/root-anchors) in `root.key`.
+- **`MX_DNSBL_ZONES`** (optional): IP blocklists checked when a sender
+  connects, for example `zen.spamhaus.org`; a listed sender is rejected. The
+  shipped rspamd config leaves IP lists to rmail, so without this setting no
+  IP blocklist is checked at all.
 - **`HTTP_TRUSTED_PROXIES`** (required in the compose example): the reverse
   proxy's address as rmail sees it. Without it every web client shares the
   proxy's IP, so one attacker's failed logins lock everybody out of webmail,
@@ -203,7 +212,9 @@ because they need DNS and signature downloads.
 - **Files**: with `BACKUP_INTERVAL_HOURS` (compose default 24) rmail backs up
   mail, DKIM keys, DAV, Sieve, TLS files and quarantine into
   `backups/files/rmail-<time>` whenever the newest backup is that old, keeping
-  `BACKUP_KEEP` (default 7). Each good run touches `backups/files/.last-ok`;
+  `BACKUP_KEEP` (default 7). Every backup is a full copy (up to 1,000,000
+  files and 500 GiB), so size the disk for `BACKUP_KEEP` copies of the mail
+  store or lower `BACKUP_KEEP`. Each good run touches `backups/files/.last-ok`;
   the rmail healthcheck fails when it is older than the interval plus 2 hours.
   Files are created under umask 077, so only uid 10001 (`RMAIL_UID`) and root
   can read them. These are not encrypted and the directory is
@@ -424,6 +435,20 @@ Mail itself is used in place (same Maildir layout, UIDs from
 `dovecot-uidlist`). Set `RMAIL_UID`/`RMAIL_GID` to the owner of the imported
 mailbox directory.
 
+A Poste.io data copy needs three fixes before rmail starts on it (all in the
+copy, as root; the import does not change them). Delete the symlinks only
+**after** `import-legacy`: it finds each mailbox's active Sieve script through
+them, and without them it imports none.
+
+- `queue/` is Poste.io's spool, owned by another uid. Check that it holds no
+  files, then delete it; rmail creates its own queue there.
+- Each mailbox has a `.dovecot.sieve` symlink. rmail uses the imported Sieve
+  store instead, and the file backup refuses symlinks, so delete them once
+  the import has run:
+  `find data -type l -name .dovecot.sieve -delete`.
+- `quarantine/` and `roundcube/` belong to other uids; `chown -R` them to
+  `RMAIL_UID:RMAIL_GID`, or the file backup cannot read them.
+
 Calendar and contact clients do not need a full resync after the import:
 
 - Each imported item keeps its ETag from the legacy DAV database until it is
@@ -486,7 +511,7 @@ dependency/            Dependency inventory and CVE audit
 - **SMTP**: inbound MX on 25, authenticated submission on 587 (STARTTLS) and
   465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits
   with notice mails, rspamd/ClamAV scanning of outbound mail, relay ACLs,
-  connection checks, DNSBL and URIBL lookups.
+  connection checks (early talker, HELO, FCrDNS, karma) and DNSBL lookups.
 - **Sender authentication and policy**: SPF, DKIM signing and verification,
   DMARC with aggregate reports, SRS for forwarded mail, MTA-STS, greylisting,
   sender allow/block lists and mail flow rules.
@@ -668,8 +693,7 @@ All rights reserved — private repository.
 Third-party notices are in `LICENSES/` and are copied into the image under
 `/usr/share/doc/rmail/licenses/`:
 
-- Haraka, Haraka email-address and Haraka utils — MIT
-- Ada URL (IDNA tables) — MIT
+- Haraka and Haraka utils — MIT
 - Unicode data — Unicode License v3
 - Selawik font — SIL Open Font License 1.1
 - Lucide icons — ISC

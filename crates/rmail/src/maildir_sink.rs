@@ -803,24 +803,21 @@ impl MaildirSink {
                 .map_or(0, |d| d.as_secs());
             crate::itip::apply_update(&root, &owner, owns, organiser_home, authserv, message, now);
         }
+        // Without a filter script, "Move mail marked as spam to Junk" is the
+        // default: mail the filter tagged (X-Spam: Yes) goes to Junk too.
         let Some(scripts) = self.sieve.clone() else {
-            return self.keep(address, junk, message);
+            return self.keep(address, junk || spam_tagged(message), message);
         };
         let Ok((resolved, maildir_path)) = self.resolve(address) else {
             return DeliveryResult::Failed(Failure::permanent("5.1.1", "No such user here"));
         };
         let address = resolved;
         let Some(script) = scripts.get(&address) else {
-            return self.keep(&address, junk, message);
+            return self.keep(&address, junk || spam_tagged(message), message);
         };
-        let view = match MessageView::new(message, self.sender.as_deref(), &address) {
-            Ok(view) => view,
-            Err(_) => {
-                return DeliveryResult::Failed(Failure::temporary(
-                    "4.3.0",
-                    "Message cannot be filtered",
-                ));
-            }
+        // Headers beyond the filter's bounds: implicit keep, as for the work budget.
+        let Ok(view) = MessageView::new(message, self.sender.as_deref(), &address) else {
+            return self.keep(&address, junk, message);
         };
         let outcome = match sieve_exec::execute(script, &view) {
             Ok(outcome) => outcome,
@@ -1080,7 +1077,7 @@ impl MaildirSink {
         let keep = window.max(Duration::from_secs(86_400));
         sweep_markers(&marker_dir, std::time::SystemTime::now(), keep);
         let counter = marker_dir.join(VACATION_DAY_COUNTER);
-        let day = crate::reputation_store::unix_now() / 86_400;
+        let day = crate::util::unix_now() / 86_400;
         let sent = vacation_replies_on(&counter, day);
         if sent >= MAX_VACATION_REPLIES_PER_DAY
             || std::fs::create_dir_all(&marker_dir).is_err()
@@ -1428,6 +1425,29 @@ Message-ID: <vacation.{now}.{}@{domain}>\r\nAuto-Submitted: auto-replied (vacati
 Content-Transfer-Encoding: base64\r\n\r\n{wrapped}"
     )
     .into_bytes()
+}
+
+/// The spam filter tagged the message (`X-Spam: Yes` / `X-Spam-Flag: YES`).
+fn spam_tagged(message: &[u8]) -> bool {
+    crate::mime::header_fields(crate::mime::split(message).0)
+        .iter()
+        .any(|(name, value)| {
+            (name == "x-spam" || name == "x-spam-flag") && value.trim().eq_ignore_ascii_case("yes")
+        })
+}
+
+#[cfg(test)]
+mod spam_tag_tests {
+    #[test]
+    fn spam_tags_are_recognised() {
+        assert!(super::spam_tagged(b"X-Spam: Yes\r\nSubject: x\r\n\r\nbody"));
+        assert!(super::spam_tagged(
+            b"Subject: x\r\nX-Spam-Flag: YES\r\n\r\nbody"
+        ));
+        assert!(!super::spam_tagged(
+            b"Subject: X-Spam: Yes\r\n\r\nX-Spam: Yes"
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -2126,6 +2146,38 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
     }
 
     #[test]
+    fn sieve_filters_messages_with_raw_bytes_and_stray_header_lines() {
+        let (root, mail_root) = root();
+        let sieve = scripts(
+            &root.path().join("sieve"),
+            "alice@example.test",
+            "require [\"fileinto\"];\nif header :contains \"subject\" \"invoice\" { fileinto \"Invoices\"; }\n",
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_sieve(sieve);
+        assert_eq!(
+            sink.deliver(
+                "alice@example.test",
+                b" folded first\r\nSubject: Invoice caf\xe9\r\nnot a header\r\n\r\nbody\r\n"
+            ),
+            DeliveryResult::Delivered
+        );
+        let inbox = mail_root.join("example.test").join("alice").join("Maildir");
+        assert_eq!(files(&inbox.join(".Invoices")), 1);
+
+        // Headers past the filter's bounds: implicit keep, not a 4.3.0 defer.
+        let mut giant = b"Subject: Invoice\r\nX: ".to_vec();
+        giant.resize(crate::sieve_exec::MAX_HEADER_BYTES + 64, b'x');
+        giant.extend_from_slice(b"\r\n\r\nbody\r\n");
+        assert_eq!(
+            sink.deliver("alice@example.test", &giant),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(files(&inbox), 1);
+    }
+
+    #[test]
     fn sieve_reject_and_redirect_are_fail_closed() {
         let (root, mail_root) = root();
         let sieve = scripts(
@@ -2320,7 +2372,7 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
             .unwrap();
         // Replies so far were counted (bob's), without scanning markers.
         let counter = markers.join(VACATION_DAY_COUNTER);
-        let day = crate::reputation_store::unix_now() / 86_400;
+        let day = crate::util::unix_now() / 86_400;
         assert!(vacation_replies_on(&counter, day) >= 1);
         assert_eq!(vacation_replies_on(&counter, day + 1), 0);
         std::fs::write(&counter, format!("{day} {MAX_VACATION_REPLIES_PER_DAY}")).unwrap();

@@ -15,11 +15,8 @@
 //! {"cert_pem":"...","key_pem":"...","chain_pem":"...","combined":false}
 //! ```
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -34,8 +31,6 @@ use serde_json::json;
 use crate::admin_auth::AdminAuthorizer;
 
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsAdminLimits {
@@ -184,62 +179,11 @@ impl TlsUploader {
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TlsAdminError> {
-    if let Ok(metadata) = fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-    {
-        return Err(TlsAdminError::Symlink);
-    }
-    let parent = path.parent().ok_or(TlsAdminError::Io)?;
-    if !parent.is_dir() {
-        return Err(TlsAdminError::Io);
-    }
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(TlsAdminError::Io)?,
-        std::process::id(),
-        counter
-    ));
-    let _ = fs::remove_file(&temp);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
-    }
-    let mut file = options.open(&temp).map_err(|_| TlsAdminError::Io)?;
-    let outcome = (|| -> Result<(), TlsAdminError> {
-        file.write_all(bytes).map_err(|_| TlsAdminError::Io)?;
-        file.sync_all().map_err(|_| TlsAdminError::Io)?;
-        drop(file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temp, fs::Permissions::from_mode(mode))
-                .map_err(|_| TlsAdminError::Io)?;
-        }
-        fs::rename(&temp, path).map_err(|_| TlsAdminError::Io)?;
-        sync_dir(parent);
-        Ok(())
-    })();
-    if outcome.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    outcome
+    crate::util::write_atomic(path, bytes, mode).map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput => TlsAdminError::Symlink,
+        _ => TlsAdminError::Io,
+    })
 }
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
 
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -319,6 +263,7 @@ mod tests {
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
         KeyPair, SanType,
     };
+    use std::fs;
     use std::net::{IpAddr, Ipv4Addr};
     use tower::ServiceExt;
 

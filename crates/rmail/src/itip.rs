@@ -36,8 +36,6 @@
 
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-
 /// iCalendar text larger than this is not scheduled or read from mail.
 pub const MAX_ICS_BYTES: usize = 256 * 1024;
 /// Mail larger than this is not searched for a REPLY.
@@ -76,7 +74,7 @@ pub struct Outgoing {
 }
 
 /// Content lines with continuation lines joined.
-fn unfold(text: &str) -> Vec<String> {
+pub(crate) fn unfold(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -94,7 +92,7 @@ fn unfold(text: &str) -> Vec<String> {
 }
 
 /// `(NAME, params, value)`; the value starts at the first `:` outside quotes.
-fn split_line(line: &str) -> (String, &str, &str) {
+pub(crate) fn split_line(line: &str) -> (String, &str, &str) {
     let mut quoted = false;
     let mut colon = line.len();
     for (at, c) in line.char_indices() {
@@ -329,7 +327,7 @@ pub(crate) fn stamp_now() -> String {
 }
 
 fn stamp(now: u64) -> String {
-    let (year, month, day) = crate::queue_dsn::civil_from_days((now / 86_400) as i64);
+    let (year, month, day) = crate::util::civil_from_days((now / 86_400) as i64);
     let rem = now % 86_400;
     format!(
         "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
@@ -671,16 +669,6 @@ fn deleted_instances(
     out
 }
 
-fn wrap_base64(bytes: &[u8]) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mut out = String::with_capacity(encoded.len() + encoded.len() / 38);
-    for chunk in encoded.as_bytes().chunks(76) {
-        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-        out.push_str("\r\n");
-    }
-    out
-}
-
 /// The master VEVENT's lines, for the flat display scan.
 fn master_text(ics: &str) -> String {
     master_lines(&unfold(ics)).join(
@@ -797,8 +785,8 @@ Content-Disposition: attachment; filename=\"invite.ics\"\r\nContent-Transfer-Enc
         to = to.join(",\r\n "),
         subject = crate::webmail::encode_header(&subject),
         date = crate::queue_dsn::rfc5322_date(now),
-        text = wrap_base64(text.as_bytes()),
-        calendar = wrap_base64(ics.as_bytes()),
+        text = crate::webmail::base64_lines(text.as_bytes()),
+        calendar = crate::webmail::base64_lines(ics.as_bytes()),
     )
     .into_bytes()
 }

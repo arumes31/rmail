@@ -13,7 +13,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::imap::AuthenticatedUser;
-use crate::maildir::{Maildir, MaildirLimits};
+use crate::maildir::{Maildir, MaildirLimits, canonical_len};
 use crate::pop3::{MemoryStore, MessageStore, StoredMessage};
 use crate::user_mailbox::user_maildir_path;
 
@@ -122,7 +122,17 @@ impl MaildirMessageStore {
 
     /// Canonical CRLF bytes of one listed message; `None` if it vanished.
     fn load(&self, path: &Path) -> Result<Option<Vec<u8>>, MaildirStoreError> {
-        match std::fs::read(path) {
+        let raw = match std::fs::read(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match relocate(self.active()?.0.root(), path) {
+                    Ok(Some(moved)) => std::fs::read(moved),
+                    Ok(None) => return Ok(None),
+                    Err(_) => return Err(MaildirStoreError::Unavailable),
+                }
+            }
+            other => other,
+        };
+        match raw {
             Ok(raw) if raw.len() as u64 > self.limits.max_message_bytes => {
                 Err(MaildirStoreError::Limit)
             }
@@ -202,7 +212,7 @@ impl MessageStore for MaildirMessageStore {
                 .list(MaildirLimits {
                     max_message_bytes: self.limits.max_message_bytes,
                     max_entries: self.limits.max_messages.min(limit),
-                    max_flags: 5,
+                    max_flags: crate::maildir::MAX_FLAG_COUNT,
                 })
                 .map_err(|_| MaildirStoreError::Unavailable)?;
             if listing.truncated {
@@ -231,13 +241,8 @@ impl MessageStore for MaildirMessageStore {
                 if entry.bytes > self.limits.max_message_bytes {
                     continue;
                 }
-                let octets = match virtual_size(&entry.unique) {
-                    Some(size) => size,
-                    None => {
-                        let raw = std::fs::read(&entry.path)
-                            .map_err(|_| MaildirStoreError::Unavailable)?;
-                        canonical_len(&raw)
-                    }
+                let Some(octets) = listed_octets(&entry.unique, &entry.path)? else {
+                    continue;
                 };
                 messages.push(StoredMessage::new(uidl.clone(), octets));
                 cache.insert(
@@ -308,14 +313,22 @@ impl MessageStore for MaildirMessageStore {
             let Some(message) = cache.remove(uid) else {
                 continue;
             };
-            match std::fs::remove_file(&message.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    cache.insert(uid.clone(), message);
-                    result = Err(MaildirStoreError::Unavailable);
-                    break;
+            // IMAP may have renamed the file since LIST: delete it where it is
+            // now, and forget the UID only once no copy of the message is left.
+            let outcome = match std::fs::remove_file(&message.path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match relocate(maildir.root(), &message.path) {
+                        Ok(Some(moved)) => std::fs::remove_file(moved),
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    }
                 }
+                other => other,
+            };
+            if outcome.is_err() {
+                cache.insert(uid.clone(), message);
+                result = Err(MaildirStoreError::Unavailable);
+                break;
             }
             if let Some(name) = message.path.file_name().and_then(|n| n.to_str()) {
                 removed.push(name.to_owned());
@@ -326,6 +339,29 @@ impl MessageStore for MaildirMessageStore {
         let _ = crate::uidlist::forget(maildir.root(), &names);
         result
     }
+}
+
+/// Where a listed file is now, after another session (IMAP) renamed it, e.g.
+/// `new/X` to `cur/X:2,S`: same unique name, any flags. `None` when gone.
+fn relocate(root: &Path, listed: &Path) -> std::io::Result<Option<PathBuf>> {
+    let Some(name) = listed.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let unique = name.rsplit_once(":2,").map_or(name, |(unique, _)| unique);
+    for sub in ["cur", "new"] {
+        for entry in std::fs::read_dir(root.join(sub))? {
+            let entry = entry?;
+            let found = entry.file_name();
+            let Some(found) = found.to_str() else {
+                continue;
+            };
+            let same = found.rsplit_once(":2,").map_or(found, |(unique, _)| unique) == unique;
+            if same && entry.file_type()?.is_file() {
+                return Ok(Some(entry.path()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Canonical POP3 text: every LF and bare CR becomes CRLF and CRLF is
@@ -360,35 +396,16 @@ pub(crate) fn canonicalize(raw: &[u8]) -> Result<Vec<u8>, MaildirStoreError> {
     Ok(out)
 }
 
-/// Length of [`canonicalize`]'s output without building it.
-fn canonical_len(raw: &[u8]) -> u64 {
-    let mut len = 0u64;
-    let mut index = 0usize;
-    while index < raw.len() {
-        match raw[index] {
-            b'\r' => {
-                len += 2;
-                index += if raw.get(index + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-            }
-            b'\n' => {
-                len += 2;
-                index += 1;
-            }
-            _ => {
-                len += 1;
-                index += 1;
-            }
-        }
+/// POP3 size of a listed message; `None` if it vanished (renamed or expunged) mid-listing, like `load()`.
+fn listed_octets(unique: &str, path: &Path) -> Result<Option<u64>, MaildirStoreError> {
+    if let Some(size) = virtual_size(unique) {
+        return Ok(Some(size));
     }
-    let ends_crlf = matches!(raw.last(), Some(b'\r' | b'\n'));
-    if !raw.is_empty() && !ends_crlf {
-        len += 2;
+    match std::fs::read(path) {
+        Ok(raw) => Ok(Some(canonical_len(&raw))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(MaildirStoreError::Unavailable),
     }
-    len
 }
 
 /// Dovecot's `,W=<size>` field: the CRLF size, so listing needs no read.
@@ -530,11 +547,6 @@ impl MessageStore for ServedPop3Store {
     }
 }
 
-/// Validate a configured mail root for the listener.
-pub fn root_exists(root: &Path) -> bool {
-    root.is_dir()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +677,34 @@ mod tests {
     }
 
     #[test]
+    fn deletions_and_reads_follow_a_file_renamed_by_imap() {
+        let (_root, _mail_root, mut store, maildir) = setup();
+        let delivered = maildir.deliver(b"one", MaildirLimits::default()).unwrap();
+        store.activate(&user()).unwrap();
+        let uid = store.list_messages("alice", 10).unwrap()[0].uid.clone();
+        // IMAP marks it \Seen meanwhile: new/X becomes cur/X:2,S.
+        let moved = maildir
+            .set_flags(&delivered, &['S'], MaildirLimits::default())
+            .unwrap();
+        assert_eq!(
+            store.read_message("alice", &uid, 100).unwrap().unwrap(),
+            b"one\r\n"
+        );
+        assert!(store.read_top("alice", &uid, 0, 100).unwrap().is_some());
+        store
+            .commit_deletions("alice", std::slice::from_ref(&uid))
+            .unwrap();
+        assert!(!moved.path.exists());
+        assert!(
+            maildir
+                .list(MaildirLimits::default())
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn limits_and_invalid_users_fail_closed() {
         let (_root, mail_root, mut store, maildir) = setup();
         for message in [b"one".as_slice(), b"two".as_slice()] {
@@ -747,6 +787,33 @@ mod tests {
             .collect();
         assert_eq!(again.len(), 2);
         assert!(again.iter().all(|uid| uids.contains(&uid.as_str())));
+    }
+
+    #[test]
+    fn delivered_names_carry_sizes_and_listing_trusts_them() {
+        let (_root, _mail_root, mut store, maildir) = setup();
+        let entry = maildir
+            .deliver(b"Subject: x\n\nbody\n", MaildirLimits::default())
+            .unwrap();
+        assert!(entry.unique.ends_with(",S=17,W=20"), "{}", entry.unique);
+        // Listing must use W= without reading: changed bytes do not change octets.
+        std::fs::write(&entry.path, b"x").unwrap();
+        store.activate(&user()).unwrap();
+        assert_eq!(store.list_messages("alice", 10).unwrap()[0].octets, 20);
+    }
+
+    #[test]
+    fn vanished_message_without_size_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            listed_octets("1.000000001.1.1.host", &root.path().join("gone")),
+            Ok(None)
+        );
+        std::fs::write(root.path().join("here"), b"a\nb").unwrap();
+        assert_eq!(
+            listed_octets("1.000000001.1.1.host", &root.path().join("here")),
+            Ok(Some(6))
+        );
     }
 
     #[test]

@@ -161,7 +161,7 @@ async fn admin_users_postgres_contract() {
     );
     let store = SessionStore::new(SessionLimits::default()).unwrap();
     store
-        .login(&lookup, ADMIN, ADMIN_PASSWORD, 1_000, None)
+        .login_with_code(&lookup, ADMIN, ADMIN_PASSWORD, None, 1_000, None)
         .await
         .expect("session login");
     let recorded: bool =
@@ -178,7 +178,7 @@ async fn admin_users_postgres_contract() {
         .unwrap();
     assert_eq!(
         store
-            .login(&lookup, ADMIN, ADMIN_PASSWORD, 2_000, None)
+            .login_with_code(&lookup, ADMIN, ADMIN_PASSWORD, None, 2_000, None)
             .await
             .unwrap_err(),
         SessionError::InvalidCredentials
@@ -212,14 +212,21 @@ async fn admin_users_postgres_contract() {
     let store = SessionStore::new(SessionLimits::default()).unwrap();
     assert_eq!(
         store
-            .login(&lookup, "mbox@example.test", MAILBOX_PASSWORD, 0, None)
+            .login_with_code(
+                &lookup,
+                "mbox@example.test",
+                MAILBOX_PASSWORD,
+                None,
+                0,
+                None
+            )
             .await
             .unwrap_err(),
         SessionError::InvalidUsername
     );
     assert_eq!(
         store
-            .login(&lookup, "mbox", MAILBOX_PASSWORD, 0, None)
+            .login_with_code(&lookup, "mbox", MAILBOX_PASSWORD, None, 0, None)
             .await
             .unwrap_err(),
         SessionError::InvalidCredentials
@@ -232,13 +239,13 @@ async fn admin_users_postgres_contract() {
         .unwrap();
     assert_eq!(
         store
-            .login(&lookup, "mbox", MAILBOX_PASSWORD, 0, None)
+            .login_with_code(&lookup, "mbox", MAILBOX_PASSWORD, None, 0, None)
             .await
             .unwrap_err(),
         SessionError::InvalidCredentials
     );
     store
-        .login(&lookup, "mbox", b"separate admin secret", 0, None)
+        .login_with_code(&lookup, "mbox", b"separate admin secret", None, 0, None)
         .await
         .expect("admin password works");
     // Leave the identity tables as found for the other passdb contracts.
@@ -249,10 +256,11 @@ async fn admin_users_postgres_contract() {
     // Managing admins needs a real admin session (not a machine token).
     let sessions = std::sync::Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
     let (token, _, _) = sessions
-        .login(
+        .login_with_code(
             &lookup,
             "mbox",
             b"separate admin secret",
+            None,
             rmail::failure_throttle::now_ms(),
             None,
         )
@@ -309,7 +317,14 @@ async fn admin_users_postgres_contract() {
     .await;
     assert_eq!(status, 400);
     store
-        .login(&lookup, "second-admin", b"second admin password", 0, None)
+        .login_with_code(
+            &lookup,
+            "second-admin",
+            b"second admin password",
+            None,
+            0,
+            None,
+        )
         .await
         .expect("new admin can sign in");
 
@@ -348,7 +363,14 @@ async fn admin_users_postgres_contract() {
     }
     let domain_store = SessionStore::new(SessionLimits::default()).unwrap();
     let (domain_token, role, _) = domain_store
-        .login(&lookup, "dom-admin", b"domain admin password", 0, None)
+        .login_with_code(
+            &lookup,
+            "dom-admin",
+            b"domain admin password",
+            None,
+            0,
+            None,
+        )
         .await
         .expect("domain admin signs in");
     assert_eq!(role, Role::Domain);

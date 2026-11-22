@@ -167,12 +167,6 @@ fn exempt(ip: IpAddr) -> bool {
     }
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 impl Greylist {
     pub fn new(pool: PgPool) -> Arc<Self> {
         Self::with_file(pool, None)
@@ -244,13 +238,7 @@ impl Greylist {
 
     /// Load the stored settings (startup).
     pub async fn load(&self) {
-        let value: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
-                .bind(KEY)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
+        let value = crate::admin_settings::startup_setting(&self.pool, KEY).await;
         if let Some(settings) = value.and_then(|v| serde_json::from_value(v).ok())
             && let Ok(mut current) = self.settings.lock()
         {
@@ -264,7 +252,7 @@ impl Greylist {
 
     /// Seconds the client still has to wait, or `None` to accept.
     pub fn check(&self, ip: IpAddr, sender: &str, recipients: &[String]) -> Option<u64> {
-        self.check_at(ip, sender, recipients, now_secs())
+        self.check_at(ip, sender, recipients, crate::util::unix_now())
     }
 
     fn check_at(&self, ip: IpAddr, sender: &str, recipients: &[String], now: u64) -> Option<u64> {

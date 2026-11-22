@@ -358,7 +358,7 @@ pub(crate) fn from_count(message: &[u8]) -> usize {
 
 /// Unfolded value of the (first) `From:` header: the one webmail and IMAP
 /// display, so policy checks act on the sender the reader sees.
-fn first_from_value(message: &[u8]) -> Option<String> {
+pub(crate) fn first_from_value(message: &[u8]) -> Option<String> {
     let (headers, _) = split_message(message)?;
     let field = headers
         .iter()
@@ -412,7 +412,7 @@ fn single_mailbox(value: &str) -> bool {
 /// comments, or else the whole comment-free value, which must then be one
 /// token. Brackets inside a display name or comment are text, so
 /// `"A <x@y>" <z@w>` and `z@w (A <x@y>)` both yield `z@w`.
-fn addr_spec(value: &str) -> Option<String> {
+pub(crate) fn addr_spec(value: &str) -> Option<String> {
     addr_spec_parts(value).map(|(address, _)| address)
 }
 

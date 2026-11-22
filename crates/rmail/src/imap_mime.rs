@@ -343,22 +343,28 @@ fn address_list(value: Option<&str>) -> String {
     }
 }
 
-/// Split at commas outside quotes, angle brackets and comments.
-fn split_addresses(value: &str) -> Vec<String> {
+/// Split at commas (and group-ending semicolons) outside quotes, angle
+/// brackets and comments; comments are dropped.
+pub(crate) fn split_addresses(value: &str) -> Vec<String> {
     let mut out = vec![String::new()];
-    let (mut quoted, mut angle, mut comment) = (false, false, 0u32);
+    let (mut quoted, mut escaped, mut angle, mut comment) = (false, false, false, 0u32);
     for c in value.chars() {
-        match c {
-            '"' if comment == 0 => quoted = !quoted,
-            '<' if !quoted && comment == 0 => angle = true,
-            '>' if !quoted && comment == 0 => angle = false,
-            '(' if !quoted => comment += 1,
-            ')' if !quoted && comment > 0 => comment -= 1,
-            ',' if !quoted && !angle && comment == 0 => {
-                out.push(String::new());
-                continue;
+        if escaped {
+            escaped = false;
+        } else {
+            match c {
+                '\\' if quoted || comment > 0 => escaped = true,
+                '"' if comment == 0 => quoted = !quoted,
+                '<' if !quoted && comment == 0 => angle = true,
+                '>' if !quoted && comment == 0 => angle = false,
+                '(' if !quoted => comment += 1,
+                ')' if !quoted && comment > 0 => comment -= 1,
+                ',' | ';' if !quoted && !angle && comment == 0 => {
+                    out.push(String::new());
+                    continue;
+                }
+                _ => {}
             }
-            _ => {}
         }
         if comment == 0
             && c != ')'
@@ -476,6 +482,14 @@ mod tests {
     use super::*;
 
     const MIXED: &[u8] = b"From: \"Ann B\" <ann@example.com>\r\nTo: bob@example.org, \"C, D\" <cd@example.net>\r\nSubject: Hi\r\nMessage-ID: <m1@example.com>\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\npreamble\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\nthere\r\n--b1\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nUERG\r\n--b1\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nContent-Type: text/plain\r\n\r\ninner body\r\n--b1--\r\nepilogue\r\n";
+
+    #[test]
+    fn address_splitting_ignores_commas_in_comments_quotes_and_escapes() {
+        assert_eq!(
+            crate::activesync::addresses("a@b.example (Doe, Jane), \"x\\\", y\" <C@D.example>;"),
+            vec!["a@b.example", "c@d.example"]
+        );
+    }
 
     #[test]
     fn delimiter_floods_stop_at_the_part_budget() {

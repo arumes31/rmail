@@ -11,6 +11,7 @@
 //! subdirectories reject symlinks; listing is entry-bounded and reports
 //! truncation/skips instead of silently claiming completeness.
 
+use crate::util::sync_dir;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -971,16 +972,6 @@ fn create_private_dir(path: &Path) -> Result<(), QueueError> {
     }
     Ok(())
 }
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
 
 /// Temp files left by a crash mid-write. Writes finish in seconds, so an hour
 /// old file is never in flight; bounded so startup stays fast.

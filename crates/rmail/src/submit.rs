@@ -674,7 +674,7 @@ impl SubmitSink {
                 )
             }
         };
-        let now = crate::reputation_store::unix_now();
+        let now = crate::util::unix_now();
         let mut queued = false;
         for (recipient, scope) in notice_targets(flags, &kind, user, notices.admin.as_deref()) {
             let resets = match self.runtime.block_on(
@@ -719,7 +719,7 @@ impl SubmitSink {
         let Some(admin) = notices.admin.as_deref() else {
             return;
         };
-        let now = crate::reputation_store::unix_now();
+        let now = crate::util::unix_now();
         if !count_scan_refusal(&SCAN_REFUSALS, &account.address, now / 86_400) {
             return;
         }
@@ -1070,7 +1070,7 @@ impl SubmitSink {
         if let Some(known) = self.services.known.as_ref()
             && let Ok(mut known) = known.lock()
         {
-            let now = crate::reputation_store::unix_now();
+            let now = crate::util::unix_now();
             for recipient in recipients {
                 let _ = known.add(recipient, now);
             }

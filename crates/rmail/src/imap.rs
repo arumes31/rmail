@@ -75,13 +75,20 @@ pub struct ImapLimits {
 
 /// Largest literal accepted before login (credentials only).
 const PRE_AUTH_LITERAL_BYTES: usize = 64 * 1024;
+/// Longest command line accepted before login.
+const PRE_AUTH_LINE_BYTES: usize = 8 * 1024;
 /// Message bytes one COPY/MOVE may read to train the spam filter.
 const LEARN_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 impl Default for ImapLimits {
     fn default() -> Self {
         Self {
-            max_command_line_bytes: 8_192,
+            // Clients send UID sets listing every message of a folder with
+            // years of deletions (a 43k-message archive had 4,681 ranges,
+            // ~56 KB; a fragmented 100k folder can need ~1 MiB). Refusing them
+            // left the client without headers (empty messages dated 1970).
+            // Before login the line stays at PRE_AUTH_LINE_BYTES.
+            max_command_line_bytes: 1_048_576,
             // A 50 MiB SMTP message plus the headers delivery adds must fit an
             // APPEND (Sent copies) and a full BODY[] FETCH.
             max_command_bytes: 55_574_528,
@@ -91,7 +98,7 @@ impl Default for ImapLimits {
             max_messages: 1_000_000,
             max_message_bytes: 67_108_864, // APPEND of 50 MiB sent copies
             max_fetch_items: 32,
-            max_sequence_ranges: 256,
+            max_sequence_ranges: 100_000,
             max_search_terms: 128,
             max_search_depth: 8,
             max_response_bytes: 67_108_864,
@@ -273,6 +280,23 @@ pub trait Mailbox {
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError>;
     fn subscriptions(&self) -> Result<Vec<String>, MailboxError>;
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError>;
+    /// UIDVALIDITY alone, or `None` if the mailbox does not exist.
+    fn uid_validity(&self, mailbox: &str) -> Result<Option<u32>, MailboxError> {
+        Ok(self
+            .snapshot(mailbox)?
+            .map(|snapshot| snapshot.uid_validity))
+    }
+    /// `(messages, unseen)`, or `None` if the mailbox does not exist.
+    fn counts(&self, mailbox: &str) -> Result<Option<(usize, usize)>, MailboxError> {
+        Ok(self.snapshot(mailbox)?.map(|snapshot| {
+            let unseen = snapshot
+                .messages
+                .iter()
+                .filter(|message| !has_flag(&message.flags, "\\Seen"))
+                .count();
+            (snapshot.messages.len(), unseen)
+        }))
+    }
     /// Fill `message.raw` when the snapshot left it unloaded.
     fn load_body(&self, _mailbox: &str, _message: &mut Message) -> Result<(), MailboxError> {
         Ok(())
@@ -356,6 +380,13 @@ pub trait Mailbox {
     /// Hierarchy delimiter used by LIST/LSUB responses and `%` matching.
     fn delimiter(&self) -> char {
         '/'
+    }
+    /// One message of the current snapshot by UID (body not loaded), or
+    /// `None`; a backend may skip building the whole snapshot.
+    fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
+        Ok(self
+            .snapshot(mailbox)?
+            .and_then(|s| s.messages.into_iter().find(|m| m.uid == uid)))
     }
 }
 
@@ -1027,10 +1058,9 @@ impl CommandDecoder {
 
     fn take_line(&mut self, max_line: usize) -> LineRead {
         let available = self.available();
-        let Some(position) = self.buf[self.start..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-        else {
+        // memchr: a signed-in client may trickle a 1 MiB line, and each
+        // arriving chunk rescans what is buffered.
+        let Some(position) = memchr::memchr(b'\n', &self.buf[self.start..]) else {
             if available > max_line {
                 return LineRead::TooLong { skip: true };
             }
@@ -1303,6 +1333,17 @@ impl FetchItem {
         )
     }
 
+    /// Whether the header block alone answers it (no full message read).
+    fn header_only(&self) -> bool {
+        match self {
+            FetchItem::Envelope | FetchItem::Rfc822(Section::Header) => true,
+            FetchItem::Body { part, section, .. } => {
+                part.is_empty() && matches!(section, Section::Header | Section::HeaderFields { .. })
+            }
+            _ => false,
+        }
+    }
+
     /// Whether fetching it marks the message \Seen.
     fn sets_seen(&self) -> bool {
         matches!(
@@ -1359,10 +1400,25 @@ enum SearchKey {
     And(Vec<SearchKey>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct SequenceSet {
     ranges: Vec<SequenceRange>,
+    /// The ranges resolved for one `*` value, sorted and merged, so a check
+    /// is a binary search: commands may carry 100,000 ranges and be matched
+    /// against every message of a large folder.
+    resolved: std::cell::RefCell<Option<ResolvedRanges>>,
 }
+
+/// The `*` value the ranges were resolved for, and the merged intervals.
+type ResolvedRanges = (u32, Vec<(u32, u32)>);
+
+impl PartialEq for SequenceSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranges == other.ranges
+    }
+}
+
+impl Eq for SequenceSet {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SequenceRange {
@@ -1378,12 +1434,29 @@ enum SequenceValue {
 
 impl SequenceSet {
     fn includes(&self, value: u32, star: u32) -> bool {
-        self.ranges.iter().any(|range| {
-            let from = range.from.resolve(star);
-            let to = range.to.resolve(star);
-            let (low, high) = if from <= to { (from, to) } else { (to, from) };
-            value >= low && value <= high
-        })
+        let mut cache = self.resolved.borrow_mut();
+        if cache.as_ref().is_none_or(|(cached, _)| *cached != star) {
+            let mut intervals: Vec<(u32, u32)> = self
+                .ranges
+                .iter()
+                .map(|range| {
+                    let (from, to) = (range.from.resolve(star), range.to.resolve(star));
+                    if from <= to { (from, to) } else { (to, from) }
+                })
+                .collect();
+            intervals.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+            for (low, high) in intervals {
+                match merged.last_mut() {
+                    Some(last) if low <= last.1.saturating_add(1) => last.1 = last.1.max(high),
+                    _ => merged.push((low, high)),
+                }
+            }
+            *cache = Some((star, merged));
+        }
+        let merged = &cache.as_ref().expect("filled above").1;
+        let at = merged.partition_point(|&(low, _)| low <= value);
+        at > 0 && value <= merged[at - 1].1
     }
 }
 
@@ -2172,7 +2245,10 @@ fn parse_sequence_set(value: &str, max_ranges: usize) -> Result<SequenceSet, Par
         }
         ranges.push(SequenceRange { from, to });
     }
-    Ok(SequenceSet { ranges })
+    Ok(SequenceSet {
+        ranges,
+        resolved: std::cell::RefCell::new(None),
+    })
 }
 
 fn parse_sequence_value(value: &str) -> Result<SequenceValue, ParseError> {
@@ -2537,6 +2613,15 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     output_paused: bool,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     learner: Option<crate::spam_learn::Learner>,
+    /// The last folder listing, reused while the folder's change token is
+    /// unchanged: a 43k-message folder took ~0.5 s to list on every command.
+    snapshot_cache: std::sync::Mutex<Option<SnapshotCache>>,
+}
+
+struct SnapshotCache {
+    mailbox: String,
+    token: Vec<std::time::SystemTime>,
+    snapshot: MailboxSnapshot,
 }
 
 /// One login waiting for an asynchronous passdb decision.
@@ -2601,6 +2686,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             output_paused: false,
             stats: None,
             learner: None,
+            snapshot_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -2829,6 +2915,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 // Before login only LOGIN/AUTHENTICATE literals make sense:
                 // an anonymous peer gets no message-sized buffer.
                 limits.max_literal_bytes = limits.max_literal_bytes.min(PRE_AUTH_LITERAL_BYTES);
+                // Long UID sets are for signed-in clients only.
+                limits.max_command_line_bytes =
+                    limits.max_command_line_bytes.min(PRE_AUTH_LINE_BYTES);
                 // A larger command is refused outright (connection closed)
                 // instead of being read and discarded byte by byte.
                 limits.max_command_bytes = limits
@@ -3265,7 +3354,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         selected: &SelectedMailbox,
         tag: &str,
     ) -> Result<MailboxSnapshot, Vec<Vec<u8>>> {
-        match self.mailbox.snapshot(&selected.name) {
+        match self.listing(&selected.name, self.mailbox.change_token(&selected.name)) {
             Ok(Some(snapshot)) => {
                 if snapshot.messages.len() > self.limits.max_messages {
                     Err(vec![tagged_no(
@@ -3279,6 +3368,35 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Ok(None) => Err(vec![tagged_no(tag, "[NONEXISTENT] Mailbox does not exist")]),
             Err(error) => Err(vec![tagged_no(tag, mailbox_error_text(error))]),
         }
+    }
+
+    /// The folder's snapshot, reused while `token` (taken by the caller
+    /// before listing) matches the cached one. A `None` token, as right
+    /// after a change or for backends without one, always lists afresh.
+    fn listing(
+        &self,
+        mailbox: &str,
+        token: Option<Vec<std::time::SystemTime>>,
+    ) -> Result<Option<MailboxSnapshot>, MailboxError> {
+        if let Some(token) = &token
+            && let Ok(cache) = self.snapshot_cache.lock()
+            && let Some(cached) = cache.as_ref()
+            && cached.mailbox == mailbox
+            && cached.token == *token
+        {
+            return Ok(Some(cached.snapshot.clone()));
+        }
+        let listed = self.mailbox.snapshot(mailbox);
+        if let (Some(token), Ok(Some(snapshot)), Ok(mut cache)) =
+            (token, &listed, self.snapshot_cache.lock())
+        {
+            *cache = Some(SnapshotCache {
+                mailbox: mailbox.to_owned(),
+                token,
+                snapshot: snapshot.clone(),
+            });
+        }
+        listed
     }
 
     fn handle_list(
@@ -3408,7 +3526,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         };
         // Taken before the snapshot, so a change during the scan is not missed.
         let token = self.mailbox.change_token(&selected.name);
-        let Ok(Some(snapshot)) = self.mailbox.snapshot(&selected.name) else {
+        // Nothing changed since the client was last brought up to date.
+        if token.is_some() && token == selected.change_token {
+            return Vec::new();
+        }
+        let Ok(Some(snapshot)) = self.listing(&selected.name, token.clone()) else {
             return Vec::new();
         };
         let current: std::collections::HashMap<u32, &Vec<String>> = snapshot
@@ -3425,9 +3547,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         for index in (0..selected.known.len()).rev() {
             if !current.contains_key(&selected.known[index].0) {
                 out.push(untagged(&format!("{} EXPUNGE", index + 1)));
-                selected.known.remove(index);
             }
         }
+        selected.known.retain(|(uid, _)| current.contains_key(uid));
         for (index, (uid, flags)) in selected.known.iter_mut().enumerate() {
             if let Some(now) = current.get(uid)
                 && *now != flags
@@ -3550,8 +3672,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if message.len() > self.limits.max_message_bytes {
             return vec![tagged_no(&tag, "[LIMIT] Message too large")];
         }
-        let uid_validity = match self.mailbox.snapshot(&mailbox) {
-            Ok(Some(snapshot)) => snapshot.uid_validity,
+        let uid_validity = match self.mailbox.uid_validity(&mailbox) {
+            Ok(Some(uid_validity)) => uid_validity,
             Ok(None) => return vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")],
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
@@ -3605,7 +3727,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let permanent = if read_only {
             ""
         } else {
-            "\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*"
+            // No `\*`: the Maildir store keeps only system flags, not keywords.
+            "\\Answered \\Flagged \\Deleted \\Seen \\Draft"
         };
         let status = if read_only { "READ-ONLY" } else { "READ-WRITE" };
         let command = if read_only { "EXAMINE" } else { "SELECT" };
@@ -3647,36 +3770,56 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         mailbox: String,
         items: Vec<StatusItem>,
     ) -> Vec<Vec<u8>> {
-        let snapshot = match self.mailbox.snapshot(&mailbox) {
-            Ok(Some(snapshot)) => snapshot,
+        // Only UIDNEXT/UIDVALIDITY need the uidlist; counts come from names alone.
+        let needs_uids = items
+            .iter()
+            .any(|item| matches!(item, StatusItem::UidNext | StatusItem::UidValidity));
+        let found = if needs_uids {
+            self.mailbox.snapshot(&mailbox).map(|snapshot| {
+                snapshot.map(|snapshot| {
+                    let uid_next = snapshot
+                        .messages
+                        .iter()
+                        .map(|message| message.uid)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                        .max(snapshot.uid_next);
+                    let unseen = snapshot
+                        .messages
+                        .iter()
+                        .filter(|message| !has_flag(&message.flags, "\\Seen"))
+                        .count();
+                    (
+                        snapshot.messages.len(),
+                        unseen,
+                        uid_next,
+                        snapshot.uid_validity,
+                    )
+                })
+            })
+        } else {
+            self.mailbox
+                .counts(&mailbox)
+                .map(|counts| counts.map(|(total, unseen)| (total, unseen, 0, 0)))
+        };
+        let (total, unseen, uid_next, uid_validity) = match found {
+            Ok(Some(found)) => found,
             Ok(None) => {
                 return vec![tagged_no(&tag, "[NONEXISTENT] Mailbox does not exist")];
             }
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
-        if snapshot.messages.len() > self.limits.max_messages {
+        if total > self.limits.max_messages {
             return vec![tagged_no(&tag, "[LIMIT] Mailbox has too many messages")];
         }
-        let uid_next = snapshot
-            .messages
-            .iter()
-            .map(|message| message.uid)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(snapshot.uid_next);
-        let unseen = snapshot
-            .messages
-            .iter()
-            .filter(|message| !has_flag(&message.flags, "\\Seen"))
-            .count();
         let mut rendered = Vec::with_capacity(items.len());
         for item in items {
             rendered.push(match item {
-                StatusItem::Messages => format!("MESSAGES {}", snapshot.messages.len()),
+                StatusItem::Messages => format!("MESSAGES {total}"),
                 StatusItem::Recent => "RECENT 0".to_owned(),
                 StatusItem::UidNext => format!("UIDNEXT {uid_next}"),
-                StatusItem::UidValidity => format!("UIDVALIDITY {}", snapshot.uid_validity),
+                StatusItem::UidValidity => format!("UIDVALIDITY {uid_validity}"),
                 StatusItem::Unseen => format!("UNSEEN {unseen}"),
             });
         }
@@ -3725,7 +3868,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             let loaded;
             let message = if effective.iter().any(FetchItem::needs_body) {
-                match self.with_body(&selected.name, message) {
+                // Phones fetch headers of thousands of messages at once; for
+                // those only the header block is read, not every message.
+                let headers_only = effective
+                    .iter()
+                    .filter(|item| item.needs_body())
+                    .all(FetchItem::header_only);
+                let loaded_message = if headers_only {
+                    let mut copy = message.clone();
+                    self.mailbox
+                        .load_header(&selected.name, &mut copy)
+                        .map(|()| copy)
+                } else {
+                    self.with_body(&selected.name, message)
+                };
+                match loaded_message {
                     Ok(full) => {
                         loaded = full;
                         &loaded
@@ -4677,6 +4834,80 @@ pub(crate) async fn until_login<T>(
     }
 }
 
+/// Accept loop shared by the IMAP, POP3 and ManageSieve listeners: serve until
+/// `stop` fires, refusing blocked addresses, connections over the `permits`
+/// cap and over the per-address limit (answered with `busy_reply` when set).
+/// `session` builds the task for one accepted connection.
+pub(crate) async fn serve_sessions<F, Fut>(
+    listener: tokio::net::TcpListener,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    auditor: Option<&crate::login_audit::LoginAuditor>,
+    protocol: &'static str,
+    busy_reply: Option<&'static [u8]>,
+    mut session: F,
+) where
+    F: FnMut(tokio::net::TcpStream, std::net::SocketAddr, LoginSlot) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut sessions = tokio::task::JoinSet::new();
+    let slots = std::sync::Arc::new(ConnectionSlots::default());
+
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            joined = sessions.join_next(), if !sessions.is_empty() => {
+                // A panicked session is contained; the listener keeps serving.
+                // Panic text may carry session data, so only the event is logged.
+                if matches!(joined, Some(Err(_))) {
+                    eprintln!("{protocol} session panicked");
+                }
+            }
+            accepted = listener.accept() => {
+                // accept() also reports per-connection network errors and
+                // EMFILE; one bad client must not stop the listener.
+                let Ok((stream, peer)) = accepted else {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                };
+                // Addresses with too many failed logins are refused for a while.
+                if auditor.is_some_and(|a| a.is_blocked(peer.ip())) {
+                    continue;
+                }
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let Some(slot) = LoginSlot::acquire(&slots, peer.ip()) else {
+                    if let Some(reply) = busy_reply {
+                        let mut stream = stream;
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, reply).await;
+                    }
+                    continue;
+                };
+                let task = session(stream, peer, slot);
+                sessions.spawn(async move {
+                    let _permit = permit;
+                    task.await;
+                });
+            }
+        }
+    }
+
+    sessions.abort_all();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while sessions.join_next().await.is_some() {}
+    })
+    .await;
+}
+
 fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
     static SESSIONS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
@@ -4701,78 +4932,56 @@ pub async fn serve(
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
-    let mut sessions = tokio::task::JoinSet::new();
-    let permits = session_permits();
-    let slots = std::sync::Arc::new(ConnectionSlots::default());
-
-    loop {
-        if *stop.borrow() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
-                }
+    let busy = (!implicit_tls).then_some(&b"* BYE Too many connections from your address\r\n"[..]);
+    serve_sessions(
+        listener,
+        stop,
+        session_permits(),
+        auditor.as_deref(),
+        "imap",
+        busy,
+        |stream, _peer, slot| {
+            let tls = tls.clone();
+            let passdb = passdb.clone();
+            let mail_root = mail_root.clone();
+            let auditor = auditor.clone();
+            let home_lookup = home_lookup.clone();
+            let stats = stats.clone();
+            let registry = registry.clone();
+            let learner = learner.clone();
+            let throttle = throttle.clone();
+            async move {
+                // Clients keep IMAP connections open; inactivity ends them.
+                let now = tokio::time::Instant::now();
+                let deadline = now + std::time::Duration::from_secs(24 * 3600);
+                // The whole pre-login phase (TLS handshake, writes, login) is bounded.
+                let authenticated = slot.authenticated();
+                let session = handle_imap_session(
+                    stream,
+                    implicit_tls,
+                    require_tls,
+                    passdb,
+                    mail_root,
+                    auditor,
+                    home_lookup,
+                    stats,
+                    registry,
+                    tls,
+                    learner,
+                    throttle,
+                    slot,
+                    deadline,
+                );
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    until_login(authenticated, now + LOGIN_TIMEOUT, session),
+                )
+                .await;
             }
-            joined = sessions.join_next(), if !sessions.is_empty() => {
-                // A panicked session is contained; the listener keeps serving.
-                // Panic text may carry session data, so only the event is logged.
-                if matches!(joined, Some(Err(_))) {
-                    eprintln!("imap session panicked");
-                }
-            }
-            accepted = listener.accept() => {
-                // accept() also reports per-connection network errors and
-                // EMFILE; one bad client must not stop the listener.
-                let Ok((stream, peer)) = accepted else {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                };
-                // Addresses with too many failed logins are refused for a while.
-                if auditor.as_ref().is_some_and(|a| a.is_blocked(peer.ip())) {
-                    continue;
-                }
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let Some(slot) = LoginSlot::acquire(&slots, peer.ip()) else {
-                    if !implicit_tls {
-                        let mut stream = stream;
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"* BYE Too many connections from your address\r\n").await;
-                    }
-                    continue;
-                };
-                let tls = tls.clone();
-                let passdb = passdb.clone();
-                let mail_root = mail_root.clone();
-                let auditor = auditor.clone();
-                let home_lookup = home_lookup.clone();
-                let stats = stats.clone();
-                let registry = registry.clone();
-                let learner = learner.clone();
-                let throttle = throttle.clone();
-                sessions.spawn(async move {
-                    let _permit = permit;
-                    // Clients keep IMAP connections open; inactivity ends them.
-                    let now = tokio::time::Instant::now();
-                    let deadline = now + std::time::Duration::from_secs(24 * 3600);
-                    // The whole pre-login phase (TLS handshake, writes, login) is bounded.
-                    let authenticated = slot.authenticated();
-                    let session = handle_imap_session(stream, implicit_tls, require_tls, passdb, mail_root, auditor, home_lookup, stats, registry, tls, learner, throttle, slot, deadline);
-                    let _ = tokio::time::timeout_at(deadline, until_login(authenticated, now + LOGIN_TIMEOUT, session)).await;
-                });
-            }
-        }
-    }
-
-    sessions.abort_all();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while sessions.join_next().await.is_some() {}
-    })
+        },
+    )
     .await;
     Ok(())
 }

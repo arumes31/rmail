@@ -84,7 +84,8 @@ async fn serve() -> Result<(), String> {
                 .into(),
         );
     }
-    if config.smtp_input.is_some() {
+    // The other four keys were only read with a profile set; alone they stay ignored.
+    if std::env::var_os("SMTP_INPUT_PROFILE").is_some() {
         return Err(
             "SMTP_INPUT_PROFILE (and SMTP_RFC1869_STRICT, SMTP_ADDRESS_PROFILE, \
              SMTP_MAX_MESSAGE_BYTES, SMTP_COMMAND_LINE_BYTES) are no longer used; remove them"
@@ -487,7 +488,7 @@ async fn serve() -> Result<(), String> {
                  passwords are stored in the database (and its backups) as plaintext"
             );
         }
-        // spf.rs/dmarc.rs are not wired into the MX path; rspamd is the only checker.
+        // rspamd is the only SPF/DKIM/DMARC checker on the MX path.
         if std::env::var_os("RSPAMD_HOST").is_none_or(|host| host.is_empty()) {
             eprintln!(
                 "rmail: WARNING: RSPAMD_HOST is not set; inbound mail gets no SPF, DKIM or \
@@ -629,6 +630,12 @@ async fn serve() -> Result<(), String> {
         let pim = std::sync::Arc::new(rmail::pim::PimState::new(
             users.clone(),
             layout.root.join("dav"),
+        ));
+        // To Do reminders arrive as mail from todo@<domain>, also with no browser open.
+        tokio::spawn(rmail::pim::reminder_loop(
+            layout.root.join("dav"),
+            layout.mail.clone(),
+            config.mail_hostname.clone(),
         ));
         // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
         // WEBAUTHN_ORIGIN. A mismatching origin turns passkeys off, not the server.
@@ -1166,9 +1173,7 @@ async fn serve() -> Result<(), String> {
                 config.auth_require_tls,
                 Some(dovecot_stats.clone()),
                 passdb.clone(),
-                std::env::var_os("SIEVE_STORE_DIR").and_then(|dir| {
-                    rmail::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
-                }),
+                sieve_library.clone(),
                 // Same per-IP blocking as IMAP/POP3, same account throttle as SMTP AUTH.
                 Some(login_audit.clone()),
                 Some(auth_throttle.clone()),
@@ -1598,18 +1603,18 @@ async fn shutdown_signal() {
 
 async fn healthcheck(target: Option<&str>) -> Result<(), String> {
     let target_name = target.unwrap_or("server");
+    let port_name = if target_name == "managesieve" {
+        "sieve"
+    } else {
+        target_name
+    };
+    if let Some(check) = PORT_CHECKS.iter().find(|c| c.0 == port_name) {
+        return check_port(check).await;
+    }
     match target_name {
         "server" => check_server().await,
         "http" => check_http().await,
         "database" => check_database().await,
-        "smtp" => check_smtp_port().await,
-        "submission" => check_submission_port().await,
-        "smtps" => check_smtps_port().await,
-        "imap" => check_imap_port().await,
-        "imaps" => check_imaps_port().await,
-        "pop3" => check_pop3_port().await,
-        "pop3s" => check_pop3s_port().await,
-        "sieve" | "managesieve" => check_sieve_port().await,
         "clamav" | "clamd" => check_clamav().await,
         "rspamd" => check_rspamd().await,
         "redis" => check_redis().await,
@@ -1889,80 +1894,52 @@ async fn check_database() -> Result<(), String> {
     Ok(())
 }
 
-async fn check_smtp_port() -> Result<(), String> {
-    let bind_str = std::env::var("SMTP_BIND")
-        .or_else(|_| std::env::var("RMAIL_SMTP_BIND"))
-        .unwrap_or_else(|_| "127.0.0.1:25".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "SMTP_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_banner(addr, b"220", "smtp").await
-}
+/// Listener health probes, in `check_server` order: (service, bind env vars, default, banner).
+type PortCheck = (
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    Option<&'static [u8]>,
+);
+const PORT_CHECKS: &[PortCheck] = &[
+    (
+        "submission",
+        &["SUBMISSION_BIND"],
+        "127.0.0.1:587",
+        Some(b"220"),
+    ),
+    ("smtps", &["SMTPS_BIND"], "127.0.0.1:465", None),
+    (
+        "smtp",
+        &["SMTP_BIND", "RMAIL_SMTP_BIND"],
+        "127.0.0.1:25",
+        Some(b"220"),
+    ),
+    ("imap", &["IMAP_BIND"], "127.0.0.1:143", Some(b"* OK")),
+    ("imaps", &["IMAPS_BIND"], "127.0.0.1:993", None),
+    ("pop3", &["POP3_BIND"], "127.0.0.1:110", Some(b"+OK")),
+    ("pop3s", &["POP3S_BIND"], "127.0.0.1:995", None),
+    (
+        "sieve",
+        &["SIEVE_BIND", "MANAGESIEVE_BIND"],
+        "127.0.0.1:4190",
+        Some(b"\""),
+    ),
+];
 
-async fn check_submission_port() -> Result<(), String> {
-    let bind_str = std::env::var("SUBMISSION_BIND").unwrap_or_else(|_| "127.0.0.1:587".into());
+async fn check_port(&(service, vars, default, banner): &PortCheck) -> Result<(), String> {
+    let bind_str = vars
+        .iter()
+        .find_map(|v| std::env::var(v).ok())
+        .unwrap_or_else(|| default.into());
     let mut addr: std::net::SocketAddr = bind_str
         .parse()
-        .map_err(|_| "SUBMISSION_BIND must be an IP address and port".to_string())?;
+        .map_err(|_| format!("{} must be an IP address and port", vars[0]))?;
     normalize_loopback(&mut addr);
-    probe_banner(addr, b"220", "submission").await
-}
-
-async fn check_smtps_port() -> Result<(), String> {
-    let bind_str = std::env::var("SMTPS_BIND").unwrap_or_else(|_| "127.0.0.1:465".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "SMTPS_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_tcp(addr, "smtps").await
-}
-
-async fn check_imap_port() -> Result<(), String> {
-    let bind_str = std::env::var("IMAP_BIND").unwrap_or_else(|_| "127.0.0.1:143".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "IMAP_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_banner(addr, b"* OK", "imap").await
-}
-
-async fn check_imaps_port() -> Result<(), String> {
-    let bind_str = std::env::var("IMAPS_BIND").unwrap_or_else(|_| "127.0.0.1:993".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "IMAPS_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_tcp(addr, "imaps").await
-}
-
-async fn check_pop3_port() -> Result<(), String> {
-    let bind_str = std::env::var("POP3_BIND").unwrap_or_else(|_| "127.0.0.1:110".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "POP3_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_banner(addr, b"+OK", "pop3").await
-}
-
-async fn check_pop3s_port() -> Result<(), String> {
-    let bind_str = std::env::var("POP3S_BIND").unwrap_or_else(|_| "127.0.0.1:995".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "POP3S_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_tcp(addr, "pop3s").await
-}
-
-async fn check_sieve_port() -> Result<(), String> {
-    let bind_str = std::env::var("SIEVE_BIND")
-        .or_else(|_| std::env::var("MANAGESIEVE_BIND"))
-        .unwrap_or_else(|_| "127.0.0.1:4190".into());
-    let mut addr: std::net::SocketAddr = bind_str
-        .parse()
-        .map_err(|_| "SIEVE_BIND must be an IP address and port".to_string())?;
-    normalize_loopback(&mut addr);
-    probe_banner(addr, b"\"", "sieve").await
+    match banner {
+        Some(prefix) => probe_banner(addr, prefix, service).await,
+        None => probe_tcp(addr, service).await,
+    }
 }
 
 async fn check_clamav() -> Result<(), String> {
@@ -2008,45 +1985,12 @@ async fn check_server() -> Result<(), String> {
         .await
         .map_err(|e| format!("http readiness failed: {e}"))?;
 
-    if std::env::var("SUBMISSION_BIND").is_ok() {
-        check_submission_port()
-            .await
-            .map_err(|e| format!("submission service probe failed: {e}"))?;
-    }
-    if std::env::var("SMTPS_BIND").is_ok() {
-        check_smtps_port()
-            .await
-            .map_err(|e| format!("smtps service probe failed: {e}"))?;
-    }
-    if std::env::var("SMTP_BIND").is_ok() || std::env::var("RMAIL_SMTP_BIND").is_ok() {
-        check_smtp_port()
-            .await
-            .map_err(|e| format!("smtp service probe failed: {e}"))?;
-    }
-    if std::env::var("IMAP_BIND").is_ok() {
-        check_imap_port()
-            .await
-            .map_err(|e| format!("imap service probe failed: {e}"))?;
-    }
-    if std::env::var("IMAPS_BIND").is_ok() {
-        check_imaps_port()
-            .await
-            .map_err(|e| format!("imaps service probe failed: {e}"))?;
-    }
-    if std::env::var("POP3_BIND").is_ok() {
-        check_pop3_port()
-            .await
-            .map_err(|e| format!("pop3 service probe failed: {e}"))?;
-    }
-    if std::env::var("POP3S_BIND").is_ok() {
-        check_pop3s_port()
-            .await
-            .map_err(|e| format!("pop3s service probe failed: {e}"))?;
-    }
-    if std::env::var("SIEVE_BIND").is_ok() || std::env::var("MANAGESIEVE_BIND").is_ok() {
-        check_sieve_port()
-            .await
-            .map_err(|e| format!("sieve service probe failed: {e}"))?;
+    for check in PORT_CHECKS {
+        if check.1.iter().any(|v| std::env::var(v).is_ok()) {
+            check_port(check)
+                .await
+                .map_err(|e| format!("{} service probe failed: {e}", check.0))?;
+        }
     }
     if !is_truthy("DISABLE_CLAMAV")
         && (std::env::var("CLAMAV_HOST").is_ok() || std::env::var("CLAMAV_PORT").is_ok())

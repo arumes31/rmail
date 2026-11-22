@@ -12,7 +12,6 @@ use rmail::dns::{
     ConfigError, DnsError, DnsResolver, MemoryResolver, MxRecord, Record, RecordType,
     ResolverConfig, UdpTcpResolver,
 };
-use rmail::spf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
@@ -671,23 +670,7 @@ async fn invalid_names_are_rejected_before_any_network_use() {
 }
 
 #[test]
-fn exposes_spf_compatible_conversions() {
-    let converted = spf::MxRecord::from(MxRecord {
-        preference: 10,
-        exchange: "mail.example.test".to_owned(),
-    });
-    assert_eq!(converted.preference, 10);
-    assert_eq!(converted.exchange.as_str(), "mail.example.test");
-
-    assert_eq!(
-        spf::DnsError::from(DnsError::NxDomain),
-        spf::DnsError::NxDomain
-    );
-    assert_eq!(spf::DnsError::from(DnsError::NoData), spf::DnsError::NoData);
-    assert_eq!(
-        spf::DnsError::from(DnsError::ServFail),
-        spf::DnsError::TempFail
-    );
+fn classifies_missing_records() {
     assert!(DnsError::NoData.is_missing());
     assert!(!DnsError::Timeout.is_missing());
 }
