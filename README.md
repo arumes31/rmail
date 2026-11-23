@@ -537,7 +537,8 @@ dependency/            Dependency inventory and CVE audit
   attachments, all attachments as one ZIP, folder subscriptions shared with
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
   import/export, canned responses, selecting several messages (checkboxes,
-  Ctrl/Shift+click, Ctrl+A) to move, delete or flag them together, filter
+  Ctrl/Shift+click, Ctrl+A) to move (also by drag and drop onto a folder),
+  delete or flag them together, filter
   settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
   off, filtered, created from a message and run on the mail already in the
   Inbox, or a hand-written Sieve script), and passkey sign-in.
