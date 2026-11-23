@@ -517,6 +517,7 @@ impl ContentFilter {
                     }
                     other => merge_classifier(&mut verdict, other),
                 },
+                Err(_) if config.observe() => observe_misconfigured(&mut verdict),
                 Err(_) => {
                     eprintln!("antispam pipeline misconfigured");
                     return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
@@ -1715,6 +1716,16 @@ async fn scan_retry_one(
             }
             verdict => verdict,
         },
+        Err(_) if config.observe() => {
+            let mut verdict = crate::spam_policy::Verdict {
+                headers: String::new(),
+                quarantine: false,
+                scan_pending: false,
+            };
+            observe_misconfigured(&mut verdict);
+            scan.release_prefixed(&item.id, verdict.headers.as_bytes())?;
+            return Ok(true);
+        }
         Err(_) => {
             *classifier_down = true;
             return Ok(false);
@@ -1938,6 +1949,15 @@ fn observe_classifier(
     eprintln!(
         "antispam observe: {label}{reason} [{scores}] after {} ms digest={digest}",
         evidence.elapsed_ms
+    );
+}
+
+/// Observe mode on a pipeline configuration error: deliver, labelled.
+fn observe_misconfigured(verdict: &mut crate::spam_policy::Verdict) {
+    eprintln!("antispam observe: unavailable (pipeline misconfigured)");
+    verdict.headers.insert_str(
+        0,
+        "X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\n",
     );
 }
 
@@ -3159,6 +3179,113 @@ mod tests {
         assert_eq!(
             verdict.headers,
             "X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\n"
+        );
+    }
+
+    /// Laya `/v1/systemone` answer with the given spam and phishing scores.
+    const LAYA_SPAM: &str = r#"{"model":"laya","answers":{"is_spam":{"type":"noul","noul":0.95},"is_phishing":{"type":"noul","noul":0.10},"is_bulk":{"type":"noul","noul":0.10},"is_auto_reply":{"type":"noul","noul":0.02},"risk":{"type":"score","score":1.0,"probabilities":{"0":0.05,"1":0.55,"2":0.30,"3":0.10},"confidence":0.82}}}"#;
+    const LAYA_PHISHING: &str = r#"{"model":"laya","answers":{"is_spam":{"type":"noul","noul":0.95},"is_phishing":{"type":"noul","noul":0.97},"is_bulk":{"type":"noul","noul":0.10},"is_auto_reply":{"type":"noul","noul":0.02},"risk":{"type":"score","score":1.0,"probabilities":{"0":0.05,"1":0.55,"2":0.30,"3":0.10},"confidence":0.82}}}"#;
+
+    /// A classifier sidecar (`fake_rspamd` is a generic one-shot HTTP JSON
+    /// responder) answering `body` once.
+    fn classifier_answering(body: &'static str, mode: &str) -> ContentFilter {
+        let url = format!("http://127.0.0.1:{}/v1/systemone", fake_rspamd(vec![body]));
+        let mut filter = ContentFilter::new(None, None);
+        filter.antispam = crate::antispam::config_from_lookup(|key| match key {
+            "ANTISPAM_CLASSIFIER_URL" => Some(url.clone()),
+            "ANTISPAM_MODE" => Some(mode.to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        filter
+    }
+
+    async fn check_hi(filter: &ContentFilter) -> crate::spam_policy::Verdict {
+        filter
+            .check(
+                b"Subject: hi\r\n\r\nhi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                SenderClaim::default(),
+                false,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observe_mode_stamps_spam_and_phishing_end_to_end() {
+        for (body, label, phishing) in [
+            (LAYA_SPAM, "spam", "0.100"),
+            (LAYA_PHISHING, "phishing", "0.970"),
+        ] {
+            let verdict = check_hi(&classifier_answering(body, "observe")).await;
+            assert!(!verdict.quarantine && !verdict.scan_pending, "{label}");
+            assert_eq!(
+                verdict.headers,
+                format!(
+                    "X-Rmail-Antispam: {label}\r\nX-Rmail-Antispam-Mode: observe\r\n\
+                     X-Rmail-Antispam-Score: spam=0.950 phishing={phishing} risk=1.000\r\n"
+                )
+            );
+        }
+        // The same answers still junk and quarantine in enforce mode.
+        let spam = check_hi(&classifier_answering(LAYA_SPAM, "enforce")).await;
+        assert!(
+            spam.headers.contains("X-Spam: Yes") && spam.headers.contains("X-Rmail-Spam: junk")
+        );
+        let phish = check_hi(&classifier_answering(LAYA_PHISHING, "enforce")).await;
+        assert!(phish.quarantine);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observe_mode_delivers_on_a_pipeline_config_error() {
+        let broken = |mode| {
+            let mut filter = unreachable_classifier_in(mode);
+            filter.antispam.as_mut().unwrap().limits.max_state_bytes = 0;
+            filter
+        };
+        let verdict = check_hi(&broken("observe")).await;
+        assert!(!verdict.scan_pending && !verdict.quarantine);
+        assert_eq!(
+            verdict.headers,
+            "X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\n"
+        );
+        let enforce = broken("enforce")
+            .check(
+                b"Subject: hi\r\n\r\nhi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                SenderClaim::default(),
+                false,
+            )
+            .await;
+        assert!(enforce.is_err());
+
+        // A held message is released, labelled, not kept on hold.
+        let root = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let scan =
+            crate::quarantine_store::QuarantineStore::open(root.path(), queue.clone()).unwrap();
+        scan.hold(
+            Some("a@example.test"),
+            &["b@example.test".into()],
+            b"Subject: hi\r\n\r\nhi\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            scan_retry_pass(&broken("observe"), &scan, None, 3600).await,
+            Ok(1)
+        );
+        assert_eq!(
+            queue.0.lock().unwrap()[0].2,
+            b"X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\nSubject: hi\r\n\r\nhi\r\n"
         );
     }
 
