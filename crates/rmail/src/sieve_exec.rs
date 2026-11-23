@@ -101,6 +101,8 @@ pub struct MessageView<'a> {
     raw: &'a [u8],
     /// The message's readable text, extracted when a `body` test first asks.
     text: std::cell::OnceCell<String>,
+    /// `text` in lower case, folded once for every case-insensitive test.
+    folded: std::cell::OnceCell<String>,
     headers: Vec<(String, String)>,
     pub size: u64,
     pub envelope_from: Option<&'a str>,
@@ -152,6 +154,7 @@ impl<'a> MessageView<'a> {
         Ok(Self {
             raw,
             text: std::cell::OnceCell::new(),
+            folded: std::cell::OnceCell::new(),
             headers,
             size: raw.len() as u64,
             envelope_from,
@@ -200,6 +203,16 @@ impl MessageView<'_> {
     }
 
     /// The undecoded body, bounded.
+    /// [`Self::body_text`] case-folded; the fold is charged only once.
+    fn folded_body_text(&self, work: &mut u64) -> Result<&str, EvalError> {
+        if let Some(folded) = self.folded.get() {
+            return Ok(folded);
+        }
+        let text = self.body_text();
+        charge(work, text.len())?;
+        Ok(self.folded.get_or_init(|| text.to_ascii_lowercase()))
+    }
+
     fn raw_body(&self) -> String {
         let body = crate::mime::split(self.raw).1;
         truncate_to(
@@ -548,6 +561,11 @@ fn evaluate(
                 crate::sieve::BodyTransform::Raw => {
                     any_key(&message.raw_body(), keys, options, work)
                 }
+                crate::sieve::BodyTransform::Text
+                    if options.comparator == Comparator::AsciiCasemap =>
+                {
+                    any_folded(message.folded_body_text(work)?, keys, options, work)
+                }
                 crate::sieve::BodyTransform::Text => {
                     any_key(message.body_text(), keys, options, work)
                 }
@@ -599,9 +617,18 @@ fn any_key(
 ) -> Result<bool, EvalError> {
     // Fold the value once per test, not once per key.
     charge(work, value.len())?;
-    let value = casefold(value, options);
+    any_folded(&casefold(value, options), keys, options, work)
+}
+
+/// [`any_key`] for a value that is already case-folded and charged.
+fn any_folded(
+    value: &str,
+    keys: &[String],
+    options: &MatchOptions,
+    work: &mut u64,
+) -> Result<bool, EvalError> {
     for key in keys {
-        if matches_value(&value, key, options, work)? {
+        if matches_value(value, key, options, work)? {
             return Ok(true);
         }
     }

@@ -974,7 +974,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (state.address && state.address !== name) {
       menu.appendChild(node("div", "mt-flyout__item web-account__address", state.address));
     }
-    for (const [label, run] of [["Settings", openSettings], ["Sign out", () => signOut(true)]]) {
+    for (const [label, run] of [["Settings", () => openSettings()], ["Sign out", () => signOut(true)]]) {
       const item = node("button", "mt-flyout__item", label);
       item.type = "button";
       item.addEventListener("click", () => {
@@ -1008,6 +1008,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         state.folder.toLowerCase() === "junk" ? moveTo("INBOX", "Moved to Inbox.") : moveTo("Junk", "Moved to Junk.")],
       ["Copy to folder…", copyTo],
     );
+    const sender = (/<([^<>@\s]+@[^<>\s]+)>/.exec(message.from || "") || [])[1] || (/\S+@\S+/.exec(message.from || "") || [])[0];
+    if (sender) {
+      entries.push(["Create rule…", () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
+    }
     for (const folder of state.folders) {
       if (folder.name !== state.folder) {
         entries.push([`Move to ${folderLabel(folder.name)}`, () => moveTo(folder.name, `Moved to ${folderLabel(folder.name)}.`)]);
@@ -1356,7 +1360,8 @@ ${state.signature}${draft.text}` : draft.text;
 
   // ---- settings: out-of-office and inbox rules -------------------------------
 
-  async function openSettings() {
+  // `startRule` (optional) opens Settings on Inbox rules with that new rule in the editor.
+  async function openSettings(startRule) {
     closeSettings();
     // Without filter settings (no Sieve store) the account part still opens.
     let data = null;
@@ -1603,23 +1608,55 @@ ${state.signature}${draft.text}` : draft.text;
       }
       return element;
     };
-    // Folders to move or copy into: the mailbox's own, by their display path.
-    const folderChoices = () => {
-      const names = (state.folders || []).map((f) => f.name).filter((n) => n.toUpperCase() !== "INBOX");
-      return [["INBOX", "Inbox"], ...names.map((n) => [n, folderLabel(n)])];
+    // Folders to move or copy into: the mailbox's own, by their display path (built once).
+    const folderOptions = [
+      ["INBOX", "Inbox"],
+      ...(state.folders || []).map((f) => f.name).filter((n) => n.toUpperCase() !== "INBOX").map((n) => [n, folderLabel(n)]),
+    ];
+    const fieldLabel = Object.fromEntries(fieldOptions);
+    const iconButton = (name, label, run) => {
+      const button = node("button", "mt-icon-btn");
+      button.type = "button";
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.appendChild(icon(name));
+      button.addEventListener("click", run);
+      return button;
     };
-    const addRule = (rule) => {
+    const normalRule = (rule) => ({
+      conditions: (rule.conditions && rule.conditions.length ? rule.conditions : [{ field: rule.field || "from", contains: rule.contains || "" }])
+        .map((c) => ({ field: c.field || "from", contains: c.contains || "" })),
+      match_any: Boolean(rule.match_any),
+      action: rule.action || "move",
+      target: rule.target || "",
+      enabled: rule.enabled !== false,
+    });
+    // The rules live in this array. The list shows one line per rule and builds
+    // the full form only for the rule being edited, so many rules stay light.
+    const rules = (data.rules || []).map(normalRule);
+    let editing = null;
+    const summary = (rule) => {
+      const when = rule.conditions
+        .map((c) => `${fieldLabel[c.field] || c.field} “${c.contains}”`)
+        .join(rule.match_any ? " or " : " and ");
+      const then = rule.action === "delete"
+        ? "Delete"
+        : rule.action === "forward"
+          ? `Forward to ${rule.target}`
+          : `${rule.action === "copy" ? "Copy" : "Move"} to ${folderLabel(rule.target || "INBOX")}`;
+      return `${when} → ${then}`;
+    };
+    const filter = node("input", "mt-input web-rules__filter");
+    filter.type = "search";
+    filter.placeholder = "Filter rules";
+    filter.setAttribute("aria-label", "Filter rules");
+    // The full form for one rule; commit() writes it back into the rule.
+    const editor = (rule) => {
       const row = node("div", "web-rule");
       const head = node("div", "web-rule__head");
       const matchAny = select([["all", "All of these match"], ["any", "Any of these match"]], rule.match_any ? "any" : "all");
       matchAny.setAttribute("aria-label", "How conditions combine");
-      const remove = node("button", "mt-icon-btn");
-      remove.type = "button";
-      remove.title = "Remove rule";
-      remove.setAttribute("aria-label", "Remove rule");
-      remove.appendChild(icon("Delete"));
-      remove.addEventListener("click", () => row.remove());
-      head.append(node("span", "web-rule__when", "When"), matchAny, node("span", "web-rule__spacer"), remove);
+      head.append(node("span", "web-rule__when", "When"), matchAny);
       const conditions = node("div", "web-rule__conditions");
       const addCondition = (condition) => {
         const line = node("div", "web-rule__condition");
@@ -1627,32 +1664,27 @@ ${state.signature}${draft.text}` : draft.text;
         field.setAttribute("aria-label", "Condition");
         const contains = node("input", "mt-input");
         contains.placeholder = "text to look for";
+        contains.maxLength = 200;
         contains.value = condition.contains || "";
         contains.setAttribute("aria-label", "Text to look for");
-        const drop = node("button", "mt-icon-btn");
-        drop.type = "button";
-        drop.title = "Remove condition";
-        drop.setAttribute("aria-label", "Remove condition");
-        drop.appendChild(icon("Close"));
-        drop.addEventListener("click", () => { if (conditions.children.length > 1) line.remove(); });
+        const drop = iconButton("Close", "Remove condition", () => { if (conditions.children.length > 1) line.remove(); });
         line.append(field, contains, drop);
         line.read = () => ({ field: field.value, contains: contains.value.trim() });
         conditions.appendChild(line);
         return contains;
       };
-      const saved = rule.conditions && rule.conditions.length ? rule.conditions : [{ field: rule.field, contains: rule.contains }];
-      for (const condition of saved) addCondition(condition);
+      for (const condition of rule.conditions) addCondition(condition);
       const more = node("button", "mt-btn mt-btn--link", "Add condition");
       more.type = "button";
       more.prepend(icon("Add"));
       more.addEventListener("click", () => { if (conditions.children.length < 10) addCondition({ field: "body" }).focus(); });
       const then = node("div", "web-rule__then");
-      const action = select(actionOptions, rule.action || "move");
+      const action = select(actionOptions, rule.action);
       action.setAttribute("aria-label", "Action");
-      const folder = select(folderChoices(), rule.target || "");
+      const folder = select(folderOptions, rule.target);
       folder.setAttribute("aria-label", "Folder");
       // A folder saved earlier that no longer exists stays selectable.
-      if (rule.target && !folderChoices().some(([n]) => n === rule.target)) {
+      if (["move", "copy"].includes(rule.action) && rule.target && !folderOptions.some(([n]) => n === rule.target)) {
         const option = node("option", "", `${folderLabel(rule.target)} (missing)`);
         option.value = rule.target;
         option.selected = true;
@@ -1661,7 +1693,7 @@ ${state.signature}${draft.text}` : draft.text;
       const address = node("input", "mt-input");
       address.type = "email";
       address.placeholder = "name@example.org";
-      address.value = rule.action === "forward" ? rule.target || "" : "";
+      address.value = rule.action === "forward" ? rule.target : "";
       address.setAttribute("aria-label", "Forward to address");
       const sync = () => {
         folder.hidden = !["move", "copy"].includes(action.value);
@@ -1670,22 +1702,98 @@ ${state.signature}${draft.text}` : draft.text;
       action.addEventListener("change", sync);
       sync();
       then.append(node("span", "web-rule__when", "Then"), action, folder, address);
-      row.append(head, conditions, more, then);
-      row.read = () => ({
-        conditions: Array.from(conditions.children).map((line) => line.read()),
-        match_any: matchAny.value === "any",
-        action: action.value,
-        target: action.value === "forward" ? address.value.trim() : ["move", "copy"].includes(action.value) ? folder.value : "",
+      const done = node("button", "mt-btn", "Done");
+      done.type = "button";
+      done.addEventListener("click", () => {
+        commit();
+        editing = null;
+        renderRules();
       });
-      list.appendChild(row);
+      const foot = node("div", "web-rule__foot");
+      foot.appendChild(done);
+      row.append(head, conditions, more, then, foot);
+      const commit = () => {
+        rule.conditions = Array.from(conditions.children).map((line) => line.read());
+        rule.match_any = matchAny.value === "any";
+        rule.action = action.value;
+        rule.target = action.value === "forward" ? address.value.trim() : ["move", "copy"].includes(action.value) ? folder.value : "";
+      };
+      return { rule, form: row, commit, focus: () => conditions.querySelector("input").focus() };
     };
-    for (const rule of data.rules || []) addRule(rule);
-    rulesSection.appendChild(list);
+    const edit = (rule) => {
+      if (editing) editing.commit();
+      editing = editor(rule);
+      renderRules();
+      editing.focus();
+    };
+    const move = (index, step) => {
+      const [rule] = rules.splice(index, 1);
+      rules.splice(index + step, 0, rule);
+      renderRules();
+      list.querySelectorAll(`[data-index="${index + step}"] .mt-icon-btn`)[step < 0 ? 0 : 1]?.focus();
+    };
+    const renderRules = () => {
+      list.textContent = "";
+      filter.hidden = rules.length <= 10 && !filter.value;
+      const query = filter.value.trim().toLowerCase();
+      rules.forEach((rule, index) => {
+        if (editing && editing.rule === rule) {
+          list.appendChild(editing.form);
+          return;
+        }
+        const text = summary(rule);
+        if (query && !text.toLowerCase().includes(query)) return;
+        const row = node("div", "web-rule-row");
+        row.dataset.index = String(index);
+        row.classList.toggle("is-off", !rule.enabled);
+        const on = node("input");
+        on.type = "checkbox";
+        on.checked = rule.enabled;
+        on.title = rule.enabled ? "Rule is on; clear to turn it off" : "Rule is off; check to turn it on";
+        on.setAttribute("aria-label", "Rule on");
+        on.addEventListener("change", () => {
+          rule.enabled = on.checked;
+          renderRules();
+        });
+        const label = node("button", "web-rule-row__text", text);
+        label.type = "button";
+        label.title = "Edit rule";
+        label.addEventListener("click", () => edit(rule));
+        const up = iconButton("ChevronUp", "Move rule up", () => move(index, -1));
+        up.disabled = index === 0;
+        const down = iconButton("ChevronDown", "Move rule down", () => move(index, 1));
+        down.disabled = index === rules.length - 1;
+        const remove = iconButton("Delete", "Remove rule", () => {
+          rules.splice(index, 1);
+          renderRules();
+        });
+        row.append(on, label, up, down, remove);
+        list.appendChild(row);
+      });
+      if (!list.children.length) {
+        list.appendChild(node("p", "web-setting__hint", rules.length ? "No rule matches the filter." : "No rules yet."));
+      }
+    };
+    filter.addEventListener("input", renderRules);
+    const readRules = () => {
+      if (editing) editing.commit();
+      return rules.map((rule) => ({ ...rule, target: rule.target.trim() }));
+    };
+    if (startRule) {
+      rules.push(normalRule(startRule));
+      editing = editor(rules[rules.length - 1]);
+    }
+    renderRules();
+    rulesSection.append(filter, list);
     const add = node("button", "mt-btn", "Add rule");
     add.type = "button";
-    add.addEventListener("click", () => addRule({}));
+    add.addEventListener("click", () => {
+      filter.value = "";
+      rules.push(normalRule({}));
+      edit(rules[rules.length - 1]);
+    });
     rulesSection.appendChild(add);
-    rulesSection.appendChild(node("p", "web-setting__hint", "Rules run in order when mail arrives; the first move or delete that matches ends the list."));
+    rulesSection.appendChild(node("p", "web-setting__hint", "Rules run in order when mail arrives; the first move or delete that matches ends the list. Use the arrows to change the order; a rule that is turned off is kept but skipped."));
     body.appendChild(rulesSection);
 
     const save = node("button", "mt-btn mt-btn--primary", "Save");
@@ -1693,7 +1801,7 @@ ${state.signature}${draft.text}` : draft.text;
     save.addEventListener("click", async () => {
       const payload = {
         vacation: { enabled: enabled.checked, subject: subject.value, message: message.value, days: Number(days.value) || 7 },
-        rules: Array.from(list.children).map((row) => row.read()),
+        rules: readRules(),
         spam_to_junk: spamToJunk.checked,
       };
       try {
@@ -1731,11 +1839,12 @@ ${state.signature}${draft.text}` : draft.text;
     });
     raw.appendChild(saveScript);
     body.appendChild(raw);
-    mountSettings(panel, body);
+    mountSettings(panel, body, startRule ? rulesSection : null);
+    if (startRule && editing) editing.focus();
   }
 
   // Settings opens as a centered window: one topic at a time, picked from the menu on the left.
-  function mountSettings(panel, body) {
+  function mountSettings(panel, body, startSection) {
     const nav = node("nav", "web-settings__nav");
     nav.setAttribute("aria-label", "Settings topics");
     const sections = [...body.querySelectorAll(":scope > .web-settings__section")];
@@ -1769,8 +1878,9 @@ ${state.signature}${draft.text}` : draft.text;
       if (/^(Save|Change password)/.test(button.textContent)) button.classList.add("mt-btn--primary");
     }
     document.body.appendChild(backdrop);
-    if (sections.length) show(0);
-    (nav.firstChild || panel.querySelector("button")).focus();
+    const first = Math.max(0, sections.indexOf(startSection));
+    if (sections.length) show(first);
+    (nav.children[first] || panel.querySelector("button")).focus();
   }
 
   function closeSettings() {

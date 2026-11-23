@@ -1679,6 +1679,51 @@ body.web.is-dark {
   align-self: flex-start;
 }
 
+.web-rule__foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.web-rules__filter {
+  width: 100%;
+  margin-bottom: 6px;
+}
+
+/* One line per saved rule: on/off, summary (click to edit), order, remove. */
+.web-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 1px solid var(--mt-border);
+  border-radius: 8px;
+  background: var(--mt-bg);
+}
+
+.web-rule-row__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px 6px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.web-rule-row__text:hover {
+  text-decoration: underline;
+}
+
+.web-rule-row.is-off .web-rule-row__text {
+  color: var(--mt-text-secondary);
+  text-decoration: line-through;
+}
+
 .web-canned {
   display: grid;
   grid-template-columns: 1fr 2fr auto;
