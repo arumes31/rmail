@@ -2734,7 +2734,7 @@ async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -
 async fn put_prefs(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
-    Json(mut prefs): Json<Prefs>,
+    Json(prefs): Json<Prefs>,
 ) -> Response {
     let Some(address) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -2765,12 +2765,15 @@ async fn put_prefs(
             "paste an ASCII-armored PGP public key (BEGIN PGP PUBLIC KEY BLOCK)",
         );
     }
-    // The settings page does not send the trusted senders or styles; keep them.
-    let stored = load_prefs(pool, &address).await;
-    prefs.trusted_senders = stored.trusted_senders;
-    prefs.label_colors = stored.label_colors;
-    prefs.folder_styles = stored.folder_styles;
-    save_prefs(pool, &address, &prefs).await
+    // The settings page does not send the trusted senders or styles: write
+    // only its own fields, so a concurrent change to those is never lost.
+    let mut value = serde_json::to_value(&prefs).unwrap_or_default();
+    if let Some(fields) = value.as_object_mut() {
+        for kept in ["trusted_senders", "label_colors", "folder_styles"] {
+            fields.remove(kept);
+        }
+    }
+    merge_prefs(pool, &address, value).await
 }
 
 /// Replace the label colours and/or folder styles (whichever is sent).
@@ -2788,25 +2791,28 @@ async fn set_styles(
     let Some(pool) = &state.pool else {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
     };
-    let mut prefs = load_prefs(pool, &address).await;
+    // Only the sent map, in one statement: a label save and a folder save
+    // at the same time both stay.
+    let mut fields = serde_json::Map::new();
     if let Some(labels) = request.label_colors {
-        prefs.label_colors = labels;
+        fields.insert("label_colors".into(), json!(labels));
     }
     if let Some(folders) = request.folder_styles {
-        prefs.folder_styles = folders;
+        fields.insert("folder_styles".into(), json!(folders));
     }
-    save_prefs(pool, &address, &prefs).await
+    merge_prefs(pool, &address, Value::Object(fields)).await
 }
 
-async fn save_prefs(pool: &sqlx::PgPool, address: &str, prefs: &Prefs) -> Response {
-    let value = serde_json::to_value(prefs).unwrap_or_default();
+/// Set the top-level fields of `fields` in the stored preferences atomically,
+/// keeping every other field.
+async fn merge_prefs(pool: &sqlx::PgPool, address: &str, fields: Value) -> Response {
     match sqlx::query(
         "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
+         ON CONFLICT (key) DO UPDATE SET value = rmail.server_settings.value || EXCLUDED.value,
             revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(prefs_key(address))
-    .bind(value)
+    .bind(fields)
     .execute(pool)
     .await
     {
@@ -2847,7 +2853,12 @@ async fn set_trusted(
         }
         prefs.trusted_senders.push(entry);
     }
-    save_prefs(pool, &address, &prefs).await
+    merge_prefs(
+        pool,
+        &address,
+        json!({ "trusted_senders": prefs.trusted_senders }),
+    )
+    .await
 }
 
 /// The mailbox address plus forward-only aliases (groups) that deliver to it.

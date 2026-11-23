@@ -466,7 +466,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const nav = el("web-nav");
     nav.textContent = "";
     const collapsed = collapsedFolders();
-    const under = (parent, name) => name.toLowerCase().startsWith(`${parent.toLowerCase()}.`);
+    // Folder names are case-sensitive; only INBOX is matched in any case.
+    const under = (parent, name) =>
+      parent.toUpperCase() === "INBOX" ? name.toUpperCase().startsWith("INBOX.") : name.startsWith(`${parent}.`);
     const toggleFolder = (name) => {
       if (collapsed.has(name)) collapsed.delete(name);
       else collapsed.add(name);
@@ -644,6 +646,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   // A new label gets the next palette colour and goes on the selected mail.
   function newLabel() {
+    const target = { folder: state.folder, uids: selection() };
     askText(t("New label"), "", t("Add"), async (typed) => {
       if (!validLabel(typed)) {
         toast(t("A label is one word (no spaces) of up to 64 characters and does not start with $."), "error");
@@ -654,7 +657,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         const colors = { ...state.labelColors, [name]: STYLE_COLORS[Object.keys(state.labelColors).length % STYLE_COLORS.length][0] };
         if (await saveStyles({ label_colors: colors })) state.labelColors = colors;
       }
-      if (selection().length) await setFlag(name, true);
+      if (target.uids.length) await setFlag(name, true, target);
       return true;
     });
   }
@@ -1123,6 +1126,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const subjectRow = node("div", "web-reading__subjectrow");
     const title = node("h2", "web-reading__subject", data.subject || "(no subject)");
     const labels = node("span", "web-reading__labels");
+    labels.dataset.uid = String(uid);
+    labels.dataset.folder = data.folder || state.folder;
     labels.append(...labelChips(data.keywords));
     title.appendChild(labels);
     subjectRow.appendChild(title);
@@ -1580,17 +1585,22 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     act("/mail/move", { folder: state.folder, uids: selection(), to: findFolder(target).name }, done);
   }
 
-  async function setFlag(flag, on) {
+  // `target`: the folder and messages, taken when the command is given, so a
+  // selection that changes while the request runs is not touched.
+  async function setFlag(flag, on, target = { folder: state.folder, uids: selection() }) {
+    const { folder, uids } = target;
     try {
       await api("/mail/flags", {
         method: "POST",
-        body: { folder: state.folder, uids: selection(), add: on ? [flag] : [], remove: on ? [] : [flag] },
+        body: { folder, uids, add: on ? [flag] : [], remove: on ? [] : [flag] },
       });
       const keyword = !flag.startsWith("\\");
+      const changed = new Set(uids);
+      const ours = (m) => changed.has(m.uid) && (m.folder || state.folder) === folder;
       if (state.search) {
         // Keep the results on screen: update the rows in place.
         const key = flag === "\\Seen" ? "seen" : "flagged";
-        for (const m of selectedMessages()) {
+        for (const m of state.messages.filter(ours)) {
           if (!keyword) m[key] = on;
           else m.keywords = (m.keywords || []).filter((k) => k.toLowerCase() !== flag.toLowerCase()).concat(on ? [flag] : []);
         }
@@ -1598,13 +1608,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         await loadFolders();
       } else {
         // Pinning reorders the folder: reload from its first page.
-        if (keyword) state.offset = 0;
+        if (keyword && state.folder === folder) state.offset = 0;
         await Promise.all([loadMessages(), loadFolders()]);
       }
-      // The open message's labels.
-      const open = current && state.messages.find((m) => m.uid === current.uid);
-      const labels = document.querySelector(".web-reading__labels");
-      if (keyword && open && labels) labels.replaceChildren(...labelChips(open.keywords));
+      // The labels of each changed message open in the reading pane (a conversation shows several).
+      if (!keyword) return;
+      for (const labels of document.querySelectorAll(".web-reading__labels")) {
+        const uid = Number(labels.dataset.uid);
+        const message = labels.dataset.folder === folder && state.messages.find((m) => m.uid === uid && ours(m));
+        if (message) labels.replaceChildren(...labelChips(message.keywords));
+      }
     } catch (error) {
       toast(error.message, "error");
     }

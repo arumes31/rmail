@@ -21,6 +21,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "dovecot-uidlist";
+#[cfg(test)]
 const LOCK: &str = "dovecot-uidlist.lock";
 /// A lock older than this is left over from a crashed writer.
 const STALE_LOCK: Duration = Duration::from_secs(60);
@@ -119,7 +120,7 @@ pub fn sync(directory: &Path, files: &[&str]) -> Result<UidMap, UidListError> {
     {
         return Ok(map(&parsed, files));
     }
-    let lock = Lock::acquire(directory)?;
+    let lock = Lock::acquire(directory, FILE)?;
     // Re-read under the lock: another session may have added entries.
     let mut parsed = read(directory)?.unwrap_or_else(|| Parsed {
         validity: fresh_validity(),
@@ -152,7 +153,7 @@ pub fn forget(directory: &Path, files: &[&str]) -> Result<(), UidListError> {
     if files.is_empty() || read(directory)?.is_none() {
         return Ok(());
     }
-    let lock = Lock::acquire(directory)?;
+    let lock = Lock::acquire(directory, FILE)?;
     let Some(mut parsed) = read(directory)? else {
         return Ok(());
     };
@@ -205,15 +206,17 @@ fn fresh_validity() -> u32 {
     u32::try_from(secs).unwrap_or(u32::MAX).max(1)
 }
 
-/// Dovecot-style dotlock; the new list is written into the lock file itself.
-struct Lock<'a> {
+/// Dovecot-style dotlock (`<name>.lock`); the new content is written into the
+/// lock file itself and renamed over `<name>`. Also guards `dovecot-keywords`.
+pub(crate) struct Lock<'a> {
     directory: &'a Path,
+    name: &'static str,
     file: Option<fs::File>,
 }
 
 impl<'a> Lock<'a> {
-    fn acquire(directory: &'a Path) -> Result<Self, UidListError> {
-        let path = directory.join(LOCK);
+    pub(crate) fn acquire(directory: &'a Path, name: &'static str) -> Result<Self, UidListError> {
+        let path = directory.join(format!("{name}.lock"));
         for _ in 0..LOCK_TRIES {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -226,6 +229,7 @@ impl<'a> Lock<'a> {
                 Ok(file) => {
                     return Ok(Self {
                         directory,
+                        name,
                         file: Some(file),
                     });
                 }
@@ -247,14 +251,20 @@ impl<'a> Lock<'a> {
         Err(UidListError::Unavailable)
     }
 
-    fn commit(mut self, bytes: &[u8]) -> Result<(), UidListError> {
+    pub(crate) fn commit(mut self, bytes: &[u8]) -> Result<(), UidListError> {
         let mut file = self.file.take().ok_or(UidListError::Unavailable)?;
         file.write_all(bytes)
             .map_err(|_| UidListError::Unavailable)?;
         file.sync_all().map_err(|_| UidListError::Unavailable)?;
         drop(file);
-        fs::rename(self.directory.join(LOCK), self.directory.join(FILE))
+        fs::rename(self.path(), self.directory.join(self.name))
             .map_err(|_| UidListError::Unavailable)
+    }
+}
+
+impl Lock<'_> {
+    fn path(&self) -> std::path::PathBuf {
+        self.directory.join(format!("{}.lock", self.name))
     }
 }
 
@@ -262,7 +272,7 @@ impl Drop for Lock<'_> {
     fn drop(&mut self) {
         // Not committed: release the lock without touching the list.
         if self.file.take().is_some() {
-            let _ = fs::remove_file(self.directory.join(LOCK));
+            let _ = fs::remove_file(self.path());
         }
     }
 }
