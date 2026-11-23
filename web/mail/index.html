@@ -138,6 +138,7 @@
             </button>
           </div>
         </aside>
+        <div class="web-splitter" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize folder pane" data-pane="nav"></div>
 
         <section class="web-listpane" id="web-list" aria-label="Message list">
           <header class="web-listheader">
@@ -146,8 +147,9 @@
               <span class="web-listheader__count" id="web-folder-count"></span>
             </div>
             <div class="web-listheader__actions">
-              <button disabled class="web-unread-toggle" type="button" id="web-unread-toggle" aria-pressed="false">
-                Unread
+              <button disabled class="web-unread-toggle" type="button" id="web-unread-toggle" data-action="quick-filter" aria-pressed="false" aria-haspopup="menu" aria-expanded="false">
+                <span class="mt-visually-hidden">Show: </span><span id="web-filter-label">All</span>
+                <span class="icon icon--ChevronDownSmall" aria-hidden="true"></span>
               </button>
               <button disabled class="web-unread-toggle" type="button" id="web-thread-toggle" aria-pressed="false">
                 Conversations
@@ -166,6 +168,7 @@
             <div class="mt-empty__title">Sign in to see your mail</div>
           </div>
         </section>
+        <div class="web-splitter" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize message list" data-pane="list"></div>
 
         <section class="web-readingpane" id="web-reading" aria-label="Reading pane">
           <div class="web-reading__empty mt-empty" id="web-reading-empty">

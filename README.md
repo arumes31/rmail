@@ -65,7 +65,9 @@ All base images are pinned by digest.
 - **HTTP** serves webmail (`/web/`), the admin center and its API (`/adm/`,
   `/api/`), CalDAV/CardDAV (`/dav/`, `/.well-known/caldav|carddav`),
   ActiveSync (`/Microsoft-Server-ActiveSync`) and autodiscover/autoconfig.
-  A reverse proxy is expected in front of it.
+  A reverse proxy is expected in front of it. The webmail list has quick
+  filters, jump to date, Undo for move and delete, resizable panes, and on
+  phones one pane at a time with swipe to delete or archive.
 - **PostgreSQL roles** are separated: `rmail_bootstrap` creates the database,
   `rmail_migrator` owns the schema and runs `rmail migrate`, `rmail_app` is the
   serving role, `rmail_dovecot` may read only the login views, and

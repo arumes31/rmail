@@ -20,8 +20,10 @@
 //! GET  /api/v1/user/mail/attachments.zip?folder=INBOX&uid=7        all of them as one ZIP
 //! POST /api/v1/user/mail/flags   {"folder","uids":[..],"add":[..],"remove":[..]}
 //! POST /api/v1/user/mail/move    {"folder","uids":[..],"to":"Archive"}
+//!                                 -> {"moved","to","uids":[..]}  uids in "to", for Undo
 //! POST /api/v1/user/mail/copy    {"folder","uids":[..],"to":"Archive"}
 //! POST /api/v1/user/mail/delete  {"folder","uids":[..]}   to Trash; in Trash: gone
+//!                                 -> {"deleted"} plus "to","uids" when moved to Trash
 //! POST /api/v1/user/mail/send    {"to":[..],"cc","bcc","subject","text",
 //!                                 "in_reply_to","references","attachments":[{name,type,data}],
 //!                                 "forward":{"folder","uid"}}  adds the original's attachments
@@ -1617,23 +1619,40 @@ struct MoveRequest {
     to: Option<String>,
 }
 
+/// The Maildir unique name of a message file (its name without `:2,flags`).
+fn maildir_unique(path: &std::path::Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    Some(
+        name.rsplit_once(":2,")
+            .map_or(name, |(unique, _)| unique)
+            .to_owned(),
+    )
+}
+
 /// Move with auto-learn, like IMAP MOVE: into Junk trains spam, out of Junk ham.
+/// Returns how many moved and their UIDs in `to` (for Undo).
 fn move_and_learn(
     mailbox: &mut UserMailbox,
     learner: Option<&crate::spam_learn::Learner>,
     from: &str,
     uids: &[u32],
     to: &str,
-) -> Result<Vec<u32>, MailboxError> {
+) -> Result<(usize, Vec<u32>), MailboxError> {
     let class = learner.and_then(|_| crate::spam_learn::learn_class(from, to));
+    let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
     let mut bodies = Vec::new();
-    if let (Some(spam), Some(snapshot)) = (class, mailbox.snapshot(from)?) {
+    // A move keeps the file's unique name: that finds the messages in `to` again.
+    let mut names = std::collections::HashSet::new();
+    if let Some(snapshot) = mailbox.snapshot(from)? {
         for mut message in snapshot
             .messages
             .into_iter()
-            .filter(|m| uids.contains(&m.uid))
+            .filter(|m| wanted.contains(&m.uid))
         {
-            if mailbox.load_body(from, &mut message).is_ok() {
+            names.extend(message.source.as_deref().and_then(maildir_unique));
+            if let Some(spam) = class
+                && mailbox.load_body(from, &mut message).is_ok()
+            {
                 bodies.push((spam, message.raw));
             }
         }
@@ -1644,7 +1663,23 @@ fn move_and_learn(
             learner.offer(spam, &raw);
         }
     }
-    Ok(moved)
+    // Best effort: the move is done; without the lookup there is just no Undo.
+    // shortcut: lists the whole target folder; record the names in copy() if moves get slow.
+    let landed = match mailbox.snapshot(to).ok().flatten() {
+        Some(snapshot) => snapshot
+            .messages
+            .iter()
+            .filter(|m| {
+                m.source
+                    .as_deref()
+                    .and_then(maildir_unique)
+                    .is_some_and(|name| names.contains(&name))
+            })
+            .map(|m| m.uid)
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok((moved.len(), landed))
 }
 
 async fn move_messages(
@@ -1667,7 +1702,7 @@ async fn move_messages(
     }
     let learner = state.learner.clone();
     blocking(move || {
-        let moved = move_and_learn(
+        let (moved, uids) = move_and_learn(
             &mut mailbox,
             learner.as_ref(),
             &request.folder,
@@ -1675,7 +1710,7 @@ async fn move_messages(
             &to,
         )
         .map_err(mailbox_error)?;
-        Ok(Json(json!({ "moved": moved.len() })).into_response())
+        Ok(Json(json!({ "moved": moved, "to": to, "uids": uids })).into_response())
     })
     .await
 }
@@ -1721,31 +1756,39 @@ async fn delete(
     }
     let learner = state.learner.clone();
     blocking(move || {
-        let deleted = delete_uids(
+        let (deleted, trashed) = delete_uids(
             &mut mailbox,
             learner.as_ref(),
             &request.folder,
             &request.uids,
         )
         .map_err(mailbox_error)?;
-        Ok(Json(json!({ "deleted": deleted })).into_response())
+        let mut body = json!({ "deleted": deleted });
+        // Into Trash can be undone; an expunge cannot.
+        if let Some(uids) = trashed {
+            body["to"] = json!("Trash");
+            body["uids"] = json!(uids);
+        }
+        Ok(Json(body).into_response())
     })
     .await
 }
 
 /// Delete like a mail app: into Trash, or for good when already in Trash
-/// (or there is none). Returns how many messages went.
+/// (or there is none). Returns how many messages went and, when they went to
+/// Trash, their UIDs there.
 fn delete_uids(
     mailbox: &mut UserMailbox,
     learner: Option<&crate::spam_learn::Learner>,
     folder: &str,
     uids: &[u32],
-) -> Result<usize, MailboxError> {
+) -> Result<(usize, Option<Vec<u32>>), MailboxError> {
     let in_trash = folder.eq_ignore_ascii_case("Trash");
     // Existence only: reads the uidlist header, not the whole Trash folder.
     let trash_exists = mailbox.uid_validity("Trash")?.is_some();
     if !in_trash && trash_exists {
-        return Ok(move_and_learn(mailbox, learner, folder, uids, "Trash")?.len());
+        let (moved, landed) = move_and_learn(mailbox, learner, folder, uids, "Trash")?;
+        return Ok((moved, Some(landed)));
     }
     for uid in uids {
         mailbox.store_flags(
@@ -1757,7 +1800,7 @@ fn delete_uids(
             },
         )?;
     }
-    Ok(mailbox.expunge(folder, uids)?.len())
+    Ok((mailbox.expunge(folder, uids)?.len(), None))
 }
 
 #[derive(Deserialize)]
@@ -1878,12 +1921,14 @@ async fn apply_rule(
         for (to, uids) in &moves {
             moved += move_and_learn(&mut mailbox, learner.as_ref(), "INBOX", uids, to)
                 .map_err(mailbox_error)?
-                .len();
+                .0;
         }
         let deleted = if deletes.is_empty() {
             0
         } else {
-            delete_uids(&mut mailbox, learner.as_ref(), "INBOX", &deletes).map_err(mailbox_error)?
+            delete_uids(&mut mailbox, learner.as_ref(), "INBOX", &deletes)
+                .map_err(mailbox_error)?
+                .0
         };
         Ok(Json(json!({
             "matched": matched,
@@ -4768,6 +4813,103 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         let (status, _, _) =
             call(&router, "POST", "/api/v1/user/mail/flags", token, Some(bad)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn move_and_delete_return_the_new_uids_for_undo() {
+        let (_dir, router, token, maildir_path) = setup();
+        let token = Some(token.as_str());
+        let list = |folder: &'static str| {
+            let router = router.clone();
+            async move {
+                let uri = format!("/api/v1/user/mail/messages?folder={folder}");
+                let (_, body, _) = call(&router, "GET", &uri, token, None).await;
+                json_of(&body)["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| (m["uid"].as_u64().unwrap(), m["subject"].clone()))
+                    .collect::<Vec<_>>()
+            }
+        };
+        // Mail already in Junk and Trash must not be in the returned uids.
+        for folder in [".Junk", ".Trash"] {
+            Maildir::open(maildir_path.join(folder))
+                .unwrap()
+                .deliver(b"Subject: Old\r\n\r\nold\r\n", MaildirLimits::default())
+                .unwrap();
+        }
+        assert_eq!(list("Junk").await.len(), 1);
+        assert_eq!(list("Trash").await.len(), 1);
+        let inbox = list("INBOX").await;
+        let (uid, subject) = inbox[0].clone();
+
+        let move_body = format!(r#"{{"folder":"INBOX","uids":[{uid}],"to":"Junk"}}"#);
+        let (status, body, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/move",
+            token,
+            Some(&move_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let moved = json_of(&body);
+        assert_eq!(moved["moved"], 1);
+        assert_eq!(moved["to"], "Junk");
+        let junk = list("Junk").await;
+        assert_eq!(junk.len(), 2);
+        let new = junk.iter().find(|(_, s)| *s == subject).unwrap().0;
+        assert_eq!(moved["uids"], json!([new]));
+
+        // Undo: move the returned uids back.
+        let undo = format!(
+            r#"{{"folder":"Junk","uids":{},"to":"INBOX"}}"#,
+            moved["uids"]
+        );
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/move",
+            token,
+            Some(&undo),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list("Junk").await.len(), 1);
+        let back = list("INBOX").await;
+        assert_eq!(back.len(), inbox.len());
+        assert!(back.iter().any(|(_, s)| *s == subject));
+
+        // Delete to Trash returns the Trash uids; deleting there returns none.
+        let (first, first_subject) = back[0].clone();
+        let delete_body = format!(r#"{{"folder":"INBOX","uids":[{first}]}}"#);
+        let (_, body, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/delete",
+            token,
+            Some(&delete_body),
+        )
+        .await;
+        let deleted = json_of(&body);
+        assert_eq!(deleted["deleted"], 1);
+        assert_eq!(deleted["to"], "Trash");
+        let trash = list("Trash").await;
+        let new = trash.iter().find(|(_, s)| *s == first_subject).unwrap().0;
+        assert_eq!(deleted["uids"], json!([new]));
+        let purge = format!(r#"{{"folder":"Trash","uids":{}}}"#, deleted["uids"]);
+        let (_, body, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/delete",
+            token,
+            Some(&purge),
+        )
+        .await;
+        let purged = json_of(&body);
+        assert_eq!(purged["deleted"], 1);
+        assert!(purged.get("uids").is_none());
     }
 
     /// Deliver `raw` to alice's INBOX and return its uid (found by `subject`).

@@ -51,7 +51,10 @@
     // A server search on screen ({q, all}), and the folder it started from.
     search: null,
     searchHome: "INBOX",
-    unreadOnly: false,
+    // Quick filter of the listed mail: all, unread, flagged, attachments, contacts.
+    filter: "all",
+    // Lowercased addresses of the contacts (the "From contacts" filter), loaded once.
+    contactAddresses: null,
     threads: localSetting("rmail.web.threads") === "1",
     allFolders: false,
     canned: [],
@@ -95,12 +98,22 @@
     return item;
   }
 
-  function toast(message, kind) {
+  // `undo` adds an Undo button and keeps the toast for 8 seconds.
+  function toast(message, kind, undo) {
     const item = node("div", kind === "error" ? "mt-toast mt-toast--error" : "mt-toast");
     item.appendChild(icon(kind === "error" ? "Error" : "Info"));
     item.appendChild(node("span", "", message));
+    if (undo) {
+      const button = node("button", "mt-btn mt-btn--link mt-toast__undo", t("Undo"));
+      button.type = "button";
+      button.addEventListener("click", () => {
+        item.remove();
+        undo();
+      });
+      item.appendChild(button);
+    }
     el("web-toast-host").appendChild(item);
-    window.setTimeout(() => item.remove(), 4200);
+    window.setTimeout(() => item.remove(), undo ? 8000 : 4200);
   }
 
   async function api(path, options) {
@@ -750,10 +763,68 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     }
   }
 
+  // Quick filters of the listed mail (also search results): key, label, test.
+  const QUICK_FILTERS = [
+    ["all", "All", () => true],
+    ["unread", "Unread", (m) => !m.seen],
+    ["flagged", "Flagged", (m) => m.flagged],
+    ["attachments", "With attachments", (m) => m.attachments],
+    ["contacts", "From contacts", (m) => (state.contactAddresses || new Set()).has((addressesOf(m.from)[0] || "").toLowerCase())],
+  ];
+
+  function quickFilterMenu(anchor) {
+    const open = el("web-more-menu");
+    closeMenus();
+    if (open && open.dataset.owner === "quick-filter") return; // second click closes it
+    const menu = node("div", "mt-flyout mt-flyout--context web-scope-menu");
+    menu.id = "web-more-menu";
+    menu.dataset.owner = "quick-filter";
+    menu.setAttribute("role", "menu");
+    for (const [key, label] of QUICK_FILTERS) {
+      const on = state.filter === key;
+      const item = node("button", "mt-flyout__item", t(label));
+      item.type = "button";
+      item.setAttribute("role", "menuitemradio");
+      item.setAttribute("aria-checked", String(on));
+      item.prepend(on ? icon("CheckMark") : node("span", "icon"));
+      item.addEventListener("click", async () => {
+        closeMenus();
+        if (key === "contacts" && !state.contactAddresses) {
+          try {
+            const addresses = new Set();
+            for (const c of await loadContacts()) {
+              for (const a of [c.email, ...(c.emails || []).map((e) => e.value)]) if (a) addresses.add(a.toLowerCase());
+            }
+            state.contactAddresses = addresses;
+          } catch (error) {
+            toast(error.message, "error");
+            return;
+          }
+        }
+        state.filter = key;
+        anchor.setAttribute("aria-pressed", String(key !== "all"));
+        el("web-filter-label").textContent = t(label);
+        renderList();
+      });
+      menu.appendChild(item);
+    }
+    anchor.setAttribute("aria-expanded", "true");
+    const observer = new MutationObserver(() => {
+      if (!menu.isConnected) {
+        anchor.setAttribute("aria-expanded", "false");
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true });
+    placeMenu(menu, anchor, null, 180);
+    menu.querySelector('[aria-checked="true"]').focus();
+  }
+
   function visibleMessages() {
     const query = state.search ? "" : el("web-search").value.trim().toLowerCase();
+    const keep = QUICK_FILTERS.find(([key]) => key === state.filter)[2];
     return state.messages.filter((m) => {
-      if (state.unreadOnly && m.seen) return false;
+      if (!keep(m)) return false;
       if (!query) return true;
       return `${m.from} ${m.subject} ${m.to}`.toLowerCase().includes(query);
     });
@@ -836,6 +907,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         return openMessage(message.uid, uids);
       };
       row.addEventListener("click", (event) => {
+        if (Date.now() - (row.swipedAt || 0) < 500) return; // the end of a swipe
         const bulk = !state.search?.all;
         if (bulk && (event.ctrlKey || event.metaKey)) return toggleChecked(message.uid, uids);
         if (bulk && event.shiftKey && state.anchor !== null) return checkRange(message.uid);
@@ -851,6 +923,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         if (state.selected !== message.uid || (message.folder && message.folder !== state.folder)) await open();
         moreMenu(null, at);
       });
+      swipeRow(row, message.folder || state.folder, uids);
       list.appendChild(row);
     }
     if (!state.search && state.offset + pageSize() < state.total) {
@@ -859,14 +932,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const folder = state.folder;
       let loading = false;
       const loadMore = async () => {
-        if (loading || folder !== state.folder) return;
+        if (loading || state.jumping || folder !== state.folder) return;
         loading = true;
         more.textContent = "Loading…";
         const offset = state.offset + pageSize();
         const data = await api(
           `/mail/messages?folder=${encodeURIComponent(folder)}&offset=${offset}&limit=${pageSize()}`
         ).catch((error) => toast(error.message, "error"));
-        if (data && folder === state.folder) {
+        if (data && folder === state.folder && !state.jumping) {
           state.offset = offset;
           state.messages = state.messages.concat(data.messages);
           renderList();
@@ -897,6 +970,49 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     }
     list.classList.toggle("has-checks", state.checked.size > 0);
     setCommandsEnabled(state.selected !== null);
+  }
+
+  // Touch swipe on a row: left deletes, right archives (both offer Undo).
+  // A mostly vertical move is a scroll and is left to the browser.
+  const SWIPE_DISTANCE = 90;
+  function swipeRow(row, folder, uids) {
+    const list = el("web-messages");
+    let swipe = null;
+    const reset = () => {
+      swipe = null;
+      row.style.transform = "";
+      row.classList.remove("is-swipe-far");
+      list.classList.remove("is-swipe-left", "is-swipe-right");
+    };
+    row.addEventListener("pointerdown", (event) => {
+      if (event.pointerType === "touch") swipe = { x: event.clientX, y: event.clientY, dx: 0, on: false };
+    });
+    row.addEventListener("pointermove", (event) => {
+      if (!swipe) return;
+      const dx = event.clientX - swipe.x;
+      const dy = event.clientY - swipe.y;
+      if (!swipe.on) {
+        if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) return reset();
+        if (Math.abs(dx) < 10) return;
+        swipe.on = true;
+        row.setPointerCapture(event.pointerId);
+      }
+      swipe.dx = dx;
+      row.style.transform = `translateX(${dx}px)`;
+      list.classList.toggle("is-swipe-left", dx < 0);
+      list.classList.toggle("is-swipe-right", dx > 0);
+      row.classList.toggle("is-swipe-far", Math.abs(dx) >= SWIPE_DISTANCE);
+    });
+    row.addEventListener("pointercancel", reset);
+    row.addEventListener("pointerup", () => {
+      if (!swipe || !swipe.on) return reset();
+      const dx = swipe.dx;
+      reset();
+      row.swipedAt = Date.now();
+      const archive = findFolder("Archive");
+      if (dx <= -SWIPE_DISTANCE) act("/mail/delete", { folder, uids }, t("Deleted."));
+      else if (dx >= SWIPE_DISTANCE && archive && archive.name !== folder) moveTo("Archive", t("Archived."), uids, folder);
+    });
   }
 
   // ---- drag messages onto a folder ---------------------------------------------
@@ -1454,10 +1570,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     }
   }
 
-  async function act(path, body, done) {
+  // A move or a delete into Trash answers with the uids in the target: Undo
+  // moves them back (an expunge in Trash answers without, so no Undo).
+  async function act(path, body, done, undoable = true) {
     try {
-      await api(path, { method: "POST", body });
-      if (done) toast(done);
+      const result = await api(path, { method: "POST", body });
+      const back = undoable && result && result.to && result.uids && result.uids.length
+        ? () => act("/mail/move", { folder: result.to, uids: result.uids, to: body.folder }, t("Undone."), false)
+        : null;
+      if (done) toast(done, null, back);
       state.selected = null;
       state.selectedUids = [];
       state.checked.clear();
@@ -1572,12 +1693,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     menu.querySelector("input, button")?.focus({ preventScroll: true });
   }
 
-  function moveTo(target, done) {
+  function moveTo(target, done, uids = selection(), folder = state.folder) {
     if (!findFolder(target)) {
       toast(`There is no ${target} folder.`, "error");
       return;
     }
-    act("/mail/move", { folder: state.folder, uids: selection(), to: findFolder(target).name }, done);
+    act("/mail/move", { folder, uids, to: findFolder(target).name }, done);
   }
 
   async function setFlag(flag, on) {
@@ -1766,6 +1887,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       scopeMenu(target);
       return;
     }
+    if (action === "quick-filter") {
+      quickFilterMenu(target);
+      return;
+    }
     if (action === "me") {
       accountMenu(target);
       return;
@@ -1872,12 +1997,6 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return true;
   }
 
-  el("web-unread-toggle").addEventListener("click", () => {
-    state.unreadOnly = !state.unreadOnly;
-    el("web-unread-toggle").setAttribute("aria-pressed", String(state.unreadOnly));
-    renderList();
-  });
-
   el("web-thread-toggle").addEventListener("click", () => {
     state.threads = !state.threads;
     localSetting("rmail.web.threads", state.threads ? "1" : "0");
@@ -1905,6 +2024,51 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       showChecked();
     }
   });
+
+  // ---- resizable panes -------------------------------------------------------
+
+  // Drag a handle (or arrow keys on it) to resize the pane before it; each
+  // width is kept per browser. CSS variables, so narrow layouts ignore them.
+  const PANES = { nav: ["--nav-width", 160, 400], list: ["--list-width", 280, 900] };
+  for (const handle of document.querySelectorAll(".web-splitter")) {
+    const key = `rmail.web.pane.${handle.dataset.pane}`;
+    const [variable, min, max] = PANES[handle.dataset.pane];
+    const pane = handle.previousElementSibling;
+    const main = handle.parentElement;
+    handle.setAttribute("aria-valuemin", String(min));
+    handle.setAttribute("aria-valuemax", String(max));
+    const width = () => Math.round(pane.getBoundingClientRect().width);
+    const set = (value, save) => {
+      const px = Math.round(Math.max(min, Math.min(max, main.clientWidth / 2 || max, value)));
+      main.style.setProperty(variable, `${px}px`);
+      handle.setAttribute("aria-valuenow", String(px));
+      if (save) localSetting(key, String(px));
+    };
+    const saved = Number(localSetting(key));
+    if (saved) set(saved);
+    else handle.setAttribute("aria-valuenow", String(width()));
+    handle.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      const from = event.clientX - width();
+      const move = (e) => set(e.clientX - from);
+      const end = () => {
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", end);
+        handle.removeEventListener("pointercancel", end);
+        set(width(), true);
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", end);
+      handle.addEventListener("pointercancel", end);
+    });
+    handle.addEventListener("keydown", (event) => {
+      const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      set(width() + step, true);
+    });
+  }
 
   // ---- compose -------------------------------------------------------------
 
@@ -2828,12 +2992,65 @@ ${state.signature}${draft.text}` : draft.text;
     });
   }
 
+  // Load pages until the first message on or before the picked day is listed
+  // (pinned mail aside; the list is newest first by arrival), then scroll to it.
+  // shortcut: stops after JUMP_PAGES pages; a server-side offset would reach further.
+  const JUMP_PAGES = 20;
+  function jumpToDate() {
+    const field = node("input", "mt-input");
+    field.type = "date";
+    dialog(t("Jump to date"), field, t("Go"), async (value) => {
+      const end = new Date(`${value}T23:59:59`).getTime();
+      if (Number.isNaN(end)) return false;
+      const folder = state.folder;
+      const found = () => state.messages.findIndex((m) => !hasKeyword(m, PINNED) && new Date(m.date || m.internal_date).getTime() <= end);
+      let at = found();
+      state.jumping = true;
+      // Where "Load more" would go on (a reload keeps only the page at state.offset).
+      let next = state.offset + pageSize();
+      try {
+        for (let page = 0; at < 0 && page < JUMP_PAGES && next < state.total; page++) {
+          const data = await api(`/mail/messages?folder=${encodeURIComponent(folder)}&offset=${next}&limit=200`);
+          if (folder !== state.folder || state.search) return true;
+          if (!data.messages.length) break;
+          state.messages = state.messages.concat(data.messages);
+          state.total = data.total;
+          next += data.messages.length;
+          // "Load more" goes on after what is listed.
+          state.offset = next - pageSize();
+          at = found();
+        }
+      } catch (error) {
+        toast(error.message, "error");
+      } finally {
+        state.jumping = false;
+      }
+      renderList();
+      const target = at < 0 ? null : state.messages.slice(at).find((m) => state.rowGroups.some((g) => g.includes(m)));
+      const group = target && state.rowGroups.find((g) => g.includes(target));
+      const row = group && el("web-messages").querySelector(`.web-row[data-uid="${group[0].uid}"]`);
+      if (!row) {
+        toast(state.messages.length < state.total
+          ? t("No message on or before that date in the newest {count}.", { count: state.messages.length })
+          : t("No message on or before that date."));
+        return true;
+      }
+      row.scrollIntoView({ block: "center" });
+      row.focus({ preventScroll: true });
+      row.classList.add("is-jumped");
+      window.setTimeout(() => row.classList.remove("is-jumped"), 2000);
+      return true;
+    });
+  }
+
   function folderMenu(anchor, name = state.folder, at) {
     closeMenus();
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
     const folder = findFolder(name) || { name, subscribed: true };
     const entries = [["New subfolder", () => newFolder(folder.name)], [t("Colour and icon…"), () => folderStyle(folder.name)]];
+    // From the list's options button: the open folder's list.
+    if (anchor && !state.search) entries.unshift([t("Jump to date…"), jumpToDate]);
     if (folder.name.toUpperCase() !== "INBOX") entries.push(
       [folder.subscribed ? "Unsubscribe" : "Subscribe", async () => {
         if (await folderAction("/mail/folders/subscribe", { name: folder.name, subscribed: !folder.subscribed },

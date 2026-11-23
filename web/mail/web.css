@@ -485,8 +485,8 @@ body.web.is-dark {
 .web-nav {
   display: flex;
   flex-direction: column;
-  flex: 0 0 220px;
-  width: 220px;
+  flex: 0 0 var(--nav-width, 220px);
+  width: var(--nav-width, 220px);
   min-height: 0;
   border-right: 1px solid var(--mt-rule);
   background: var(--mt-hover);
@@ -704,10 +704,10 @@ body.web.is-dark {
 .web-listpane {
   display: flex;
   flex-direction: column;
-  flex: 0 1 40%;
-  width: 40%;
+  flex: 0 1 var(--list-width, 40%);
+  width: var(--list-width, 40%);
   min-width: 320px;
-  max-width: 560px;
+  max-width: max(560px, var(--list-width, 0px));
   min-height: 0;
   border-right: 1px solid var(--mt-rule);
   background: var(--mt-surface);
@@ -753,6 +753,10 @@ body.web.is-dark {
 }
 
 .web-unread-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
   height: 26px;
   padding: 0 10px;
   border: 1px solid var(--mt-border-strong);
@@ -780,6 +784,44 @@ body.web.is-dark {
   outline: none;
 }
 
+/* Swipe on touch: the list's colour shows behind the moving row. */
+.web-list.is-swipe-left {
+  background: var(--mt-danger);
+}
+
+.web-list.is-swipe-right {
+  background: #498205;
+}
+
+.web-row.is-swipe-far {
+  opacity: 0.8;
+}
+
+.web-row.is-jumped {
+  box-shadow: inset 3px 0 0 var(--mt-accent);
+}
+
+/* Drag handles between the panes (wide screens only). */
+.web-splitter {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 6px;
+  margin: 0 -3px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.web-splitter:hover,
+.web-splitter:focus-visible {
+  outline: none;
+  background: linear-gradient(var(--mt-accent), var(--mt-accent)) center / 2px 100% no-repeat;
+}
+
+.mt-toast__undo {
+  margin-left: auto;
+  font-weight: 600;
+}
+
 .web-row {
   position: relative;
   display: grid;
@@ -792,6 +834,7 @@ body.web.is-dark {
   background: var(--mt-surface);
   cursor: pointer;
   user-select: none;
+  touch-action: pan-y;
 }
 
 .web-row:hover {
@@ -1640,13 +1683,13 @@ body.web.is-dark {
 /* Responsive */
 @media (max-width: 1180px) {
   .web-nav {
-    flex-basis: 190px;
-    width: 190px;
+    flex-basis: var(--nav-width, 190px);
+    width: var(--nav-width, 190px);
   }
 
   .web-listpane {
-    flex-basis: 44%;
-    width: 44%;
+    flex-basis: var(--list-width, 44%);
+    width: var(--list-width, 44%);
     min-width: 300px;
   }
 
@@ -1690,6 +1733,10 @@ body.web.is-dark {
     flex: 1 1 auto;
     width: auto;
     max-width: none;
+  }
+
+  .web-splitter {
+    display: none;
   }
 
   .web-readingpane {
@@ -1749,6 +1796,34 @@ body.web.is-dark {
 
   .web-commandbar {
     overflow-x: auto;
+    flex-basis: 52px;
+    height: 52px;
+  }
+
+  /* Thumb-sized commands. */
+  .web-cmd {
+    flex-shrink: 0;
+    min-width: 44px;
+    height: 44px;
+    justify-content: center;
+  }
+
+  .web-commandbar__primary {
+    flex-shrink: 0;
+  }
+
+  /* Filter and Sort do nothing yet: room for the title and the quick filter. */
+  .web-commandbar__secondary,
+  .web-listheader [data-action="sort"] {
+    display: none;
+  }
+
+  .web-listpane {
+    min-width: 0;
+  }
+
+  .web-listheader {
+    padding-left: 12px;
   }
 
   .web-cmd span:not(.icon) {
@@ -1760,6 +1835,7 @@ body.web.is-dark {
   }
 
   .web-readingpane {
+    top: 102px;
     left: 0;
   }
 
