@@ -212,6 +212,9 @@ pub(crate) struct Lock<'a> {
     directory: &'a Path,
     name: &'static str,
     file: Option<fs::File>,
+    /// Renamed over `<name>`: the lock file is gone and must not be removed
+    /// (it could already be another writer's).
+    committed: bool,
 }
 
 impl<'a> Lock<'a> {
@@ -231,6 +234,7 @@ impl<'a> Lock<'a> {
                         directory,
                         name,
                         file: Some(file),
+                        committed: false,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -252,13 +256,16 @@ impl<'a> Lock<'a> {
     }
 
     pub(crate) fn commit(mut self, bytes: &[u8]) -> Result<(), UidListError> {
-        let mut file = self.file.take().ok_or(UidListError::Unavailable)?;
+        let file = self.file.as_mut().ok_or(UidListError::Unavailable)?;
         file.write_all(bytes)
             .map_err(|_| UidListError::Unavailable)?;
         file.sync_all().map_err(|_| UidListError::Unavailable)?;
-        drop(file);
+        // Closed before the rename; a failure up to here leaves Drop to remove it.
+        self.file = None;
         fs::rename(self.path(), self.directory.join(self.name))
-            .map_err(|_| UidListError::Unavailable)
+            .map_err(|_| UidListError::Unavailable)?;
+        self.committed = true;
+        Ok(())
     }
 }
 
@@ -271,7 +278,7 @@ impl Lock<'_> {
 impl Drop for Lock<'_> {
     fn drop(&mut self) {
         // Not committed: release the lock without touching the list.
-        if self.file.take().is_some() {
+        if !self.committed {
             let _ = fs::remove_file(self.path());
         }
     }
@@ -366,6 +373,18 @@ mod tests {
         let map = sync(dir.path(), &["a", "b"]).unwrap();
         assert_eq!((map.uids["a"], map.uids["b"], map.next), (1, 4, 5));
         assert!(!dir.path().join(LOCK).exists());
+    }
+
+    #[test]
+    fn a_failed_commit_releases_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        // The rename over a non-empty directory fails.
+        fs::create_dir_all(dir.path().join("dovecot-keywords").join("x")).unwrap();
+        let lock = Lock::acquire(dir.path(), "dovecot-keywords").unwrap();
+        assert!(lock.commit(b"0 Work\n").is_err());
+        assert!(!dir.path().join("dovecot-keywords.lock").exists());
+        // The next writer gets the lock at once.
+        assert!(Lock::acquire(dir.path(), "dovecot-keywords").is_ok());
     }
 
     #[test]

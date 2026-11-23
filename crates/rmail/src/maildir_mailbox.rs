@@ -639,6 +639,7 @@ impl Mailbox for MaildirMailbox {
                 Ok(stored) => stored,
                 Err(_) => {
                     // NO to the client, so no copy may stay behind for its retry.
+                    // `set_flags` fails only before its rename: the file is still here.
                     let _ = target.remove(&delivered);
                     return Err(MailboxError::Unavailable);
                 }
@@ -900,6 +901,10 @@ impl Keywords {
         let listing = Maildir::open(directory)
             .and_then(|maildir| maildir.list(limits))
             .map_err(|_| MailboxError::Unavailable)?;
+        // A file left out could carry the letter about to be given away.
+        if listing.truncated {
+            return Err(MailboxError::Limit);
+        }
         let used: BTreeSet<char> = listing
             .entries
             .iter()
@@ -1413,6 +1418,33 @@ mod tests {
         assert_eq!(indexes.len(), 9, "{:?}", table.lines);
         assert!(!indexes.contains(&0) && !indexes.contains(&2));
         assert!(!root.join("dovecot-keywords.lock").exists());
+    }
+
+    #[test]
+    fn no_keyword_is_given_away_when_the_folder_listing_is_cut() {
+        let (_root, _mailbox, maildir) = mailbox();
+        let limits = MaildirLimits::default();
+        maildir.deliver(b"one", limits).unwrap();
+        let entry = maildir.deliver(b"two", limits).unwrap();
+        maildir.set_flags(&entry, &['a'], limits).unwrap();
+        let cut = MaildirLimits {
+            max_entries: 1,
+            ..limits
+        };
+        assert_eq!(
+            Keywords::with(maildir.root(), &["Work"], cut).unwrap_err(),
+            MailboxError::Limit
+        );
+        assert!(!maildir.root().join("dovecot-keywords").exists());
+        assert!(!maildir.root().join("dovecot-keywords.lock").exists());
+        // Known names need no listing.
+        Keywords::with(maildir.root(), &["Work"], limits).unwrap();
+        assert_eq!(
+            Keywords::with(maildir.root(), &["work"], cut)
+                .unwrap()
+                .letter("Work"),
+            Some('b')
+        );
     }
 
     #[test]

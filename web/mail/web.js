@@ -1128,7 +1128,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const labels = node("span", "web-reading__labels");
     labels.dataset.uid = String(uid);
     labels.dataset.folder = data.folder || state.folder;
-    labels.append(...labelChips(data.keywords));
+    labels.keywords = data.keywords || [];
+    labels.append(...labelChips(labels.keywords));
     title.appendChild(labels);
     subjectRow.appendChild(title);
     const actions = node("div", "web-reading__subjectactions");
@@ -1611,12 +1612,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         if (keyword && state.folder === folder) state.offset = 0;
         await Promise.all([loadMessages(), loadFolders()]);
       }
-      // The labels of each changed message open in the reading pane (a conversation shows several).
+      // Each changed message open in the reading pane (a conversation shows several)
+      // updates its own labels: it may not be on the page just reloaded.
       if (!keyword) return;
       for (const labels of document.querySelectorAll(".web-reading__labels")) {
-        const uid = Number(labels.dataset.uid);
-        const message = labels.dataset.folder === folder && state.messages.find((m) => m.uid === uid && ours(m));
-        if (message) labels.replaceChildren(...labelChips(message.keywords));
+        if (labels.dataset.folder !== folder || !changed.has(Number(labels.dataset.uid))) continue;
+        labels.keywords = labels.keywords.filter((k) => k.toLowerCase() !== flag.toLowerCase()).concat(on ? [flag] : []);
+        labels.replaceChildren(...labelChips(labels.keywords));
       }
     } catch (error) {
       toast(error.message, "error");
