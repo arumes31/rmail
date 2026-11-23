@@ -67,6 +67,16 @@ body.web.is-dark {
   min-height: 0;
 }
 
+/* Maintenance banner (admin center) */
+.web-maintenance {
+  flex: 0 0 auto;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--mt-warning-border);
+  background: var(--mt-warning-bg);
+  color: var(--mt-warning-text);
+  font-size: 13px;
+}
+
 /* Top bar */
 .web-topbar {
   display: flex;

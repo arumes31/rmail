@@ -241,6 +241,25 @@ impl LoginAuditor {
             .unwrap_or_default()
     }
 
+    /// Retained successful and failed sign-ins at or after `since` (Unix seconds).
+    pub fn outcomes_since(&self, since: u64) -> (u64, u64) {
+        let mut counts = (0, 0);
+        for line in self.snapshot() {
+            let at = line
+                .rsplit_once(" at=")
+                .and_then(|(_, at)| at.parse::<u64>().ok());
+            if at.is_none_or(|at| at < since) {
+                continue;
+            }
+            if line.contains(" login success ") {
+                counts.0 += 1;
+            } else if line.contains(" login failure ") {
+                counts.1 += 1;
+            }
+        }
+        counts
+    }
+
     pub fn len(&self) -> usize {
         self.records
             .lock()
@@ -275,6 +294,21 @@ mod tests {
 
     fn peer() -> IpAddr {
         "203.0.113.7".parse().unwrap()
+    }
+
+    #[test]
+    fn outcomes_since_counts_only_recent_sign_ins() {
+        let auditor = LoginAuditor::default();
+        for (outcome, at) in [
+            (LoginOutcome::Success, 100),
+            (LoginOutcome::Success, 200),
+            (LoginOutcome::Failure, 300),
+            (LoginOutcome::Unavailable, 300),
+        ] {
+            auditor.record(LoginService::Imap, outcome, "a", peer(), true, at);
+        }
+        assert_eq!(auditor.outcomes_since(150), (1, 1));
+        assert_eq!(auditor.outcomes_since(0), (2, 1));
     }
 
     #[test]

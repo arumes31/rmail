@@ -27,6 +27,7 @@ const WEB_JS: &str = include_str!("../../../web/mail/web.js");
 const I18N_JS: &str = include_str!("../../../web/mail/i18n.js");
 const ADM_CSS: &str = include_str!("../../../web/adm/adm.css");
 const ADM_JS: &str = include_str!("../../../web/adm/adm.js");
+const ADM_I18N_JS: &str = include_str!("../../../web/adm/i18n.js");
 const PASSKEYS_JS: &str = include_str!("../../../web/shared/passkeys.js");
 const SELAWIK_REGULAR: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-regular.ttf");
 const SELAWIK_LIGHT: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-light.ttf");
@@ -74,6 +75,7 @@ fn versioned(page: &str) -> String {
             I18N_JS,
             ADM_CSS,
             ADM_JS,
+            ADM_I18N_JS,
             PASSKEYS_JS,
             QUARANTINE_JS,
         ] {
@@ -159,6 +161,11 @@ async fn asset(Path(path): Path<String>) -> Response {
         ),
         "adm.js" => static_body(
             ADM_JS.as_bytes(),
+            "text/javascript; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "adm-i18n.js" => static_body(
+            ADM_I18N_JS.as_bytes(),
             "text/javascript; charset=utf-8",
             "public, max-age=3600",
         ),

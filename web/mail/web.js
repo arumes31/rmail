@@ -4926,6 +4926,19 @@ ${state.signature}${draft.text}` : draft.text;
     })
     .catch(() => {});
 
+  // Maintenance banner (set in the admin center; SMTP clients get 421 meanwhile).
+  fetch("/api/v1/maintenance", { cache: "no-store" })
+    .then((response) => (response.ok ? response.json() : null))
+    .then((maintenance) => {
+      if (!maintenance || !maintenance.enabled) return;
+      const banner = document.createElement("div");
+      banner.className = "web-maintenance";
+      banner.setAttribute("role", "status");
+      banner.textContent = maintenance.message || t("The mail server is in maintenance. Sending from mail programs may be delayed.");
+      document.querySelector(".web-topbar").after(banner);
+    })
+    .catch(() => {});
+
   const saved = storage("get");
   if (saved) {
     state.token = saved;

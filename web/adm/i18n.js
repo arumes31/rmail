@@ -1,0 +1,353 @@
+// Admin center interface language, the same mechanism as the webmail's
+// i18n.js: English text is the key, German a table of translations, and a
+// string without a translation stays English. t("{count} items", { count: 3 }).
+// The admin token lives only in page memory, so a language change is applied
+// in place (setLanguage + translatePage + a re-render) instead of a reload.
+(() => {
+  "use strict";
+
+  const LANG_KEY = "rmail.adm.lang";
+
+  const DE = {
+    // Shell: top bar, footer, account and settings menus
+    "Rmail admin center": "Rmail Admin Center",
+    "Admin center": "Admin Center",
+    Notifications: "Benachrichtigungen",
+    Help: "Hilfe",
+    Settings: "Einstellungen",
+    Account: "Konto",
+    "Admin sections": "Admin-Bereiche",
+    "Section pages": "Bereichsseiten",
+    "Open mail": "E-Mail öffnen",
+    "Two-factor sign-in": "Zwei-Faktor-Anmeldung",
+    Passkeys: "Passkeys",
+    "Sign out": "Abmelden",
+    "Signed in": "Angemeldet",
+    "Role: {role}": "Rolle: {role}",
+    "Compact table rows": "Kompakte Tabellenzeilen",
+    "Normal table rows": "Normale Tabellenzeilen",
+    "Language: automatic": "Sprache: automatisch",
+    "Language: English": "Sprache: Englisch",
+    "Language: Deutsch": "Sprache: Deutsch",
+    "No monitoring alerts": "Keine Überwachungswarnungen",
+    "Tip: / searches the current list; Escape closes menus and dialogs.": "Tipp: / durchsucht die aktuelle Liste; Esc schließt Menüs und Dialoge.",
+    // Sign-in
+    "Administrator access only": "Nur für Administratoren",
+    "Sign in with an administrator account.": "Melden Sie sich mit einem Administratorkonto an.",
+    "Admin user": "Admin-Benutzer",
+    Password: "Kennwort",
+    "Authenticator code": "Authenticator-Code",
+    "Sign in": "Anmelden",
+    "Sign in with a passkey": "Mit einem Passkey anmelden",
+    "Your session has ended. Sign in again.": "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an.",
+    "You have signed out.": "Sie haben sich abgemeldet.",
+    "Enter your admin user and password.": "Geben Sie Admin-Benutzer und Kennwort ein.",
+    "Enter the 6-digit code from your authenticator app.": "Geben Sie den 6-stelligen Code aus Ihrer Authenticator-App ein.",
+    "The password or authenticator code was not accepted.": "Kennwort oder Authenticator-Code wurde nicht akzeptiert.",
+    "The admin user or password was not accepted.": "Admin-Benutzer oder Kennwort wurde nicht akzeptiert.",
+    "Admin sign-in is not available on this server.": "Die Admin-Anmeldung ist auf diesem Server nicht verfügbar.",
+    "If no admin exists yet, create one on the server with: rmail admin add <username>":
+      "Gibt es noch keinen Admin, legen Sie einen auf dem Server an mit: rmail admin add <Benutzername>",
+    "Admin users are separate from mailboxes; enter an admin user name, not an email address.":
+      "Admin-Benutzer sind von Postfächern getrennt; geben Sie einen Admin-Benutzernamen ein, keine E-Mail-Adresse.",
+    "This browser does not support passkeys.": "Dieser Browser unterstützt keine Passkeys.",
+    "Passkey sign-in is not available on this server.": "Die Anmeldung mit Passkey ist auf diesem Server nicht verfügbar.",
+    // Common buttons, dialogs and lists
+    Save: "Speichern",
+    Cancel: "Abbrechen",
+    OK: "OK",
+    Delete: "Löschen",
+    Remove: "Entfernen",
+    Add: "Hinzufügen",
+    New: "Neu",
+    Edit: "Bearbeiten",
+    Refresh: "Aktualisieren",
+    Create: "Erstellen",
+    Change: "Ändern",
+    Import: "Importieren",
+    Start: "Starten",
+    Stop: "Stoppen",
+    Clear: "Leeren",
+    Upload: "Hochladen",
+    Reload: "Neu laden",
+    "Turn on": "Einschalten",
+    "Turn off": "Ausschalten",
+    "Check again": "Erneut prüfen",
+    "Close dialog": "Dialog schließen",
+    Search: "Suchen",
+    "Search the list": "Liste durchsuchen",
+    "Loading...": "Wird geladen...",
+    "Select an item to view its details.": "Wählen Sie ein Element, um die Details zu sehen.",
+    "No items match the current filter.": "Keine Elemente entsprechen dem Filter.",
+    "There are no items to show.": "Es gibt keine Elemente.",
+    "Showing {visible} of {total} items": "{visible} von {total} Elementen",
+    "Not configured": "Nicht konfiguriert",
+    "Could not load": "Konnte nicht geladen werden",
+    "This feature is not configured on this server.": "Diese Funktion ist auf diesem Server nicht konfiguriert.",
+    "This feature is not enabled on this server. See the operator documentation for the setting that enables it.":
+      "Diese Funktion ist auf diesem Server nicht aktiviert. Die Betriebsdokumentation nennt die Einstellung, die sie einschaltet.",
+    "Not available yet": "Noch nicht verfügbar",
+    "This section has no backend in Rmail yet. It will appear here once the server supports it.":
+      "Dieser Bereich hat in Rmail noch kein Backend. Er erscheint hier, sobald der Server ihn unterstützt.",
+    "The server could not be reached.": "Der Server ist nicht erreichbar.",
+    yes: "ja",
+    no: "nein",
+    // Navigation: sections
+    overview: "Übersicht",
+    recipients: "Empfänger",
+    permissions: "Berechtigungen",
+    organization: "Organisation",
+    protection: "Schutz",
+    "mail flow": "Nachrichtenfluss",
+    mobile: "Mobil",
+    reporting: "Berichte",
+    servers: "Server",
+    settings: "Einstellungen",
+    // Navigation: pages
+    mailboxes: "Postfächer",
+    "aliases & groups": "Aliasse & Gruppen",
+    migration: "Migration",
+    "admin accounts": "Admin-Konten",
+    "API tokens": "API-Tokens",
+    "organization settings": "Organisationseinstellungen",
+    sharing: "Freigaben",
+    quarantine: "Quarantäne",
+    "malware filter": "Schadsoftwarefilter",
+    "spam filter": "Spamfilter",
+    "allow & block lists": "Zulassungs- & Sperrlisten",
+    "LLM antispam": "LLM-Antispam",
+    DKIM: "DKIM",
+    "DMARC reports": "DMARC-Berichte",
+    "URL block list": "URL-Sperrliste",
+    queue: "Warteschlange",
+    rules: "Regeln",
+    "delivery reports": "Zustellberichte",
+    "message trace": "Nachrichtenverfolgung",
+    "accepted domains": "Akzeptierte Domänen",
+    "remote domains": "Remotedomänen",
+    "send connectors": "Sendeconnectors",
+    "mobile device access": "Zugriff mobiler Geräte",
+    "mobile device mailboxes": "Postfächer mobiler Geräte",
+    "mail traffic": "Nachrichtenverkehr",
+    "sign-in log": "Anmeldeprotokoll",
+    "mailbox usage": "Postfachnutzung",
+    "server status": "Serverstatus",
+    connections: "Verbindungen",
+    certificates: "Zertifikate",
+    Redis: "Redis",
+    databases: "Datenbanken",
+    backup: "Sicherung",
+    logs: "Protokolle",
+    "DNS health": "DNS-Zustand",
+    "DNS lookup": "DNS-Abfrage",
+    maintenance: "Wartung",
+    server: "Server",
+    DNSBL: "DNSBL",
+    SRS: "SRS",
+    "sender ownership": "Absenderberechtigung",
+    cleaning: "Bereinigung",
+    "size limits": "Größenlimits",
+    privacy: "Datenschutz",
+    "bad connections": "Schlechte Verbindungen",
+    Sieve: "Sieve",
+    performance: "Leistung",
+    // Navigation: page descriptions
+    "Health of the server at a glance. Each tile links to its page.": "Der Zustand des Servers auf einen Blick. Jede Kachel führt zu ihrer Seite.",
+    "Messages waiting for outbound delivery.": "Nachrichten, die auf die Zustellung warten.",
+    "Messages held by the antispam policy.": "Von der Antispam-Richtlinie zurückgehaltene Nachrichten.",
+    "Signing keys per domain and the DNS records to publish.": "Signaturschlüssel pro Domäne und die zu veröffentlichenden DNS-Einträge.",
+    "Actions taken on the spam score of inbound mail.": "Aktionen abhängig vom Spamwert eingehender E-Mails.",
+    "Mail flow rules: conditions on sender, recipients, subject, headers, attachments or size, and the actions to take.":
+      "Regeln für den Nachrichtenfluss: Bedingungen zu Absender, Empfängern, Betreff, Kopfzeilen, Anlagen oder Größe und die auszuführenden Aktionen.",
+    "Admin-wide IP, domain and sender lists, and each mailbox's safe and blocked senders.":
+      "Serverweite IP-, Domänen- und Absenderlisten sowie die sicheren und blockierten Absender jedes Postfachs.",
+    "User mailboxes, forwarding and access.": "Benutzerpostfächer, Weiterleitung und Zugriff.",
+    "Name, help contact, language and time zone shown to users.": "Name, Hilfekontakt, Sprache und Zeitzone, die Benutzer sehen.",
+    "Calendars and address books mailboxes share with each other. Users manage their own shares in the webmail.":
+      "Kalender und Adressbücher, die Postfächer miteinander teilen. Benutzer verwalten ihre Freigaben im Webmail.",
+    "Find messages by sender, recipient or Message-ID and follow them from receipt to delivery (last 30 days).":
+      "Nachrichten nach Absender, Empfänger oder Message-ID finden und vom Empfang bis zur Zustellung verfolgen (letzte 30 Tage).",
+    "What happened to the messages a mailbox sent and received.": "Was mit den gesendeten und empfangenen Nachrichten eines Postfachs geschah.",
+    "Virus and spam scanners checking inbound mail. Infected mail is rejected; a configured scanner that does not answer defers mail (451) instead of letting it through.":
+      "Viren- und Spamscanner für eingehende E-Mails. Infizierte E-Mails werden abgelehnt; antwortet ein konfigurierter Scanner nicht, wird die Annahme verschoben (451), statt die E-Mail durchzulassen.",
+    "The optional local classifier and LLM second opinion (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). It can only make handling stricter.":
+      "Der optionale lokale Klassifikator und die LLM-Zweitmeinung (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). Sie können die Behandlung nur verschärfen.",
+    "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).":
+      "Letzte IMAP-, POP3- und ManageSieve-Anmeldungen und Fehlversuche (im Speicher seit dem letzten Neustart).",
+    "Messages, spam and delivery results per day.": "Nachrichten, Spam und Zustellergebnisse pro Tag.",
+    "MX, SPF, DKIM and DMARC records of each accepted domain, as other mail servers see them.":
+      "MX-, SPF-, DKIM- und DMARC-Einträge jeder akzeptierten Domäne, wie andere Mailserver sie sehen.",
+    "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.":
+      "Ob automatische Antworten (Abwesenheit) und automatische Weiterleitungen an externe Domänen gehen dürfen. * ist die Vorgabe für alle anderen; eine nicht erlaubte Weiterleitung bleibt im Posteingang.",
+    "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.": "Relayhosts (Smarthosts) für ausgehende E-Mails, pro Empfängerdomäne oder für alle Domänen.",
+    "Version of this server and the state of its PostgreSQL database.": "Version dieses Servers und Zustand seiner PostgreSQL-Datenbank.",
+    "Bearer tokens for scripts and automation. They have full admin rights; a token is shown only once.":
+      "Bearer-Tokens für Skripte und Automatisierung. Sie haben volle Adminrechte; ein Token wird nur einmal angezeigt.",
+    "Accounts that can sign in to this admin center. They are separate from mailboxes.": "Konten, die sich an diesem Admin Center anmelden können. Sie sind von Postfächern getrennt.",
+    "Copy mail from another IMAP server into a mailbox, folder by folder with flags. Running a job again copies only new mail.":
+      "E-Mails von einem anderen IMAP-Server ordnerweise mit Markierungen in ein Postfach kopieren. Ein erneuter Lauf kopiert nur neue E-Mails.",
+    "Addresses without a mailbox that forward to one address (alias) or many (distribution group).":
+      "Adressen ohne Postfach, die an eine Adresse (Alias) oder an viele (Verteilergruppe) weiterleiten.",
+    "Domains this server receives mail for.": "Domänen, für die dieser Server E-Mails annimmt.",
+    "Storage quotas per mailbox and domain.": "Speicherkontingente pro Postfach und Domäne.",
+    "Queue, daily counters, service connections and monitoring thresholds.": "Warteschlange, Tageszähler, Dienstverbindungen und Überwachungsschwellen.",
+    "Open client connections per service.": "Offene Clientverbindungen pro Dienst.",
+    "Replace the TLS certificate used by the mail services.": "Das TLS-Zertifikat der Maildienste ersetzen.",
+    "Inbound mail with a link to one of these domains (or their subdomains) goes to Junk or is refused.":
+      "Eingehende E-Mails mit einem Link zu einer dieser Domänen (oder ihren Subdomänen) landen in Junk oder werden abgelehnt.",
+    "Open an aggregate report (XML or .gz) that a receiving provider sent to your rua address, and see which servers sent mail as your domain and whether SPF and DKIM passed.":
+      "Einen Sammelbericht (XML oder .gz) öffnen, den ein empfangender Anbieter an Ihre rua-Adresse geschickt hat, und sehen, welche Server als Ihre Domäne gesendet haben und ob SPF und DKIM bestanden wurden.",
+    "Phones and tablets syncing mail over ActiveSync (server URL: https://<mail host>/Microsoft-Server-ActiveSync, user name = mail address).":
+      "Telefone und Tablets, die E-Mails per ActiveSync synchronisieren (Server-URL: https://<Mailhost>/Microsoft-Server-ActiveSync, Benutzername = E-Mail-Adresse).",
+    "Block a device to stop it syncing, or remove its partnership so it starts over.": "Ein Gerät sperren, damit es nicht mehr synchronisiert, oder seine Partnerschaft entfernen, damit es neu beginnt.",
+    "Recent server log lines (sign-ins, delivery, errors). Kept in memory; docker logs and SYSLOG_TARGET keep the full history.":
+      "Aktuelle Serverprotokollzeilen (Anmeldungen, Zustellung, Fehler). Im Speicher gehalten; docker logs und SYSLOG_TARGET behalten den vollständigen Verlauf.",
+    "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. The PostgreSQL database is not included; dump it with pg_dump. Restore with: rmail backup restore <backup> <new data dir>, services stopped.":
+      "Kopien von E-Mails, Kalendern, Sieve-Skripten, Zertifikaten, Quarantäne und DKIM-Schlüsseln in BACKUP_DIR. Die PostgreSQL-Datenbank ist nicht enthalten; sichern Sie sie mit pg_dump. Wiederherstellen mit: rmail backup restore <Sicherung> <neues Datenverzeichnis>, bei gestoppten Diensten.",
+    "Flush cached Redis data.": "Zwischengespeicherte Redis-Daten leeren.",
+    "MX, A/AAAA, SPF and DMARC of a domain, or the reverse DNS (PTR) of an IP address, as this server's resolver sees them.":
+      "MX, A/AAAA, SPF und DMARC einer Domäne oder das Reverse-DNS (PTR) einer IP-Adresse, wie der Resolver dieses Servers sie sieht.",
+    "Maintenance mode for inbound SMTP, and reloads of rmail's own components.": "Wartungsmodus für eingehendes SMTP und das Neuladen von rmails eigenen Komponenten.",
+    "Host name and listeners.": "Hostname und Listener.",
+    "DNS block lists checked for every inbound SMTP client.": "DNS-Sperrlisten, die für jeden eingehenden SMTP-Client geprüft werden.",
+    "Sender rewriting, so forwarded mail still passes SPF at the receiver.": "Absender-Umschreibung, damit weitergeleitete E-Mails beim Empfänger SPF weiterhin bestehen.",
+    "Which sender addresses a signed-in user may use.": "Welche Absenderadressen ein angemeldeter Benutzer verwenden darf.",
+    "How long logs, traces and removed mail are kept.": "Wie lange Protokolle, Verfolgungsdaten und entfernte E-Mails aufbewahrt werden.",
+    "Message and mailbox size limits.": "Größenlimits für Nachrichten und Postfächer.",
+    "What the message trace records.": "Was die Nachrichtenverfolgung aufzeichnet.",
+    "Early talkers and the per-address karma score. Addresses at or below the defer threshold get 421 at connect until their score recovers or you clear it.":
+      "Vorzeitig sendende Clients und der Karma-Wert pro Adresse. Adressen auf oder unter der Verschiebeschwelle erhalten beim Verbinden 421, bis sich ihr Wert erholt oder Sie ihn löschen.",
+    "Limits for users' mail filter scripts.": "Limits für die Mailfilter-Skripte der Benutzer.",
+    "Delivery concurrency and timeouts.": "Parallelität und Zeitlimits der Zustellung.",
+    // Overview
+    Queue: "Warteschlange",
+    Quarantine: "Quarantäne",
+    Certificate: "Zertifikat",
+    "Free disk space": "Freier Speicherplatz",
+    Antispam: "Antispam",
+    "Mail today": "E-Mails heute",
+    "Sign-ins (24 h)": "Anmeldungen (24 h)",
+    "Open connections": "Offene Verbindungen",
+    Maintenance: "Wartung",
+    unavailable: "nicht verfügbar",
+    "not configured": "nicht konfiguriert",
+    configured: "konfiguriert",
+    "{count} messages": "{count} Nachrichten",
+    "oldest {age}, {deferred} deferred": "älteste {age}, {deferred} verschoben",
+    "{count} days": "{count} Tage",
+    "expires {date}": "läuft ab am {date}",
+    "expired {date}": "abgelaufen am {date}",
+    "Check MX, SPF, DKIM and DMARC": "MX, SPF, DKIM und DMARC prüfen",
+    "Open the check": "Prüfung öffnen",
+    "{used}% used of {total}": "{used} % von {total} belegt",
+    ok: "OK",
+    "{names} not reachable": "{names} nicht erreichbar",
+    "{count} received": "{count} empfangen",
+    "{delivered} delivered, {spam} spam, {rejected} rejected": "{delivered} zugestellt, {spam} Spam, {rejected} abgelehnt",
+    "{count} successful": "{count} erfolgreich",
+    "{count} failed": "{count} fehlgeschlagen",
+    "IMAP, POP3, SMTP and others": "IMAP, POP3, SMTP und weitere",
+    on: "an",
+    off: "aus",
+    "Maintenance mode is on: inbound SMTP answers 421 (try again later).": "Wartungsmodus ist an: eingehendes SMTP antwortet mit 421 (später erneut versuchen).",
+    Manage: "Verwalten",
+    // Maintenance page
+    "maintenance mode": "Wartungsmodus",
+    "While maintenance mode is on, the MX and submission ports answer every new connection with 421 4.3.2 and the message below, so senders retry later and nothing is lost. IMAP, POP3, the webmail and the admin center keep working; the webmail shows the message as a banner.":
+      "Solange der Wartungsmodus an ist, beantworten MX- und Submission-Port jede neue Verbindung mit 421 4.3.2 und der Nachricht unten. Absender versuchen es später erneut, nichts geht verloren. IMAP, POP3, Webmail und Admin Center arbeiten weiter; das Webmail zeigt die Nachricht als Banner.",
+    "Maintenance mode on": "Wartungsmodus an",
+    Message: "Nachricht",
+    "One line, at most 200 characters. SMTP clients see it only when it is plain ASCII; otherwise a standard text.":
+      "Eine Zeile, höchstens 200 Zeichen. SMTP-Clients sehen sie nur, wenn sie reines ASCII ist, sonst einen Standardtext.",
+    "Maintenance mode is on.": "Wartungsmodus ist an.",
+    "Maintenance mode is off.": "Wartungsmodus ist aus.",
+    "component reloads": "Komponenten neu laden",
+    "Reload rmail's own components without a restart. Each reload is safe to repeat. The DNS resolver and the rspamd, ClamAV and classifier sidecar clients keep no state between calls, so there is nothing to reset; other containers are restarted outside rmail.":
+      "rmails eigene Komponenten ohne Neustart neu laden. Jeder Vorgang kann gefahrlos wiederholt werden. Der DNS-Resolver und die Clients für rspamd, ClamAV und den Klassifikator halten keinen Zustand zwischen Aufrufen, daher gibt es nichts zurückzusetzen; andere Container werden außerhalb von rmail neu gestartet.",
+    "Admin settings from the database": "Admin-Einstellungen aus der Datenbank",
+    "Sieve script library": "Sieve-Skriptbibliothek",
+    "Settings reloaded from the database.": "Einstellungen aus der Datenbank neu geladen.",
+    "Sieve scripts reloaded.": "Sieve-Skripte neu geladen.",
+  };
+
+  const TABLES = { de: DE };
+
+  function stored() {
+    try {
+      return localStorage.getItem(LANG_KEY) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  // The chosen language, else the browser's, else English.
+  function language() {
+    const chosen = stored();
+    if (chosen === "en" || TABLES[chosen]) return chosen;
+    const browser = (navigator.language || "en").slice(0, 2).toLowerCase();
+    return TABLES[browser] ? browser : "en";
+  }
+
+  let lang = language();
+  let table = TABLES[lang] || {};
+  const has = (key) => Object.prototype.hasOwnProperty.call(table, key);
+
+  function t(text, vars) {
+    let out = has(text) ? table[text] : text;
+    if (vars) out = out.replace(/\{(\w+)\}/g, (all, name) => (name in vars ? String(vars[name]) : all));
+    return out;
+  }
+
+  // English originals of the static page, so a switch back to English works.
+  const originalText = new WeakMap();
+  const originalAttributes = new WeakMap();
+
+  // The static page: text nodes and labels whose English text matches a key.
+  function translatePage(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!originalText.has(node)) originalText.set(node, node.nodeValue);
+      const english = originalText.get(node);
+      const key = english.trim();
+      node.nodeValue = key && has(key) ? english.replace(key, table[key]) : english;
+    }
+    for (const element of root.querySelectorAll("[title], [aria-label], [placeholder]")) {
+      if (!originalAttributes.has(element)) originalAttributes.set(element, {});
+      const originals = originalAttributes.get(element);
+      for (const name of ["title", "aria-label", "placeholder"]) {
+        if (!element.hasAttribute(name)) continue;
+        if (!(name in originals)) originals[name] = element.getAttribute(name);
+        element.setAttribute(name, t(originals[name]));
+      }
+    }
+  }
+
+  // "" is automatic (browser language); takes effect at once.
+  function setLanguage(value) {
+    try {
+      if (value) localStorage.setItem(LANG_KEY, value);
+      else localStorage.removeItem(LANG_KEY);
+    } catch {
+      // Private mode: the choice lasts for this page only.
+    }
+    lang = value === "en" || TABLES[value] ? value : language();
+    table = TABLES[lang] || {};
+    document.documentElement.lang = lang;
+  }
+
+  document.documentElement.lang = lang;
+  window.RmailI18n = {
+    t,
+    setLanguage,
+    chosen: stored,
+    translatePage,
+    get lang() {
+      return lang;
+    },
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => translatePage(document.body));
+  } else {
+    translatePage(document.body);
+  }
+})();

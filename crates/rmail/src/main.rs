@@ -269,6 +269,12 @@ async fn serve() -> Result<(), String> {
         let (pool, checks) = (pool.clone(), connection_checks.clone());
         async move { rmail::admin_settings::load_karma(&pool, &checks).await }
     });
+    // Maintenance mode: set in the admin center, read by the SMTP listeners.
+    let maintenance = std::sync::Arc::new(rmail::admin_ops::Maintenance::default());
+    tokio::spawn({
+        let (pool, maintenance) = (pool.clone(), maintenance.clone());
+        async move { rmail::admin_ops::load(&pool, &maintenance).await }
+    });
     // Secret-free overview of the running configuration for the admin center.
     let settings_summary =
         rmail::admin_settings::summary(&config, &connection_checks, |key| std::env::var(key).ok());
@@ -534,7 +540,8 @@ async fn serve() -> Result<(), String> {
             ));
         }
         let mut router = rmail::http_router(pool.clone(), http_settings.clone())
-            .merge(rmail::org_settings::public_router(pool.clone()));
+            .merge(rmail::org_settings::public_router(pool.clone()))
+            .merge(rmail::admin_ops::public_router(maintenance.clone()));
         // One failure budget for SMTP AUTH, IMAP, POP3, ManageSieve and the quarantine sign-in.
         let auth_throttle = rmail::submit::default_throttle();
         // End-user quarantine page API (mailbox sign-in), rate-limited per client IP.
@@ -876,6 +883,28 @@ async fn serve() -> Result<(), String> {
                 tls,
                 thresholds: Some(rmail::monitoring_thresholds::Thresholds::default()),
                 settings_pool: Some(pool.clone()),
+                ops: Some(rmail::admin_ops::OpsParts {
+                    maintenance: maintenance.clone(),
+                    data_root: Some(http_settings.storage_path.clone()),
+                    certificate_file: http_settings.certificate_file.clone(),
+                    filter: Some(rmail::mx::ContentFilter::from_lookup(|key| {
+                        std::env::var(key).ok()
+                    })?),
+                    logins: Some(login_audit.clone()),
+                    reloads: component_reloads(ComponentReloads {
+                        pool: pool.clone(),
+                        maintenance: maintenance.clone(),
+                        checks: connection_checks.clone(),
+                        greylist: greylist.clone(),
+                        url_policy: url_policy.clone(),
+                        remote_domains: remote_domains.clone(),
+                        smtp_routes: smtp_routes.clone(),
+                        spam_settings: spam_settings.clone(),
+                        mail_rules: mail_rules.clone(),
+                        sender_lists: sender_lists.clone(),
+                        sieve: sieve_library.clone(),
+                    }),
+                }),
             };
             let admin_router = rmail::admin_api::router(parts)
                 .map_err(|_| "invalid admin API configuration".to_string())?
@@ -1419,6 +1448,7 @@ async fn serve() -> Result<(), String> {
                     Some(connections.clone()),
                     Some(stats_recorder.clone()),
                     Some(connection_checks.clone()),
+                    Some(maintenance.clone()),
                     stop.subscribe(),
                 ));
             }
@@ -1506,6 +1536,7 @@ async fn serve() -> Result<(), String> {
                         Some(connections.clone()),
                         Some(stats_recorder.clone()),
                         None,
+                        Some(maintenance.clone()),
                         stop.subscribe(),
                     ));
                 }
@@ -1599,6 +1630,66 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// What the admin center's component reloads act on.
+struct ComponentReloads {
+    pool: sqlx::PgPool,
+    maintenance: std::sync::Arc<rmail::admin_ops::Maintenance>,
+    checks: std::sync::Arc<rmail::connection_checks::ConnectionChecks>,
+    greylist: std::sync::Arc<rmail::greylist::Greylist>,
+    url_policy: std::sync::Arc<rmail::url_policy::UrlPolicy>,
+    remote_domains: std::sync::Arc<rmail::remote_domains::RemoteDomainsAdmin>,
+    smtp_routes: rmail::relay_admin::SharedRoutes,
+    spam_settings: std::sync::Arc<rmail::spam_policy::SpamSettings>,
+    mail_rules: std::sync::Arc<rmail::mail_rules::MailRules>,
+    sender_lists: std::sync::Arc<rmail::sender_lists::SenderLists>,
+    sieve: Option<std::sync::Arc<rmail::sieve_store::SieveLibrary>>,
+}
+
+/// rmail-internal components an admin can reload. The DNS resolver and the
+/// rspamd/ClamAV clients keep no state between calls, so they have no entry.
+fn component_reloads(parts: ComponentReloads) -> Vec<rmail::admin_ops::Reload> {
+    let sieve = parts.sieve.clone();
+    let parts = std::sync::Arc::new(parts);
+    let mut reloads = vec![rmail::admin_ops::Reload {
+        id: "settings",
+        label: "Admin settings from the database",
+        run: std::sync::Arc::new(move || {
+            let parts = parts.clone();
+            Box::pin(async move {
+                rmail::admin_settings::load_karma(&parts.pool, &parts.checks).await;
+                parts.greylist.load().await;
+                parts.url_policy.load().await;
+                parts.remote_domains.load().await;
+                rmail::relay_admin::load(&parts.pool, &parts.smtp_routes)
+                    .await
+                    .map_err(str::to_owned)?;
+                rmail::admin_ops::load(&parts.pool, &parts.maintenance).await;
+                parts.spam_settings.invalidate();
+                parts.mail_rules.invalidate();
+                parts.sender_lists.invalidate();
+                Ok("Settings reloaded from the database.".to_owned())
+            })
+        }),
+    }];
+    if let Some(library) = sieve {
+        reloads.push(rmail::admin_ops::Reload {
+            id: "sieve",
+            label: "Sieve script library",
+            run: std::sync::Arc::new(move || {
+                let library = library.clone();
+                Box::pin(async move {
+                    tokio::task::spawn_blocking(move || library.reload())
+                        .await
+                        .map_err(|_| "the reload task failed".to_owned())?
+                        .map_err(|error| error.to_string())?;
+                    Ok("Sieve scripts reloaded.".to_owned())
+                })
+            }),
+        });
+    }
+    reloads
 }
 
 async fn healthcheck(target: Option<&str>) -> Result<(), String> {
@@ -1707,7 +1798,9 @@ async fn probe_banner(
             .read(&mut buf)
             .await
             .map_err(|e| format!("{service} banner read failed: {e}"))?;
-        if buf.starts_with(prefix) {
+        // Maintenance mode (421 4.3.2 at connect) is a deliberate state, not a
+        // failure: a restart would only bring it back.
+        if buf.starts_with(prefix) || (prefix == b"220" && buf.starts_with(b"421 4.3.2 ")) {
             Ok(())
         } else {
             Err(format!(

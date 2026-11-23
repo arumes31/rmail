@@ -547,8 +547,17 @@ dependency/            Dependency inventory and CVE audit
   passkeys for admins, and API tokens. Its settings pages show the running configuration
   (secret-free) with the environment variable behind each value; the karma
   defer threshold and per-address karma entries can be changed live. The
-  dashboard shows top senders, recipients and client IPs (24 h / 7 days) and a
-  live event stream; a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
+  overview page shows tiles for queue, quarantine, certificate expiry, free
+  disk space, antispam scanners, today's mail, sign-ins (24 h), open
+  connections and maintenance mode (`GET /api/v1/admin/overview`, each tile
+  best effort), plus top senders, recipients and client IPs (24 h / 7 days) and a
+  live event stream. **Maintenance mode** (servers -> maintenance) makes the MX
+  and submission ports answer every new connection with `421 4.3.2 <message>`
+  while IMAP, POP3 and the webmail keep working (the webmail shows the message
+  as a banner); it is stored in the database and takes effect without a
+  restart. The same page reloads admin settings from the database and the
+  Sieve library (`POST /api/v1/admin/reload/{settings|sieve}`). The admin
+  center speaks English and German (automatic, or chosen in the settings menu); a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
   "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
   days) without removing the mailbox.
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
