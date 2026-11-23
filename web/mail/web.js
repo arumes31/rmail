@@ -894,16 +894,56 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const header = node("header", "web-reading__header");
     const subjectRow = node("div", "web-reading__subjectrow");
     subjectRow.appendChild(node("h2", "web-reading__subject", data.subject || "(no subject)"));
+    const actions = node("div", "web-reading__subjectactions");
+    if (data.unsubscribe) {
+      const unsubscribe = node("button", "mt-btn mt-btn--link", t("Unsubscribe"));
+      unsubscribe.type = "button";
+      unsubscribe.addEventListener("click", () => unsubscribeFrom(data.unsubscribe));
+      actions.appendChild(unsubscribe);
+    }
+    const print = node("button", "mt-icon-btn");
+    print.type = "button";
+    print.title = t("Print");
+    print.setAttribute("aria-label", t("Print"));
+    print.appendChild(icon("Print"));
+    print.addEventListener("click", () => window.print());
+    actions.appendChild(print);
+    subjectRow.appendChild(actions);
     header.appendChild(subjectRow);
     const senderRow = node("div", "web-reading__senderrow");
     senderRow.appendChild(node("span", "mt-avatar mt-avatar--lg", initials(data.from)));
     const sender = node("div", "web-reading__sender");
-    sender.appendChild(node("div", "web-reading__from", data.from));
+    const from = node("div", "web-reading__from", data.from);
+    // The MX's own sender check (Authentication-Results): verified means DMARC passed.
+    const auth = data.auth || {};
+    const [kind, label] = auth.dmarc === "pass" ? ["ok", t("Verified")] : auth.dmarc === "fail" ? ["bad", t("Not verified")] : ["unknown", t("Unchecked")];
+    const badge = node("span", `web-auth web-auth--${kind}`, label);
+    badge.title = data.auth
+      ? `SPF: ${auth.spf || "-"} · DKIM: ${auth.dkim || "-"} · DMARC: ${auth.dmarc || "-"}`
+      : t("No sender check from our mail server for this message.");
+    from.appendChild(badge);
+    sender.appendChild(from);
     sender.appendChild(node("div", "web-reading__to", `To: ${data.to}${data.cc ? `; Cc: ${data.cc}` : ""}`));
     sender.appendChild(node("div", "web-reading__date", data.date));
     senderRow.appendChild(sender);
     header.appendChild(senderRow);
     reading.appendChild(header);
+    // Lookalike senders: an address in the name that is not the real one, or a punycode domain.
+    const named = (/[^\s<>"'()]+@[^\s<>"'()]+/.exec((data.from || "").replace(/<[^<>]*>\s*$/, "")) || [])[0];
+    const address = data.from_address || "";
+    const lookalikes = [];
+    if (named && address && named.toLowerCase().replace(/[.,;:]+$/, "") !== address) {
+      lookalikes.push(t("The sender's name shows {named}, but the message comes from {address}.", { named, address }));
+    }
+    const domain = address.split("@")[1] || "";
+    if (/(^|\.)xn--/.test(domain)) {
+      lookalikes.push(t("The sender's domain {domain} uses international characters that can imitate another domain.", { domain }));
+    }
+    for (const text of lookalikes) {
+      const notice = node("div", "web-security web-security--warning");
+      notice.append(icon("Warning"), document.createTextNode(` ${text}`));
+      reading.appendChild(notice);
+    }
     const SECURITY = {
       "pgp-signed": ["Lock", "Signed with PGP. The signature is not checked here; open the message in a PGP-capable app to verify it."],
       "smime-signed": ["Certificate", "Signed with S/MIME. The signature is not checked here; your desktop mail app verifies it."],
@@ -930,6 +970,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         link.appendChild(node("span", "web-attachment__size", formatSize(attachment.size)));
         link.addEventListener("click", () => download(uid, attachment));
         box.appendChild(link);
+        if (PREVIEW_TYPES[String(attachment.type).toLowerCase()]) {
+          const show = node("button", "mt-btn mt-btn--link", t("Preview"));
+          show.type = "button";
+          show.addEventListener("click", () => preview(data.folder, uid, attachment));
+          box.appendChild(show);
+        }
       }
       if (data.attachments.length > 1) {
         const all = node("button", "mt-btn", "Download all");
@@ -989,7 +1035,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         content.classList.add("has-frame");
       } else {
         content.classList.remove("has-frame");
-        content.appendChild(node("div", "web-reading__text", data.text || "(This message has no text.)"));
+        const text = node("div", "web-reading__text", data.text || "(This message has no text.)");
+        // The formatted view is a sandboxed frame out of reach: only plain text is highlighted.
+        if (state.search && data.text) highlight(text, state.search.q);
+        content.appendChild(text);
       }
       if (data.text && data.html_view) {
         const toggle = node("button", "mt-btn mt-btn--link", html ? "Show plain text" : "Show formatted");
@@ -1026,6 +1075,135 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       window.setTimeout(() => URL.revokeObjectURL(url), 10000);
     } catch (error) {
       toast(error.message, "error");
+    }
+  }
+
+  // Attachment types shown in the browser; the Blob type comes from here,
+  // never from the message. No SVG or HTML: they can run script.
+  const PREVIEW_TYPES = {
+    "application/pdf": "application/pdf",
+    "image/png": "image/png",
+    "image/jpeg": "image/jpeg",
+    "image/gif": "image/gif",
+    "image/webp": "image/webp",
+  };
+
+  // A large modal with a close button; `onClose` runs however it closes.
+  function viewer(title, content, onClose) {
+    const backdrop = node("div", "mt-dialog-backdrop");
+    const box = node("div", "mt-dialog web-viewer");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-label", title);
+    const head = node("div", "mt-dialog__head");
+    head.appendChild(node("h2", "mt-dialog__title", title));
+    const close = node("button", "mt-icon-btn");
+    close.type = "button";
+    close.title = t("Close");
+    close.setAttribute("aria-label", t("Close"));
+    close.appendChild(icon("Close"));
+    head.appendChild(close);
+    const body = node("div", "mt-dialog__body web-viewer__body");
+    body.appendChild(content);
+    box.append(head, body);
+    backdrop.appendChild(box);
+    const done = () => {
+      backdrop.remove();
+      if (onClose) onClose();
+    };
+    close.addEventListener("click", done);
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) done();
+    });
+    backdrop.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") done();
+    });
+    el("web-dialog-host").appendChild(backdrop);
+    close.focus();
+  }
+
+  async function preview(folder, uid, attachment) {
+    const type = PREVIEW_TYPES[String(attachment.type).toLowerCase()];
+    if (!type) return;
+    let url;
+    try {
+      const response = await api(`/mail/attachment?folder=${encodeURIComponent(folder)}&uid=${uid}&index=${attachment.index}`, { raw: true });
+      url = URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
+    } catch (error) {
+      toast(error.message, "error");
+      return;
+    }
+    const view = document.createElement(type === "application/pdf" ? "iframe" : "img");
+    view.className = "web-viewer__content";
+    if (view.tagName === "IFRAME") view.title = attachment.name;
+    else view.alt = attachment.name;
+    view.src = url;
+    viewer(attachment.name, view, () => URL.revokeObjectURL(url));
+  }
+
+  async function viewSource(message) {
+    try {
+      const response = await api(`/mail/source?folder=${encodeURIComponent(message.folder)}&uid=${message.uid}`, { raw: true });
+      const pre = node("pre", "web-viewer__source");
+      pre.textContent = await response.text();
+      viewer(t("Message source"), pre);
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
+  function downloadEml(message) {
+    const name = (message.subject || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "").trim() || "message";
+    download(message.uid, { name: `${name}.eml` }, `/mail/source?folder=${encodeURIComponent(message.folder)}&uid=${message.uid}&download=true`);
+  }
+
+  // List-Unsubscribe: a mailto link opens a prefilled message, an https link
+  // opens in a new tab. The server never fetches either.
+  function unsubscribeFrom(links) {
+    if (links.mailto) {
+      try {
+        const url = new URL(links.mailto);
+        const to = decodeURIComponent(url.pathname);
+        openCompose("new", { to, subject: url.searchParams.get("subject") || "unsubscribe", text: url.searchParams.get("body") || "" });
+        return;
+      } catch (_) {
+        // A broken mailto link: try the web link.
+      }
+    }
+    let url = null;
+    try {
+      url = links.https ? new URL(links.https) : null;
+    } catch (_) {
+      url = null;
+    }
+    if (url && url.protocol === "https:") window.open(url.href, "_blank", "noopener");
+    else toast(t("This message has no usable unsubscribe link."), "error");
+  }
+
+  // Mark each occurrence of the search text (as the server matched it: one
+  // case-insensitive phrase) by splitting text nodes; no HTML is parsed.
+  function highlight(root, query) {
+    const needle = (query || "").trim().toLowerCase();
+    if (!needle) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const texts = [];
+    for (let item = walker.nextNode(); item; item = walker.nextNode()) texts.push(item);
+    for (const item of texts) {
+      const value = item.nodeValue;
+      const lower = value.toLowerCase();
+      // Lower-casing that changes the length would misplace the marks.
+      if (lower.length !== value.length) continue;
+      let at = lower.indexOf(needle);
+      if (at < 0) continue;
+      const parts = document.createDocumentFragment();
+      let from = 0;
+      while (at >= 0) {
+        parts.append(value.slice(from, at), node("mark", "", value.slice(at, at + needle.length)));
+        from = at + needle.length;
+        at = lower.indexOf(needle, from);
+      }
+      parts.append(value.slice(from));
+      item.replaceWith(parts);
     }
   }
 
@@ -1275,6 +1453,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (sender) {
       entries.push([t("Create rule…"), () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
     }
+    // The message open in the reading pane (a right-clicked row is opened first).
+    const open = !bulk && current && current.uid === message.uid ? current : null;
+    if (open) {
+      entries.push(
+        [t("Print"), () => window.print()],
+        [t("View source"), () => viewSource(open)],
+        [t("Download (.eml)"), () => downloadEml(open)],
+      );
+    }
     for (const [label, run] of entries) {
       const item = node("button", "mt-flyout__item", label);
       item.type = "button";
@@ -1495,9 +1682,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return clean.toLowerCase().startsWith(prefix.toLowerCase()) ? clean : `${prefix} ${clean}`;
   }
 
-  function openCompose(mode) {
+  // `preset` fills in fields of a new message ({to, subject, text}).
+  function openCompose(mode, preset) {
     closeCompose();
-    const draft = { to: "", cc: "", subject: "", text: "", inReplyTo: "", references: "", forward: null };
+    const draft = { to: "", cc: "", subject: "", text: "", inReplyTo: "", references: "", forward: null, ...preset };
     if (current && mode !== "new") {
       if (mode === "forward") {
         draft.forward = { folder: current.folder, uid: current.uid, attachments: current.attachments };

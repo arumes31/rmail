@@ -4103,3 +4103,97 @@ body.web.is-dark .web-view.web-cal {
     width: 100%;
   }
 }
+
+/* Sender check badge and lookalike warning */
+.web-auth {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  font-size: 11px;
+  line-height: 16px;
+  vertical-align: middle;
+}
+
+.web-auth--ok {
+  color: #2e7d32;
+}
+
+.web-auth--bad {
+  color: var(--mt-danger);
+}
+
+.web-auth--unknown {
+  color: var(--mt-text-secondary);
+}
+
+.web-security--warning {
+  border-left-color: var(--mt-warning-border);
+  background: var(--mt-warning-bg);
+  color: var(--mt-warning-text);
+}
+
+/* Attachment preview and message source */
+.web-viewer {
+  width: min(960px, 100%);
+}
+
+.web-viewer__body {
+  display: flex;
+  justify-content: center;
+}
+
+.web-viewer__content {
+  max-width: 100%;
+  max-height: calc(100vh - 160px);
+}
+
+iframe.web-viewer__content {
+  width: 100%;
+  height: calc(100vh - 160px);
+  border: 0;
+}
+
+.web-viewer__source {
+  width: 100%;
+  max-height: calc(100vh - 160px);
+  margin: 0;
+  overflow: auto;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* Print only the open message */
+@media print {
+  .web-topbar,
+  .web-commandbar,
+  .web-nav,
+  .web-listpane,
+  .web-reading__close,
+  .web-reading__subjectactions,
+  .web-reading__blocked,
+  .web-reading__content > .mt-btn,
+  .web-compose,
+  .web-launcher,
+  #web-dialog-host,
+  .mt-toast-host,
+  .mt-visually-hidden {
+    display: none !important;
+  }
+
+  html,
+  body,
+  .web-app,
+  .web-main,
+  .web-readingpane,
+  .web-reading,
+  .web-reading__content {
+    display: block !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    position: static !important;
+  }
+}
