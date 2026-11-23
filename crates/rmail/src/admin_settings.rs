@@ -381,6 +381,12 @@ impl SettingsAdminState {
 /// database that is still starting is retried for about 30 seconds, so a
 /// transient error does not leave the defaults in force until the next save.
 pub async fn startup_setting(pool: &PgPool, key: &str) -> Option<Value> {
+    startup_setting_result(pool, key).await.ok().flatten()
+}
+
+/// [`startup_setting`], but `Err` when the database stayed unreadable, so a
+/// caller can tell "not stored" from "unknown".
+pub(crate) async fn startup_setting_result(pool: &PgPool, key: &str) -> Result<Option<Value>, ()> {
     const ATTEMPTS: u32 = 10;
     for attempt in 1..=ATTEMPTS {
         match sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
@@ -388,7 +394,7 @@ pub async fn startup_setting(pool: &PgPool, key: &str) -> Option<Value> {
             .fetch_optional(pool)
             .await
         {
-            Ok(value) => return value,
+            Ok(value) => return Ok(value),
             Err(error) => {
                 eprintln!("rmail: setting {key} could not be read ({attempt}/{ATTEMPTS}): {error}");
             }
@@ -398,7 +404,7 @@ pub async fn startup_setting(pool: &PgPool, key: &str) -> Option<Value> {
         }
     }
     eprintln!("rmail: setting {key} unavailable; using defaults until it is saved again");
-    None
+    Err(())
 }
 
 /// Apply a stored karma defer threshold over the environment default.

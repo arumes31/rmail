@@ -107,6 +107,7 @@ pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
             connections: parts.connections.clone(),
             pool: parts.settings_pool.clone(),
             authorizer: authorizer.clone(),
+            blocking: crate::admin_ops::OpsState::blocking_slots(),
         });
         router = router.merge(state.router());
     }

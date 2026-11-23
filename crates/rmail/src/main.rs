@@ -269,8 +269,9 @@ async fn serve() -> Result<(), String> {
         let (pool, checks) = (pool.clone(), connection_checks.clone());
         async move { rmail::admin_settings::load_karma(&pool, &checks).await }
     });
-    // Maintenance mode: set in the admin center, read by the SMTP listeners.
-    let maintenance = std::sync::Arc::new(rmail::admin_ops::Maintenance::default());
+    // Maintenance mode: set in the admin center, read by the SMTP listeners,
+    // which answer 421 until the stored state has been read.
+    let maintenance = std::sync::Arc::new(rmail::admin_ops::Maintenance::loading());
     tokio::spawn({
         let (pool, maintenance) = (pool.clone(), maintenance.clone());
         async move { rmail::admin_ops::load(&pool, &maintenance).await }

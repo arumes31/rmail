@@ -19,6 +19,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -45,26 +46,52 @@ const TILE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Settings loaders retry a database that is down for about 30 seconds.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SMTP_TEXT: &str = "Service temporarily unavailable for maintenance, try again later";
+const STARTING_SMTP_TEXT: &str = "Service starting, try again shortly";
+/// Overview file system jobs running at once. A timed-out job keeps running
+/// (blocking work cannot be aborted), so its permit is held until it ends.
+const BLOCKING_JOBS: usize = 4;
 
 /// Maintenance mode, shared by the admin API and the SMTP listeners.
 /// `Some(message)` is on (the message may be empty).
 #[derive(Debug, Default)]
-pub struct Maintenance(RwLock<Option<String>>);
+pub struct Maintenance {
+    current: RwLock<Option<String>>,
+    /// The stored state is not known yet (startup): SMTP answers 421 too.
+    loading: AtomicBool,
+    /// Orders "write the database, then publish" across admin saves and
+    /// loads, so memory never ends up older than the database.
+    writes: tokio::sync::Mutex<()>,
+}
 
 impl Maintenance {
+    /// State for startup: unknown until [`load`] has read the database.
+    pub fn loading() -> Self {
+        Self {
+            loading: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+
     pub fn get(&self) -> Option<String> {
-        self.0.read().map(|value| value.clone()).unwrap_or_default()
+        self.current
+            .read()
+            .map(|value| value.clone())
+            .unwrap_or_default()
     }
 
     pub fn set(&self, message: Option<String>) {
-        if let Ok(mut value) = self.0.write() {
+        if let Ok(mut value) = self.current.write() {
             *value = message;
         }
+        self.loading.store(false, Ordering::SeqCst);
     }
 
     /// The SMTP reply line while maintenance is on. The admin's message goes
     /// into the reply only when it is printable ASCII.
     pub fn smtp_reply(&self) -> Option<String> {
+        if self.loading.load(Ordering::SeqCst) {
+            return Some(format!("421 4.3.2 {STARTING_SMTP_TEXT}\r\n"));
+        }
         self.get().map(|message| {
             let text = if !message.is_empty()
                 && message.chars().all(|c| c == ' ' || c.is_ascii_graphic())
@@ -103,12 +130,30 @@ impl MaintenanceSettings {
 
 /// Apply the stored maintenance mode (startup and settings reload).
 pub async fn load(pool: &PgPool, maintenance: &Maintenance) {
-    if let Some(settings) = crate::admin_settings::startup_setting(pool, KEY)
-        .await
-        .and_then(|value| serde_json::from_value::<MaintenanceSettings>(value).ok())
-        .filter(MaintenanceSettings::is_valid)
-    {
-        maintenance.set(settings.state());
+    let _writes = maintenance.writes.lock().await;
+    apply(
+        maintenance,
+        crate::admin_settings::startup_setting_result(pool, KEY).await,
+    );
+}
+
+/// A database that stays unreadable keeps a known state; at startup it falls
+/// back to off, so a database outage never stops inbound mail for good.
+fn apply(maintenance: &Maintenance, stored: Result<Option<Value>, ()>) {
+    match stored {
+        Ok(value) => maintenance.set(
+            value
+                .and_then(|value| serde_json::from_value::<MaintenanceSettings>(value).ok())
+                .filter(MaintenanceSettings::is_valid)
+                .and_then(MaintenanceSettings::state),
+        ),
+        Err(()) if maintenance.loading.load(Ordering::SeqCst) => {
+            eprintln!(
+                "rmail: MAINTENANCE MODE UNKNOWN: the stored state could not be read; SMTP accepts mail (maintenance off) until it is saved again"
+            );
+            maintenance.set(None);
+        }
+        Err(()) => {}
     }
 }
 
@@ -162,9 +207,14 @@ pub struct OpsState {
     /// `None` keeps maintenance mode in memory only.
     pub(crate) pool: Option<PgPool>,
     pub(crate) authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    pub(crate) blocking: Arc<tokio::sync::Semaphore>,
 }
 
 impl OpsState {
+    pub(crate) fn blocking_slots() -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(BLOCKING_JOBS))
+    }
+
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/admin/overview", get(overview))
@@ -197,9 +247,20 @@ async fn tile(work: impl Future<Output = Option<Value>>) -> Value {
     }
 }
 
-/// File system work off the async threads (a slow disk must not stall them).
-async fn blocking(work: impl FnOnce() -> Option<Value> + Send + 'static) -> Option<Value> {
-    tokio::task::spawn_blocking(work).await.ok().flatten()
+/// File system work off the async threads (a slow disk must not stall them),
+/// at most [`BLOCKING_JOBS`] at once: with none free the tile is unavailable.
+async fn blocking(
+    slots: &Arc<tokio::sync::Semaphore>,
+    work: impl FnOnce() -> Option<Value> + Send + 'static,
+) -> Option<Value> {
+    let permit = slots.clone().try_acquire_owned().ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn overview(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Response {
@@ -209,7 +270,7 @@ async fn overview(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Res
     let now = crate::util::unix_now();
     let queue = {
         let (spool, policy) = (state.spool.clone(), state.policy);
-        tile(blocking(move || {
+        tile(blocking(&state.blocking, move || {
             let queue = crate::monitoring_snapshot::queue_section(
                 &spool,
                 policy,
@@ -228,14 +289,14 @@ async fn overview(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Res
     };
     let quarantine = {
         let store = state.quarantine.clone();
-        tile(blocking(move || match store {
+        tile(blocking(&state.blocking, move || match store {
             Some(store) => Some(json!({ "messages": store.list(None).ok()?.len() })),
             None => Some(json!({ "configured": false })),
         }))
     };
     let certificate = {
         let file = state.parts.certificate_file.clone();
-        tile(blocking(move || match file {
+        tile(blocking(&state.blocking, move || match file {
             Some(file) => Some(crate::rmail_http::certificate_report(Some(&file)))
                 .filter(|report| !report.is_null()),
             None => Some(json!({ "configured": false })),
@@ -243,7 +304,7 @@ async fn overview(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Res
     };
     let disk = {
         let root = state.parts.data_root.clone();
-        tile(blocking(move || {
+        tile(blocking(&state.blocking, move || {
             Some(crate::rmail_http::storage_report(&root?)).filter(|report| !report.is_null())
         }))
     };
@@ -277,7 +338,7 @@ async fn overview(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Res
         .unwrap_or_else(|| json!({ "error": "unavailable" }));
     let sign_ins = match &state.parts.logins {
         Some(logins) => {
-            let (success, failure) = logins.outcomes_since(now.saturating_sub(24 * 3600));
+            let (success, failure) = logins.outcomes_last_day(now);
             json!({ "success": success, "failure": failure })
         }
         None => json!({ "error": "unavailable" }),
@@ -323,6 +384,7 @@ async fn save_maintenance(
         );
     }
     let stored = json!({ "enabled": request.enabled, "message": request.message.trim() });
+    let _writes = state.parts.maintenance.writes.lock().await;
     if let Some(pool) = &state.pool {
         let saved = sqlx::query(
             "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
@@ -407,6 +469,79 @@ mod tests {
         }
         maintenance.set(None);
         assert_eq!(maintenance.smtp_reply(), None);
+    }
+
+    #[test]
+    fn smtp_is_deferred_until_the_stored_state_is_known() {
+        let maintenance = Maintenance::loading();
+        assert_eq!(
+            maintenance.smtp_reply().unwrap(),
+            format!("421 4.3.2 {STARTING_SMTP_TEXT}\r\n")
+        );
+        apply(
+            &maintenance,
+            Ok(Some(json!({ "enabled": true, "message": "Upgrade" }))),
+        );
+        assert_eq!(maintenance.smtp_reply().unwrap(), "421 4.3.2 Upgrade\r\n");
+        // A later failed read (settings reload) keeps the known state.
+        apply(&maintenance, Err(()));
+        assert_eq!(maintenance.get().as_deref(), Some("Upgrade"));
+        apply(&maintenance, Ok(None));
+        assert_eq!(maintenance.smtp_reply(), None);
+
+        // Unreadable at startup: off with a loud log, never a lasting outage.
+        let unknown = Maintenance::loading();
+        apply(&unknown, Err(()));
+        assert_eq!(unknown.smtp_reply(), None);
+        // Something invalid stored: off.
+        let invalid = Maintenance::loading();
+        apply(
+            &invalid,
+            Ok(Some(json!({ "enabled": true, "message": "a\nb" }))),
+        );
+        assert_eq!(invalid.smtp_reply(), None);
+    }
+
+    #[tokio::test]
+    async fn timed_out_blocking_jobs_keep_their_slot_until_they_end() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let stuck = tokio::time::timeout(
+            Duration::from_millis(50),
+            blocking(&slots, move || {
+                let _ = wait.recv();
+                Some(json!(1))
+            }),
+        )
+        .await;
+        assert!(stuck.is_err());
+        // The timed-out job still runs, so no second job is spawned.
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(blocking(&slots, || Some(json!(2))).await, None);
+        release.send(()).unwrap();
+        while slots.available_permits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(blocking(&slots, || Some(json!(3))).await, Some(json!(3)));
+    }
+
+    #[tokio::test]
+    async fn concurrent_saves_publish_in_database_order() {
+        // The lock covers write + publish: while one save holds it, another
+        // cannot publish in between.
+        let maintenance = Arc::new(Maintenance::default());
+        let guard = maintenance.writes.lock().await;
+        let other = maintenance.clone();
+        let waiting = tokio::spawn(async move {
+            let _writes = other.writes.lock().await;
+            other.set(Some("second".into()));
+        });
+        tokio::task::yield_now().await;
+        maintenance.set(Some("first".into()));
+        assert_eq!(maintenance.get().as_deref(), Some("first"));
+        drop(guard);
+        waiting.await.unwrap();
+        assert_eq!(maintenance.get().as_deref(), Some("second"));
     }
 
     #[test]
