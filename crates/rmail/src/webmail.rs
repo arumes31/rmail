@@ -25,6 +25,8 @@
 //! GET  /api/v1/user/mail/settings  {"vacation":{..},"rules":[..],"spam_to_junk",
 //!                                   "custom_script":false,"script":".."}
 //! PUT  /api/v1/user/mail/settings  out-of-office + inbox rules -> the user's Sieve script
+//! POST /api/v1/user/mail/rules/apply {"rule":{..}}  run one rule over the mail
+//!                                   already in INBOX (move, copy, delete, keep)
 //! PUT  /api/v1/user/mail/sieve     {"script"}  hand-written script; replaces the form's
 //! GET/PUT /api/v1/user/mail/prefs   {"display_name","signature","canned":[{name,text}]}
 //! GET  /api/v1/user/mail/identities  own address + aliases that deliver to it
@@ -149,6 +151,7 @@ impl WebmailState {
             .route("/api/v1/user/mail/move", post(move_messages))
             .route("/api/v1/user/mail/copy", post(copy_messages))
             .route("/api/v1/user/mail/delete", post(delete))
+            .route("/api/v1/user/mail/rules/apply", post(apply_rule))
             .route(
                 "/api/v1/user/mail/send",
                 large_body(&self.users, &slots, post(send)),
@@ -1511,39 +1514,178 @@ async fn delete(
     }
     let learner = state.learner.clone();
     blocking(move || {
-        let in_trash = request.folder.eq_ignore_ascii_case("Trash");
-        // Existence only: reads the uidlist header, not the whole Trash folder.
-        let trash_exists = mailbox
-            .uid_validity("Trash")
+        let deleted = delete_uids(
+            &mut mailbox,
+            learner.as_ref(),
+            &request.folder,
+            &request.uids,
+        )
+        .map_err(mailbox_error)?;
+        Ok(Json(json!({ "deleted": deleted })).into_response())
+    })
+    .await
+}
+
+/// Delete like a mail app: into Trash, or for good when already in Trash
+/// (or there is none). Returns how many messages went.
+fn delete_uids(
+    mailbox: &mut UserMailbox,
+    learner: Option<&crate::spam_learn::Learner>,
+    folder: &str,
+    uids: &[u32],
+) -> Result<usize, MailboxError> {
+    let in_trash = folder.eq_ignore_ascii_case("Trash");
+    // Existence only: reads the uidlist header, not the whole Trash folder.
+    let trash_exists = mailbox.uid_validity("Trash")?.is_some();
+    if !in_trash && trash_exists {
+        return Ok(move_and_learn(mailbox, learner, folder, uids, "Trash")?.len());
+    }
+    for uid in uids {
+        mailbox.store_flags(
+            folder,
+            *uid,
+            &FlagUpdate {
+                mode: StoreMode::Add,
+                flags: vec!["\\Deleted".into()],
+            },
+        )?;
+    }
+    Ok(mailbox.expunge(folder, uids)?.len())
+}
+
+#[derive(Deserialize)]
+struct ApplyRequest {
+    rule: InboxRule,
+}
+
+/// Run one inbox rule over the mail already in INBOX, through the same Sieve
+/// interpreter delivery uses. Forwarding is refused: it would re-send old mail.
+async fn apply_rule(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<ApplyRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let mut mailbox = match state.open_address(&address) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let mut rule = request.rule;
+    if rule.action == "forward" {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "forwarding applies only to new mail",
+        );
+    }
+    rule.enabled = true;
+    let needs_body = rule.all_conditions().iter().any(|c| c.field == "body");
+    let settings = MailSettings {
+        rules: vec![rule],
+        spam_to_junk: false,
+        ..MailSettings::default()
+    };
+    let script = match settings_script(&settings).and_then(|text| {
+        crate::sieve::Validator::new(crate::sieve::Limits::default())
+            .ok()
+            .and_then(|validator| validator.validate(text.as_bytes()).ok())
+            .ok_or("check the rule")
+    }) {
+        Ok(script) => script,
+        Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
+    };
+    // Body rules read every message: bound how many runs happen at once.
+    static RUNS: BodySlots = BodySlots::new(2, 1);
+    let Some(slot) = RUNS.try_acquire(&address) else {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "a rule is already running; try again in a moment",
+        );
+    };
+    let learner = state.learner.clone();
+    blocking(move || {
+        let _slot = slot;
+        let snapshot = mailbox
+            .snapshot("INBOX")
             .map_err(mailbox_error)?
-            .is_some();
-        if !in_trash && trash_exists {
-            let moved = move_and_learn(
-                &mut mailbox,
-                learner.as_ref(),
-                &request.folder,
-                &request.uids,
-                "Trash",
-            )
-            .map_err(mailbox_error)?;
-            return Ok(Json(json!({ "deleted": moved.len() })).into_response());
+            .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
+        let mut budget = SEARCH_TOTAL_BYTES;
+        let mut truncated = false;
+        let mut matched = 0usize;
+        let mut moves: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+        let mut copies: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+        let mut deletes = Vec::new();
+        for message in &snapshot.messages {
+            // Header rules need only the header block.
+            let raw = if needs_body {
+                let Some(left) = budget.checked_sub(message.size) else {
+                    truncated = true;
+                    break;
+                };
+                budget = left;
+                let mut full = message.clone();
+                if mailbox.load_body("INBOX", &mut full).is_err() {
+                    continue;
+                }
+                full.raw
+            } else {
+                head_of(message)
+            };
+            let Ok(view) = crate::sieve_exec::MessageView::new(&raw, None, &address) else {
+                continue;
+            };
+            let Ok(outcome) = crate::sieve_exec::execute(&script, &view) else {
+                continue;
+            };
+            let mut hit = false;
+            for action in outcome.actions {
+                use crate::sieve_exec::Action;
+                match action {
+                    Action::FileInto { mailbox: to, .. } if to.eq_ignore_ascii_case("INBOX") => {
+                        hit = true
+                    }
+                    Action::FileInto { mailbox: to, copy } => {
+                        hit = true;
+                        let into = if copy { &mut copies } else { &mut moves };
+                        into.entry(to).or_default().push(message.uid);
+                    }
+                    Action::Discard => {
+                        hit = true;
+                        deletes.push(message.uid);
+                    }
+                    Action::Keep => hit = true,
+                    _ => {}
+                }
+            }
+            matched += usize::from(hit);
         }
-        for uid in &request.uids {
-            mailbox
-                .store_flags(
-                    &request.folder,
-                    *uid,
-                    &FlagUpdate {
-                        mode: StoreMode::Add,
-                        flags: vec!["\\Deleted".into()],
-                    },
-                )
-                .map_err(mailbox_error)?;
+        let mut copied = 0;
+        for (to, uids) in &copies {
+            copied += mailbox
+                .copy("INBOX", uids, to, false)
+                .map_err(mailbox_error)?
+                .len();
         }
-        let removed = mailbox
-            .expunge(&request.folder, &request.uids)
-            .map_err(mailbox_error)?;
-        Ok(Json(json!({ "deleted": removed.len() })).into_response())
+        let mut moved = 0;
+        for (to, uids) in &moves {
+            moved += move_and_learn(&mut mailbox, learner.as_ref(), "INBOX", uids, to)
+                .map_err(mailbox_error)?
+                .len();
+        }
+        let deleted = if deletes.is_empty() {
+            0
+        } else {
+            delete_uids(&mut mailbox, learner.as_ref(), "INBOX", &deletes).map_err(mailbox_error)?
+        };
+        Ok(Json(json!({
+            "matched": matched,
+            "moved": moved,
+            "copied": copied,
+            "deleted": deleted,
+            "truncated": truncated,
+        }))
+        .into_response())
     })
     .await
 }
@@ -2545,7 +2687,8 @@ struct InboxRule {
     conditions: Vec<RuleCondition>,
     #[serde(default)]
     match_any: bool,
-    /// `move`, `copy`, `delete` or `forward`.
+    /// `move`, `copy`, `delete`, `forward` or `keep` (stay in the inbox and
+    /// skip later rules).
     action: String,
     #[serde(default)]
     target: String,
@@ -2686,6 +2829,7 @@ fn settings_script(settings: &MailSettings) -> Result<String, &'static str> {
                 format!("fileinto :copy {};", sieve_string(target))
             }
             "delete" => "discard; stop;".to_owned(),
+            "keep" => "keep; stop;".to_owned(),
             "forward" if valid_address(target) => format!("redirect {};", sieve_string(target)),
             _ => return Err("check the rule actions and targets"),
         };
@@ -3891,6 +4035,98 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rules_apply_to_mail_already_in_the_inbox() {
+        let (_dir, router, token, _) = setup();
+        let token = Some(token.as_str());
+        let apply = |rule: Value| {
+            let router = router.clone();
+            async move {
+                let (status, body, _) = call(
+                    &router,
+                    "POST",
+                    "/api/v1/user/mail/rules/apply",
+                    token,
+                    Some(json!({ "rule": rule }).to_string().as_str()),
+                )
+                .await;
+                (
+                    status,
+                    if body.is_empty() {
+                        Value::Null
+                    } else {
+                        json_of(&body)
+                    },
+                )
+            }
+        };
+        let total = |folder: &'static str| {
+            let router = router.clone();
+            async move {
+                let (_, body, _) =
+                    call(&router, "GET", "/api/v1/user/mail/folders", token, None).await;
+                json_of(&body)["folders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["name"] == folder)
+                    .map(|f| f["total"].as_u64().unwrap())
+            }
+        };
+        // Old mail is never forwarded.
+        let (status, _) = apply(
+            json!({"field":"from","contains":"bob","action":"forward","target":"x@example.org"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Keep: counted, nothing moves.
+        let (status, result) =
+            apply(json!({"field":"from","contains":"bob","action":"keep"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (result["matched"].as_u64(), result["moved"].as_u64()),
+            (Some(1), Some(0))
+        );
+        // A header rule moves the matching message only.
+        let (_, result) =
+            apply(json!({"field":"from","contains":"bob@","action":"move","target":"Junk"})).await;
+        assert_eq!(
+            (result["matched"].as_u64(), result["moved"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            (total("INBOX").await, total("Junk").await),
+            (Some(1), Some(1))
+        );
+        // A body rule reads the text; delete goes to Trash.
+        let (_, result) =
+            apply(json!({"field":"body","contains":"see ATTACHED","action":"delete"})).await;
+        assert_eq!(result["deleted"].as_u64(), Some(1), "{result}");
+        assert_eq!(
+            (total("INBOX").await, total("Trash").await),
+            (Some(0), Some(1))
+        );
+        assert_eq!(result["truncated"], false);
+    }
+
+    #[test]
+    fn keep_rules_stay_in_the_inbox_and_stop() {
+        let settings: MailSettings = serde_json::from_str(
+            r#"{"spam_to_junk":false,"rules":[{"field":"from","contains":"boss@","action":"keep"},
+                {"field":"subject","contains":"report","action":"move","target":"Reports"}]}"#,
+        )
+        .unwrap();
+        let script = settings_script(&settings).unwrap();
+        assert!(
+            script.contains("if address :contains \"from\" \"boss@\" { keep; stop; }"),
+            "{script}"
+        );
+        crate::sieve::Validator::new(crate::sieve::Limits::default())
+            .unwrap()
+            .validate(script.as_bytes())
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

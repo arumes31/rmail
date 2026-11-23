@@ -644,6 +644,33 @@ body.web.is-dark {
   margin-top: 1px;
 }
 
+/* Bulk-select box, over the avatar: shown on hover and while any row is ticked. */
+.web-row__check {
+  position: absolute;
+  top: 20px;
+  left: 22px;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.web-row:hover .web-row__check,
+.web-row__check:focus-visible,
+.has-checks .web-row__check {
+  opacity: 1;
+}
+
+.web-row:hover .web-row__avatar,
+.has-checks .web-row__avatar {
+  visibility: hidden;
+}
+
+.web-row.is-checked {
+  background: var(--mt-accent-wash);
+}
+
 .web-row__main {
   min-width: 0;
 }
@@ -1682,6 +1709,7 @@ body.web.is-dark {
 .web-rule__foot {
   display: flex;
   justify-content: flex-end;
+  gap: 6px;
 }
 
 .web-rules__filter {

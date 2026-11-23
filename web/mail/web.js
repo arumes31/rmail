@@ -27,6 +27,11 @@
     selected: null,
     // All messages of the open conversation (delete/move act on them).
     selectedUids: [],
+    // Ticked conversations for bulk actions: first uid -> all its uids.
+    checked: new Map(),
+    // Where a Shift+click range starts, and the conversations as listed.
+    anchor: null,
+    rowGroups: [],
     unreadOnly: false,
     threads: localSetting("rmail.web.threads") === "1",
     allFolders: false,
@@ -487,6 +492,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     state.offset = 0;
     state.selected = null;
     state.selectedUids = [];
+    state.checked.clear();
     clearReading();
     for (const item of el("web-nav").querySelectorAll(".web-nav__item")) {
       item.classList.toggle("is-selected", item.dataset.folder === name);
@@ -540,8 +546,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     list.textContent = "";
     el("web-folder-count").textContent = state.total ? String(state.total) : "";
     const shown = visibleMessages();
-    for (const group of conversations(shown)) {
+    state.rowGroups = conversations(shown);
+    for (const group of state.rowGroups) {
       const message = group[0];
+      const uids = group.map((m) => m.uid);
       const row = node("div", "web-row");
       row.setAttribute("role", "option");
       row.tabIndex = -1;
@@ -551,7 +559,18 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         row.classList.add("is-selected");
         row.setAttribute("aria-selected", "true");
       }
-      row.appendChild(node("span", "mt-avatar web-row__avatar", initials(message.from)));
+      // Ticks the conversation for bulk actions (shown over the avatar on hover).
+      const check = node("input", "web-row__check");
+      check.type = "checkbox";
+      check.checked = state.checked.has(message.uid);
+      check.title = "Select";
+      check.setAttribute("aria-label", "Select message");
+      check.addEventListener("click", (event) => {
+        event.stopPropagation();
+        toggleChecked(message.uid, uids);
+      });
+      row.classList.toggle("is-checked", check.checked);
+      row.append(check, node("span", "mt-avatar web-row__avatar", initials(message.from)));
       const main = node("div", "web-row__main");
       const line1 = node("div", "web-row__line1");
       line1.appendChild(node("span", "web-row__sender", senderName(message.from)));
@@ -567,11 +586,20 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       if (group.length > 1) subjectLine.prepend(node("span", "web-row__threadcount", String(group.length)));
       main.appendChild(subjectLine);
       row.appendChild(main);
-      row.addEventListener("click", () => openMessage(message.uid, group.map((m) => m.uid)));
+      // Ctrl/Cmd+click ticks one more, Shift+click a range, a plain click opens.
+      row.addEventListener("click", (event) => {
+        if (event.ctrlKey || event.metaKey) return toggleChecked(message.uid, uids);
+        if (event.shiftKey && state.anchor !== null) return checkRange(message.uid);
+        if (state.checked.size) clearChecked();
+        state.anchor = message.uid;
+        openMessage(message.uid, uids);
+      });
       row.addEventListener("contextmenu", async (event) => {
         event.preventDefault();
         const at = { x: event.clientX, y: event.clientY };
-        if (state.selected !== message.uid) await openMessage(message.uid, group.map((m) => m.uid));
+        if (state.checked.size && state.checked.has(message.uid)) return moreMenu(null, at);
+        if (state.checked.size) clearChecked();
+        if (state.selected !== message.uid) await openMessage(message.uid, uids);
         moreMenu(null, at);
       });
       list.appendChild(row);
@@ -618,7 +646,70 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       empty.appendChild(icon("Mail"));
       empty.appendChild(node("div", "mt-empty__title", "Nothing in this folder"));
     }
+    list.classList.toggle("has-checks", state.checked.size > 0);
     setCommandsEnabled(state.selected !== null);
+  }
+
+  // ---- bulk selection --------------------------------------------------------
+
+  function toggleChecked(uid, uids) {
+    // The open conversation joins when the first other one is ticked.
+    if (!state.checked.size && state.selected !== null && state.selected !== uid) {
+      state.checked.set(state.selected, state.selectedUids.length ? state.selectedUids : [state.selected]);
+    }
+    if (state.checked.has(uid)) state.checked.delete(uid);
+    else state.checked.set(uid, uids);
+    state.anchor = uid;
+    showChecked();
+  }
+
+  function checkRange(uid) {
+    const keys = state.rowGroups.map((group) => group[0].uid);
+    let from = keys.indexOf(state.anchor);
+    let to = keys.indexOf(uid);
+    if (from < 0 || to < 0) return;
+    if (from > to) [from, to] = [to, from];
+    for (const group of state.rowGroups.slice(from, to + 1)) state.checked.set(group[0].uid, group.map((m) => m.uid));
+    showChecked();
+  }
+
+  function clearChecked() {
+    state.checked.clear();
+    showChecked();
+  }
+
+  // Ticked rows: the reading pane says how many; the commands act on all of them.
+  function showChecked() {
+    const list = el("web-messages");
+    const count = state.checked.size;
+    list.classList.toggle("has-checks", count > 0);
+    for (const row of list.querySelectorAll(".web-row")) {
+      const on = state.checked.has(Number(row.dataset.uid));
+      row.classList.toggle("is-checked", on);
+      const box = row.querySelector(".web-row__check");
+      if (box) box.checked = on;
+      if (count) {
+        row.classList.remove("is-selected");
+        row.removeAttribute("aria-selected");
+      }
+    }
+    if (!count) {
+      if (state.selected === null) clearReading();
+      return;
+    }
+    state.selected = null;
+    state.selectedUids = [];
+    clearReading();
+    const empty = el("web-reading-empty");
+    empty.textContent = "";
+    empty.appendChild(icon("CheckList"));
+    const messages = selection().length;
+    empty.appendChild(node("div", "mt-empty__title", `${count} selected${messages > count ? ` (${messages} messages)` : ""}`));
+    empty.appendChild(node("p", "web-setting__hint", "Delete, Archive and More act on all of them. Ctrl+click or Shift+click changes the selection, Ctrl+A selects all, Esc clears it."));
+    const clear = node("button", "mt-btn", "Clear selection");
+    clear.type = "button";
+    clear.addEventListener("click", clearChecked);
+    empty.appendChild(clear);
   }
 
   // ---- reading pane --------------------------------------------------------
@@ -872,9 +963,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   const MESSAGE_COMMANDS = ["delete", "archive", "more-actions", "reply", "reply-all", "forward"];
 
   function setCommandsEnabled(enabled) {
+    // With ticked rows the bulk commands work; reply and forward need one message.
+    const bulk = state.checked.size > 0;
     for (const action of MESSAGE_COMMANDS) {
       const button = document.querySelector(`.web-commandbar [data-action="${action}"]`);
-      if (button) button.disabled = !enabled;
+      if (button) button.disabled = bulk ? ["reply", "reply-all", "forward"].includes(action) : !enabled;
     }
   }
 
@@ -884,6 +977,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       if (done) toast(done);
       state.selected = null;
       state.selectedUids = [];
+      state.checked.clear();
       clearReading();
       await Promise.all([loadMessages(), loadFolders()]);
     } catch (error) {
@@ -892,6 +986,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   function selection() {
+    if (state.checked.size) return [...state.checked.values()].flat();
     if (state.selected === null) return [];
     return state.selectedUids.length ? state.selectedUids : [state.selected];
   }
@@ -915,6 +1010,21 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         toast(error.message, "error");
         return false;
       }
+    });
+  }
+
+  // Pick any folder (the menu lists them too, but that gets long).
+  function moveToFolder() {
+    const select = node("select", "mt-select");
+    for (const folder of state.folders) {
+      if (folder.name === state.folder) continue;
+      const option = node("option", "", folderLabel(folder.name));
+      option.value = folder.name;
+      select.appendChild(option);
+    }
+    dialog("Move to folder", select, "Move", (to) => {
+      moveTo(to, `Moved to ${folderLabel(to)}.`);
+      return true;
     });
   }
 
@@ -988,12 +1098,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   function moreMenu(anchor, at) {
     closeMenus();
-    const message = state.messages.find((m) => m.uid === state.selected);
-    if (!message) return;
+    const bulk = state.checked.size > 0;
+    const message = bulk ? null : state.messages.find((m) => m.uid === state.selected);
+    if (!bulk && !message) return;
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
     const entries = [];
-    if (at) {
+    if (at && bulk) entries.push(["Delete", () => act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.")]);
+    if (at && !bulk) {
       entries.push(
         ["Reply", () => openCompose("reply")],
         ["Reply all", () => openCompose("reply-all")],
@@ -1001,14 +1113,26 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         ["Delete", () => act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.")],
       );
     }
+    if (bulk) {
+      entries.push(
+        ["Mark as read", () => setFlag("\\Seen", true)],
+        ["Mark as unread", () => setFlag("\\Seen", false)],
+        ["Flag", () => setFlag("\\Flagged", true)],
+        ["Clear flag", () => setFlag("\\Flagged", false)],
+      );
+    } else {
+      entries.push(
+        [message.seen ? "Mark as unread" : "Mark as read", () => setFlag("\\Seen", !message.seen)],
+        [message.flagged ? "Clear flag" : "Flag", () => setFlag("\\Flagged", !message.flagged)],
+      );
+    }
     entries.push(
-      [message.seen ? "Mark as unread" : "Mark as read", () => setFlag("\\Seen", !message.seen)],
-      [message.flagged ? "Clear flag" : "Flag", () => setFlag("\\Flagged", !message.flagged)],
       [state.folder.toLowerCase() === "junk" ? "Not junk" : "Move to Junk", () =>
         state.folder.toLowerCase() === "junk" ? moveTo("INBOX", "Moved to Inbox.") : moveTo("Junk", "Moved to Junk.")],
+      ["Move to folder…", moveToFolder],
       ["Copy to folder…", copyTo],
     );
-    const sender = (/<([^<>@\s]+@[^<>\s]+)>/.exec(message.from || "") || [])[1] || (/\S+@\S+/.exec(message.from || "") || [])[0];
+    const sender = bulk ? null : (/<([^<>@\s]+@[^<>\s]+)>/.exec(message.from || "") || [])[1] || (/\S+@\S+/.exec(message.from || "") || [])[0];
     if (sender) {
       entries.push(["Create rule…", () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
     }
@@ -1110,8 +1234,21 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeMenus();
     if (event.target.closest("input, textarea") || el("web-view")) return;
-    if (event.key === "Delete" && state.selected !== null) {
+    if (event.key === "Delete" && selection().length && !el("web-settings") && !document.querySelector(".mt-dialog-backdrop")) {
       act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.");
+    }
+  });
+
+  // Ctrl+A ticks every listed conversation; Esc clears the ticks.
+  document.addEventListener("keydown", (event) => {
+    if (!state.token || event.target.closest("input, textarea, select") || el("web-compose") || el("web-settings") || el("web-view")) return;
+    if (document.querySelector(".mt-dialog-backdrop, #web-more-menu")) return;
+    if (event.key === "Escape" && state.checked.size) {
+      clearChecked();
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" && state.rowGroups.length) {
+      event.preventDefault();
+      for (const group of state.rowGroups) state.checked.set(group[0].uid, group.map((m) => m.uid));
+      showChecked();
     }
   });
 
@@ -1591,7 +1728,7 @@ ${state.signature}${draft.text}` : draft.text;
     rulesSection.appendChild(node("h3", "", "Inbox rules"));
     const list = node("div", "web-rules");
     const fieldOptions = [["from", "From contains"], ["to", "To or Cc contains"], ["subject", "Subject contains"], ["body", "Body contains"]];
-    const actionOptions = [["move", "Move to folder"], ["copy", "Copy to folder"], ["delete", "Delete"], ["forward", "Forward to"]];
+    const actionOptions = [["move", "Move to folder"], ["copy", "Copy to folder"], ["delete", "Delete"], ["forward", "Forward to"], ["keep", "Keep in Inbox (skip later rules)"]];
     const spamRow = node("label", "web-setting");
     const spamToJunk = node("input");
     spamToJunk.type = "checkbox";
@@ -1608,11 +1745,9 @@ ${state.signature}${draft.text}` : draft.text;
       }
       return element;
     };
-    // Folders to move or copy into: the mailbox's own, by their display path (built once).
-    const folderOptions = [
-      ["INBOX", "Inbox"],
-      ...(state.folders || []).map((f) => f.name).filter((n) => n.toUpperCase() !== "INBOX").map((n) => [n, folderLabel(n)]),
-    ];
+    // Folders to move or copy into, by their display path (built once). Not the
+    // Inbox itself: mail is there already ("Keep in Inbox" stops later rules).
+    const folderOptions = (state.folders || []).map((f) => f.name).filter((n) => n.toUpperCase() !== "INBOX").map((n) => [n, folderLabel(n)]);
     const fieldLabel = Object.fromEntries(fieldOptions);
     const iconButton = (name, label, run) => {
       const button = node("button", "mt-icon-btn");
@@ -1623,14 +1758,18 @@ ${state.signature}${draft.text}` : draft.text;
       button.addEventListener("click", run);
       return button;
     };
-    const normalRule = (rule) => ({
-      conditions: (rule.conditions && rule.conditions.length ? rule.conditions : [{ field: rule.field || "from", contains: rule.contains || "" }])
-        .map((c) => ({ field: c.field || "from", contains: c.contains || "" })),
-      match_any: Boolean(rule.match_any),
-      action: rule.action || "move",
-      target: rule.target || "",
-      enabled: rule.enabled !== false,
-    });
+    const normalRule = (rule) => {
+      // "Move to Inbox" saved earlier is the same as keep + stop.
+      const toInbox = rule.action === "move" && String(rule.target || "").toUpperCase() === "INBOX";
+      return {
+        conditions: (rule.conditions && rule.conditions.length ? rule.conditions : [{ field: rule.field || "from", contains: rule.contains || "" }])
+          .map((c) => ({ field: c.field || "from", contains: c.contains || "" })),
+        match_any: Boolean(rule.match_any),
+        action: toInbox ? "keep" : rule.action || "move",
+        target: toInbox ? "" : rule.target || "",
+        enabled: rule.enabled !== false,
+      };
+    };
     // The rules live in this array. The list shows one line per rule and builds
     // the full form only for the rule being edited, so many rules stay light.
     const rules = (data.rules || []).map(normalRule);
@@ -1641,7 +1780,9 @@ ${state.signature}${draft.text}` : draft.text;
         .join(rule.match_any ? " or " : " and ");
       const then = rule.action === "delete"
         ? "Delete"
-        : rule.action === "forward"
+        : rule.action === "keep"
+          ? "Keep in Inbox, skip later rules"
+          : rule.action === "forward"
           ? `Forward to ${rule.target}`
           : `${rule.action === "copy" ? "Copy" : "Move"} to ${folderLabel(rule.target || "INBOX")}`;
       return `${when} → ${then}`;
@@ -1685,7 +1826,7 @@ ${state.signature}${draft.text}` : draft.text;
       folder.setAttribute("aria-label", "Folder");
       // A folder saved earlier that no longer exists stays selectable.
       if (["move", "copy"].includes(rule.action) && rule.target && !folderOptions.some(([n]) => n === rule.target)) {
-        const option = node("option", "", `${folderLabel(rule.target)} (missing)`);
+        const option = node("option", "", rule.target.toUpperCase() === "INBOX" ? "Inbox" : `${folderLabel(rule.target)} (missing)`);
         option.value = rule.target;
         option.selected = true;
         folder.appendChild(option);
@@ -1709,8 +1850,37 @@ ${state.signature}${draft.text}` : draft.text;
         editing = null;
         renderRules();
       });
+      // Run the rule as edited (saved or not) over the mail already in the Inbox.
+      const run = node("button", "mt-btn", "Run on Inbox now");
+      run.type = "button";
+      run.title = "Apply this rule to the messages already in the Inbox";
+      run.addEventListener("click", () => {
+        commit();
+        if (rule.action === "forward") {
+          toast("Forwarding applies only to new mail.", "error");
+          return;
+        }
+        const ask = document.createTextNode(`Apply “${summary(rule)}” to all messages in the Inbox now?`);
+        dialog("Run rule on Inbox", ask, "Run", async () => {
+          try {
+            const result = await api("/mail/rules/apply", { method: "POST", body: { rule: { ...rule, target: rule.target.trim() } } });
+            const done = [
+              result.moved && `${result.moved} moved`,
+              result.copied && `${result.copied} copied`,
+              result.deleted && `${result.deleted} deleted`,
+            ].filter(Boolean);
+            toast(`${result.matched} matched${done.length ? `: ${done.join(", ")}` : ""}.${result.truncated ? " Stopped early: the Inbox is too large to search in one go." : ""}`);
+            if (state.folder.toUpperCase() === "INBOX") loadMessages();
+            loadFolders().catch(() => {});
+            return true;
+          } catch (error) {
+            toast(error.message, "error");
+            return false;
+          }
+        });
+      });
       const foot = node("div", "web-rule__foot");
-      foot.appendChild(done);
+      foot.append(run, done);
       row.append(head, conditions, more, then, foot);
       const commit = () => {
         rule.conditions = Array.from(conditions.children).map((line) => line.read());
@@ -4493,7 +4663,7 @@ ${state.signature}${draft.text}` : draft.text;
       r: () => current && openCompose("reply"),
       a: () => current && openCompose("reply-all"),
       f: () => current && openCompose("forward"),
-      e: () => state.selected !== null && moveTo("Archive", "Archived."),
+      e: () => selection().length && moveTo("Archive", "Archived."),
       j: () => moveSelection(1),
       k: () => moveSelection(-1),
       "/": () => el("web-search").focus(),
