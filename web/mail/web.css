@@ -143,7 +143,7 @@ body.web.is-dark {
 .web-search {
   display: flex;
   align-items: center;
-  width: 264px;
+  width: min(560px, 42vw);
   height: 40px;
   margin-left: 10px;
   padding: 0 8px 0 10px;
@@ -176,6 +176,11 @@ body.web.is-dark {
   font-size: 14px;
 }
 
+/* The box has its own clear button. */
+.web-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
 .web-search input::placeholder {
   color: var(--mt-text-secondary);
 }
@@ -195,6 +200,36 @@ body.web.is-dark {
 
 .web-search__clear:hover {
   background: var(--mt-bg);
+}
+
+/* Where Enter searches: this folder (default) or all folders. */
+.web-search__scope {
+  flex: 0 0 auto;
+  height: 26px;
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 0;
+  border-left: 1px solid var(--mt-border);
+  background: transparent;
+  color: var(--mt-text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.web-search__scope:focus-visible {
+  outline: 1px solid var(--mt-accent);
+}
+
+/* The folder of a result when searching all folders. */
+.web-row__folder {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--mt-bg);
+  color: var(--mt-text-secondary);
+  font-size: 11px;
 }
 
 .web-topbar__right {
@@ -1485,7 +1520,7 @@ body.web.is-dark {
 
 @media (max-width: 920px) {
   .web-search {
-    width: 200px;
+    width: 280px;
   }
 
   .web-nav {
