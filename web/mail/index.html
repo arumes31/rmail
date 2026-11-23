@@ -76,20 +76,40 @@
             <span class="icon icon--Archive" aria-hidden="true"></span>
             <span>Archive</span>
           </button>
-          <button disabled class="web-cmd" type="button" aria-label="Reply" data-action="reply">
+          <button disabled class="web-cmd web-cmd--single" type="button" aria-label="Reply" data-action="reply">
             <span class="icon icon--Reply" aria-hidden="true"></span>
             <span>Reply</span>
           </button>
-          <button disabled class="web-cmd" type="button" aria-label="Reply all" data-action="reply-all">
+          <button disabled class="web-cmd web-cmd--single" type="button" aria-label="Reply all" data-action="reply-all">
             <span class="icon icon--ReplyAll" aria-hidden="true"></span>
             <span>Reply all</span>
           </button>
-          <button disabled class="web-cmd" type="button" aria-label="Forward" data-action="forward">
+          <button disabled class="web-cmd web-cmd--single" type="button" aria-label="Forward" data-action="forward">
             <span class="icon icon--Forward" aria-hidden="true"></span>
             <span>Forward</span>
           </button>
+          <button class="web-cmd web-cmd--bulk" type="button" aria-label="Move to folder" data-action="move-to">
+            <span class="icon icon--Folder" aria-hidden="true"></span>
+            <span>Move to</span>
+          </button>
+          <button class="web-cmd web-cmd--bulk" type="button" aria-label="Mark as read" data-action="mark-read">
+            <span class="icon icon--Mail" aria-hidden="true"></span>
+            <span>Mark as read</span>
+          </button>
+          <button class="web-cmd web-cmd--bulk" type="button" aria-label="Mark as unread" data-action="mark-unread">
+            <span class="icon icon--MailFill" aria-hidden="true"></span>
+            <span>Mark as unread</span>
+          </button>
+          <button class="web-cmd web-cmd--bulk" type="button" aria-label="Flag" data-action="flag">
+            <span class="icon icon--Flag" aria-hidden="true"></span>
+            <span>Flag</span>
+          </button>
           <button disabled class="web-cmd web-cmd--icon" type="button" aria-label="More actions" title="More actions" data-action="more-actions">
             <span class="icon icon--More" aria-hidden="true"></span>
+          </button>
+          <span class="web-cmd--bulk web-commandbar__count" id="web-bulk-count" aria-live="polite"></span>
+          <button class="web-cmd web-cmd--bulk web-cmd--icon" type="button" aria-label="Clear selection" title="Clear selection" data-action="clear-selection">
+            <span class="icon icon--Cancel" aria-hidden="true"></span>
           </button>
         </div>
         <div class="web-commandbar__secondary">

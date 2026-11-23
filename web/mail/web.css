@@ -671,6 +671,44 @@ body.web.is-dark {
   background: var(--mt-accent-wash);
 }
 
+/* Several messages ticked: bulk commands replace reply/forward. */
+.web-cmd--bulk,
+.web-commandbar.is-bulk .web-cmd--single {
+  display: none;
+}
+
+.web-commandbar.is-bulk .web-cmd--bulk {
+  display: inline-flex;
+}
+
+.web-commandbar__count {
+  align-items: center;
+  padding: 0 6px 0 10px;
+  color: var(--mt-text-secondary);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+/* A folder under dragged messages. */
+.web-nav__item.is-drop {
+  background: var(--mt-accent-wash);
+  outline: 2px dashed var(--mt-accent);
+  outline-offset: -2px;
+}
+
+/* The drag image: how many messages move. */
+.web-drag-ghost {
+  position: fixed;
+  top: -100px;
+  left: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--mt-accent);
+  color: #fff;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
 .web-row__main {
   min-width: 0;
 }

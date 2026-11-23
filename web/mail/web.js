@@ -553,6 +553,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const row = node("div", "web-row");
       row.setAttribute("role", "option");
       row.tabIndex = -1;
+      row.draggable = true;
       row.dataset.uid = String(message.uid);
       if (group.some((m) => !m.seen)) row.classList.add("is-unread");
       if (message.uid === state.selected) {
@@ -650,6 +651,56 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     setCommandsEnabled(state.selected !== null);
   }
 
+  // ---- drag messages onto a folder ---------------------------------------------
+
+  // A ticked row drags every ticked conversation; any other row just itself.
+  let mailDrag = null;
+  document.addEventListener("dragstart", (event) => {
+    const row = event.target.closest?.(".web-row[data-uid]");
+    if (!row) return;
+    const uid = Number(row.dataset.uid);
+    const group = state.rowGroups.find((g) => g[0].uid === uid);
+    if (!group) return;
+    const uids = state.checked.has(uid) ? selection() : group.map((m) => m.uid);
+    mailDrag = { uids };
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", uids.join(","));
+    const ghost = node("div", "web-drag-ghost", uids.length === 1 ? "Move 1 message" : `Move ${uids.length} messages`);
+    document.body.appendChild(ghost);
+    event.dataTransfer.setDragImage(ghost, 12, 12);
+    setTimeout(() => ghost.remove(), 0);
+  });
+  document.addEventListener("dragend", () => {
+    mailDrag = null;
+    document.querySelectorAll(".web-nav__item.is-drop").forEach((x) => x.classList.remove("is-drop"));
+  });
+  const dropFolder = (event) => {
+    const item = mailDrag && event.target.closest?.(".web-nav__item[data-folder]");
+    return item && item.dataset.folder !== state.folder ? item : null;
+  };
+  document.addEventListener("dragover", (event) => {
+    const item = dropFolder(event);
+    if (!item) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    document.querySelectorAll(".web-nav__item.is-drop").forEach((x) => x !== item && x.classList.remove("is-drop"));
+    item.classList.add("is-drop");
+  });
+  document.addEventListener("dragleave", (event) => {
+    const item = event.target.closest?.(".web-nav__item.is-drop");
+    if (item && !item.contains(event.relatedTarget)) item.classList.remove("is-drop");
+  });
+  document.addEventListener("drop", (event) => {
+    const item = dropFolder(event);
+    if (!item) return;
+    event.preventDefault();
+    item.classList.remove("is-drop");
+    const { uids } = mailDrag;
+    mailDrag = null;
+    const to = item.dataset.folder;
+    act("/mail/move", { folder: state.folder, uids, to }, `Moved ${uids.length === 1 ? "1 message" : `${uids.length} messages`} to ${folderLabel(to)}.`);
+  });
+
   // ---- bulk selection --------------------------------------------------------
 
   function toggleChecked(uid, uids) {
@@ -705,7 +756,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     empty.appendChild(icon("CheckList"));
     const messages = selection().length;
     empty.appendChild(node("div", "mt-empty__title", `${count} selected${messages > count ? ` (${messages} messages)` : ""}`));
-    empty.appendChild(node("p", "web-setting__hint", "Delete, Archive and More act on all of them. Ctrl+click or Shift+click changes the selection, Ctrl+A selects all, Esc clears it."));
+    empty.appendChild(node("p", "web-setting__hint", "The commands above act on all of them, or drag them onto a folder. Ctrl+click or Shift+click changes the selection, Ctrl+A selects all, Esc clears it."));
     const clear = node("button", "mt-btn", "Clear selection");
     clear.type = "button";
     clear.addEventListener("click", clearChecked);
@@ -963,8 +1014,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   const MESSAGE_COMMANDS = ["delete", "archive", "more-actions", "reply", "reply-all", "forward"];
 
   function setCommandsEnabled(enabled) {
-    // With ticked rows the bulk commands work; reply and forward need one message.
+    // With ticked rows the bar shows bulk commands; reply and forward need one message.
     const bulk = state.checked.size > 0;
+    document.querySelector(".web-commandbar").classList.toggle("is-bulk", bulk);
+    el("web-bulk-count").textContent = bulk ? `${state.checked.size} selected` : "";
     for (const action of MESSAGE_COMMANDS) {
       const button = document.querySelector(`.web-commandbar [data-action="${action}"]`);
       if (button) button.disabled = bulk ? ["reply", "reply-all", "forward"].includes(action) : !enabled;
@@ -1167,6 +1220,18 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     event.preventDefault();
     if (action === "more-actions") {
       moreMenu(target);
+      return;
+    }
+    const bulkActions = {
+      "move-to": moveToFolder,
+      "mark-read": () => setFlag("\\Seen", true),
+      "mark-unread": () => setFlag("\\Seen", false),
+      flag: () => setFlag("\\Flagged", true),
+      "clear-selection": clearChecked,
+    };
+    if (bulkActions[action]) {
+      closeMenus();
+      bulkActions[action]();
       return;
     }
     if (action === "list-options") {
