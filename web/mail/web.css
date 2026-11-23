@@ -240,6 +240,49 @@ body.web.is-dark {
   min-width: 160px;
 }
 
+/* "Move to folder ›": the entry, and its side menu of folders. */
+.web-submenu__item .icon:last-child {
+  margin-left: auto;
+  color: var(--mt-text-secondary);
+}
+
+.web-submenu__item[aria-expanded="true"] {
+  background: var(--mt-accent-wash);
+  color: var(--mt-text);
+}
+
+.web-submenu {
+  position: absolute;
+  left: 100%;
+  min-width: 220px;
+  max-width: 320px;
+  border-top: 1px solid var(--mt-border);
+}
+
+.web-submenu.is-left {
+  right: 100%;
+  left: auto;
+}
+
+.web-submenu__list {
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+}
+
+.web-submenu__list .mt-flyout__item {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.web-folder-menu {
+  min-width: 240px;
+}
+
+.web-submenu__filter {
+  width: calc(100% - 16px);
+  margin: 2px 8px 6px;
+}
+
 .web-scope-menu .mt-flyout__item[aria-checked="true"] {
   color: var(--mt-text);
 }
