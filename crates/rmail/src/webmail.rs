@@ -12,6 +12,7 @@
 //! GET  /api/v1/user/mail/messages?folder=INBOX&offset=0&limit=50   newest first, with "thread"
 //! GET  /api/v1/user/mail/message?folder=INBOX&uid=7                marks it read
 //! GET  /api/v1/user/mail/search?folder=INBOX&q=invoice              headers + small bodies
+//! GET  /api/v1/user/mail/search?all=true&q=invoice   every folder; each hit has "folder"
 //! GET  /api/v1/user/mail/attachment?folder=INBOX&uid=7&index=1     download
 //! GET  /api/v1/user/mail/attachments.zip?folder=INBOX&uid=7        all of them as one ZIP
 //! POST /api/v1/user/mail/flags   {"folder","uids":[..],"add":[..],"remove":[..]}
@@ -694,6 +695,9 @@ async fn messages(
 struct SearchQuery {
     folder: Option<String>,
     q: String,
+    /// Search every folder (one shared byte budget) instead of `folder`.
+    #[serde(default)]
+    all: bool,
 }
 
 /// Bodies above this size are matched on their headers only.
@@ -727,11 +731,16 @@ async fn search(
             "a search is already running; try again in a moment",
         );
     };
+    let all = query.all;
     blocking(move || {
         let _slot = slot;
-        let (found, truncated) = search_folder(&mailbox, &folder, &needle, SEARCH_TOTAL_BYTES)?;
+        let (found, truncated) = if all {
+            search_all(&mailbox, &needle, SEARCH_TOTAL_BYTES)?
+        } else {
+            search_folder(&mailbox, &folder, &needle, SEARCH_TOTAL_BYTES)?
+        };
         Ok(Json(json!({
-            "folder": folder,
+            "folder": if all { Value::Null } else { Value::from(folder) },
             "total": found.len(),
             "messages": found,
             "truncated": truncated,
@@ -741,6 +750,31 @@ async fn search(
     .await
 }
 
+/// Hits in every folder, newest first overall, each with its `folder`;
+/// one byte budget for all of them.
+fn search_all(
+    mailbox: &UserMailbox,
+    needle: &str,
+    mut budget: u64,
+) -> Result<(Vec<Value>, bool), Response> {
+    let mut found = Vec::new();
+    let mut truncated = false;
+    for entry in mailbox.entries().map_err(mailbox_error)? {
+        let (hits, cut) = search_budgeted(mailbox, &entry.name, needle, &mut budget)?;
+        found.extend(hits.into_iter().map(|mut hit| {
+            hit["folder"] = Value::from(entry.name.clone());
+            hit
+        }));
+        if cut || found.len() >= SEARCH_RESULTS {
+            truncated = cut;
+            break;
+        }
+    }
+    found.sort_by_key(|hit| std::cmp::Reverse(hit["internal_date"].as_i64().unwrap_or(0)));
+    found.truncate(SEARCH_RESULTS);
+    Ok((found, truncated))
+}
+
 /// Newest-first hits for `needle`, and whether `budget` (message bytes
 /// read) ran out before the folder was fully searched.
 fn search_folder(
@@ -748,6 +782,16 @@ fn search_folder(
     folder: &str,
     needle: &str,
     mut budget: u64,
+) -> Result<(Vec<Value>, bool), Response> {
+    search_budgeted(mailbox, folder, needle, &mut budget)
+}
+
+/// [`search_folder`] drawing on a budget shared with other folders.
+fn search_budgeted(
+    mailbox: &UserMailbox,
+    folder: &str,
+    needle: &str,
+    budget: &mut u64,
 ) -> Result<(Vec<Value>, bool), Response> {
     let snapshot = mailbox
         .snapshot(folder)
@@ -759,7 +803,7 @@ fn search_folder(
         let Some(left) = budget.checked_sub(head.len() as u64) else {
             return Ok((found, true));
         };
-        budget = left;
+        *budget = left;
         let head = String::from_utf8_lossy(&head).to_lowercase();
         let fields = crate::mime::header_fields(head.as_bytes());
         let decoded: String = ["from", "to", "cc", "subject"]
@@ -774,7 +818,7 @@ fn search_folder(
             let Some(left) = budget.checked_sub(message.size) else {
                 return Ok((found, true));
             };
-            budget = left;
+            *budget = left;
             let mut full = message.clone();
             if mailbox.load_body(folder, &mut full).is_ok() {
                 hit = crate::mime::parts(&full.raw)
@@ -4035,6 +4079,41 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_covers_one_folder_or_all_of_them() {
+        let (_dir, router, token, maildir_path) = setup();
+        let token = Some(token.as_str());
+        Maildir::open(maildir_path.join(".Junk"))
+            .unwrap()
+            .deliver(
+                b"From: Eve <eve@example.org>\r\nSubject: Hello again\r\n\r\nhi\r\n",
+                MaildirLimits::default(),
+            )
+            .unwrap();
+        let search = |uri: &'static str| {
+            let router = router.clone();
+            async move {
+                let (status, body, _) = call(&router, "GET", uri, token, None).await;
+                assert_eq!(status, StatusCode::OK);
+                json_of(&body)
+            }
+        };
+        let inbox = search("/api/v1/user/mail/search?folder=INBOX&q=hello").await;
+        assert_eq!(inbox["total"], 1, "{inbox}");
+        assert!(inbox["messages"][0].get("folder").is_none());
+        let all = search("/api/v1/user/mail/search?all=true&q=hello").await;
+        assert_eq!(all["total"], 2, "{all}");
+        let mut folders: Vec<&str> = all["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["folder"].as_str().unwrap())
+            .collect();
+        folders.sort_unstable();
+        assert_eq!(folders, ["INBOX", "Junk"]);
+        assert_eq!(all["truncated"], false);
     }
 
     #[tokio::test(flavor = "multi_thread")]

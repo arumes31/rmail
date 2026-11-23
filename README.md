@@ -538,8 +538,8 @@ dependency/            Dependency inventory and CVE audit
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
   import/export, canned responses, selecting several messages (checkboxes,
   Ctrl/Shift+click, Ctrl+A) to move (also by drag and drop onto a folder),
-  delete or flag them together, filter
-  settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
+  delete or flag them together, search in the current folder or all folders,
+  filter settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
   off, filtered, created from a message and run on the mail already in the
   Inbox, or a hand-written Sieve script), and passkey sign-in.
 - **Web admin**: admin center at `/adm/` for domains, mailboxes,

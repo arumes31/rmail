@@ -32,6 +32,9 @@
     // Where a Shift+click range starts, and the conversations as listed.
     anchor: null,
     rowGroups: [],
+    // A server search on screen ({q, all}), and the folder it started from.
+    search: null,
+    searchHome: "INBOX",
     unreadOnly: false,
     threads: localSetting("rmail.web.threads") === "1",
     allFolders: false,
@@ -488,6 +491,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   async function openFolder(name) {
+    if (state.search) {
+      state.search = null;
+      el("web-messages").classList.remove("is-search-all");
+      el("web-search").value = "";
+      el("web-search-clear").hidden = true;
+    }
     state.folder = name;
     state.offset = 0;
     state.selected = null;
@@ -520,7 +529,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   function visibleMessages() {
-    const query = el("web-search").value.trim().toLowerCase();
+    const query = state.search ? "" : el("web-search").value.trim().toLowerCase();
     return state.messages.filter((m) => {
       if (state.unreadOnly && m.seen) return false;
       if (!query) return true;
@@ -531,7 +540,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // Rows to show: one per message, or in conversation view one per thread
   // (newest message first; the server marks each message's thread).
   function conversations(messages) {
-    if (!state.threads) return messages.map((m) => [m]);
+    if (!state.threads || state.search?.all) return messages.map((m) => [m]);
     const groups = new Map();
     for (const message of messages) {
       const key = message.thread === undefined ? `uid:${message.uid}` : String(message.thread);
@@ -556,7 +565,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       row.draggable = true;
       row.dataset.uid = String(message.uid);
       if (group.some((m) => !m.seen)) row.classList.add("is-unread");
-      if (message.uid === state.selected) {
+      if (message.uid === state.selected && (!message.folder || message.folder === state.folder)) {
         row.classList.add("is-selected");
         row.setAttribute("aria-selected", "true");
       }
@@ -571,7 +580,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         toggleChecked(message.uid, uids);
       });
       row.classList.toggle("is-checked", check.checked);
-      row.append(check, node("span", "mt-avatar web-row__avatar", initials(message.from)));
+      if (state.search?.all) row.appendChild(node("span", "mt-avatar web-row__avatar", initials(message.from)));
+      else row.append(check, node("span", "mt-avatar web-row__avatar", initials(message.from)));
       const main = node("div", "web-row__main");
       const line1 = node("div", "web-row__line1");
       line1.appendChild(node("span", "web-row__sender", senderName(message.from)));
@@ -585,27 +595,34 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       main.appendChild(line1);
       const subjectLine = node("div", "web-row__subject", message.subject || "(no subject)");
       if (group.length > 1) subjectLine.prepend(node("span", "web-row__threadcount", String(group.length)));
+      if (message.folder) subjectLine.prepend(node("span", "web-row__folder", folderLabel(message.folder)));
       main.appendChild(subjectLine);
       row.appendChild(main);
       // Ctrl/Cmd+click ticks one more, Shift+click a range, a plain click opens.
+      // A result from "All folders" acts in its own folder.
+      const open = () => {
+        if (message.folder) state.folder = message.folder;
+        return openMessage(message.uid, uids);
+      };
       row.addEventListener("click", (event) => {
-        if (event.ctrlKey || event.metaKey) return toggleChecked(message.uid, uids);
-        if (event.shiftKey && state.anchor !== null) return checkRange(message.uid);
+        const bulk = !state.search?.all;
+        if (bulk && (event.ctrlKey || event.metaKey)) return toggleChecked(message.uid, uids);
+        if (bulk && event.shiftKey && state.anchor !== null) return checkRange(message.uid);
         if (state.checked.size) clearChecked();
         state.anchor = message.uid;
-        openMessage(message.uid, uids);
+        open();
       });
       row.addEventListener("contextmenu", async (event) => {
         event.preventDefault();
         const at = { x: event.clientX, y: event.clientY };
         if (state.checked.size && state.checked.has(message.uid)) return moreMenu(null, at);
         if (state.checked.size) clearChecked();
-        if (state.selected !== message.uid) await openMessage(message.uid, uids);
+        if (state.selected !== message.uid || (message.folder && message.folder !== state.folder)) await open();
         moreMenu(null, at);
       });
       list.appendChild(row);
     }
-    if (state.offset + pageSize() < state.total) {
+    if (!state.search && state.offset + pageSize() < state.total) {
       const more = node("button", "mt-btn mt-btn--link", "Load more");
       more.type = "button";
       const folder = state.folder;
@@ -662,7 +679,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const group = state.rowGroups.find((g) => g[0].uid === uid);
     if (!group) return;
     const uids = state.checked.has(uid) ? selection() : group.map((m) => m.uid);
-    mailDrag = { uids };
+    mailDrag = { uids, from: group[0].folder || state.folder };
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", uids.join(","));
     const ghost = node("div", "web-drag-ghost", uids.length === 1 ? "Move 1 message" : `Move ${uids.length} messages`);
@@ -676,7 +693,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   });
   const dropFolder = (event) => {
     const item = mailDrag && event.target.closest?.(".web-nav__item[data-folder]");
-    return item && item.dataset.folder !== state.folder ? item : null;
+    return item && item.dataset.folder !== mailDrag.from ? item : null;
   };
   document.addEventListener("dragover", (event) => {
     const item = dropFolder(event);
@@ -695,10 +712,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (!item) return;
     event.preventDefault();
     item.classList.remove("is-drop");
-    const { uids } = mailDrag;
+    const { uids, from } = mailDrag;
     mailDrag = null;
     const to = item.dataset.folder;
-    act("/mail/move", { folder: state.folder, uids, to }, `Moved ${uids.length === 1 ? "1 message" : `${uids.length} messages`} to ${folderLabel(to)}.`);
+    act("/mail/move", { folder: from, uids, to }, `Moved ${uids.length === 1 ? "1 message" : `${uids.length} messages`} to ${folderLabel(to)}.`);
   });
 
   // ---- bulk selection --------------------------------------------------------
@@ -1032,7 +1049,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       state.selectedUids = [];
       state.checked.clear();
       clearReading();
-      await Promise.all([loadMessages(), loadFolders()]);
+      await Promise.all([state.search ? runSearch() : loadMessages(), loadFolders()]);
     } catch (error) {
       toast(error.message, "error");
     }
@@ -1095,7 +1112,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         method: "POST",
         body: { folder: state.folder, uids: selection(), add: on ? [flag] : [], remove: on ? [] : [flag] },
       });
-      await Promise.all([loadMessages(), loadFolders()]);
+      if (state.search) {
+        // Keep the results on screen: update the rows in place.
+        const uids = new Set(selection());
+        const key = flag === "\Seen" ? "seen" : "flagged";
+        for (const m of state.messages) if (uids.has(m.uid) && (!m.folder || m.folder === state.folder)) m[key] = on;
+        renderList();
+        await loadFolders();
+      } else await Promise.all([loadMessages(), loadFolders()]);
     } catch (error) {
       toast(error.message, "error");
     }
@@ -1252,7 +1276,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     else if (action === "clear-search") {
       el("web-search").value = "";
       el("web-search-clear").hidden = true;
-      renderList();
+      if (!endSearch()) renderList();
     } else if (action === "calendar") openCalendar();
     else if (action === "people") openPeople();
     else if (action === "tasks") openTasks();
@@ -1262,26 +1286,54 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   el("web-search").addEventListener("input", () => {
     el("web-search-clear").hidden = !el("web-search").value;
-    if (!el("web-search").value) loadMessages();
-    else renderList();
+    if (!el("web-search").value) {
+      if (!endSearch()) loadMessages();
+    } else renderList();
   });
-  // Enter searches the whole folder on the server (headers and text).
-  el("web-search").addEventListener("keydown", async (event) => {
-    if (event.key !== "Enter" || !el("web-search").value.trim()) return;
+  // Typing filters the list; Enter searches on the server (headers and text)
+  // in this folder or, picked in the box, in all folders.
+  el("web-search").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && el("web-search").value.trim()) runSearch();
+  });
+  el("web-search-scope").addEventListener("change", () => {
+    if (el("web-search").value.trim()) runSearch();
+    el("web-search").focus();
+  });
+
+  async function runSearch() {
+    const q = el("web-search").value.trim();
+    if (!q) return;
+    const all = el("web-search-scope").value === "all";
+    if (!state.search) state.searchHome = state.folder;
+    // Back to the folder the search started in (an all-folder result may have moved it).
+    if (!all) state.folder = state.searchHome;
     try {
-      const data = await api(`/mail/search?folder=${encodeURIComponent(state.folder)}&q=${encodeURIComponent(el("web-search").value.trim())}`);
+      const where = all ? "all=true" : `folder=${encodeURIComponent(state.folder)}`;
+      const data = await api(`/mail/search?${where}&q=${encodeURIComponent(q)}`);
+      state.search = { q, all };
       state.messages = data.messages;
       state.total = data.total;
       state.offset = 0;
-      const query = el("web-search").value;
-      el("web-search").value = "";
+      state.selected = null;
+      state.selectedUids = [];
+      state.checked.clear();
+      clearReading();
+      el("web-messages").classList.toggle("is-search-all", all);
+      el("web-folder-title").textContent = all ? "All folders" : folderLabel(state.folder);
       renderList();
-      el("web-search").value = query;
-      el("web-folder-count").textContent = data.truncated ? `${data.total} found (search stopped early, folder too large)` : `${data.total} found`;
+      const stopped = data.truncated ? " (search stopped early: too much mail)" : "";
+      el("web-folder-count").textContent = `${data.total} found${all ? " in all folders" : ""}${stopped}`;
     } catch (error) {
       toast(error.message, "error");
     }
-  });
+  }
+
+  // Leave a server search: back to the folder it started from.
+  function endSearch() {
+    if (!state.search) return false;
+    openFolder(state.searchHome);
+    return true;
+  }
 
   el("web-unread-toggle").addEventListener("click", () => {
     state.unreadOnly = !state.unreadOnly;
@@ -1310,7 +1362,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (document.querySelector(".mt-dialog-backdrop, #web-more-menu")) return;
     if (event.key === "Escape" && state.checked.size) {
       clearChecked();
-    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" && state.rowGroups.length) {
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" && state.rowGroups.length && !state.search?.all) {
       event.preventDefault();
       for (const group of state.rowGroups) state.checked.set(group[0].uid, group.map((m) => m.uid));
       showChecked();
