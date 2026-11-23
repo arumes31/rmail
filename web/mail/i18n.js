@@ -1,0 +1,168 @@
+// Webmail interface language: English text is the key, German a table of
+// translations. A string without a translation stays English, so screens can
+// be translated one at a time. t("{count} selected", { count: 3 }).
+(() => {
+  "use strict";
+
+  const LANG_KEY = "rmail.web.lang";
+
+  const DE = {
+    // Page frame (index.html)
+    "Account manager": "Konto",
+    Admin: "Verwaltung",
+    "App launcher": "App-Auswahl",
+    Archive: "Archivieren",
+    Calendar: "Kalender",
+    "Clear search": "Suche löschen",
+    "Clear selection": "Auswahl aufheben",
+    Contacts: "Kontakte",
+    Conversations: "Unterhaltungen",
+    Delegated: "Delegiert",
+    Delete: "Löschen",
+    Filter: "Filter",
+    Flag: "Markieren",
+    Folders: "Ordner",
+    Forward: "Weiterleiten",
+    Help: "Hilfe",
+    Mail: "E-Mail",
+    "Mark as read": "Als gelesen markieren",
+    "Mark as unread": "Als ungelesen markieren",
+    "Message commands": "Nachrichtenbefehle",
+    "Message list": "Nachrichtenliste",
+    Messages: "Nachrichten",
+    "More actions": "Weitere Aktionen",
+    "More list options": "Weitere Listenoptionen",
+    "Move to": "Verschieben nach",
+    "Move to folder": "In Ordner verschieben",
+    New: "Neu",
+    "New folder": "Neuer Ordner",
+    "Not signed in": "Nicht angemeldet",
+    Notifications: "Benachrichtigungen",
+    "Reading pane": "Lesebereich",
+    Reply: "Antworten",
+    "Reply all": "Allen antworten",
+    "Search in:": "Suchen in:",
+    "Search mail and contacts": "E-Mails und Kontakte durchsuchen",
+    "Select an item to read": "Wählen Sie ein Element zum Lesen aus",
+    Settings: "Einstellungen",
+    "Sign in to see your mail": "Melden Sie sich an, um Ihre E-Mails zu sehen",
+    "Skip to message list": "Zur Nachrichtenliste springen",
+    Sort: "Sortieren",
+    "Sort messages": "Nachrichten sortieren",
+    Tasks: "Aufgaben",
+    "This folder": "Dieser Ordner",
+    "To Do": "To Do",
+    Unread: "Ungelesen",
+    // Search
+    "All folders": "Alle Ordner",
+    "{count} found": "{count} gefunden",
+    "{count} found in all folders": "{count} in allen Ordnern gefunden",
+    " (search stopped early: too much mail)": " (Suche vorzeitig beendet: zu viele E-Mails)",
+    "Find a folder": "Ordner suchen",
+    "No other folders": "Keine weiteren Ordner",
+    // Message menu and bulk selection
+    "Clear flag": "Markierung entfernen",
+    "Move to Junk": "In Junk verschieben",
+    "Not junk": "Kein Junk",
+    "Copy to folder": "In Ordner kopieren",
+    "Create rule…": "Regel erstellen…",
+    "{count} selected": "{count} ausgewählt",
+    "{count} selected ({messages} messages)": "{count} ausgewählt ({messages} Nachrichten)",
+    "The commands above act on all of them, or drag them onto a folder. Ctrl+click or Shift+click changes the selection, Ctrl+A selects all, Esc clears it.":
+      "Die Befehle oben wirken auf alle, oder ziehen Sie sie auf einen Ordner. Strg+Klick oder Umschalt+Klick ändert die Auswahl, Strg+A wählt alle aus, Esc hebt sie auf.",
+    "Moved to {folder}.": "Nach {folder} verschoben.",
+    "Copied to {folder}.": "Nach {folder} kopiert.",
+    "Moved 1 message to {folder}.": "1 Nachricht nach {folder} verschoben.",
+    "Moved {count} messages to {folder}.": "{count} Nachrichten nach {folder} verschoben.",
+    "Move 1 message": "1 Nachricht verschieben",
+    "Move {count} messages": "{count} Nachrichten verschieben",
+    "Deleted.": "Gelöscht.",
+    "Archived.": "Archiviert.",
+    "Moved to Inbox.": "In den Posteingang verschoben.",
+    "Moved to Junk.": "Nach Junk verschoben.",
+    Select: "Auswählen",
+    "Select message": "Nachricht auswählen",
+    // Settings: language
+    Appearance: "Darstellung",
+    Language: "Sprache",
+    Automatic: "Automatisch",
+    Theme: "Design",
+    System: "System",
+    Light: "Hell",
+    Dark: "Dunkel",
+    Inbox: "Posteingang",
+  };
+
+  // Names of the standard top-level folders (the folder "Archive" is a noun,
+  // the toolbar's "Archive" a verb, so folders get their own table).
+  const DE_FOLDERS = { INBOX: "Posteingang", Sent: "Gesendet", Drafts: "Entwürfe", Trash: "Papierkorb", Junk: "Junk", Archive: "Archiv" };
+
+  const TABLES = { de: DE };
+  const FOLDERS = { de: DE_FOLDERS };
+
+  function stored() {
+    try {
+      return localStorage.getItem(LANG_KEY) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  // The chosen language, else the browser's, else English.
+  function language() {
+    const chosen = stored();
+    if (chosen === "en" || TABLES[chosen]) return chosen;
+    const browser = (navigator.language || "en").slice(0, 2).toLowerCase();
+    return TABLES[browser] ? browser : "en";
+  }
+
+  const lang = language();
+  const table = TABLES[lang] || {};
+  const folders = FOLDERS[lang] || {};
+
+  // A top-level folder's shown name ("INBOX" is "Inbox" in English).
+  function folderName(name) {
+    const known = Object.keys(folders).find((key) => key.toLowerCase() === name.toLowerCase());
+    if (known) return folders[known];
+    return name.toUpperCase() === "INBOX" ? "Inbox" : name;
+  }
+
+  function t(text, vars) {
+    let out = Object.prototype.hasOwnProperty.call(table, text) ? table[text] : text;
+    if (vars) out = out.replace(/\{(\w+)\}/g, (all, name) => (name in vars ? String(vars[name]) : all));
+    return out;
+  }
+
+  // The static page: text nodes and labels that match a key exactly.
+  function translatePage(root) {
+    if (lang === "en") return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.nodeValue.trim();
+      if (text && Object.prototype.hasOwnProperty.call(table, text)) node.nodeValue = node.nodeValue.replace(text, table[text]);
+    }
+    for (const element of root.querySelectorAll("[title], [aria-label], [placeholder]")) {
+      for (const name of ["title", "aria-label", "placeholder"]) {
+        const value = element.getAttribute(name);
+        if (value && Object.prototype.hasOwnProperty.call(table, value)) element.setAttribute(name, table[value]);
+      }
+    }
+  }
+
+  function setLanguage(value) {
+    try {
+      if (value) localStorage.setItem(LANG_KEY, value);
+      else localStorage.removeItem(LANG_KEY);
+    } catch {
+      // Private mode: the choice lasts for this page only.
+    }
+  }
+
+  document.documentElement.lang = lang;
+  window.RmailI18n = { t, folderName, lang, setLanguage, chosen: stored, translatePage };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => translatePage(document.body));
+  } else {
+    translatePage(document.body);
+  }
+})();

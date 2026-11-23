@@ -24,6 +24,7 @@ const BASE_CSS: &str = include_str!("../../../web/shared/base.css");
 const ICONS_CSS: &str = include_str!("../../../web/shared/icons.css");
 const WEB_CSS: &str = include_str!("../../../web/mail/web.css");
 const WEB_JS: &str = include_str!("../../../web/mail/web.js");
+const I18N_JS: &str = include_str!("../../../web/mail/i18n.js");
 const ADM_CSS: &str = include_str!("../../../web/adm/adm.css");
 const ADM_JS: &str = include_str!("../../../web/adm/adm.js");
 const PASSKEYS_JS: &str = include_str!("../../../web/shared/passkeys.js");
@@ -70,6 +71,7 @@ fn versioned(page: &str) -> String {
             ICONS_CSS,
             WEB_CSS,
             WEB_JS,
+            I18N_JS,
             ADM_CSS,
             ADM_JS,
             PASSKEYS_JS,
@@ -138,6 +140,11 @@ async fn asset(Path(path): Path<String>) -> Response {
         "web.css" => static_body(
             WEB_CSS.as_bytes(),
             "text/css; charset=utf-8",
+            "public, max-age=3600",
+        ),
+        "i18n.js" => static_body(
+            I18N_JS.as_bytes(),
+            "text/javascript; charset=utf-8",
             "public, max-age=3600",
         ),
         "web.js" => static_body(
