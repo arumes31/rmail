@@ -82,8 +82,10 @@ pub const DEFAULT_MAX_STRING_LIST_ITEMS: usize = 256;
 /// Default maximum number of arguments (tags, values, strings, numbers,
 /// string lists) on one command or test.
 pub const DEFAULT_MAX_COMMAND_ARGUMENTS: usize = 64;
-/// Default maximum aggregate size of all comments in octets.
-pub const DEFAULT_MAX_TOTAL_COMMENT_BYTES: usize = 16_384;
+/// Default maximum aggregate size of all comments in octets. Comments cost
+/// nothing after parsing, so the script size cap is the real bound; webmail
+/// keeps its rule settings (JSON) in one.
+pub const DEFAULT_MAX_TOTAL_COMMENT_BYTES: usize = DEFAULT_MAX_SCRIPT_BYTES;
 
 /// Capabilities understood by this validator.
 ///

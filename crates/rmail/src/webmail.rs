@@ -2549,6 +2549,17 @@ struct InboxRule {
     action: String,
     #[serde(default)]
     target: String,
+    /// A rule turned off stays saved but is left out of the script.
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
+    enabled: bool,
+}
+
+fn enabled_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl InboxRule {
@@ -2614,24 +2625,42 @@ fn settings_script(settings: &MailSettings) -> Result<String, &'static str> {
         if conditions.is_empty() || conditions.len() > MAX_RULE_CONDITIONS {
             return Err("a rule needs 1 to 10 conditions");
         }
-        let mut tests = Vec::new();
+        // Needles per field, in first-seen order. "Any" conditions on one
+        // field share a single test with a string list, so delivery searches
+        // the field once per rule; "all" conditions each need their own test.
+        let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
         for condition in &conditions {
             let needle = condition.contains.trim();
             if needle.is_empty() || needle.len() > 200 {
                 return Err("every condition needs a text to look for");
             }
-            tests.push(match condition.field.as_str() {
-                "from" => format!("address :contains \"from\" {}", sieve_string(needle)),
-                "to" => format!(
-                    "address :contains [\"to\", \"cc\"] {}",
-                    sieve_string(needle)
-                ),
-                "subject" => format!("header :contains \"subject\" {}", sieve_string(needle)),
-                "body" => {
+            let field = condition.field.as_str();
+            if !["from", "to", "subject", "body"].contains(&field) {
+                return Err("unknown rule condition");
+            }
+            match groups
+                .iter_mut()
+                .find(|(f, _)| rule.match_any && *f == field)
+            {
+                Some((_, needles)) => needles.push(sieve_string(needle)),
+                None => groups.push((field, vec![sieve_string(needle)])),
+            }
+        }
+        let mut tests = Vec::new();
+        for (field, needles) in groups {
+            let keys = if needles.len() == 1 {
+                needles.concat()
+            } else {
+                format!("[{}]", needles.join(", "))
+            };
+            tests.push(match field {
+                "from" => format!("address :contains \"from\" {keys}"),
+                "to" => format!("address :contains [\"to\", \"cc\"] {keys}"),
+                "subject" => format!("header :contains \"subject\" {keys}"),
+                _ => {
                     body_test = true;
-                    format!("body :text :contains {}", sieve_string(needle))
+                    format!("body :text :contains {keys}")
                 }
-                _ => return Err("unknown rule condition"),
             });
         }
         let test = if tests.len() == 1 {
@@ -2660,7 +2689,10 @@ fn settings_script(settings: &MailSettings) -> Result<String, &'static str> {
             "forward" if valid_address(target) => format!("redirect {};", sieve_string(target)),
             _ => return Err("check the rule actions and targets"),
         };
-        body.push_str(&format!("if {test} {{ {action} }}\n"));
+        // Checked like the others, so turning it back on cannot fail.
+        if rule.enabled {
+            body.push_str(&format!("if {test} {{ {action} }}\n"));
+        }
     }
     let vacation = &settings.vacation;
     if vacation.enabled {
@@ -2703,6 +2735,9 @@ fn settings_script(settings: &MailSettings) -> Result<String, &'static str> {
         script.push_str(&format!("require [{}];\n", extensions.join(", ")));
     }
     script.push_str(&body);
+    if script.len() > crate::sieve_store::MAX_SCRIPT_BYTES {
+        return Err("the rules are too long; shorten or remove some");
+    }
     Ok(script)
 }
 
@@ -3298,6 +3333,67 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         )
         .unwrap();
         assert!(settings_script(&bad).is_err());
+    }
+
+    #[test]
+    fn rules_group_any_conditions_and_skip_disabled_ones() {
+        let settings: MailSettings = serde_json::from_str(
+            r#"{"spam_to_junk":false,"rules":[
+                {"conditions":[{"field":"from","contains":"a.example"},{"field":"subject","contains":"x"},{"field":"from","contains":"b.example"}],"match_any":true,"action":"delete"},
+                {"conditions":[{"field":"body","contains":"one"},{"field":"body","contains":"two"}],"action":"move","target":"Both"},
+                {"field":"from","contains":"off@example.org","action":"move","target":"Off","enabled":false}]}"#,
+        )
+        .unwrap();
+        let script = settings_script(&settings).unwrap();
+        assert!(script.contains("if anyof (address :contains \"from\" [\"a.example\", \"b.example\"], header :contains \"subject\" \"x\") { discard; stop; }"), "{script}");
+        assert!(
+            script
+                .contains("if allof (body :text :contains \"one\", body :text :contains \"two\")"),
+            "{script}"
+        );
+        assert!(!script.contains("off@example.org\") {"), "{script}");
+        // Stored with the rule turned off; rules that are on omit the field.
+        let back = settings_of(&script).unwrap();
+        assert_eq!(back, settings);
+        assert!(!back.rules[2].enabled && back.rules[0].enabled);
+        assert!(
+            serde_json::to_value(&back.rules[0])
+                .unwrap()
+                .get("enabled")
+                .is_none()
+        );
+        // A rule that is off is still checked.
+        let bad: MailSettings = serde_json::from_str(
+            r#"{"rules":[{"field":"from","contains":"x","action":"forward","target":"nope","enabled":false}]}"#,
+        )
+        .unwrap();
+        assert!(settings_script(&bad).is_err());
+    }
+
+    #[test]
+    fn fifty_full_body_rules_fit_the_delivery_work_budget() {
+        // 50 rules x 10 "all" body conditions that all match, on the largest
+        // body a test searches: every rule runs (copy does not stop).
+        let condition = r#"{"field":"body","contains":"a"}"#;
+        let rule = format!(
+            r#"{{"conditions":[{}],"action":"copy","target":"Hit"}}"#,
+            [condition; MAX_RULE_CONDITIONS].join(",")
+        );
+        let json = format!(
+            r#"{{"spam_to_junk":false,"rules":[{}]}}"#,
+            [rule.as_str(); 50].join(",")
+        );
+        let settings: MailSettings = serde_json::from_str(&json).unwrap();
+        let script = settings_script(&settings).unwrap();
+        let parsed = crate::sieve::Validator::new(crate::sieve::Limits::default())
+            .unwrap()
+            .validate(script.as_bytes())
+            .unwrap();
+        let mut message = b"From: a@example.org\r\nSubject: s\r\n\r\n".to_vec();
+        message.extend(std::iter::repeat_n(b'a', crate::sieve_exec::MAX_BODY_TEXT));
+        let view = crate::sieve_exec::MessageView::new(&message, None, "u@example.org").unwrap();
+        let outcome = crate::sieve_exec::execute(&parsed, &view).unwrap();
+        assert_eq!(outcome.actions.len(), 50, "a rule was skipped");
     }
 
     #[test]
