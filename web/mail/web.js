@@ -6,6 +6,9 @@
   // sessionStorage only (cleared on sign-out or a 401).
 
   const el = (id) => document.getElementById(id);
+  // Interface language (i18n.js): English text is the key.
+  const i18n = window.RmailI18n || { t: (text) => text, folderName: (name) => (name.toUpperCase() === "INBOX" ? "Inbox" : name) };
+  const t = (text, vars) => i18n.t(text, vars);
   const TOKEN_KEY = "rmail.web.token";
   const PAGE = 50;
   const FOLDER_ICONS = {
@@ -390,7 +393,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     state.token = null;
     storage("clear");
     document.body.classList.remove("web--in");
-    el("web-me-name").textContent = "Not signed in";
+    el("web-me-name").textContent = t("Not signed in");
     el("web-nav").textContent = "";
     el("web-messages").textContent = "";
     clearReading();
@@ -401,7 +404,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   // "INBOX.IT" -> "Inbox / IT": subfolders use "." as the separator.
   function folderLabel(name) {
-    return name.split(".").map((part, i) => (i === 0 && part.toUpperCase() === "INBOX" ? "Inbox" : part)).join(" / ");
+    return name.split(".").map((part, i) => (i === 0 ? i18n.folderName(part) : part)).join(" / ");
   }
 
   // Children directly under their parent, parents in the server's order.
@@ -573,8 +576,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const check = node("input", "web-row__check");
       check.type = "checkbox";
       check.checked = state.checked.has(message.uid);
-      check.title = "Select";
-      check.setAttribute("aria-label", "Select message");
+      check.title = t("Select");
+      check.setAttribute("aria-label", t("Select message"));
       check.addEventListener("click", (event) => {
         event.stopPropagation();
         toggleChecked(message.uid, uids);
@@ -682,7 +685,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     mailDrag = { uids, from: group[0].folder || state.folder };
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", uids.join(","));
-    const ghost = node("div", "web-drag-ghost", uids.length === 1 ? "Move 1 message" : `Move ${uids.length} messages`);
+    const ghost = node("div", "web-drag-ghost", uids.length === 1 ? t("Move 1 message") : t("Move {count} messages", { count: uids.length }));
     document.body.appendChild(ghost);
     event.dataTransfer.setDragImage(ghost, 12, 12);
     setTimeout(() => ghost.remove(), 0);
@@ -715,7 +718,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const { uids, from } = mailDrag;
     mailDrag = null;
     const to = item.dataset.folder;
-    act("/mail/move", { folder: from, uids, to }, `Moved ${uids.length === 1 ? "1 message" : `${uids.length} messages`} to ${folderLabel(to)}.`);
+    act("/mail/move", { folder: from, uids, to }, uids.length === 1 ? t("Moved 1 message to {folder}.", { folder: folderLabel(to) }) : t("Moved {count} messages to {folder}.", { count: uids.length, folder: folderLabel(to) }));
   });
 
   // ---- bulk selection --------------------------------------------------------
@@ -772,9 +775,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     empty.textContent = "";
     empty.appendChild(icon("CheckList"));
     const messages = selection().length;
-    empty.appendChild(node("div", "mt-empty__title", `${count} selected${messages > count ? ` (${messages} messages)` : ""}`));
-    empty.appendChild(node("p", "web-setting__hint", "The commands above act on all of them, or drag them onto a folder. Ctrl+click or Shift+click changes the selection, Ctrl+A selects all, Esc clears it."));
-    const clear = node("button", "mt-btn", "Clear selection");
+    empty.appendChild(node("div", "mt-empty__title", messages > count ? t("{count} selected ({messages} messages)", { count, messages }) : t("{count} selected", { count })));
+    empty.appendChild(node("p", "web-setting__hint", t("The commands above act on all of them, or drag them onto a folder. Ctrl+click or Shift+click changes the selection, Ctrl+A selects all, Esc clears it.")));
+    const clear = node("button", "mt-btn", t("Clear selection"));
     clear.type = "button";
     clear.addEventListener("click", clearChecked);
     empty.appendChild(clear);
@@ -792,7 +795,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     empty.hidden = false;
     empty.textContent = "";
     empty.appendChild(icon("Mail"));
-    empty.appendChild(node("div", "mt-empty__title", "Select an item to read"));
+    empty.appendChild(node("div", "mt-empty__title", t("Select an item to read")));
     pane.classList.remove("is-open");
     setCommandsEnabled(false);
   }
@@ -1034,7 +1037,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     // With ticked rows the bar shows bulk commands; reply and forward need one message.
     const bulk = state.checked.size > 0;
     document.querySelector(".web-commandbar").classList.toggle("is-bulk", bulk);
-    el("web-bulk-count").textContent = bulk ? `${state.checked.size} selected` : "";
+    el("web-bulk-count").textContent = bulk ? t("{count} selected", { count: state.checked.size }) : "";
     for (const action of MESSAGE_COMMANDS) {
       const button = document.querySelector(`.web-commandbar [data-action="${action}"]`);
       if (button) button.disabled = bulk ? ["reply", "reply-all", "forward"].includes(action) : !enabled;
@@ -1064,7 +1067,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   async function copyInto(to, uids = selection()) {
     try {
       await api("/mail/copy", { method: "POST", body: { folder: state.folder, uids, to } });
-      toast(`Copied to ${folderLabel(to)}.`);
+      toast(t("Copied to {folder}.", { folder: folderLabel(to) }));
       loadFolders().catch(() => {});
       return true;
     } catch (error) {
@@ -1093,8 +1096,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (folders.length > 8) {
       const filter = node("input", "mt-input web-submenu__filter");
       filter.type = "search";
-      filter.placeholder = "Find a folder";
-      filter.setAttribute("aria-label", "Find a folder");
+      filter.placeholder = t("Find a folder");
+      filter.setAttribute("aria-label", t("Find a folder"));
       filter.addEventListener("input", () => {
         const query = filter.value.trim().toLowerCase();
         for (const choice of buttons) choice.hidden = Boolean(query) && !choice.dataset.name.includes(query);
@@ -1105,7 +1108,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       });
       parts.push(filter);
     }
-    if (!folders.length) list.appendChild(node("div", "mt-flyout__item", "No other folders"));
+    if (!folders.length) list.appendChild(node("div", "mt-flyout__item", t("No other folders")));
     parts.push(list);
     return parts;
   }
@@ -1154,7 +1157,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     menu.id = "web-more-menu";
     menu.dataset.owner = "move-to";
     menu.setAttribute("role", "menu");
-    menu.append(...folderChoices((to) => moveTo(to, `Moved to ${folderLabel(to)}.`)));
+    menu.append(...folderChoices((to) => moveTo(to, t("Moved to {folder}.", { folder: folderLabel(to) }))));
     placeMenu(menu, anchor, null, 240);
     menu.querySelector("input, button")?.focus({ preventScroll: true });
   }
@@ -1242,35 +1245,35 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
     const entries = [];
-    if (at && bulk) entries.push(["Delete", () => act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.")]);
+    if (at && bulk) entries.push([t("Delete"), () => act("/mail/delete", { folder: state.folder, uids: selection() }, t("Deleted."))]);
     if (at && !bulk) {
       entries.push(
-        ["Reply", () => openCompose("reply")],
-        ["Reply all", () => openCompose("reply-all")],
-        ["Forward", () => openCompose("forward")],
-        ["Delete", () => act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.")],
+        [t("Reply"), () => openCompose("reply")],
+        [t("Reply all"), () => openCompose("reply-all")],
+        [t("Forward"), () => openCompose("forward")],
+        [t("Delete"), () => act("/mail/delete", { folder: state.folder, uids: selection() }, t("Deleted."))],
       );
     }
     if (bulk) {
       entries.push(
-        ["Mark as read", () => setFlag("\\Seen", true)],
-        ["Mark as unread", () => setFlag("\\Seen", false)],
-        ["Flag", () => setFlag("\\Flagged", true)],
-        ["Clear flag", () => setFlag("\\Flagged", false)],
+        [t("Mark as read"), () => setFlag("\\Seen", true)],
+        [t("Mark as unread"), () => setFlag("\\Seen", false)],
+        [t("Flag"), () => setFlag("\\Flagged", true)],
+        [t("Clear flag"), () => setFlag("\\Flagged", false)],
       );
     } else {
       entries.push(
-        [message.seen ? "Mark as unread" : "Mark as read", () => setFlag("\\Seen", !message.seen)],
-        [message.flagged ? "Clear flag" : "Flag", () => setFlag("\\Flagged", !message.flagged)],
+        [t(message.seen ? "Mark as unread" : "Mark as read"), () => setFlag("\\Seen", !message.seen)],
+        [t(message.flagged ? "Clear flag" : "Flag"), () => setFlag("\\Flagged", !message.flagged)],
       );
     }
     entries.push(
-      [state.folder.toLowerCase() === "junk" ? "Not junk" : "Move to Junk", () =>
-        state.folder.toLowerCase() === "junk" ? moveTo("INBOX", "Moved to Inbox.") : moveTo("Junk", "Moved to Junk.")],
+      [t(state.folder.toLowerCase() === "junk" ? "Not junk" : "Move to Junk"), () =>
+        state.folder.toLowerCase() === "junk" ? moveTo("INBOX", t("Moved to Inbox.")) : moveTo("Junk", t("Moved to Junk."))],
     );
     const sender = bulk ? null : (/<([^<>@\s]+@[^<>\s]+)>/.exec(message.from || "") || [])[1] || (/\S+@\S+/.exec(message.from || "") || [])[0];
     if (sender) {
-      entries.push(["Create rule…", () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
+      entries.push([t("Create rule…"), () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
     }
     for (const [label, run] of entries) {
       const item = node("button", "mt-flyout__item", label);
@@ -1287,8 +1290,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       menu.appendChild(item);
     }
     menu.appendChild(node("div", "mt-flyout__sep"));
-    menu.appendChild(folderSubmenu(menu, "Move to folder", (to) => moveTo(to, `Moved to ${folderLabel(to)}.`)));
-    menu.appendChild(folderSubmenu(menu, "Copy to folder", (to) => copyInto(to)));
+    menu.appendChild(folderSubmenu(menu, t("Move to folder"), (to) => moveTo(to, t("Moved to {folder}.", { folder: folderLabel(to) }))));
+    menu.appendChild(folderSubmenu(menu, t("Copy to folder"), (to) => copyInto(to)));
     placeMenu(menu, anchor, at, 220);
   }
 
@@ -1335,8 +1338,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     closeMenus();
     if (action === "compose") openCompose("new");
     else if (action === "reply" || action === "reply-all" || action === "forward") openCompose(action);
-    else if (action === "delete") act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.");
-    else if (action === "archive") moveTo("Archive", "Archived.");
+    else if (action === "delete") act("/mail/delete", { folder: state.folder, uids: selection() }, t("Deleted."));
+    else if (action === "archive") moveTo("Archive", t("Archived."));
     else if (action === "settings") openSettings();
     else if (action === "new-folder") newFolder();
     else if (action === "clear-search") {
@@ -1362,7 +1365,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (event.key === "Enter" && el("web-search").value.trim()) runSearch();
   });
   // Where Enter searches, picked from a menu like the others on the page.
-  const SEARCH_SCOPES = [["folder", "This folder"], ["all", "All folders"]];
+  const SEARCH_SCOPES = [["folder", t("This folder")], ["all", t("All folders")]];
   function scopeMenu(anchor) {
     const open = el("web-more-menu");
     closeMenus();
@@ -1418,10 +1421,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       state.checked.clear();
       clearReading();
       el("web-messages").classList.toggle("is-search-all", all);
-      el("web-folder-title").textContent = all ? "All folders" : folderLabel(state.folder);
+      el("web-folder-title").textContent = all ? t("All folders") : folderLabel(state.folder);
       renderList();
-      const stopped = data.truncated ? " (search stopped early: too much mail)" : "";
-      el("web-folder-count").textContent = `${data.total} found${all ? " in all folders" : ""}${stopped}`;
+      const stopped = data.truncated ? t(" (search stopped early: too much mail)") : "";
+      el("web-folder-count").textContent = t(all ? "{count} found in all folders" : "{count} found", { count: data.total }) + stopped;
     } catch (error) {
       toast(error.message, "error");
     }
@@ -1451,7 +1454,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (event.key === "Escape") closeMenus();
     if (event.target.closest("input, textarea") || el("web-view")) return;
     if (event.key === "Delete" && selection().length && !el("web-settings") && !document.querySelector(".mt-dialog-backdrop")) {
-      act("/mail/delete", { folder: state.folder, uids: selection() }, "Deleted.");
+      act("/mail/delete", { folder: state.folder, uids: selection() }, t("Deleted."));
     }
   });
 
@@ -1742,14 +1745,14 @@ ${state.signature}${draft.text}` : draft.text;
 
     // Appearance and notifications
     const look = node("section", "web-settings__section");
-    look.appendChild(node("h3", "", "Appearance"));
+    look.appendChild(node("h3", "", t("Appearance")));
     const theme = node("div", "web-segmented");
     theme.setAttribute("role", "radiogroup");
     theme.setAttribute("aria-label", "Theme");
     const markTheme = () => {
       for (const item of theme.children) item.setAttribute("aria-checked", String((localSetting("rmail.web.theme") || "") === item.value));
     };
-    for (const [value, label] of [["", "System"], ["light", "Light"], ["dark", "Dark"]]) {
+    for (const [value, label] of [["", t("System")], ["light", t("Light")], ["dark", t("Dark")]]) {
       const choice = node("button", "web-segmented__item", label);
       choice.type = "button";
       choice.value = value;
@@ -1762,8 +1765,27 @@ ${state.signature}${draft.text}` : draft.text;
       theme.appendChild(choice);
     }
     markTheme();
-    look.appendChild(node("span", "web-setting__label", "Theme"));
+    look.appendChild(node("span", "web-setting__label", t("Theme")));
     look.appendChild(theme);
+    // Interface language; the page reloads in the new one.
+    const language = node("div", "web-segmented");
+    language.setAttribute("role", "radiogroup");
+    language.setAttribute("aria-label", t("Language"));
+    const chosen = window.RmailI18n ? window.RmailI18n.chosen() : "";
+    for (const [value, label] of [["", t("Automatic")], ["en", "English"], ["de", "Deutsch"]]) {
+      const choice = node("button", "web-segmented__item", label);
+      choice.type = "button";
+      choice.setAttribute("role", "radio");
+      choice.setAttribute("aria-checked", String(chosen === value));
+      choice.addEventListener("click", () => {
+        if (!window.RmailI18n || chosen === value) return;
+        window.RmailI18n.setLanguage(value);
+        location.reload();
+      });
+      language.appendChild(choice);
+    }
+    look.appendChild(node("span", "web-setting__label", t("Language")));
+    look.appendChild(language);
     if (window.Notification && Notification.permission !== "granted") {
       const notify = node("button", "mt-btn", "Show desktop notifications for new mail and reminders");
       notify.type = "button";
@@ -4879,7 +4901,7 @@ ${state.signature}${draft.text}` : draft.text;
       r: () => current && openCompose("reply"),
       a: () => current && openCompose("reply-all"),
       f: () => current && openCompose("forward"),
-      e: () => selection().length && moveTo("Archive", "Archived."),
+      e: () => selection().length && moveTo("Archive", t("Archived.")),
       j: () => moveSelection(1),
       k: () => moveSelection(-1),
       "/": () => el("web-search").focus(),
