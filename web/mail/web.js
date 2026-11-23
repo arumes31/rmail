@@ -1061,41 +1061,102 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return state.selectedUids.length ? state.selectedUids : [state.selected];
   }
 
-  function copyTo() {
-    const select = node("select", "mt-select");
-    for (const folder of state.folders) {
-      if (folder.name === state.folder) continue;
-      const option = node("option", "", folderLabel(folder.name));
-      option.value = folder.name;
-      select.appendChild(option);
+  async function copyInto(to, uids = selection()) {
+    try {
+      await api("/mail/copy", { method: "POST", body: { folder: state.folder, uids, to } });
+      toast(`Copied to ${folderLabel(to)}.`);
+      loadFolders().catch(() => {});
+      return true;
+    } catch (error) {
+      toast(error.message, "error");
+      return false;
     }
-    const uids = selection();
-    dialog("Copy to folder", select, "Copy", async (to) => {
-      try {
-        await api("/mail/copy", { method: "POST", body: { folder: state.folder, uids, to } });
-        toast(`Copied to ${folderLabel(to)}.`);
-        loadFolders().catch(() => {});
-        return true;
-      } catch (error) {
-        toast(error.message, "error");
-        return false;
-      }
-    });
   }
 
-  // Pick any folder (the menu lists them too, but that gets long).
-  function moveToFolder() {
-    const select = node("select", "mt-select");
-    for (const folder of state.folders) {
-      if (folder.name === state.folder) continue;
-      const option = node("option", "", folderLabel(folder.name));
-      option.value = folder.name;
-      select.appendChild(option);
-    }
-    dialog("Move to folder", select, "Move", (to) => {
-      moveTo(to, `Moved to ${folderLabel(to)}.`);
-      return true;
+  // Every other folder as menu entries, with a filter box once there are many.
+  function folderChoices(run) {
+    const folders = state.folders.filter((f) => f.name !== state.folder);
+    const parts = [];
+    const list = node("div", "web-submenu__list");
+    const buttons = folders.map((folder) => {
+      const choice = node("button", "mt-flyout__item", folderLabel(folder.name));
+      choice.type = "button";
+      choice.dataset.name = folderLabel(folder.name).toLowerCase();
+      choice.prepend(icon(FOLDER_ICONS[folder.name.toLowerCase()] || "Folder"));
+      choice.addEventListener("click", () => {
+        closeMenus();
+        run(folder.name);
+      });
+      list.appendChild(choice);
+      return choice;
     });
+    if (folders.length > 8) {
+      const filter = node("input", "mt-input web-submenu__filter");
+      filter.type = "search";
+      filter.placeholder = "Find a folder";
+      filter.setAttribute("aria-label", "Find a folder");
+      filter.addEventListener("input", () => {
+        const query = filter.value.trim().toLowerCase();
+        for (const choice of buttons) choice.hidden = Boolean(query) && !choice.dataset.name.includes(query);
+      });
+      // Enter takes the first folder still shown.
+      filter.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") buttons.find((b) => !b.hidden)?.click();
+      });
+      parts.push(filter);
+    }
+    if (!folders.length) list.appendChild(node("div", "mt-flyout__item", "No other folders"));
+    parts.push(list);
+    return parts;
+  }
+
+  // "Move to folder ›" / "Copy to folder ›": a side menu with every folder
+  // (a filter box once there are many), instead of one menu line per folder.
+  function folderSubmenu(menu, label, run) {
+    const item = node("button", "mt-flyout__item web-submenu__item", label);
+    item.type = "button";
+    item.setAttribute("aria-haspopup", "menu");
+    item.setAttribute("aria-expanded", "false");
+    item.appendChild(icon("ChevronRightSmall"));
+    const open = () => {
+      if (item.getAttribute("aria-expanded") === "true") return;
+      menu.querySelector(".web-submenu")?.remove();
+      menu.querySelectorAll(".web-submenu__item").forEach((other) => other.setAttribute("aria-expanded", "false"));
+      item.setAttribute("aria-expanded", "true");
+      const sub = node("div", "mt-flyout mt-flyout--context web-submenu");
+      sub.setAttribute("role", "menu");
+      sub.append(...folderChoices(run));
+      menu.appendChild(sub);
+      // Beside the entry; to the left or higher up when it would leave the window.
+      const menuBox = menu.getBoundingClientRect();
+      const itemBox = item.getBoundingClientRect();
+      sub.style.top = `${itemBox.top - menuBox.top - 6}px`;
+      const subBox = sub.getBoundingClientRect();
+      if (subBox.right > window.innerWidth - 8) sub.classList.add("is-left");
+      const below = subBox.bottom - (window.innerHeight - 8);
+      if (below > 0) sub.style.top = `${Math.max(-menuBox.top + 8, parseFloat(sub.style.top) - below)}px`;
+      sub.querySelector("input, button")?.focus({ preventScroll: true });
+    };
+    item.addEventListener("mouseenter", open);
+    item.addEventListener("click", open);
+    item.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowRight") open();
+    });
+    return item;
+  }
+
+  // The toolbar's "Move to": the folder list as a menu under the button.
+  function moveToFolder(anchor) {
+    const open = el("web-more-menu");
+    closeMenus();
+    if (open && open.dataset.owner === "move-to") return; // second click closes it
+    const menu = node("div", "mt-flyout mt-flyout--context web-folder-menu");
+    menu.id = "web-more-menu";
+    menu.dataset.owner = "move-to";
+    menu.setAttribute("role", "menu");
+    menu.append(...folderChoices((to) => moveTo(to, `Moved to ${folderLabel(to)}.`)));
+    placeMenu(menu, anchor, null, 240);
+    menu.querySelector("input, button")?.focus({ preventScroll: true });
   }
 
   function moveTo(target, done) {
@@ -1206,17 +1267,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     entries.push(
       [state.folder.toLowerCase() === "junk" ? "Not junk" : "Move to Junk", () =>
         state.folder.toLowerCase() === "junk" ? moveTo("INBOX", "Moved to Inbox.") : moveTo("Junk", "Moved to Junk.")],
-      ["Move to folder…", moveToFolder],
-      ["Copy to folder…", copyTo],
     );
     const sender = bulk ? null : (/<([^<>@\s]+@[^<>\s]+)>/.exec(message.from || "") || [])[1] || (/\S+@\S+/.exec(message.from || "") || [])[0];
     if (sender) {
       entries.push(["Create rule…", () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
-    }
-    for (const folder of state.folders) {
-      if (folder.name !== state.folder) {
-        entries.push([`Move to ${folderLabel(folder.name)}`, () => moveTo(folder.name, `Moved to ${folderLabel(folder.name)}.`)]);
-      }
     }
     for (const [label, run] of entries) {
       const item = node("button", "mt-flyout__item", label);
@@ -1225,9 +1279,17 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         closeMenus();
         run();
       });
+      // Hovering a plain entry closes an open folder submenu.
+      item.addEventListener("mouseenter", () => {
+        menu.querySelector(".web-submenu")?.remove();
+        menu.querySelectorAll(".web-submenu__item").forEach((other) => other.setAttribute("aria-expanded", "false"));
+      });
       menu.appendChild(item);
     }
-    placeMenu(menu, anchor, at, 200);
+    menu.appendChild(node("div", "mt-flyout__sep"));
+    menu.appendChild(folderSubmenu(menu, "Move to folder", (to) => moveTo(to, `Moved to ${folderLabel(to)}.`)));
+    menu.appendChild(folderSubmenu(menu, "Copy to folder", (to) => copyInto(to)));
+    placeMenu(menu, anchor, at, 220);
   }
 
   document.addEventListener("click", (event) => {
@@ -1247,14 +1309,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       return;
     }
     const bulkActions = {
-      "move-to": moveToFolder,
+      "move-to": () => moveToFolder(target),
       "mark-read": () => setFlag("\\Seen", true),
       "mark-unread": () => setFlag("\\Seen", false),
       flag: () => setFlag("\\Flagged", true),
       "clear-selection": clearChecked,
     };
     if (bulkActions[action]) {
-      closeMenus();
+      if (action !== "move-to") closeMenus(); // that one toggles its own menu
       bulkActions[action]();
       return;
     }
