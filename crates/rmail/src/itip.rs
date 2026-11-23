@@ -1036,17 +1036,55 @@ fn dmarc_pass(message: &[u8], authserv_id: &str) -> bool {
 /// message it accepts (a scan failure refuses the mail), so mail without one
 /// did not come in over the MX.
 pub(crate) fn own_results(message: &[u8], authserv_id: &str, ok: impl Fn(&str) -> bool) -> bool {
+    own_result_parts(message, authserv_id).any(|parts| parts.iter().any(|p| ok(p)))
+}
+
+/// The result parts (trimmed, lower case) of each of our own
+/// `Authentication-Results: <authserv_id>` fields; other ids are ignored.
+fn own_result_parts(message: &[u8], authserv_id: &str) -> impl Iterator<Item = Vec<String>> {
     let (head, _) = crate::mime::split(message);
+    let authserv_id = authserv_id.to_owned();
     crate::mime::header_fields(head)
-        .iter()
-        .any(|(name, value)| {
+        .into_iter()
+        .filter_map(move |(name, value)| {
             let mut parts = value.split(';');
-            name == "authentication-results"
+            (name == "authentication-results"
                 && parts
                     .next()
-                    .is_some_and(|id| id.trim().eq_ignore_ascii_case(authserv_id))
-                && parts.any(|p| ok(&p.trim().to_ascii_lowercase()))
+                    .is_some_and(|id| id.trim().eq_ignore_ascii_case(&authserv_id)))
+            .then(|| parts.map(|p| p.trim().to_ascii_lowercase()).collect())
         })
+}
+
+/// SPF, DKIM and DMARC results (`pass`, `fail`, ...; `None` when the method
+/// is not named) from our own `Authentication-Results`, or `None` when the
+/// message carries none. A DKIM pass from any signature wins.
+pub(crate) fn own_auth(message: &[u8], authserv_id: &str) -> Option<[Option<String>; 3]> {
+    let mut found = None;
+    for parts in own_result_parts(message, authserv_id) {
+        let results: &mut [Option<String>; 3] = found.get_or_insert_default();
+        for part in parts {
+            let Some((method, rest)) = part.split_once('=') else {
+                continue;
+            };
+            let Some(slot) = ["spf", "dkim", "dmarc"]
+                .iter()
+                .position(|m| *m == method.trim())
+            else {
+                continue;
+            };
+            let result: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect();
+            if results[slot].is_none() || result == "pass" {
+                results[slot] = Some(result);
+            }
+        }
+    }
+    found
 }
 
 /// `mail` is older than `stored`: a lower SEQUENCE, or the same one with an

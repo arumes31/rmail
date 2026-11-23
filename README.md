@@ -541,7 +541,11 @@ dependency/            Dependency inventory and CVE audit
   delete or flag them together, search in the current folder or all folders,
   filter settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
   off, filtered, created from a message and run on the mail already in the
-  Inbox, or a hand-written Sieve script), and passkey sign-in.
+  Inbox, or a hand-written Sieve script), passkey sign-in, a sender check
+  badge from the MX's own Authentication-Results (with lookalike-sender
+  warnings), printing, PDF and image previews, message source and `.eml`
+  download, one-click List-Unsubscribe (opened by the browser, never fetched by
+  the server) and search hits highlighted in the plain-text view.
 - **Web admin**: admin center at `/adm/` for domains, mailboxes,
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
   passkeys for admins, and API tokens. Its settings pages show the running configuration

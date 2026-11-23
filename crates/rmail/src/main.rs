@@ -580,7 +580,10 @@ async fn serve() -> Result<(), String> {
             )
             .with_sieve(sieve_library.clone())
             .with_pool(pool.clone())
-            .with_dav_root(layout.root.join("dav")),
+            .with_dav_root(layout.root.join("dav"))
+            .with_authserv(
+                rmail::mx::ContentFilter::from_lookup(|key| std::env::var(key).ok())?.authserv_id(),
+            ),
         );
         // Calendars and contacts (CalDAV/CardDAV) with the mailbox password.
         let dav_root = layout.root.join("dav");

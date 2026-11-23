@@ -82,6 +82,23 @@
     "Moved to Junk.": "Nach Junk verschoben.",
     Select: "Auswählen",
     "Select message": "Nachricht auswählen",
+    // Reading pane
+    Unsubscribe: "Abbestellen",
+    Print: "Drucken",
+    Verified: "Bestätigt",
+    "Not verified": "Nicht bestätigt",
+    Unchecked: "Nicht geprüft",
+    "No sender check from our mail server for this message.": "Für diese Nachricht liegt keine Absenderprüfung unseres Mailservers vor.",
+    "The sender's name shows {named}, but the message comes from {address}.":
+      "Der Absendername zeigt {named}, die Nachricht kommt aber von {address}.",
+    "The sender's domain {domain} uses international characters that can imitate another domain.":
+      "Die Absenderdomain {domain} verwendet internationale Zeichen, die eine andere Domain nachahmen können.",
+    Preview: "Vorschau",
+    Close: "Schließen",
+    "Message source": "Nachrichtenquelltext",
+    "View source": "Quelltext anzeigen",
+    "Download (.eml)": "Herunterladen (.eml)",
+    "This message has no usable unsubscribe link.": "Diese Nachricht hat keinen verwendbaren Abbestell-Link.",
     // Settings: language
     Appearance: "Darstellung",
     Language: "Sprache",

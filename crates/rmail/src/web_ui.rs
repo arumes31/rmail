@@ -33,7 +33,7 @@ const SELAWIK_LIGHT: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-l
 const SELAWIK_BOLD: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-bold.ttf");
 const LUCIDE_ICONS: &[u8] = include_bytes!("../../../web/shared/fonts/lucide.woff2");
 
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data:; \
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; \
 style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; \
 base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 

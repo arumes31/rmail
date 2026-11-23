@@ -10,7 +10,10 @@
 //! POST /api/v1/user/mail/folders/subscribe {"name","subscribed"}  shared with IMAP
 //! POST /api/v1/user/mail/folders/empty  {"name"}             Trash and Junk only
 //! GET  /api/v1/user/mail/messages?folder=INBOX&offset=0&limit=50   newest first, with "thread"
-//! GET  /api/v1/user/mail/message?folder=INBOX&uid=7                marks it read
+//! GET  /api/v1/user/mail/message?folder=INBOX&uid=7                marks it read;
+//!                                 "auth" (own Authentication-Results), "unsubscribe"
+//! GET  /api/v1/user/mail/source?folder=INBOX&uid=7  raw message as text (first 5 MB)
+//! GET  /api/v1/user/mail/source?folder=INBOX&uid=7&download=true   the whole .eml
 //! GET  /api/v1/user/mail/search?folder=INBOX&q=invoice              headers + small bodies
 //! GET  /api/v1/user/mail/search?all=true&q=invoice   every folder; each hit has "folder"
 //! GET  /api/v1/user/mail/attachment?folder=INBOX&uid=7&index=1     download
@@ -82,6 +85,9 @@ pub struct WebmailState {
     pool: Option<sqlx::PgPool>,
     /// CalDAV data root: answered invitations go to the default calendar.
     dav_root: Option<PathBuf>,
+    /// authserv-id of the MX's own `Authentication-Results`; only those are
+    /// shown as the sender check.
+    authserv: Option<String>,
 }
 
 impl WebmailState {
@@ -98,7 +104,14 @@ impl WebmailState {
             sieve: None,
             pool: None,
             dav_root: None,
+            authserv: None,
         }
+    }
+
+    /// Show the sender check from the MX's own `Authentication-Results`.
+    pub fn with_authserv(mut self, authserv_id: Option<String>) -> Self {
+        self.authserv = authserv_id;
+        self
     }
 
     /// Enable answering calendar invitations ([`crate::itip`]).
@@ -148,6 +161,7 @@ impl WebmailState {
             .route("/api/v1/user/mail/search", get(search))
             .route("/api/v1/user/mail/attachment", get(attachment))
             .route("/api/v1/user/mail/attachments.zip", get(attachments_zip))
+            .route("/api/v1/user/mail/source", get(source))
             .route("/api/v1/user/mail/flags", post(flags))
             .route("/api/v1/user/mail/move", post(move_messages))
             .route("/api/v1/user/mail/copy", post(copy_messages))
@@ -877,10 +891,16 @@ async fn message(
         Some(pool) => load_prefs(pool, &address).await.trusted_senders,
         None => Vec::new(),
     };
+    let authserv = state.authserv.clone();
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;
         let (head, _) = crate::mime::split(&message.raw);
         let fields = crate::mime::header_fields(head);
+        // Only our own results count: the MX strips inbound copies of our id.
+        let auth = authserv
+            .as_deref()
+            .and_then(|id| crate::itip::own_auth(&message.raw, id))
+            .map(|[spf, dkim, dmarc]| json!({"spf": spf, "dkim": dkim, "dmarc": dmarc}));
         let field = |name: &str| {
             crate::mime::header(&fields, name)
                 .map(crate::mime::decode_words)
@@ -948,6 +968,8 @@ async fn message(
             "attachments": attachments,
             "security": security_of(&message.raw),
             "invite": parts.iter().any(crate::itip::is_invite),
+            "auth": auth,
+            "unsubscribe": crate::mime::header(&fields, "list-unsubscribe").and_then(unsubscribe_links),
         }))
         .into_response())
     })
@@ -1210,6 +1232,118 @@ async fn attachment(
         if let Ok(value) = HeaderValue::from_str(&disposition) {
             headers.insert(header::CONTENT_DISPOSITION, value);
         }
+        Ok(response)
+    })
+    .await
+}
+
+/// The `mailto:` and `https:` links of a `List-Unsubscribe` header (RFC
+/// 2369: `<uri>, <uri>`); anything else is dropped. The server never fetches
+/// them: the reader's browser opens them.
+fn unsubscribe_links(header: &str) -> Option<Value> {
+    const MAX_URI: usize = 2048;
+    let (mut mailto, mut https) = (None, None);
+    for entry in header.split('<').skip(1).take(8) {
+        let Some((uri, _)) = entry.split_once('>') else {
+            continue;
+        };
+        // The URL parser would quietly drop whitespace; refuse it instead.
+        if uri.len() > MAX_URI || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            continue;
+        }
+        let Ok(url) = url::Url::parse(uri) else {
+            continue;
+        };
+        let slot = match url.scheme() {
+            "mailto" => &mut mailto,
+            "https" => &mut https,
+            _ => continue,
+        };
+        slot.get_or_insert_with(|| url.to_string());
+    }
+    (mailto.is_some() || https.is_some()).then(|| json!({"mailto": mailto, "https": https}))
+}
+
+/// "View source" shows at most this much of the raw message.
+const MAX_SOURCE_BYTES: usize = 5 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct SourceQuery {
+    folder: String,
+    uid: u32,
+    #[serde(default)]
+    download: bool,
+}
+
+/// The first `cap` bytes of `raw` as text, with a note when it was cut.
+fn source_text(raw: &[u8], cap: usize) -> String {
+    let text = String::from_utf8_lossy(&raw[..raw.len().min(cap)]);
+    if raw.len() <= cap {
+        return text.into_owned();
+    }
+    format!(
+        "{text}\n\n[Cut after {cap} of {} bytes. Download the .eml file for the whole message.]",
+        raw.len()
+    )
+}
+
+/// `<subject>.eml` without characters that break a file name or the header.
+fn eml_name(subject: &str) -> String {
+    let name: String = subject
+        .chars()
+        .filter(|c| !c.is_control() && !"\"\\/:*?<>|".contains(*c))
+        .take(100)
+        .collect();
+    let name = name.trim().trim_matches('.');
+    format!("{}.eml", if name.is_empty() { "message" } else { name })
+}
+
+async fn source(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<SourceQuery>,
+) -> Response {
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    blocking(move || {
+        let message = load(&mailbox, &query.folder, query.uid)?;
+        let mut response = if query.download {
+            let (head, _) = crate::mime::split(&message.raw);
+            let fields = crate::mime::header_fields(head);
+            let subject = crate::mime::header(&fields, "subject")
+                .map(crate::mime::decode_words)
+                .unwrap_or_default();
+            let name = eml_name(&subject);
+            let disposition = format!(
+                "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+                name.replace(|c: char| !c.is_ascii(), "_"),
+                percent_encode(&name)
+            );
+            let mut response = message.raw.into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("message/rfc822"),
+            );
+            if let Ok(value) = HeaderValue::from_str(&disposition) {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_DISPOSITION, value);
+            }
+            response
+        } else {
+            let mut response = source_text(&message.raw, MAX_SOURCE_BYTES).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            response
+        };
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
         Ok(response)
     })
     .await
@@ -3352,7 +3486,10 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             crate::submit::default_throttle(),
         ));
         let token = users.session_for_test("alice@example.test");
-        let router = Arc::new(WebmailState::new(users, mail_root, None)).router();
+        let router = Arc::new(
+            WebmailState::new(users, mail_root, None).with_authserv(Some("mx.example.test".into())),
+        )
+        .router();
         (dir, router, token, maildir_path)
     }
 
@@ -4356,5 +4493,153 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         let (status, _, _) =
             call(&router, "POST", "/api/v1/user/mail/flags", token, Some(bad)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Deliver `raw` to alice's INBOX and return its uid (found by `subject`).
+    async fn deliver_one(
+        router: &Router,
+        token: &str,
+        maildir_path: &std::path::Path,
+        raw: &[u8],
+        subject: &str,
+    ) -> u64 {
+        Maildir::open(maildir_path)
+            .unwrap()
+            .deliver(raw, MaildirLimits::default())
+            .unwrap();
+        let (_, body, _) = call(
+            router,
+            "GET",
+            "/api/v1/user/mail/messages?folder=INBOX",
+            Some(token),
+            None,
+        )
+        .await;
+        json_of(&body)["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["subject"] == subject)
+            .unwrap()["uid"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn message_shows_only_our_own_auth_results_and_safe_unsubscribe_links() {
+        let (_dir, router, token, maildir_path) = setup();
+        let open = |uid: u64| {
+            let router = router.clone();
+            let token = token.clone();
+            async move {
+                let uri = format!("/api/v1/user/mail/message?folder=INBOX&uid={uid}");
+                let (status, body, _) = call(&router, "GET", &uri, Some(&token), None).await;
+                assert_eq!(status, StatusCode::OK);
+                json_of(&body)
+            }
+        };
+        let uid = deliver_one(
+            &router,
+            &token,
+            &maildir_path,
+            b"Authentication-Results: evil.example; spf=pass; dkim=pass; dmarc=pass\r\n\
+Authentication-Results: MX.example.test;\r\n\tspf=fail smtp.mailfrom=bob@example.org;\r\n\
+\tdkim=pass header.d=example.org;\r\n\tdmarc=fail\r\n\
+List-Unsubscribe: <javascript:alert(1)>, <http://list.example/u>,\r\n\
+\x20<mailto:leave@list.example?subject=unsubscribe>, <https://list.example/u?id=1>\r\n\
+From: Bob <bob@example.org>\r\nSubject: Checked\r\n\r\nhi\r\n",
+            "Checked",
+        )
+        .await;
+        let data = open(uid).await;
+        assert_eq!(
+            data["auth"],
+            json!({"spf": "fail", "dkim": "pass", "dmarc": "fail"}),
+            "{data}"
+        );
+        assert_eq!(
+            data["unsubscribe"],
+            json!({
+                "mailto": "mailto:leave@list.example?subject=unsubscribe",
+                "https": "https://list.example/u?id=1",
+            })
+        );
+
+        // A foreign id alone is no result; javascript: and http: are dropped.
+        let uid = deliver_one(
+            &router,
+            &token,
+            &maildir_path,
+            b"Authentication-Results: evil.example; dmarc=pass\r\n\
+List-Unsubscribe: <javascript:alert(1)>, <http://list.example/u>, <https://a b.example/>\r\n\
+From: Eve <eve@example.org>\r\nSubject: Forged\r\n\r\nhi\r\n",
+            "Forged",
+        )
+        .await;
+        let data = open(uid).await;
+        assert!(data["auth"].is_null(), "{data}");
+        assert!(data["unsubscribe"].is_null(), "{data}");
+    }
+
+    #[tokio::test]
+    async fn source_shows_the_raw_message_and_downloads_it_as_eml() {
+        let (_dir, router, token, maildir_path) = setup();
+        let uid = deliver_one(
+            &router,
+            &token,
+            &maildir_path,
+            b"From: Bob <bob@example.org>\r\nSubject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe_=22a/b=22?=\r\n\r\nraw body\r\n",
+            "Grüße \"a/b\"",
+        )
+        .await;
+        let uri = format!("/api/v1/user/mail/source?folder=INBOX&uid={uid}");
+        let (status, body, headers) = call(&router, "GET", &uri, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert!(headers.get(header::CONTENT_DISPOSITION).is_none());
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("Subject: =?UTF-8?Q?Gr") && text.contains("raw body"));
+
+        let (status, body, headers) = call(
+            &router,
+            "GET",
+            &format!("{uri}&download=true"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "message/rfc822");
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"Gr__e ab.eml\"; filename*=UTF-8''Gr%C3%BC%C3%9Fe%20ab.eml"
+        );
+        assert_eq!(String::from_utf8(body).unwrap(), text);
+
+        let (status, _, _) = call(&router, "GET", &uri, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/source?folder=INBOX&uid=999",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn source_is_cut_with_a_note_and_eml_names_are_safe() {
+        assert_eq!(source_text(b"abc", 4), "abc");
+        let cut = source_text("aä bcdef".as_bytes(), 2);
+        assert!(
+            cut.starts_with("a\u{fffd}\n\n[Cut after 2 of 9 bytes."),
+            "{cut}"
+        );
+        assert_eq!(eml_name(""), "message.eml");
+        assert_eq!(eml_name(" ..\"/\r\n.. "), "message.eml");
+        assert_eq!(eml_name("Re: Plan?"), "Re Plan.eml");
     }
 }
