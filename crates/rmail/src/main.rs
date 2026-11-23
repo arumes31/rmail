@@ -1292,6 +1292,7 @@ async fn serve() -> Result<(), String> {
         if let (Some(route), Some(queue)) = (local_route, &queue) {
             let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
                 .map_err(|_| "cannot open the SMTP queue spool".to_string())?;
+            webmail.enable_scheduled(spool.clone());
             let forwarder: std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync> =
                 std::sync::Arc::new(
                     rmail::alias_forward::QueueForwarder::new(spool, queue.config().queue_policy)

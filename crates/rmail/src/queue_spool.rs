@@ -191,6 +191,10 @@ pub struct QueueJob {
     pub payload: Vec<u8>,
     /// A "delayed" DSN was already sent for this job (at most one per job).
     pub delay_warned: bool,
+    /// The mailbox that submitted a scheduled send (webmail "Send later"):
+    /// only it may list or cancel the job. Such a job has `created_at` in the
+    /// future and is never delivered before it ([`Self::held`]).
+    pub owner: Option<String>,
 }
 
 impl QueueJob {
@@ -213,15 +217,25 @@ impl QueueJob {
             recipients,
             payload,
             delay_warned: false,
+            owner: None,
         };
         job.validate(policy)?;
         Ok(job)
+    }
+
+    /// A scheduled send still waiting for its time: not delivered, whatever
+    /// `next_attempt_at` says (an admin "retry now" must not release it early).
+    pub fn held(&self, now: u64) -> bool {
+        self.created_at > now
     }
 
     pub fn validate(&self, policy: QueuePolicy) -> Result<(), QueueError> {
         policy.validate()?;
         validate_id(&self.id)?;
         validate_sender(&self.sender)?;
+        if let Some(owner) = &self.owner {
+            validate_address(owner)?;
+        }
         if self.recipients.is_empty() || self.recipients.len() > MAX_RECIPIENTS {
             return Err(QueueError::TooManyRecipients);
         }
@@ -676,6 +690,9 @@ impl QueueSpool {
 fn validate_structural(job: &QueueJob) -> Result<(), QueueError> {
     validate_id(&job.id)?;
     validate_sender(&job.sender)?;
+    if let Some(owner) = &job.owner {
+        validate_address(owner)?;
+    }
     if job.recipients.is_empty() || job.recipients.len() > MAX_RECIPIENTS {
         return Err(QueueError::TooManyRecipients);
     }
@@ -711,6 +728,10 @@ fn serialize(job: &QueueJob) -> Result<Vec<u8>, QueueError> {
     out.extend_from_slice(format!("attempts {}\n", job.attempts).as_bytes());
     out.extend_from_slice(format!("next {}\n", job.next_attempt_at).as_bytes());
     out.extend_from_slice(format!("sender {}\n", job.sender).as_bytes());
+    // Optional line, only on scheduled sends (older files stay readable).
+    if let Some(owner) = &job.owner {
+        out.extend_from_slice(format!("owner {owner}\n").as_bytes());
+    }
     for recipient in &job.recipients {
         let status = match &recipient.status {
             Some(status) => STANDARD_NO_PAD.encode(status.as_bytes()),
@@ -802,6 +823,7 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
     validate_sender(&sender)?;
     let mut recipients: Vec<RecipientState> = Vec::new();
     let mut delay_warned = false;
+    let mut owner = None;
     loop {
         let Some(line) = lines.next() else {
             return Err(QueueError::Corrupt);
@@ -816,6 +838,14 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
                 return Err(QueueError::Corrupt);
             }
             break;
+        }
+        if let Some(rest) = line.strip_prefix("owner ") {
+            if owner.is_some() || !recipients.is_empty() {
+                return Err(QueueError::Corrupt);
+            }
+            validate_address(rest)?;
+            owner = Some(rest.to_owned());
+            continue;
         }
         if line == "warned" {
             if delay_warned || recipients.is_empty() {
@@ -871,6 +901,7 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
         recipients,
         payload: payload.to_vec(),
         delay_warned,
+        owner,
     };
     if job.expires_at < job.created_at {
         return Err(QueueError::InvalidJob);
@@ -1086,6 +1117,29 @@ mod tests {
         assert_eq!(listing.jobs[0].1, original);
         assert!(!listing.truncated);
         assert_eq!(listing.skipped, 0);
+    }
+
+    #[test]
+    fn scheduled_owner_round_trips_and_holds_until_created_at() {
+        let (_root, spool) = spool();
+        let mut job = QueueJob::new(
+            "later",
+            "alias@example.org",
+            vec![RecipientState::new("bob@example.test").unwrap()],
+            b"x".to_vec(),
+            500,
+            policy(),
+        )
+        .unwrap();
+        job.owner = Some("alice@example.org".into());
+        spool.publish(&job).unwrap();
+        assert_eq!(spool.load("later").unwrap(), job);
+        assert!(job.held(499) && !job.held(500));
+        assert_eq!(job.expires_at, 600, "expiry counts from the send time");
+        let twice = b"rmail-queue 1\nid b\ncreated 0\nexpires 100\nattempts 0\nnext 0\nsender s@example.org\nowner a@example.org\nowner a@example.org\nrecipient pending - a@example.test\npayload 0\n\n";
+        assert_eq!(parse(twice), Err(QueueError::Corrupt));
+        job.owner = Some("not an address".into());
+        assert_eq!(spool.save(&job), Err(QueueError::InvalidAddress));
     }
 
     #[test]

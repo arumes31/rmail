@@ -71,6 +71,8 @@ pub struct AcceptanceContext<'a> {
     pub recipients: &'a [String],
     pub payload: &'a [u8],
     pub received_at: u64,
+    /// Submitting mailbox of a scheduled send ([`QueueJob::owner`]).
+    pub owner: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,7 +113,7 @@ pub fn publish(
     if unique.is_empty() {
         return Err(PublishError::NoRecipients);
     }
-    let job = QueueJob::new(
+    let mut job = QueueJob::new(
         context.job_id,
         context.envelope_from,
         unique,
@@ -125,6 +127,7 @@ pub fn publish(
         QueueError::TooManyRecipients => PublishError::TooManyRecipients,
         other => PublishError::Queue(other),
     })?;
+    job.owner = context.owner.map(str::to_owned);
     match spool.publish(&job) {
         Ok(_) => Ok(PublishOutcome::Published {
             id: job.id.clone(),
@@ -205,6 +208,7 @@ mod tests {
             recipients,
             payload,
             received_at: 10,
+            owner: None,
         }
     }
 
