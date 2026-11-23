@@ -137,11 +137,13 @@ impl MaildirMailbox {
                 entries.push((uid, entry));
             }
         }
+        let keywords = Keywords::read(&directory)?;
         Ok(Some(Folder {
             maildir,
             entries,
             validity: map.validity,
             next: map.next,
+            keywords,
         }))
     }
 
@@ -183,16 +185,25 @@ impl MaildirMailbox {
         entry: &MaildirEntry,
         update: &FlagUpdate,
     ) -> Result<Vec<String>, MailboxError> {
+        let mut keywords = Keywords::read(maildir.root())?;
         let mut letters: BTreeSet<char> = entry.flags.iter().copied().collect();
-        let requested: Vec<char> = update
-            .flags
-            .iter()
-            .filter_map(|flag| flags_to_letter(flag))
-            .collect();
+        let mut requested = Vec::new();
+        for flag in &update.flags {
+            let letter = match flags_to_letter(flag) {
+                Some(letter) => Some(letter),
+                // Removing a keyword the folder never had needs no new index.
+                None if update.mode == StoreMode::Remove => keywords.letter(flag),
+                None => keywords.letter_or_add(flag)?,
+            };
+            requested.extend(letter);
+        }
+        keywords.save(maildir.root())?;
         match update.mode {
             StoreMode::Replace => {
-                // Dovecot keyword letters (a-z) are not IMAP-visible: keep them.
-                letters.retain(char::is_ascii_lowercase);
+                // Letters without a `dovecot-keywords` name are not IMAP-visible: keep them.
+                letters.retain(|letter| {
+                    letter.is_ascii_lowercase() && keywords.name(*letter).is_none()
+                });
                 letters.extend(requested);
             }
             StoreMode::Add => {
@@ -208,7 +219,7 @@ impl MaildirMailbox {
         let updated = maildir
             .set_flags(entry, &flags, self.maildir_limits())
             .map_err(|_| MailboxError::Unavailable)?;
-        Ok(letters_to_flags(&updated.flags))
+        Ok(letters_to_flags(&updated.flags, &keywords))
     }
 }
 
@@ -249,12 +260,13 @@ struct Folder {
     entries: Vec<(u32, MaildirEntry)>,
     validity: u32,
     next: u32,
+    keywords: Keywords,
 }
 
-fn summary(uid: u32, entry: &MaildirEntry) -> Message {
+fn summary(uid: u32, entry: &MaildirEntry, keywords: &Keywords) -> Message {
     Message {
         uid,
-        flags: letters_to_flags(&entry.flags),
+        flags: letters_to_flags(&entry.flags, keywords),
         internal_date: internal_date(entry.modified),
         raw: Vec::new(),
         // The size as served (CRLF lines, see `crlf`): Dovecot and rmail
@@ -350,7 +362,7 @@ impl Mailbox for MaildirMailbox {
         let mut messages: Vec<Message> = folder
             .entries
             .iter()
-            .map(|(uid, entry)| summary(*uid, entry))
+            .map(|(uid, entry)| summary(*uid, entry, &folder.keywords))
             .collect();
         messages.sort_by_key(|message| message.uid);
         Ok(Some(MailboxSnapshot {
@@ -439,9 +451,11 @@ impl Mailbox for MaildirMailbox {
 
     /// One listing without building and sorting a message per file.
     fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
-        Ok(self
-            .find_entry(mailbox, uid)?
-            .map(|(_, entry)| summary(uid, &entry)))
+        let Some((maildir, entry)) = self.find_entry(mailbox, uid)? else {
+            return Ok(None);
+        };
+        let keywords = Keywords::read(maildir.root())?;
+        Ok(Some(summary(uid, &entry, &keywords)))
     }
 
     /// Mtimes of `new/`, `cur/` and `dovecot-uidlist`; any delivery, flag
@@ -604,10 +618,16 @@ impl Mailbox for MaildirMailbox {
         let delivered = target
             .deliver(message, self.maildir_limits())
             .map_err(|_| MailboxError::Limit)?;
-        let letters: Vec<char> = flags
-            .iter()
-            .filter_map(|flag| flags_to_letter(flag))
-            .collect();
+        let mut keywords = Keywords::read(target.root())?;
+        let mut letters = Vec::new();
+        for flag in flags {
+            // A full keyword table drops the keyword, not the message
+            // (migrations append whatever the old server had).
+            letters.extend(
+                flags_to_letter(flag).or_else(|| keywords.letter_or_add(flag).ok().flatten()),
+            );
+        }
+        keywords.save(target.root())?;
         let stored = if letters.is_empty() {
             delivered
         } else {
@@ -666,13 +686,32 @@ impl Mailbox for MaildirMailbox {
         let target = Maildir::open(target).map_err(|_| MailboxError::NotFound)?;
         let source = self.listing(from)?.ok_or(MailboxError::NotFound)?;
         let wanted: HashSet<u32> = uids.iter().copied().collect();
-        let mut handled = Vec::new();
-        let mut moved = Vec::new();
+        // Keyword letters index each folder's own `dovecot-keywords`: map
+        // them by name, all before any file moves so a full table fails clean.
+        let same = source.maildir.root() == target.root();
+        let mut keywords = Keywords::read(target.root())?;
+        let mut planned = Vec::new();
         for (uid, entry) in &source.entries {
-            let uid = *uid;
-            if !wanted.contains(&uid) {
+            if !wanted.contains(uid) {
                 continue;
             }
+            let mut letters = Vec::with_capacity(entry.flags.len());
+            for &letter in &entry.flags {
+                if same || !letter.is_ascii_lowercase() {
+                    letters.push(letter);
+                } else if let Some(name) = source.keywords.name(letter) {
+                    letters.extend(keywords.letter_or_add(name)?);
+                }
+                // An unnamed letter would alias another keyword in the target: drop it.
+            }
+            letters.sort_unstable();
+            letters.dedup();
+            planned.push((*uid, entry, letters));
+        }
+        keywords.save(target.root())?;
+        let mut handled = Vec::new();
+        let mut moved = Vec::new();
+        for (uid, entry, letters) in planned {
             if remove {
                 // A rename keeps the unique name, flags and mtime and is atomic.
                 let sub = match entry.location {
@@ -680,19 +719,27 @@ impl Mailbox for MaildirMailbox {
                     MaildirLocation::Cur => "cur",
                 };
                 let name = file_name(entry).ok_or(MailboxError::Unavailable)?;
-                if fs::rename(&entry.path, target.root().join(sub).join(name)).is_err() {
+                let path = target.root().join(sub).join(name);
+                if fs::rename(&entry.path, &path).is_err() {
                     crate::uidlist::forget(source.maildir.root(), &moved).map_err(uidlist_error)?;
                     return Err(MailboxError::Unavailable);
                 }
                 moved.push(name);
+                if letters != entry.flags
+                    && let Some(renamed) = target.entry_at(&path, self.maildir_limits())
+                {
+                    target
+                        .set_flags(&renamed, &letters, self.maildir_limits())
+                        .map_err(|_| MailboxError::Unavailable)?;
+                }
             } else {
                 let raw = fs::read(&entry.path).map_err(|_| MailboxError::Unavailable)?;
                 let copied = target
                     .deliver(&raw, self.maildir_limits())
                     .map_err(|_| MailboxError::Limit)?;
-                if !entry.flags.is_empty() {
+                if !letters.is_empty() {
                     target
-                        .set_flags(&copied, &entry.flags, self.maildir_limits())
+                        .set_flags(&copied, &letters, self.maildir_limits())
                         .map_err(|_| MailboxError::Unavailable)?;
                 }
             }
@@ -713,7 +760,7 @@ fn valid_mailbox_name(name: &str) -> bool {
             .all(|byte| (0x20..=0x7e).contains(&byte) && !matches!(byte, b'/' | b'\\'))
 }
 
-fn letters_to_flags(letters: &[char]) -> Vec<String> {
+fn letters_to_flags(letters: &[char], keywords: &Keywords) -> Vec<String> {
     let mut flags: Vec<String> = letters
         .iter()
         .filter_map(|letter| {
@@ -724,7 +771,8 @@ fn letters_to_flags(letters: &[char]) -> Vec<String> {
                     'F' => "\\Flagged",
                     'T' => "\\Deleted",
                     'D' => "\\Draft",
-                    _ => return None,
+                    // Keyword letters show by name; unnamed ones stay hidden.
+                    _ => return keywords.name(*letter).map(str::to_owned),
                 }
                 .to_owned(),
             )
@@ -744,6 +792,105 @@ fn flags_to_letter(flag: &str) -> Option<char> {
         "\\draft" => 'D',
         _ => return None,
     })
+}
+
+/// Longest keyword name stored; IMAP allows longer atoms, clients use short ones.
+const MAX_KEYWORD_BYTES: usize = 64;
+/// Dovecot keeps keywords as file-name letters `a`..`z`: 26 per folder.
+const MAX_KEYWORDS: usize = 26;
+const KEYWORDS_FILE: &str = "dovecot-keywords";
+
+/// A keyword (`$Pinned`, `Work`): an IMAP atom, not a system flag.
+pub(crate) fn valid_keyword(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_KEYWORD_BYTES
+        && name.bytes().all(|byte| {
+            byte.is_ascii_graphic()
+                && !matches!(byte, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
+        })
+}
+
+/// A folder's `dovecot-keywords` (lines `<index> <name>`, index 0 = letter
+/// `a`), read and written in Dovecot's format so migrated mail keeps its
+/// keywords and Dovecot could read ours.
+#[derive(Debug, Default)]
+struct Keywords {
+    /// Every line as read, unknown ones included, so a rewrite keeps them.
+    lines: Vec<(usize, String)>,
+    changed: bool,
+}
+
+impl Keywords {
+    fn read(directory: &Path) -> Result<Self, MailboxError> {
+        let text = match fs::read_to_string(directory.join(KEYWORDS_FILE)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return Err(MailboxError::Unavailable),
+        };
+        let lines = text
+            .lines()
+            .take(1024)
+            .filter_map(|line| {
+                let (index, name) = line.split_once(' ')?;
+                Some((index.parse().ok()?, name.to_owned()))
+            })
+            .collect();
+        Ok(Self {
+            lines,
+            changed: false,
+        })
+    }
+
+    fn name(&self, letter: char) -> Option<&str> {
+        let index = (letter as usize).checked_sub('a' as usize)?;
+        self.lines
+            .iter()
+            .find(|(found, name)| *found == index && index < MAX_KEYWORDS && valid_keyword(name))
+            .map(|(_, name)| name.as_str())
+    }
+
+    fn letter(&self, name: &str) -> Option<char> {
+        self.lines
+            .iter()
+            .find(|(index, found)| *index < MAX_KEYWORDS && found.eq_ignore_ascii_case(name))
+            .map(|(index, _)| (b'a' + *index as u8) as char)
+    }
+
+    /// The letter for `name`, given the lowest free index on first use;
+    /// `None` for a name that is not a keyword, `Limit` when all 26 are taken.
+    fn letter_or_add(&mut self, name: &str) -> Result<Option<char>, MailboxError> {
+        if !valid_keyword(name) {
+            return Ok(None);
+        }
+        if let Some(letter) = self.letter(name) {
+            return Ok(Some(letter));
+        }
+        let index = (0..MAX_KEYWORDS)
+            .find(|index| !self.lines.iter().any(|(used, _)| used == index))
+            .ok_or(MailboxError::Limit)?;
+        self.lines.push((index, name.to_owned()));
+        self.changed = true;
+        Ok(Some((b'a' + index as u8) as char))
+    }
+
+    /// Write the table if a keyword was added.
+    // shortcut: no lock; two sessions adding different keywords to one folder
+    // at the same instant can both take an index. Use a dotlock like
+    // `uidlist` if that ever shows up.
+    fn save(&mut self, directory: &Path) -> Result<(), MailboxError> {
+        if !self.changed {
+            return Ok(());
+        }
+        let text: String = self
+            .lines
+            .iter()
+            .map(|(index, name)| format!("{index} {name}\n"))
+            .collect();
+        crate::util::write_atomic(&directory.join(KEYWORDS_FILE), text.as_bytes(), 0o600)
+            .map_err(|_| MailboxError::Unavailable)?;
+        self.changed = false;
+        Ok(())
+    }
 }
 
 fn read_subscriptions(
@@ -1082,6 +1229,169 @@ mod tests {
             mailbox.create_mailbox("../escape"),
             Err(MailboxError::NotFound)
         );
+    }
+
+    fn store(
+        mailbox: &mut MaildirMailbox,
+        folder: &str,
+        uid: u32,
+        mode: StoreMode,
+        flags: &[&str],
+    ) -> Vec<String> {
+        let update = FlagUpdate {
+            mode,
+            flags: flags.iter().map(|f| (*f).to_owned()).collect(),
+        };
+        mailbox.store_flags(folder, uid, &update).unwrap().unwrap()
+    }
+
+    #[test]
+    fn keywords_add_remove_replace_and_keep_unnamed_letters() {
+        let (_root, mut mailbox, maildir) = mailbox();
+        let limits = MaildirLimits::default();
+        let entry = maildir
+            .deliver(b"Subject: kw\r\n\r\nkw\r\n", limits)
+            .unwrap();
+        // `z` has no name in dovecot-keywords: kept, never shown.
+        maildir.set_flags(&entry, &['S', 'z'], limits).unwrap();
+        let uid = mailbox.snapshot("INBOX").unwrap().unwrap().messages[0].uid;
+        assert_eq!(
+            mailbox.snapshot("INBOX").unwrap().unwrap().messages[0].flags,
+            vec!["\\Seen"]
+        );
+
+        let added = store(
+            &mut mailbox,
+            "INBOX",
+            uid,
+            StoreMode::Add,
+            &["$Pinned", "Work"],
+        );
+        assert_eq!(added, vec!["$Pinned", "Work", "\\Seen"]);
+        assert_eq!(
+            fs::read_to_string(maildir.root().join("dovecot-keywords")).unwrap(),
+            "0 $Pinned\n1 Work\n"
+        );
+        // Case-insensitive: the existing name is reused, not a new index.
+        let again = store(&mut mailbox, "INBOX", uid, StoreMode::Add, &["work"]);
+        assert_eq!(again, vec!["$Pinned", "Work", "\\Seen"]);
+        let removed = store(
+            &mut mailbox,
+            "INBOX",
+            uid,
+            StoreMode::Remove,
+            &["$pinned", "Nope"],
+        );
+        assert_eq!(removed, vec!["Work", "\\Seen"]);
+        let replaced = store(&mut mailbox, "INBOX", uid, StoreMode::Replace, &["Home"]);
+        assert_eq!(replaced, vec!["Home"]);
+        let file = maildir.list(limits).unwrap().entries[0].path.clone();
+        assert!(file.to_string_lossy().ends_with(":2,cz"), "{file:?}");
+        assert_eq!(
+            fs::read_to_string(maildir.root().join("dovecot-keywords")).unwrap(),
+            "0 $Pinned\n1 Work\n2 Home\n"
+        );
+        // Not keywords: ignored, no index taken.
+        store(
+            &mut mailbox,
+            "INBOX",
+            uid,
+            StoreMode::Add,
+            &["a\\b", &"x".repeat(65)],
+        );
+        assert_eq!(Keywords::read(maildir.root()).unwrap().lines.len(), 3);
+        // The message by UID reads the same names.
+        assert_eq!(
+            mailbox.message_by_uid("INBOX", uid).unwrap().unwrap().flags,
+            vec!["Home"]
+        );
+    }
+
+    #[test]
+    fn a_folder_holds_at_most_26_keywords() {
+        let (_root, mut mailbox, maildir) = mailbox();
+        maildir.deliver(b"one", MaildirLimits::default()).unwrap();
+        let uid = mailbox.snapshot("INBOX").unwrap().unwrap().messages[0].uid;
+        let names: Vec<String> = (0..26).map(|i| format!("k{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            store(&mut mailbox, "INBOX", uid, StoreMode::Add, &names).len(),
+            26
+        );
+        let update = FlagUpdate {
+            mode: StoreMode::Add,
+            flags: vec!["one-too-many".into()],
+        };
+        assert_eq!(
+            mailbox.store_flags("INBOX", uid, &update),
+            Err(MailboxError::Limit)
+        );
+        // APPEND keeps the message and drops the keyword that does not fit.
+        let appended = mailbox
+            .append(
+                "INBOX",
+                b"two",
+                &["\\Seen".into(), "k3".into(), "extra".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            mailbox
+                .message_by_uid("INBOX", appended)
+                .unwrap()
+                .unwrap()
+                .flags,
+            vec!["\\Seen", "k3"]
+        );
+    }
+
+    #[test]
+    fn copy_and_move_map_keywords_to_the_target_folder() {
+        let (root, mut mailbox, maildir) = mailbox();
+        Maildir::create(root.path().join("Maildir").join(".Work")).unwrap();
+        let limits = MaildirLimits::default();
+        let entry = maildir.deliver(b"Subject: m\r\n\r\nm\r\n", limits).unwrap();
+        maildir.set_flags(&entry, &['S', 'y'], limits).unwrap();
+        let uid = mailbox.snapshot("INBOX").unwrap().unwrap().messages[0].uid;
+        store(
+            &mut mailbox,
+            "INBOX",
+            uid,
+            StoreMode::Add,
+            &["Alpha", "Beta"],
+        );
+        // The target already uses index 0 for another keyword.
+        fs::write(
+            root.path().join("Maildir/.Work/dovecot-keywords"),
+            "0 Other\n",
+        )
+        .unwrap();
+
+        mailbox.copy("INBOX", &[uid], "Work", false).unwrap();
+        let copied = mailbox.snapshot("Work").unwrap().unwrap();
+        assert_eq!(copied.messages[0].flags, vec!["Alpha", "Beta", "\\Seen"]);
+        assert_eq!(
+            fs::read_to_string(root.path().join("Maildir/.Work/dovecot-keywords")).unwrap(),
+            "0 Other\n1 Alpha\n2 Beta\n"
+        );
+
+        mailbox.copy("INBOX", &[uid], "Work", true).unwrap();
+        let work = mailbox.snapshot("Work").unwrap().unwrap();
+        assert_eq!(work.messages.len(), 2);
+        assert!(
+            work.messages
+                .iter()
+                .all(|m| m.flags == ["Alpha", "Beta", "\\Seen"])
+        );
+        // Unnamed `y` would alias a target keyword: dropped on the way.
+        let names: Vec<String> = Maildir::open(root.path().join("Maildir/.Work"))
+            .unwrap()
+            .list(limits)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| n.ends_with(":2,Sbc")), "{names:?}");
     }
 
     #[test]

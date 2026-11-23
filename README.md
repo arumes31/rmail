@@ -545,7 +545,11 @@ dependency/            Dependency inventory and CVE audit
   badge from the MX's own Authentication-Results (with lookalike-sender
   warnings), printing, PDF and image previews, message source and `.eml`
   download, one-click List-Unsubscribe (opened by the browser, never fetched by
-  the server) and search hits highlighted in the plain-text view.
+  the server) and search hits highlighted in the plain-text view, pinned
+  messages (listed first), coloured labels, folder colours and icons, and
+  collapsible subfolders whose unread mail counts on the parent. Pins and
+  labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
+  format (at most 26 per folder), so IMAP apps and migrated Dovecot mail share them.
 - **Web admin**: admin center at `/adm/` for domains, mailboxes,
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
   passkeys for admins, and API tokens. Its settings pages show the running configuration
