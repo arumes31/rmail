@@ -40,10 +40,10 @@
           <button class="web-search__clear" type="button" aria-label="Clear search" title="Clear search" id="web-search-clear" data-action="clear-search" hidden>
             <span class="icon icon--Close" aria-hidden="true"></span>
           </button>
-          <select class="web-search__scope" id="web-search-scope" aria-label="Search in" title="Search in">
-            <option value="folder">This folder</option>
-            <option value="all">All folders</option>
-          </select>
+          <button class="web-search__scope" id="web-search-scope" type="button" data-action="search-scope" data-scope="folder" aria-haspopup="menu" aria-expanded="false">
+            <span class="mt-visually-hidden">Search in: </span><span id="web-search-scope-label">This folder</span>
+            <span class="icon icon--ChevronDownSmall" aria-hidden="true"></span>
+          </button>
         </div>
 
         <div class="web-topbar__right">
