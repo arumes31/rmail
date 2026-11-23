@@ -48,7 +48,7 @@
     // Where a Shift+click range starts, and the conversations as listed.
     anchor: null,
     rowGroups: [],
-    // A server search on screen ({q, all}), and the folder it started from.
+    // A server search on screen ({q, all, terms}), and the folder it started from.
     search: null,
     searchHome: "INBOX",
     // Quick filter of the listed mail: all, unread, flagged, attachments, contacts.
@@ -733,6 +733,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       el("web-messages").classList.remove("is-search-all");
       el("web-search").value = "";
       el("web-search-clear").hidden = true;
+      el("web-other").hidden = true;
+      el("web-other").textContent = "";
     }
     state.folder = name;
     state.offset = 0;
@@ -823,7 +825,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   function visibleMessages() {
-    const query = state.search ? "" : el("web-search").value.trim().toLowerCase();
+    const typed = el("web-search").value.trim().toLowerCase();
+    // Operators and "phrases" are for the server search (Enter), not this filter.
+    const query = state.search || /[":]/.test(typed) ? "" : typed;
     const keep = QUICK_FILTERS.find(([key]) => key === state.filter)[2];
     return state.messages.filter((m) => {
       if (!keep(m)) return false;
@@ -882,7 +886,17 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       line1.appendChild(node("span", "web-row__sender", senderName(message.from)));
       const side = node("span", "web-row__side");
       const flags = node("span", "web-row__flags");
-      if (group.some((m) => m.attachments)) flags.appendChild(Object.assign(icon("Attach"), { className: "icon icon--Attach is-attachment" }));
+      const inAttachment = group.some((m) => m.in_attachment);
+      if (inAttachment || group.some((m) => m.attachments)) {
+        const clip = Object.assign(icon("Attach"), { className: `icon icon--Attach is-attachment${inAttachment ? " is-match" : ""}` });
+        if (inAttachment) {
+          clip.setAttribute("aria-hidden", "false");
+          clip.setAttribute("role", "img");
+          clip.setAttribute("aria-label", t("Match in attachment"));
+          clip.title = t("Match in attachment");
+        }
+        flags.appendChild(clip);
+      }
       if (group.some((m) => m.flagged)) flags.appendChild(icon("FlagSolid"));
       if (group.some((m) => hasKeyword(m, PINNED))) {
         const pin = Object.assign(icon("Pinned"), { className: "icon icon--Pinned is-pinned" });
@@ -1396,7 +1410,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         content.classList.remove("has-frame");
         const text = node("div", "web-reading__text", data.text || "(This message has no text.)");
         // The formatted view is a sandboxed frame out of reach: only plain text is highlighted.
-        if (state.search && data.text) highlight(text, state.search.q);
+        if (state.search && data.text) highlight(text, state.search.terms);
         content.appendChild(text);
       }
       if (data.text && data.html_view) {
@@ -1539,15 +1553,20 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     else toast(t("This message has no usable unsubscribe link."), "error");
   }
 
-  // Mark each occurrence of the search text (as the server matched it: one
-  // case-insensitive phrase) by splitting text nodes; no HTML is parsed.
-  function highlight(root, query) {
-    const needle = (query || "").trim().toLowerCase();
+  // Mark each occurrence of the search terms (the server's plain words and
+  // phrases, matched case-insensitively) by splitting text nodes; no HTML is parsed.
+  function highlight(root, terms) {
+    for (const term of terms || []) highlightOne(root, term);
+  }
+
+  function highlightOne(root, term) {
+    const needle = (term || "").trim().toLowerCase();
     if (!needle) return;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const texts = [];
     for (let item = walker.nextNode(); item; item = walker.nextNode()) texts.push(item);
     for (const item of texts) {
+      if (item.parentNode.nodeName === "MARK") continue; // marked by an earlier term
       const value = item.nodeValue;
       const lower = value.toLowerCase();
       // Lower-casing that changes the length would misplace the marks.
@@ -1898,6 +1917,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       scopeMenu(target);
       return;
     }
+    if (action === "search-advanced") {
+      advancedSearch(target);
+      return;
+    }
     if (action === "quick-filter") {
       quickFilterMenu(target);
       return;
@@ -1983,7 +2006,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     try {
       const where = all ? "all=true" : `folder=${encodeURIComponent(state.folder)}`;
       const data = await api(`/mail/search?${where}&q=${encodeURIComponent(q)}`);
-      state.search = { q, all };
+      state.search = { q, all, terms: data.terms || [] };
       state.messages = data.messages;
       state.total = data.total;
       state.offset = 0;
@@ -1996,9 +2019,138 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       renderList();
       const stopped = data.truncated ? t(" (search stopped early: too much mail)") : "";
       el("web-folder-count").textContent = t(all ? "{count} found in all folders" : "{count} found", { count: data.total }) + stopped;
+      otherResults(state.search.terms);
     } catch (error) {
       toast(error.message, "error");
     }
+  }
+
+  // The advanced search panel: builds the operator query, puts it in the box and runs it.
+  function advancedSearch(anchor) {
+    const open = el("web-more-menu");
+    closeMenus();
+    if (open && open.dataset.owner === "advanced") return; // second click closes it
+    const form = node("form", "mt-flyout mt-flyout--context web-advsearch");
+    form.id = "web-more-menu";
+    form.dataset.owner = "advanced";
+    form.setAttribute("role", "dialog");
+    form.setAttribute("aria-label", t("Advanced search"));
+    const field = (label, type) => {
+      const input = node("input", type === "checkbox" ? "" : "mt-input");
+      input.type = type;
+      const row = node("label", type === "checkbox" ? "web-advsearch__check" : "web-advsearch__row");
+      if (type === "checkbox") row.append(input, node("span", "", label));
+      else row.append(node("span", "", label), input);
+      form.appendChild(row);
+      return input;
+    };
+    const from = field(t("From"), "text");
+    const to = field(t("To"), "text");
+    const subject = field(t("Subject"), "text");
+    const words = field(t("Has words"), "text");
+    const after = field(t("Date from"), "date");
+    const before = field(t("Date to"), "date");
+    const attachment = field(t("Has attachment"), "checkbox");
+    const unread = field(t("Unread only"), "checkbox");
+    const flagged = field(t("Flagged only"), "checkbox");
+    const scope = node("select", "mt-input");
+    for (const [value, label] of SEARCH_SCOPES) scope.appendChild(Object.assign(node("option", "", label), { value }));
+    scope.value = el("web-search-scope").dataset.scope;
+    const scopeRow = node("label", "web-advsearch__row");
+    scopeRow.append(node("span", "", t("Search in:")), scope);
+    form.appendChild(scopeRow);
+    form.appendChild(node("p", "web-advsearch__hint", t("Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.")));
+    const go = node("button", "mt-btn mt-btn--primary", t("Search"));
+    go.type = "submit";
+    form.appendChild(go);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const quote = (value) => (/\s/.test(value) ? `"${value.replace(/"/g, "")}"` : value.replace(/"/g, ""));
+      const parts = [];
+      for (const [key, input] of [["from", from], ["to", to], ["subject", subject]]) {
+        if (input.value.trim()) parts.push(`${key}:${quote(input.value.trim())}`);
+      }
+      if (words.value.trim()) parts.push(words.value.trim());
+      if (after.value) parts.push(`after:${after.value}`);
+      // "Date to" includes that day; before: does not.
+      if (before.value) parts.push(`before:${new Date(Date.parse(`${before.value}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)}`);
+      if (attachment.checked) parts.push("has:attachment");
+      if (unread.checked) parts.push("is:unread");
+      if (flagged.checked) parts.push("is:flagged");
+      if (!parts.length) return;
+      closeMenus();
+      const box = el("web-search-scope");
+      box.dataset.scope = scope.value;
+      el("web-search-scope-label").textContent = SEARCH_SCOPES.find(([value]) => value === scope.value)[1];
+      el("web-search").value = parts.join(" ");
+      el("web-search-clear").hidden = false;
+      runSearch();
+    });
+    anchor.setAttribute("aria-expanded", "true");
+    const observer = new MutationObserver(() => {
+      if (!form.isConnected) {
+        anchor.setAttribute("aria-expanded", "false");
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true });
+    placeMenu(form, anchor.closest(".web-search"), null, 340);
+    from.focus();
+  }
+
+  // Contacts, events and tasks with every plain search word, a few of each
+  // above the mail results; each opens its app.
+  const OTHER_RESULTS = 5;
+  let otherLoad = 0;
+  async function otherResults(terms) {
+    const box = el("web-other");
+    const load = ++otherLoad;
+    box.hidden = true;
+    box.textContent = "";
+    if (!terms.length) return;
+    const day = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+    const [contacts, events, tasks] = await Promise.all([
+      contactsCache.length ? contactsCache : loadContacts().catch(() => []),
+      api(`/calendar/events?from=${day(-90)}&to=${day(365)}`).then((data) => data.events || []).catch(() => []),
+      api("/tasks").then((data) => data.tasks || []).catch(() => []),
+    ]);
+    if (load !== otherLoad || !state.search) return;
+    const matches = (...texts) => {
+      const text = texts.filter(Boolean).join(" ").toLowerCase();
+      return terms.every((term) => text.includes(term));
+    };
+    const when = (e) => (e.all_day ? new Date(`${e.start.slice(0, 10)}T00:00:00`) : new Date(e.start));
+    const seen = new Set();
+    const groups = [
+      [t("Contacts"), "Contact", contacts.filter((c) => matches(ctName(c), c.email, ...(c.emails || []).map((e) => e.value))),
+        (c) => [ctName(c), c.email || ""],
+        (c) => { ctState.selected = c.uid; openPeople(); }],
+      // A repeating event is listed once, at its first occurrence in the range.
+      [t("Events"), "Calendar", events.filter((e) => matches(e.summary, e.location)).sort((a, b) => when(a) - when(b)).filter((e) => !seen.has(e.uid) && seen.add(e.uid)),
+        (e) => [e.summary || t("(no title)"), [when(e).toLocaleDateString(), e.location].filter(Boolean).join(" · ")],
+        async (e) => {
+          await openCalendar();
+          calState.date = calDay(when(e));
+          calState.mini = calState.date;
+          calLoad();
+        }],
+      [t("Tasks"), "CheckList", tasks.filter((task) => matches(task.summary)),
+        (task) => [task.summary, task.due || ""],
+        (task) => { tdState.list = task.completed ? "completed" : "all"; tdState.q = ""; tdState.selected = task.uid; openTasks(); }],
+    ];
+    for (const [title, iconName, items, describe, openItem] of groups) {
+      if (!items.length) continue;
+      box.appendChild(node("h2", "web-other__title", title));
+      for (const item of items.slice(0, OTHER_RESULTS)) {
+        const [name, detail] = describe(item);
+        const row = node("button", "web-other__item");
+        row.type = "button";
+        row.append(icon(iconName), node("span", "web-other__name", name), node("span", "web-other__detail", detail));
+        row.addEventListener("click", () => openItem(item));
+        box.appendChild(row);
+      }
+    }
+    box.hidden = !box.childNodes.length;
   }
 
   // Leave a server search: back to the folder it started from.

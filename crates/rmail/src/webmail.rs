@@ -16,6 +16,9 @@
 //! GET  /api/v1/user/mail/source?folder=INBOX&uid=7&download=true   the whole .eml
 //! GET  /api/v1/user/mail/search?folder=INBOX&q=invoice              headers + small bodies
 //! GET  /api/v1/user/mail/search?all=true&q=invoice   every folder; each hit has "folder"
+//!                                 q: words, "phrases", from: to: subject: body:
+//!                                 has:attachment is:unread is:flagged before:/after:YYYY-MM-DD;
+//!                                 -> "terms" (words to highlight), "in_attachment" on hits
 //! GET  /api/v1/user/mail/attachment?folder=INBOX&uid=7&index=1     download
 //! GET  /api/v1/user/mail/attachments.zip?folder=INBOX&uid=7        all of them as one ZIP
 //! POST /api/v1/user/mail/flags   {"folder","uids":[..],"add":[..],"remove":[..]}
@@ -101,6 +104,9 @@ pub struct WebmailState {
     authserv: Option<String>,
     /// The outbound queue, for the user's scheduled sends (list and cancel).
     queue: std::sync::OnceLock<crate::queue_spool::QueueSpool>,
+    /// Each search may read up to SEARCH_TOTAL_BYTES: how many run at once,
+    /// server-wide and per account.
+    searches: BodySlots,
 }
 
 impl WebmailState {
@@ -119,6 +125,7 @@ impl WebmailState {
             dav_root: None,
             authserv: None,
             queue: std::sync::OnceLock::new(),
+            searches: BodySlots::new(4, 1),
         }
     }
 
@@ -762,6 +769,108 @@ const SEARCH_RESULTS: usize = 200;
 /// with `truncated: true`.
 const SEARCH_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Longest query and most terms (words, phrases, operators) one search takes.
+const SEARCH_QUERY_BYTES: usize = 500;
+const SEARCH_TERMS: usize = 20;
+
+/// A parsed search query: every term must match (AND). Values are lowercase.
+#[derive(Debug, Default, PartialEq)]
+struct SearchTerms {
+    from: Vec<String>,
+    /// To or Cc.
+    to: Vec<String>,
+    subject: Vec<String>,
+    /// Message text or text attachments.
+    body: Vec<String>,
+    /// Plain words and "phrases": headers, text or text attachments.
+    words: Vec<String>,
+    attachment: bool,
+    unread: bool,
+    flagged: bool,
+    /// Arrival (internal date) on or after this day, Unix seconds UTC.
+    after: Option<i64>,
+    /// Arrival strictly before this day, Unix seconds UTC.
+    before: Option<i64>,
+}
+
+/// `from:a to:b subject:"two words" body:x has:attachment is:unread
+/// is:flagged before:2026-01-31 after:2026-01-01 plain "a phrase"`;
+/// unknown `x:` tokens are plain words.
+fn parse_search(q: &str) -> Result<SearchTerms, &'static str> {
+    if q.len() > SEARCH_QUERY_BYTES {
+        return Err("the search is too long");
+    }
+    let mut terms = SearchTerms::default();
+    let mut rest = q.trim();
+    let mut count = 0;
+    while !rest.is_empty() {
+        // One token: up to whitespace outside double quotes.
+        let mut quoted = false;
+        let end = rest
+            .char_indices()
+            .find(|&(_, c)| {
+                if c == '"' {
+                    quoted = !quoted;
+                }
+                c.is_whitespace() && !quoted
+            })
+            .map_or(rest.len(), |(i, _)| i);
+        let token = &rest[..end];
+        rest = rest[end..].trim_start();
+        count += 1;
+        if count > SEARCH_TERMS {
+            return Err("too many search terms");
+        }
+        let unquote = |value: &str| value.replace('"', "").trim().to_lowercase();
+        let (key, value) = match token.split_once(':') {
+            Some((key, value)) if !key.contains('"') => (key.to_ascii_lowercase(), unquote(value)),
+            _ => (String::new(), String::new()),
+        };
+        match (key.as_str(), value.as_str()) {
+            ("from", v) if !v.is_empty() => terms.from.push(v.to_owned()),
+            ("to", v) if !v.is_empty() => terms.to.push(v.to_owned()),
+            ("subject", v) if !v.is_empty() => terms.subject.push(v.to_owned()),
+            ("body", v) if !v.is_empty() => terms.body.push(v.to_owned()),
+            ("has", "attachment") => terms.attachment = true,
+            ("is", "unread") => terms.unread = true,
+            ("is", "flagged") => terms.flagged = true,
+            ("before" | "after", v) => {
+                let day = search_day(v).ok_or("write dates as YYYY-MM-DD")?;
+                if key == "before" {
+                    terms.before = Some(day);
+                } else {
+                    terms.after = Some(day);
+                }
+            }
+            _ => {
+                let word = unquote(token);
+                if !word.is_empty() {
+                    terms.words.push(word);
+                }
+            }
+        }
+    }
+    if terms == SearchTerms::default() {
+        return Err("enter what to search for");
+    }
+    Ok(terms)
+}
+
+/// `YYYY-MM-DD` as Unix seconds at 00:00 UTC.
+fn search_day(value: &str) -> Option<i64> {
+    let mut parts = value.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    (value.len() == 10 && (1..=12).contains(&m) && (1..=31).contains(&d))
+        .then(|| crate::util::days_from_civil(y, m, d) * 86_400)
+}
+
+/// IMAP internal date (arrival) as Unix seconds; 0 if unreadable.
+fn arrival_secs(internal_date: &str) -> i64 {
+    crate::imap::parse_internal_date(internal_date)
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 async fn search(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
@@ -771,34 +880,31 @@ async fn search(
         Ok(mailbox) => mailbox,
         Err(response) => return response,
     };
-    let needle = query.q.trim().to_lowercase();
-    if needle.is_empty() || needle.len() > 200 {
-        return reply(StatusCode::BAD_REQUEST, "enter what to search for");
-    }
-    let folder = query.folder.unwrap_or_else(|| "INBOX".into());
-    // Each search may read up to SEARCH_TOTAL_BYTES: bound how many run at
-    // once, server-wide and per account.
-    static SEARCHES: BodySlots = BodySlots::new(4, 1);
-    let user = state.users.signed_in(&headers).unwrap_or_default();
-    let Some(slot) = SEARCHES.try_acquire(&user) else {
-        return reply(
-            StatusCode::TOO_MANY_REQUESTS,
-            "a search is already running; try again in a moment",
-        );
+    let terms = match parse_search(&query.q) {
+        Ok(terms) => terms,
+        Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
+    let folder = query.folder.unwrap_or_else(|| "INBOX".into());
+    let user = state.users.signed_in(&headers).unwrap_or_default();
     let all = query.all;
     blocking(move || {
-        let _slot = slot;
+        let Some(_slot) = state.searches.try_acquire(&user) else {
+            return Err(reply(
+                StatusCode::TOO_MANY_REQUESTS,
+                "a search is already running; try again in a moment",
+            ));
+        };
         let (found, truncated) = if all {
-            search_all(&mailbox, &needle, SEARCH_TOTAL_BYTES)?
+            search_all(&mailbox, &terms, SEARCH_TOTAL_BYTES)?
         } else {
-            search_folder(&mailbox, &folder, &needle, SEARCH_TOTAL_BYTES)?
+            search_folder(&mailbox, &folder, &terms, SEARCH_TOTAL_BYTES)?
         };
         Ok(Json(json!({
             "folder": if all { Value::Null } else { Value::from(folder) },
             "total": found.len(),
             "messages": found,
             "truncated": truncated,
+            "terms": terms.words.iter().chain(&terms.body).collect::<Vec<_>>(),
         }))
         .into_response())
     })
@@ -809,13 +915,13 @@ async fn search(
 /// one byte budget for all of them.
 fn search_all(
     mailbox: &UserMailbox,
-    needle: &str,
+    terms: &SearchTerms,
     mut budget: u64,
 ) -> Result<(Vec<Value>, bool), Response> {
     let mut found = Vec::new();
     let mut truncated = false;
     for entry in mailbox.entries().map_err(mailbox_error)? {
-        let (hits, cut) = search_budgeted(mailbox, &entry.name, needle, &mut budget)?;
+        let (hits, cut) = search_budgeted(mailbox, &entry.name, terms, &mut budget)?;
         found.extend(hits.into_iter().map(|mut hit| {
             hit["folder"] = Value::from(entry.name.clone());
             hit
@@ -825,71 +931,153 @@ fn search_all(
             break;
         }
     }
-    found.sort_by_key(|hit| std::cmp::Reverse(hit["internal_date"].as_i64().unwrap_or(0)));
+    found.sort_by_key(|hit| {
+        std::cmp::Reverse(arrival_secs(hit["internal_date"].as_str().unwrap_or("")))
+    });
     found.truncate(SEARCH_RESULTS);
     Ok((found, truncated))
 }
 
-/// Newest-first hits for `needle`, and whether `budget` (message bytes
+/// Newest-first hits for `terms`, and whether `budget` (message bytes
 /// read) ran out before the folder was fully searched.
 fn search_folder(
     mailbox: &UserMailbox,
     folder: &str,
-    needle: &str,
+    terms: &SearchTerms,
     mut budget: u64,
 ) -> Result<(Vec<Value>, bool), Response> {
-    search_budgeted(mailbox, folder, needle, &mut budget)
+    search_budgeted(mailbox, folder, terms, &mut budget)
 }
 
-/// [`search_folder`] drawing on a budget shared with other folders.
+/// [`search_folder`] drawing on a budget shared with other folders. Flags
+/// and dates are checked first, then headers; a body is read only for words
+/// the headers lack and for `body:` terms.
 fn search_budgeted(
     mailbox: &UserMailbox,
     folder: &str,
-    needle: &str,
+    terms: &SearchTerms,
     budget: &mut u64,
 ) -> Result<(Vec<Value>, bool), Response> {
     let snapshot = mailbox
         .snapshot(folder)
         .map_err(mailbox_error)?
         .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
+    let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| text.contains(w.as_str()));
     let mut found = Vec::new();
     for message in snapshot.messages.iter().rev() {
+        if (terms.unread && has(&message.flags, "\\Seen"))
+            || (terms.flagged && !has(&message.flags, "\\Flagged"))
+        {
+            continue;
+        }
+        if terms.after.is_some() || terms.before.is_some() {
+            let at = arrival_secs(&message.internal_date);
+            if terms.after.is_some_and(|day| at < day) || terms.before.is_some_and(|day| at >= day)
+            {
+                continue;
+            }
+        }
         let head = head_of(message);
         let Some(left) = budget.checked_sub(head.len() as u64) else {
             return Ok((found, true));
         };
         *budget = left;
-        let head = String::from_utf8_lossy(&head).to_lowercase();
-        let fields = crate::mime::header_fields(head.as_bytes());
-        let decoded: String = ["from", "to", "cc", "subject"]
+        let fields = crate::mime::header_fields(&head);
+        let field = |name: &str| {
+            crate::mime::header(&fields, name)
+                .map(crate::mime::decode_words)
+                .unwrap_or_default()
+                .to_lowercase()
+        };
+        let (from, subject) = (field("from"), field("subject"));
+        let to = format!("{} {}", field("to"), field("cc"));
+        if !all_in(&terms.from, &from)
+            || !all_in(&terms.to, &to)
+            || !all_in(&terms.subject, &subject)
+            || (terms.attachment && !field("content-type").starts_with("multipart/mixed"))
+        {
+            continue;
+        }
+        let headers = format!("{from} {to} {subject}");
+        let open: Vec<String> = terms
+            .words
             .iter()
-            .filter_map(|name| crate::mime::header(&fields, name))
-            .map(crate::mime::decode_words)
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        let mut hit = decoded.contains(needle);
-        if !hit && message.size <= SEARCH_BODY_BYTES {
+            .filter(|w| !headers.contains(w.as_str()))
+            .chain(&terms.body)
+            .cloned()
+            .collect();
+        let mut in_attachment = false;
+        if !open.is_empty() {
+            if message.size > SEARCH_BODY_BYTES {
+                continue;
+            }
             let Some(left) = budget.checked_sub(message.size) else {
                 return Ok((found, true));
             };
             *budget = left;
             let mut full = message.clone();
-            if mailbox.load_body(folder, &mut full).is_ok() {
-                hit = crate::mime::parts(&full.raw)
+            if mailbox.load_body(folder, &mut full).is_err() {
+                continue;
+            }
+            let (text, attached) = searchable_text(&full.raw);
+            if !all_in(&open, &text) {
+                if !open
                     .iter()
-                    .filter(|p| !p.attachment && p.media_type.starts_with("text/"))
-                    .any(|p| p.text().to_lowercase().contains(needle));
+                    .all(|w| text.contains(w.as_str()) || attached.contains(w.as_str()))
+                {
+                    continue;
+                }
+                in_attachment = true;
             }
         }
-        if hit {
-            found.push(summary(message));
-            if found.len() >= SEARCH_RESULTS {
-                break;
-            }
+        let mut hit = summary(message);
+        if in_attachment {
+            hit["in_attachment"] = Value::Bool(true);
+        }
+        found.push(hit);
+        if found.len() >= SEARCH_RESULTS {
+            break;
         }
     }
     Ok((found, false))
+}
+
+/// Lowercase text of a message's text parts, and of its text attachments
+/// (HTML as visible text; a forwarded message's headers and text).
+/// shortcut: PDFs and office files are not read (no parser in the tree).
+fn searchable_text(raw: &[u8]) -> (String, String) {
+    fn attachment_text(part: &crate::mime::Part) -> String {
+        if part.media_type == "text/html" {
+            crate::sieve_exec::html_text(&part.text())
+        } else {
+            part.text()
+        }
+    }
+    let (mut text, mut attached) = (String::new(), String::new());
+    for part in crate::mime::parts(raw) {
+        if !part.attachment && part.media_type.starts_with("text/") {
+            text.push_str(&part.text());
+            text.push(' ');
+        } else if part.media_type == "message/rfc822" {
+            let fields = crate::mime::header_fields(crate::mime::split(&part.body).0);
+            for name in ["from", "to", "cc", "subject"] {
+                if let Some(value) = crate::mime::header(&fields, name) {
+                    attached.push_str(&crate::mime::decode_words(value));
+                    attached.push(' ');
+                }
+            }
+            for inner in crate::mime::parts(&part.body) {
+                if !inner.attachment && inner.media_type.starts_with("text/") {
+                    attached.push_str(&attachment_text(&inner));
+                    attached.push(' ');
+                }
+            }
+        } else if part.media_type.starts_with("text/") {
+            attached.push_str(&attachment_text(&part));
+            attached.push(' ');
+        }
+    }
+    (text.to_lowercase(), attached.to_lowercase())
 }
 
 #[derive(Deserialize)]
@@ -4255,9 +4443,10 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
                 domain: Some("example.test".into()),
             })
             .unwrap();
-        let (found, truncated) = search_folder(&mailbox, "INBOX", "hello", u64::MAX).unwrap();
+        let hello = parse_search("hello").unwrap();
+        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, u64::MAX).unwrap();
         assert_eq!((found.len(), truncated), (1, false));
-        let (found, truncated) = search_folder(&mailbox, "INBOX", "hello", 10).unwrap();
+        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, 10).unwrap();
         assert_eq!((found.len(), truncated), (0, true));
     }
 
@@ -5133,6 +5322,137 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         folders.sort_unstable();
         assert_eq!(folders, ["INBOX", "Junk"]);
         assert_eq!(all["truncated"], false);
+    }
+
+    #[test]
+    fn search_queries_parse_into_operators_and_words() {
+        let terms =
+            parse_search(r#"From:Bob subject:"Weekly Report" body:x Plain "a phrase" re: x:y"#)
+                .unwrap();
+        assert_eq!(terms.from, ["bob"]);
+        assert_eq!(terms.subject, ["weekly report"]);
+        assert_eq!(terms.body, ["x"]);
+        assert_eq!(terms.words, ["plain", "a phrase", "re:", "x:y"]);
+        let flags = parse_search("has:attachment is:unread is:flagged after:2026-01-02").unwrap();
+        assert!(flags.attachment && flags.unread && flags.flagged);
+        assert_eq!(flags.after, Some(1_767_312_000));
+        assert_eq!(parse_search("has:pdf").unwrap().words, ["has:pdf"]);
+        for bad in ["", "  ", "before:2026-13-01", "after:yesterday", "before:"] {
+            assert!(parse_search(bad).is_err(), "{bad}");
+        }
+        assert!(parse_search(&"a ".repeat(SEARCH_TERMS + 1)).is_err());
+        assert!(parse_search(&"a".repeat(SEARCH_QUERY_BYTES + 1)).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_operators_phrases_dates_and_text_attachments() {
+        let (_dir, router, token, maildir_path) = setup();
+        deliver_one(
+            &router,
+            &token,
+            &maildir_path,
+            b"From: Carol <carol@example.org>\r\nTo: Dave <dave@example.org>\r\n\
+Cc: Erin <erin@example.org>\r\nSubject: Weekly report for March\r\n\r\nThe numbers are fine.\r\n",
+            "Weekly report for March",
+        )
+        .await;
+        let files = deliver_one(
+            &router,
+            &token,
+            &maildir_path,
+            b"From: Fay <fay@example.org>\r\nSubject: Files\r\n\
+Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\nContent-Type: text/plain\r\n\r\nSee the files.\r\n\
+--m\r\nContent-Type: text/csv; name=\"a.csv\"\r\n\
+Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\nname,animal\r\nx,zebracorn\r\n\
+--m\r\nContent-Type: text/html; name=\"p.html\"\r\n\
+Content-Disposition: attachment; filename=\"p.html\"\r\n\r\n<p><b class=\"kiwi\">mango</b></p>\r\n\
+--m\r\nContent-Type: message/rfc822\r\n\r\n\
+From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--\r\n",
+            "Files",
+        )
+        .await;
+        let token = Some(token.as_str());
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/flags",
+            token,
+            Some(&format!(
+                r#"{{"folder":"INBOX","uids":[{files}],"add":["\\Flagged","\\Seen"]}}"#
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let search = |q: &str| {
+            let router = router.clone();
+            let uri = format!(
+                "/api/v1/user/mail/search?folder=INBOX&q={}",
+                q.replace('%', "%25")
+                    .replace(' ', "%20")
+                    .replace('"', "%22")
+                    .replace('#', "%23")
+                    .replace('ü', "%C3%BC")
+            );
+            async move {
+                let (status, body, _) = call(&router, "GET", &uri, token, None).await;
+                assert_eq!(status, StatusCode::OK, "{uri}");
+                let found = json_of(&body);
+                let subjects: Vec<String> = found["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["subject"].as_str().unwrap().to_owned())
+                    .collect();
+                (subjects, found)
+            }
+        };
+        for (q, want) in [
+            ("from:bob", &["First"][..]),
+            ("from:jürgen", &["Invoice"]),
+            ("to:erin", &["Weekly report for March"]),
+            ("to:dave", &["Weekly report for March"]),
+            ("to:carol", &[]),
+            ("subject:invoice", &["Invoice"]),
+            (r#"subject:"weekly report""#, &["Weekly report for March"]),
+            (r#"subject:"report weekly""#, &[]),
+            (r#""weekly report""#, &["Weekly report for March"]),
+            ("march weekly", &["Weekly report for March"]),
+            ("march zebracorn", &[]),
+            ("body:numbers", &["Weekly report for March"]),
+            ("body:weekly", &[]),
+            // The PDF attachment decodes to "hello": only text parts count.
+            ("body:hello", &["First"]),
+            ("has:attachment", &["Files", "Invoice"]),
+            ("is:flagged", &["Files"]),
+            ("is:unread has:attachment", &["Invoice"]),
+            ("before:2000-01-01", &[]),
+            ("after:2000-01-01 is:flagged", &["Files"]),
+            ("before:2999-01-01 from:bob", &["First"]),
+            ("after:2999-01-01 from:bob", &[]),
+            ("label:x", &[]),
+            ("kiwi", &[]),
+        ] {
+            assert_eq!(search(q).await.0, want, "{q}");
+        }
+        for q in ["zebracorn", "mango", "pineapple", "quarterly memo"] {
+            let (subjects, found) = search(q).await;
+            assert_eq!(subjects, ["Files"], "{q}");
+            assert_eq!(found["messages"][0]["in_attachment"], true, "{q}");
+        }
+        let (_, found) = search("files").await;
+        assert!(found["messages"][0].get("in_attachment").is_none());
+        let (_, found) = search(r#"from:bob "Hello Alice" body:ALICE"#).await;
+        assert_eq!(found["terms"], json!(["hello alice", "alice"]));
+        let long = format!("/api/v1/user/mail/search?q={}", "a".repeat(600));
+        for uri in [
+            "/api/v1/user/mail/search?q=",
+            "/api/v1/user/mail/search?q=before:2026-02-30x",
+            long.as_str(),
+        ] {
+            let (status, _, _) = call(&router, "GET", uri, token, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
