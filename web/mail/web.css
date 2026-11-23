@@ -202,23 +202,46 @@ body.web.is-dark {
   background: var(--mt-bg);
 }
 
-/* Where Enter searches: this folder (default) or all folders. */
+/* Where Enter searches: this folder (default) or all folders; opens a flyout. */
 .web-search__scope {
+  display: inline-flex;
   flex: 0 0 auto;
-  height: 26px;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
   margin-left: 6px;
-  padding: 0 4px;
+  padding: 0 6px 0 10px;
   border: 0;
   border-left: 1px solid var(--mt-border);
   background: transparent;
   color: var(--mt-text-secondary);
   font: inherit;
   font-size: 12px;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+.web-search__scope:hover,
+.web-search__scope[aria-expanded="true"] {
+  background: var(--mt-hover);
+  color: var(--mt-text);
 }
 
 .web-search__scope:focus-visible {
   outline: 1px solid var(--mt-accent);
+  outline-offset: -1px;
+}
+
+.web-search .web-search__scope .icon {
+  font-size: 10px;
+}
+
+.web-scope-menu {
+  min-width: 160px;
+}
+
+.web-scope-menu .mt-flyout__item[aria-checked="true"] {
+  color: var(--mt-text);
 }
 
 /* The folder of a result when searching all folders. */

@@ -1262,6 +1262,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       folderMenu(target);
       return;
     }
+    if (action === "search-scope") {
+      scopeMenu(target);
+      return;
+    }
     if (action === "me") {
       accountMenu(target);
       return;
@@ -1295,15 +1299,48 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   el("web-search").addEventListener("keydown", (event) => {
     if (event.key === "Enter" && el("web-search").value.trim()) runSearch();
   });
-  el("web-search-scope").addEventListener("change", () => {
-    if (el("web-search").value.trim()) runSearch();
-    el("web-search").focus();
-  });
+  // Where Enter searches, picked from a menu like the others on the page.
+  const SEARCH_SCOPES = [["folder", "This folder"], ["all", "All folders"]];
+  function scopeMenu(anchor) {
+    const open = el("web-more-menu");
+    closeMenus();
+    if (open && open.dataset.owner === "scope") return; // second click closes it
+    const menu = node("div", "mt-flyout mt-flyout--context web-scope-menu");
+    menu.id = "web-more-menu";
+    menu.dataset.owner = "scope";
+    menu.setAttribute("role", "menu");
+    for (const [scope, label] of SEARCH_SCOPES) {
+      const current = anchor.dataset.scope === scope;
+      const item = node("button", "mt-flyout__item", label);
+      item.type = "button";
+      item.setAttribute("role", "menuitemradio");
+      item.setAttribute("aria-checked", String(current));
+      item.prepend(current ? icon("CheckMark") : node("span", "icon"));
+      item.addEventListener("click", () => {
+        closeMenus();
+        anchor.dataset.scope = scope;
+        el("web-search-scope-label").textContent = label;
+        if (el("web-search").value.trim()) runSearch();
+        el("web-search").focus();
+      });
+      menu.appendChild(item);
+    }
+    anchor.setAttribute("aria-expanded", "true");
+    const observer = new MutationObserver(() => {
+      if (!menu.isConnected) {
+        anchor.setAttribute("aria-expanded", "false");
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true });
+    placeMenu(menu, anchor, null, 160);
+    menu.querySelector('[aria-checked="true"]').focus();
+  }
 
   async function runSearch() {
     const q = el("web-search").value.trim();
     if (!q) return;
-    const all = el("web-search-scope").value === "all";
+    const all = el("web-search-scope").dataset.scope === "all";
     if (!state.search) state.searchHome = state.folder;
     // Back to the folder the search started in (an all-folder result may have moved it).
     if (!all) state.folder = state.searchHome;
