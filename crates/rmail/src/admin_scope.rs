@@ -100,6 +100,8 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
         ["quarantine", id] => one(id) && (get || delete),
         ["quarantine", id, "release"] => one(id) && post,
         ["trace"] => get,
+        // The handler checks the domain against the scope.
+        ["dns-health"] => get,
         // Own two-factor sign-in and passkeys only (the handlers use the
         // session's account).
         ["session", "totp"] => get || post || delete,
@@ -140,6 +142,7 @@ mod tests {
             (Method::GET, "/api/v1/admin/quarantine/abc"),
             (Method::POST, "/api/v1/admin/quarantine/abc/release"),
             (Method::GET, "/api/v1/admin/trace"),
+            (Method::GET, "/api/v1/admin/dns-health"),
         ] {
             assert!(route_allowed(&method, path), "{method} {path}");
         }
@@ -176,6 +179,10 @@ mod tests {
             (Method::POST, "/api/v1/admin/admins"),
             (Method::GET, "/api/v1/admin/tokens"),
             (Method::GET, "/api/v1/admin/dkim"),
+            (Method::GET, "/api/v1/admin/dns-lookup"),
+            (Method::GET, "/api/v1/admin/dnsbl"),
+            (Method::POST, "/api/v1/admin/dnsbl/check"),
+            (Method::GET, "/api/v1/admin/certificate"),
             (Method::GET, "/api/v1/admin/queue"),
             (Method::GET, "/api/v1/admin/trace/top"),
             (Method::GET, "/api/v1/admin/trace/live"),

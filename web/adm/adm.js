@@ -242,7 +242,7 @@
     "protection/llmantispam": { title: "LLM antispam", description: "The optional local classifier and LLM second opinion (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). It can only make handling stricter.", load: (main) => loadScanners("classifier", main) },
     "reporting/logins": { title: "sign-in log", description: "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
     "reporting/traffic": { title: "mail traffic", description: "Messages, spam and delivery results per day.", load: loadTraffic },
-    "servers/dns": { title: "DNS health", description: "MX, SPF, DKIM and DMARC records of each accepted domain, as other mail servers see them.", load: loadDnsHealth },
+    "servers/dns": { title: "DNS health", description: "The DNS records each accepted domain needs, compared with what other mail servers see, a health score, and the blocklist status of the server IPs.", load: loadDnsHealth },
     "mailflow/remotedomains": { title: "remote domains", description: "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.", load: loadRemoteDomains },
     "mailflow/sendconnectors": { title: "send connectors", description: "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.", load: loadRelays },
     "servers/databases": { title: "databases", description: "Version of this server and the state of its PostgreSQL database.", load: loadDatabases },
@@ -254,7 +254,7 @@
     "reporting/mailboxusage": { title: "mailbox usage", description: "Storage quotas per mailbox and domain.", load: loadQuota },
     "reporting/status": { title: "server status", description: "Queue, daily counters, service connections and monitoring thresholds.", load: loadStatus },
     "servers/connections": { title: "connections", description: "Open client connections per service.", load: loadConnections },
-    "servers/certificates": { title: "certificates", description: "Replace the TLS certificate used by the mail services.", load: loadCertificates },
+    "servers/certificates": { title: "certificates", description: "The TLS certificate of the mail services: expiry, issuer, renewal and replacement.", load: loadCertificates },
     "protection/urls": { title: "URL block list", description: "Inbound mail with a link to one of these domains (or their subdomains) goes to Junk or is refused.", load: loadUrlPolicy },
     "protection/dmarc": { title: "DMARC reports", description: "Open an aggregate report (XML or .gz) that a receiving provider sent to your rua address, and see which servers sent mail as your domain and whether SPF and DKIM passed.", load: loadDmarc },
     "mobile/mailboxes": { title: "mobile device mailboxes", description: "Phones and tablets syncing mail over ActiveSync (server URL: https://<mail host>/Microsoft-Server-ActiveSync, user name = mail address).", load: loadDevices },
@@ -495,7 +495,7 @@
 
     update();
     showDetail();
-    return { element: master, update, status };
+    return { element: master, update, status, showDetail };
   }
 
   function detailHead(pane, title, subtitle, badge) {
@@ -605,6 +605,16 @@
       api("/status/thresholds").catch((error) => (error.notConfigured ? null : Promise.reject(error))),
     ]);
     if (overview.maintenance?.enabled) main.appendChild(maintenanceBanner(overview.maintenance.message));
+    if (overview.dnsbl?.listed) {
+      const banner = node("div", "adm-banner");
+      banner.setAttribute("role", "alert");
+      const where = overview.dnsbl.listings.map((item) => `${item.ip} (${item.zone})`).join(", ");
+      banner.append(icon("Warning"), node("span", "", t("A server IP is on a blocklist: {where}. Receivers may reject mail from this server.", { where })));
+      const open = node("a", "", t("Details"));
+      open.href = "#/servers/dns";
+      banner.appendChild(open);
+      main.appendChild(banner);
+    }
     main.appendChild(overviewTiles(overview));
     if (thresholds) main.appendChild(thresholdPanel(thresholds));
     main.appendChild(topPanel());
@@ -642,6 +652,13 @@
       return [t("{count} days", { count: days }), t(days < 0 ? "expired {date}" : "expires {date}", { date }), { critical: "bad", warning: "warn" }[cert.status] || ""];
     });
     tiles.push(["servers/dns", "DNS health", t("Open the check"), t("Check MX, SPF, DKIM and DMARC"), ""]);
+    add("servers/dns", "Blocklists", data.dnsbl, (lists) => {
+      if (lists.pending) return [t("not checked yet"), ""];
+      if (lists.no_ip) return [t("no public IP known"), t("Enter it on the DNS health page"), "warn"];
+      if (lists.listed) return [t("{count} listed", { count: lists.listed }), lists.listings.map((item) => `${item.ip} ${item.zone}`).join(", "), "bad"];
+      if (!lists.clean) return [t("check not possible"), t("No blocklist could be checked; see the DNS health page."), "warn"];
+      return [t("not listed"), lists.refused ? t("{count} checks not possible via this resolver", { count: lists.refused }) : t("checked {time}", { time: fmtTime(lists.checked_at) }), lists.refused ? "warn" : ""];
+    });
     add("servers/databases", "Free disk space", data.disk, (disk) => [
       fmtBytes(disk.free_bytes),
       t("{used}% used of {total}", { used: Math.round(disk.used_percent), total: fmtBytes(disk.total_bytes) }),
@@ -1550,7 +1567,7 @@
 
   async function loadDomains(main) {
     const data = await api("/domains");
-    const rows = (data.domains || []).map((domain) => ({ id: domain.name, name: domain.name, state: domain.disabled ? "disabled" : "active", mailboxes: domain.mailboxes, catchAll: domain.catch_all || "-", domain }));
+    const rows = (data.domains || []).map((domain) => ({ id: domain.name, name: domain.name, state: domain.disabled ? "disabled" : "active", mailboxes: domain.mailboxes, health: "-", catchAll: domain.catch_all || "-", domain }));
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
     const remove = () => {
       const row = selected();
@@ -1583,7 +1600,8 @@
       [
         { key: "name", label: "Domain", width: "36%" },
         { key: "state", label: "State", width: "16%", status: true },
-        { key: "mailboxes", label: "Mailboxes", width: "16%" },
+        { key: "mailboxes", label: "Mailboxes", width: "14%" },
+        { key: "health", label: "DNS health", width: "14%" },
         { key: "catchAll", label: "Catch-all" },
       ],
       rows,
@@ -1595,9 +1613,41 @@
           ["Receives mail", row.domain.disabled ? "No" : "Yes"],
           ["Catch-all", row.domain.catch_all || "Off (unknown recipients are rejected)"],
         ]);
+        if (row.checks) {
+          const failed = row.checks.filter((check) => check.status === "warning" || check.status === "error");
+          const passed = row.checks.length > 0 && row.checks.every((check) => check.status === "ok");
+          detailSection(
+            pane,
+            "DNS health",
+            failed.length ? failed.map((check) => [check.name, `${check.detail} ${t(DNS_FIXES[check.name] || "")}`]) : [["Checks", t(passed ? "All checks passed." : "No failed checks; some could not run.")]]
+          );
+        }
       }
     );
     main.appendChild(view.element);
+    fillDomainHealth(rows, view);
+  }
+
+  // DNS health grades for the domain list, a few lookups at a time after the
+  // list is shown (each one runs several bounded DNS queries on the server).
+  async function fillDomainHealth(rows, view) {
+    const queue = rows.slice(0, 50);
+    for (const row of queue) row.health = "…";
+    view.update();
+    const worker = async () => {
+      for (let row = queue.shift(); row; row = queue.shift()) {
+        try {
+          const result = await api(`/dns-health?domain=${encodeURIComponent(row.name)}`);
+          row.health = result.score ? `${result.score.grade} (${result.score.points})` : "-";
+          row.checks = result.checks;
+        } catch {
+          row.health = "-";
+        }
+        view.update();
+        if (String(state.selectedId) === String(row.id)) view.showDetail();
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
   }
 
   function domainDialog(row) {
@@ -2482,47 +2532,203 @@
     window.setTimeout(() => target.focus(), 20);
   }
 
+  // How to fix a failed DNS health check, by check name.
+  const DNS_FIXES = {
+    MX: "Publish an MX record for the domain that points at this server's hostname.",
+    SPF: "Publish exactly one SPF TXT record that includes this server, for example the suggested record.",
+    DKIM: "Create a DKIM key on the DKIM page and publish its TXT record exactly as shown.",
+    DMARC: "Publish a _dmarc TXT record: start with p=none, then use p=quarantine or p=reject once SPF and DKIM pass.",
+    PTR: "Ask your hosting or IP provider to set the reverse DNS (PTR) of the server IP to the mail hostname; the hostname must resolve back to that IP.",
+    Blocklists: "Find out why the IP is listed (open relay, hacked account, spam), fix the cause, then request removal on the blocklist's website.",
+  };
+  const RECORD_STATE = { ok: "ok", mismatch: "warn", missing: "bad" };
+  const LIST_STATE = { listed: "listed", clean: "not listed", refused: "check not possible via this resolver", error: "lookup failed" };
+
+  async function copyValue(value) {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast("Record value copied.");
+    } catch {
+      toast("Copy failed; select the value manually.", "warning");
+    }
+  }
+
+  function stateBadge(word, level) {
+    const badge = node("span", `adm-grid__status${level ? ` adm-grid__status--${level}` : ""}`, t(word));
+    return badge;
+  }
+
+  // The DNS wizard of one domain: score, checks with fixes, records to publish.
+  function dnsWizard(result) {
+    const box = node("div");
+    const score = result.score ? `${result.score.grade} (${result.score.points}/100)` : "-";
+    box.appendChild(buildMetrics([["Health score", score, result.resolver ? "Checks that could not run are left out." : "Set OUTBOUND_DNS_SERVER to check the published records."]]));
+    const checks = section("checks");
+    checks.appendChild(
+      buildTable(
+        [
+          { key: "check", label: "Check", width: "12%" },
+          { key: "state", label: "State", width: "10%", status: true },
+          { key: "detail", label: "Finding" },
+          { key: "fix", label: "How to fix" },
+        ],
+        result.checks.map((check) => ({
+          check: check.name,
+          state: check.status,
+          detail: check.detail,
+          fix: check.status === "ok" || check.status === "unknown" ? "" : t(DNS_FIXES[check.name] || ""),
+        }))
+      )
+    );
+    box.appendChild(checks);
+    const records = section("records to publish");
+    const table = node("table", "adm-grid");
+    const head = document.createElement("tr");
+    for (const label of ["Type", "Name", "Value", "Published now", "State", ""]) head.appendChild(node("th", "", label ? t(label) : ""));
+    const thead = document.createElement("thead");
+    thead.appendChild(head);
+    const tbody = document.createElement("tbody");
+    for (const record of result.publish) {
+      const tr = document.createElement("tr");
+      const cell = (value) => {
+        const td = node("td", "", value);
+        td.title = value;
+        tr.appendChild(td);
+        return td;
+      };
+      cell(record.optional ? `${record.type} (${t("optional")})` : record.type);
+      cell(record.name);
+      cell(record.value);
+      cell(record.status === "unknown" || record.status === "unchecked" ? "-" : record.live.join("\n") || t("(none)"));
+      const stateCell = node("td");
+      stateCell.appendChild(stateBadge(record.status === "unchecked" ? "not checked" : record.status, RECORD_STATE[record.status]));
+      tr.appendChild(stateCell);
+      const copyCell = node("td");
+      copyCell.appendChild(button("Copy", "mt-btn", () => copyValue(record.value)));
+      tr.appendChild(copyCell);
+      tbody.appendChild(tr);
+    }
+    table.append(thead, tbody);
+    records.appendChild(table);
+    for (const note of [
+      "PTR records are set by whoever owns the IP address (your hosting or IP provider), not in the domain's zone.",
+      "MTA-STS and TLS-RPT are not suggested: rmail does not serve an MTA-STS policy or collect TLS reports. DMARC has no rua= because rmail does not collect DMARC reports.",
+    ]) {
+      records.appendChild(node("p", "adm-hint", t(note)));
+    }
+    box.appendChild(records);
+    return box;
+  }
+
   async function loadDnsHealth(main) {
     const data = await api("/domains");
     const domains = (data.domains || []).map((d) => d.name);
     if (!domains.length) {
-      main.appendChild(node("p", "adm-hint", "Add an accepted domain first."));
-      return;
-    }
-    const rows = [];
-    for (const domain of domains) {
-      try {
-        const result = await api(`/dns-health?domain=${encodeURIComponent(domain)}`);
-        for (const item of result.checks) {
-          rows.push({
-            id: `${domain}/${item.name}`,
-            domain,
-            check: item.name,
-            state: item.status,
-            detail: item.detail,
-            records: item.records,
-          });
+      main.appendChild(node("p", "adm-hint", t("Add an accepted domain first.")));
+    } else {
+      const form = node("form", "adm-form");
+      form.addEventListener("submit", (event) => event.preventDefault());
+      const choice = document.createElement("select");
+      choice.className = "mt-select";
+      for (const domain of domains) {
+        const option = node("option", "", domain);
+        option.value = domain;
+        choice.appendChild(option);
+      }
+      if (domains.includes(state.dnsDomain)) choice.value = state.dnsDomain;
+      field(form, "Domain", choice, "The records this domain needs, compared with what DNS returns now.");
+      const results = node("div");
+      // Only the latest request may fill the results (an older, slower one is dropped).
+      let generation = 0;
+      const show = async () => {
+        const current = ++generation;
+        state.dnsDomain = choice.value;
+        results.replaceChildren(node("div", "adm-listempty", t("Looking up...")));
+        try {
+          const result = await api(`/dns-health?domain=${encodeURIComponent(choice.value)}`);
+          if (current === generation) results.replaceChildren(dnsWizard(result));
+        } catch (error) {
+          if (current !== generation) return;
+          if (error.status === 401) return handleError(error);
+          results.replaceChildren(node("div", "adm-listempty", error.message));
         }
-      } catch (error) {
-        rows.push({ id: `${domain}/error`, domain, check: "lookup", state: "error", detail: error.message, records: [] });
-      }
+      };
+      choice.addEventListener("change", show);
+      main.append(toolbar([{ label: "Check again", icon: "Refresh", run: show }]), form, results);
+      show();
     }
-    main.appendChild(toolbar([{ label: "Check again", icon: "Refresh", run: render }], true, () => view.update()));
-    const view = listView(
-      [
-        { key: "domain", label: "Domain", width: "26%" },
-        { key: "check", label: "Record", width: "12%" },
-        { key: "state", label: "State", width: "12%", status: true },
-        { key: "detail", label: "Finding" },
-      ],
-      rows,
-      (row, pane) => {
-        pane.textContent = "";
-        detailHead(pane, `${row.check} for ${row.domain}`, row.detail, row.state);
-        detailSection(pane, "published records", row.records.length ? row.records.map((r, i) => [i === 0 ? "Found" : "", r]) : [["Found", "none"]]);
+    main.appendChild(await blocklistPanel());
+  }
+
+  // Blocklist (DNSBL) status of the server IPs, its settings and "check now".
+  async function blocklistPanel() {
+    const wrap = section("blocklists");
+    let status;
+    try {
+      status = await api("/dnsbl");
+    } catch (error) {
+      if (error.status === 401) handleError(error);
+      else wrap.appendChild(node("p", "adm-hint", error.notConfigured ? t("Blocklist monitoring needs OUTBOUND_DNS_SERVER.") : error.message));
+      return wrap;
+    }
+    const body = node("div");
+    const draw = (current) => {
+      body.textContent = "";
+      const report = current.report;
+      if (!report) body.appendChild(node("p", "adm-hint", t(current.running ? "The first check is running." : "Not checked yet.")));
+      else {
+        body.appendChild(node("p", "adm-hint", t("Last check {time}; IPs from {source}.", { time: fmtTime(report.checked_at), source: report.ips[0]?.source === "configured" ? t("the settings below") : current.hostname })));
+        if (report.error) body.appendChild(node("p", "adm-hint", report.error));
+        const rows = report.ips.flatMap((ip) => [
+          ip.ptr_error
+            ? { ip: ip.ip, zone: t("reverse DNS"), state: "warning", detail: t("lookup failed") }
+            : { ip: ip.ip, zone: t("reverse DNS"), state: ip.ptr.length ? (ip.fcrdns ? "ok" : "warning") : "failed", detail: ip.ptr.join(", ") || t("no PTR record") },
+          ...ip.lists.map((list) => ({ ip: ip.ip, zone: list.zone, state: list.status === "listed" ? "bad" : list.status === "clean" ? "ok" : "warning", detail: t(LIST_STATE[list.status]) + (list.codes.length ? ` (${list.codes.join(", ")})` : "") })),
+        ]);
+        body.appendChild(
+          buildTable(
+            [
+              { key: "ip", label: "IP address", width: "22%" },
+              { key: "zone", label: "Blocklist", width: "28%" },
+              { key: "state", label: "State", width: "12%", status: true },
+              { key: "detail", label: "Result" },
+            ],
+            rows
+          )
+        );
       }
-    );
-    main.appendChild(view.element);
+      const form = node("form", "adm-form");
+      form.addEventListener("submit", (event) => event.preventDefault());
+      const zones = field(form, "Blocklist zones", input("text", current.settings.zones.join(", ")), "Up to 10, comma-separated. Spamhaus refuses queries from public resolvers (shown as \"check not possible\").");
+      const ips = field(form, "Public IP addresses", input("text", current.settings.ips.join(", ")), "Leave empty to use the A/AAAA records of the mail hostname.");
+      const actions = node("div", "adm-form__actions");
+      const split = (value) => value.split(",").map((item) => item.trim()).filter(Boolean);
+      actions.append(
+        button("Save", "mt-btn", async () => {
+          try {
+            draw(await api("/dnsbl", "PUT", { zones: split(zones.value), ips: split(ips.value) }));
+            toast("Saved.");
+          } catch (error) {
+            handleError(error);
+          }
+        }),
+        button("Check now", "mt-btn mt-btn--primary", async (event) => {
+          event.target.disabled = true;
+          try {
+            draw(await api("/dnsbl/check", "POST"));
+          } catch (error) {
+            handleError(error);
+            event.target.disabled = false;
+          }
+        })
+      );
+      form.appendChild(actions);
+      // Viewers read only; a write would answer 401 and end their session view.
+      if (session.role !== "viewer") body.appendChild(form);
+    };
+    draw(status);
+    wrap.appendChild(body);
+    return wrap;
   }
 
   async function twoFactorDialog() {
@@ -4085,9 +4291,39 @@
       })
     );
     form.appendChild(actions);
-    main.appendChild(form);
+    const current = node("div");
+    main.append(current, form);
     // ACME is the single certificate writer when enabled; manual upload is off.
-    if (await loadAcmePanel(main)) form.remove();
+    const acme = await loadAcmePanel(main);
+    if (acme) form.remove();
+    current.appendChild(await currentCertificate(acme));
+  }
+
+  // The certificate the listeners use now (overview route, ACME or not).
+  async function currentCertificate(acme) {
+    const part = section("current certificate");
+    let cert;
+    try {
+      cert = await api("/certificate");
+    } catch (error) {
+      if (error.status === 401) handleError(error);
+      part.appendChild(node("p", "adm-hint", error.notConfigured ? t("not configured") : error.message));
+      return part;
+    }
+    if (cert.configured === false) {
+      part.appendChild(node("p", "adm-hint", t("No TLS certificate is configured.")));
+      return part;
+    }
+    const days = Math.floor(cert.expires_in_seconds / 86400);
+    part.appendChild(
+      statusPanel("certificate", [
+        ["Valid until", `${new Date(cert.not_after).toLocaleString()} (${t("{count} days", { count: days })})`, { critical: "bad", warning: "warn" }[cert.status] || ""],
+        ["Issuer", cert.issuer || "-"],
+        ["Names", (cert.names || []).join(", ") || "-"],
+        ["Managed by ACME", t(acme ? "Yes" : "No")],
+      ])
+    );
+    return part;
   }
 
   // ACME status is optional: without ACME_ENABLED the route is absent (404).

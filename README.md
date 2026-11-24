@@ -583,7 +583,7 @@ dependency/            Dependency inventory and CVE audit
   defer threshold and per-address karma entries can be changed live. The
   overview page shows tiles for queue, quarantine, certificate expiry, free
   disk space, antispam scanners, today's mail, sign-ins (24 h), open
-  connections and maintenance mode (`GET /api/v1/admin/overview`, each tile
+  connections, maintenance mode and blocklist status (`GET /api/v1/admin/overview`, each tile
   best effort), plus top senders, recipients and client IPs (24 h / 7 days) and a
   live event stream. **Maintenance mode** (servers -> maintenance) makes the MX
   and submission ports answer every new connection with `421 4.3.2 <message>`
@@ -594,6 +594,21 @@ dependency/            Dependency inventory and CVE audit
   center speaks English and German (automatic, or chosen in the settings menu); a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
   "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
   days) without removing the mailbox.
+- **DNS wizard and domain health** (servers -> DNS health): for each accepted
+  domain the records to publish (MX, SPF, DKIM, DMARC, optional
+  autoconfig/autodiscover, PTR of the server IPs) with one-click copy, the
+  live value and whether it matches, plus a 0-100 score with grade (MX, SPF
+  including this server, DKIM, DMARC policy, forward-confirmed reverse DNS,
+  blocklists); the grade also shows on the accepted domains list. MTA-STS,
+  TLS-RPT and DMARC `rua=` are not suggested because rmail serves none of
+  them. **Blocklist monitoring** checks the server's public IPs (entered on
+  that page, else the A/AAAA records of `MAIL_HOSTNAME`) every 6 hours and on
+  "Check now" against zen.spamhaus.org, bl.spamcop.net and
+  b.barracudacentral.org (editable); a refused query (127.255.255.x, as
+  Spamhaus answers public resolvers) shows as "check not possible", never as
+  listed. A listing shows as a banner and tile on the overview. Settings and
+  the last result are stored in `rmail.server_settings`; it needs
+  `OUTBOUND_DNS_SERVER`.
 - **Mailbox administration**: the mailboxes page has checkboxes for bulk
   enable/disable, quota, add to group and delete (typed confirmation, result
   per mailbox), a quota column (warning from 80 %, red from 95 %) and the last
@@ -633,6 +648,9 @@ dependency/            Dependency inventory and CVE audit
   on the server to send them.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
+  The certificates page shows expiry, issuer, names and, with ACME, the last
+  attempt, its result and the next check; "Renew now" is audited and refused
+  within 10 minutes of the last request or attempt and during failure backoff.
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
   left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore

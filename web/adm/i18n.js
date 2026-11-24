@@ -175,8 +175,6 @@
     "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).":
       "Letzte IMAP-, POP3- und ManageSieve-Anmeldungen und Fehlversuche (im Speicher seit dem letzten Neustart).",
     "Messages, spam and delivery results per day.": "Nachrichten, Spam und Zustellergebnisse pro Tag.",
-    "MX, SPF, DKIM and DMARC records of each accepted domain, as other mail servers see them.":
-      "MX-, SPF-, DKIM- und DMARC-Einträge jeder akzeptierten Domäne, wie andere Mailserver sie sehen.",
     "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.":
       "Ob automatische Antworten (Abwesenheit) und automatische Weiterleitungen an externe Domänen gehen dürfen. * ist die Vorgabe für alle anderen; eine nicht erlaubte Weiterleitung bleibt im Posteingang.",
     "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.": "Relayhosts (Smarthosts) für ausgehende E-Mails, pro Empfängerdomäne oder für alle Domänen.",
@@ -192,7 +190,6 @@
     "Storage quotas per mailbox and domain.": "Speicherkontingente pro Postfach und Domäne.",
     "Queue, daily counters, service connections and monitoring thresholds.": "Warteschlange, Tageszähler, Dienstverbindungen und Überwachungsschwellen.",
     "Open client connections per service.": "Offene Clientverbindungen pro Dienst.",
-    "Replace the TLS certificate used by the mail services.": "Das TLS-Zertifikat der Maildienste ersetzen.",
     "Inbound mail with a link to one of these domains (or their subdomains) goes to Junk or is refused.":
       "Eingehende E-Mails mit einem Link zu einer dieser Domänen (oder ihren Subdomänen) landen in Junk oder werden abgelehnt.",
     "Open an aggregate report (XML or .gz) that a receiving provider sent to your rua address, and see which servers sent mail as your domain and whether SPF and DKIM passed.":
@@ -362,6 +359,96 @@
       "Eine Mail pro Überschreitung, keine Wiederholung, solange das Postfach darüber bleibt. Verwendet die Belegung der letzten Neuberechnung.",
     "Quota notices on.": "Kontingent-Hinweise an.",
     "Quota notices off.": "Kontingent-Hinweise aus.",
+    // DNS wizard, domain health, blocklists, certificates
+    "The DNS records each accepted domain needs, compared with what other mail servers see, a health score, and the blocklist status of the server IPs.":
+      "Die DNS-Einträge, die jede akzeptierte Domäne braucht, verglichen mit dem, was andere Mailserver sehen, eine Bewertung und der Blocklisten-Status der Server-IPs.",
+    "The TLS certificate of the mail services: expiry, issuer, renewal and replacement.":
+      "Das TLS-Zertifikat der Maildienste: Ablauf, Aussteller, Erneuerung und Austausch.",
+    "Publish an MX record for the domain that points at this server's hostname.":
+      "Einen MX-Eintrag für die Domäne veröffentlichen, der auf den Hostnamen dieses Servers zeigt.",
+    "Publish exactly one SPF TXT record that includes this server, for example the suggested record.":
+      "Genau einen SPF-TXT-Eintrag veröffentlichen, der diesen Server einschließt, zum Beispiel den vorgeschlagenen Eintrag.",
+    "Create a DKIM key on the DKIM page and publish its TXT record exactly as shown.":
+      "Auf der DKIM-Seite einen DKIM-Schlüssel erstellen und seinen TXT-Eintrag genau wie angezeigt veröffentlichen.",
+    "Publish a _dmarc TXT record: start with p=none, then use p=quarantine or p=reject once SPF and DKIM pass.":
+      "Einen _dmarc-TXT-Eintrag veröffentlichen: mit p=none beginnen, dann p=quarantine oder p=reject verwenden, sobald SPF und DKIM bestehen.",
+    "Ask your hosting or IP provider to set the reverse DNS (PTR) of the server IP to the mail hostname; the hostname must resolve back to that IP.":
+      "Den Hosting- oder IP-Anbieter bitten, den Reverse-DNS-Eintrag (PTR) der Server-IP auf den Mail-Hostnamen zu setzen; der Hostname muss wieder auf diese IP auflösen.",
+    "Find out why the IP is listed (open relay, hacked account, spam), fix the cause, then request removal on the blocklist's website.":
+      "Herausfinden, warum die IP gelistet ist (offenes Relay, gehacktes Konto, Spam), die Ursache beheben und dann auf der Website der Blockliste die Entfernung beantragen.",
+    "Record value copied.": "Eintragswert kopiert.",
+    "Copy failed; select the value manually.": "Kopieren fehlgeschlagen; den Wert manuell markieren.",
+    "Health score": "Bewertung",
+    "Checks that could not run are left out.": "Prüfungen, die nicht laufen konnten, werden nicht gewertet.",
+    "Set OUTBOUND_DNS_SERVER to check the published records.": "OUTBOUND_DNS_SERVER setzen, um die veröffentlichten Einträge zu prüfen.",
+    checks: "Prüfungen",
+    Check: "Prüfung",
+    Finding: "Befund",
+    "How to fix": "So beheben",
+    "records to publish": "zu veröffentlichende Einträge",
+    Name: "Name",
+    Value: "Wert",
+    "Published now": "Derzeit veröffentlicht",
+    optional: "optional",
+    "(none)": "(keiner)",
+    mismatch: "abweichend",
+    missing: "fehlt",
+    "not checked": "nicht geprüft",
+    Copy: "Kopieren",
+    "PTR records are set by whoever owns the IP address (your hosting or IP provider), not in the domain's zone.":
+      "PTR-Einträge setzt der Inhaber der IP-Adresse (Ihr Hosting- oder IP-Anbieter), nicht die Zone der Domäne.",
+    "MTA-STS and TLS-RPT are not suggested: rmail does not serve an MTA-STS policy or collect TLS reports. DMARC has no rua= because rmail does not collect DMARC reports.":
+      "MTA-STS und TLS-RPT werden nicht vorgeschlagen: rmail stellt keine MTA-STS-Richtlinie bereit und sammelt keine TLS-Berichte. DMARC hat kein rua=, weil rmail keine DMARC-Berichte sammelt.",
+    "Add an accepted domain first.": "Zuerst eine akzeptierte Domäne hinzufügen.",
+    Domain: "Domäne",
+    "The records this domain needs, compared with what DNS returns now.":
+      "Die Einträge, die diese Domäne braucht, verglichen mit dem, was DNS jetzt liefert.",
+    "Looking up...": "Wird abgefragt...",
+    blocklists: "Blocklisten",
+    Blocklists: "Blocklisten",
+    "Blocklist monitoring needs OUTBOUND_DNS_SERVER.": "Die Blocklisten-Überwachung braucht OUTBOUND_DNS_SERVER.",
+    "The first check is running.": "Die erste Prüfung läuft.",
+    "Not checked yet.": "Noch nicht geprüft.",
+    "Last check {time}; IPs from {source}.": "Letzte Prüfung {time}; IPs aus {source}.",
+    "the settings below": "den Einstellungen unten",
+    "reverse DNS": "Reverse-DNS",
+    "no PTR record": "kein PTR-Eintrag",
+    listed: "gelistet",
+    "not listed": "nicht gelistet",
+    "check not possible via this resolver": "Prüfung über diesen Resolver nicht möglich",
+    "lookup failed": "Abfrage fehlgeschlagen",
+    "IP address": "IP-Adresse",
+    Blocklist: "Blockliste",
+    "Blocklist zones": "Blocklisten-Zonen",
+    'Up to 10, comma-separated. Spamhaus refuses queries from public resolvers (shown as "check not possible").':
+      'Bis zu 10, durch Kommas getrennt. Spamhaus lehnt Abfragen über öffentliche Resolver ab (angezeigt als „Prüfung nicht möglich“).',
+    "Public IP addresses": "Öffentliche IP-Adressen",
+    "Leave empty to use the A/AAAA records of the mail hostname.": "Leer lassen, um die A/AAAA-Einträge des Mail-Hostnamens zu verwenden.",
+    "Saved.": "Gespeichert.",
+    "Check now": "Jetzt prüfen",
+    "All checks passed.": "Alle Prüfungen bestanden.",
+    "No failed checks; some could not run.": "Keine fehlgeschlagenen Prüfungen; einige konnten nicht laufen.",
+    Checks: "Prüfungen",
+    "not checked yet": "noch nicht geprüft",
+    "no public IP known": "keine öffentliche IP bekannt",
+    "Enter it on the DNS health page": "Auf der Seite DNS-Zustand eintragen",
+    "{count} listed": "{count} gelistet",
+    "check not possible": "Prüfung nicht möglich",
+    "No blocklist could be checked; see the DNS health page.": "Keine Blockliste konnte geprüft werden; siehe Seite DNS-Zustand.",
+    "{count} checks not possible via this resolver": "{count} Prüfungen über diesen Resolver nicht möglich",
+    "checked {time}": "geprüft {time}",
+    "A server IP is on a blocklist: {where}. Receivers may reject mail from this server.":
+      "Eine Server-IP steht auf einer Blockliste: {where}. Empfänger lehnen E-Mails dieses Servers möglicherweise ab.",
+    Details: "Details",
+    "current certificate": "aktuelles Zertifikat",
+    "No TLS certificate is configured.": "Es ist kein TLS-Zertifikat konfiguriert.",
+    certificate: "Zertifikat",
+    "Valid until": "Gültig bis",
+    Issuer: "Aussteller",
+    Names: "Namen",
+    "Managed by ACME": "Von ACME verwaltet",
+    Yes: "Ja",
+    No: "Nein",
     "The group no longer exists.": "Die Gruppe existiert nicht mehr.",
   };
 
