@@ -895,7 +895,7 @@ async fn serve() -> Result<(), String> {
                 sender_lists: Some(sender_lists.clone()),
                 quota_store,
                 mail_root: layout.mail.clone(),
-                spool,
+                spool: spool.clone(),
                 daily,
                 dovecot: dovecot_stats.clone(),
                 policy: rmail::queue_spool::QueuePolicy::default(),
@@ -1034,6 +1034,34 @@ async fn serve() -> Result<(), String> {
                 .router(),
             );
             let admin_router = admin_router.merge(dns_health.router());
+            // Alerting: rule checks every minute; alert mail goes through the
+            // queue spool and leaves on the next queue poll.
+            let alert_mailer: std::sync::Arc<
+                dyn rmail::alias_forward::AliasForwarder + Send + Sync,
+            > = std::sync::Arc::new(
+                rmail::alias_forward::QueueForwarder::new(
+                    spool.clone(),
+                    rmail::queue_spool::QueuePolicy::default(),
+                )
+                .map_err(|_| "invalid alert queue policy".to_string())?,
+            );
+            let alerting = std::sync::Arc::new(rmail::alerting::AlertState::new(
+                rmail::alerting::AlertSources {
+                    spool: spool.clone(),
+                    policy: rmail::queue_spool::QueuePolicy::default(),
+                    data_root: Some(http_settings.storage_path.clone()),
+                    certificate_file: http_settings.certificate_file.clone(),
+                    filter: Some(rmail::mx::ContentFilter::from_lookup(|key| {
+                        std::env::var(key).ok()
+                    })?),
+                },
+                Some(alert_mailer),
+                config.mail_hostname.clone(),
+                Some(pool.clone()),
+                gate_authorizer.clone(),
+            ));
+            services.spawn(alerting.clone().run(stop.subscribe()));
+            let admin_router = admin_router.merge(alerting.router());
             let admin_router = admin_router.merge(
                 std::sync::Arc::new(
                     rmail::message_trace::TraceAdminState::new(
