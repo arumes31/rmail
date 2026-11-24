@@ -431,6 +431,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     el("web-me-name").textContent = t("Not signed in");
     el("web-nav").textContent = "";
     el("web-messages").textContent = "";
+    otherLoad++; // drops "Other results" still loading
+    el("web-other").hidden = true;
+    el("web-other").textContent = "";
     clearReading();
     showSignIn();
   }
@@ -2108,13 +2111,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     box.hidden = true;
     box.textContent = "";
     if (!terms.length) return;
-    const day = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+    const session = state.token;
+    const day =(offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
     const [contacts, events, tasks] = await Promise.all([
       contactsCache.length ? contactsCache : loadContacts().catch(() => []),
       api(`/calendar/events?from=${day(-90)}&to=${day(365)}`).then((data) => data.events || []).catch(() => []),
       api("/tasks").then((data) => data.tasks || []).catch(() => []),
     ]);
-    if (load !== otherLoad || !state.search) return;
+    // A newer search, the search ended, or another session (sign-out) since.
+    if (load !== otherLoad || !state.search || state.token !== session) return;
     const matches = (...texts) => {
       const text = texts.filter(Boolean).join(" ").toLowerCase();
       return terms.every((term) => text.includes(term));
@@ -2128,11 +2133,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       // A repeating event is listed once, at its first occurrence in the range.
       [t("Events"), "Calendar", events.filter((e) => matches(e.summary, e.location)).sort((a, b) => when(a) - when(b)).filter((e) => !seen.has(e.uid) && seen.add(e.uid)),
         (e) => [e.summary || t("(no title)"), [when(e).toLocaleDateString(), e.location].filter(Boolean).join(" · ")],
-        async (e) => {
-          await openCalendar();
+        (e) => {
+          // That day in day view, with nothing filtering it out (the saved view is kept).
+          if (!calState.date) calState.sideClosed = calOpt("side", "open") === "closed";
           calState.date = calDay(when(e));
           calState.mini = calState.date;
-          calLoad();
+          calState.view = "day";
+          calState.scroll = undefined;
+          calState.search = "";
+          calState.hidden.delete(e.owner);
+          openCalendar();
         }],
       [t("Tasks"), "CheckList", tasks.filter((task) => matches(task.summary)),
         (task) => [task.summary, task.due || ""],

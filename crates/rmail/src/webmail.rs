@@ -860,8 +860,11 @@ fn parse_search(q: &str) -> Result<SearchTerms, &'static str> {
 fn search_day(value: &str) -> Option<i64> {
     let mut parts = value.splitn(3, '-').map(|p| p.parse::<i64>().ok());
     let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
-    (value.len() == 10 && (1..=12).contains(&m) && (1..=31).contains(&d))
-        .then(|| crate::util::days_from_civil(y, m, d) * 86_400)
+    let days = crate::util::days_from_civil(y, m, d);
+    // A real calendar day: 2026-02-30 would come back as 2026-03-02.
+    let real =
+        crate::util::civil_from_days(days) == (y, u32::try_from(m).ok()?, u32::try_from(d).ok()?);
+    (value.len() == 10 && real).then_some(days * 86_400)
 }
 
 /// IMAP internal date (arrival) as Unix seconds; 0 if unreadable.
@@ -994,7 +997,6 @@ fn search_budgeted(
         if !all_in(&terms.from, &from)
             || !all_in(&terms.to, &to)
             || !all_in(&terms.subject, &subject)
-            || (terms.attachment && !field("content-type").starts_with("multipart/mixed"))
         {
             continue;
         }
@@ -1007,10 +1009,15 @@ fn search_budgeted(
             .cloned()
             .collect();
         let mut in_attachment = false;
-        if !open.is_empty() {
-            if message.size > SEARCH_BODY_BYTES {
+        if message.size > SEARCH_BODY_BYTES {
+            // shortcut: too large to parse; has:attachment falls back to the
+            // top-level type, the row paperclip's own test.
+            if !open.is_empty()
+                || (terms.attachment && !field("content-type").starts_with("multipart/mixed"))
+            {
                 continue;
             }
+        } else if !open.is_empty() || terms.attachment {
             let Some(left) = budget.checked_sub(message.size) else {
                 return Ok((found, true));
             };
@@ -1019,7 +1026,12 @@ fn search_budgeted(
             if mailbox.load_body(folder, &mut full).is_err() {
                 continue;
             }
-            let (text, attached) = searchable_text(&full.raw);
+            let parts = crate::mime::parts(&full.raw);
+            // The reading pane's attachment list: what has:attachment means.
+            if terms.attachment && !parts.iter().any(listed_attachment) {
+                continue;
+            }
+            let (text, attached) = searchable_text(&parts);
             if !all_in(&open, &text) {
                 if !open
                     .iter()
@@ -1045,7 +1057,7 @@ fn search_budgeted(
 /// Lowercase text of a message's text parts, and of its text attachments
 /// (HTML as visible text; a forwarded message's headers and text).
 /// shortcut: PDFs and office files are not read (no parser in the tree).
-fn searchable_text(raw: &[u8]) -> (String, String) {
+fn searchable_text(parts: &[crate::mime::Part]) -> (String, String) {
     fn attachment_text(part: &crate::mime::Part) -> String {
         if part.media_type == "text/html" {
             crate::sieve_exec::html_text(&part.text())
@@ -1054,9 +1066,9 @@ fn searchable_text(raw: &[u8]) -> (String, String) {
         }
     }
     let (mut text, mut attached) = (String::new(), String::new());
-    for part in crate::mime::parts(raw) {
+    for part in parts {
         if !part.attachment && part.media_type.starts_with("text/") {
-            text.push_str(&part.text());
+            text.push_str(&attachment_text(part));
             text.push(' ');
         } else if part.media_type == "message/rfc822" {
             let fields = crate::mime::header_fields(crate::mime::split(&part.body).0);
@@ -1073,7 +1085,7 @@ fn searchable_text(raw: &[u8]) -> (String, String) {
                 }
             }
         } else if part.media_type.starts_with("text/") {
-            attached.push_str(&attachment_text(&part));
+            attached.push_str(&attachment_text(part));
             attached.push(' ');
         }
     }
@@ -5337,7 +5349,18 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         assert!(flags.attachment && flags.unread && flags.flagged);
         assert_eq!(flags.after, Some(1_767_312_000));
         assert_eq!(parse_search("has:pdf").unwrap().words, ["has:pdf"]);
-        for bad in ["", "  ", "before:2026-13-01", "after:yesterday", "before:"] {
+        assert!(parse_search("before:2028-02-29").is_ok(), "leap day");
+        for bad in [
+            "",
+            "  ",
+            "before:2026-13-01",
+            "after:yesterday",
+            "before:",
+            "before:2026-02-29",
+            "after:2026-02-30",
+            "after:2026-04-31",
+            "after:2026-01-00",
+        ] {
             assert!(parse_search(bad).is_err(), "{bad}");
         }
         assert!(parse_search(&"a ".repeat(SEARCH_TERMS + 1)).is_err());
@@ -5356,6 +5379,28 @@ Cc: Erin <erin@example.org>\r\nSubject: Weekly report for March\r\n\r\nThe numbe
             "Weekly report for March",
         )
         .await;
+        for (raw, subject) in [
+            // HTML only: matched as visible text, not markup.
+            (
+                &b"From: Hal <hal@example.org>\r\nSubject: Html only\r\nContent-Type: text/html\r\n\r\n\
+<p class=\"lychee\">Quarterly <b>report</b></p>\r\n"[..],
+                "Html only",
+            ),
+            // A single-part attachment counts for has:attachment.
+            (
+                b"From: Ivy <ivy@example.org>\r\nSubject: Lone pdf\r\nContent-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename=\"x.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n",
+                "Lone pdf",
+            ),
+            // multipart/mixed without an attachment does not.
+            (
+                b"From: Jo <jo@example.org>\r\nSubject: Mixed plain\r\n\
+Content-Type: multipart/mixed; boundary=\"q\"\r\n\r\n--q\r\nContent-Type: text/plain\r\n\r\njust text\r\n--q--\r\n",
+                "Mixed plain",
+            ),
+        ] {
+            deliver_one(&router, &token, &maildir_path, raw, subject).await;
+        }
         let files = deliver_one(
             &router,
             &token,
@@ -5423,9 +5468,11 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
             ("body:weekly", &[]),
             // The PDF attachment decodes to "hello": only text parts count.
             ("body:hello", &["First"]),
-            ("has:attachment", &["Files", "Invoice"]),
+            ("has:attachment", &["Files", "Lone pdf", "Invoice"]),
+            (r#"body:"quarterly report""#, &["Html only"]),
+            ("lychee", &[]),
             ("is:flagged", &["Files"]),
-            ("is:unread has:attachment", &["Invoice"]),
+            ("is:unread has:attachment", &["Lone pdf", "Invoice"]),
             ("before:2000-01-01", &[]),
             ("after:2000-01-01 is:flagged", &["Files"]),
             ("before:2999-01-01 from:bob", &["First"]),
@@ -5448,6 +5495,7 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
         for uri in [
             "/api/v1/user/mail/search?q=",
             "/api/v1/user/mail/search?q=before:2026-02-30x",
+            "/api/v1/user/mail/search?q=before:2026-02-30",
             long.as_str(),
         ] {
             let (status, _, _) = call(&router, "GET", uri, token, None).await;
