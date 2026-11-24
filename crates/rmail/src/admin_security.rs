@@ -64,6 +64,9 @@ pub struct AdminAllowlist {
     list: RwLock<Option<(Vec<String>, RelayAcl)>>,
     /// `ADMIN_IP_ALLOWLIST=off`: the stored list is ignored.
     off: bool,
+    /// Every stored admin auth policy (allowlist, MFA, lockout) is applied;
+    /// until then the gate refuses, also with `off`.
+    ready: std::sync::atomic::AtomicBool,
 }
 
 impl AdminAllowlist {
@@ -71,7 +74,12 @@ impl AdminAllowlist {
         Arc::new(Self {
             list: RwLock::new(None),
             off,
+            ready: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn mark_ready(&self) {
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn set(&self, networks: Vec<String>, acl: RelayAcl) {
@@ -90,6 +98,9 @@ impl AdminAllowlist {
 
     /// `None` while not loaded; otherwise whether `client` may continue.
     fn allows(&self, client: Option<IpAddr>) -> Option<bool> {
+        if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         if self.off {
             return Some(true);
         }
@@ -153,6 +164,9 @@ pub struct SecurityState {
     allowlist: Arc<AdminAllowlist>,
     logins: Arc<LoginAuditor>,
     throttle: Arc<FailureThrottle>,
+    /// One writer at a time (saves and the startup load), so the policy in
+    /// force always matches the last stored one.
+    writer: tokio::sync::Mutex<()>,
 }
 
 impl SecurityState {
@@ -173,6 +187,7 @@ impl SecurityState {
             allowlist,
             logins,
             throttle,
+            writer: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -184,40 +199,44 @@ impl SecurityState {
             .with_state(self)
     }
 
-    /// Apply the stored settings (run in the background at startup). The
-    /// allowlist is retried until the database answers: until then admin
-    /// requests get 503.
+    /// Apply the stored settings (run in the background at startup), retried
+    /// until the database answers: until then every admin request gets 503,
+    /// also with `ADMIN_IP_ALLOWLIST=off`.
     pub async fn load(&self) {
-        loop {
-            match crate::admin_settings::startup_setting_result(&self.pool, ALLOWLIST_KEY).await {
-                Ok(None) => self.allowlist.set(Vec::new(), RelayAcl::default()),
-                Ok(Some(value)) => match stored_networks(&value) {
-                    Some((networks, acl)) => self.allowlist.set(networks, acl),
-                    // Fail closed; ADMIN_IP_ALLOWLIST=off is the way back in.
-                    None => eprintln!(
-                        "rmail: the stored admin allowlist is invalid; admin access stays closed"
-                    ),
-                },
-                Err(()) => {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    continue;
-                }
+        let _writer = self.writer.lock().await;
+        let read = |key| crate::admin_settings::startup_setting_result(&self.pool, key);
+        // All three or none: the admin API opens only with every policy applied.
+        let (allowlist, mfa, lockout) = loop {
+            match (read(ALLOWLIST_KEY).await, read(MFA_KEY).await, read(LOCKOUT_KEY).await) {
+                (Ok(allowlist), Ok(mfa), Ok(lockout)) => break (allowlist, mfa, lockout),
+                _ => tokio::time::sleep(Duration::from_secs(30)).await,
             }
-            break;
-        }
-        if let Some(on) = crate::admin_settings::startup_setting(&self.pool, MFA_KEY)
-            .await
-            .and_then(|value| value.get("enabled").and_then(Value::as_bool))
-        {
+        };
+        self.apply_stored(allowlist, mfa, lockout);
+    }
+
+    /// Apply stored settings and open the admin API.
+    fn apply_stored(&self, allowlist: Option<Value>, mfa: Option<Value>, lockout: Option<Value>) {
+        if let Some(on) = mfa.and_then(|value| value.get("enabled").and_then(Value::as_bool)) {
             self.sessions.set_require_mfa(on);
         }
-        if let Some(lockout) = crate::admin_settings::startup_setting(&self.pool, LOCKOUT_KEY)
-            .await
+        if let Some(lockout) = lockout
             .and_then(|value| serde_json::from_value::<Lockout>(value).ok())
             .filter(|lockout| lockout.valid())
         {
             self.apply_lockout(lockout);
         }
+        match allowlist {
+            None => self.allowlist.set(Vec::new(), RelayAcl::default()),
+            Some(value) => match stored_networks(&value) {
+                Some((networks, acl)) => self.allowlist.set(networks, acl),
+                // Fail closed; ADMIN_IP_ALLOWLIST=off is the way back in.
+                None => eprintln!(
+                    "rmail: the stored admin allowlist is invalid; admin access stays closed"
+                ),
+            },
+        }
+        self.allowlist.mark_ready();
     }
 
     fn apply_lockout(&self, lockout: Lockout) {
@@ -332,6 +351,7 @@ async fn save(
         return reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let client = client_ip(client);
+    let _writer = state.writer.lock().await;
     // Everything is checked before anything is saved.
     let allowlist = match request.allowlist {
         None => None,
@@ -510,6 +530,7 @@ mod tests {
 
     struct Accounts {
         hash: String,
+        enforce_during_login: std::sync::OnceLock<Arc<SessionStore>>,
     }
 
     impl AdminUserLookup for Accounts {
@@ -527,6 +548,10 @@ mod tests {
             })
         }
         fn record_login(&self, _id: i64) -> RecordFuture<'_> {
+            // Simulates an admin switching enforcement on mid-login.
+            if let Some(store) = self.enforce_during_login.get() {
+                store.set_require_mfa(true);
+            }
             Box::pin(async {})
         }
         fn totp(&self, _username: &str) -> TotpFuture<'_> {
@@ -540,6 +565,7 @@ mod tests {
 
     struct Fixture {
         app: Router,
+        state: Arc<SecurityState>,
         sessions: Arc<SessionStore>,
         lookup: Arc<Accounts>,
         allowlist: Arc<AdminAllowlist>,
@@ -556,6 +582,7 @@ mod tests {
         );
         let lookup = Arc::new(Accounts {
             hash: crate::admin_users::hash_with_rounds(PASSWORD, 1_000).unwrap(),
+            enforce_during_login: std::sync::OnceLock::new(),
         });
         let allowlist = AdminAllowlist::new(false);
         let authorizer: Arc<dyn AdminAuthorizer + Send + Sync> =
@@ -566,7 +593,7 @@ mod tests {
                     Role::Admin,
                 )),
             ]));
-        let app = Arc::new(SecurityState::new(
+        let state = Arc::new(SecurityState::new(
             sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy("postgres://rmail_app:unused@127.0.0.1:1/rmail")
                 .unwrap(),
@@ -576,14 +603,54 @@ mod tests {
             allowlist.clone(),
             Arc::new(LoginAuditor::default()),
             crate::submit::default_throttle(),
-        ))
-        .router();
+        ));
         Fixture {
-            app,
+            app: state.clone().router(),
+            state,
             sessions,
             lookup,
             allowlist,
         }
+    }
+
+    #[tokio::test]
+    async fn enforcement_switched_on_during_a_login_limits_that_session() {
+        let fixture = setup(false, false);
+        let _ = fixture
+            .lookup
+            .enforce_during_login
+            .set(fixture.sessions.clone());
+        let token = login(&fixture, "plain").await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(
+            fixture
+                .sessions
+                .enroll_only(&headers, crate::failure_throttle::now_ms())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_admin_api_opens_only_after_every_stored_policy_is_applied() {
+        let fixture = setup(false, false);
+        assert_eq!(fixture.allowlist.allows(None), None);
+        fixture.state.apply_stored(
+            None,
+            Some(json!({ "enabled": true })),
+            Some(json!({ "attempts": 4, "window_secs": 120, "ban_secs": 600 })),
+        );
+        assert!(fixture.sessions.require_mfa());
+        assert_eq!(fixture.state.lockout().attempts, 4);
+        assert_eq!(fixture.allowlist.allows(None), Some(true));
+        // A corrupt stored list keeps it closed.
+        let corrupt = setup(false, false);
+        corrupt
+            .state
+            .apply_stored(Some(json!({ "cidrs": ["bogus"] })), None, None);
+        assert_eq!(corrupt.allowlist.allows(None), None);
     }
 
     async fn login(fixture: &Fixture, username: &str) -> String {
@@ -777,6 +844,8 @@ mod tests {
         };
         assert_eq!(status("192.0.2.9").await, StatusCode::SERVICE_UNAVAILABLE);
         list.set(Vec::new(), RelayAcl::default());
+        assert_eq!(status("192.0.2.9").await, StatusCode::SERVICE_UNAVAILABLE);
+        list.mark_ready();
         assert_eq!(status("192.0.2.9").await, StatusCode::OK);
         let networks = vec!["192.0.2.0/24".to_owned()];
         list.set(networks.clone(), parse_networks(&networks).unwrap());
@@ -785,22 +854,24 @@ mod tests {
         assert_eq!(status("198.51.100.1").await, StatusCode::FORBIDDEN);
         let (unknown, _) = call(&app, "GET", "/api/v1/admin/x", None, None, "").await;
         assert_eq!(unknown, StatusCode::FORBIDDEN);
-        // The environment escape hatch ignores the list.
+        // The environment escape hatch ignores the list, but still waits
+        // until the stored MFA and lockout policies are applied.
         let off = AdminAllowlist::new(true);
         let open = with_allowlist(
             Router::new().route("/api/v1/admin/x", get(|| async { "ok" })),
-            off,
+            off.clone(),
         );
-        let (status, _) = call(
-            &open,
-            "GET",
-            "/api/v1/admin/x",
-            None,
-            Some("198.51.100.1"),
-            "",
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
+        let outsider = || {
+            let open = open.clone();
+            async move {
+                call(&open, "GET", "/api/v1/admin/x", None, Some("198.51.100.1"), "")
+                    .await
+                    .0
+            }
+        };
+        assert_eq!(outsider().await, StatusCode::SERVICE_UNAVAILABLE);
+        off.mark_ready();
+        assert_eq!(outsider().await, StatusCode::OK);
     }
 
     #[test]

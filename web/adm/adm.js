@@ -3244,7 +3244,12 @@
       if (filters.action) params.set("action", filters.action);
       // Dates are local days; the end day is included.
       if (filters.from) params.set("from", new Date(`${filters.from}T00:00:00`).toISOString());
-      if (filters.to) params.set("to", new Date(new Date(`${filters.to}T00:00:00`).getTime() + 86400000).toISOString());
+      if (filters.to) {
+        // Next local midnight (calendar day, so DST days stay whole).
+        const end = new Date(`${filters.to}T00:00:00`);
+        end.setDate(end.getDate() + 1);
+        params.set("to", end.toISOString());
+      }
       if (filters.q) params.set("q", filters.q);
       if (before) params.set("before", before);
       return `/audit?${params}`;
@@ -3264,23 +3269,41 @@
         : node("div", "adm-listempty", t("No audit entries match.")));
     };
     let next = null;
-    async function fetchPage() {
+    // A new search bumps the generation: older answers are dropped. One page
+    // load at a time, so "Load more" cannot fetch the same page twice.
+    let generation = 0;
+    let loading = false;
+    async function fetchPage(fresh = false) {
+      if (fresh) {
+        generation += 1;
+        pages.length = 0;
+        next = null;
+      } else if (loading) {
+        return;
+      }
+      const mine = generation;
+      loading = true;
+      more.disabled = true;
       try {
         const data = await api(query(next));
+        if (mine !== generation) return;
         pages.push(data.entries || []);
         next = data.next;
         more.hidden = !next;
         draw();
       } catch (error) {
-        handleError(error);
+        if (mine === generation) handleError(error);
+      } finally {
+        if (mine === generation) {
+          loading = false;
+          more.disabled = false;
+        }
       }
     }
     const actions = node("div", "adm-form__actions");
     actions.appendChild(button("Search", "mt-btn mt-btn--primary", () => {
       Object.assign(filters, { actor: actor.value.trim(), action: action.value.trim(), from: from.value, to: to.value, q: q.value.trim() });
-      pages.length = 0;
-      next = null;
-      fetchPage();
+      fetchPage(true);
     }));
     actions.appendChild(button("Clear", "mt-btn", () => {
       state.auditFilters = null;

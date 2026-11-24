@@ -1055,19 +1055,6 @@ async fn add_app_password(
     let domain = address
         .rsplit_once('@')
         .map(|(_, domain)| domain.to_owned());
-    match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM rmail.admin_mailbox_list($1)
-            WHERE lower(address) = $2 AND NOT redirect_only)",
-    )
-    .bind(&domain)
-    .bind(&address)
-    .fetch_one(&state.pool)
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
-        Err(error) => return db_error(error),
-    }
     // 80 random bits, grouped for typing on a phone.
     let Some(raw) = crate::util::random_hex(10) else {
         return reply(
@@ -1090,17 +1077,38 @@ async fn add_app_password(
         Ok(Ok(hash)) => hash,
         _ => return reply(StatusCode::SERVICE_UNAVAILABLE, "password hashing failed"),
     };
-    let id = match sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT rmail.mailbox_app_password_add($1, $2, $3)",
-    )
-    .bind(&address)
-    .bind(&name)
-    .bind(&hash)
-    .fetch_one(&state.pool)
-    .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => {
+    // Under the mailbox delete's address lock: the mailbox exists when the
+    // row is added, and a delete committing meanwhile removes it with the rest.
+    let added = async {
+        let mut tx = state.pool.begin().await?;
+        lock_address(&mut tx, &address).await?;
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM rmail.admin_mailbox_list($1)
+                WHERE lower(address) = $2 AND NOT redirect_only)",
+        )
+        .bind(&domain)
+        .bind(&address)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Ok(None);
+        }
+        let id = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT rmail.mailbox_app_password_add($1, $2, $3)",
+        )
+        .bind(&address)
+        .bind(&name)
+        .bind(&hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(Some(id))
+    }
+    .await;
+    let id = match added {
+        Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+        Ok(Some(Some(id))) => id,
+        Ok(Some(None)) => {
             return reply(
                 StatusCode::CONFLICT,
                 "this mailbox already has the most app passwords; revoke one first",

@@ -34,7 +34,7 @@ pub fn init(pool: PgPool, sessions: Arc<crate::admin_session::SessionStore>) {
 /// token (API tokens), never the token itself.
 pub fn actor(headers: &HeaderMap) -> String {
     if let Some((name, role)) = GLOBAL.get().and_then(|(_, sessions)| {
-        sessions.session_account(headers, crate::failure_throttle::now_ms())
+        sessions.audit_account(headers, crate::failure_throttle::now_ms())
     }) {
         return format!("{}:{name}", role.as_str());
     }

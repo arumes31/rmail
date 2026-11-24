@@ -385,6 +385,10 @@ async fn app_passwords_contract(
     let (status, _) = call(router, "POST", uri, Some(r#"{"name":"six"}"#)).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
+    // The id must belong to the address in the path.
+    let foreign = format!("/api/v1/admin/mailboxes/other@native.test/app-passwords/{id}");
+    let (status, _) = call(router, "DELETE", &foreign, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(router, "DELETE", &format!("{uri}/{id}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = call(router, "DELETE", &format!("{uri}/{id}"), None).await;
@@ -1055,6 +1059,32 @@ async fn mailbox_admin_postgres_contract() {
             .await
             .unwrap();
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        // ActiveSync accepts an app password until it is revoked.
+        let apps = "/api/v1/admin/mailboxes/ann@native.test/app-passwords";
+        let (status, created) = call(&router, "POST", apps, Some(r#"{"name":"eas"}"#)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let app_password = created["password"].as_str().unwrap().to_owned();
+        let eas_options = |password: String| {
+            let eas = eas.clone();
+            async move {
+                eas.oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/Microsoft-Server-ActiveSync")
+                        .header(header::AUTHORIZATION, basic(&password))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(eas_options(app_password.clone()).await, StatusCode::OK);
+        let uri = format!("{apps}/{}", created["id"]);
+        let (status, _) = call(&router, "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(eas_options(app_password).await, StatusCode::UNAUTHORIZED);
         let folder_sync = encode(
             &Element::new("FolderHierarchy:FolderSync")
                 .with(Element::text("FolderHierarchy:SyncKey", "0")),

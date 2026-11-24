@@ -328,7 +328,9 @@ impl SessionStore {
         let release = || self.failures.release_login(&keys);
         match verify_admin(lookup, &username, password).await {
             Ok(Some(identity)) => {
-                let enroll_only = match lookup.totp(&username).await {
+                let totp = lookup.totp(&username).await;
+                let password_only = matches!(totp, Ok(None));
+                let enroll_only = match totp {
                     // An enrol-only session could add the caller's own factor:
                     // an account that already has a passkey signs in with it.
                     Ok(None) if self.require_mfa() => match lookup.has_passkey(&username).await {
@@ -376,6 +378,8 @@ impl SessionStore {
                 };
                 self.failures.succeed_login(&keys);
                 lookup.record_login(identity.id).await;
+                // Enforcement may have been switched on during the awaits above.
+                let enroll_only = enroll_only || (password_only && self.require_mfa());
                 let role = identity.role;
                 self.grant_session(role, Some(identity), now_ms, enroll_only)
             }
@@ -570,6 +574,16 @@ impl SessionStore {
                 .get(&hash(token))
                 .is_some_and(|session| session.enroll_only && session.live(now_ms))
         })
+    }
+
+    /// The account of a live session for the audit log only, enrol-only
+    /// sessions included (they may add a second factor). Grants nothing.
+    pub fn audit_account(&self, headers: &HeaderMap, now_ms: u64) -> Option<(String, Role)> {
+        let key = hash(bearer(headers)?);
+        let state = self.state.lock().ok()?;
+        let session = state.sessions.get(&key).filter(|s| s.live(now_ms))?;
+        let user = session.user.as_ref()?;
+        Some((user.username.clone(), session.role))
     }
 
     /// The account username of a live admin *session* (never a machine
@@ -957,21 +971,21 @@ async fn logout(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -
 async fn session_user(
     state: &SessionWebState,
     headers: &HeaderMap,
-) -> Result<String, SessionError> {
+) -> Result<(Role, String), SessionError> {
     match state
         .store
         .recheck(state.lookup.as_ref(), headers, unix_ms())
         .await
     {
-        Ok((_, Some(username))) => Ok(username),
+        Ok((role, Some(username))) => Ok((role, username)),
         Ok((_, None)) => Err(SessionError::Unauthorized),
         Err(error) => Err(error),
     }
 }
 
 async fn totp_status(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -> Response {
-    let username = match session_user(&state, &headers).await {
-        Ok(username) => username,
+    let (_, username) = match session_user(&state, &headers).await {
+        Ok(pair) => pair,
         Err(error) => return error_response(error),
     };
     match state.lookup.totp(&username).await {
@@ -1024,8 +1038,8 @@ async fn totp_enable(
     client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
     Json(request): Json<TotpRequest>,
 ) -> Response {
-    let username = match session_user(&state, &headers).await {
-        Ok(username) => username,
+    let (role, username) = match session_user(&state, &headers).await {
+        Ok(pair) => pair,
         Err(error) => return error_response(error),
     };
     let Some(secret) = request.secret else {
@@ -1064,8 +1078,9 @@ async fn totp_enable(
     }
     match state.lookup.set_totp(&username, Some(secret)).await {
         Ok(true) => {
-            crate::admin_audit::record_global(
-                &headers,
+            // Named explicitly: an enrol-only session has no audit actor.
+            crate::admin_audit::record_as_global(
+                &format!("{}:{username}", role.as_str()),
                 client.map(|axum::extract::Extension(addr)| addr.0),
                 "session.totp.enable",
                 &username,
@@ -1085,8 +1100,8 @@ async fn totp_disable(
     client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
     Json(request): Json<TotpRequest>,
 ) -> Response {
-    let username = match session_user(&state, &headers).await {
-        Ok(username) => username,
+    let (role, username) = match session_user(&state, &headers).await {
+        Ok(pair) => pair,
         Err(error) => return error_response(error),
     };
     let password = request.password.map(zeroize::Zeroizing::new);
@@ -1114,8 +1129,8 @@ async fn totp_disable(
     }
     match state.lookup.set_totp(&username, None).await {
         Ok(true) => {
-            crate::admin_audit::record_global(
-                &headers,
+            crate::admin_audit::record_as_global(
+                &format!("{}:{username}", role.as_str()),
                 client.map(|axum::extract::Extension(addr)| addr.0),
                 "session.totp.disable",
                 &username,
@@ -1472,6 +1487,12 @@ mod tests {
             SessionError::Unauthorized
         );
         assert!(store.session_admin(&headers, 1_000).is_none());
+        assert!(store.session_account(&headers, 1_000).is_none());
+        // The audit log still names the account (enrolment is audited).
+        assert_eq!(
+            store.audit_account(&headers, 1_000),
+            Some((ADMIN.to_owned(), Role::Admin))
+        );
         assert!(!SessionAuthorizer::new(store.clone(), Role::Viewer).authorize_at(&headers, 1_000));
         // whoami and the TOTP/passkey enrolment handlers (`recheck`) accept it.
         assert_eq!(

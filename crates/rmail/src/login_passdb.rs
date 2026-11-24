@@ -234,10 +234,14 @@ impl PassdbAuth {
         let started = std::time::Instant::now();
         let mut result = authenticate(&self.pool, &self.policy, login, password, tls).await;
         // IMAP, POP3 and ManageSieve also accept the mailbox's app passwords.
-        if matches!(result, Ok(LoginCheck::Rejected))
-            && let Some(verified) = app_password(&self.pool, &self.policy, login, password).await
-        {
-            result = Ok(verified);
+        if matches!(result, Ok(LoginCheck::Rejected)) {
+            match app_password(&self.pool, &self.policy, login, password).await {
+                Ok(Some(verified)) => result = Ok(verified),
+                Ok(None) => {}
+                // No verdict: the password may be an app password, so this is
+                // not a failed attempt (the callers do not count it).
+                Err(error) => result = Err(error),
+            }
         }
         // Same answer time for hits, misses and cheap imported hashes.
         crate::admin_session::pad_verification(started).await;
@@ -247,16 +251,18 @@ impl PassdbAuth {
 
 /// `Verified` when `password` is one of the login's app passwords (migration
 /// 50, enabled mailboxes of the active generation only); `None` otherwise,
-/// also when the lookup fails (the main password already said no).
+/// `Err` when the lookup fails or times out (no verdict).
 async fn app_password(
     pool: &PgPool,
     policy: &PassdbPolicy,
     login: &str,
     password: &[u8],
-) -> Option<LoginCheck> {
-    let (username, domain) = normalized_login(login, policy.default_domain.as_deref()).ok()?;
+) -> Result<Option<LoginCheck>, PassdbError> {
+    let Ok((username, domain)) = normalized_login(login, policy.default_domain.as_deref()) else {
+        return Ok(None);
+    };
     if password.is_empty() || password.len() > policy.max_password_bytes {
-        return None;
+        return Ok(None);
     }
     let rows: Vec<(i64, String)> = tokio::time::timeout(
         policy.operation_timeout,
@@ -266,10 +272,10 @@ async fn app_password(
             .fetch_all(pool),
     )
     .await
-    .ok()?
-    .ok()?;
+    .map_err(|_| PassdbError::Timeout)?
+    .map_err(|_| PassdbError::Unavailable)?;
     if rows.is_empty() {
-        return None;
+        return Ok(None);
     }
     let secret = Zeroizing::new(password.to_vec());
     let max_rounds = policy.max_rounds_total;
@@ -282,7 +288,10 @@ async fn app_password(
         })
     })
     .await
-    .ok()??;
+    .map_err(|_| PassdbError::Unavailable)?;
+    let Some(matched) = matched else {
+        return Ok(None);
+    };
     let pool = pool.clone();
     tokio::spawn(async move {
         let _ = sqlx::query("SELECT rmail.mailbox_app_password_used($1)")
@@ -290,7 +299,7 @@ async fn app_password(
             .execute(&pool)
             .await;
     });
-    Some(LoginCheck::Verified { username, domain })
+    Ok(Some(LoginCheck::Verified { username, domain }))
 }
 
 /// Authenticate one IMAP/POP3 login against the active passdb projection.
@@ -384,6 +393,25 @@ pub fn valid_domain(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unreachable_app_password_lookup_is_no_verdict_not_a_failure() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(300))
+            .connect_lazy("postgres://rmail_dovecot:unused@127.0.0.1:1/rmail")
+            .unwrap();
+        let policy = PassdbPolicy::default();
+        let result = app_password(&pool, &policy, "ann@example.test", b"secret").await;
+        assert!(
+            matches!(result, Err(PassdbError::Unavailable | PassdbError::Timeout)),
+            "{result:?}"
+        );
+        // Nothing to look up: a plain miss.
+        assert_eq!(
+            app_password(&pool, &policy, "ann@example.test", b"").await,
+            Ok(None)
+        );
+    }
 
     // Public synthetic fixture, also exercised against Dovecot.
     const PASSWORD: &[u8] = b"Rmail-synthetic-login-42";
