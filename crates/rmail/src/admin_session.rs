@@ -142,6 +142,16 @@ impl Role {
 /// is accepted only on requests that carry it.
 pub const READ_ONLY_MARKER: &str = "x-rmail-read-only";
 
+/// Set by the same layer on GET/HEAD only (unlike [`READ_ONLY_MARKER`], never
+/// on the own-passkey writes viewers may make); read-only API tokens need it.
+pub const SAFE_METHOD_MARKER: &str = "x-rmail-safe-method";
+
+pub(crate) fn safe_method_request(headers: &HeaderMap) -> bool {
+    headers
+        .get(SAFE_METHOD_MARKER)
+        .is_some_and(|value| value.as_bytes() == b"1")
+}
+
 fn read_only_request(headers: &HeaderMap) -> bool {
     headers
         .get(READ_ONLY_MARKER)
@@ -158,6 +168,8 @@ pub struct SessionLimits {
     /// gets a session that can only enrol TOTP or a passkey. Off here so
     /// library callers keep the old behavior; `serve` turns it on by default.
     pub require_mfa: bool,
+    /// `ADMIN_REQUIRE_MFA=true`: the admin settings cannot turn it off.
+    pub mfa_forced: bool,
 }
 
 impl Default for SessionLimits {
@@ -168,6 +180,7 @@ impl Default for SessionLimits {
             max_failures: 5,
             failure_window: Duration::from_secs(15 * 60),
             require_mfa: false,
+            mfa_forced: false,
         }
     }
 }
@@ -249,6 +262,8 @@ pub struct SessionStore {
     limits: SessionLimits,
     failures: crate::failure_throttle::FailureThrottle,
     state: Mutex<StoreState>,
+    /// Starts as `limits.require_mfa`; the admin security settings change it.
+    require_mfa: std::sync::atomic::AtomicBool,
 }
 
 impl SessionStore {
@@ -265,7 +280,25 @@ impl SessionStore {
             state: Mutex::new(StoreState {
                 sessions: BTreeMap::new(),
             }),
+            require_mfa: std::sync::atomic::AtomicBool::new(limits.require_mfa),
         })
+    }
+
+    /// Whether password-only sign-ins are limited to enrolling a second factor.
+    pub fn require_mfa(&self) -> bool {
+        self.limits.mfa_forced || self.require_mfa.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `ADMIN_REQUIRE_MFA=true` keeps two-factor sign-in required.
+    pub fn mfa_forced(&self) -> bool {
+        self.limits.mfa_forced
+    }
+
+    /// The admin setting (ignored while [`Self::mfa_forced`]). Sessions
+    /// already granted keep their rights until they end.
+    pub fn set_require_mfa(&self, on: bool) {
+        self.require_mfa
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Verify credentials (plus the authenticator code for accounts with
@@ -298,19 +331,17 @@ impl SessionStore {
                 let enroll_only = match lookup.totp(&username).await {
                     // An enrol-only session could add the caller's own factor:
                     // an account that already has a passkey signs in with it.
-                    Ok(None) if self.limits.require_mfa => {
-                        match lookup.has_passkey(&username).await {
-                            Ok(false) => true,
-                            Ok(true) => {
-                                release();
-                                return Err(SessionError::PasskeyRequired);
-                            }
-                            Err(()) => {
-                                release();
-                                return Err(SessionError::Verifier);
-                            }
+                    Ok(None) if self.require_mfa() => match lookup.has_passkey(&username).await {
+                        Ok(false) => true,
+                        Ok(true) => {
+                            release();
+                            return Err(SessionError::PasskeyRequired);
                         }
-                    }
+                        Err(()) => {
+                            release();
+                            return Err(SessionError::Verifier);
+                        }
+                    },
                     Ok(None) => false,
                     Ok(Some(secret)) => {
                         let now = now_ms / 1000;
@@ -861,7 +892,8 @@ async fn login(
 ) -> Response {
     let now = unix_ms();
     let password = zeroize::Zeroizing::new(request.password);
-    match state
+    let client = client.map(|axum::extract::Extension(addr)| addr.0);
+    let result = state
         .store
         .login_with_code(
             state.lookup.as_ref(),
@@ -869,10 +901,21 @@ async fn login(
             password.as_bytes(),
             request.code.as_deref(),
             now,
-            client.map(|axum::extract::Extension(addr)| addr.0),
+            client,
         )
-        .await
-    {
+        .await;
+    if let (Ok((_, role, _)), Some(username)) = (&result, normalize_username(&request.username)) {
+        // Feeds the "sign-in from a new address" security alert.
+        crate::admin_audit::record_as_global(
+            &format!("{}:{username}", role.as_str()),
+            client,
+            "session.login",
+            &username,
+            json!({}),
+        )
+        .await;
+    }
+    match result {
         Ok((token, role, expires_at)) => Json(json!({
             "mfa_enrollment_required": state.store.token_enroll_only(&token, now),
             "domains": state.store.token_domains(&token, now).unwrap_or_default(),
@@ -978,6 +1021,7 @@ async fn confirm_password(
 async fn totp_enable(
     State(state): State<Arc<SessionWebState>>,
     headers: HeaderMap,
+    client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
     Json(request): Json<TotpRequest>,
 ) -> Response {
     let username = match session_user(&state, &headers).await {
@@ -1019,7 +1063,17 @@ async fn totp_enable(
             .into_response();
     }
     match state.lookup.set_totp(&username, Some(secret)).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            crate::admin_audit::record_global(
+                &headers,
+                client.map(|axum::extract::Extension(addr)| addr.0),
+                "session.totp.enable",
+                &username,
+                json!({}),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         _ => error_response(SessionError::Verifier),
     }
 }
@@ -1028,6 +1082,7 @@ async fn totp_enable(
 async fn totp_disable(
     State(state): State<Arc<SessionWebState>>,
     headers: HeaderMap,
+    client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
     Json(request): Json<TotpRequest>,
 ) -> Response {
     let username = match session_user(&state, &headers).await {
@@ -1058,7 +1113,17 @@ async fn totp_disable(
         Err(()) => return error_response(SessionError::Verifier),
     }
     match state.lookup.set_totp(&username, None).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            crate::admin_audit::record_global(
+                &headers,
+                client.map(|axum::extract::Extension(addr)| addr.0),
+                "session.totp.disable",
+                &username,
+                json!({}),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         _ => error_response(SessionError::Verifier),
     }
 }

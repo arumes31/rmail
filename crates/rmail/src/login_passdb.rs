@@ -232,11 +232,65 @@ impl PassdbAuth {
         tls: bool,
     ) -> Result<LoginCheck, PassdbError> {
         let started = std::time::Instant::now();
-        let result = authenticate(&self.pool, &self.policy, login, password, tls).await;
+        let mut result = authenticate(&self.pool, &self.policy, login, password, tls).await;
+        // IMAP, POP3 and ManageSieve also accept the mailbox's app passwords.
+        if matches!(result, Ok(LoginCheck::Rejected))
+            && let Some(verified) = app_password(&self.pool, &self.policy, login, password).await
+        {
+            result = Ok(verified);
+        }
         // Same answer time for hits, misses and cheap imported hashes.
         crate::admin_session::pad_verification(started).await;
         result
     }
+}
+
+/// `Verified` when `password` is one of the login's app passwords (migration
+/// 50, enabled mailboxes of the active generation only); `None` otherwise,
+/// also when the lookup fails (the main password already said no).
+async fn app_password(
+    pool: &PgPool,
+    policy: &PassdbPolicy,
+    login: &str,
+    password: &[u8],
+) -> Option<LoginCheck> {
+    let (username, domain) = normalized_login(login, policy.default_domain.as_deref()).ok()?;
+    if password.is_empty() || password.len() > policy.max_password_bytes {
+        return None;
+    }
+    let rows: Vec<(i64, String)> = tokio::time::timeout(
+        policy.operation_timeout,
+        sqlx::query_as("SELECT id, password FROM rmail.mailbox_app_password_hashes($1, $2)")
+            .bind(&username)
+            .bind(&domain)
+            .fetch_all(pool),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if rows.is_empty() {
+        return None;
+    }
+    let secret = Zeroizing::new(password.to_vec());
+    let max_rounds = policy.max_rounds_total;
+    let matched = tokio::task::spawn_blocking(move || {
+        let mut budget = max_rounds;
+        rows.into_iter().find_map(|(id, hash)| {
+            let prepared = prepare_sha512(&hash, budget).ok()?;
+            budget = budget.saturating_sub(prepared.rounds());
+            prepared.verify(&secret).ok()?.then_some(id)
+        })
+    })
+    .await
+    .ok()??;
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let _ = sqlx::query("SELECT rmail.mailbox_app_password_used($1)")
+            .bind(matched)
+            .execute(&pool)
+            .await;
+    });
+    Some(LoginCheck::Verified { username, domain })
 }
 
 /// Authenticate one IMAP/POP3 login against the active passdb projection.

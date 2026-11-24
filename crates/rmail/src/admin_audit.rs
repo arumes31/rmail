@@ -3,7 +3,7 @@
 //! append and list, through SECURITY DEFINER functions.
 //!
 //! ```text
-//! GET /api/v1/admin/audit[?limit=200&since=2026-11-01T00:00:00Z]
+//! GET /api/v1/admin/audit[?actor=&action=token.&from=&to=&q=&before=&limit=100]
 //! ```
 
 use std::net::IpAddr;
@@ -111,16 +111,55 @@ pub async fn record_global(
     }
 }
 
+/// [`record`] with an explicit actor, for requests that carry no session yet
+/// (the password sign-in itself).
+pub async fn record_as_global(
+    actor: &str,
+    client_ip: Option<IpAddr>,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) {
+    let Some((pool, _)) = GLOBAL.get() else {
+        return;
+    };
+    let result = sqlx::query("SELECT rmail.admin_audit_record($1,$2,$3,$4::inet,$5)")
+        .bind(actor)
+        .bind(action)
+        .bind(truncate_target(target))
+        .bind(client_ip.map(|ip| ip.to_string()))
+        .bind(detail)
+        .execute(pool)
+        .await;
+    if result.is_err() {
+        eprintln!("rmail: admin audit write failed for action {action}");
+    }
+}
+
 pub struct AuditAdminState {
     pool: PgPool,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
 }
 
+/// Filters of the audit log page. Domain admins never reach this route
+/// ([`crate::admin_scope::route_allowed`]); viewers may read it.
 #[derive(Deserialize)]
 struct AuditQuery {
     limit: Option<i32>,
-    /// RFC 3339 timestamp.
+    /// RFC 3339 timestamp (older name of `from`).
     since: Option<String>,
+    /// Entries at or after this RFC 3339 time.
+    from: Option<String>,
+    /// Entries before this RFC 3339 time.
+    to: Option<String>,
+    /// Part of the actor (`admin:ops`, `token:ab12…`).
+    actor: Option<String>,
+    /// Action prefix (`token.` or `token.create`).
+    action: Option<String>,
+    /// Text in the target, detail or client IP.
+    q: Option<String>,
+    /// Keyset paging: entries with a smaller id (the previous page's `next`).
+    before: Option<i64>,
 }
 
 impl AuditAdminState {
@@ -139,6 +178,17 @@ fn reply(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
+/// A trimmed, non-empty filter of at most `max` bytes; `Err` when longer.
+fn filter(value: Option<&str>, max: usize) -> Result<Option<&str>, ()> {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.len() > max || value.chars().any(char::is_control) => Err(()),
+        other => Ok(other),
+    }
+}
+
+/// Default page size of the audit log.
+const PAGE: i32 = 100;
+
 async fn list(
     State(state): State<Arc<AuditAdminState>>,
     headers: HeaderMap,
@@ -147,20 +197,47 @@ async fn list(
     if !state.authorizer.authorize(&headers) {
         return reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let since = query
-        .since
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if since.is_some_and(|s| s.len() > 64) {
-        return reply(StatusCode::BAD_REQUEST, "invalid since");
+    let Ok(from) = filter(query.from.as_deref().or(query.since.as_deref()), 64) else {
+        return reply(StatusCode::BAD_REQUEST, "invalid from");
+    };
+    let Ok(to) = filter(query.to.as_deref(), 64) else {
+        return reply(StatusCode::BAD_REQUEST, "invalid to");
+    };
+    let Ok(actor) = filter(query.actor.as_deref(), 320) else {
+        return reply(StatusCode::BAD_REQUEST, "invalid actor");
+    };
+    let Ok(text) = filter(query.q.as_deref(), 200) else {
+        return reply(StatusCode::BAD_REQUEST, "invalid search text");
+    };
+    let action = match filter(query.action.as_deref(), 64) {
+        Ok(action)
+            if action.is_none_or(|action| {
+                action.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'.' | b'-')
+                })
+            }) =>
+        {
+            action
+        }
+        _ => return reply(StatusCode::BAD_REQUEST, "invalid action"),
+    };
+    if query.before.is_some_and(|before| before <= 0) {
+        return reply(StatusCode::BAD_REQUEST, "invalid page");
     }
+    let limit = query.limit.unwrap_or(PAGE).clamp(1, 500);
     let rows = sqlx::query(
         "SELECT id, at::text AS at, actor, action, target, client_ip, detail \
-         FROM rmail.admin_audit_list($1::timestamptz, $2)",
+         FROM rmail.admin_audit_search($1, $2, $3::timestamptz, $4::timestamptz, $5, $6, $7)",
     )
-    .bind(since)
-    .bind(query.limit.unwrap_or(200))
+    .bind(actor)
+    .bind(action)
+    .bind(from)
+    .bind(to)
+    .bind(text)
+    .bind(query.before)
+    .bind(limit)
     .fetch_all(&state.pool)
     .await;
     match rows {
@@ -179,11 +256,15 @@ async fn list(
                     })
                 })
                 .collect();
-            Json(json!({ "entries": entries })).into_response()
+            // A full page may have more behind it.
+            let next = (entries.len() == limit as usize)
+                .then(|| entries.last().and_then(|entry| entry["id"].as_i64()))
+                .flatten();
+            Json(json!({ "entries": entries, "next": next })).into_response()
         }
-        // A malformed `since` fails the cast in the database (22007/22008).
+        // A malformed time fails the cast in the database (22007/22008).
         Err(sqlx::Error::Database(db)) if db.code().is_some_and(|code| code.starts_with("22")) => {
-            reply(StatusCode::BAD_REQUEST, "invalid since")
+            reply(StatusCode::BAD_REQUEST, "invalid date")
         }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "audit log unavailable"),
     }
@@ -208,6 +289,39 @@ mod tests {
         assert_eq!(actor(&headers), first);
         headers.insert(header::AUTHORIZATION, "Bearer other".parse().unwrap());
         assert_ne!(actor(&headers), first);
+    }
+
+    #[tokio::test]
+    async fn audit_search_is_authorized_and_validates_filters() {
+        use tower::ServiceExt;
+        const TOKEN: &str = "rmail-admin-token-0123456789";
+        let app = Arc::new(AuditAdminState::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://rmail_app:unused@127.0.0.1:1/rmail")
+                .unwrap(),
+            Arc::new(crate::admin_auth::StaticToken::new(TOKEN).unwrap()),
+        ))
+        .router();
+        let call = |uri: &str, token: bool| {
+            let mut builder = axum::http::Request::builder().uri(uri);
+            if token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+            }
+            app.clone()
+                .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+        };
+        let anonymous = call("/api/v1/admin/audit", false).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        for bad in [
+            "/api/v1/admin/audit?action=Token%25",
+            "/api/v1/admin/audit?before=0",
+            "/api/v1/admin/audit?q=a%0Ab",
+            &format!("/api/v1/admin/audit?actor={}", "a".repeat(321)),
+            &format!("/api/v1/admin/audit?from={}", "1".repeat(65)),
+        ] {
+            let response = call(bad, true).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 
     #[test]
