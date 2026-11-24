@@ -3413,9 +3413,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
     document.body.appendChild(pane);
     const start = plain ? body : editor;
-    (draft.to || mode === "draft" ? start : to).focus();
-    // Type above the quoted text and signature, not after them.
-    if (plain) {
+    // A new message starts in To; reply, forward and drafts with recipients in the body.
+    const inBody = Boolean(draft.to) || mode === "draft";
+    (inBody ? start : to).focus();
+    // Type above the quoted text and signature, not after them. A selection in
+    // the rich editor would also move focus there, so only when it has focus.
+    if (!inBody) {
+      body.scrollTop = 0;
+      editor.scrollTop = 0;
+    } else if (plain) {
       body.setSelectionRange(0, 0);
       body.scrollTop = 0;
     } else {
