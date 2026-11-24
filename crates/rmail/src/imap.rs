@@ -3724,16 +3724,25 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .unwrap_or(0)
             .saturating_add(1)
             .max(snapshot.uid_next);
+        // The folder's keywords in use; `\*`: clients may create more.
+        let mut keywords = BTreeSet::new();
+        for message in &snapshot.messages {
+            keywords.extend(message.flags.iter().filter(|flag| !flag.starts_with('\\')));
+        }
+        let mut flags = "\\Answered \\Flagged \\Deleted \\Seen \\Draft".to_owned();
+        for keyword in keywords {
+            flags.push(' ');
+            flags.push_str(keyword);
+        }
         let permanent = if read_only {
-            ""
+            String::new()
         } else {
-            // No `\*`: the Maildir store keeps only system flags, not keywords.
-            "\\Answered \\Flagged \\Deleted \\Seen \\Draft"
+            format!("{flags} \\*")
         };
         let status = if read_only { "READ-ONLY" } else { "READ-WRITE" };
         let command = if read_only { "EXAMINE" } else { "SELECT" };
         let mut lines = vec![
-            untagged("FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)"),
+            untagged(&format!("FLAGS ({flags})")),
             untagged(&format!("{count} EXISTS")),
             untagged("0 RECENT"),
             untagged(&format!(

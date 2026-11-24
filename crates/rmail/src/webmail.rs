@@ -49,6 +49,7 @@
 // Handlers return axum's `Response` as the error: it is the refusal to send.
 #![allow(clippy::result_large_err)]
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -182,6 +183,7 @@ impl WebmailState {
             .route("/api/v1/user/mail/sieve", axum::routing::put(put_sieve))
             .route("/api/v1/user/mail/prefs", get(get_prefs).put(put_prefs))
             .route("/api/v1/user/mail/trusted", post(set_trusted))
+            .route("/api/v1/user/mail/styles", post(set_styles))
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/password", post(change_password))
             .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
@@ -621,6 +623,18 @@ fn thread_groups(items: &[ThreadHeaders], owner: &[String]) -> Vec<usize> {
     (0..items.len()).map(|i| root(&mut parent, i)).collect()
 }
 
+/// Keyword flags (`$Pinned`, labels), without the `\` system flags.
+fn keywords(flags: &[String]) -> Vec<&str> {
+    flags
+        .iter()
+        .filter(|flag| !flag.starts_with('\\'))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Keyword the webmail pins messages with; pinned mail lists first.
+const PINNED: &str = "$Pinned";
+
 fn summarize(message: &Message) -> (Value, ThreadHeaders) {
     let fields = crate::mime::header_fields(&head_of(message));
     let field = |name: &str| {
@@ -657,6 +671,7 @@ fn summarize(message: &Message) -> (Value, ThreadHeaders) {
         "flagged": has(&message.flags, "\\Flagged"),
         "answered": has(&message.flags, "\\Answered"),
         "attachments": content_type.starts_with("multipart/mixed"),
+        "keywords": keywords(&message.flags),
     });
     (value, thread)
 }
@@ -685,10 +700,16 @@ async fn messages(
             .map_err(mailbox_error)?
             .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
         let total = snapshot.messages.len();
-        let (mut page, threads): (Vec<Value>, Vec<ThreadHeaders>) = snapshot
+        // Newest first with pinned mail ahead, one order for every page, so
+        // offsets stay consistent and pinned mail never repeats.
+        let (pinned, rest): (Vec<&Message>, Vec<&Message>) = snapshot
             .messages
             .iter()
             .rev()
+            .partition(|m| has(&m.flags, PINNED));
+        let (mut page, threads): (Vec<Value>, Vec<ThreadHeaders>) = pinned
+            .into_iter()
+            .chain(rest)
             .skip(offset)
             .take(limit)
             .map(summarize)
@@ -958,6 +979,7 @@ async fn message(
             "date": field("date"),
             "message_id": field("message-id"),
             "flagged": has(&message.flags, "\\Flagged"),
+            "keywords": keywords(&message.flags),
             "text": body("text/plain"),
             "html": html,
             "html_view": html_view,
@@ -1551,6 +1573,7 @@ async fn flags(
             !SETTABLE_FLAGS
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(flag))
+                && (flag.starts_with('\\') || !crate::maildir_mailbox::valid_keyword(flag))
         })
     {
         return reply(StatusCode::BAD_REQUEST, "invalid flags request");
@@ -1573,7 +1596,13 @@ async fn flags(
                             flags: flags.clone(),
                         },
                     )
-                    .map_err(mailbox_error)?;
+                    .map_err(|error| match error {
+                        MailboxError::Limit => reply(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "a folder holds at most 26 different labels",
+                        ),
+                        error => mailbox_error(error),
+                    })?;
             }
         }
         Ok(StatusCode::NO_CONTENT.into_response())
@@ -2401,6 +2430,70 @@ struct Prefs {
     /// messages show remote images. Changed only through `/mail/trusted`.
     #[serde(default)]
     trusted_senders: Vec<String>,
+    /// Label (keyword) name -> colour from [`STYLE_COLORS`]. Changed only
+    /// through `/mail/styles`, like the folder styles.
+    #[serde(default)]
+    label_colors: BTreeMap<String, String>,
+    /// Folder name -> colour and icon shown in the folder list.
+    #[serde(default)]
+    folder_styles: BTreeMap<String, FolderStyle>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+struct FolderStyle {
+    #[serde(default)]
+    color: String,
+    #[serde(default)]
+    icon: String,
+}
+
+/// The colours labels and folders can have (the webmail shows the same list).
+const STYLE_COLORS: [&str; 8] = [
+    "#d13438", "#ca5010", "#c19c00", "#498205", "#038387", "#0078d4", "#8764b8", "#69797e",
+];
+/// Icons a folder can have, from the shared icon font.
+const FOLDER_STYLE_ICONS: [&str; 12] = [
+    "Folder",
+    "FavoriteStar",
+    "Work",
+    "Home",
+    "People",
+    "Airplane",
+    "Calendar",
+    "Tag",
+    "Lock",
+    "Bookmarks",
+    "Mail",
+    "Archive",
+];
+const MAX_LABEL_COLORS: usize = 100;
+const MAX_FOLDER_STYLES: usize = 200;
+
+#[derive(Deserialize)]
+struct StylesRequest {
+    label_colors: Option<BTreeMap<String, String>>,
+    folder_styles: Option<BTreeMap<String, FolderStyle>>,
+}
+
+/// Labels are keywords without a leading `$`, each with a palette colour;
+/// folder styles use the palette (or none) and a known icon (or none).
+fn valid_styles(request: &StylesRequest) -> bool {
+    let color = |c: &str| STYLE_COLORS.contains(&c);
+    request.label_colors.as_ref().is_none_or(|labels| {
+        labels.len() <= MAX_LABEL_COLORS
+            && labels.iter().all(|(name, c)| {
+                crate::maildir_mailbox::valid_keyword(name) && !name.starts_with('$') && color(c)
+            })
+    }) && request.folder_styles.as_ref().is_none_or(|folders| {
+        folders.len() <= MAX_FOLDER_STYLES
+            && folders.iter().all(|(name, style)| {
+                !name.is_empty()
+                    && name.len() <= 128
+                    && !name.chars().any(char::is_control)
+                    && (style.color.is_empty() || color(&style.color))
+                    && (style.icon.is_empty() || FOLDER_STYLE_ICONS.contains(&style.icon.as_str()))
+            })
+    })
 }
 
 const MAX_TRUSTED_SENDERS: usize = 1000;
@@ -2641,7 +2734,7 @@ async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -
 async fn put_prefs(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
-    Json(mut prefs): Json<Prefs>,
+    Json(prefs): Json<Prefs>,
 ) -> Response {
     let Some(address) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
@@ -2672,20 +2765,54 @@ async fn put_prefs(
             "paste an ASCII-armored PGP public key (BEGIN PGP PUBLIC KEY BLOCK)",
         );
     }
-    // The settings page does not send the trusted senders; keep them.
-    prefs.trusted_senders = load_prefs(pool, &address).await.trusted_senders;
-    save_prefs(pool, &address, &prefs).await
+    // The settings page does not send the trusted senders or styles: write
+    // only its own fields, so a concurrent change to those is never lost.
+    let mut value = serde_json::to_value(&prefs).unwrap_or_default();
+    if let Some(fields) = value.as_object_mut() {
+        for kept in ["trusted_senders", "label_colors", "folder_styles"] {
+            fields.remove(kept);
+        }
+    }
+    merge_prefs(pool, &address, value).await
 }
 
-async fn save_prefs(pool: &sqlx::PgPool, address: &str, prefs: &Prefs) -> Response {
-    let value = serde_json::to_value(prefs).unwrap_or_default();
+/// Replace the label colours and/or folder styles (whichever is sent).
+async fn set_styles(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<StylesRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    if !valid_styles(&request) {
+        return reply(StatusCode::BAD_REQUEST, "invalid label or folder style");
+    }
+    let Some(pool) = &state.pool else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    // Only the sent map, in one statement: a label save and a folder save
+    // at the same time both stay.
+    let mut fields = serde_json::Map::new();
+    if let Some(labels) = request.label_colors {
+        fields.insert("label_colors".into(), json!(labels));
+    }
+    if let Some(folders) = request.folder_styles {
+        fields.insert("folder_styles".into(), json!(folders));
+    }
+    merge_prefs(pool, &address, Value::Object(fields)).await
+}
+
+/// Set the top-level fields of `fields` in the stored preferences atomically,
+/// keeping every other field.
+async fn merge_prefs(pool: &sqlx::PgPool, address: &str, fields: Value) -> Response {
     match sqlx::query(
         "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
+         ON CONFLICT (key) DO UPDATE SET value = rmail.server_settings.value || EXCLUDED.value,
             revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(prefs_key(address))
-    .bind(value)
+    .bind(fields)
     .execute(pool)
     .await
     {
@@ -2726,7 +2853,12 @@ async fn set_trusted(
         }
         prefs.trusted_senders.push(entry);
     }
-    save_prefs(pool, &address, &prefs).await
+    merge_prefs(
+        pool,
+        &address,
+        json!({ "trusted_senders": prefs.trusted_senders }),
+    )
+    .await
 }
 
 /// The mailbox address plus forward-only aliases (groups) that deliver to it.
@@ -4346,6 +4478,160 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn pins_and_labels_are_keywords_and_pinned_mail_lists_first() {
+        let (_dir, router, token, _) = setup();
+        let token = Some(token.as_str());
+        let page = |offset: usize| {
+            let router = router.clone();
+            async move {
+                let uri =
+                    format!("/api/v1/user/mail/messages?folder=INBOX&offset={offset}&limit=1");
+                let (_, body, _) = call(&router, "GET", &uri, token, None).await;
+                json_of(&body)
+            }
+        };
+        let first = page(1).await["messages"][0].clone();
+        assert_eq!(first["subject"], "First");
+        assert_eq!(first["keywords"], json!([]));
+        let uid = first["uid"].as_u64().unwrap();
+        let flags = |body: String| {
+            let router = router.clone();
+            async move {
+                call(
+                    &router,
+                    "POST",
+                    "/api/v1/user/mail/flags",
+                    token,
+                    Some(&body),
+                )
+                .await
+                .0
+            }
+        };
+        let status = flags(format!(
+            r#"{{"folder":"INBOX","uids":[{uid}],"add":["$Pinned","Work"]}}"#
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // The older, pinned message is first on page one and not repeated on page two.
+        let one = page(0).await;
+        assert_eq!(one["total"], 2);
+        assert_eq!(one["messages"][0]["uid"], uid);
+        assert_eq!(one["messages"][0]["keywords"], json!(["$Pinned", "Work"]));
+        assert_eq!(page(1).await["messages"][0]["subject"], "Invoice");
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            &format!("/api/v1/user/mail/message?folder=INBOX&uid={uid}"),
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(json_of(&body)["keywords"], json!(["$Pinned", "Work"]));
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/search?folder=INBOX&q=hello",
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(
+            json_of(&body)["messages"][0]["keywords"],
+            json!(["$Pinned", "Work"])
+        );
+        // Not keywords: spaces, `\` and unknown system flags.
+        for bad in [r#""two words""#, r#""a\\b""#, r#""\\Recent""#, r#""""#] {
+            let status = flags(format!(
+                r#"{{"folder":"INBOX","uids":[{uid}],"add":[{bad}]}}"#
+            ))
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let status = flags(format!(
+            r#"{{"folder":"INBOX","uids":[{uid}],"remove":["$pinned"]}}"#
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(page(0).await["messages"][0]["subject"], "Invoice");
+        // Moving keeps the label, mapped into the target folder's keywords.
+        let body = format!(r#"{{"folder":"INBOX","uids":[{uid}],"to":"Junk"}}"#);
+        call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/move",
+            token,
+            Some(&body),
+        )
+        .await;
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/messages?folder=Junk",
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(json_of(&body)["messages"][0]["keywords"], json!(["Work"]));
+    }
+
+    #[tokio::test]
+    async fn label_colours_and_folder_styles_are_checked() {
+        let (_dir, router, token, _) = setup();
+        let token = Some(token.as_str());
+        for bad in [
+            r##"{"label_colors":{"Work":"#123456"}}"##,
+            r##"{"label_colors":{"$Pinned":"#d13438"}}"##,
+            r##"{"label_colors":{"two words":"#d13438"}}"##,
+            r##"{"folder_styles":{"Work":{"color":"red","icon":"Folder"}}}"##,
+            r##"{"folder_styles":{"Work":{"color":"","icon":"Unknown"}}}"##,
+        ] {
+            let (status, _, _) = call(
+                &router,
+                "POST",
+                "/api/v1/user/mail/styles",
+                token,
+                Some(bad),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let many: serde_json::Map<String, Value> = (0..=MAX_LABEL_COLORS)
+            .map(|i| (format!("l{i}"), json!("#d13438")))
+            .collect();
+        let body = json!({ "label_colors": many }).to_string();
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/styles",
+            token,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Valid, but this test server has no database to keep it in.
+        let good = r##"{"label_colors":{"Work":"#d13438"},"folder_styles":{"Junk":{"color":"#0078d4","icon":"Work"}}}"##;
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/styles",
+            token,
+            Some(good),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/styles",
+            None,
+            Some(good),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn read_flag_move_and_delete_through_the_api() {
         let (_dir, router, token, maildir_path) = setup();
         let token = Some(token.as_str());
@@ -4489,7 +4775,7 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         .await;
         assert_eq!(json_of(&body)["total"], 0);
 
-        let bad = r#"{"folder":"INBOX","uids":[1],"add":["$Evil"]}"#;
+        let bad = r#"{"folder":"INBOX","uids":[1],"add":["\\Evil"]}"#;
         let (status, _, _) =
             call(&router, "POST", "/api/v1/user/mail/flags", token, Some(bad)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

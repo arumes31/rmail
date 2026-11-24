@@ -559,6 +559,81 @@ body.web.is-dark {
   background: var(--mt-bg);
 }
 
+/* Collapse arrow of a parent folder, in the row's left padding. */
+.web-nav__item {
+  position: relative;
+}
+
+.web-nav__caret {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  cursor: pointer;
+}
+
+.web-nav__item .web-nav__caret .icon {
+  flex: 0 0 auto;
+  width: auto;
+  font-size: 10px;
+}
+
+/* Labels (IMAP keywords): a coloured chip on list rows and in the reading header. */
+.web-label {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--label);
+  color: #fff;
+  font-family: var(--mt-font, inherit);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  vertical-align: middle;
+}
+
+.web-reading__labels .web-label {
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.web-label-dot {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.web-labels__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.web-labels__row .web-label {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: max-content;
+  margin: 0 auto 0 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-labels__row .mt-select {
+  flex: 0 0 140px;
+  width: 140px;
+}
+
+.web-row__flags .is-pinned {
+  color: var(--mt-accent-text);
+}
+
 .web-nav__item.is-selected {
   border-left-color: var(--mt-accent);
   background: var(--mt-selected);

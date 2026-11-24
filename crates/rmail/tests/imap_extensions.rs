@@ -304,11 +304,12 @@ fn a_cached_listing_still_reports_new_mail_and_flag_changes() {
 }
 
 #[test]
-fn store_keeps_dovecot_keyword_letters_and_permanentflags_has_no_keywords() {
+fn store_keeps_unnamed_dovecot_keyword_letters_and_permanentflags_allows_keywords() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("Maildir");
     Maildir::create(&path).unwrap();
-    // Migrated from Dovecot: keyword letters a, b beside system flags.
+    // Migrated from Dovecot: keyword letters a, b beside system flags, but
+    // no `dovecot-keywords` naming them, so they stay hidden and are kept.
     let unique = "1700000000.M1P1.old";
     std::fs::write(
         path.join("cur").join(format!("{unique}:2,FRSab")),
@@ -319,7 +320,7 @@ fn store_keeps_dovecot_keyword_letters_and_permanentflags_has_no_keywords() {
     let selected = reply_to(&mut session, "s1 SELECT INBOX\r\n");
     assert!(
         selected.contains(
-            "* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)] Permanent flags"
+            "* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] Permanent flags"
         ),
         "{selected}"
     );
@@ -337,6 +338,40 @@ fn store_keeps_dovecot_keyword_letters_and_permanentflags_has_no_keywords() {
         path.join("cur").join(format!("{unique}:2,Sab")).is_file(),
         "keywords lost on replace: {replaced}"
     );
+}
+
+#[test]
+fn keywords_are_stored_in_dovecot_format_and_listed_on_select() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    Maildir::create(&path).unwrap();
+    // Dovecot named letter a; c stays unnamed (hidden, but kept).
+    std::fs::write(path.join("dovecot-keywords"), "0 $Forwarded\n").unwrap();
+    let unique = "1700000000.M1P1.kw";
+    std::fs::write(
+        path.join("cur").join(format!("{unique}:2,Sac")),
+        b"Subject: kw\r\n\r\nbody\r\n",
+    )
+    .unwrap();
+    let mut session = maildir_session(&path);
+    let selected = reply_to(&mut session, "s1 SELECT INBOX\r\n");
+    assert!(
+        selected.contains("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)"),
+        "{selected}"
+    );
+    let stored = reply_to(&mut session, "k1 STORE 1 +FLAGS (Work)\r\n");
+    assert!(
+        stored.contains("* 1 FETCH (FLAGS ($Forwarded Work \\Seen))"),
+        "{stored}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("dovecot-keywords")).unwrap(),
+        "0 $Forwarded\n1 Work\n"
+    );
+    assert!(path.join("cur").join(format!("{unique}:2,Sabc")).is_file());
+    let removed = reply_to(&mut session, "k2 STORE 1 -FLAGS (work $forwarded)\r\n");
+    assert!(removed.contains("* 1 FETCH (FLAGS (\\Seen))"), "{removed}");
+    assert!(path.join("cur").join(format!("{unique}:2,Sc")).is_file());
 }
 
 #[test]

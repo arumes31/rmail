@@ -19,6 +19,19 @@
     junk: "Blocked",
     archive: "Archive",
   };
+  // Label and folder colours, and folder icons: the same lists the server accepts.
+  const STYLE_COLORS = [
+    ["#d13438", "Red"], ["#ca5010", "Orange"], ["#c19c00", "Yellow"], ["#498205", "Green"],
+    ["#038387", "Teal"], ["#0078d4", "Blue"], ["#8764b8", "Purple"], ["#69797e", "Grey"],
+  ];
+  const FOLDER_STYLE_ICONS = [
+    ["Folder", "Folder"], ["FavoriteStar", "Star"], ["Work", "Work"], ["Home", "Home"],
+    ["People", "People"], ["Airplane", "Travel"], ["Calendar", "Calendar"], ["Tag", "Tag"],
+    ["Lock", "Lock"], ["Bookmarks", "Bookmarks"], ["Mail", "Mail"], ["Archive", "Archive folder"],
+  ];
+  // Pinned mail is the IMAP keyword $Pinned; labels are keywords without "$".
+  const PINNED = "$Pinned";
+  const COLLAPSED_KEY = "rmail.web.collapsed";
   const state = {
     token: null,
     address: "",
@@ -42,6 +55,9 @@
     threads: localSetting("rmail.web.threads") === "1",
     allFolders: false,
     canned: [],
+    // From the preferences: label name -> colour, folder -> { color, icon }.
+    labelColors: {},
+    folderStyles: {},
   };
 
   // Per-browser conveniences; the page works without storage.
@@ -374,6 +390,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       .then((prefs) => {
         state.signature = prefs.signature || "";
         state.canned = prefs.canned || [];
+        state.labelColors = prefs.label_colors || {};
+        state.folderStyles = prefs.folder_styles || {};
+        if (state.folders.length) renderFolders();
+        if (state.messages.length) renderList();
         if (!state.address && prefs.address) state.address = prefs.address;
         el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || "Signed in";
       })
@@ -418,11 +438,44 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return folders.slice().sort((a, b) => key(a) - key(b) || a.name.localeCompare(b.name));
   }
 
+  // A folder's icon: its chosen style, else the standard one.
+  function folderIcon(name) {
+    const style = state.folderStyles[name] || {};
+    const span = icon(style.icon || FOLDER_ICONS[name.toLowerCase()] || "Folder");
+    if (style.color) span.style.color = style.color;
+    return span;
+  }
+
+  // Collapsed parent folders, remembered per browser.
+  function collapsedFolders() {
+    try {
+      return new Set(JSON.parse(localSetting(COLLAPSED_KEY) || "[]"));
+    } catch (_) {
+      return new Set();
+    }
+  }
+
   async function loadFolders() {
     const data = await api("/mail/folders");
     state.folders = data.folders;
+    renderFolders();
+  }
+
+  function renderFolders() {
+    const data = { folders: state.folders };
     const nav = el("web-nav");
     nav.textContent = "";
+    const collapsed = collapsedFolders();
+    // Folder names are case-sensitive; only INBOX is matched in any case.
+    const under = (parent, name) =>
+      parent.toUpperCase() === "INBOX" ? name.toUpperCase().startsWith("INBOX.") : name.startsWith(`${parent}.`);
+    const toggleFolder = (name) => {
+      if (collapsed.has(name)) collapsed.delete(name);
+      else collapsed.add(name);
+      localSetting(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+      renderFolders();
+      nav.querySelector(`.web-nav__item[data-folder="${CSS.escape(name)}"]`)?.focus();
+    };
     // Standard folders always show; others when subscribed (shared with IMAP apps) or
     // holding unread mail, so folders that Sieve fileinto created are not missed.
     const shown = (folder) =>
@@ -432,18 +485,43 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       folder.name === state.folder ||
       FOLDER_ICONS[folder.name.toLowerCase()];
     const hidden = data.folders.filter((folder) => !shown(folder)).length;
+    // Inside a collapsed parent that is itself listed: hidden.
+    const folded = (folder) => data.folders.some((p) => collapsed.has(p.name) && shown(p) && under(p.name, folder.name));
     for (const folder of folderTree(data.folders)) {
-      if (!shown(folder)) continue;
+      if (!shown(folder) || folded(folder)) continue;
       const item = node("button", "web-nav__item");
       item.type = "button";
       item.dataset.folder = folder.name;
       const depth = folder.name.split(".").length - 1;
       if (depth) item.style.paddingLeft = `calc(18px + ${depth * 16}px)`;
       if (folder.name === state.folder) item.classList.add("is-selected");
-      if (folder.unread > 0) item.classList.add("is-unread");
-      item.appendChild(icon(FOLDER_ICONS[folder.name.toLowerCase()] || "Folder"));
+      // A collapsed parent counts its subfolders' unread mail too.
+      const children = data.folders.filter((f) => under(folder.name, f.name));
+      const closed = children.length > 0 && collapsed.has(folder.name);
+      const unread = folder.unread + (closed ? children.reduce((sum, f) => sum + f.unread, 0) : 0);
+      if (unread > 0) item.classList.add("is-unread");
+      if (children.length) {
+        // Not a nested button (the row is one): arrow keys toggle it from the keyboard.
+        const caret = node("span", "web-nav__caret");
+        caret.appendChild(icon(closed ? "ChevronRightSmall" : "ChevronDownSmall"));
+        caret.title = closed ? t("Expand") : t("Collapse");
+        caret.style.left = `${depth * 16}px`;
+        caret.addEventListener("click", (event) => {
+          event.stopPropagation();
+          toggleFolder(folder.name);
+        });
+        item.setAttribute("aria-expanded", String(!closed));
+        item.addEventListener("keydown", (event) => {
+          if ((event.key === "ArrowLeft" && !closed) || (event.key === "ArrowRight" && closed)) {
+            event.preventDefault();
+            toggleFolder(folder.name);
+          }
+        });
+        item.appendChild(caret);
+      }
+      item.appendChild(folderIcon(folder.name));
       item.appendChild(node("span", "web-nav__name", depth ? folder.name.split(".").pop() : folderLabel(folder.name)));
-      if (folder.unread > 0) item.appendChild(node("span", "web-nav__count", String(folder.unread)));
+      if (unread > 0) item.appendChild(node("span", "web-nav__count", String(unread)));
       if (!folder.subscribed) item.classList.add("is-unsubscribed");
       item.addEventListener("click", () => openFolder(folder.name));
       item.addEventListener("contextmenu", (event) => {
@@ -482,6 +560,150 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   function senderName(from) {
     const match = from.match(/^\s*"?([^"<]+?)"?\s*</);
     return (match ? match[1] : from).trim() || "(unknown sender)";
+  }
+
+  // ---- pins and labels (IMAP keywords) -----------------------------------------
+
+  const isLabel = (keyword) => !/^[$\\]/.test(keyword);
+  const hasKeyword = (message, keyword) => (message.keywords || []).some((k) => k.toLowerCase() === keyword.toLowerCase());
+  // An IMAP atom of up to 64 characters, not starting with "$" (reserved for keywords like $Pinned).
+  const validLabel = (name) => name.length <= 64 && /^[\x21-\x7e]+$/.test(name) && !/^\$|[(){%*"\\\]]/.test(name);
+
+  // The chosen colour, else a steady one from the palette.
+  function labelColor(name) {
+    if (state.labelColors[name]) return state.labelColors[name];
+    let hash = 0;
+    for (const ch of name) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+    return STYLE_COLORS[hash % STYLE_COLORS.length][0];
+  }
+
+  function labelChips(keywords) {
+    return (keywords || []).filter(isLabel).map((name) => {
+      const chip = node("span", "web-label", name);
+      chip.style.setProperty("--label", labelColor(name));
+      return chip;
+    });
+  }
+
+  // Coloured labels from the preferences and those on the listed mail.
+  function knownLabels() {
+    const names = new Map(Object.keys(state.labelColors).map((name) => [name.toLowerCase(), name]));
+    for (const message of state.messages) {
+      for (const k of message.keywords || []) if (isLabel(k) && !names.has(k.toLowerCase())) names.set(k.toLowerCase(), k);
+    }
+    return [...names.values()].sort((a, b) => a.localeCompare(b));
+  }
+
+  function selectedMessages() {
+    const uids = new Set(selection());
+    return state.messages.filter((m) => uids.has(m.uid) && (!m.folder || m.folder === state.folder));
+  }
+
+  async function saveStyles(body) {
+    try {
+      await api("/mail/styles", { method: "POST", body });
+      return true;
+    } catch (error) {
+      toast(error.message, "error");
+      return false;
+    }
+  }
+
+  // "Label ›": every label with a tick when all selected messages have it.
+  function labelChoices() {
+    const chosen = selectedMessages();
+    const list = node("div", "web-submenu__list");
+    for (const name of knownLabels()) {
+      const on = chosen.length > 0 && chosen.every((m) => hasKeyword(m, name));
+      const choice = node("button", "mt-flyout__item", name);
+      choice.type = "button";
+      choice.setAttribute("role", "menuitemcheckbox");
+      choice.setAttribute("aria-checked", String(on));
+      const mark = icon("CheckMark");
+      mark.style.visibility = on ? "visible" : "hidden";
+      const dot = node("span", "web-label-dot");
+      dot.style.background = labelColor(name);
+      choice.prepend(mark, dot);
+      choice.addEventListener("click", () => {
+        closeMenus();
+        setFlag(name, !on);
+      });
+      list.appendChild(choice);
+    }
+    if (!list.children.length) list.appendChild(node("div", "mt-flyout__item", t("No labels yet")));
+    const parts = [list, node("div", "mt-flyout__sep")];
+    for (const [label, run] of [[t("New label…"), newLabel], [t("Manage labels…"), manageLabels]]) {
+      const item = node("button", "mt-flyout__item", label);
+      item.type = "button";
+      item.addEventListener("click", () => {
+        closeMenus();
+        run();
+      });
+      parts.push(item);
+    }
+    return parts;
+  }
+
+  // A new label gets the next palette colour and goes on the selected mail.
+  function newLabel() {
+    const target = { folder: state.folder, uids: selection() };
+    askText(t("New label"), "", t("Add"), async (typed) => {
+      if (!validLabel(typed)) {
+        toast(t("A label is one word (no spaces) of up to 64 characters and does not start with $."), "error");
+        return false;
+      }
+      const name = knownLabels().find((known) => known.toLowerCase() === typed.toLowerCase()) || typed;
+      if (!state.labelColors[name]) {
+        const colors = { ...state.labelColors, [name]: STYLE_COLORS[Object.keys(state.labelColors).length % STYLE_COLORS.length][0] };
+        if (await saveStyles({ label_colors: colors })) state.labelColors = colors;
+      }
+      if (target.uids.length) await setFlag(name, true, target);
+      return true;
+    });
+  }
+
+  // Recolour labels or forget them (messages keep the label itself).
+  function manageLabels() {
+    const colors = { ...state.labelColors };
+    const box = node("div", "web-labels");
+    const render = () => {
+      box.textContent = "";
+      const names = [...new Set([...Object.keys(colors), ...knownLabels()])].sort((a, b) => a.localeCompare(b));
+      if (!names.length) box.appendChild(node("p", "web-setting__hint", t("No labels yet. Use “New label…” in the Label menu of a message.")));
+      for (const name of names) {
+        const row = node("div", "web-labels__row");
+        const chip = node("span", "web-label", name);
+        chip.style.setProperty("--label", colors[name] || labelColor(name));
+        const color = node("select", "mt-select");
+        color.setAttribute("aria-label", t("Colour of {name}", { name }));
+        for (const [value, label] of STYLE_COLORS) {
+          const option = node("option", "", t(label));
+          option.value = value;
+          color.appendChild(option);
+        }
+        color.value = colors[name] || labelColor(name);
+        color.addEventListener("change", () => {
+          colors[name] = color.value;
+          chip.style.setProperty("--label", color.value);
+        });
+        const remove = node("button", "mt-btn mt-btn--link", t("Remove"));
+        remove.type = "button";
+        remove.addEventListener("click", () => {
+          delete colors[name];
+          render();
+        });
+        row.append(chip, color);
+        if (colors[name]) row.appendChild(remove);
+        box.appendChild(row);
+      }
+    };
+    render();
+    dialog(t("Labels"), box, t("Save"), async () => {
+      if (!(await saveStyles({ label_colors: colors }))) return false;
+      state.labelColors = colors;
+      renderList();
+      return true;
+    });
   }
 
   function shortDate(value) {
@@ -592,6 +814,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const flags = node("span", "web-row__flags");
       if (group.some((m) => m.attachments)) flags.appendChild(Object.assign(icon("Attach"), { className: "icon icon--Attach is-attachment" }));
       if (group.some((m) => m.flagged)) flags.appendChild(icon("FlagSolid"));
+      if (group.some((m) => hasKeyword(m, PINNED))) {
+        const pin = Object.assign(icon("Pinned"), { className: "icon icon--Pinned is-pinned" });
+        pin.setAttribute("aria-hidden", "false");
+        pin.setAttribute("role", "img");
+        pin.setAttribute("aria-label", t("Pinned"));
+        flags.prepend(pin);
+      }
       side.appendChild(flags);
       side.appendChild(node("span", "web-row__date", shortDate(message.date || message.internal_date)));
       line1.appendChild(side);
@@ -599,6 +828,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const subjectLine = node("div", "web-row__subject", message.subject || "(no subject)");
       if (group.length > 1) subjectLine.prepend(node("span", "web-row__threadcount", String(group.length)));
       if (message.folder) subjectLine.prepend(node("span", "web-row__folder", folderLabel(message.folder)));
+      const labels = [...new Set(group.flatMap((m) => m.keywords || []))];
+      subjectLine.append(...labelChips(labels));
       main.appendChild(subjectLine);
       row.appendChild(main);
       // Ctrl/Cmd+click ticks one more, Shift+click a range, a plain click opens.
@@ -893,7 +1124,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const reading = node("article", "web-reading");
     const header = node("header", "web-reading__header");
     const subjectRow = node("div", "web-reading__subjectrow");
-    subjectRow.appendChild(node("h2", "web-reading__subject", data.subject || "(no subject)"));
+    const title = node("h2", "web-reading__subject", data.subject || "(no subject)");
+    const labels = node("span", "web-reading__labels");
+    labels.dataset.uid = String(uid);
+    labels.dataset.folder = data.folder || state.folder;
+    labels.keywords = data.keywords || [];
+    labels.append(...labelChips(labels.keywords));
+    title.appendChild(labels);
+    subjectRow.appendChild(title);
     const actions = node("div", "web-reading__subjectactions");
     if (data.unsubscribe) {
       const unsubscribe = node("button", "mt-btn mt-btn--link", t("Unsubscribe"));
@@ -1263,7 +1501,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const choice = node("button", "mt-flyout__item", folderLabel(folder.name));
       choice.type = "button";
       choice.dataset.name = folderLabel(folder.name).toLowerCase();
-      choice.prepend(icon(FOLDER_ICONS[folder.name.toLowerCase()] || "Folder"));
+      choice.prepend(folderIcon(folder.name));
       choice.addEventListener("click", () => {
         closeMenus();
         run(folder.name);
@@ -1293,7 +1531,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   // "Move to folder ›" / "Copy to folder ›": a side menu with every folder
   // (a filter box once there are many), instead of one menu line per folder.
-  function folderSubmenu(menu, label, run) {
+  function folderSubmenu(menu, label, run, choices = folderChoices) {
     const item = node("button", "mt-flyout__item web-submenu__item", label);
     item.type = "button";
     item.setAttribute("aria-haspopup", "menu");
@@ -1306,7 +1544,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       item.setAttribute("aria-expanded", "true");
       const sub = node("div", "mt-flyout mt-flyout--context web-submenu");
       sub.setAttribute("role", "menu");
-      sub.append(...folderChoices(run));
+      sub.append(...choices(run));
       menu.appendChild(sub);
       // Beside the entry; to the left or higher up when it would leave the window.
       const menuBox = menu.getBoundingClientRect();
@@ -1348,20 +1586,40 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     act("/mail/move", { folder: state.folder, uids: selection(), to: findFolder(target).name }, done);
   }
 
-  async function setFlag(flag, on) {
+  // `target`: the folder and messages, taken when the command is given, so a
+  // selection that changes while the request runs is not touched.
+  async function setFlag(flag, on, target = { folder: state.folder, uids: selection() }) {
+    const { folder, uids } = target;
     try {
       await api("/mail/flags", {
         method: "POST",
-        body: { folder: state.folder, uids: selection(), add: on ? [flag] : [], remove: on ? [] : [flag] },
+        body: { folder, uids, add: on ? [flag] : [], remove: on ? [] : [flag] },
       });
+      const keyword = !flag.startsWith("\\");
+      const changed = new Set(uids);
+      const ours = (m) => changed.has(m.uid) && (m.folder || state.folder) === folder;
       if (state.search) {
         // Keep the results on screen: update the rows in place.
-        const uids = new Set(selection());
-        const key = flag === "\Seen" ? "seen" : "flagged";
-        for (const m of state.messages) if (uids.has(m.uid) && (!m.folder || m.folder === state.folder)) m[key] = on;
+        const key = flag === "\\Seen" ? "seen" : "flagged";
+        for (const m of state.messages.filter(ours)) {
+          if (!keyword) m[key] = on;
+          else m.keywords = (m.keywords || []).filter((k) => k.toLowerCase() !== flag.toLowerCase()).concat(on ? [flag] : []);
+        }
         renderList();
         await loadFolders();
-      } else await Promise.all([loadMessages(), loadFolders()]);
+      } else {
+        // Pinning reorders the folder: reload from its first page.
+        if (keyword && state.folder === folder) state.offset = 0;
+        await Promise.all([loadMessages(), loadFolders()]);
+      }
+      // Each changed message open in the reading pane (a conversation shows several)
+      // updates its own labels: it may not be on the page just reloaded.
+      if (!keyword) return;
+      for (const labels of document.querySelectorAll(".web-reading__labels")) {
+        if (labels.dataset.folder !== folder || !changed.has(Number(labels.dataset.uid))) continue;
+        labels.keywords = labels.keywords.filter((k) => k.toLowerCase() !== flag.toLowerCase()).concat(on ? [flag] : []);
+        labels.replaceChildren(...labelChips(labels.keywords));
+      }
     } catch (error) {
       toast(error.message, "error");
     }
@@ -1438,11 +1696,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         [t("Mark as unread"), () => setFlag("\\Seen", false)],
         [t("Flag"), () => setFlag("\\Flagged", true)],
         [t("Clear flag"), () => setFlag("\\Flagged", false)],
+        [t("Pin"), () => setFlag(PINNED, true)],
+        [t("Unpin"), () => setFlag(PINNED, false)],
       );
     } else {
+      const pinned = hasKeyword(message, PINNED);
       entries.push(
         [t(message.seen ? "Mark as unread" : "Mark as read"), () => setFlag("\\Seen", !message.seen)],
         [t(message.flagged ? "Clear flag" : "Flag"), () => setFlag("\\Flagged", !message.flagged)],
+        [t(pinned ? "Unpin" : "Pin"), () => setFlag(PINNED, !pinned)],
       );
     }
     entries.push(
@@ -1477,6 +1739,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       menu.appendChild(item);
     }
     menu.appendChild(node("div", "mt-flyout__sep"));
+    menu.appendChild(folderSubmenu(menu, t("Label"), null, labelChoices));
     menu.appendChild(folderSubmenu(menu, t("Move to folder"), (to) => moveTo(to, t("Moved to {folder}.", { folder: folderLabel(to) }))));
     menu.appendChild(folderSubmenu(menu, t("Copy to folder"), (to) => copyInto(to)));
     placeMenu(menu, anchor, at, 220);
@@ -2552,12 +2815,40 @@ ${state.signature}${draft.text}` : draft.text;
       folderAction("/mail/folders", { name: folderPath(parent, name) }, "Folder created."));
   }
 
+  // The folder's colour and icon in the folder list (saved with the preferences).
+  function folderStyle(name) {
+    const style = state.folderStyles[name] || {};
+    const pick = (label, list, value) => {
+      const select = node("select", "mt-select");
+      for (const [key, text] of [["", "Default"], ...list]) {
+        const option = node("option", "", t(text));
+        option.value = key;
+        select.appendChild(option);
+      }
+      select.value = value || "";
+      return [select, labelled(`${label} `, select)];
+    };
+    const [color, colorRow] = pick(t("Colour"), STYLE_COLORS, style.color);
+    const [iconName, iconRow] = pick(t("Icon"), FOLDER_STYLE_ICONS, style.icon);
+    const box = node("div", "web-folder-style");
+    box.append(colorRow, iconRow);
+    dialog(t("Colour and icon of {folder}", { folder: folderLabel(name) }), box, t("Save"), async () => {
+      const styles = { ...state.folderStyles };
+      if (color.value || iconName.value) styles[name] = { color: color.value, icon: iconName.value };
+      else delete styles[name];
+      if (!(await saveStyles({ folder_styles: styles }))) return false;
+      state.folderStyles = styles;
+      renderFolders();
+      return true;
+    });
+  }
+
   function folderMenu(anchor, name = state.folder, at) {
     closeMenus();
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
     const folder = findFolder(name) || { name, subscribed: true };
-    const entries = [["New subfolder", () => newFolder(folder.name)]];
+    const entries = [["New subfolder", () => newFolder(folder.name)], [t("Colour and icon…"), () => folderStyle(folder.name)]];
     if (folder.name.toUpperCase() !== "INBOX") entries.push(
       [folder.subscribed ? "Unsubscribe" : "Subscribe", async () => {
         if (await folderAction("/mail/folders/subscribe", { name: folder.name, subscribed: !folder.subscribed },
