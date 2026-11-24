@@ -494,6 +494,10 @@ fn touch_device(dir: &Path, query: &EasQuery, user_agent: &str) {
     let path = dir.join("device.json");
     let mut record: DeviceRecord = read_json(&path).unwrap_or_default();
     let now = crate::util::unix_now();
+    // The device folder sits in the folder named after the mailbox address.
+    if let Some(address) = dir.parent().and_then(Path::file_name) {
+        crate::last_seen::touch(&address.to_string_lossy(), "activesync");
+    }
     if record.first_seen == 0 {
         record.first_seen = now;
     }

@@ -250,6 +250,18 @@ impl UserQuarantineState {
         }
     }
 
+    /// End every webmail/quarantine/PIM session of `address` (admin "sign out
+    /// everywhere"); returns how many ended.
+    pub fn sign_out_everywhere(&self, address: &str) -> usize {
+        let address = address.to_ascii_lowercase();
+        let Ok(mut map) = self.sessions.map.lock() else {
+            return 0;
+        };
+        let before = map.len();
+        map.retain(|_, session| session.address != address);
+        before - map.len()
+    }
+
     /// Wrap every router that reads these sessions (quarantine, webmail,
     /// PIM) so disabled, deleted or re-keyed mailboxes lose their sessions.
     pub fn with_session_check(self: Arc<Self>, router: Router) -> Router {
@@ -279,6 +291,9 @@ async fn session_check(
     next: axum::middleware::Next,
 ) -> Response {
     if let Some(token) = bearer(request.headers()).map(str::to_owned) {
+        if let Some((address, _)) = state.sessions.get(&token) {
+            crate::last_seen::touch(&address, "webmail");
+        }
         let now = Instant::now();
         let verdict = match state.sessions.due(&token, now) {
             Some(grant) => Some(state.auth.revalidate(&grant).await),

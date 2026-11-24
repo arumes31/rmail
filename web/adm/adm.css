@@ -1104,3 +1104,14 @@ body.adm {
   background: var(--mt-surface-alt, var(--mt-bg));
   border: 1px solid var(--mt-border, var(--mt-border));
 }
+
+/* Bulk action results (mailboxes page). */
+.adm-bulk {
+  max-height: 40vh;
+  overflow: auto;
+  padding-left: 20px;
+}
+
+.adm-bulk__failed {
+  color: var(--mt-danger);
+}

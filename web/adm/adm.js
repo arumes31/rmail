@@ -24,6 +24,8 @@
   const state = {
     route: "dashboard",
     selectedId: null,
+    // Mailbox shown on the mailbox detail page (recipients/mailboxes).
+    mailbox: null,
     search: "",
     breaches: [],
   };
@@ -271,6 +273,7 @@
   }
 
   function navigate(route) {
+    state.mailbox = null;
     if (routeFromHash() === route) render();
     else window.location.hash = `#/${route}`;
   }
@@ -368,13 +371,22 @@
     if (/^(delivered|released|healthy|ok|yes|within)$/.test(word)) return "adm-grid__status--ok";
     if (/^(pending|deferred|warn|warning|active)$/.test(word)) return "adm-grid__status--warn";
     if (/^(failed|deleted|expired|exceeded|bad|breach)$/.test(word)) return "adm-grid__status--bad";
+    // Quota use ("85 %"): warning from 80 %, bad from 95 %.
+    const percent = /^(\d+) %$/.exec(word);
+    if (percent) return Number(percent[1]) >= 95 ? "adm-grid__status--bad" : Number(percent[1]) >= 80 ? "adm-grid__status--warn" : "";
     return "";
   }
 
   // columns: [{ key, label, width?, status? }]; rows: plain objects of strings.
-  function buildTable(columns, rows, onSelect) {
+  // `checks` (optional): a Set of row ids, shown as a checkbox column.
+  function buildTable(columns, rows, onSelect, checks) {
     const table = node("table", "adm-grid");
     const colgroup = document.createElement("colgroup");
+    if (checks) {
+      const col = document.createElement("col");
+      col.style.width = "36px";
+      colgroup.appendChild(col);
+    }
     for (const column of columns) {
       const col = document.createElement("col");
       if (column.width) col.style.width = column.width;
@@ -383,6 +395,20 @@
     table.appendChild(colgroup);
     const head = document.createElement("thead");
     const headRow = document.createElement("tr");
+    const boxes = [];
+    if (checks) {
+      const all = document.createElement("input");
+      all.type = "checkbox";
+      all.setAttribute("aria-label", t("Select all"));
+      all.checked = rows.length > 0 && rows.every((row) => checks.has(row.id));
+      all.addEventListener("change", () => {
+        for (const row of rows) all.checked ? checks.add(row.id) : checks.delete(row.id);
+        for (const box of boxes) box.checked = all.checked;
+      });
+      const th = node("th");
+      th.appendChild(all);
+      headRow.appendChild(th);
+    }
     for (const column of columns) headRow.appendChild(node("th", "", t(column.label)));
     head.appendChild(headRow);
     table.appendChild(head);
@@ -396,6 +422,18 @@
         tr.addEventListener("keydown", (event) => {
           if (event.key === "Enter") onSelect(row);
         });
+      }
+      if (checks) {
+        const td = document.createElement("td");
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.checked = checks.has(row.id);
+        box.setAttribute("aria-label", t("Select {name}", { name: row.address || row.name || row.id }));
+        box.addEventListener("click", (event) => event.stopPropagation());
+        box.addEventListener("change", () => (box.checked ? checks.add(row.id) : checks.delete(row.id)));
+        boxes.push(box);
+        td.appendChild(box);
+        tr.appendChild(td);
       }
       for (const column of columns) {
         const td = document.createElement("td");
@@ -418,7 +456,7 @@
   }
 
   // List with search, row selection and an optional details pane.
-  function listView(columns, rows, renderDetail) {
+  function listView(columns, rows, renderDetail, checks) {
     const master = node("div", "adm-masterdetail");
     const listwrap = node("div", "adm-listwrap");
     const tableHost = node("div");
@@ -449,7 +487,7 @@
             state.selectedId = row.id;
             update();
             showDetail();
-          } : null)
+          } : null, checks)
         );
       }
       count.textContent = t("Showing {visible} of {total} items", { visible: visible.length, total: rows.length });
@@ -1594,30 +1632,191 @@
     });
   }
 
+  // Quota warning thresholds, the same as the server's notice mails.
+  function quotaLevel(used, limit) {
+    if (!limit) return 0;
+    const percent = (Number(used) * 100) / Number(limit);
+    return percent >= 95 ? 95 : percent >= 80 ? 80 : 0;
+  }
+
+  // "85 %" for a mailbox with a limit (statusClass colours it), "-" otherwise.
+  function quotaPercent(usage) {
+    if (!usage || !usage.limit_bytes) return "-";
+    return `${Math.floor((Number(usage.used_bytes) * 100) / Number(usage.limit_bytes))} %`;
+  }
+
+  function lastActivity(box) {
+    return box.last_seen ? `${fmtTime(box.last_seen)} (${box.last_seen_via})` : "-";
+  }
+
+  // Usage per address from GET /quota; empty when quotas are not configured.
+  async function quotaUsage() {
+    const data = await api("/quota").catch(() => null);
+    const map = new Map();
+    for (const user of (data && data.state && data.state.users) || []) map.set(String(user.address).toLowerCase(), user);
+    return map;
+  }
+
+  // Run `action` for each row in turn (the admin API is rate limited), with a
+  // progress line and a result per row: some may fail while others succeed.
+  async function runBulk(title, rows, action) {
+    const box = node("div");
+    const status = node("p", "adm-dialog__text");
+    const list = node("ul", "adm-bulk");
+    box.append(status, list);
+    const progress = (done) => (status.textContent = t("Working on {done} of {total}...", { done, total: rows.length }));
+    progress(0);
+    showDialog({ title, body: box, confirmLabel: "Close", onConfirm: () => true });
+    let failed = 0;
+    for (const [index, row] of rows.entries()) {
+      let error = null;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await action(row);
+          error = null;
+          break;
+        } catch (caught) {
+          error = caught;
+          if (caught.status === 429 && attempt < 5) {
+            await new Promise((resolve) => window.setTimeout(resolve, 2000));
+            continue;
+          }
+          break;
+        }
+      }
+      if (error && error.status === 401) return handleError(error);
+      if (error) failed += 1;
+      list.appendChild(node("li", error ? "adm-bulk__failed" : "", `${row.address}: ${error ? error.message : t("done")}`));
+      progress(index + 1);
+    }
+    status.textContent = t("{ok} done, {failed} failed.", { ok: rows.length - failed, failed });
+    render();
+  }
+
+  function signOutEverywhere(address) {
+    showConfirm(
+      "Sign out everywhere?",
+      t("All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, POP3, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.", { address }),
+      "Sign out everywhere",
+      async () => {
+        try {
+          const result = await api(`/mailboxes/${encodeURIComponent(address)}/signout`, "POST");
+          toast(t("{count} session(s) ended.", { count: result.sessions + result.session_passwords }));
+        } catch (error) {
+          handleError(error);
+          return false;
+        }
+      }
+    );
+  }
+
   async function loadMailboxes(main) {
-    const data = await api("/mailboxes");
+    if (state.mailbox) return loadMailboxDetail(main, state.mailbox);
+    const [data, usage] = await Promise.all([api("/mailboxes"), quotaUsage()]);
     const rows = (data.mailboxes || []).map((box) => ({
       id: box.address,
       name: box.name || box.address.split("@")[0],
       address: box.address,
       type: box.redirect_only ? "forward only" : box.redirect_to ? "mailbox + forward" : "mailbox",
-      state: box.disabled ? "disabled" : "active",
+      quota: quotaPercent(usage.get(box.address)),
+      activity: lastActivity(box),
+      state: box.disabled ? "disabled" : box.expired ? "expired" : "active",
       box,
     }));
+    const checked = new Set();
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
-    const remove = () => {
-      const row = selected();
-      if (!row) return toast("Select a mailbox first.", "warning");
-      showConfirm("Delete mailbox?", `${row.address} can no longer sign in or receive mail. Stored messages stay on disk.`, "Delete", async () => {
-        try {
-          await api(`/mailboxes/${encodeURIComponent(row.address)}`, "DELETE");
+    // Bulk actions use the checked rows, else the selected one.
+    const targets = () => {
+      const list = rows.filter((row) => checked.has(row.id));
+      if (list.length) return list;
+      return selected() ? [selected()] : [];
+    };
+    const need = (run) => () => {
+      const list = targets();
+      if (!list.length) return toast("Select a mailbox first.", "warning");
+      run(list);
+    };
+    const remove = (list) => {
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const names = list.map((row) => row.address);
+      const forwarders = rows.filter((row) => row.box.redirect_to && names.some((name) => row.box.redirect_to.split(",").map((m) => m.trim()).includes(name)));
+      wrapper.appendChild(node("p", "adm-dialog__text", t("{count} address(es) will be deleted:", { count: list.length })));
+      const items = node("ul", "adm-bulk");
+      for (const name of names.slice(0, 10)) items.appendChild(node("li", "", name));
+      if (names.length > 10) items.appendChild(node("li", "", t("and {count} more", { count: names.length - 10 })));
+      wrapper.appendChild(items);
+      wrapper.appendChild(node("p", "adm-dialog__text", t("They can no longer sign in or receive mail. Stored messages are kept for 30 days, then deleted. Calendars, contacts, filters, quarantine entries and shared access are removed.")));
+      if (forwarders.length) wrapper.appendChild(node("p", "adm-form__notice", t("Still forwarding to them: {list}", { list: forwarders.map((row) => row.address).join(", ") })));
+      const word = field(wrapper, t("Type {word} to confirm", { word: "DELETE" }), input("text", ""));
+      showDialog({
+        title: "Delete mailboxes?",
+        body: wrapper,
+        confirmLabel: "Delete",
+        danger: true,
+        onConfirm: () => {
+          if (word.value.trim() !== "DELETE") {
+            toast(t("Type {word} to confirm", { word: "DELETE" }), "warning");
+            return false;
+          }
           state.selectedId = null;
-          toast("Mailbox deleted.");
-          render();
-        } catch (error) {
-          handleError(error);
-          return false;
-        }
+          window.setTimeout(() => runBulk("Delete mailboxes", list, (row) => api(`/mailboxes/${encodeURIComponent(row.address)}`, "DELETE")), 0);
+          return true;
+        },
+      });
+    };
+    const setState = (disabled) => (list) =>
+      runBulk(disabled ? "Disable mailboxes" : "Enable mailboxes", list, (row) => api("/mailboxes", "POST", { address: row.address, disabled }));
+    const setQuota = (list) => {
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const limit = field(wrapper, "Limit (MB)", input("number", ""), t("For {count} mailbox(es).", { count: list.length }));
+      limit.min = "1";
+      showDialog({
+        title: "Set quota",
+        body: wrapper,
+        confirmLabel: "Save",
+        onConfirm: () => {
+          const megabytes = Number(limit.value);
+          if (!Number.isFinite(megabytes) || megabytes < 1) {
+            toast("Enter a limit of at least 1 MB.", "warning");
+            return false;
+          }
+          window.setTimeout(() => runBulk("Set quota", list, (row) => api("/quota/user", "POST", { address: row.address, limit_bytes: Math.round(megabytes * 1048576) })), 0);
+          return true;
+        },
+      });
+    };
+    // One update of the group: its member list plus the chosen addresses.
+    const addToGroup = (list) => {
+      const groups = rows.filter((row) => row.box.redirect_only);
+      if (!groups.length) return toast("Create an alias or group first.", "warning");
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      const choice = document.createElement("select");
+      choice.className = "mt-select";
+      for (const group of groups) {
+        const option = node("option", "", group.address);
+        option.value = group.address;
+        choice.appendChild(option);
+      }
+      field(wrapper, "Alias or group", choice, t("Adds {count} address(es) as members.", { count: list.length }));
+      showDialog({
+        title: "Add to group",
+        body: wrapper,
+        confirmLabel: "Add",
+        onConfirm: () => {
+          const group = groups.find((row) => row.address === choice.value);
+          // Re-read the members just before writing, so a member another admin
+          // added since this page loaded is kept.
+          const add = async (row) => {
+            const domain = row.address.split("@")[1];
+            const fresh = ((await api(`/mailboxes?domain=${encodeURIComponent(domain)}`)).mailboxes || []).find((box) => box.address === row.address);
+            if (!fresh) throw new Error(t("The group no longer exists."));
+            const members = (fresh.redirect_to || "").split(",").map((m) => m.trim()).filter(Boolean);
+            for (const item of list) if (item.address !== row.address && !members.includes(item.address)) members.push(item.address);
+            return api("/mailboxes", "POST", { address: row.address, redirect_to: members.join(",") });
+          };
+          window.setTimeout(() => runBulk("Add to group", [group], add), 0);
+          return true;
+        },
       });
     };
     const empty = () => {
@@ -1633,13 +1832,25 @@
         }
       });
     };
+    const open = () => {
+      const row = selected();
+      if (!row) return toast("Select a mailbox first.", "warning");
+      state.mailbox = row.address;
+      render();
+    };
     main.appendChild(
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
           { label: "New", icon: "Add", run: () => mailboxDialog() },
+          { label: "Open", icon: "View", run: open },
           { label: "Edit", icon: "Edit", run: () => (selected() ? mailboxDialog(selected()) : toast("Select a mailbox first.", "warning")) },
-          { label: "Delete", icon: "Delete", run: remove },
+          { label: "Enable", icon: "CheckMark", run: need(setState(false)) },
+          { label: "Disable", icon: "Blocked", run: need(setState(true)) },
+          { label: "Set quota", icon: "Database", run: need(setQuota) },
+          { label: "Add to group", icon: "Group", run: need(addToGroup) },
+          { label: "Delete", icon: "Delete", run: need(remove) },
+          { label: "Sign out everywhere", icon: "SignOut", run: () => (selected() ? signOutEverywhere(selected().address) : toast("Select a mailbox first.", "warning")) },
           { label: "Empty", icon: "Archive", run: empty },
           { label: "Import CSV", icon: "Upload", run: importDialog },
         ],
@@ -1649,25 +1860,166 @@
     );
     const view = listView(
       [
-        { key: "name", label: "Display name", width: "24%" },
-        { key: "address", label: "Email address", width: "36%" },
-        { key: "type", label: "Type", width: "20%" },
+        { key: "name", label: "Display name", width: "18%" },
+        { key: "address", label: "Email address", width: "26%" },
+        { key: "type", label: "Type", width: "14%" },
+        { key: "quota", label: "Quota", width: "9%", status: true },
+        { key: "activity", label: "Last activity", width: "20%" },
         { key: "state", label: "State", status: true },
       ],
       rows,
       (row, pane) => {
         pane.textContent = "";
         detailHead(pane, row.name, row.address, row.state);
+        const used = usage.get(row.address);
         detailSection(pane, "mailbox", [
           ["Type", row.type],
           ["Forwards to", row.box.redirect_to || "-"],
+          ["Quota", used && used.limit_bytes ? `${fmtBytes(used.used_bytes)} / ${fmtBytes(used.limit_bytes)} (${row.quota})` : "-"],
+          ["Last activity", row.activity],
           ["Domain admin", row.box.domain_admin ? "Yes" : "No"],
-          ["Super admin", row.box.super_admin ? "Yes" : "No"],
           ["Password set", row.box.has_password ? "Yes" : "No"],
         ]);
-      }
+        if (used && quotaLevel(used.used_bytes, used.limit_bytes)) pane.appendChild(node("div", "adm-form__notice", t("This mailbox is {percent} full.", { percent: row.quota })));
+        const more = node("div", "adm-details__more");
+        more.appendChild(button("Open details", "mt-btn", open));
+        pane.appendChild(more);
+      },
+      checked
     );
     main.appendChild(view.element);
+  }
+
+  // Mailbox detail page with tabs; every tab reads existing endpoints.
+  async function loadMailboxDetail(main, address) {
+    const path = `/mailboxes/${encodeURIComponent(address)}`;
+    const [detail, usage] = await Promise.all([api(`${path}/detail`), quotaUsage()]);
+    const box = detail.mailbox;
+    const used = usage.get(address);
+    main.appendChild(
+      toolbar([
+        { label: "Back to mailboxes", icon: "ChevronLeft", run: () => { state.mailbox = null; render(); } },
+        { label: "Refresh", icon: "Refresh", run: render },
+        { label: "Edit", icon: "Edit", run: () => mailboxDialog({ address, box }) },
+        { label: "Sign out everywhere", icon: "SignOut", run: () => signOutEverywhere(address) },
+      ])
+    );
+    const head = node("div", "adm-details");
+    detailHead(head, box.name || address, address, box.disabled ? "disabled" : box.expired ? "expired" : "active");
+    main.appendChild(head);
+    if (used && quotaLevel(used.used_bytes, used.limit_bytes)) main.appendChild(node("div", "adm-form__notice", t("This mailbox is {percent} full.", { percent: quotaPercent(used) })));
+    const adminOnly = (pane) => pane.appendChild(node("div", "adm-form__notice", t("Only full administrators can see this.")));
+    const note = (pane, message) => pane.appendChild(node("div", "adm-form__notice", t(message)));
+    const tabs = [
+      ["Overview", (pane) => detailSection(pane, "overview", [
+        ["Display name", box.name || "-"],
+        ["Email address", address],
+        ["State", box.disabled ? "disabled" : box.expired ? "expired" : "active"],
+        ["Type", box.redirect_only ? "forward only" : "mailbox"],
+        ["Quota", used && used.limit_bytes ? `${fmtBytes(used.used_bytes)} / ${fmtBytes(used.limit_bytes)} (${quotaPercent(used)})` : used ? fmtBytes(used.used_bytes) : "-"],
+        ["Created", detail.created ? fmtTime(detail.created) : t("unknown")],
+        ["Last activity", lastActivity(box)],
+        ["Expires", box.expires_at ? fmtTime(box.expires_at) : "-"],
+      ])],
+      ["Aliases", (pane) => {
+        if (!detail.aliases.length) return note(pane, "No alias or group delivers to this mailbox.");
+        pane.appendChild(buildTable(
+          [{ key: "address", label: "Email address" }, { key: "kind", label: "Type" }, { key: "state", label: "State", status: true }],
+          detail.aliases.map((alias) => ({ address: alias.address, kind: alias.redirect_only ? (alias.members > 1 ? "distribution group" : "alias") : "mailbox + forward", state: alias.disabled ? "disabled" : "active" }))
+        ));
+      }],
+      ["Forwarding", (pane) => detailSection(pane, "forwarding", [
+        ["Forwards to", box.redirect_to || "-"],
+        ["Keeps a copy", box.redirect_to ? (box.redirect_only ? "No" : "Yes") : "-"],
+      ])],
+      ["Rules", (pane) => {
+        if (!detail.sieve.configured) return note(pane, "Filter scripts are not stored on this server (SIEVE_STORE_DIR is not set).");
+        if (!detail.sieve.script) return note(pane, "This mailbox has no inbox rules or filter script.");
+        note(pane, "Read-only: the user edits inbox rules in the webmail settings.");
+        pane.appendChild(node("pre", "adm-log", detail.sieve.script));
+      }],
+      ["Devices", async (pane) => {
+        if (domainSession()) return adminOnly(pane);
+        const data = await api("/mobile/devices").catch(() => null);
+        const devices = ((data && data.devices) || []).filter((d) => String(d.address).toLowerCase() === address);
+        if (!devices.length) return note(pane, "No phone or tablet syncs this mailbox over ActiveSync.");
+        pane.appendChild(buildTable(
+          [{ key: "device", label: "Device" }, { key: "type", label: "Type" }, { key: "lastSeen", label: "Last sync" }, { key: "state", label: "State", status: true }],
+          devices.map((d) => ({ device: d.device, type: d.device_type || "-", lastSeen: d.last_seen, state: d.blocked ? "blocked" : "allowed" }))
+        ));
+      }],
+      ["Sign-ins", async (pane) => {
+        if (domainSession()) return adminOnly(pane);
+        const data = await api("/logins").catch(() => null);
+        const records = ((data && data.records) || []).filter((r) => String(r.user).toLowerCase() === address);
+        note(pane, "IMAP, POP3 and ManageSieve sign-ins since the last restart.");
+        if (!records.length) return;
+        pane.appendChild(buildTable(
+          [{ key: "at", label: "Time" }, { key: "service", label: "Service" }, { key: "peer", label: "Client IP" }, { key: "outcome", label: "Result", status: true }],
+          records.map((r) => ({ at: fmtTime(r.at), service: r.service, peer: r.peer, outcome: r.outcome === "success" ? "ok" : r.outcome }))
+        ));
+      }],
+      ["Shared access", (pane) => {
+        note(pane, "People listed here open this mailbox read-only in their webmail (mailbox switcher at the top). They cannot send as it or change its messages.");
+        if (box.redirect_only) return note(pane, "Forward-only addresses have no mailbox to share.");
+        for (const member of detail.shares) {
+          const row = node("div", "adm-details__field");
+          row.append(node("div", "adm-details__value", member), button("Remove", "mt-btn", async () => {
+            try {
+              await api(`${path}/shares/${encodeURIComponent(member)}`, "DELETE");
+              toast("Access removed.");
+              render();
+            } catch (error) {
+              handleError(error);
+            }
+          }));
+          pane.appendChild(row);
+        }
+        const form = node("div", "adm-form");
+        const member = field(form, "Give access to", input("email", ""), "Address of another mailbox.");
+        const actions = node("div", "adm-form__actions");
+        actions.appendChild(button("Grant access", "mt-btn mt-btn--primary", async () => {
+          try {
+            await api(`${path}/shares`, "POST", { member: member.value.trim() });
+            toast("Access granted.");
+            render();
+          } catch (error) {
+            handleError(error);
+          }
+        }));
+        form.appendChild(actions);
+        pane.appendChild(form);
+        if (detail.can_open.length) detailSection(pane, "this mailbox can open", detail.can_open.map((name) => ["", name]));
+      }],
+    ];
+    const bar = node("div", "adm-secnav");
+    bar.setAttribute("role", "tablist");
+    const panel = node("div", "adm-page");
+    panel.setAttribute("role", "tabpanel");
+    main.append(bar, panel);
+    // Each load fills its own container; a slower earlier tab is dropped.
+    let shown = 0;
+    const show = async (index) => {
+      const seq = ++shown;
+      [...bar.children].forEach((tab, i) => {
+        tab.classList.toggle("is-selected", i === index);
+        tab.setAttribute("aria-selected", String(i === index));
+      });
+      panel.replaceChildren(node("div", "adm-listempty", t("Loading...")));
+      const pane = node("div");
+      try {
+        await tabs[index][1](pane);
+      } catch (error) {
+        if (seq === shown) handleError(error, pane);
+      }
+      if (seq === shown) panel.replaceChildren(pane);
+    };
+    tabs.forEach(([label], index) => {
+      const tab = button(label, "adm-secnav__item", () => show(index));
+      tab.setAttribute("role", "tab");
+      bar.appendChild(tab);
+    });
+    await show(0);
   }
 
   const SVG_NS = "http://www.w3.org/2000/svg";
@@ -2501,7 +2853,8 @@
           address: box.address,
           type: members.length > 1 ? "distribution group" : "alias",
           members: members.length,
-          state: box.disabled ? "disabled" : "active",
+          expires: box.expires_at ? fmtTime(box.expires_at) : "-",
+          state: box.disabled ? "disabled" : box.expired ? "expired" : "active",
           box,
           list: members,
         };
@@ -2536,16 +2889,19 @@
     );
     const view = listView(
       [
-        { key: "name", label: "Display name", width: "24%" },
-        { key: "address", label: "Email address", width: "36%" },
-        { key: "type", label: "Type", width: "20%" },
-        { key: "members", label: "Members" },
+        { key: "name", label: "Display name", width: "18%" },
+        { key: "address", label: "Email address", width: "28%" },
+        { key: "type", label: "Type", width: "16%" },
+        { key: "members", label: "Members", width: "10%" },
+        { key: "expires", label: "Expires", width: "18%" },
+        { key: "state", label: "State", status: true },
       ],
       rows,
       (row, pane) => {
         pane.textContent = "";
         detailHead(pane, row.name, row.address, row.state);
         detailSection(pane, row.type, row.list.map((member, index) => [index === 0 ? "Delivers to" : "", member]));
+        if (row.box.expires_at) detailSection(pane, "expiry", [["Expires", row.expires]]);
       }
     );
     main.appendChild(view.element);
@@ -2563,6 +2919,12 @@
     members.value = row ? row.list.join("\n") : "";
     field(wrapper, "Delivers to", members, "One address per line. One address makes an alias, several a distribution group.");
     const disabled = checkbox(wrapper, "Disabled (reject mail to this address)", Boolean(box.disabled));
+    // The last day it delivers (local time); empty keeps it forever.
+    const day = (unix) => {
+      const date = new Date(unix * 1000);
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    };
+    const expires = field(wrapper, "Expires after", input("date", box.expires_at ? day(box.expires_at) : ""), "Optional. After this day the address rejects mail like an unknown address.");
     showDialog({
       title: row ? `Edit ${row.address}` : "New alias or group",
       body: wrapper,
@@ -2580,6 +2942,11 @@
             disabled: disabled.checked,
             redirect_to: list.join(","),
             redirect_only: true,
+            ...(expires.value
+              ? { expires_at: Math.floor(new Date(`${expires.value}T23:59:59`).getTime() / 1000) }
+              : box.expires_at
+                ? { expires_at: 0 }
+                : {}),
           });
           toast("Saved.");
           render();
@@ -2816,6 +3183,29 @@
     main.appendChild(domainSection);
 
     const form = node("form", "adm-form");
+    const notify = domainSession() ? null : await api("/quota/notify").catch(() => null);
+    if (notify) {
+      const notifySection = node("div", "adm-form__section");
+      notifySection.appendChild(node("h3", "", t("notice mails")));
+      const box = checkbox(notifySection, "Mail users when their mailbox reaches 80 % and 95 % of its quota", notify.enabled);
+      let confirmed = Boolean(notify.enabled);
+      box.addEventListener("change", async () => {
+        // Disabled while saving: one request at a time.
+        box.disabled = true;
+        try {
+          const saved = await api("/quota/notify", "PUT", { enabled: box.checked });
+          confirmed = Boolean(saved.enabled);
+          toast(confirmed ? "Quota notices on." : "Quota notices off.");
+        } catch (error) {
+          handleError(error);
+        } finally {
+          box.checked = confirmed;
+          box.disabled = false;
+        }
+      });
+      notifySection.appendChild(node("div", "adm-field__help", t("One mail per crossing, not repeated while the mailbox stays above it. Uses the usage of the last recalculation.")));
+      form.appendChild(notifySection);
+    }
     const warnSection = node("div", "adm-form__section");
     warnSection.appendChild(node("h3", "", "warning threshold"));
     const warn = field(warnSection, "Warn at (% of limit)", input("number", data.warn_percent), "Mailboxes above this share of their limit are reported as warning.");
@@ -4209,6 +4599,7 @@
       state.route = routeFromHash();
       state.search = "";
       state.selectedId = null;
+      state.mailbox = null;
       render();
     });
   }
