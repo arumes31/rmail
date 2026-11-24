@@ -207,7 +207,11 @@ impl SecurityState {
         let read = |key| crate::admin_settings::startup_setting_result(&self.pool, key);
         // All three or none: the admin API opens only with every policy applied.
         let (allowlist, mfa, lockout) = loop {
-            match (read(ALLOWLIST_KEY).await, read(MFA_KEY).await, read(LOCKOUT_KEY).await) {
+            match (
+                read(ALLOWLIST_KEY).await,
+                read(MFA_KEY).await,
+                read(LOCKOUT_KEY).await,
+            ) {
                 (Ok(allowlist), Ok(mfa), Ok(lockout)) => break (allowlist, mfa, lockout),
                 _ => tokio::time::sleep(Duration::from_secs(30)).await,
             }
@@ -864,9 +868,16 @@ mod tests {
         let outsider = || {
             let open = open.clone();
             async move {
-                call(&open, "GET", "/api/v1/admin/x", None, Some("198.51.100.1"), "")
-                    .await
-                    .0
+                call(
+                    &open,
+                    "GET",
+                    "/api/v1/admin/x",
+                    None,
+                    Some("198.51.100.1"),
+                    "",
+                )
+                .await
+                .0
             }
         };
         assert_eq!(outsider().await, StatusCode::SERVICE_UNAVAILABLE);
