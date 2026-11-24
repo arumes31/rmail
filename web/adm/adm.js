@@ -3232,8 +3232,8 @@
     const form = node("div", "adm-form");
     const actor = field(form, "Who", input("text", filters.actor), "Part of the actor, for example admin:ops.");
     const action = field(form, "Action", input("text", filters.action), "Start of the action, for example token. or mailbox.");
-    const from = field(form, "From", input("date", filters.from));
-    const to = field(form, "To", input("date", filters.to));
+    const from = field(form, "Since", input("date", filters.from));
+    const to = field(form, "Until", input("date", filters.to));
     const q = field(form, "Text", input("text", filters.q), "Searches the target, details and client address.");
     const host = node("div");
     const more = button("Load more", "mt-btn", () => fetchPage());

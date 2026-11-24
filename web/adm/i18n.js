@@ -483,7 +483,6 @@
     "MTA-STS and TLS-RPT are not suggested: rmail does not serve an MTA-STS policy or collect TLS reports. DMARC has no rua= because rmail does not collect DMARC reports.":
       "MTA-STS und TLS-RPT werden nicht vorgeschlagen: rmail stellt keine MTA-STS-Richtlinie bereit und sammelt keine TLS-Berichte. DMARC hat kein rua=, weil rmail keine DMARC-Berichte sammelt.",
     "Add an accepted domain first.": "Zuerst eine akzeptierte Domäne hinzufügen.",
-    Domain: "Domäne",
     "The records this domain needs, compared with what DNS returns now.":
       "Die Einträge, die diese Domäne braucht, verglichen mit dem, was DNS jetzt liefert.",
     "Looking up...": "Wird abgefragt...",
@@ -591,8 +590,8 @@
     "Part of the actor, for example admin:ops.": "Teil des Akteurs, zum Beispiel admin:ops.",
     Action: "Aktion",
     "Start of the action, for example token. or mailbox.": "Anfang der Aktion, zum Beispiel token. oder mailbox.",
-    From: "Von",
-    To: "Bis",
+    Since: "Seit",
+    Until: "Bis einschließlich",
     Text: "Text",
     "Searches the target, details and client address.": "Durchsucht Ziel, Details und Client-Adresse.",
     "Load more": "Mehr laden",
