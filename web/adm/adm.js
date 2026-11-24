@@ -4,6 +4,8 @@
   // Rmail admin center. Every value shown comes from the authenticated admin
   // API; the bearer token lives only in this closure (never in web storage).
   const API = "/api/v1/admin";
+  // Interface language (adm-i18n.js): English text is the key.
+  const { t } = window.RmailI18n;
 
   const session = { token: "", role: "", label: "", domains: [] };
 
@@ -43,7 +45,7 @@
   }
 
   function button(label, className, onClick) {
-    const control = node("button", className, label);
+    const control = node("button", className, t(label));
     control.type = "button";
     if (onClick) control.addEventListener("click", onClick);
     return control;
@@ -63,7 +65,7 @@
     const host = el("adm-toast-host");
     const item = node("div", `mt-toast${kind === "error" ? " mt-toast--error" : kind === "warning" ? " mt-toast--warning" : ""}`);
     item.appendChild(icon(kind === "error" ? "Error" : kind === "warning" ? "Warning" : "Info"));
-    item.appendChild(node("span", "", message));
+    item.appendChild(node("span", "", t(message)));
     host.appendChild(item);
     window.setTimeout(() => item.remove(), 4200);
   }
@@ -181,7 +183,7 @@
   // `load` marks pages wired to a real endpoint; everything else shows the
   // "not available yet" panel.
   const NAV = [
-    { id: "dashboard", label: "dashboard", icon: "Home", page: "dashboard" },
+    { id: "dashboard", label: "overview", icon: "Home", page: "dashboard" },
     {
       id: "recipients", label: "recipients", icon: "People",
       children: [["recipients/mailboxes", "mailboxes"], ["recipients/groups", "aliases & groups"], ["recipients/migration", "migration"]],
@@ -212,7 +214,7 @@
     },
     {
       id: "servers", label: "servers", icon: "Server",
-      children: [["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/logs", "logs"], ["servers/dns", "DNS health"], ["servers/diagnostics", "DNS lookup"]],
+      children: [["servers/connections", "connections"], ["servers/certificates", "certificates"], ["servers/redis", "Redis"], ["servers/databases", "databases"], ["servers/backup", "backup"], ["servers/logs", "logs"], ["servers/dns", "DNS health"], ["servers/diagnostics", "DNS lookup"], ["servers/maintenance", "maintenance"]],
     },
     {
       id: "settings", label: "settings", icon: "Settings",
@@ -221,7 +223,8 @@
   ];
 
   const PAGES = {
-    dashboard: { title: "dashboard", load: loadDashboard },
+    dashboard: { title: "overview", description: "Health of the server at a glance. Each tile links to its page.", load: loadDashboard },
+    "servers/maintenance": { title: "maintenance", description: "Maintenance mode for inbound SMTP, and reloads of rmail's own components.", load: loadMaintenance },
     "mailflow/queue": { title: "queue", description: "Messages waiting for outbound delivery.", load: loadQueue },
     "protection/quarantine": { title: "quarantine", description: "Messages held by the antispam policy.", load: loadQuarantine },
     "protection/dkim": { title: "DKIM", description: "Signing keys per domain and the DNS records to publish.", load: loadDkim },
@@ -302,7 +305,7 @@
         navigate(item.page || item.children[0][0]);
       });
       if (item.id === primary.id) control.classList.add("is-selected");
-      control.append(icon(item.icon), node("span", "", item.label));
+      control.append(icon(item.icon), node("span", "", t(item.label)));
       nav.appendChild(control);
     }
     const sec = el("adm-secnav");
@@ -320,15 +323,15 @@
 
   function emptyPanel(iconName, title, message) {
     const panel = node("div", "mt-empty adm-empty");
-    panel.append(icon(iconName), node("div", "mt-empty__title", title), node("p", "", message));
+    panel.append(icon(iconName), node("div", "mt-empty__title", t(title)), node("p", "", t(message)));
     return panel;
   }
 
   function pageHead(title, description) {
     const head = node("div", "adm-pagehead");
     const textBox = node("div", "adm-pagehead__text");
-    textBox.appendChild(node("h2", "", title));
-    if (description) textBox.appendChild(node("p", "", description));
+    textBox.appendChild(node("h2", "", t(title)));
+    if (description) textBox.appendChild(node("p", "", t(description)));
     head.appendChild(textBox);
     return head;
   }
@@ -337,7 +340,7 @@
     const bar = node("div", "adm-toolbar");
     for (const action of actions) {
       const control = button("", `adm-toolbar__action${action.primary ? " is-primary" : ""}`, action.run);
-      control.append(icon(action.icon), node("span", "", action.label));
+      control.append(icon(action.icon), node("span", "", t(action.label)));
       control.disabled = Boolean(action.disabled);
       bar.appendChild(control);
     }
@@ -347,8 +350,8 @@
       search.appendChild(icon("Search"));
       const input = document.createElement("input");
       input.type = "search";
-      input.placeholder = "Search";
-      input.setAttribute("aria-label", "Search the list");
+      input.placeholder = t("Search");
+      input.setAttribute("aria-label", t("Search the list"));
       input.value = state.search;
       input.addEventListener("input", () => {
         state.search = input.value;
@@ -380,7 +383,7 @@
     table.appendChild(colgroup);
     const head = document.createElement("thead");
     const headRow = document.createElement("tr");
-    for (const column of columns) headRow.appendChild(node("th", "", column.label));
+    for (const column of columns) headRow.appendChild(node("th", "", t(column.label)));
     head.appendChild(headRow);
     table.appendChild(head);
     const tbody = document.createElement("tbody");
@@ -431,7 +434,7 @@
       if (!detail) return;
       detail.textContent = "";
       const row = rows.find((item) => String(item.id) === String(state.selectedId));
-      if (!row) detail.appendChild(node("div", "adm-details__empty", "Select an item to view its details."));
+      if (!row) detail.appendChild(node("div", "adm-details__empty", t("Select an item to view its details.")));
       else renderDetail(row, detail);
     }
 
@@ -439,7 +442,7 @@
       const visible = rows.filter(matchesSearch);
       tableHost.textContent = "";
       if (!visible.length) {
-        tableHost.appendChild(node("div", "adm-listempty", rows.length ? "No items match the current filter." : "There are no items to show."));
+        tableHost.appendChild(node("div", "adm-listempty", t(rows.length ? "No items match the current filter." : "There are no items to show.")));
       } else {
         tableHost.appendChild(
           buildTable(columns, visible, renderDetail ? (row) => {
@@ -449,7 +452,7 @@
           } : null)
         );
       }
-      count.textContent = `Showing ${visible.length} of ${rows.length} items`;
+      count.textContent = t("Showing {visible} of {total} items", { visible: visible.length, total: rows.length });
     }
 
     update();
@@ -472,10 +475,10 @@
 
   function detailSection(pane, title, fields) {
     const section = node("section", "adm-details__section");
-    section.appendChild(node("h4", "", title));
+    section.appendChild(node("h4", "", t(title)));
     for (const [label, value] of fields) {
       const row = node("div", "adm-details__field");
-      row.append(node("div", "adm-details__label", label), node("div", "adm-details__value", text(value)));
+      row.append(node("div", "adm-details__label", t(label)), node("div", "adm-details__value", text(value)));
       section.appendChild(row);
     }
     pane.appendChild(section);
@@ -485,8 +488,8 @@
     const grid = node("div", "adm-metrics");
     for (const [label, value, hint] of metrics) {
       const card = node("div", "adm-metric");
-      card.append(node("div", "adm-metric__label", label), node("div", "adm-metric__value", text(value)));
-      if (hint) card.appendChild(node("div", "adm-metric__hint", hint));
+      card.append(node("div", "adm-metric__label", t(label)), node("div", "adm-metric__value", text(value)));
+      if (hint) card.appendChild(node("div", "adm-metric__hint", t(hint)));
       grid.appendChild(card);
     }
     return grid;
@@ -494,10 +497,10 @@
 
   function statusPanel(title, rows) {
     const panel = node("section", "adm-statuspanel");
-    panel.appendChild(node("h2", "", title));
+    panel.appendChild(node("h2", "", t(title)));
     for (const [label, value, level] of rows) {
       const row = node("div", "adm-statusrow");
-      row.appendChild(node("span", "", label));
+      row.appendChild(node("span", "", t(label)));
       const box = node("span", "adm-statusrow__value");
       box.append(node("span", `adm-statusdot${level === "warn" ? " adm-statusdot--warn" : level === "bad" ? " adm-statusdot--bad" : ""}`), node("span", "", text(value)));
       row.appendChild(box);
@@ -508,18 +511,18 @@
 
   function section(title) {
     const wrap = node("section", "adm-section");
-    wrap.appendChild(node("h3", "adm-section__title", title));
+    wrap.appendChild(node("h3", "adm-section__title", t(title)));
     return wrap;
   }
 
   function field(form, labelText, control, help) {
     const row = node("div", "adm-field");
-    const label = node("label", "adm-field__label", labelText);
+    const label = node("label", "adm-field__label", t(labelText));
     control.id = `adm-field-${Math.random().toString(36).slice(2)}`;
     label.htmlFor = control.id;
     const box = node("div", "adm-field__control");
     box.appendChild(control);
-    if (help) box.appendChild(node("div", "adm-field__help", help));
+    if (help) box.appendChild(node("div", "adm-field__help", t(help)));
     row.append(label, box);
     form.appendChild(row);
     return control;
@@ -533,7 +536,7 @@
     const control = document.createElement("input");
     control.type = "checkbox";
     control.checked = Boolean(checked);
-    label.append(control, document.createTextNode(labelText));
+    label.append(control, document.createTextNode(t(labelText)));
     box.appendChild(label);
     row.append(node("span", "adm-field__label", ""), box);
     form.appendChild(row);
@@ -559,43 +562,143 @@
   // ---- Pages ---------------------------------------------------------------
 
   async function loadDashboard(main) {
-    const [status, thresholds] = await Promise.all([
-      api("/status"),
+    const [overview, thresholds] = await Promise.all([
+      api("/overview"),
       api("/status/thresholds").catch((error) => (error.notConfigured ? null : Promise.reject(error))),
     ]);
-    const queue = status.queue || {};
-    main.appendChild(
-      buildMetrics([
-        ["Queued messages", queue.messages],
-        ["Deferred", queue.deferred],
-        ["Failed", queue.failed],
-        ["Oldest message", queue.oldest_age_seconds ? fmtDuration(queue.oldest_age_seconds) : "-"],
-      ])
-    );
+    if (overview.maintenance?.enabled) main.appendChild(maintenanceBanner(overview.maintenance.message));
+    main.appendChild(overviewTiles(overview));
     if (thresholds) main.appendChild(thresholdPanel(thresholds));
-    const grid = node("div", "adm-dashboard");
-    const cards = [
-      ["mail flow", [["mailflow/queue", "Mail queue"], ["protection/quarantine", "Quarantine"]]],
-      ["monitoring", [["reporting/status", "Server status"], ["servers/connections", "Connections"]]],
-      ["configuration", [["reporting/mailboxusage", "Mailbox quotas"], ["servers/certificates", "TLS certificate"], ["servers/redis", "Redis"]]],
-    ];
-    for (const [title, links] of cards) {
-      const card = node("section", "adm-card");
-      card.appendChild(node("h2", "", title));
-      const list = document.createElement("ul");
-      for (const [target, label] of links) {
-        const item = document.createElement("li");
-        const anchor = node("a", "", label);
-        anchor.href = `#/${target}`;
-        item.appendChild(anchor);
-        list.appendChild(item);
-      }
-      card.appendChild(list);
-      grid.appendChild(card);
-    }
-    main.appendChild(grid);
     main.appendChild(topPanel());
     main.appendChild(livePanel());
+  }
+
+  function maintenanceBanner(message) {
+    const banner = node("div", "adm-banner");
+    banner.setAttribute("role", "status");
+    banner.append(icon("Warning"), node("span", "", t("Maintenance mode is on: inbound SMTP answers 421 (try again later).")));
+    if (message) banner.appendChild(node("strong", "", message));
+    const manage = node("a", "", t("Manage"));
+    manage.href = "#/servers/maintenance";
+    banner.appendChild(manage);
+    return banner;
+  }
+
+  // One tile per overview part; a part the server could not read says so.
+  function overviewTiles(data) {
+    const failed = (part) => !part || part.error;
+    const tiles = [];
+    const add = (route, label, part, show) => {
+      const [value, hint, level] = failed(part) ? [t("unavailable"), "", "warn"] : part.configured === false ? [t("not configured"), ""] : show(part);
+      tiles.push([route, label, value, hint, level]);
+    };
+    add("mailflow/queue", "Queue", data.queue, (queue) => [
+      t("{count} messages", { count: queue.active }),
+      t("oldest {age}, {deferred} deferred", { age: queue.oldest_age_seconds ? fmtDuration(queue.oldest_age_seconds) : "-", deferred: queue.deferred }),
+      queue.failed ? "warn" : "",
+    ]);
+    add("protection/quarantine", "Quarantine", data.quarantine, (held) => [t("{count} messages", { count: held.messages }), ""]);
+    add("servers/certificates", "Certificate", data.certificate, (cert) => {
+      const date = new Date(cert.not_after).toLocaleDateString();
+      const days = Math.floor(cert.expires_in_seconds / 86400);
+      return [t("{count} days", { count: days }), t(days < 0 ? "expired {date}" : "expires {date}", { date }), { critical: "bad", warning: "warn" }[cert.status] || ""];
+    });
+    tiles.push(["servers/dns", "DNS health", t("Open the check"), t("Check MX, SPF, DKIM and DMARC"), ""]);
+    add("servers/databases", "Free disk space", data.disk, (disk) => [
+      fmtBytes(disk.free_bytes),
+      t("{used}% used of {total}", { used: Math.round(disk.used_percent), total: fmtBytes(disk.total_bytes) }),
+      disk.used_percent >= 95 ? "bad" : disk.used_percent >= 85 ? "warn" : "",
+    ]);
+    add("protection/malware", "Antispam", data.antispam, (scanners) => {
+      const configured = Object.entries(scanners).filter(([, scanner]) => scanner.configured);
+      const down = configured.filter(([, scanner]) => scanner.reachable === false).map(([name]) => name);
+      if (!configured.length) return [t("not configured"), ""];
+      // The classifier sidecar has no probe: "configured", not "ok", when nothing was checked.
+      const probed = configured.some(([, scanner]) => "reachable" in scanner);
+      return [down.length ? t("{names} not reachable", { names: down.join(", ") }) : t(probed ? "ok" : "configured"), configured.map(([name]) => name).join(", "), down.length ? "bad" : ""];
+    });
+    add("reporting/traffic", "Mail today", data.traffic, (traffic) => {
+      const value = (key) => Number((traffic.values || {})[key] || 0);
+      return [
+        t("{count} received", { count: value("smtp_messages") }),
+        t("{delivered} delivered, {spam} spam, {rejected} rejected", { delivered: value("delivered"), spam: value("smtp_spam"), rejected: value("smtp_rejected") }),
+      ];
+    });
+    add("reporting/logins", "Sign-ins (24 h)", data.sign_ins, (logins) => [t("{count} successful", { count: logins.success }), t("{count} failed", { count: logins.failure })]);
+    add("servers/connections", "Open connections", data.connections, (connections) => [String(connections.open), t("IMAP, POP3, SMTP and others")]);
+    add("servers/maintenance", "Maintenance", data.maintenance, (maintenance) => [t(maintenance.enabled ? "on" : "off"), maintenance.message || "", maintenance.enabled ? "warn" : ""]);
+    const grid = node("div", "adm-metrics");
+    for (const [route, label, value, hint, level] of tiles) {
+      const tile = node("a", `adm-metric adm-tile${level ? ` adm-tile--${level}` : ""}`);
+      tile.href = `#/${route}`;
+      tile.append(node("div", "adm-metric__label", t(label)), node("div", "adm-metric__value", value));
+      if (hint) tile.appendChild(node("div", "adm-metric__hint", hint));
+      grid.appendChild(tile);
+    }
+    return grid;
+  }
+
+  async function loadMaintenance(main) {
+    const [current, reloads] = await Promise.all([api("/maintenance"), api("/reload")]);
+    const form = node("form", "adm-form");
+    form.addEventListener("submit", (event) => event.preventDefault());
+    form.appendChild(
+      node(
+        "div",
+        "adm-form__intro",
+        t("While maintenance mode is on, the MX and submission ports answer every new connection with 421 4.3.2 and the message below, so senders retry later and nothing is lost. IMAP, POP3, the webmail and the admin center keep working; the webmail shows the message as a banner.")
+      )
+    );
+    const part = node("div", "adm-form__section");
+    part.appendChild(node("h3", "", t("maintenance mode")));
+    const enabled = checkbox(part, "Maintenance mode on", current.enabled);
+    const message = field(part, "Message", input("text", current.message || ""), "One line, at most 200 characters. SMTP clients see it only when it is plain ASCII; otherwise a standard text.");
+    message.maxLength = 200;
+    form.appendChild(part);
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save", "mt-btn mt-btn--primary", async () => {
+        try {
+          const saved = await api("/maintenance", "PUT", { enabled: enabled.checked, message: message.value.trim() });
+          toast(saved.enabled ? "Maintenance mode is on." : "Maintenance mode is off.", saved.enabled ? "warning" : "info");
+        } catch (error) {
+          handleError(error);
+        }
+      })
+    );
+    form.appendChild(actions);
+    main.appendChild(form);
+
+    const box = section("component reloads");
+    box.appendChild(
+      node(
+        "p",
+        "adm-hint",
+        t("Reload rmail's own components without a restart. Each reload is safe to repeat. The DNS resolver and the rspamd, ClamAV and classifier sidecar clients keep no state between calls, so there is nothing to reset; other containers are restarted outside rmail.")
+      )
+    );
+    for (const component of reloads.components || []) {
+      const row = node("div", "adm-statusrow");
+      row.appendChild(node("span", "", t(component.label)));
+      const result = node("span", "adm-hint");
+      const run = button("Reload", "mt-btn", async () => {
+        run.disabled = true;
+        try {
+          const done = await api(`/reload/${encodeURIComponent(component.id)}`, "POST");
+          result.textContent = t(done.message);
+        } catch (error) {
+          result.textContent = error.message;
+          handleError(error);
+        } finally {
+          run.disabled = false;
+        }
+      });
+      const value = node("span", "adm-statusrow__value");
+      value.append(result, run);
+      row.appendChild(value);
+      box.appendChild(row);
+    }
+    main.appendChild(box);
   }
 
   // Top senders, recipients and client addresses from the message trace.
@@ -3699,8 +3802,8 @@
     const seq = ++renderSeq;
     renderNavigation();
     const title = pageTitle(state.route);
-    el("adm-title").textContent = primaryForRoute(state.route).label;
-    document.title = `${title} - Rmail admin center`;
+    el("adm-title").textContent = t(primaryForRoute(state.route).label);
+    document.title = `${t(title)} - ${t("Rmail admin center")}`;
     const main = el("adm-main");
     main.textContent = "";
     main.scrollTop = 0;
@@ -3712,7 +3815,7 @@
       body.appendChild(emptyPanel("Construction", "Not available yet", "This section has no backend in Rmail yet. It will appear here once the server supports it."));
       return;
     }
-    body.appendChild(node("div", "adm-listempty", "Loading..."));
+    body.appendChild(node("div", "adm-listempty", t("Loading...")));
     const staging = node("div");
     try {
       await page.load(staging);
@@ -3732,16 +3835,16 @@
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     const head = node("header", "mt-dialog__head");
-    head.appendChild(node("h2", "mt-dialog__title", title));
+    head.appendChild(node("h2", "mt-dialog__title", t(title)));
     const close = button("", "mt-icon-btn", () => (host.textContent = ""));
-    close.setAttribute("aria-label", "Close dialog");
-    close.title = "Close dialog";
+    close.setAttribute("aria-label", t("Close dialog"));
+    close.title = t("Close dialog");
     close.appendChild(icon("Close"));
     head.appendChild(close);
     dialog.appendChild(head);
     const content = node("div", "mt-dialog__body");
     // Strings are always text, never markup.
-    if (typeof body === "string") content.appendChild(node("p", "adm-dialog__text", body));
+    if (typeof body === "string") content.appendChild(node("p", "adm-dialog__text", t(body)));
     else content.appendChild(body);
     dialog.appendChild(content);
     const foot = node("footer", "mt-dialog__foot");
@@ -3781,7 +3884,7 @@
       if (item.href) control.href = item.href;
       else control.type = "button";
       if (item.icon) control.appendChild(icon(item.icon));
-      control.appendChild(node("span", "", item.label));
+      control.appendChild(node("span", "", t(item.label)));
       control.addEventListener("click", () => {
         flyout.remove();
         item.action?.();
@@ -3839,7 +3942,7 @@
     el("adm-main").textContent = "";
     const overlay = el("adm-login");
     overlay.hidden = false;
-    el("adm-login-error").textContent = message || "";
+    el("adm-login-error").textContent = t(message || "");
     el("adm-login-password").value = "";
     window.setTimeout(() => el("adm-login-username").focus(), 20);
   }
@@ -3869,9 +3972,9 @@
     try {
       const username = el("adm-login-username").value.trim();
       const password = el("adm-login-password").value;
-      if (!username || !password) throw new ApiError(400, "Enter your admin user and password.", false);
+      if (!username || !password) throw new ApiError(400, t("Enter your admin user and password."), false);
       if (username.includes("@")) {
-        throw new ApiError(400, "Admin users are separate from mailboxes; enter an admin user name, not an email address.", false);
+        throw new ApiError(400, t("Admin users are separate from mailboxes; enter an admin user name, not an email address."), false);
       }
       const codeBox = el("adm-login-code-box");
       const code = codeBox.hidden ? undefined : el("adm-login-code").value.trim();
@@ -3887,13 +3990,13 @@
       if (failure.codeRequired) {
         el("adm-login-code-box").hidden = false;
         el("adm-login-code").focus();
-        error.textContent = "Enter the 6-digit code from your authenticator app.";
+        error.textContent = t("Enter the 6-digit code from your authenticator app.");
       } else if (failure.notConfigured || failure.status === 503) {
-        error.textContent = `Admin sign-in is not available on this server. ${CREATE_ADMIN_HINT}`;
+        error.textContent = `${t("Admin sign-in is not available on this server.")} ${t(CREATE_ADMIN_HINT)}`;
       } else if (failure.status === 401 && !el("adm-login-code-box").hidden) {
-        error.textContent = "The password or authenticator code was not accepted.";
+        error.textContent = t("The password or authenticator code was not accepted.");
       } else if (failure.status === 401) {
-        error.textContent = `The admin user or password was not accepted. ${CREATE_ADMIN_HINT}`;
+        error.textContent = `${t("The admin user or password was not accepted.")} ${t(CREATE_ADMIN_HINT)}`;
       } else {
         error.textContent = failure.message;
       }
@@ -3916,7 +4019,7 @@
     error.textContent = "";
     passkey.disabled = true;
     try {
-      if (!window.PublicKeyCredential) throw new Error("This browser does not support passkeys.");
+      if (!window.PublicKeyCredential) throw new Error(t("This browser does not support passkeys."));
       const start = await api("/session/passkey/options", "POST", {});
       let credential;
       try {
@@ -3931,7 +4034,7 @@
       el("adm-login-code-box").hidden = true;
       enterApp(result.username);
     } catch (failure) {
-      if (failure.notConfigured) error.textContent = "Passkey sign-in is not available on this server.";
+      if (failure.notConfigured) error.textContent = t("Passkey sign-in is not available on this server.");
       else error.textContent = failure.message;
     } finally {
       passkey.disabled = false;
@@ -4046,6 +4149,13 @@
     showLogin("You have signed out.");
   }
 
+  // Applied in place: a reload would end the session (the token lives only here).
+  function setLanguage(value) {
+    window.RmailI18n.setLanguage(value);
+    window.RmailI18n.translatePage(document.body);
+    render();
+  }
+
   function bindGlobal() {
     el("adm-login-form").addEventListener("submit", login);
     el("adm-login-passkey").addEventListener("click", loginWithPasskey);
@@ -4064,11 +4174,17 @@
         openFlyout(target, [
           { label: document.body.classList.contains("adm-compact") ? "Normal table rows" : "Compact table rows", icon: "ColumnOptions", action: () => document.body.classList.toggle("adm-compact") },
           { separator: true },
+          ...[["", "Language: automatic"], ["en", "Language: English"], ["de", "Language: Deutsch"]].map(([value, label]) => ({
+            label,
+            icon: window.RmailI18n.chosen() === value ? "CheckMark" : "Globe",
+            action: () => setLanguage(value),
+          })),
+          { separator: true },
           { label: "Open mail", icon: "Mail", href: "/web/" },
         ]);
       } else if (action === "me") {
         openFlyout(target, [
-          { label: session.role ? `Role: ${roleText(session.role, session.domains)}` : "Signed in", icon: "Contact" },
+          { label: session.role ? t("Role: {role}", { role: roleText(session.role, session.domains) }) : "Signed in", icon: "Contact" },
           { label: "Two-factor sign-in", icon: "Permissions", action: twoFactorDialog },
           { label: "Passkeys", icon: "Lock", action: passkeysDialog },
           { separator: true },

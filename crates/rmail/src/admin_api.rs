@@ -69,6 +69,8 @@ pub struct AdminApiParts {
     pub thresholds: Option<Thresholds>,
     /// Where operator settings (thresholds) are kept; `None` keeps them in memory.
     pub settings_pool: Option<sqlx::PgPool>,
+    /// Overview, maintenance mode and reloads. `None` keeps those routes absent.
+    pub ops: Option<crate::admin_ops::OpsParts>,
 }
 
 /// Build the merged router. Every endpoint still checks `authorizer` first.
@@ -95,6 +97,20 @@ pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
         .map_err(|_| AdminApiError::InvalidStatus)?,
     );
     let mut router = queue.router().merge(status.router());
+    if let Some(ops) = parts.ops {
+        let state = Arc::new(crate::admin_ops::OpsState {
+            parts: ops,
+            spool: parts.spool.clone(),
+            policy: parts.policy,
+            daily: parts.daily.clone(),
+            quarantine: parts.quarantine.clone(),
+            connections: parts.connections.clone(),
+            pool: parts.settings_pool.clone(),
+            authorizer: authorizer.clone(),
+            blocking: crate::admin_ops::OpsState::blocking_slots(),
+        });
+        router = router.merge(state.router());
+    }
     if let Some(store) = parts.quota_store {
         let quota = Arc::new(QuotaWebState::new(
             store,
@@ -288,6 +304,7 @@ mod tests {
             tls: None,
             thresholds: None,
             settings_pool: None,
+            ops: None,
         }
     }
 
@@ -598,6 +615,232 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "{uri}"
             );
+        }
+    }
+
+    fn ops(
+        root: &std::path::Path,
+    ) -> (
+        crate::admin_ops::OpsParts,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = runs.clone();
+        let reload = crate::admin_ops::Reload {
+            id: "fake",
+            label: "Fake component",
+            run: Arc::new(move || {
+                let counter = counter.clone();
+                Box::pin(async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok("reloaded".to_owned())
+                })
+            }),
+        };
+        let parts = crate::admin_ops::OpsParts {
+            data_root: Some(root.to_path_buf()),
+            logins: Some(Arc::new(crate::login_audit::LoginAuditor::default())),
+            reloads: vec![reload],
+            ..Default::default()
+        };
+        (parts, runs)
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn overview_maintenance_and_reloads_need_the_token_and_work() {
+        let root = tempfile::tempdir().unwrap();
+        let mut parts = parts(root.path());
+        let (ops, runs) = ops(root.path());
+        let maintenance = ops.maintenance.clone();
+        parts.ops = Some(ops);
+        let app = app(parts).merge(crate::admin_ops::public_router(maintenance.clone()));
+        let routes = [
+            ("GET", "/api/v1/admin/overview", ""),
+            ("GET", "/api/v1/admin/maintenance", ""),
+            ("PUT", "/api/v1/admin/maintenance", r#"{"enabled":true}"#),
+            ("GET", "/api/v1/admin/reload", ""),
+            ("POST", "/api/v1/admin/reload/fake", ""),
+        ];
+        for (method, uri, body) in routes {
+            let (status, _) = call(&app, method, uri, None, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(maintenance.get().is_none());
+
+        let (status, overview) = call(&app, "GET", "/api/v1/admin/overview", Some(TOKEN), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(overview["queue"]["messages"], 0);
+        assert_eq!(overview["maintenance"]["enabled"], false);
+        assert_eq!(overview["quarantine"]["configured"], false);
+        assert_eq!(overview["certificate"]["configured"], false);
+        assert_eq!(overview["antispam"]["rspamd"]["configured"], false);
+        assert_eq!(overview["sign_ins"]["success"], 0);
+        assert!(overview["disk"]["free_bytes"].is_u64(), "{overview}");
+        assert!(overview["traffic"]["values"].is_object(), "{overview}");
+        // No registry in these parts: that tile alone is unavailable.
+        assert_eq!(overview["connections"]["error"], "unavailable");
+
+        let put =
+            |body: &'static str| call(&app, "PUT", "/api/v1/admin/maintenance", Some(TOKEN), body);
+        let (status, _) = put(r#"{"enabled":true,"message":"a\r\nb"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(maintenance.get().is_none());
+        let (status, saved) = put(r#"{"enabled":true,"message":"Upgrade until 22:00"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["message"], "Upgrade until 22:00");
+        // Shared with the SMTP listeners at once, no restart.
+        assert_eq!(
+            maintenance.smtp_reply().unwrap(),
+            "421 4.3.2 Upgrade until 22:00\r\n"
+        );
+        let (_, overview) = call(&app, "GET", "/api/v1/admin/overview", Some(TOKEN), "").await;
+        assert_eq!(overview["maintenance"]["enabled"], true);
+        let (status, public) = call(&app, "GET", "/api/v1/maintenance", None, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            public,
+            serde_json::json!({ "enabled": true, "message": "Upgrade until 22:00" })
+        );
+        let (status, _) = put(r#"{"enabled":false}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(maintenance.smtp_reply().is_none());
+
+        let (status, list) = call(&app, "GET", "/api/v1/admin/reload", Some(TOKEN), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["components"][0]["id"], "fake");
+        for _ in 0..2 {
+            let (status, result) =
+                call(&app, "POST", "/api/v1/admin/reload/fake", Some(TOKEN), "").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["message"], "reloaded");
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let (status, _) = call(&app, "POST", "/api/v1/admin/reload/docker", Some(TOKEN), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn viewers_read_the_overview_but_only_admins_change_maintenance_or_reload() {
+        use crate::admin_session::{AdminRecord, Role, SessionAuthorizer, SessionStore};
+        let sessions = Arc::new(SessionStore::new(Default::default()).unwrap());
+        let password = b"some admin password";
+        let now = crate::failure_throttle::now_ms();
+        let mut tokens = Vec::new();
+        for (role, domains) in [
+            (Role::Viewer, vec![]),
+            (Role::Domain, vec!["own.test".to_owned()]),
+            (Role::Admin, vec![]),
+        ] {
+            let record = AdminRecord {
+                id: 1,
+                password_hash: crate::admin_users::hash_with_rounds(password, 1_000).unwrap(),
+                disabled: false,
+                role,
+                domains,
+            };
+            let (token, _, _) = sessions
+                .login_with_code(&OneAdmin(record), "someone", password, None, now, None)
+                .await
+                .unwrap();
+            tokens.push(token);
+        }
+        let (viewer, domain, admin) = (&tokens[0], &tokens[1], &tokens[2]);
+        let root = tempfile::tempdir().unwrap();
+        let authorizer: Arc<dyn AdminAuthorizer + Send + Sync> =
+            Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin));
+        let mut parts = parts(root.path());
+        parts.authorizer = authorizer.clone();
+        parts.ops = Some(ops(root.path()).0);
+        let app = with_auth_scoped(router(parts).unwrap(), authorizer, Some(sessions));
+        let on = r#"{"enabled":true,"message":"x"}"#;
+        for (token, method, uri, body, expected) in [
+            (viewer, "GET", "/api/v1/admin/overview", "", StatusCode::OK),
+            (
+                viewer,
+                "GET",
+                "/api/v1/admin/maintenance",
+                "",
+                StatusCode::OK,
+            ),
+            (
+                viewer,
+                "PUT",
+                "/api/v1/admin/maintenance",
+                on,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                viewer,
+                "POST",
+                "/api/v1/admin/reload/fake",
+                "",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                domain,
+                "GET",
+                "/api/v1/admin/overview",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                domain,
+                "PUT",
+                "/api/v1/admin/maintenance",
+                on,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                domain,
+                "POST",
+                "/api/v1/admin/reload/fake",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                admin,
+                "PUT",
+                "/api/v1/admin/maintenance",
+                on,
+                StatusCode::OK,
+            ),
+            (
+                admin,
+                "POST",
+                "/api/v1/admin/reload/fake",
+                "",
+                StatusCode::OK,
+            ),
+        ] {
+            let (status, _) = call(&app, method, uri, Some(token), body).await;
+            assert_eq!(status, expected, "{method} {uri}");
         }
     }
 

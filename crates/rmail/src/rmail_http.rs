@@ -709,7 +709,7 @@ fn valid_instance_id(value: &str) -> bool {
 // No `unsafe` statvfs: the shared safe probe reads the data filesystem. If the
 // path is unavailable, keep the legacy schema and leave storage unknown rather
 // than fabricating numbers.
-fn storage_report(path: &Path) -> Value {
+pub(crate) fn storage_report(path: &Path) -> Value {
     match crate::ops_checks::free_space(path) {
         Ok(free) => {
             let total = free.total_bytes;
@@ -730,7 +730,7 @@ fn storage_report(path: &Path) -> Value {
     }
 }
 
-fn certificate_report(path: Option<&Path>) -> Value {
+pub(crate) fn certificate_report(path: Option<&Path>) -> Value {
     let Some(path) = path else {
         return Value::Null;
     };

@@ -2090,6 +2090,7 @@ pub async fn serve<S, F>(
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
     stats: Option<crate::stats::StatsRecorder>,
     checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
+    maintenance: Option<Arc<crate::admin_ops::Maintenance>>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), &'static str>
 where
@@ -2165,6 +2166,7 @@ where
                 let registry = registry.clone();
                 let stats = stats.clone();
                 let checks = checks.clone();
+                let maintenance = maintenance.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
                     let _peer_slot = peer_slot;
@@ -2177,7 +2179,7 @@ where
                         session = session.with_recorder(stats);
                     }
                     let session = session.with_peer(peer.ip());
-                    let _ = handle_connection(stream, session, mode, tls, tracked.as_ref(), checks.as_deref(), peer.ip()).await;
+                    let _ = handle_connection(stream, session, mode, tls, tracked.as_ref(), checks.as_deref(), maintenance.as_deref(), peer.ip()).await;
                 });
             }
         }
@@ -2190,6 +2192,7 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection<S: RecipientSink + Send + 'static>(
     mut stream: tokio::net::TcpStream,
     mut session: Session<S>,
@@ -2197,10 +2200,28 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
     tls: Arc<rustls::ServerConfig>,
     tracked: Option<&crate::connection_registry::TrackedConnection>,
     checks: Option<&crate::connection_checks::ConnectionChecks>,
+    maintenance: Option<&crate::admin_ops::Maintenance>,
     peer: std::net::IpAddr,
 ) -> Result<(), &'static str> {
     let _ = stream.set_nodelay(true);
     let deadline = tokio::time::Instant::now() + SESSION_DEADLINE;
+    // Maintenance: 421 in place of the greeting (RFC 5321 3.1), before any
+    // check, so no karma is recorded and the client retries later. Implicit
+    // TLS clients only understand the reply after the handshake.
+    if let Some(line) = maintenance.and_then(crate::admin_ops::Maintenance::smtp_reply) {
+        if mode == TlsMode::Implicit {
+            let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+            let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                .await
+                .map_err(|_| "SMTP TLS handshake timed out")?
+                .map_err(|_| "SMTP TLS handshake failed")?;
+            let _ = stream.write_all(line.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        } else {
+            let _ = stream.write_all(line.as_bytes()).await;
+        }
+        return Ok(());
+    }
     if let Some(checks) = checks {
         if let Some(failure) = checks.connect(peer) {
             let line = format!("{} {} {}\r\n", failure.code, failure.status, failure.text);
@@ -2934,6 +2955,7 @@ mod tests {
             None,
             Some(stats.clone()),
             None,
+            None,
             stop_rx,
         ));
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -2969,6 +2991,67 @@ mod tests {
         assert_eq!(snapshot.get(Counter::SmtpConnections), 1);
         assert_eq!(snapshot.get(Counter::SmtpRecipients), 1);
         assert_eq!(snapshot.get(Counter::SmtpMessages), 1);
+        stop_tx.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_mode_answers_421_at_connect_without_a_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queue = Arc::new(Queue::default());
+        let maintenance = Arc::new(crate::admin_ops::Maintenance::default());
+        let (_tls_tx, tls_rx) = watch::channel(test_tls());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let server = tokio::spawn(serve(
+            listener,
+            Config::smtp("mx.test", true),
+            TlsMode::StartTls,
+            MxServices {
+                directory: Arc::new(Directory),
+                queue: queue.clone(),
+                wake: Arc::new(Notify::new()),
+                filter: ContentFilter::default(),
+                quarantine: None,
+                scan_hold: None,
+                lists: None,
+                checks: None,
+                rules: None,
+                srs: None,
+                stats: None,
+                trace: None,
+                greylist: None,
+                known: None,
+                urls: None,
+                postmaster: "postmaster@mx.test".into(),
+            }
+            .sink_factory("mx.test".into()),
+            crate::connection_diagnostics::Service::Smtp,
+            tls_rx,
+            None,
+            None,
+            None,
+            Some(maintenance.clone()),
+            stop_rx,
+        ));
+        let first_line = |address| async move {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut buf = [0u8; 512];
+            let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            text(buf[..read].to_vec())
+        };
+        assert!(first_line(address).await.starts_with("220 mx.test"));
+        maintenance.set(Some("Upgrade until 22:00".into()));
+        assert_eq!(
+            first_line(address).await,
+            "421 4.3.2 Upgrade until 22:00\r\n"
+        );
+        maintenance.set(None);
+        assert!(first_line(address).await.starts_with("220 mx.test"));
+        assert!(queue.0.lock().unwrap().is_empty());
         stop_tx.send(true).unwrap();
         server.await.unwrap().unwrap();
     }

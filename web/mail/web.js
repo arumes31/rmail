@@ -6326,6 +6326,40 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     })
     .catch(() => {});
 
+  // Maintenance banner (set in the admin center; SMTP clients get 421 meanwhile),
+  // re-checked every minute and when the tab becomes visible again.
+  // Only the newest check applies; an older answer that arrives late is dropped.
+  let maintenanceCheck = 0;
+  function checkMaintenance() {
+    const check = ++maintenanceCheck;
+    fetch("/api/v1/maintenance", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((maintenance) => {
+        if (!maintenance || check !== maintenanceCheck) return;
+        let banner = el("web-maintenance");
+        if (!maintenance.enabled) {
+          banner?.remove();
+          return;
+        }
+        if (!banner) {
+          banner = document.createElement("div");
+          banner.id = "web-maintenance";
+          banner.className = "web-maintenance";
+          banner.setAttribute("role", "status");
+          document.querySelector(".web-topbar").after(banner);
+        }
+        banner.textContent = maintenance.message || t("The mail server is in maintenance. Sending from mail programs may be delayed.");
+      })
+      .catch(() => {});
+  }
+  checkMaintenance();
+  window.setInterval(() => {
+    if (!document.hidden) checkMaintenance();
+  }, 60000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) checkMaintenance();
+  });
+
   const saved = storage("get");
   if (saved) {
     state.token = saved;
