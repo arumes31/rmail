@@ -183,6 +183,25 @@ impl SenderLists {
         cache.1.clone()
     }
 
+    /// Add an admin-wide allow entry for one sender address (quarantine
+    /// "release and allow"); `false` for a bad address or a database error.
+    pub async fn allow_sender(&self, address: &str) -> bool {
+        let Some((pattern, Pattern::Address(_))) = parse_pattern(address.trim_end_matches('.'))
+        else {
+            return false;
+        };
+        let added = sqlx::query(
+            "INSERT INTO rmail.sender_lists (owner, kind, pattern) VALUES ('', 'allow', $1) \
+             ON CONFLICT (owner, kind, pattern) DO NOTHING",
+        )
+        .bind(&pattern)
+        .execute(&self.pool)
+        .await
+        .is_ok();
+        self.invalidate();
+        added
+    }
+
     pub fn invalidate(&self) {
         if let Ok(mut cache) = self.cache.lock() {
             cache.0 = None;

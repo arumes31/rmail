@@ -59,6 +59,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HTTP_BODY: usize = 2 * 1024 * 1024;
 const DNS_POLL: Duration = Duration::from_secs(5);
 const MAX_ERROR_CHARS: usize = 300;
+/// "Renew now" is refused this long after the last request or attempt, so
+/// repeated clicks never queue a second order (Let's Encrypt rate limits).
+const RENEW_COOLDOWN_SECS: u64 = 10 * 60;
 
 /// HTTP client for the ACME CA and DNS provider APIs: webpki roots plus an
 /// optional extra CA bundle (for a test CA such as Pebble).
@@ -245,6 +248,8 @@ pub struct RuntimeStatus {
     pub last_error: Option<String>,
     pub next_check: Option<u64>,
     pub consecutive_failures: u32,
+    /// Last accepted "Renew now".
+    pub last_requested: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,19 +321,24 @@ impl AcmeManager {
     /// Queue a forced renewal. Refused while one runs, and during the backoff
     /// after a failure: repeated clicks against a broken setup would burn Let's
     /// Encrypt's failed-validation and duplicate-certificate rate limits.
+    /// Also refused within [`RENEW_COOLDOWN_SECS`] of the last request or
+    /// attempt; the check and the timestamp are set under one lock, so two
+    /// clicks at once queue one renewal.
     pub fn trigger(&self) -> bool {
         if self.running.load(Ordering::SeqCst) {
             return false;
         }
         {
-            let status = self.lock_status();
-            if status.consecutive_failures > 0
-                && status
-                    .next_check
-                    .is_some_and(|next| crate::util::unix_now() < next)
+            let mut status = self.lock_status();
+            let now = crate::util::unix_now();
+            let recent = |at: Option<u64>| at.is_some_and(|at| now < at + RENEW_COOLDOWN_SECS);
+            if status.consecutive_failures > 0 && status.next_check.is_some_and(|next| now < next)
+                || recent(status.last_requested)
+                || recent(status.last_attempt)
             {
                 return false;
             }
+            status.last_requested = Some(now);
         }
         self.trigger.notify_one();
         true
@@ -353,6 +363,7 @@ impl AcmeManager {
             "not_after": not_after_secs,
             "days_remaining": days_remaining,
             "certificate_names": names,
+            "issuer": rmail_tls::certificate_issuer(&self.files.cert_file).ok(),
             "running": runtime.running,
             "last_check": runtime.last_check,
             "last_attempt": runtime.last_attempt,
@@ -669,16 +680,29 @@ async fn admin_status(State(state): State<Arc<AdminState>>, headers: HeaderMap) 
     }
 }
 
-async fn admin_renew(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Response {
+async fn admin_renew(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    client: Option<axum::Extension<crate::http_guard::ClientAddr>>,
+) -> Response {
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    if state.manager.trigger() {
+    let queued = state.manager.trigger();
+    crate::admin_audit::record_global(
+        &headers,
+        client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip),
+        "acme_renew",
+        &state.manager.config.domains.join(","),
+        json!({ "queued": queued }),
+    )
+    .await;
+    if queued {
         (StatusCode::ACCEPTED, Json(json!({"queued": true}))).into_response()
     } else {
         (
             StatusCode::CONFLICT,
-            Json(json!({"error": "an ACME renewal is running or backing off after a failure"})),
+            Json(json!({"error": "an ACME renewal is running, ran in the last 10 minutes or is backing off after a failure"})),
         )
             .into_response()
     }
@@ -836,6 +860,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let response = router
+            .clone()
+            .oneshot(request("POST", "/api/v1/admin/tls/acme/renew", true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        manager.lock_status().last_requested = None;
         manager.running.store(true, Ordering::SeqCst);
         let response = router
             .oneshot(request("POST", "/api/v1/admin/tls/acme/renew", true))
@@ -860,6 +891,11 @@ mod tests {
         manager.lock_status().next_check = Some(crate::util::unix_now() + 3600);
         assert!(!manager.trigger());
         manager.lock_status().next_check = Some(0);
+        // ...and the cooldown after the attempt itself.
+        assert!(!manager.trigger());
+        manager.lock_status().last_attempt = Some(1);
         assert!(manager.trigger());
+        // A second click right after is refused: one queued renewal only.
+        assert!(!manager.trigger());
     }
 }

@@ -52,6 +52,8 @@ pub struct AdminApiParts {
     pub authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     /// Held spam (`/data/quarantine`). `None` keeps the routes absent.
     pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    /// Allow list for the quarantine's "release and allow sender".
+    pub sender_lists: Option<Arc<crate::sender_lists::SenderLists>>,
     /// Present only when `QUOTA_STORE_DIR` is configured.
     pub quota_store: Option<QuotaStore>,
     pub mail_root: PathBuf,
@@ -120,10 +122,10 @@ pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
         router = router.merge(quota.router());
     }
     if let Some(store) = parts.quarantine {
-        let quarantine = Arc::new(crate::quarantine_store::QuarantineAdminState::new(
-            store,
-            authorizer.clone(),
-        ));
+        let quarantine = Arc::new(
+            crate::quarantine_store::QuarantineAdminState::new(store, authorizer.clone())
+                .with_lists(parts.sender_lists),
+        );
         router = router.merge(quarantine.router());
     }
     if let Some(thresholds) = parts.thresholds {
@@ -293,6 +295,7 @@ mod tests {
         AdminApiParts {
             authorizer: Arc::new(StaticToken::new(TOKEN).unwrap()),
             quarantine: None,
+            sender_lists: None,
             quota_store: Some(store),
             mail_root: root.join("mail"),
             spool,
@@ -682,6 +685,7 @@ mod tests {
         let app = app(parts).merge(crate::admin_ops::public_router(maintenance.clone()));
         let routes = [
             ("GET", "/api/v1/admin/overview", ""),
+            ("GET", "/api/v1/admin/certificate", ""),
             ("GET", "/api/v1/admin/maintenance", ""),
             ("PUT", "/api/v1/admin/maintenance", r#"{"enabled":true}"#),
             ("GET", "/api/v1/admin/reload", ""),
@@ -706,6 +710,11 @@ mod tests {
         assert!(overview["traffic"]["values"].is_object(), "{overview}");
         // No registry in these parts: that tile alone is unavailable.
         assert_eq!(overview["connections"]["error"], "unavailable");
+        assert_eq!(overview["dnsbl"]["configured"], false);
+        let (status, certificate) =
+            call(&app, "GET", "/api/v1/admin/certificate", Some(TOKEN), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(certificate["configured"], false);
 
         let put =
             |body: &'static str| call(&app, "PUT", "/api/v1/admin/maintenance", Some(TOKEN), body);
@@ -778,8 +787,23 @@ mod tests {
         let mut parts = parts(root.path());
         parts.authorizer = authorizer.clone();
         parts.ops = Some(ops(root.path()).0);
-        let app = with_auth_scoped(router(parts).unwrap(), authorizer, Some(sessions));
+        // DNS health and blocklists; no request below reaches the resolver.
+        let dns = Arc::new(
+            crate::dns_health::DnsHealthState::from_lookup(
+                |key| (key == "OUTBOUND_DNS_SERVER").then(|| "127.0.0.1:9".to_owned()),
+                "mail.own.test".into(),
+                authorizer.clone(),
+            )
+            .unwrap()
+            .with_dnsbl(None),
+        );
+        let app = with_auth_scoped(
+            router(parts).unwrap().merge(dns.router()),
+            authorizer,
+            Some(sessions),
+        );
         let on = r#"{"enabled":true,"message":"x"}"#;
+        let zones = r#"{"zones":["bl.example.org"]}"#;
         for (token, method, uri, body, expected) in [
             (viewer, "GET", "/api/v1/admin/overview", "", StatusCode::OK),
             (
@@ -838,10 +862,83 @@ mod tests {
                 "",
                 StatusCode::OK,
             ),
+            (viewer, "GET", "/api/v1/admin/dnsbl", "", StatusCode::OK),
+            (
+                viewer,
+                "PUT",
+                "/api/v1/admin/dnsbl",
+                zones,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                viewer,
+                "POST",
+                "/api/v1/admin/dnsbl/check",
+                "",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                domain,
+                "GET",
+                "/api/v1/admin/dnsbl",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                domain,
+                "POST",
+                "/api/v1/admin/dnsbl/check",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (admin, "PUT", "/api/v1/admin/dnsbl", zones, StatusCode::OK),
+            // Domain admins reach the DNS health handler (400 is its own
+            // answer), but only for their domains.
+            (
+                domain,
+                "GET",
+                "/api/v1/admin/dns-health?domain=bad%20name",
+                "",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                domain,
+                "GET",
+                "/api/v1/admin/dns-health?domain=other.test",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                domain,
+                "GET",
+                "/api/v1/admin/dns-lookup?target=other.test",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
         ] {
             let (status, _) = call(&app, method, uri, Some(token), body).await;
             assert_eq!(status, expected, "{method} {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn certificate_route_reports_expiry_issuer_and_names() {
+        let root = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["mail.example.test".into()]).unwrap();
+        let file = root.path().join("cert.pem");
+        std::fs::write(&file, params.self_signed(&key).unwrap().pem()).unwrap();
+        let mut parts = parts(root.path());
+        let (mut ops, _) = ops(root.path());
+        ops.certificate_file = Some(file);
+        parts.ops = Some(ops);
+        let app = app(parts);
+        let (status, cert) = call(&app, "GET", "/api/v1/admin/certificate", Some(TOKEN), "").await;
+        assert_eq!(status, StatusCode::OK, "{cert}");
+        assert_eq!(cert["names"], serde_json::json!(["mail.example.test"]));
+        assert!(cert["issuer"].as_str().unwrap().contains("rcgen"), "{cert}");
+        assert!(cert["not_after"].is_string(), "{cert}");
+        assert!(cert["expires_in_seconds"].is_i64(), "{cert}");
     }
 
     struct FakeRedis;

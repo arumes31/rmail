@@ -753,11 +753,13 @@ impl SmtpClient {
                 250 | 251 => accepted.push(recipient.clone()),
                 400..=499 => statuses.push(RecipientStatus {
                     address: recipient.clone(),
+                    target: None,
                     outcome: RecipientOutcome::Deferred,
                     status: Some(format!("{code} {}", sanitize(&text))),
                 }),
                 _ => statuses.push(RecipientStatus {
                     address: recipient.clone(),
+                    target: None,
                     outcome: RecipientOutcome::Failed,
                     status: Some(format!("{code} {}", sanitize(&text))),
                 }),
@@ -918,6 +920,7 @@ pub async fn deliver_job(
                 .iter()
                 .map(|recipient| RecipientStatus {
                     address: recipient.address.clone(),
+                    target: None,
                     outcome: RecipientOutcome::Deferred,
                     status: Some("4.4.1 outbound planning failed".to_owned()),
                 })
@@ -1018,7 +1021,10 @@ pub async fn deliver_job(
                     auth,
                 )
                 .await;
-            statuses.extend(delivery.statuses);
+            statuses.extend(delivery.statuses.into_iter().map(|status| RecipientStatus {
+                target: delivery.target.clone(),
+                ..status
+            }));
         }
     }
     job.recipients
@@ -1030,6 +1036,7 @@ pub async fn deliver_job(
                 .cloned()
                 .unwrap_or(RecipientStatus {
                     address: recipient.address.clone(),
+                    target: None,
                     outcome: RecipientOutcome::Deferred,
                     status: Some("4.4.1 delivery not attempted".to_owned()),
                 })
@@ -1099,6 +1106,7 @@ fn statuses_for_accepted(
         .iter()
         .map(|address| RecipientStatus {
             address: address.clone(),
+            target: None,
             outcome,
             status: Some(sanitize(status)),
         })
@@ -1733,6 +1741,7 @@ max_age: 600
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].outcome, RecipientOutcome::Delivered);
         assert_eq!(statuses[0].address, "alice@example.test");
+        assert_eq!(statuses[0].target.as_deref(), Some("mx.example.test"));
 
         // Without the harness opt-out the loopback MX is a permanent loop.
         let statuses = deliver_job(

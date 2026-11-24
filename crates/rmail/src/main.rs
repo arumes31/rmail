@@ -877,9 +877,22 @@ async fn serve() -> Result<(), String> {
                 .map(|manager| manager.clone().admin_router(authorizer.clone()));
             let dkim_authorizer = authorizer.clone();
             let gate_authorizer = authorizer.clone();
+            // DNS health / wizard plus blocklist monitoring of the server IPs.
+            let dns_health = rmail::dns_health::DnsHealthState::from_lookup(
+                |key| std::env::var(key).ok(),
+                config.mail_hostname.clone(),
+                gate_authorizer.clone(),
+            )?
+            .with_dnsbl(Some(pool.clone()));
+            let dnsbl = dns_health.dnsbl();
+            if let Some(monitor) = &dnsbl {
+                services.spawn(monitor.clone().run(stop.subscribe()));
+            }
+            let dns_health = std::sync::Arc::new(dns_health);
             let parts = rmail::admin_api::AdminApiParts {
                 authorizer,
                 quarantine: Some(quarantine_store.clone()),
+                sender_lists: Some(sender_lists.clone()),
                 quota_store,
                 mail_root: layout.mail.clone(),
                 spool,
@@ -912,6 +925,7 @@ async fn serve() -> Result<(), String> {
                         sender_lists: sender_lists.clone(),
                         sieve: sieve_library.clone(),
                     }),
+                    dnsbl,
                 }),
             };
             let admin_router = rmail::admin_api::router(parts)
@@ -1019,14 +1033,7 @@ async fn serve() -> Result<(), String> {
                 )
                 .router(),
             );
-            let admin_router = admin_router.merge(
-                std::sync::Arc::new(rmail::dns_health::DnsHealthState::from_lookup(
-                    |key| std::env::var(key).ok(),
-                    config.mail_hostname.clone(),
-                    gate_authorizer.clone(),
-                )?)
-                .router(),
-            );
+            let admin_router = admin_router.merge(dns_health.router());
             let admin_router = admin_router.merge(
                 std::sync::Arc::new(
                     rmail::message_trace::TraceAdminState::new(

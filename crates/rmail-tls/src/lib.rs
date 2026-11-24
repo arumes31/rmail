@@ -180,6 +180,17 @@ pub fn certificate_dns_names(path: &Path) -> Result<Vec<String>, TlsError> {
     Ok(names)
 }
 
+/// Read the leaf certificate's issuer distinguished name, for the admin
+/// certificates page.
+pub fn certificate_issuer(path: &Path) -> Result<String, TlsError> {
+    let pem = read_file(path)?;
+    let certificates = certificates(&pem)?;
+    let certificate = certificates.first().ok_or(TlsError::MissingCertificate)?;
+    let (_, certificate) = X509Certificate::from_der(certificate.as_ref())
+        .map_err(|_| TlsError::InvalidCertificate)?;
+    Ok(certificate.issuer().to_string())
+}
+
 /// Read a stable complete snapshot and validate it before publishing a TLS configuration.
 ///
 /// This checks the supplied chain, without requiring a public root or fetching issuers.
@@ -621,5 +632,7 @@ mod tests {
                 .as_secs(),
             1_700_000_100
         );
+        assert_eq!(certificate_dns_names(&path).unwrap(), vec!["localhost"]);
+        assert!(certificate_issuer(&path).unwrap().contains("CN=rcgen"));
     }
 }
