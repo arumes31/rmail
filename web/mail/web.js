@@ -1792,8 +1792,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     } catch (_) {
       url = null;
     }
-    if (url && url.protocol === "https:") window.open(url.href, "_blank", "noopener");
-    else toast(t("This message has no usable unsubscribe link."), "error");
+    if (url && url.protocol === "https:") {
+      // The sender picked the link: show where it goes and open it only when confirmed.
+      const ask = node("p", "", t("Open the sender's unsubscribe page? {url}", { url: url.href }));
+      ask.style.overflowWrap = "anywhere";
+      dialog(t("Unsubscribe"), ask, t("Open page"), () => {
+        window.open(url.href, "_blank", "noopener");
+      });
+    } else toast(t("This message has no usable unsubscribe link."), "error");
   }
 
   // Mark each occurrence of the search terms (the server's plain words and
