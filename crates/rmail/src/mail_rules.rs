@@ -12,6 +12,7 @@
 //! PUT    /api/v1/admin/rules/{id}   same body
 //! DELETE /api/v1/admin/rules/{id}
 //! POST   /api/v1/admin/rules/test   {"direction","sender","recipients","subject","message"}
+//! POST   /api/v1/admin/rules/order  [{"id","priority"}]  priorities only, all or none
 //! ```
 //!
 //! `GET` also returns `hits` (matches per rule id since start or the rule's
@@ -585,6 +586,7 @@ impl RulesAdminState {
             .with_state(self.clone());
         Router::new()
             .route("/api/v1/admin/rules", get(list).post(create))
+            .route("/api/v1/admin/rules/order", axum::routing::post(reorder))
             .route(
                 "/api/v1/admin/rules/{id}",
                 axum::routing::put(update).delete(remove),
@@ -824,6 +826,75 @@ async fn save(
         Ok(None) => reply(StatusCode::NOT_FOUND, "no such rule"),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "rules unavailable"),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct Placement {
+    id: i64,
+    priority: i32,
+}
+
+fn order_ok(order: &[Placement]) -> Result<(), &'static str> {
+    if order.is_empty() || order.len() > MAX_RULES as usize {
+        return Err("send 1 to 500 rules");
+    }
+    if order.iter().any(|p| !(0..=100_000).contains(&p.priority)) {
+        return Err("priority must be between 0 and 100000");
+    }
+    let mut ids: Vec<i64> = order.iter().map(|p| p.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() != order.len() {
+        return Err("each rule may appear once");
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/admin/rules/order` `[{"id","priority"}]`: changes only the
+/// priorities, all or none (one statement).
+async fn reorder(
+    State(state): State<Arc<RulesAdminState>>,
+    headers: HeaderMap,
+    client: Client,
+    Json(order): Json<Vec<Placement>>,
+) -> Response {
+    authorize!(state, headers);
+    if let Err(message) = order_ok(&order) {
+        return reply(StatusCode::BAD_REQUEST, message);
+    }
+    let ids: Vec<i64> = order.iter().map(|p| p.id).collect();
+    let priorities: Vec<i32> = order.iter().map(|p| p.priority).collect();
+    let mut tx = match state.rules.pool.begin().await {
+        Ok(tx) => tx,
+        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "rules unavailable"),
+    };
+    let updated = sqlx::query(
+        "UPDATE rmail.mail_rules m SET priority = o.priority, updated_at = clock_timestamp() \
+         FROM unnest($1::bigint[], $2::int[]) AS o(id, priority) WHERE m.id = o.id",
+    )
+    .bind(&ids)
+    .bind(&priorities)
+    .execute(&mut *tx)
+    .await;
+    match updated {
+        Ok(done) if done.rows_affected() == ids.len() as u64 => {}
+        // A rule was deleted meanwhile: change nothing (rolled back on drop).
+        Ok(_) => return reply(StatusCode::NOT_FOUND, "no such rule"),
+        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "rules unavailable"),
+    }
+    if tx.commit().await.is_err() {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "rules unavailable");
+    }
+    state.rules.invalidate();
+    crate::admin_audit::record_global(
+        &headers,
+        client_ip(client),
+        "rule.order",
+        &format!("{} rules", ids.len()),
+        json!({ "order": order.iter().map(|p| json!([p.id, p.priority])).collect::<Vec<_>>() }),
+    )
+    .await;
+    Json(json!({ "updated": ids.len() })).into_response()
 }
 
 async fn remove(
@@ -1172,15 +1243,19 @@ Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
             Arc::new(crate::admin_auth::StaticToken::new(TOKEN).unwrap()),
         ))
         .router();
-        let body = r#"{"subject":"hi"}"#;
-        for (token, expected) in [
-            (false, StatusCode::UNAUTHORIZED),
+        for (uri, body, token, expected) in [
+            ("/api/v1/admin/rules/test", r#"{"subject":"hi"}"#, false, StatusCode::UNAUTHORIZED),
             // Authorized, but the database is down.
-            (true, StatusCode::SERVICE_UNAVAILABLE),
+            ("/api/v1/admin/rules/test", r#"{"subject":"hi"}"#, true, StatusCode::SERVICE_UNAVAILABLE),
+            ("/api/v1/admin/rules/order", r#"[{"id":1,"priority":10}]"#, false, StatusCode::UNAUTHORIZED),
+            ("/api/v1/admin/rules/order", r#"[{"id":1,"priority":10},{"id":1,"priority":20}]"#, true, StatusCode::BAD_REQUEST),
+            ("/api/v1/admin/rules/order", r#"[{"id":1,"priority":-1}]"#, true, StatusCode::BAD_REQUEST),
+            ("/api/v1/admin/rules/order", "[]", true, StatusCode::BAD_REQUEST),
+            ("/api/v1/admin/rules/order", r#"[{"id":1,"priority":10},{"id":2,"priority":20}]"#, true, StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let mut request = axum::http::Request::builder()
                 .method("POST")
-                .uri("/api/v1/admin/rules/test")
+                .uri(uri)
                 .header(axum::http::header::CONTENT_TYPE, "application/json");
             if token {
                 request =
@@ -1191,7 +1266,7 @@ Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
                 .oneshot(request.body(axum::body::Body::from(body)).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), expected);
+            assert_eq!(response.status(), expected, "{uri} {body}");
         }
         let unauthorized = app
             .clone()

@@ -182,6 +182,7 @@ mod tests {
             (Method::GET, "/api/v1/admin/antispam/observed"),
             (Method::GET, "/api/v1/admin/antispam/bayes"),
             (Method::POST, "/api/v1/admin/rules/test"),
+            (Method::POST, "/api/v1/admin/rules/order"),
             (Method::GET, "/api/v1/admin/rules"),
             (Method::GET, "/api/v1/admin/mailboxes/"),
             (Method::GET, "/api/v1/admin/"),

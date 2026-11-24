@@ -59,7 +59,7 @@ fn bounded(value: &str, max: usize) -> String {
 }
 
 /// Remember one observe-mode verdict for the admin review page. The subject
-/// is left out when `MESSAGE_TRACE_SUBJECTS=false` (the privacy setting).
+/// is left out when `MESSAGE_TRACE_SUBJECTS` is `false` or `0` (the privacy setting).
 pub fn record_observed(
     label: &'static str,
     outcome: &crate::antispam::AntispamOutcome,
@@ -69,7 +69,11 @@ pub fn record_observed(
 ) {
     static SUBJECTS: OnceLock<bool> = OnceLock::new();
     let subjects = *SUBJECTS.get_or_init(|| {
-        std::env::var("MESSAGE_TRACE_SUBJECTS").map_or(true, |v| v.trim() != "false")
+        // Invalid values already stop the server at startup.
+        crate::message_trace::subjects_setting(
+            std::env::var("MESSAGE_TRACE_SUBJECTS").ok().as_deref(),
+        )
+        .unwrap_or(true)
     });
     let subject = if subjects {
         let fields = crate::mime::header_fields(crate::mime::split(message).0);

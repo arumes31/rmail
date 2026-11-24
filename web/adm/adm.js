@@ -1224,16 +1224,17 @@
     const actions = node("div", "adm-form__actions");
     actions.appendChild(
       button("Save order", "mt-btn mt-btn--primary", async () => {
+        // Priorities only, all or none: other edits to a rule stay untouched.
         const changed = order
-          .map((rule, index) => ({ ...rule, priority: (index + 1) * 10 }))
-          .filter((rule) => rule.priority !== rules.find((r) => r.id === rule.id).priority);
+          .map((rule, index) => ({ id: rule.id, priority: (index + 1) * 10 }))
+          .filter((placed) => placed.priority !== rules.find((r) => r.id === placed.id).priority);
+        if (!changed.length) return toast("Rule order saved.");
         try {
-          for (const rule of changed) await api(`/rules/${rule.id}`, "PUT", rule);
+          await api("/rules/order", "POST", changed);
           toast("Rule order saved.");
           render();
         } catch (error) {
           handleError(error);
-          render();
         }
       })
     );
@@ -2507,8 +2508,9 @@
     try {
       data = await api("/antispam/bayes");
     } catch (error) {
-      if (!error.notConfigured) throw error;
-      data = { available: false, reason: "not configured" };
+      // Only a signed-out session leaves the page; other errors stay in this panel.
+      if (error.status === 401) throw error;
+      data = { available: false, reason: error.notConfigured ? "not configured" : error.message };
     }
     if (!data.available) {
       panel.appendChild(node("div", "adm-listempty", t("Not available: {reason}.", { reason: t(data.reason || "not configured") })));
