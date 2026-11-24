@@ -579,6 +579,26 @@ async fn extras_contract(
     usage(96);
     assert_eq!(pass().await, Ok(1));
     assert_eq!(pass().await, Ok(0), "not repeated");
+    // A notice that cannot be queued is retried on the next pass.
+    struct Refusing;
+    impl rmail::alias_forward::AliasForwarder for Refusing {
+        fn publish(
+            &self,
+            _sender: Option<&str>,
+            _recipients: &[String],
+            _message: &[u8],
+        ) -> Result<(), rmail::alias_forward::ForwardError> {
+            Err(rmail::alias_forward::ForwardError)
+        }
+    }
+    usage(85);
+    assert_eq!(pass().await, Ok(0), "dropping below 95 % mails nothing");
+    usage(96);
+    assert_eq!(
+        rmail::quota_cli::quota_notice_pass(&quota, app, &Refusing, "mx.native.test").await,
+        Ok(0)
+    );
+    assert_eq!(pass().await, Ok(1), "retried after the failed publish");
     let (status, _) = call(
         router,
         "PUT",

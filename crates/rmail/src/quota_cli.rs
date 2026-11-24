@@ -378,7 +378,7 @@ pub async fn quota_notice_pass(
     let notified: std::collections::BTreeMap<String, u8> = stored
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default();
-    let (keep, due) = crate::quota_report::quota_notices(&current, &notified);
+    let (mut keep, due) = crate::quota_report::quota_notices(&current, &notified);
     let enabled = notices_enabled(pool)
         .await
         .map_err(|_| "settings unavailable")?;
@@ -407,6 +407,11 @@ pub async fn quota_notice_pass(
                 sent += 1;
             } else {
                 eprintln!("quota notice to {address} could not be queued");
+                // Not mailed: keep the previous level so the next pass retries.
+                match notified.get(address) {
+                    Some(previous) => keep.insert(address.clone(), *previous),
+                    None => keep.remove(address),
+                };
             }
         }
     }

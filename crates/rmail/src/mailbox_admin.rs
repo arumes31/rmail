@@ -523,7 +523,12 @@ async fn upsert_mailbox(
             .join(",")
             .to_ascii_lowercase()
     });
-    match sqlx::query_scalar::<_, bool>("SELECT rmail.admin_mailbox_upsert($1,$2,$3,$4,$5,$6,$7)")
+    // The mailbox and its expiry change together or not at all.
+    let saved = async {
+        let mut tx = state.pool.begin().await?;
+        let created = sqlx::query_scalar::<_, bool>(
+            "SELECT rmail.admin_mailbox_upsert($1,$2,$3,$4,$5,$6,$7)",
+        )
         .bind(&address)
         .bind(request.name.as_deref().map(str::trim))
         .bind(hash)
@@ -531,9 +536,33 @@ async fn upsert_mailbox(
         .bind(redirect)
         .bind(request.redirect_only)
         .bind(request.domain_admin)
-        .fetch_one(&state.pool)
-        .await
-    {
+        .fetch_one(&mut *tx)
+        .await?;
+        match request.expires_at {
+            Some(0) => {
+                sqlx::query("DELETE FROM rmail.alias_expiry WHERE address = $1")
+                    .bind(&address)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Some(at) => {
+                sqlx::query(
+                    "INSERT INTO rmail.alias_expiry(address, expires_at) \
+                     VALUES($1, to_timestamp($2)) ON CONFLICT (address) \
+                     DO UPDATE SET expires_at = EXCLUDED.expires_at",
+                )
+                .bind(&address)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {}
+        }
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(created)
+    }
+    .await;
+    match saved {
         Ok(created) => {
             crate::admin_audit::record(
                 &state.pool,
@@ -555,27 +584,6 @@ async fn upsert_mailbox(
                 }),
             )
             .await;
-            if let Some(at) = request.expires_at {
-                let saved = if at == 0 {
-                    sqlx::query("DELETE FROM rmail.alias_expiry WHERE address = $1")
-                        .bind(&address)
-                        .execute(&state.pool)
-                        .await
-                } else {
-                    sqlx::query(
-                        "INSERT INTO rmail.alias_expiry(address, expires_at) \
-                         VALUES($1, to_timestamp($2)) ON CONFLICT (address) \
-                         DO UPDATE SET expires_at = EXCLUDED.expires_at",
-                    )
-                    .bind(&address)
-                    .bind(at)
-                    .execute(&state.pool)
-                    .await
-                };
-                if let Err(error) = saved {
-                    return db_error(error);
-                }
-            }
             (
                 if created {
                     StatusCode::CREATED
@@ -695,16 +703,35 @@ async fn delete_mailbox(
     {
         return outside();
     }
-    let home =
-        match sqlx::query_scalar::<_, Option<String>>("SELECT rmail.admin_mailbox_delete($1)")
+    // The identity and every per-address record go in one transaction, so a
+    // later mailbox with this address never inherits expiry, grants or
+    // activity, and a failure leaves everything in place for a retry.
+    let deleted = async {
+        let mut tx = state.pool.begin().await?;
+        lock_address(&mut tx, &address).await?;
+        let home = sqlx::query_scalar::<_, Option<String>>("SELECT rmail.admin_mailbox_delete($1)")
             .bind(&address)
-            .fetch_one(&state.pool)
-            .await
-        {
-            Ok(Some(home)) => home,
-            Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
-            Err(error) => return db_error(error),
-        };
+            .fetch_one(&mut *tx)
+            .await?;
+        if home.is_some() {
+            for sql in [
+                "DELETE FROM rmail.alias_expiry WHERE address = $1",
+                "DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 OR member = $1",
+                "DELETE FROM rmail.mailbox_last_seen WHERE address = $1",
+            ] {
+                sqlx::query(sql).bind(&address).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(home)
+    }
+    .await;
+    let home = match deleted {
+        Ok(Some(home)) => home,
+        Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+        Err(error) => return db_error(error),
+    };
+    crate::last_seen::forget_pending(&address);
     crate::admin_audit::record(
         &state.pool,
         &headers,
@@ -714,26 +741,6 @@ async fn delete_mailbox(
         json!({}),
     )
     .await;
-    // A later mailbox with this address must not inherit expiry, grants or activity.
-    for sql in [
-        "DELETE FROM rmail.alias_expiry WHERE address = $1",
-        "DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 OR member = $1",
-    ] {
-        if sqlx::query(sql)
-            .bind(&address)
-            .execute(&state.pool)
-            .await
-            .is_err()
-        {
-            eprintln!("rmail: per-address records of a deleted mailbox were not removed");
-        }
-    }
-    if crate::last_seen::forget(&state.pool, &address)
-        .await
-        .is_err()
-    {
-        eprintln!("rmail: last activity of a deleted mailbox was not removed");
-    }
     // The row is gone, so nothing delivers here any more; move the stored
     // mail away so a later mailbox with the same address starts empty.
     let root = state.mail_root.clone();
@@ -774,12 +781,30 @@ fn target(headers: &HeaderMap, address: &str) -> Result<String, Response> {
     Ok(address)
 }
 
+/// Serializes a mailbox delete with share grants naming the address (both
+/// take it inside their transaction), so a grant can never be created for a
+/// mailbox whose delete is committing.
+async fn lock_address(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    address: &str,
+) -> Result<(), sqlx::Error> {
+    // Class key "rmab" (rmail mailbox), then the address hash.
+    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(1919770978, pg_catalog.hashtext($1))")
+        .bind(address)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+}
+
 /// One mailbox of the active identity generation.
-async fn find_mailbox(pool: &PgPool, address: &str) -> Result<Option<MailboxRow>, sqlx::Error> {
+async fn find_mailbox(
+    executor: impl sqlx::PgExecutor<'_>,
+    address: &str,
+) -> Result<Option<MailboxRow>, sqlx::Error> {
     let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
     let rows = sqlx::query(MAILBOX_COLUMNS)
         .bind(domain)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await?;
     Ok(rows
         .iter()
@@ -877,10 +902,21 @@ async fn mailbox_detail(
             .ok()
             .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|at| at.as_secs());
-        // Read-only view of the user's filter script, at most 64 KiB.
+        // Read-only view of the user's filter script, at most 64 KiB. The
+        // store treats names case-insensitively (see remove_address_data).
         let script = sieve_dir.as_ref().and_then(|dir| {
+            let path = std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&sieve_name)
+                })?
+                .path();
             let mut text = String::new();
-            std::fs::File::open(dir.join(&sieve_name))
+            std::fs::File::open(path)
                 .ok()?
                 .take(64 * 1024)
                 .read_to_string(&mut text)
@@ -996,28 +1032,44 @@ async fn add_share(
             "a mailbox cannot be shared with itself",
         );
     }
-    for candidate in [&address, &member] {
-        match find_mailbox(&state.pool, candidate).await {
-            Ok(Some(mailbox)) if !mailbox.redirect_only => {}
-            Ok(Some(_)) => {
-                return reply(
-                    StatusCode::BAD_REQUEST,
-                    "forward-only addresses have no mailbox to share",
-                );
-            }
-            Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
-            Err(error) => return db_error(error),
+    // Check both mailboxes and insert under their delete locks (taken in a
+    // fixed order), so a concurrent delete either sees the grant and removes
+    // it or finishes first and the check fails.
+    let granted = async {
+        let mut tx = state.pool.begin().await?;
+        let mut locks = [&address, &member];
+        locks.sort();
+        for candidate in locks {
+            lock_address(&mut tx, candidate).await?;
         }
+        for candidate in [&address, &member] {
+            match find_mailbox(&mut *tx, candidate).await? {
+                Some(mailbox) if !mailbox.redirect_only => {}
+                Some(_) => return Ok(Err(StatusCode::BAD_REQUEST)),
+                None => return Ok(Err(StatusCode::NOT_FOUND)),
+            }
+        }
+        sqlx::query(
+            "INSERT INTO rmail.mailbox_shares(mailbox, member) VALUES($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(&address)
+        .bind(&member)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(Ok(()))
     }
-    if let Err(error) = sqlx::query(
-        "INSERT INTO rmail.mailbox_shares(mailbox, member) VALUES($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(&address)
-    .bind(&member)
-    .execute(&state.pool)
-    .await
-    {
-        return db_error(error);
+    .await;
+    match granted {
+        Ok(Ok(())) => {}
+        Ok(Err(StatusCode::BAD_REQUEST)) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                "forward-only addresses have no mailbox to share",
+            );
+        }
+        Ok(Err(_)) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+        Err(error) => return db_error(error),
     }
     crate::admin_audit::record(
         &state.pool,

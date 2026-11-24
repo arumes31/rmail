@@ -764,6 +764,8 @@ fn event_value(event: &Vevent, owner: &str, file: &str) -> Option<Value> {
         .find_map(|(params, value)| trigger_minutes(params, value));
     Some(json!({
         "uid": file.trim_end_matches(".ics"),
+        // The iCalendar UID (the file name may differ): matches an invitation.
+        "ical_uid": get("UID").map(|f| f.2.clone()).unwrap_or_default(),
         "summary": get("SUMMARY").map(|f| f.2.clone()).unwrap_or_default(),
         "location": get("LOCATION").map(|f| f.2.clone()).unwrap_or_default(),
         "description": get("DESCRIPTION").map(|f| f.2.clone()).unwrap_or_default(),
@@ -3877,6 +3879,9 @@ RRULE:FREQ=DAILY;UNTIL={until_utc}\r\nEND:VEVENT\r\n"
             !listed.is_empty() && listed.iter().all(|e| e["repeat"]["count"] == 3),
             "{listed:?}"
         );
+        // The iCalendar UID, which an invitation in the mail carries too.
+        assert_eq!(listed[0]["ical_uid"], "w");
+        assert_eq!(crate::itip::describe(SERIES)["uid"], "w");
 
         // A custom rule (folded) of the series is replaced before the alarm;
         // the override and EXDATE stay with the same FREQ, the time zone's

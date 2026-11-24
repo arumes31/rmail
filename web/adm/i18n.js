@@ -449,6 +449,7 @@
     "Managed by ACME": "Von ACME verwaltet",
     Yes: "Ja",
     No: "Nein",
+    "The group no longer exists.": "Die Gruppe existiert nicht mehr.",
   };
 
   const TABLES = { de: DE };

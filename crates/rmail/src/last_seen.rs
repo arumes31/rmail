@@ -131,8 +131,9 @@ pub async fn all(pool: &sqlx::PgPool) -> Result<HashMap<String, (u64, String)>, 
     Ok(seen)
 }
 
-/// Forget `address` (mailbox deleted): pending entry and stored row.
-pub async fn forget(pool: &sqlx::PgPool, address: &str) -> Result<(), sqlx::Error> {
+/// Drop the not yet written entry of `address` (mailbox deleted; its stored
+/// row goes in the delete's transaction).
+pub fn forget_pending(address: &str) {
     if let Some(map) = PENDING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -140,11 +141,6 @@ pub async fn forget(pool: &sqlx::PgPool, address: &str) -> Result<(), sqlx::Erro
     {
         map.remove(address);
     }
-    sqlx::query("DELETE FROM rmail.mailbox_last_seen WHERE address = $1")
-        .bind(address)
-        .execute(pool)
-        .await
-        .map(|_| ())
 }
 
 #[cfg(test)]
