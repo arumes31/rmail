@@ -151,6 +151,21 @@
     "Archive folder": "Archivordner",
     Expand: "Aufklappen",
     Collapse: "Zuklappen",
+    // Message list: quick filters, jump to date, undo, panes
+    "Show:": "Anzeigen:",
+    All: "Alle",
+    Flagged: "Markiert",
+    "With attachments": "Mit Anlagen",
+    "From contacts": "Von Kontakten",
+    "Jump to date…": "Zu Datum springen…",
+    "Jump to date": "Zu Datum springen",
+    Go: "Los",
+    "No message on or before that date in the newest {count}.": "Keine Nachricht an oder vor diesem Datum unter den neuesten {count}.",
+    "No message on or before that date.": "Keine Nachricht an oder vor diesem Datum.",
+    Undo: "Rückgängig",
+    "Undone.": "Rückgängig gemacht.",
+    "Resize folder pane": "Ordnerbereich anpassen",
+    "Resize message list": "Nachrichtenliste anpassen",
   };
 
   // Names of the standard top-level folders (the folder "Archive" is a noun,
