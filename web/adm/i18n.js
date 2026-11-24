@@ -682,7 +682,7 @@
     // Device setup (mailbox detail)
     "Device setup": "Geräteeinrichtung",
     "Forward-only addresses have no mailbox to set up on a device.": "Reine Weiterleitungsadressen haben kein Postfach, das auf einem Gerät eingerichtet werden kann.",
-    "The profile is not signed, so iOS shows it as \"Unverified\". It contains no password: the device asks for it.": "Das Profil ist nicht signiert, daher zeigt iOS es als „Nicht überprüft“ an. Es enthält kein Kennwort: Das Gerät fragt danach.",
+    "The profile is not signed, so iOS shows it as \"Unverified\". Without an app password it contains no password: the device asks for it.": "Das Profil ist nicht signiert, daher zeigt iOS es als „Nicht überprüft“ an. Ohne App-Kennwort enthält es kein Kennwort: Das Gerät fragt danach.",
     "Mail, calendar and contacts (IMAP, CalDAV, CardDAV)": "E-Mail, Kalender und Kontakte (IMAP, CalDAV, CardDAV)",
     "Exchange ActiveSync": "Exchange ActiveSync",
     "Account type": "Kontotyp",
@@ -696,6 +696,9 @@
     "Username": "Benutzername",
     "ActiveSync server": "ActiveSync-Server",
     "QR code with the manual settings": "QR-Code mit den manuellen Einstellungen",
+    "Create an app password for this device": "Ein App-Kennwort für dieses Gerät erstellen",
+    "The profile then contains a new app password: hand it only to the mailbox owner's device.": "Das Profil enthält dann ein neues App-Kennwort: Geben Sie es nur an das Gerät des Postfachinhabers weiter.",
+    "App password \"{name}\" created. It is only in this profile.": "App-Kennwort „{name}“ erstellt. Es steht nur in diesem Profil.",
   };
 
   const TABLES = { de: DE };

@@ -169,7 +169,9 @@ because they need DNS and signature downloads.
 - **App passwords** (mailbox > App passwords): up to five extra passwords per
   mailbox for IMAP, POP3, ManageSieve, SMTP submission, CalDAV/CardDAV and
   ActiveSync, shown once and revocable one by one. They never sign in to the
-  webmail or the admin center. API tokens can be read-only (GET requests only)
+  webmail or the admin center. Users manage their own in the webmail settings
+  (creating one asks for the account password; logged in the audit log as
+  `user:<address>`). API tokens can be read-only (GET requests only)
   and show when they were last used.
 - **rspamd is required for inbound authentication.** rmail itself does not
   check SPF, DKIM or DMARC on inbound mail; without `RSPAMD_HOST` (startup
@@ -669,7 +671,9 @@ dependency/            Dependency inventory and CVE audit
   `/device-setup/<token>` at `WEBAUTHN_ORIGIN` (default
   `https://<MAIL_HOSTNAME>`): a random link that works once and for 10
   minutes (kept in memory, so a restart drops open links). The profile has no
-  password (the device asks for it) and is not signed, so iOS shows it as
+  password (the device asks for it) unless "Create an app password for this
+  device" is ticked: then a new app password is made and put only into that
+  one-time profile. It is not signed, so iOS shows it as
   "Unverified". Admin-created links are audited (`mailbox.device_setup`).
 - **Meeting invitations (iMIP)**: saving or deleting an event you organise
   over CalDAV mails the attendees an invitation, update or cancellation

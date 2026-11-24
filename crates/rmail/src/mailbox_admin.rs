@@ -16,7 +16,7 @@
 //! POST   /api/v1/admin/mailboxes/{address}/empty   {"confirm":true}
 //! GET    /api/v1/admin/mailboxes/{address}/detail  aliases, Sieve, created, last activity
 //! POST   /api/v1/admin/mailboxes/{address}/signout ends webmail sessions
-//! POST   /api/v1/admin/mailboxes/{address}/device-setup  {"exchange":false}
+//! POST   /api/v1/admin/mailboxes/{address}/device-setup  {"exchange":false,"app_password":false}
 //!        one-time .mobileconfig link + QR codes (see crate::device_setup)
 //! GET    /api/v1/admin/mailboxes/{address}/shares  members who may open it (webmail)
 //! POST   /api/v1/admin/mailboxes/{address}/shares  {"member":"bob@example.com"}
@@ -1023,26 +1023,34 @@ async fn list_app_passwords(
         Ok(address) => address,
         Err(response) => return response,
     };
+    match app_password_list(&state.pool, &address).await {
+        Ok(list) => Json(json!({ "app_passwords": list })).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// App passwords of `address` (id, name, created, last used); never the
+/// hash. Shared with the webmail's own-mailbox list.
+#[allow(clippy::result_large_err)] // the error is the finished HTTP refusal
+pub(crate) async fn app_password_list(
+    pool: &PgPool,
+    address: &str,
+) -> Result<Vec<serde_json::Value>, Response> {
     let rows = sqlx::query_as::<_, (i64, String, i64, Option<i64>)>(
         "SELECT id, name, extract(epoch FROM created_at)::bigint,
             extract(epoch FROM last_used_at)::bigint
          FROM rmail.mailbox_app_passwords WHERE address = $1 ORDER BY id",
     )
-    .bind(&address)
-    .fetch_all(&state.pool)
-    .await;
-    match rows {
-        Ok(rows) => {
-            let list: Vec<serde_json::Value> = rows
-                .into_iter()
-                .map(|(id, name, created, last_used)| {
-                    json!({ "id": id, "name": name, "created": created, "last_used": last_used })
-                })
-                .collect();
-            Json(json!({ "app_passwords": list })).into_response()
-        }
-        Err(error) => db_error(error),
-    }
+    .bind(address)
+    .fetch_all(pool)
+    .await
+    .map_err(db_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, created, last_used)| {
+            json!({ "id": id, "name": name, "created": created, "last_used": last_used })
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -1063,73 +1071,9 @@ async fn add_app_password(
         Ok(address) => address,
         Err(response) => return response,
     };
-    let name = request.name.trim().to_owned();
-    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
-        return reply(StatusCode::BAD_REQUEST, "give the app password a name");
-    }
-    let domain = address
-        .rsplit_once('@')
-        .map(|(_, domain)| domain.to_owned());
-    // 80 random bits, grouped for typing on a phone.
-    let Some(raw) = crate::util::random_hex(10) else {
-        return reply(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "password generation failed",
-        );
-    };
-    let password = raw
-        .as_bytes()
-        .chunks(4)
-        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-        .collect::<Vec<_>>()
-        .join("-");
-    let secret = Zeroizing::new(password.clone().into_bytes());
-    let hash = match tokio::task::spawn_blocking(move || {
-        crate::admin_users::hash_with_rounds(&secret, APP_PASSWORD_ROUNDS)
-    })
-    .await
-    {
-        Ok(Ok(hash)) => hash,
-        _ => return reply(StatusCode::SERVICE_UNAVAILABLE, "password hashing failed"),
-    };
-    // Under the mailbox delete's address lock: the mailbox exists when the
-    // row is added, and a delete committing meanwhile removes it with the rest.
-    let added = async {
-        let mut tx = state.pool.begin().await?;
-        lock_address(&mut tx, &address).await?;
-        let exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM rmail.admin_mailbox_list($1)
-                WHERE lower(address) = $2 AND NOT redirect_only)",
-        )
-        .bind(&domain)
-        .bind(&address)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !exists {
-            return Ok(None);
-        }
-        let id = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT rmail.mailbox_app_password_add($1, $2, $3)",
-        )
-        .bind(&address)
-        .bind(&name)
-        .bind(&hash)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>(Some(id))
-    }
-    .await;
-    let id = match added {
-        Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
-        Ok(Some(Some(id))) => id,
-        Ok(Some(None)) => {
-            return reply(
-                StatusCode::CONFLICT,
-                "this mailbox already has the most app passwords; revoke one first",
-            );
-        }
-        Err(error) => return db_error(error),
+    let (id, name, password) = match app_password_add(&state.pool, &address, &request.name).await {
+        Ok(created) => created,
+        Err(response) => return response,
     };
     crate::admin_audit::record(
         &state.pool,
@@ -1140,11 +1084,102 @@ async fn add_app_password(
         json!({ "id": id, "name": name }),
     )
     .await;
-    (
+    let mut response = (
         StatusCode::CREATED,
-        Json(json!({ "id": id, "name": name, "password": password })),
+        Json(json!({ "id": id, "name": name, "password": password.as_str() })),
     )
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Create an app password for the mailbox `address` (lowercase, checked):
+/// `(id, trimmed name, plaintext)`. 404 without such a mailbox, 409 at the
+/// limit (migration 50). The caller audits and shows the plaintext once.
+#[allow(clippy::result_large_err)] // the error is the finished HTTP refusal
+pub(crate) async fn app_password_add(
+    pool: &PgPool,
+    address: &str,
+    name: &str,
+) -> Result<(i64, String, Zeroizing<String>), Response> {
+    let name = name.trim().to_owned();
+    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+        return Err(reply(
+            StatusCode::BAD_REQUEST,
+            "give the app password a name",
+        ));
+    }
+    let domain = address
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_owned());
+    // 80 random bits, grouped for typing on a phone.
+    let Some(raw) = crate::util::random_hex(10) else {
+        return Err(reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "password generation failed",
+        ));
+    };
+    let password = Zeroizing::new(
+        raw.as_bytes()
+            .chunks(4)
+            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+            .collect::<Vec<_>>()
+            .join("-"),
+    );
+    let secret = Zeroizing::new(password.as_bytes().to_vec());
+    let hash = match tokio::task::spawn_blocking(move || {
+        crate::admin_users::hash_with_rounds(&secret, APP_PASSWORD_ROUNDS)
+    })
+    .await
+    {
+        Ok(Ok(hash)) => hash,
+        _ => {
+            return Err(reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "password hashing failed",
+            ));
+        }
+    };
+    // Under the mailbox delete's address lock: the mailbox exists when the
+    // row is added, and a delete committing meanwhile removes it with the rest.
+    let added = async {
+        let mut tx = pool.begin().await?;
+        lock_address(&mut tx, address).await?;
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM rmail.admin_mailbox_list($1)
+                WHERE lower(address) = $2 AND NOT redirect_only)",
+        )
+        .bind(&domain)
+        .bind(address)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Ok(None);
+        }
+        let id = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT rmail.mailbox_app_password_add($1, $2, $3)",
+        )
+        .bind(address)
+        .bind(&name)
+        .bind(&hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(Some(id))
+    }
+    .await;
+    match added {
+        Ok(None) => Err(reply(StatusCode::NOT_FOUND, "no such mailbox")),
+        Ok(Some(Some(id))) => Ok((id, name, password)),
+        Ok(Some(None)) => Err(reply(
+            StatusCode::CONFLICT,
+            "this mailbox already has the most app passwords; revoke one first",
+        )),
+        Err(error) => Err(db_error(error)),
+    }
 }
 
 /// Revoke an app password: clients using it are refused from their next
@@ -1160,31 +1195,43 @@ async fn revoke_app_password(
         Ok(address) => address,
         Err(response) => return response,
     };
+    if let Err(response) = app_password_revoke(&state.pool, &address, id).await {
+        return response;
+    }
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "mailbox.app_password.revoke",
+        &address,
+        json!({ "id": id }),
+    )
+    .await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Delete app password `id` of `address`; 404 when it belongs to another.
+#[allow(clippy::result_large_err)] // the error is the finished HTTP refusal
+pub(crate) async fn app_password_revoke(
+    pool: &PgPool,
+    address: &str,
+    id: i64,
+) -> Result<(), Response> {
     match sqlx::query("DELETE FROM rmail.mailbox_app_passwords WHERE address = $1 AND id = $2")
-        .bind(&address)
+        .bind(address)
         .bind(id)
-        .execute(&state.pool)
+        .execute(pool)
         .await
     {
-        Ok(done) if done.rows_affected() == 1 => {
-            crate::admin_audit::record(
-                &state.pool,
-                &headers,
-                client_ip(client),
-                "mailbox.app_password.revoke",
-                &address,
-                json!({ "id": id }),
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(_) => reply(StatusCode::NOT_FOUND, "no such app password"),
-        Err(error) => db_error(error),
+        Ok(done) if done.rows_affected() == 1 => Ok(()),
+        Ok(_) => Err(reply(StatusCode::NOT_FOUND, "no such app password")),
+        Err(error) => Err(db_error(error)),
     }
 }
 
 /// A one-time configuration profile link (and QR codes) for a phone. The
-/// profile carries no password; creating one is audited (without the link).
+/// profile carries no password unless `app_password` asks for a new one in
+/// it; creating one is audited (without the link or the password).
 async fn device_setup(
     State(state): State<Arc<MailboxAdminState>>,
     Path(address): Path<String>,
@@ -1228,15 +1275,40 @@ async fn device_setup(
             "forward-only addresses have no mailbox",
         );
     }
-    match setup.create(&address, mailbox.name.as_deref(), request.exchange) {
+    let ip = client_ip(client);
+    let created = if request.app_password {
+        setup
+            .create_with_app_password(
+                &state.pool,
+                &address,
+                mailbox.name.as_deref(),
+                request.exchange,
+            )
+            .await
+    } else {
+        setup.create(&address, mailbox.name.as_deref(), request.exchange)
+    };
+    match created {
         Ok(value) => {
+            let app_password = value.get("app_password").cloned();
+            if let Some(added) = &app_password {
+                crate::admin_audit::record(
+                    &state.pool,
+                    &headers,
+                    ip,
+                    "mailbox.app_password.add",
+                    &address,
+                    json!({ "id": added["id"], "name": added["name"], "device_setup": true }),
+                )
+                .await;
+            }
             crate::admin_audit::record(
                 &state.pool,
                 &headers,
-                client_ip(client),
+                ip,
                 "mailbox.device_setup",
                 &address,
-                json!({ "exchange": request.exchange }),
+                json!({ "exchange": request.exchange, "app_password": app_password.map(|added| added["id"].clone()) }),
             )
             .await;
             let mut response = Json(value).into_response();
@@ -1946,6 +2018,11 @@ mod tests {
                 (
                     setup,
                     r#"{"exchange":true}"#,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ),
+                (
+                    setup,
+                    r#"{"app_password":true}"#,
                     StatusCode::SERVICE_UNAVAILABLE,
                 ),
             ] {

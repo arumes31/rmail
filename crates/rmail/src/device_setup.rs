@@ -3,13 +3,19 @@
 //! plus the manual settings (and a QR of them) for Android.
 //!
 //! ```text
-//! POST /api/v1/admin/mailboxes/{address}/device-setup  {"exchange":false}  (admin, see mailbox_admin)
-//! POST /api/v1/user/device-setup                       {"exchange":false}  (own mailbox, webmail session)
+//! POST /api/v1/admin/mailboxes/{address}/device-setup  {"exchange":false,"app_password":false}  (admin, see mailbox_admin)
+//! POST /api/v1/user/device-setup  {"exchange":false,"app_password":false,"current":".."}  (own mailbox, webmail session)
 //! GET  /device-setup/{token}                           the profile, once, within 10 minutes
 //! ```
 //!
 //! The profile has no password (the device asks for it) and is not signed,
-//! so iOS shows it as "unverified". `exchange: false` gives IMAP + SMTP plus
+//! so iOS shows it as "unverified". With `"app_password": true` a new app
+//! password (see `mailbox_admin`) is created and put into the profile's
+//! password fields; it is in no reply, only in the one-time download. The
+//! webmail must confirm that with the account password (`"current"`), like
+//! a password change.
+//! shortcut: a link that expires unused leaves its app password behind
+//! (listed, revocable); delete it at expiry if that turns out to clutter. `exchange: false` gives IMAP + SMTP plus
 //! CalDAV/CardDAV; `exchange: true` gives one ActiveSync account, which syncs
 //! mail, contacts and calendar itself (both at once would duplicate them).
 //! The token is 32 random bytes, bound to the rendered profile of one
@@ -49,6 +55,12 @@ pub(crate) struct SetupRequest {
     /// ActiveSync account instead of IMAP/SMTP + CalDAV/CardDAV.
     #[serde(default)]
     pub exchange: bool,
+    /// Create an app password and embed it in the profile.
+    #[serde(default)]
+    pub app_password: bool,
+    /// The account password, which the webmail needs for `app_password`.
+    #[serde(default)]
+    pub current: Option<String>,
 }
 
 impl SetupRequest {
@@ -72,6 +84,8 @@ pub struct DeviceSetup {
     origin: String,
     pending: Mutex<HashMap<String, Pending>>,
     users: Option<Arc<UserQuarantineState>>,
+    /// App passwords for the webmail's `app_password` requests.
+    pool: Option<sqlx::PgPool>,
 }
 
 impl DeviceSetup {
@@ -83,12 +97,19 @@ impl DeviceSetup {
             origin: origin.trim().trim_end_matches('/').to_owned(),
             pending: Mutex::new(HashMap::new()),
             users: None,
+            pool: None,
         }
     }
 
     /// Webmail sessions for `POST /api/v1/user/device-setup`.
     pub fn with_sessions(mut self, users: Arc<UserQuarantineState>) -> Self {
         self.users = Some(users);
+        self
+    }
+
+    /// The database for app passwords made by `POST /api/v1/user/device-setup`.
+    pub fn with_pool(mut self, pool: sqlx::PgPool) -> Self {
+        self.pool = Some(pool);
         self
     }
 
@@ -109,7 +130,36 @@ impl DeviceSetup {
         name: Option<&str>,
         exchange: bool,
     ) -> Result<Value, Response> {
-        self.create_at(address, name, exchange, Instant::now())
+        self.create_at(address, name, exchange, None, Instant::now())
+    }
+
+    /// [`Self::create`] with a new app password of `address` in the profile.
+    /// The reply names it (`app_password: {id, name}`) but never carries the
+    /// plaintext; if the link cannot be made, the app password is deleted.
+    pub(crate) async fn create_with_app_password(
+        &self,
+        pool: &sqlx::PgPool,
+        address: &str,
+        name: Option<&str>,
+        exchange: bool,
+    ) -> Result<Value, Response> {
+        let label = if exchange {
+            "iPhone/iPad profile (ActiveSync)"
+        } else {
+            "iPhone/iPad profile"
+        };
+        let (id, label, password) =
+            crate::mailbox_admin::app_password_add(pool, address, label).await?;
+        match self.create_at(address, name, exchange, Some(&password), Instant::now()) {
+            Ok(mut value) => {
+                value["app_password"] = json!({ "id": id, "name": label });
+                Ok(value)
+            }
+            Err(response) => {
+                let _ = crate::mailbox_admin::app_password_revoke(pool, address, id).await;
+                Err(response)
+            }
+        }
     }
 
     fn create_at(
@@ -117,9 +167,10 @@ impl DeviceSetup {
         address: &str,
         name: Option<&str>,
         exchange: bool,
+        password: Option<&str>,
         now: Instant,
     ) -> Result<Value, Response> {
-        let profile = self.profile(address, name, exchange)?;
+        let profile = self.profile(address, name, exchange, password)?;
         let token = crate::util::random_hex(32)
             .ok_or_else(|| reply(StatusCode::SERVICE_UNAVAILABLE, "no randomness"))?;
         {
@@ -221,8 +272,11 @@ impl DeviceSetup {
         address: &str,
         name: Option<&str>,
         exchange: bool,
+        password: Option<&str>,
     ) -> Result<String, Response> {
         let host = &self.settings.hostname;
+        // The password fields, only with an app password for this profile.
+        let secret = |key: &'static str| password.map(|password| (key, Plist::S(password.into())));
         let (web, web_port, https) = self.web_host();
         let name = name.map(clean_name).filter(|name| !name.is_empty());
         // The digest keeps a+b@ and a-b@ apart after identifier() folds them.
@@ -255,15 +309,17 @@ impl DeviceSetup {
             if web_port != 443 {
                 server.push_str(&format!(":{web_port}"));
             }
+            let mut eas = vec![
+                ("EmailAddress", Plist::S(address.to_owned())),
+                ("Host", Plist::S(server)),
+                ("SSL", Plist::B(https)),
+                ("UserName", Plist::S(address.to_owned())),
+            ];
+            eas.extend(secret("Password"));
             payloads.push(payload(
                 "eas.account",
                 format!("Exchange ActiveSync ({address})"),
-                vec![
-                    ("EmailAddress", Plist::S(address.to_owned())),
-                    ("Host", Plist::S(server)),
-                    ("SSL", Plist::B(https)),
-                    ("UserName", Plist::S(address.to_owned())),
-                ],
+                eas,
             ));
         } else {
             let (Some((imap_port, _)), Some((smtp_port, _))) = (
@@ -301,10 +357,12 @@ impl DeviceSetup {
             if let Some(name) = &name {
                 mail.push(("EmailAccountName", Plist::S(name.clone())));
             }
+            mail.extend(secret("IncomingPassword"));
+            mail.extend(secret("OutgoingPassword"));
             payloads.push(payload("mail.managed", format!("Mail ({address})"), mail));
             if self.settings.dav_enabled {
                 let principal = format!("{}/dav/principals/{address}/", self.origin);
-                for (kind, title, [description, hostname, port, ssl, username, url]) in [
+                for (kind, title, [description, hostname, port, ssl, username, url, pass]) in [
                     (
                         "caldav.account",
                         "Calendar",
@@ -315,6 +373,7 @@ impl DeviceSetup {
                             "CalDAVUseSSL",
                             "CalDAVUsername",
                             "CalDAVPrincipalURL",
+                            "CalDAVPassword",
                         ],
                     ),
                     (
@@ -327,22 +386,21 @@ impl DeviceSetup {
                             "CardDAVUseSSL",
                             "CardDAVUsername",
                             "CardDAVPrincipalURL",
+                            "CardDAVPassword",
                         ],
                     ),
                 ] {
                     let title = format!("{title} ({address})");
-                    payloads.push(payload(
-                        kind,
-                        title.clone(),
-                        vec![
-                            (description, Plist::S(title)),
-                            (hostname, Plist::S(web.clone())),
-                            (port, Plist::I(web_port)),
-                            (ssl, Plist::B(https)),
-                            (username, Plist::S(address.to_owned())),
-                            (url, Plist::S(principal.clone())),
-                        ],
-                    ));
+                    let mut entries = vec![
+                        (description, Plist::S(title.clone())),
+                        (hostname, Plist::S(web.clone())),
+                        (port, Plist::I(web_port)),
+                        (ssl, Plist::B(https)),
+                        (username, Plist::S(address.to_owned())),
+                        (url, Plist::S(principal.clone())),
+                    ];
+                    entries.extend(secret(pass));
+                    payloads.push(payload(kind, title, entries));
                 }
             }
         }
@@ -366,9 +424,15 @@ impl DeviceSetup {
         out.push_str(&entries_xml(&[
             (
                 "PayloadDescription",
-                Plist::S(format!(
-                    "Mail settings for {address} on {host}. The device asks for the password."
-                )),
+                Plist::S(if password.is_some() {
+                    format!(
+                        "Mail settings for {address} on {host}, with an app password for this device."
+                    )
+                } else {
+                    format!(
+                        "Mail settings for {address} on {host}. The device asks for the password."
+                    )
+                }),
             ),
             ("PayloadDisplayName", Plist::S(display)),
             ("PayloadIdentifier", Plist::S(top.clone())),
@@ -523,20 +587,67 @@ async fn download(
 async fn user_setup(
     State(state): State<Arc<DeviceSetup>>,
     headers: HeaderMap,
+    client: crate::admin_audit::Client,
     body: Bytes,
 ) -> Response {
-    let Some(address) = state
-        .users
-        .as_ref()
-        .and_then(|users| users.signed_in(&headers))
-    else {
+    let Some(users) = state.users.as_ref() else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
+    let Some(address) = users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    // Only the own mailbox: a shared one (webmail's X-Rmail-Mailbox) is refused.
+    if headers
+        .get(crate::webmail::DELEGATE_HEADER)
+        .is_some_and(|value| {
+            !value
+                .to_str()
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case(&address))
+        })
+    {
+        return reply(
+            StatusCode::FORBIDDEN,
+            "device setup is only for your own mailbox",
+        );
+    }
     let request = match SetupRequest::parse(&body) {
         Ok(request) => request,
         Err(response) => return response,
     };
-    match state.create(&address, None, request.exchange) {
+    let created = if request.app_password {
+        let Some(pool) = state.pool.as_ref() else {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "app passwords are unavailable",
+            );
+        };
+        // As for a password change: a stolen session alone must not mint a
+        // password that outlives it.
+        if let Some(refused) =
+            crate::passkeys::mailbox_password(users, client, &address, request.current).await
+        {
+            return refused;
+        }
+        let created = state
+            .create_with_app_password(pool, &address, None, request.exchange)
+            .await;
+        if let Ok(value) = &created {
+            let added = &value["app_password"];
+            crate::admin_audit::record_as(
+                pool,
+                &format!("user:{address}"),
+                crate::admin_audit::client_ip(client),
+                "mailbox.app_password.add",
+                &address,
+                json!({ "id": added["id"], "name": added["name"], "device_setup": true }),
+            )
+            .await;
+        }
+        created
+    } else {
+        state.create(&address, None, request.exchange)
+    };
+    match created {
         Ok(value) => {
             let mut response = Json(value).into_response();
             response
@@ -610,7 +721,12 @@ mod tests {
     fn profile_escapes_names_and_has_no_password() {
         let setup = DeviceSetup::new(settings(), "https://mail.example.test");
         let profile = setup
-            .profile("ann@example.test", Some("Ann & <Bob> \u{1}\"x\""), false)
+            .profile(
+                "ann@example.test",
+                Some("Ann & <Bob> \u{1}\"x\""),
+                false,
+                None,
+            )
             .unwrap();
         assert!(
             profile.contains("<string>Ann &amp; &lt;Bob&gt; &quot;x&quot;</string>"),
@@ -645,20 +761,29 @@ mod tests {
         };
         assert_eq!(
             top(&profile),
-            top(&setup.profile("ann@example.test", None, true).unwrap())
+            top(&setup.profile("ann@example.test", None, true, None).unwrap())
         );
         assert_ne!(
-            top(&setup.profile("a+b@example.test", None, false).unwrap()),
-            top(&setup.profile("a-b@example.test", None, false).unwrap())
+            top(&setup
+                .profile("a+b@example.test", None, false, None)
+                .unwrap()),
+            top(&setup
+                .profile("a-b@example.test", None, false, None)
+                .unwrap())
         );
         // Stable identifiers: a reinstall replaces the old profile.
         assert_eq!(
             profile,
             setup
-                .profile("ann@example.test", Some("Ann & <Bob> \u{1}\"x\""), false)
+                .profile(
+                    "ann@example.test",
+                    Some("Ann & <Bob> \u{1}\"x\""),
+                    false,
+                    None
+                )
                 .unwrap()
         );
-        let eas = setup.profile("ann@example.test", None, true).unwrap();
+        let eas = setup.profile("ann@example.test", None, true, None).unwrap();
         assert!(eas.contains("<key>PayloadType</key><string>com.apple.eas.account</string>"));
         assert!(!eas.contains("com.apple.mail.managed") && !eas.contains("caldav"));
         let off = DeviceSetup::new(
@@ -668,9 +793,75 @@ mod tests {
             },
             "https://mail.example.test",
         );
-        assert!(off.profile("ann@example.test", None, true).is_err());
+        assert!(off.profile("ann@example.test", None, true, None).is_err());
         let none = DeviceSetup::new(HttpSettings::default(), "https://x.test");
-        assert!(none.profile("ann@example.test", None, false).is_err());
+        assert!(none.profile("ann@example.test", None, false, None).is_err());
+    }
+
+    #[test]
+    fn profile_with_an_app_password_fills_every_password_field() {
+        let setup = DeviceSetup::new(settings(), "https://mail.example.test");
+        let secret = "abcd-ef01-2345-6789-abcd";
+        let imap = setup
+            .profile("ann@example.test", None, false, Some(secret))
+            .unwrap();
+        for key in [
+            "IncomingPassword",
+            "OutgoingPassword",
+            "CalDAVPassword",
+            "CardDAVPassword",
+        ] {
+            assert!(
+                imap.contains(&format!("<key>{key}</key><string>{secret}</string>")),
+                "{key}"
+            );
+        }
+        assert!(imap.contains("with an app password for this device"));
+        let eas = setup
+            .profile("ann@example.test", None, true, Some(secret))
+            .unwrap();
+        assert!(eas.contains(&format!("<key>Password</key><string>{secret}</string>")));
+    }
+
+    #[tokio::test]
+    async fn app_password_setup_needs_the_own_mailbox_and_the_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let users = users(dir.path());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(500))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/x")
+            .unwrap();
+        let app = Arc::new(
+            DeviceSetup::new(settings(), "https://mail.example.test")
+                .with_sessions(users.clone())
+                .with_pool(pool),
+        )
+        .router();
+        let session = users.session_for_test("ann@example.test");
+        let post = |body: &'static str, mailbox: Option<&'static str>| {
+            let mut builder = Request::post("/api/v1/user/device-setup")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"));
+            if let Some(mailbox) = mailbox {
+                builder = builder.header(crate::webmail::DELEGATE_HEADER, mailbox);
+            }
+            let request = builder.body(Body::from(body)).unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let with = r#"{"app_password":true,"current":"secret password"}"#;
+        // A shared mailbox is refused; the own address in the header is fine.
+        assert_eq!(
+            post(with, Some("team@example.test")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(post("{}", Some("Ann@example.test")).await, StatusCode::OK);
+        // The account password is required before anything is created.
+        assert_eq!(
+            post(r#"{"app_password":true}"#, None).await,
+            StatusCode::BAD_REQUEST
+        );
+        // With one, the check runs (its database is down here).
+        assert_eq!(post(with, None).await, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
@@ -744,7 +935,7 @@ mod tests {
         // Expired links are refused (and dropped).
         let past = Instant::now() - TOKEN_TTL - Duration::from_secs(1);
         let value = setup
-            .create_at("ann@example.test", None, false, past)
+            .create_at("ann@example.test", None, false, None, past)
             .unwrap();
         let path = value["path"].as_str().unwrap();
         assert_eq!(

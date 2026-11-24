@@ -2152,7 +2152,7 @@
   }
 
   function deviceSetup(pane, create) {
-    pane.appendChild(node("div", "adm-form__notice", t("The profile is not signed, so iOS shows it as \"Unverified\". It contains no password: the device asks for it.")));
+    pane.appendChild(node("div", "adm-form__notice", t("The profile is not signed, so iOS shows it as \"Unverified\". Without an app password it contains no password: the device asks for it.")));
     const form = node("div", "adm-form");
     const kind = document.createElement("select");
     kind.className = "mt-select";
@@ -2162,8 +2162,24 @@
       kind.appendChild(option);
     }
     field(form, "Account type", kind);
+    const withPassword = checkbox(form, "Create an app password for this device", false);
+    const warning = node("div", "adm-form__notice", t("The profile then contains a new app password: hand it only to the mailbox owner's device."));
+    warning.hidden = true;
+    form.appendChild(warning);
+    withPassword.addEventListener("change", () => {
+      warning.hidden = !withPassword.checked;
+    });
     const result = node("div");
-    const request = () => create({ exchange: kind.value === "exchange" });
+    const request = async () => {
+      const data = await create({ exchange: kind.value === "exchange", app_password: withPassword.checked });
+      // One app password per click: the box clears so a second click does not mint another.
+      if (data.app_password) {
+        withPassword.checked = false;
+        warning.hidden = true;
+        toast(t("App password \"{name}\" created. It is only in this profile.", { name: data.app_password.name }));
+      }
+      return data;
+    };
     // Only the latest request for the current account type is shown.
     let generation = 0;
     kind.addEventListener("change", () => {

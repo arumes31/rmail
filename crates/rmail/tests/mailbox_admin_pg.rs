@@ -419,6 +419,190 @@ async fn app_passwords_contract(
         .unwrap();
 }
 
+/// The webmail's own app passwords and device setup with one: the account
+/// password confirms creating, an app password neither signs in to the
+/// webmail nor confirms another, the admin limit holds, a shared mailbox is
+/// refused and the user is the audit actor.
+/// Expects `ann@native.test` with password `correct horse battery` and no
+/// app passwords.
+async fn user_app_passwords_contract(
+    app: &sqlx::PgPool,
+    auth: &rmail::smtp_auth::SmtpAuthenticator,
+    data: &std::path::Path,
+    mail_root: &std::path::Path,
+) {
+    let queue = Arc::new(
+        rmail::alias_forward::QueueForwarder::new(
+            rmail::queue_spool::QueueSpool::create(data.join("queue-apps")).unwrap(),
+            rmail::queue_spool::QueuePolicy::default(),
+        )
+        .unwrap(),
+    );
+    let users = Arc::new(rmail::user_quarantine::UserQuarantineState::new(
+        Arc::new(
+            rmail::quarantine_store::QuarantineStore::open(&data.join("q-apps"), queue).unwrap(),
+        ),
+        auth.clone(),
+        rmail::submit::default_throttle(),
+    ));
+    let sessions = users.clone().router();
+    let login = |password: &str| {
+        let body = serde_json::json!({ "login": "ann@native.test", "password": password });
+        let request = Request::post("/api/v1/user/session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let sessions = sessions.clone();
+        async move {
+            let response = sessions.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let (status, signed) = login("correct horse battery").await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    let token = signed["token"].as_str().unwrap().to_owned();
+    let webmail = Arc::new(
+        rmail::webmail::WebmailState::new(users.clone(), mail_root.to_path_buf(), None)
+            .with_pool(app.clone()),
+    )
+    .router();
+    let uri = "/api/v1/user/app-passwords";
+
+    let wrong = r#"{"name":"laptop","current":"wrong password!!"}"#;
+    let (status, _) = user_call(&webmail, &token, "POST", uri, None, Some(wrong)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let good = r#"{"name":"laptop","current":"correct horse battery"}"#;
+    let (status, created) = user_call(&webmail, &token, "POST", uri, None, Some(good)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let password = created["password"].as_str().unwrap().to_owned();
+    let id = created["id"].as_i64().unwrap();
+    assert!(
+        auth.authenticate_mail_client("ann@native.test", password.as_bytes())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // An app password never opens the webmail, nor confirms another one.
+    let (status, _) = login(&password).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let confirm = serde_json::json!({ "name": "x", "current": password }).to_string();
+    let (status, _) = user_call(&webmail, &token, "POST", uri, None, Some(&confirm)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Never a shared mailbox's (granted or not).
+    let (status, _) = user_call(&webmail, &token, "GET", uri, Some("bob@native.test"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, list) = user_call(&webmail, &token, "GET", uri, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["app_passwords"][0]["name"], "laptop");
+    assert!(!list.to_string().contains("$6$") && !list.to_string().contains(&password));
+    let actors: Vec<String> = sqlx::query_scalar(
+        "SELECT actor FROM rmail.admin_audit_search('user:ann@native.test',
+            'mailbox.app_password.add', NULL, NULL, NULL, NULL, 10)",
+    )
+    .fetch_all(app)
+    .await
+    .unwrap();
+    assert_eq!(actors, vec!["user:ann@native.test".to_owned()]);
+
+    // Device setup with an app password: only in the one-time profile.
+    let setup = Arc::new(
+        rmail::device_setup::DeviceSetup::new(
+            rmail::HttpSettings {
+                hostname: "mail.native.test".into(),
+                imaps_bind: Some("0.0.0.0:993".parse().unwrap()),
+                submission_bind: Some("0.0.0.0:587".parse().unwrap()),
+                submission_enabled: true,
+                imap_enabled: true,
+                ..rmail::HttpSettings::default()
+            },
+            "https://mail.native.test",
+        )
+        .with_sessions(users.clone())
+        .with_pool(app.clone()),
+    )
+    .router();
+    let device = "/api/v1/user/device-setup";
+    let (status, _) = user_call(
+        &setup,
+        &token,
+        "POST",
+        device,
+        None,
+        Some(r#"{"app_password":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the password is required");
+    let with = r#"{"app_password":true,"current":"correct horse battery"}"#;
+    let (status, value) = user_call(&setup, &token, "POST", device, None, Some(with)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["app_password"]["name"], "iPhone/iPad profile");
+    let profile = setup
+        .clone()
+        .oneshot(
+            Request::get(value["path"].as_str().unwrap())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(profile.status(), StatusCode::OK);
+    let profile = String::from_utf8(
+        axum::body::to_bytes(profile.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let embedded = profile
+        .split("<key>IncomingPassword</key><string>")
+        .nth(1)
+        .and_then(|rest| rest.split("</string>").next())
+        .unwrap()
+        .to_owned();
+    assert!(!value.to_string().contains(&embedded), "not in the reply");
+    assert!(
+        auth.authenticate_mail_client("ann@native.test", embedded.as_bytes())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // The admin limit of five holds for both ways of creating one.
+    for n in 3..=5 {
+        let body = format!(r#"{{"name":"client {n}","current":"correct horse battery"}}"#);
+        let (status, _) = user_call(&webmail, &token, "POST", uri, None, Some(&body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let six = r#"{"name":"six","current":"correct horse battery"}"#;
+    let (status, _) = user_call(&webmail, &token, "POST", uri, None, Some(six)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = user_call(&setup, &token, "POST", device, None, Some(with)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let one = format!("{uri}/{id}");
+    let (status, _) = user_call(&webmail, &token, "DELETE", &one, None, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = user_call(&webmail, &token, "DELETE", &one, None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        auth.authenticate_mail_client("ann@native.test", password.as_bytes())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("DELETE FROM rmail.mailbox_app_passwords")
+        .execute(app)
+        .await
+        .unwrap();
+}
+
 /// Migration 50 audit search, security alerts and token scope/last use as
 /// the app role sees them.
 async fn security_functions_contract(app: &sqlx::PgPool) {
@@ -1002,6 +1186,7 @@ async fn mailbox_admin_postgres_contract() {
             .is_none()
     );
     app_passwords_contract(&router, &app, &auth).await;
+    user_app_passwords_contract(&app, &auth, data.path(), &mail_root).await;
     security_functions_contract(&app).await;
 
     // ActiveSync over HTTP with the real mailbox sign-in.

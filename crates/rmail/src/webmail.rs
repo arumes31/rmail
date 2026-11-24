@@ -49,6 +49,12 @@
 //! GET  /api/v1/user/mail/identities  own address + aliases that deliver to it
 //! GET  /api/v1/user/mail/shared      shared mailboxes this user may open
 //! POST /api/v1/user/password        {"current","new"}
+//! GET  /api/v1/user/app-passwords   own app passwords: id, name, created, last_used
+//! POST /api/v1/user/app-passwords   {"name","current"} -> {"id","name","password"} once
+//! DELETE /api/v1/user/app-passwords/{id}
+//!                                 app passwords sign in mail clients (IMAP, SMTP, DAV,
+//!                                 ActiveSync), never the webmail; creating one needs the
+//!                                 account password, like a password change
 //! GET  /api/v1/user/mail/invite?folder=INBOX&uid=7   the invitation in a message
 //! POST /api/v1/user/mail/invite  {"folder","uid","partstat"}  ACCEPTED|TENTATIVE|DECLINED:
 //!                                 iTIP REPLY to the organiser, event to the calendar
@@ -226,6 +232,14 @@ impl WebmailState {
             .route("/api/v1/user/mail/scheduled", get(scheduled))
             .route("/api/v1/user/mail/scheduled/cancel", post(cancel_scheduled))
             .route("/api/v1/user/password", post(change_password))
+            .route(
+                "/api/v1/user/app-passwords",
+                get(app_passwords).post(add_app_password),
+            )
+            .route(
+                "/api/v1/user/app-passwords/{id}",
+                axum::routing::delete(revoke_app_password),
+            )
             .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
             // Only send and draft carry attachments (see `large_body`).
             .layer(axum::extract::DefaultBodyLimit::max(SMALL_BODY_BYTES))
@@ -4020,6 +4034,112 @@ async fn change_password(
     }
 }
 
+/// The signed-in user's own app passwords. Never a shared mailbox's: the
+/// delegation layer refuses `X-Rmail-Mailbox` on these routes.
+async fn app_passwords(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> Response {
+    let (address, pool) = match app_password_context(&state, &headers) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    match crate::mailbox_admin::app_password_list(&pool, &address).await {
+        Ok(list) => Json(json!({ "app_passwords": list })).into_response(),
+        Err(response) => response,
+    }
+}
+
+fn app_password_context(
+    state: &WebmailState,
+    headers: &HeaderMap,
+) -> Result<(String, sqlx::PgPool), Response> {
+    let address = state
+        .users
+        .signed_in(headers)
+        .ok_or_else(|| reply(StatusCode::UNAUTHORIZED, "sign in first"))?;
+    let pool = state.pool.clone().ok_or_else(|| {
+        reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "app passwords are unavailable",
+        )
+    })?;
+    Ok((address, pool))
+}
+
+#[derive(Deserialize)]
+struct NewAppPassword {
+    name: String,
+    #[serde(default)]
+    current: Option<String>,
+}
+
+/// Create an app password (the limit is the admin one); the plaintext is in
+/// this reply only.
+async fn add_app_password(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    client: crate::admin_audit::Client,
+    Json(request): Json<NewAppPassword>,
+) -> Response {
+    let (address, pool) = match app_password_context(&state, &headers) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    // As for a password change: a stolen session alone must not mint a
+    // password that outlives it, and the check shares the sign-in budget.
+    if let Some(refused) =
+        crate::passkeys::mailbox_password(&state.users, client, &address, request.current).await
+    {
+        return refused;
+    }
+    let (id, name, password) =
+        match crate::mailbox_admin::app_password_add(&pool, &address, &request.name).await {
+            Ok(created) => created,
+            Err(response) => return response,
+        };
+    crate::admin_audit::record_as(
+        &pool,
+        &format!("user:{address}"),
+        crate::admin_audit::client_ip(client),
+        "mailbox.app_password.add",
+        &address,
+        json!({ "id": id, "name": name }),
+    )
+    .await;
+    let mut response = (
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "name": name, "password": password.as_str() })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn revoke_app_password(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    client: crate::admin_audit::Client,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Response {
+    let (address, pool) = match app_password_context(&state, &headers) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    if let Err(response) = crate::mailbox_admin::app_password_revoke(&pool, &address, id).await {
+        return response;
+    }
+    crate::admin_audit::record_as(
+        &pool,
+        &format!("user:{address}"),
+        crate::admin_audit::client_ip(client),
+        "mailbox.app_password.revoke",
+        &address,
+        json!({ "id": id }),
+    )
+    .await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// Marks a script written from these settings (and carries them back).
 const SETTINGS_MARKER: &str = "# rmail-settings: ";
 
@@ -4805,6 +4925,88 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             serde_json::from_slice::<Value>(&body).unwrap()["mailboxes"],
             json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn own_app_passwords_need_a_session_the_own_mailbox_and_the_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(
+            crate::alias_forward::QueueForwarder::new(
+                crate::queue_spool::QueueSpool::create(dir.path().join("queue")).unwrap(),
+                crate::queue_spool::QueuePolicy::default(),
+            )
+            .unwrap(),
+        );
+        let users = Arc::new(UserQuarantineState::new(
+            Arc::new(
+                crate::quarantine_store::QuarantineStore::open(&dir.path().join("q"), queue)
+                    .unwrap(),
+            ),
+            crate::smtp_auth::SmtpAuthenticator::new(
+                "postgres://u:p@127.0.0.1:1/x",
+                crate::smtp_auth::SmtpAuthPolicy::default(),
+            )
+            .unwrap(),
+            crate::submit::default_throttle(),
+        ));
+        let token = users.session_for_test("alice@example.test");
+        // The database is down: whatever reaches it answers 503.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/x")
+            .unwrap();
+        let router =
+            Arc::new(WebmailState::new(users, dir.path().join("mail"), None).with_pool(pool))
+                .router();
+        let list = "/api/v1/user/app-passwords";
+        let one = "/api/v1/user/app-passwords/7";
+        let create = r#"{"name":"phone","current":"secret password"}"#;
+        for (method, uri, body) in [
+            ("GET", list, None),
+            ("POST", list, Some(create)),
+            ("DELETE", one, None),
+        ] {
+            let (status, _, _) = call(&router, method, uri, None, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            // Never for a shared mailbox, read or write.
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(DELEGATE_HEADER, "boss@example.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
+                .unwrap();
+            let status = router.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        // Creating needs the account password, checked before anything else.
+        let (status, body, _) = call(
+            &router,
+            "POST",
+            list,
+            Some(&token),
+            Some(r#"{"name":"phone"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&body).contains("current password"));
+        // With one, the check runs (its database is down here).
+        let (status, _, _) = call(&router, "POST", list, Some(&token), Some(create)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _, _) = call(&router, "GET", list, Some(&token), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _, _) = call(&router, "DELETE", one, Some(&token), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _, _) = call(
+            &router,
+            "DELETE",
+            "/api/v1/user/app-passwords/x",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

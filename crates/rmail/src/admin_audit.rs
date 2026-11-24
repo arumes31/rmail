@@ -127,9 +127,21 @@ pub async fn record_as_global(
     target: &str,
     detail: serde_json::Value,
 ) {
-    let Some((pool, _)) = GLOBAL.get() else {
-        return;
-    };
+    if let Some((pool, _)) = GLOBAL.get() {
+        record_as(pool, actor, client_ip, action, target, detail).await;
+    }
+}
+
+/// [`record`] with an explicit actor, e.g. `user:<address>` for a mailbox
+/// user's own security changes made in the webmail.
+pub async fn record_as(
+    pool: &PgPool,
+    actor: &str,
+    client_ip: Option<IpAddr>,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) {
     let result = sqlx::query("SELECT rmail.admin_audit_record($1,$2,$3,$4::inet,$5)")
         .bind(actor)
         .bind(action)
