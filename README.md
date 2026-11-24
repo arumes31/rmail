@@ -331,6 +331,17 @@ sessions, and an account that is no longer a full admin loses the use of its
 API tokens (legacy tokens without an owner, created before tokens had owners,
 are not tied to any role; delete them under API tokens if unused).
 
+The **queue** page filters by sender, recipient, domain, state and age, retries
+or deletes checked messages in bulk, groups deferrals by recipient domain and
+reason, and shows each message's delivery attempts (time, answering MX, SMTP
+reply, next retry) from the message trace. The **quarantine** page filters by
+sender, recipient, reason, score and date, releases or deletes checked
+messages (full admins can also release and add the senders to the admin-wide
+allow list), and shows why a message was held (spam score, classifier verdict,
+SPF/DKIM/DMARC) with a text-only preview, its headers and attachment names.
+Bulk actions take up to 100 ids per request and are recorded in the admin
+audit log.
+
 ### Passkeys
 
 Admins (account menu -> Passkeys, viewers included) and mailbox users (webmail

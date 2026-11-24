@@ -939,8 +939,135 @@
     return statusPanel("monitoring thresholds", rows);
   }
 
+  // List filters of the queue and quarantine pages, kept across renders.
+  const queueFilter = { sender: "", recipient: "", domain: "", state: "", min_age: "" };
+  const quarantineFilter = { sender: "", recipient: "", reason: "", min_score: "", since: "", until: "" };
+  // Ids per bulk request (the server's cap).
+  const BULK = 100;
+
+  // Filter form: fields are [key, label, control]; submit copies the values
+  // into `filter` and reloads the page.
+  function filterBar(filter, fields) {
+    const form = node("form", "adm-form adm-tracebar");
+    for (const [key, label, control] of fields) {
+      control.value = filter[key];
+      field(form, label, control);
+    }
+    const apply = node("button", "mt-btn mt-btn--primary", t("Filter"));
+    apply.type = "submit";
+    form.appendChild(apply);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      for (const [key, , control] of fields) filter[key] = control.value.trim();
+      render();
+    });
+    return form;
+  }
+
+  function choice(options) {
+    const control = document.createElement("select");
+    control.className = "mt-select";
+    for (const [value, label] of options) {
+      const option = node("option", "", t(label));
+      option.value = value;
+      control.appendChild(option);
+    }
+    return control;
+  }
+
+  function queryString(params) {
+    const search = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) if (value) search.set(key, value);
+    const encoded = search.toString();
+    return encoded ? `?${encoded}` : "";
+  }
+
+  // POST `action` for `ids` to a bulk endpoint in server-sized chunks; toasts
+  // the outcome and reloads. Returns false on an error (keeps a dialog open).
+  async function bulkAction(path, action, ids) {
+    let done = 0;
+    let failed = 0;
+    let allowed = 0;
+    try {
+      for (let at = 0; at < ids.length; at += BULK) {
+        const result = await api(path, "POST", { action, ids: ids.slice(at, at + BULK) });
+        done += result.done;
+        failed += result.failed.length;
+        allowed += (result.allowed || []).length;
+      }
+    } catch (error) {
+      handleError(error);
+      if (!done) return false;
+    }
+    state.selectedId = null;
+    toast(t("{done} of {total} messages done.", { done, total: ids.length }), failed ? "warning" : "info");
+    if (action === "release_allow") toast(t("{count} senders added to the allow list.", { count: allowed }));
+    render();
+    return true;
+  }
+
+  // Equal causes group together: IPs and long ids/counters are masked.
+  function deferralReason(status) {
+    return String(status || t("no reply recorded"))
+      .replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, "#")
+      .replace(/\b(?=[0-9A-Za-z]*\d)[0-9A-Za-z]{6,}\b/g, "#")
+      .slice(0, 120);
+  }
+
+  // Deferred recipients grouped by domain and reason, with group actions.
+  function deferralPanel(rows, act) {
+    const groups = new Map();
+    for (const row of rows) {
+      if (row.state !== "deferred") continue;
+      for (const recipient of row.job.recipients || []) {
+        if (recipient.outcome !== "deferred") continue;
+        const domain = recipient.address.split("@").pop().toLowerCase();
+        const reason = deferralReason(recipient.status);
+        const key = `${domain}\n${reason}`;
+        if (!groups.has(key)) groups.set(key, { domain, reason, ids: new Set() });
+        groups.get(key).ids.add(row.id);
+      }
+    }
+    if (!groups.size) return null;
+    const panel = section("deferrals by domain and reason");
+    const table = node("table", "adm-grid");
+    const headRow = document.createElement("tr");
+    for (const label of ["Domain", "Reason", "Messages", ""]) headRow.appendChild(node("th", "", label && t(label)));
+    table.appendChild(document.createElement("thead")).appendChild(headRow);
+    const body = table.appendChild(document.createElement("tbody"));
+    const sorted = [...groups.values()].sort((a, b) => b.ids.size - a.ids.size);
+    for (const group of sorted) {
+      const tr = body.appendChild(document.createElement("tr"));
+      for (const value of [group.domain, group.reason, String(group.ids.size)]) {
+        const td = node("td", "", value);
+        td.title = value;
+        tr.appendChild(td);
+      }
+      const actions = node("td");
+      for (const [name, label, action] of [["Send", "Retry this group", "retry"], ["Delete", "Delete this group", "delete"]]) {
+        const control = button("", "mt-icon-btn", () => act(action, [...group.ids], true));
+        control.title = t(label);
+        control.setAttribute("aria-label", t(label));
+        control.appendChild(icon(name));
+        actions.appendChild(control);
+      }
+      tr.appendChild(actions);
+    }
+    panel.appendChild(table);
+    return panel;
+  }
+
   async function loadQueue(main) {
-    const data = await api("/queue");
+    main.appendChild(
+      filterBar(queueFilter, [
+        ["sender", "Sender", input("text")],
+        ["recipient", "Recipient", input("text")],
+        ["domain", "Recipient domain", input("text")],
+        ["state", "State", choice([["", "Any state"], ["pending", "pending"], ["deferred", "deferred"], ["failed", "failed"], ["delivered", "delivered"]])],
+        ["min_age", "Older than", choice([["", "Any age"], ["3600", "1 hour"], ["21600", "6 hours"], ["86400", "1 day"], ["259200", "3 days"]])],
+      ])
+    );
+    const data = await api(`/queue${queryString(queueFilter)}`);
     const rows = (data.jobs || []).map((job) => ({
       id: job.id,
       state: job.state,
@@ -951,6 +1078,7 @@
       next: fmtTime(job.next_attempt_at),
       job,
     }));
+    const picked = new Set();
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
     const retry = async () => {
       const row = selected();
@@ -978,6 +1106,15 @@
         }
       });
     };
+    // Retry or delete `ids`; a group delete also drops the job's other recipients.
+    const bulk = (action, ids, group) => {
+      if (!ids.length) return toast("Select messages first.", "warning");
+      if (action === "retry") return bulkAction("/queue/bulk", action, ids);
+      const message = group
+        ? "{count} messages are removed from the queue, including their recipients in other groups."
+        : "{count} messages are removed from the queue and will not be delivered.";
+      showConfirm("Delete queued messages?", t(message, { count: ids.length }), "Delete", () => bulkAction("/queue/bulk", action, ids));
+    };
     main.appendChild(
       toolbar(
         [
@@ -997,11 +1134,15 @@
             },
           },
           { label: "Remove", icon: "Delete", run: remove },
+          { label: "Retry selected", icon: "Send", run: () => bulk("retry", [...picked]) },
+          { label: "Delete selected", icon: "Delete", run: () => bulk("delete", [...picked]) },
         ],
         true,
         () => view.update()
       )
     );
+    const groups = deferralPanel(rows, bulk);
+    if (groups) main.appendChild(groups);
     const view = listView(
       [
         { key: "id", label: "ID", width: "18%" },
@@ -1013,12 +1154,26 @@
         { key: "next", label: "Next attempt", width: "16%" },
       ],
       rows,
-      (row, pane) => queueDetail(row, pane)
+      (row, pane) => queueDetail(row, pane),
+      picked
     );
     if (data.truncated || data.skipped) {
       view.status.appendChild(node("span", "", `${data.truncated ? "List truncated. " : ""}${data.skipped ? `${data.skipped} unreadable entries skipped.` : ""}`));
     }
     main.appendChild(view.element);
+  }
+
+  // Delivery attempts of a job from the message trace (matched by Message-ID
+  // and sender since the job was queued), oldest first.
+  async function deliveryAttempts(job) {
+    if (!job.message_id) return [["", t("The message has no Message-ID, so its attempts cannot be looked up.")]];
+    const params = { message_id: job.message_id, sender: job.sender, days: "30", limit: "100" };
+    const trace = await api(`/trace${queryString(params)}`);
+    const attempts = (trace.events || [])
+      .filter((event) => event.direction === "delivery" && Date.parse(event.at) / 1000 >= job.created_at - 60)
+      .reverse()
+      .map((event) => [fmtTime(Date.parse(event.at) / 1000), `${event.event}: ${event.detail || "-"} (${event.recipients.join(", ")})`]);
+    return attempts.length ? attempts : [["", t("No delivery attempts recorded yet.")]];
   }
 
   async function queueDetail(row, pane) {
@@ -1027,6 +1182,13 @@
       job = await api(`/queue/${encodeURIComponent(row.id)}`);
     } catch (error) {
       if (error.status === 401) return handleError(error);
+    }
+    let attempts;
+    try {
+      attempts = await deliveryAttempts(job);
+    } catch (error) {
+      if (error.status === 401) return handleError(error);
+      attempts = [["", t("The message trace is not available.")]];
     }
     if (String(state.selectedId) !== String(row.id)) return;
     pane.textContent = "";
@@ -1044,78 +1206,128 @@
       "recipients",
       (job.recipients || []).map((recipient) => [recipient.address, recipient.status ? `${recipient.outcome}: ${recipient.status}` : recipient.outcome])
     );
+    detailSection(pane, "delivery attempts", attempts.concat([["Next retry", job.state === "pending" || job.state === "deferred" ? fmtTime(job.next_attempt_at) : "-"]]));
   }
 
   async function loadQuarantine(main) {
-    const data = await api("/quarantine");
+    main.appendChild(
+      filterBar(quarantineFilter, [
+        ["sender", "Sender", input("text")],
+        ["recipient", "Recipient", input("email")],
+        ["reason", "Reason", choice([["", "Any reason"], ["phishing", "phishing"], ["score", "spam score"], ["other", "other"]])],
+        ["min_score", "Score from", input("number")],
+        ["since", "Held from", input("date")],
+        ["until", "Held until", input("date")],
+      ])
+    );
+    // The date fields are local days; the API takes Unix seconds.
+    // Advance by calendar day, not 86400 s, so DST days end at the next local midnight.
+    const day = (value, plus) => {
+      if (!value) return "";
+      const date = new Date(`${value}T00:00`);
+      date.setDate(date.getDate() + plus);
+      return String(date.getTime() / 1000);
+    };
+    const params = { ...quarantineFilter, since: day(quarantineFilter.since, 0), until: day(quarantineFilter.until, 1) };
+    const data = await api(`/quarantine${queryString(params)}`);
     const rows = (data.messages || []).map((held) => ({
       id: held.id,
       from: held.sender,
       to: held.recipients.join(", "),
       subject: held.subject || "(no subject)",
       score: held.score == null ? "-" : held.score.toFixed(1),
+      reason: held.reason,
       held: fmtTime(held.held_at),
       expires: fmtTime(held.expires_at),
       held_message: held,
     }));
+    const picked = new Set();
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
-    const act = (verb, title, text, label, method, path) => () => {
-      const row = selected();
-      if (!row) return toast("Select a message first.", "warning");
-      showConfirm(title, text(row), label, async () => {
-        try {
-          await api(path(row), method);
-          state.selectedId = null;
-          toast(`Message ${verb}.`);
-          render();
-        } catch (error) {
-          handleError(error);
-          return false;
-        }
-      }, method === "DELETE");
+    // Checked rows, or else the open one.
+    const targets = () => (picked.size ? [...picked] : selected() ? [selected().id] : []);
+    const act = (action, title, message, label, danger) => () => {
+      const ids = targets();
+      if (!ids.length) return toast("Select a message first.", "warning");
+      showConfirm(title, t(message, { count: ids.length }), label, () => bulkAction("/quarantine/bulk", action, ids), danger);
     };
-    main.appendChild(
-      toolbar(
-        [
-          { label: "Refresh", icon: "Refresh", run: render },
-          {
-            label: "Release",
-            icon: "MailForward",
-            run: act("released", "Release message?", (row) => `The message is delivered to ${row.to}.`, "Release", "POST", (row) => `/quarantine/${encodeURIComponent(row.id)}/release`),
-          },
-          {
-            label: "Delete",
-            icon: "Delete",
-            run: act("deleted", "Delete held message?", (row) => `"${row.subject}" is deleted permanently.`, "Delete", "DELETE", (row) => `/quarantine/${encodeURIComponent(row.id)}`),
-          },
-        ],
-        true,
-        () => view.update()
-      )
-    );
+    const actions = [
+      { label: "Refresh", icon: "Refresh", run: render },
+      { label: "Release", icon: "MailForward", run: act("release", "Release messages?", "{count} messages are delivered to their recipients.", "Release", false) },
+      { label: "Delete", icon: "Delete", run: act("delete", "Delete held messages?", "{count} messages are deleted permanently.", "Delete", true) },
+    ];
+    // Allow entries are admin-wide, so domain admins do not get this action.
+    if (!domainSession()) {
+      actions.push({
+        label: "Release and allow sender",
+        icon: "CheckMark",
+        run: act(
+          "release_allow",
+          "Release and allow senders?",
+          "{count} messages are delivered and their senders are added to the admin-wide allow list (their spam score is lowered from now on).",
+          "Release and allow",
+          false
+        ),
+      });
+    }
+    main.appendChild(toolbar(actions, true, () => view.update()));
     const view = listView(
       [
-        { key: "from", label: "From", width: "22%" },
-        { key: "to", label: "To", width: "22%" },
-        { key: "subject", label: "Subject", width: "28%" },
-        { key: "score", label: "Score", width: "8%" },
+        { key: "from", label: "From", width: "20%" },
+        { key: "to", label: "To", width: "20%" },
+        { key: "subject", label: "Subject", width: "26%" },
+        { key: "score", label: "Score", width: "7%" },
+        { key: "reason", label: "Reason", width: "9%" },
         { key: "held", label: "Held" },
       ],
       rows,
-      (row, pane) => {
-        pane.textContent = "";
-        detailHead(pane, row.subject, row.from, `score ${row.score}`);
-        detailSection(pane, "held message", [
-          ["From", row.from],
-          ["To", row.to],
-          ["Spam score", row.score],
-          ["Held", row.held],
-          ["Expires", row.expires],
-          ["ID", row.id],
-        ]);
-      }
+      (row, pane) => quarantineDetail(row, pane),
+      picked
     );
     main.appendChild(view.element);
+  }
+
+  async function quarantineDetail(row, pane) {
+    let held = null;
+    try {
+      held = await api(`/quarantine/${encodeURIComponent(row.id)}`);
+    } catch (error) {
+      if (error.status === 401) return handleError(error);
+    }
+    if (String(state.selectedId) !== String(row.id)) return;
+    pane.textContent = "";
+    detailHead(pane, row.subject, row.from, `score ${row.score}`);
+    detailSection(pane, "held message", [
+      ["From", row.from],
+      ["To", row.to],
+      ["Spam score", row.score],
+      ["Held", row.held],
+      ["Expires", row.expires],
+      ["ID", row.id],
+    ]);
+    if (!held) return;
+    const why = held.why || {};
+    const recorded = (value) => value || t("not recorded");
+    detailSection(pane, "why held", [
+      ["Reason", held.reason],
+      ["Spam score", recorded(why.spam_score)],
+      ["Classifier", recorded(why.antispam && `${why.antispam}${why.antispam_mode ? ` (${why.antispam_mode})` : ""}`)],
+      ["Classifier scores", recorded(why.antispam_scores)],
+      ["SPF", recorded(why.spf)],
+      ["DKIM", recorded(why.dkim)],
+      ["DMARC", recorded(why.dmarc)],
+      ["Rspamd symbols", t("not recorded")],
+      ["Virus scan", t("Infected mail is rejected, never held.")],
+    ]);
+    const preview = held.preview || {};
+    detailSection(pane, "headers", preview.headers || []);
+    const attachments = (preview.attachments || []).map((file) => [file.name, `${file.type}, ${fmtBytes(file.size)}`]);
+    detailSection(pane, "attachments", attachments.length ? attachments : [["", t("none")]]);
+    // Plain text only: nothing in the message is rendered, run or fetched.
+    const box = node("section", "adm-details__section");
+    box.appendChild(node("h4", "", t("preview (text only)")));
+    box.appendChild(node("pre", "adm-log",preview.text || t("No text part.")));
+    if (preview.truncated) box.appendChild(node("p", "adm-field__help", t("The preview is shortened; the message is longer.")));
+    pane.appendChild(box);
   }
 
   async function loadRules(main) {

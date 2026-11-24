@@ -122,6 +122,7 @@ impl LocalRoute {
             let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
             let deferred = |status: &str| RecipientResult {
                 index,
+                target: None,
                 outcome: RecipientOutcome::Deferred,
                 status: Some(status.to_owned()),
             };
@@ -133,11 +134,13 @@ impl LocalRoute {
                     Some(sink) => results.push(match self.deliver_existing(sink, address, job) {
                         DeliveryResult::Delivered => RecipientResult {
                             index,
+                            target: None,
                             outcome: RecipientOutcome::Delivered,
                             status: Some("2.0.0 delivered".to_owned()),
                         },
                         DeliveryResult::Failed(failure) => RecipientResult {
                             index,
+                            target: None,
                             outcome: if failure.code / 100 == 4 {
                                 RecipientOutcome::Deferred
                             } else {
@@ -553,6 +556,7 @@ async fn deliver_split(
         .collect();
     let deferred = |index: usize, status: &str| RecipientResult {
         index,
+        target: None,
         outcome: RecipientOutcome::Deferred,
         status: Some(status.to_owned()),
     };
@@ -720,9 +724,16 @@ fn trace_results(
                     .map(|state| state.address.clone())
             })
             .collect();
+        // shortcut: one event per outcome names the first answering host; a
+        // group spread over several MX hosts shows only that one.
         let detail = group
             .iter()
-            .find_map(|r| r.status.clone())
+            .find_map(|r| {
+                r.status.as_ref().map(|status| match &r.target {
+                    Some(host) => format!("{status} (via {host})"),
+                    None => status.clone(),
+                })
+            })
             .unwrap_or_default();
         trace.record(crate::message_trace::Event::about(
             crate::message_trace::Direction::Delivery,
