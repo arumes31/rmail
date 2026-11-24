@@ -52,6 +52,8 @@ pub struct AdminApiParts {
     pub authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     /// Held spam (`/data/quarantine`). `None` keeps the routes absent.
     pub quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    /// Allow list for the quarantine's "release and allow sender".
+    pub sender_lists: Option<Arc<crate::sender_lists::SenderLists>>,
     /// Present only when `QUOTA_STORE_DIR` is configured.
     pub quota_store: Option<QuotaStore>,
     pub mail_root: PathBuf,
@@ -120,10 +122,10 @@ pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
         router = router.merge(quota.router());
     }
     if let Some(store) = parts.quarantine {
-        let quarantine = Arc::new(crate::quarantine_store::QuarantineAdminState::new(
-            store,
-            authorizer.clone(),
-        ));
+        let quarantine = Arc::new(
+            crate::quarantine_store::QuarantineAdminState::new(store, authorizer.clone())
+                .with_lists(parts.sender_lists),
+        );
         router = router.merge(quarantine.router());
     }
     if let Some(thresholds) = parts.thresholds {
@@ -303,6 +305,7 @@ mod tests {
         AdminApiParts {
             authorizer: Arc::new(StaticToken::new(TOKEN).unwrap()),
             quarantine: None,
+            sender_lists: None,
             quota_store: Some(store),
             mail_root: root.join("mail"),
             spool,

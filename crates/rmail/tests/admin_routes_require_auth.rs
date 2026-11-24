@@ -106,6 +106,7 @@ async fn anonymous_calls_are_refused_on_every_route() {
         (Method::GET, "/api/v1/admin/quarantine/x"),
         (Method::DELETE, "/api/v1/admin/quarantine/x"),
         (Method::POST, "/api/v1/admin/quarantine/x/release"),
+        (Method::POST, "/api/v1/admin/quarantine/bulk"),
     ];
     for (method, path) in routes {
         let body = if matches!(method, Method::POST | Method::PUT) {

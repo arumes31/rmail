@@ -904,6 +904,7 @@ async fn serve() -> Result<(), String> {
             let parts = rmail::admin_api::AdminApiParts {
                 authorizer,
                 quarantine: Some(quarantine_store.clone()),
+                sender_lists: Some(sender_lists.clone()),
                 quota_store,
                 mail_root: layout.mail.clone(),
                 spool,

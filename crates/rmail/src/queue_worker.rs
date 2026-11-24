@@ -47,6 +47,8 @@ impl WorkerLimits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipientResult {
     pub index: usize,
+    /// The MX or relay host that answered, for the message trace.
+    pub target: Option<String>,
     pub outcome: RecipientOutcome,
     pub status: Option<String>,
 }
@@ -318,6 +320,7 @@ fn loop_results(job: &QueueJob) -> Vec<RecipientResult> {
         .filter(|(_, recipient)| recipient.outcome.is_open())
         .map(|(index, _)| RecipientResult {
             index,
+            target: None,
             outcome: RecipientOutcome::Failed,
             status: Some("5.4.6 routing loop detected".to_owned()),
         })
@@ -351,6 +354,7 @@ pub fn recipient_results_from_statuses(
                 .find(|status| status.address.eq_ignore_ascii_case(&recipient.address));
             RecipientResult {
                 index,
+                target: status.and_then(|status| status.target.clone()),
                 outcome: status
                     .map(|status| status.outcome)
                     .unwrap_or(RecipientOutcome::Deferred),
@@ -442,6 +446,7 @@ mod tests {
         let defer = |_: &QueueJob| async {
             Ok(vec![RecipientResult {
                 index: 0,
+                target: None,
                 outcome: RecipientOutcome::Deferred,
                 status: Some("4.4.1 connect failed".to_owned()),
             }])
@@ -545,16 +550,19 @@ mod tests {
                 Ok(match id.as_str() {
                     "a-delivered" => vec![RecipientResult {
                         index: 0,
+                        target: None,
                         outcome: RecipientOutcome::Delivered,
                         status: Some("2.0.0 ok".to_owned()),
                     }],
                     "b-retryable" => vec![RecipientResult {
                         index: 0,
+                        target: None,
                         outcome: RecipientOutcome::Deferred,
                         status: Some("4.2.0 mailbox full".to_owned()),
                     }],
                     _ => vec![RecipientResult {
                         index: 0,
+                        target: None,
                         outcome: RecipientOutcome::Failed,
                         status: Some("5.1.1 unknown".to_owned()),
                     }],
@@ -611,11 +619,13 @@ mod tests {
             Ok(vec![
                 RecipientResult {
                     index: 0,
+                    target: None,
                     outcome: RecipientOutcome::Delivered,
                     status: None,
                 },
                 RecipientResult {
                     index: 0,
+                    target: None,
                     outcome: RecipientOutcome::Delivered,
                     status: None,
                 },
@@ -644,6 +654,7 @@ mod tests {
             |_| async {
                 Ok(vec![RecipientResult {
                     index: 0,
+                    target: None,
                     outcome: RecipientOutcome::Delivered,
                     status: None,
                 }])
@@ -711,6 +722,7 @@ mod tests {
             |_| async {
                 Ok(vec![RecipientResult {
                     index: 0,
+                    target: None,
                     outcome: RecipientOutcome::Delivered,
                     status: None,
                 }])
@@ -768,6 +780,7 @@ mod tests {
             async {
                 Ok(vec![RecipientResult {
                     index: 0,
+                    target: None,
                     outcome: RecipientOutcome::Delivered,
                     status: None,
                 }])
@@ -803,11 +816,13 @@ mod tests {
         let statuses = vec![
             RecipientStatus {
                 address: "bob@example.test".into(),
+                target: None,
                 outcome: RecipientOutcome::Failed,
                 status: Some("550 5.1.1 unknown".into()),
             },
             RecipientStatus {
                 address: "alice@example.test".into(),
+                target: None,
                 outcome: RecipientOutcome::Delivered,
                 status: Some("2.0.0 ok".into()),
             },
@@ -877,6 +892,7 @@ mod dsn_tests {
         let summary = run_cycle(&spool, policy(), limits(), 0, Some(&dsn), |_| async {
             Ok(vec![RecipientResult {
                 index: 0,
+                target: None,
                 outcome: RecipientOutcome::Failed,
                 status: Some("550 5.1.1 unknown".to_owned()),
             }])
@@ -907,6 +923,7 @@ mod dsn_tests {
         let summary = run_cycle(&spool, policy(), limits(), 1, Some(&dsn), |_| async {
             Ok(vec![RecipientResult {
                 index: 0,
+                target: None,
                 outcome: RecipientOutcome::Deferred,
                 status: Some("4.4.1".to_owned()),
             }])
