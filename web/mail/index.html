@@ -40,6 +40,9 @@
           <button class="web-search__clear" type="button" aria-label="Clear search" title="Clear search" id="web-search-clear" data-action="clear-search" hidden>
             <span class="icon icon--Close" aria-hidden="true"></span>
           </button>
+          <button class="web-search__advanced" type="button" aria-label="Advanced search" title="Advanced search" id="web-search-advanced" data-action="search-advanced" aria-haspopup="dialog" aria-expanded="false">
+            <span class="icon icon--Filter" aria-hidden="true"></span>
+          </button>
           <button class="web-search__scope" id="web-search-scope" type="button" data-action="search-scope" data-scope="folder" aria-haspopup="menu" aria-expanded="false">
             <span class="mt-visually-hidden">Search in: </span><span id="web-search-scope-label">This folder</span>
             <span class="icon icon--ChevronDownSmall" aria-hidden="true"></span>
@@ -162,6 +165,7 @@
               </button>
             </div>
           </header>
+          <div class="web-other" id="web-other" role="region" aria-label="Other results" hidden></div>
           <div class="web-list" id="web-messages" role="listbox" aria-label="Messages" tabindex="0"></div>
           <div class="web-list__empty mt-empty" id="web-list-empty">
             <span class="icon icon--Lock" aria-hidden="true"></span>

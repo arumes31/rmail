@@ -234,7 +234,7 @@ fn truncate_to(mut text: String, max: usize) -> String {
 }
 
 /// Visible text of HTML: tags, scripts and styles dropped, common entities decoded.
-fn html_text(html: &str) -> String {
+pub(crate) fn html_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 2);
     let mut rest = html;
     while let Some(start) = rest.find('<') {
