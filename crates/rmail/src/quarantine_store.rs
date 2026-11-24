@@ -6,9 +6,11 @@
 //! back to the delivery queue. Entries expire after the retention period.
 //!
 //! ```text
-//! GET    /api/v1/admin/quarantine[?recipient=]        newest first
-//! GET    /api/v1/admin/quarantine/{id}
+//! GET    /api/v1/admin/quarantine[?recipient=&sender=&reason=&min_score=&max_score=&since=&until=]
+//!                                                     newest first
+//! GET    /api/v1/admin/quarantine/{id}                + why held, text preview
 //! POST   /api/v1/admin/quarantine/{id}/release[?recipient=]
+//! POST   /api/v1/admin/quarantine/bulk  {"action":"release"|"delete"|"release_allow","ids":[..]}
 //! DELETE /api/v1/admin/quarantine/{id}[?recipient=]
 //! ```
 
@@ -24,6 +26,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::admin_audit::{Client, client_ip, record_global};
 use crate::admin_auth::AdminAuthorizer;
 use crate::admin_scope::{address_allowed, domain_scope, outside};
 use crate::alias_forward::AliasForwarder;
@@ -49,6 +52,9 @@ pub struct HeldMessage {
     pub recipients: Vec<String>,
     pub subject: String,
     pub score: Option<f64>,
+    /// `phishing` (our classifier's verdict), else `score` when
+    /// rspamd scored it, else `other` (a mail rule, an imported entry).
+    pub reason: String,
     pub held_at: u64,
     pub expires_at: u64,
 }
@@ -118,6 +124,15 @@ impl QuarantineStore {
     /// Newest first, at most `MAX_LIST`; `recipient` limits to messages held
     /// for that address.
     pub fn list(&self, recipient: Option<&str>) -> Result<Vec<HeldMessage>, QuarantineError> {
+        self.list_matching(recipient, |_| true)
+    }
+
+    /// [`Self::list`] of the entries `keep` accepts, filtered before the bound.
+    pub fn list_matching(
+        &self,
+        recipient: Option<&str>,
+        keep: impl Fn(&HeldMessage) -> bool,
+    ) -> Result<Vec<HeldMessage>, QuarantineError> {
         let newest_first = |a: &HeldMessage, b: &HeldMessage| {
             b.held_at.cmp(&a.held_at).then_with(|| b.id.cmp(&a.id))
         };
@@ -127,9 +142,10 @@ impl QuarantineStore {
         let held = std::cell::RefCell::new(Vec::new());
         self.spool
             .list_heads(MAX_LIST, |job| {
-                if recipient.is_none_or(|wanted| holds_for(job, wanted)) {
+                let entry = summary(job);
+                if recipient.is_none_or(|wanted| holds_for(job, wanted)) && keep(&entry) {
                     let mut held = held.borrow_mut();
-                    held.push(summary(job));
+                    held.push(entry);
                     if held.len() >= 2 * MAX_LIST {
                         held.sort_by(newest_first);
                         held.truncate(MAX_LIST);
@@ -402,15 +418,118 @@ fn summary(job: &QueueJob) -> HeldMessage {
         .split_whitespace()
         .next()
         .and_then(|s| s.parse().ok());
+    // The MX strips inbound X-Spam*/X-Rmail-* fields, so these are our own.
+    // Only a phishing verdict holds by itself (spam/suspect only tag or Junk).
+    // shortcut: a mail-rule hold of an rspamd-scored message reads as `score`.
+    let phishing = header("x-rmail-antispam")
+        .trim()
+        .eq_ignore_ascii_case("phishing")
+        && header("x-rmail-antispam-mode").trim() != "observe";
+    let reason = match (phishing, score) {
+        (true, _) => "phishing",
+        (false, Some(_)) => "score",
+        (false, None) => "other",
+    };
     HeldMessage {
         id: job.id.clone(),
         sender: job.sender.clone(),
         recipients: job.recipients.iter().map(|r| r.address.clone()).collect(),
         subject,
         score,
+        reason: reason.to_owned(),
         held_at: job.created_at,
         expires_at: job.expires_at,
     }
+}
+
+/// Characters of body text a preview shows at most.
+const PREVIEW_CHARS: usize = 20_000;
+
+/// Why a message was held, from the verdict headers the MX wrote before
+/// holding it: score, classifier label and SPF/DKIM/DMARC results. Rspamd
+/// symbols are not stored, and infected mail is rejected, never held.
+fn why_held(fields: &[(String, String)]) -> serde_json::Value {
+    let header = |name: &str| crate::mime::header(fields, name).map(str::trim);
+    // shortcut: our own Authentication-Results is the first one (the MX
+    // prepends it after dropping planted copies); imported legacy entries
+    // carry `none`.
+    let auth = header("authentication-results");
+    let method = |name: &str| {
+        auth?.split(';').skip(1).find_map(|part| {
+            let (key, value) = part.trim().split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.split_whitespace().next().unwrap_or("").to_owned())
+        })
+    };
+    json!({
+        "spam_score": header("x-spam-score"),
+        "spam_flag": header("x-spam-flag"),
+        "antispam": header("x-rmail-antispam"),
+        "antispam_mode": header("x-rmail-antispam-mode"),
+        "antispam_scores": header("x-rmail-antispam-score"),
+        "spf": method("spf"),
+        "dkim": method("dkim"),
+        "dmarc": method("dmarc"),
+        "authentication_results": auth,
+    })
+}
+
+/// A safe preview: selected headers, the first text part as plain text
+/// (HTML reduced to its visible text; nothing is rendered or fetched) and
+/// attachment names and sizes only.
+fn preview(message: &[u8], fields: &[(String, String)]) -> serde_json::Value {
+    let headers: Vec<(&str, String)> = [
+        "From",
+        "To",
+        "Cc",
+        "Reply-To",
+        "Date",
+        "Subject",
+        "Message-ID",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        crate::mime::header(fields, &name.to_ascii_lowercase()).map(|value| {
+            (
+                name,
+                crate::mime::decode_words(value)
+                    .chars()
+                    .take(1000)
+                    .collect(),
+            )
+        })
+    })
+    .collect();
+    let parts = crate::mime::parts(message);
+    let body = |media: &str| {
+        parts
+            .iter()
+            .find(|part| !part.attachment && part.media_type == media)
+    };
+    let text = match (body("text/plain"), body("text/html")) {
+        (Some(plain), _) => plain.text(),
+        (None, Some(html)) => crate::sieve_exec::html_text(&html.text()),
+        (None, None) => String::new(),
+    };
+    let truncated = text.chars().count() > PREVIEW_CHARS;
+    let attachments: Vec<serde_json::Value> = parts
+        .iter()
+        .filter(|part| part.attachment || part.filename.is_some())
+        .map(|part| {
+            json!({
+                "name": part.filename.as_deref().unwrap_or(&part.media_type),
+                "type": part.media_type,
+                "size": part.body.len(),
+            })
+        })
+        .collect();
+    json!({
+        "headers": headers,
+        "text": text.chars().take(PREVIEW_CHARS).collect::<String>(),
+        "truncated": truncated,
+        "attachments": attachments,
+    })
 }
 
 /// Hourly retention sweep until `stop` fires.
@@ -436,9 +555,14 @@ pub async fn expire_loop(
     }
 }
 
+/// Ids one bulk request may name.
+pub const MAX_BULK: usize = 100;
+
 pub struct QuarantineAdminState {
     store: Arc<QuarantineStore>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    /// Allow list for "release and allow sender"; `None` refuses that action.
+    lists: Option<Arc<crate::sender_lists::SenderLists>>,
 }
 
 impl QuarantineAdminState {
@@ -446,14 +570,25 @@ impl QuarantineAdminState {
         store: Arc<QuarantineStore>,
         authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     ) -> Self {
-        Self { store, authorizer }
+        Self {
+            store,
+            authorizer,
+            lists: None,
+        }
+    }
+
+    pub fn with_lists(mut self, lists: Option<Arc<crate::sender_lists::SenderLists>>) -> Self {
+        self.lists = lists;
+        self
     }
 
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/admin/quarantine", get(list))
+            .route("/api/v1/admin/quarantine/bulk", post(bulk))
             .route("/api/v1/admin/quarantine/{id}", get(show).delete(remove))
             .route("/api/v1/admin/quarantine/{id}/release", post(release))
+            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
             .with_state(self)
     }
 }
@@ -461,6 +596,49 @@ impl QuarantineAdminState {
 #[derive(Deserialize)]
 struct RecipientQuery {
     recipient: Option<String>,
+}
+
+/// List filters besides `recipient`, all optional and combined.
+#[derive(Deserialize)]
+struct ListQuery {
+    recipient: Option<String>,
+    /// Case-insensitive substring of the envelope sender.
+    sender: Option<String>,
+    /// Exact [`HeldMessage::reason`].
+    reason: Option<String>,
+    min_score: Option<f64>,
+    max_score: Option<f64>,
+    /// Held at or after / before these Unix times.
+    since: Option<u64>,
+    until: Option<u64>,
+}
+
+impl ListQuery {
+    fn keeps(&self, held: &HeldMessage) -> bool {
+        let sender = self
+            .sender
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        sender.is_none_or(|s| held.sender.to_ascii_lowercase().contains(&s))
+            && self
+                .reason
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .is_none_or(|r| held.reason.eq_ignore_ascii_case(r))
+            && self
+                .min_score
+                .is_none_or(|min| held.score.is_some_and(|s| s >= min))
+            && self
+                .max_score
+                .is_none_or(|max| held.score.is_some_and(|s| s <= max))
+            && self.since.is_none_or(|t| held.held_at >= t)
+            && self.until.is_none_or(|t| held.held_at < t)
+    }
+}
+
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
 }
 
 fn error_response(error: QuarantineError) -> Response {
@@ -491,7 +669,7 @@ macro_rules! authorize {
 async fn list(
     State(state): State<Arc<QuarantineAdminState>>,
     headers: HeaderMap,
-    Query(query): Query<RecipientQuery>,
+    Query(query): Query<ListQuery>,
 ) -> Response {
     authorize!(state, headers);
     let scope = domain_scope(&headers);
@@ -501,7 +679,17 @@ async fn list(
         return outside();
     }
     let store = state.store.clone();
-    match run(move || store.list(query.recipient.as_deref())).await {
+    let in_scope = scope.clone();
+    match run(move || {
+        store.list_matching(query.recipient.as_deref(), |held| {
+            query.keeps(held)
+                && in_scope
+                    .as_ref()
+                    .is_none_or(|scope| held.recipients.iter().any(|r| address_allowed(scope, r)))
+        })
+    })
+    .await
+    {
         Ok(held) => {
             let held: Vec<HeldMessage> = match &scope {
                 Some(scope) => held
@@ -566,14 +754,30 @@ async fn show(
     authorize!(state, headers);
     let scope = domain_scope(&headers);
     let store = state.store.clone();
-    match run(move || store.get(&id)).await {
-        Ok(held) => match scope {
-            Some(scope) => match scoped(held, &scope) {
-                Some(held) => Json(held).into_response(),
-                None => error_response(QuarantineError::NotFound),
-            },
-            None => Json(held).into_response(),
-        },
+    let loaded = run(move || {
+        let job = store.load(&id)?;
+        let fields = crate::mime::header_fields(crate::mime::split(&job.payload).0);
+        Ok((
+            summary(&job),
+            why_held(&fields),
+            preview(&job.payload, &fields),
+        ))
+    })
+    .await;
+    match loaded {
+        Ok((held, why, preview)) => {
+            let held = match scope {
+                Some(scope) => match scoped(held, &scope) {
+                    Some(held) => held,
+                    None => return error_response(QuarantineError::NotFound),
+                },
+                None => held,
+            };
+            let mut body = json!(held);
+            body["why"] = why;
+            body["preview"] = preview;
+            Json(body).into_response()
+        }
         Err(error) => error_response(error),
     }
 }
@@ -581,6 +785,7 @@ async fn show(
 async fn release(
     State(state): State<Arc<QuarantineAdminState>>,
     headers: HeaderMap,
+    client: Client,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<RecipientQuery>,
 ) -> Response {
@@ -589,8 +794,20 @@ async fn release(
         return refused;
     }
     let store = state.store.clone();
+    let (target, recipient) = (id.clone(), query.recipient.clone());
     match run(move || store.release(&id, query.recipient.as_deref())).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            let detail = json!({ "recipient": recipient });
+            record_global(
+                &headers,
+                client_ip(client),
+                "quarantine.release",
+                &target,
+                detail,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => error_response(error),
     }
 }
@@ -598,6 +815,7 @@ async fn release(
 async fn remove(
     State(state): State<Arc<QuarantineAdminState>>,
     headers: HeaderMap,
+    client: Client,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<RecipientQuery>,
 ) -> Response {
@@ -606,10 +824,131 @@ async fn remove(
         return refused;
     }
     let store = state.store.clone();
+    let (target, recipient) = (id.clone(), query.recipient.clone());
     match run(move || store.delete(&id, query.recipient.as_deref())).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            let detail = json!({ "recipient": recipient });
+            record_global(
+                &headers,
+                client_ip(client),
+                "quarantine.delete",
+                &target,
+                detail,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => error_response(error),
     }
+}
+
+#[derive(Deserialize)]
+struct BulkRequest {
+    action: String,
+    ids: Vec<String>,
+}
+
+/// Release or delete up to [`MAX_BULK`] held messages, each on its own; a
+/// domain admin acts only on its recipients' share. `release_allow` also
+/// adds an admin-wide allow entry per sender, so domain admins cannot use it.
+async fn bulk(
+    State(state): State<Arc<QuarantineAdminState>>,
+    headers: HeaderMap,
+    client: Client,
+    Json(request): Json<BulkRequest>,
+) -> Response {
+    authorize!(state, headers);
+    let (deliver, allow) = match request.action.as_str() {
+        "release" => (true, false),
+        "delete" => (false, false),
+        "release_allow" => (true, true),
+        _ => return bad_request("action must be release, delete or release_allow"),
+    };
+    let scope = domain_scope(&headers);
+    if allow && scope.is_some() {
+        return outside();
+    }
+    let lists = match (allow, &state.lists) {
+        (false, _) => None,
+        (true, Some(lists)) => Some(lists.clone()),
+        (true, None) => return error_response(QuarantineError::Unavailable),
+    };
+    let mut ids = request.ids;
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() || ids.len() > MAX_BULK {
+        return bad_request("ids must name 1 to 100 messages");
+    }
+    let store = state.store.clone();
+    let work = ids.clone();
+    let outcome = run(move || {
+        let (mut failed, mut senders) = (Vec::new(), Vec::new());
+        for id in &work {
+            let one = || -> Result<String, QuarantineError> {
+                let held = store.get(id)?;
+                let targets: Vec<Option<&str>> = match &scope {
+                    Some(scope) => {
+                        let mine: Vec<Option<&str>> = held
+                            .recipients
+                            .iter()
+                            .filter(|r| address_allowed(scope, r))
+                            .map(|r| Some(r.as_str()))
+                            .collect();
+                        if mine.is_empty() {
+                            return Err(QuarantineError::NotFound);
+                        }
+                        if mine.len() == held.recipients.len() {
+                            vec![None]
+                        } else {
+                            mine
+                        }
+                    }
+                    None => vec![None],
+                };
+                for target in targets {
+                    if deliver {
+                        store.release(id, target)?;
+                    } else {
+                        store.delete(id, target)?;
+                    }
+                }
+                Ok(held.sender.clone())
+            };
+            match one() {
+                Ok(sender) => senders.push(sender),
+                Err(_) => failed.push(id.clone()),
+            }
+        }
+        Ok((failed, senders))
+    })
+    .await;
+    let Ok((failed, mut senders)) = outcome else {
+        return error_response(QuarantineError::Unavailable);
+    };
+    let done = ids.len() - failed.len();
+    let ip = client_ip(client);
+    let action = if deliver {
+        "quarantine.release"
+    } else {
+        "quarantine.delete"
+    };
+    let detail = json!({ "ids": ids, "failed": failed });
+    record_global(&headers, ip, action, &format!("{done} messages"), detail).await;
+    let mut allowed = Vec::new();
+    if let Some(lists) = lists {
+        senders.retain(|s| s != "<>" && !s.is_empty());
+        senders.sort_by_key(|s| s.to_ascii_lowercase());
+        senders.dedup_by_key(|s| s.to_ascii_lowercase());
+        for sender in senders {
+            if lists.allow_sender(&sender).await {
+                allowed.push(sender);
+            }
+        }
+        let detail = json!({ "senders": allowed });
+        let target = format!("{} senders", allowed.len());
+        record_global(&headers, ip, "quarantine.allow", &target, detail).await;
+    }
+    Json(json!({ "done": done, "failed": failed, "allowed": allowed })).into_response()
 }
 
 #[cfg(test)]
@@ -805,6 +1144,168 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = call("POST", format!("{release}?recipient=a@own.test")).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn bulk_filters_and_why_held_preview() {
+        use serde_json::Value;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let store = Arc::new(QuarantineStore::open(dir.path(), queue.clone()).unwrap());
+        let phish = store
+            .hold(
+                Some("phish@bad.example"),
+                &["a@own.test".into(), "b@other.test".into()],
+                b"Authentication-Results: mx.own.test;\r\n\tspf=fail;\r\n\tdkim=none;\r\n\tdmarc=fail\r\n\
+                  Authentication-Results: relay.example; spf=pass\r\n\
+                  X-Rmail-Antispam: phishing\r\nX-Spam-Score: 7.20 / 15.00\r\n\
+                  From: Bank <phish@bad.example>\r\nSubject: =?UTF-8?Q?Verify_now?=\r\n\
+                  Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+                  --b\r\nContent-Type: text/html\r\n\r\n<p>Click <a href=\"http://x\">here</a><img src=\"http://track/x.png\"><script>alert(1)</script></p>\r\n\
+                  --b\r\nContent-Type: application/pdf; name=\"invoice.pdf\"\r\nContent-Disposition: attachment; filename=\"invoice.pdf\"\r\n\r\nPDFDATA\r\n\
+                  --b--\r\n",
+            )
+            .unwrap();
+        let scored = store
+            .hold(
+                Some("ads@spam.example"),
+                &["a@own.test".into()],
+                b"X-Spam-Score: 11.00 / 15.00\r\nSubject: ads\r\n\r\nbuy\r\n",
+            )
+            .unwrap();
+        let token = "rmail-admin-token-0123456789";
+        let app = Arc::new(QuarantineAdminState::new(
+            store.clone(),
+            Arc::new(crate::admin_auth::StaticToken::new(token).unwrap()),
+        ))
+        .router();
+        let call = |method: &str, uri: &str, domain: Option<&str>, body: Option<Value>| {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json");
+            if let Some(domain) = domain {
+                request = request.header(crate::admin_scope::DOMAIN_MARKER, domain);
+            }
+            let request = request
+                .body(axum::body::Body::from(
+                    body.map(|b| b.to_string()).unwrap_or_default(),
+                ))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+                )
+            }
+        };
+        let ids = |list: &Value| -> Vec<String> {
+            list["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // Filters.
+        for (query, expected) in [
+            ("reason=phishing", vec![phish.clone()]),
+            ("reason=score", vec![scored.clone()]),
+            ("sender=SPAM.example", vec![scored.clone()]),
+            ("min_score=10", vec![scored.clone()]),
+            ("max_score=10", vec![phish.clone()]),
+            ("since=1", vec![scored.clone(), phish.clone()]),
+            ("until=1", vec![]),
+        ] {
+            let (status, list) = call(
+                "GET",
+                &format!("/api/v1/admin/quarantine?{query}"),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            let mut got = ids(&list);
+            let mut want = expected.clone();
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{query}");
+        }
+        // Why held and a safe preview: text only, attachment name and size.
+        let (status, shown) = call(
+            "GET",
+            &format!("/api/v1/admin/quarantine/{phish}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shown["reason"], "phishing");
+        assert_eq!(shown["why"]["antispam"], "phishing");
+        assert_eq!(shown["why"]["spam_score"], "7.20 / 15.00");
+        assert_eq!(shown["why"]["spf"], "fail");
+        assert_eq!(shown["why"]["dmarc"], "fail");
+        assert_eq!(shown["why"]["dkim"], "none");
+        let preview = &shown["preview"];
+        assert_eq!(preview["headers"][1], json!(["Subject", "Verify now"]));
+        let text = preview["text"].as_str().unwrap();
+        assert!(text.contains("Click") && text.contains("here"), "{text}");
+        assert!(!text.contains('<') && !text.contains("track"), "{text}");
+        assert_eq!(
+            preview["attachments"],
+            json!([{"name": "invoice.pdf", "type": "application/pdf", "size": 7}])
+        );
+        // A domain admin may not add admin-wide allow entries.
+        let bulk = "/api/v1/admin/quarantine/bulk";
+        let allow = json!({"action": "release_allow", "ids": [scored]});
+        let (status, _) = call("POST", bulk, Some("own.test"), Some(allow.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Without the allow list the action is unavailable, and nothing moved.
+        let (status, _) = call("POST", bulk, None, Some(allow)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(queue.0.lock().unwrap().is_empty());
+        let too_many: Vec<String> = (0..=MAX_BULK).map(|i| format!("id{i}")).collect();
+        let (status, _) = call(
+            "POST",
+            bulk,
+            None,
+            Some(json!({"action": "delete", "ids": too_many})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A domain admin releases only its own recipient's share.
+        let (status, done) = call(
+            "POST",
+            bulk,
+            Some("own.test"),
+            Some(json!({"action": "release", "ids": [phish, "missing"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(done["done"], 1);
+        assert_eq!(done["failed"], json!(["missing"]));
+        assert_eq!(queue.0.lock().unwrap()[0].1, vec!["a@own.test".to_owned()]);
+        assert_eq!(store.get(&phish).unwrap().recipients, ["b@other.test"]);
+        // Now held only for another domain: not this admin's to delete.
+        let (_, done) = call(
+            "POST",
+            bulk,
+            Some("own.test"),
+            Some(json!({"action": "delete", "ids": [phish, scored]})),
+        )
+        .await;
+        assert_eq!(done["done"], 1);
+        assert_eq!(done["failed"], json!([phish]));
+        assert!(store.get(&phish).is_ok());
+        assert_eq!(store.get(&scored), Err(QuarantineError::NotFound));
     }
 
     #[test]

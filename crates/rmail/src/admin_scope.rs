@@ -92,6 +92,7 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
         ["quota", "user"] => post,
         ["quota", "user", address] => one(address) && delete,
         ["quarantine"] => get,
+        ["quarantine", "bulk"] => post,
         ["quarantine", id] => one(id) && (get || delete),
         ["quarantine", id, "release"] => one(id) && post,
         ["trace"] => get,
@@ -120,6 +121,7 @@ mod tests {
             (Method::POST, "/api/v1/admin/quota/user"),
             (Method::GET, "/api/v1/admin/quarantine/abc"),
             (Method::POST, "/api/v1/admin/quarantine/abc/release"),
+            (Method::POST, "/api/v1/admin/quarantine/bulk"),
             (Method::GET, "/api/v1/admin/trace"),
         ] {
             assert!(route_allowed(&method, path), "{method} {path}");
@@ -138,6 +140,7 @@ mod tests {
             (Method::GET, "/api/v1/admin/tokens"),
             (Method::GET, "/api/v1/admin/dkim"),
             (Method::GET, "/api/v1/admin/queue"),
+            (Method::POST, "/api/v1/admin/queue/bulk"),
             (Method::GET, "/api/v1/admin/trace/top"),
             (Method::GET, "/api/v1/admin/trace/live"),
             (Method::GET, "/api/v1/admin/mailboxes/"),

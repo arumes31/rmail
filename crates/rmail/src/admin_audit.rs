@@ -61,6 +61,13 @@ fn token_actor(headers: &HeaderMap) -> String {
     }
 }
 
+/// The client address extension a handler takes for [`record_global`].
+pub type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
+
+pub fn client_ip(client: Client) -> Option<IpAddr> {
+    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
+}
+
 /// Append one entry. Never fails the admin request: an audit write error is
 /// logged to stderr instead.
 pub async fn record(

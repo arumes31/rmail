@@ -346,6 +346,8 @@ pub struct DomainAttempt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipientStatus {
     pub address: String,
+    /// The MX or relay host that answered (`None` before any session).
+    pub target: Option<String>,
     pub outcome: RecipientOutcome,
     pub status: Option<String>,
 }
@@ -411,6 +413,7 @@ pub fn apply_attempts(
             };
             RecipientStatus {
                 address: recipient.address.clone(),
+                target: None,
                 outcome,
                 status,
             }
