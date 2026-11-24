@@ -773,7 +773,7 @@ async fn serve() -> Result<(), String> {
             }
         });
         // Alerting, told below whether a queue worker delivers its mail.
-        let mut alerting_state: Option<std::sync::Arc<rmail::alerting::AlertState>> = None;
+        let alerting_state: Option<std::sync::Arc<rmail::alerting::AlertState>>;
         // Session login for dedicated admin accounts (`rmail admin add`) is
         // always available; ADMIN_API_TOKEN stays an optional machine credential.
         {

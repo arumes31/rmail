@@ -296,7 +296,11 @@ fn settle(
         let Some(state) = states.get_mut(&alert.rule) else {
             continue;
         };
-        let Some(owed) = state.owed.get_mut(destination).filter(|o| o.alert == *alert) else {
+        let Some(owed) = state
+            .owed
+            .get_mut(destination)
+            .filter(|o| o.alert == *alert)
+        else {
             continue;
         };
         if accepted {
@@ -952,14 +956,23 @@ mod tests {
         let unknown = [("disk", Check::Unknown)];
         let fired = pass(&mut states, &breach, &to, 1_000, &ok);
         assert_eq!(fired, [("webhook".to_owned(), "firing")]);
-        assert!(pass(&mut states, &breach, &to, 1_060, &ok).is_empty(), "no repeat");
-        assert!(pass(&mut states, &unknown, &to, 1_120, &ok).is_empty(), "unknown keeps state");
+        assert!(
+            pass(&mut states, &breach, &to, 1_060, &ok).is_empty(),
+            "no repeat"
+        );
+        assert!(
+            pass(&mut states, &unknown, &to, 1_120, &ok).is_empty(),
+            "unknown keeps state"
+        );
         let resolved = pass(&mut states, &clear, &to, 1_180, &ok);
         assert_eq!(resolved, [("webhook".to_owned(), "resolved")]);
         assert!(pass(&mut states, &clear, &to, 1_240, &ok).is_empty());
         // Starts again inside the cooldown: silent, then announced once it is over.
         assert!(pass(&mut states, &breach, &to, 1_300, &ok).is_empty());
-        assert!(pass(&mut states, &clear, &to, 1_360, &ok).is_empty(), "no clear without a start");
+        assert!(
+            pass(&mut states, &clear, &to, 1_360, &ok).is_empty(),
+            "no clear without a start"
+        );
         assert!(pass(&mut states, &breach, &to, 1_500, &ok).is_empty());
         assert_eq!(pass(&mut states, &breach, &to, 1_600, &ok).len(), 1);
         // A rule turned off is forgotten without a notice.
@@ -1182,7 +1195,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["results"][0]["channel"], "mail ops@example.test");
         assert_eq!(value["results"][0]["ok"], false);
-        assert!(value["results"][0]["error"].as_str().unwrap().contains("queue worker"));
+        assert!(
+            value["results"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("queue worker")
+        );
     }
 
     #[tokio::test]
@@ -1190,7 +1208,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let spool = QueueSpool::create(directory.path().join("queue")).unwrap();
         let mailer: Arc<dyn AliasForwarder + Send + Sync> = Arc::new(
-            crate::alias_forward::QueueForwarder::new(spool.clone(), QueuePolicy::default()).unwrap(),
+            crate::alias_forward::QueueForwarder::new(spool.clone(), QueuePolicy::default())
+                .unwrap(),
         );
         let state = AlertState::new(
             AlertSources {
@@ -1209,7 +1228,11 @@ mod tests {
             emails: vec!["ops@example.test".into()],
             ..Settings::default()
         };
-        let alert = Alert { rule: "test".into(), state: "test", message: "x".into() };
+        let alert = Alert {
+            rule: "test".into(),
+            state: "test",
+            message: "x".into(),
+        };
         let refused = state.deliver(&settings, std::slice::from_ref(&alert)).await;
         assert!(refused[0].1.as_ref().unwrap_err().contains("queue worker"));
         state.queue_running();
