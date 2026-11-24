@@ -3,9 +3,18 @@
 //!
 //! ```text
 //! GET /api/v1/admin/dns-health?domain=example.com
-//!   {"domain","checks":[{"name","status":"ok|warning|error","detail","records":[..]}]}
+//!   {"domain","hostname","resolver","score":{"points","grade"}|null,
+//!    "checks":[{"name","status":"ok|warning|error|unknown","detail","records":[..]}],
+//!    "publish":[{"type","name","value","live":[..],"status","optional"}]}
 //! ```
+//!
+//! `publish` is the DNS wizard: the records to publish for the domain with
+//! their live values. The score weighs MX, SPF, DKIM, DMARC, the server's
+//! reverse DNS and blocklist status ([`crate::dnsbl_monitor`]); a check that
+//! could not run (`unknown`) is left out of the score. Domain admins may call
+//! it for their own domains.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,6 +28,7 @@ use serde_json::json;
 
 use crate::admin_auth::AdminAuthorizer;
 use crate::dns::{DnsError, DnsResolver, Record, RecordType};
+use crate::dnsbl_monitor::{DnsblMonitor, ListStatus, Report};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +36,8 @@ pub enum Status {
     Ok,
     Warning,
     Error,
+    /// The check could not run; left out of the score.
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -225,11 +237,303 @@ pub fn evaluate_dmarc(txt: &[String]) -> Check {
     }
 }
 
+/// Whether an SPF record authorizes this server: `Some(true)` for `mx` (when
+/// the MX is ours), `a:<hostname>` or an `ip4:`/`ip6:` range holding a server
+/// IP; `None` when it depends on terms not followed here.
+// shortcut: include:/redirect=/a/exists are not resolved, so they make the
+// answer unknown; use a full SPF evaluator if one is added to the crate.
+pub fn spf_covers(record: &str, hostname: &str, ips: &[IpAddr], mx_ours: bool) -> Option<bool> {
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let mut unknown = false;
+    for term in record.split_whitespace().skip(1) {
+        let term = term.to_ascii_lowercase();
+        // Only a pass qualifier authorizes.
+        let term = match term.as_bytes().first() {
+            Some(b'-' | b'~' | b'?') => continue,
+            Some(b'+') => &term[1..],
+            _ => &term[..],
+        };
+        let (mechanism, argument) = term.split_once([':', '=']).unwrap_or((term, ""));
+        let mechanism = mechanism.split('/').next().unwrap_or_default();
+        let target = argument.split('/').next().unwrap_or_default();
+        match mechanism {
+            "mx" if argument.is_empty() && mx_ours => return Some(true),
+            "mx" if argument.is_empty() => {}
+            "a" if target.trim_end_matches('.') == hostname => return Some(true),
+            "ip4" | "ip6" if ips.iter().any(|ip| cidr_contains(argument, *ip)) => {
+                return Some(true);
+            }
+            "ip4" | "ip6" => unknown |= ips.is_empty(),
+            "include" | "redirect" | "exists" | "a" | "mx" | "ptr" => unknown = true,
+            _ => {}
+        }
+    }
+    (!unknown).then_some(false)
+}
+
+/// `addr[/len]` holds `ip` (same family only).
+fn cidr_contains(range: &str, ip: IpAddr) -> bool {
+    let (address, length) = range.split_once('/').unwrap_or((range, ""));
+    let Ok(address) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    let (network, ip, bits) = match (address, ip) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) as u128, u32::from(b) as u128, 32),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b), 128),
+        _ => return false,
+    };
+    let length = if length.is_empty() {
+        bits
+    } else {
+        match length.parse::<u32>() {
+            Ok(length) if length <= bits => length,
+            _ => return false,
+        }
+    };
+    length == 0 || network >> (bits - length) == ip >> (bits - length)
+}
+
+/// Reverse DNS of the server IPs (from the last blocklist check): each has a
+/// PTR to the mail hostname that resolves back (FCrDNS).
+pub fn evaluate_ptr(report: Option<&Report>, hostname: &str) -> Check {
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let Some(report) = report.filter(|report| !report.ips.is_empty()) else {
+        let detail = report
+            .and_then(|report| report.error.clone())
+            .unwrap_or_else(|| "The server's reverse DNS has not been checked yet.".to_owned());
+        return check("PTR", Status::Unknown, detail, Vec::new());
+    };
+    let records = report
+        .ips
+        .iter()
+        .map(|ip| format!("{} -> {}", ip.ip, ip.ptr.join(", ")))
+        .collect();
+    if let Some(ip) = report.ips.iter().find(|ip| ip.ptr.is_empty()) {
+        return check(
+            "PTR",
+            Status::Error,
+            format!(
+                "{} has no PTR record: many receivers reject mail from it.",
+                ip.ip
+            ),
+            records,
+        );
+    }
+    match report
+        .ips
+        .iter()
+        .find(|ip| !ip.fcrdns || !ip.ptr.contains(&hostname))
+    {
+        Some(ip) => check(
+            "PTR",
+            Status::Warning,
+            format!(
+                "The PTR of {} is {}, not {hostname} resolving back to it.",
+                ip.ip,
+                ip.ptr.join(", ")
+            ),
+            records,
+        ),
+        None => check(
+            "PTR",
+            Status::Ok,
+            format!("The server IPs point back to {hostname} (forward-confirmed)."),
+            records,
+        ),
+    }
+}
+
+/// Blocklist status of the server IPs (from the last blocklist check).
+pub fn evaluate_blocklists(report: Option<&Report>) -> Check {
+    const NAME: &str = "Blocklists";
+    let Some(report) = report.filter(|report| !report.ips.is_empty()) else {
+        return check(NAME, Status::Unknown, "Not checked yet.", Vec::new());
+    };
+    let records: Vec<String> = report
+        .listings()
+        .iter()
+        .map(|(ip, zone)| format!("{ip} listed on {zone}"))
+        .collect();
+    if !records.is_empty() {
+        return check(
+            NAME,
+            Status::Error,
+            format!("Listed: {}.", records.join(", ")),
+            records,
+        );
+    }
+    let lists = || report.ips.iter().flat_map(|ip| ip.lists.iter());
+    let count = |status| lists().filter(|list| list.status == status).count();
+    let (clean, refused) = (count(ListStatus::Clean), count(ListStatus::Refused));
+    if clean == 0 {
+        let detail = if refused > 0 {
+            "No blocklist could be checked through this resolver (query refused)."
+        } else if lists().next().is_none() {
+            "No blocklists configured."
+        } else {
+            "The blocklist lookups failed."
+        };
+        return check(NAME, Status::Unknown, detail, records);
+    }
+    let mut detail = format!("Not listed ({clean} checks).");
+    if refused > 0 {
+        detail.push_str(&format!(" {refused} not possible through this resolver."));
+    }
+    check(NAME, Status::Ok, detail, records)
+}
+
+/// Score weight of each check.
+fn weight(name: &str) -> u32 {
+    match name {
+        "MX" | "SPF" | "DKIM" => 20,
+        "DMARC" | "PTR" => 15,
+        "Blocklists" => 10,
+        _ => 0,
+    }
+}
+
+/// 0-100 and a grade; ok counts fully, warning half, unknown not at all.
+pub fn score(checks: &[Check]) -> Option<(u32, &'static str)> {
+    let (mut earned, mut possible) = (0, 0);
+    for item in checks {
+        let weight = weight(item.name) * 2;
+        match item.status {
+            Status::Ok => earned += weight,
+            Status::Warning => earned += weight / 2,
+            Status::Error => {}
+            Status::Unknown => continue,
+        }
+        possible += weight;
+    }
+    (possible > 0).then(|| {
+        let points = (earned * 100 + possible / 2) / possible;
+        let grade = match points {
+            90.. => "A",
+            75..=89 => "B",
+            60..=74 => "C",
+            40..=59 => "D",
+            _ => "F",
+        };
+        (points, grade)
+    })
+}
+
+/// SPF to publish: the current record when it covers this server, else the
+/// current record with `a:<hostname>` added, else a new one. A `+all`/`?all`
+/// or missing ending becomes `~all`.
+pub fn suggest_spf(hostname: &str, spf: &[String], covered: Option<bool>) -> String {
+    let [record] = spf else {
+        return format!("v=spf1 a:{hostname} ~all");
+    };
+    let mechanism = format!("a:{hostname}");
+    let mut terms: Vec<&str> = record
+        .split_whitespace()
+        .filter(|term| !matches!(term.to_ascii_lowercase().as_str(), "all" | "+all" | "?all"))
+        .collect();
+    let at = terms
+        .iter()
+        .position(|term| term.ends_with("all") || term.starts_with("redirect="))
+        .unwrap_or(terms.len());
+    if covered == Some(false) {
+        terms.insert(at, &mechanism);
+    }
+    if !terms
+        .iter()
+        .any(|term| term.ends_with("all") || term.starts_with("redirect="))
+    {
+        terms.push("~all");
+    }
+    terms.join(" ")
+}
+
+/// DMARC to publish: keep an enforcing record; quarantine once SPF and DKIM
+/// pass, otherwise start with monitoring. No rua: rmail does not collect reports.
+/// One existing p=none record keeps its other tags (rua, pct, ...).
+pub fn suggest_dmarc(dmarc: &Check, spf_ok: bool, dkim_ok: bool) -> String {
+    let policy = if spf_ok && dkim_ok {
+        "quarantine"
+    } else {
+        "none"
+    };
+    match dmarc.records.as_slice() {
+        [record] if dmarc.status == Status::Ok => record.clone(),
+        [record] if dmarc.status == Status::Warning => record
+            .split(';')
+            .map(|tag| match tag.trim().strip_prefix("p=") {
+                Some(_) => format!(" p={policy}"),
+                None => tag.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(";"),
+        _ if policy == "quarantine" => "v=DMARC1; p=quarantine; adkim=r; aspf=r".to_owned(),
+        _ => "v=DMARC1; p=none".to_owned(),
+    }
+}
+
+/// One record of the DNS wizard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Publish {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub name: String,
+    pub value: String,
+    pub live: Vec<String>,
+    /// ok, mismatch, missing, unknown (not looked up) or unchecked.
+    pub status: &'static str,
+    pub optional: bool,
+}
+
+/// Values of one record set: empty when it does not exist, `Err` when the
+/// lookup failed, timed out or there is no resolver.
+type Live = Result<Vec<String>, ()>;
+
+fn publish(
+    kind: &'static str,
+    name: impl Into<String>,
+    value: impl Into<String>,
+    live: &Live,
+    ok: bool,
+) -> Publish {
+    let status = match live {
+        Err(()) => "unknown",
+        Ok(_) if ok => "ok",
+        Ok(values) if values.is_empty() => "missing",
+        Ok(_) => "mismatch",
+    };
+    Publish {
+        kind,
+        name: name.into(),
+        value: value.into(),
+        live: live.clone().unwrap_or_default(),
+        status,
+        optional: false,
+    }
+}
+
+async fn live(resolver: Option<&dyn DnsResolver>, name: &str, record_type: RecordType) -> Live {
+    let resolver = resolver.ok_or(())?;
+    match tokio::time::timeout(LOOKUP_TIMEOUT, resolver.lookup(name, record_type)).await {
+        Ok(Ok(records)) => Ok(records
+            .into_iter()
+            .map(|record| match record {
+                Record::Mx { exchange, .. } => exchange,
+                Record::Txt(text) | Record::Ptr(text) | Record::Cname(text) => text,
+                Record::A(ip) => ip.to_string(),
+                Record::Aaaa(ip) => ip.to_string(),
+            })
+            .take(MAX_VALUES)
+            .collect()),
+        Ok(Err(DnsError::NxDomain | DnsError::NoData)) => Ok(Vec::new()),
+        _ => Err(()),
+    }
+}
+
 pub struct DnsHealthState {
     resolver: Option<Arc<dyn DnsResolver>>,
     hostname: String,
     dkim_dir: Option<PathBuf>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+    dnsbl: Option<Arc<DnsblMonitor>>,
 }
 
 impl DnsHealthState {
@@ -265,14 +569,37 @@ impl DnsHealthState {
             hostname,
             dkim_dir: lookup("DKIM_KEY_DIR").map(PathBuf::from),
             authorizer,
+            dnsbl: None,
         })
     }
 
+    /// Blocklist monitoring of the server IPs, when a resolver is configured.
+    /// Run [`DnsblMonitor::run`] for the periodic check.
+    pub fn with_dnsbl(mut self, pool: Option<sqlx::PgPool>) -> Self {
+        self.dnsbl = self
+            .resolver
+            .clone()
+            .map(|resolver| Arc::new(DnsblMonitor::new(resolver, self.hostname.clone(), pool)));
+        self
+    }
+
+    pub fn dnsbl(&self) -> Option<Arc<DnsblMonitor>> {
+        self.dnsbl.clone()
+    }
+
     pub fn router(self: Arc<Self>) -> Router {
-        Router::new()
+        let dnsbl = self
+            .dnsbl
+            .clone()
+            .map(|monitor| monitor.router(self.authorizer.clone()));
+        let router = Router::new()
             .route("/api/v1/admin/dns-health", get(health))
             .route("/api/v1/admin/dns-lookup", get(lookup))
-            .with_state(self)
+            .with_state(self);
+        match dnsbl {
+            Some(dnsbl) => router.merge(dnsbl),
+            None => router,
+        }
     }
 }
 
@@ -417,20 +744,6 @@ struct HealthQuery {
     domain: String,
 }
 
-async fn txt(resolver: &dyn DnsResolver, name: &str) -> Result<Vec<String>, DnsError> {
-    match resolver.lookup(name, RecordType::Txt).await {
-        Ok(records) => Ok(records
-            .into_iter()
-            .filter_map(|r| match r {
-                Record::Txt(text) => Some(text),
-                _ => None,
-            })
-            .collect()),
-        Err(DnsError::NxDomain | DnsError::NoData) => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
-}
-
 async fn health(
     State(state): State<Arc<DnsHealthState>>,
     headers: HeaderMap,
@@ -443,13 +756,6 @@ async fn health(
         )
             .into_response();
     }
-    let Some(resolver) = state.resolver.as_deref() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "set OUTBOUND_DNS_SERVER to run DNS checks" })),
-        )
-            .into_response();
-    };
     let domain = query
         .domain
         .trim()
@@ -462,45 +768,205 @@ async fn health(
         )
             .into_response();
     }
-    let lookup_error = |name: &'static str| {
-        check(
-            name,
-            Status::Error,
-            "The DNS lookup failed; try again later.",
-            Vec::new(),
-        )
+    if crate::admin_scope::domain_scope(&headers)
+        .is_some_and(|scope| !crate::admin_scope::domain_allowed(&scope, &domain))
+    {
+        return crate::admin_scope::outside();
+    }
+    Json(evaluate_domain(&state, &domain).await).into_response()
+}
+
+/// Checks, score and wizard records of one domain. Without a resolver the
+/// records are still listed, with unknown live values.
+async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> serde_json::Value {
+    let hostname = state.hostname.trim_end_matches('.').to_ascii_lowercase();
+    let resolver = state.resolver.as_deref();
+    let unknown = |name: &'static str| {
+        let detail = if resolver.is_some() {
+            "The DNS lookup failed; try again later."
+        } else {
+            "Set OUTBOUND_DNS_SERVER to check the published records."
+        };
+        check(name, Status::Unknown, detail, Vec::new())
     };
-    let mx = match resolver.mx(&domain).await {
-        Ok(records) => evaluate_mx(
-            &records.into_iter().map(|r| r.exchange).collect::<Vec<_>>(),
-            &state.hostname,
-        ),
-        Err(DnsError::NxDomain | DnsError::NoData) => evaluate_mx(&[], &state.hostname),
-        Err(_) => lookup_error("MX"),
+    let expected = match state.dkim_dir.clone() {
+        Some(dir) => {
+            let domain = domain.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::dkim_admin::DkimStore::new(&dir)
+                    .list()
+                    .ok()?
+                    .into_iter()
+                    .find(|entry| entry.domain == domain)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        None => None,
     };
-    let spf = match txt(resolver, &domain).await {
-        Ok(records) => evaluate_spf(&records),
-        Err(_) => lookup_error("SPF"),
+    let dmarc_name = format!("_dmarc.{domain}");
+    let autoconfig_name = format!("autoconfig.{domain}");
+    let autodiscover_name = format!("autodiscover.{domain}");
+    let dkim_lookup = async {
+        match &expected {
+            Some(entry) => live(resolver, &entry.dns_name, RecordType::Txt).await,
+            None => Ok(Vec::new()),
+        }
     };
-    let expected = state.dkim_dir.as_ref().and_then(|dir| {
-        crate::dkim_admin::DkimStore::new(dir)
-            .list()
-            .ok()?
-            .into_iter()
-            .find(|entry| entry.domain == domain)
+    let (mx_live, root_txt, dmarc_txt, dkim_txt, autoconfig, autodiscover) = tokio::join!(
+        live(resolver, domain, RecordType::Mx),
+        live(resolver, domain, RecordType::Txt),
+        live(resolver, &dmarc_name, RecordType::Txt),
+        dkim_lookup,
+        live(resolver, &autoconfig_name, RecordType::Cname),
+        live(resolver, &autodiscover_name, RecordType::Cname),
+    );
+    let report = state.dnsbl.as_ref().and_then(|monitor| monitor.report());
+    let ips: Vec<IpAddr> = report
+        .iter()
+        .flat_map(|report| report.ips.iter().map(|ip| ip.ip))
+        .collect();
+
+    let mx = match &mx_live {
+        Ok(exchanges) => evaluate_mx(exchanges, &hostname),
+        Err(()) => unknown("MX"),
+    };
+    let spf_live: Live = root_txt.as_ref().map_err(|_| ()).map(|records| {
+        records
+            .iter()
+            .filter(|t| t.trim().to_ascii_lowercase().starts_with("v=spf1"))
+            .cloned()
+            .collect()
     });
-    let dkim = match &expected {
-        Some(entry) => match txt(resolver, &entry.dns_name).await {
-            Ok(records) => evaluate_dkim(Some((&entry.dns_name, &entry.dns_value)), &records),
-            Err(_) => lookup_error("DKIM"),
-        },
-        None => evaluate_dkim(None, &[]),
+    let spf_records = spf_live.clone().unwrap_or_default();
+    let covered = match spf_records.as_slice() {
+        [record] => spf_covers(record, &hostname, &ips, mx.status == Status::Ok),
+        _ => Some(false),
     };
-    let dmarc = match txt(resolver, &format!("_dmarc.{domain}")).await {
-        Ok(records) => evaluate_dmarc(&records),
-        Err(_) => lookup_error("DMARC"),
+    let spf = match &spf_live {
+        Ok(records) => {
+            let mut spf = evaluate_spf(records);
+            if spf.status != Status::Error {
+                match covered {
+                    Some(true) => {}
+                    Some(false) => {
+                        spf.status = Status::Warning;
+                        spf.detail = format!("The SPF record does not include {hostname}.");
+                    }
+                    None => spf.detail.push_str(
+                        " Whether it includes this server was not verified (include/redirect).",
+                    ),
+                }
+            }
+            spf
+        }
+        Err(()) => unknown("SPF"),
     };
-    Json(json!({ "domain": domain, "checks": [mx, spf, dkim, dmarc] })).into_response()
+    let dkim = match (&expected, &dkim_txt) {
+        (Some(entry), Ok(records)) => {
+            evaluate_dkim(Some((&entry.dns_name, &entry.dns_value)), records)
+        }
+        (Some(_), Err(())) => unknown("DKIM"),
+        (None, _) => evaluate_dkim(None, &[]),
+    };
+    let dmarc = match &dmarc_txt {
+        Ok(records) => evaluate_dmarc(records),
+        Err(()) => unknown("DMARC"),
+    };
+    let ptr = evaluate_ptr(report.as_ref(), &hostname);
+    let blocklists = evaluate_blocklists(report.as_ref());
+
+    let mut records = vec![
+        publish(
+            "MX",
+            domain,
+            format!("10 {hostname}."),
+            &mx_live,
+            mx.status == Status::Ok,
+        ),
+        publish(
+            "TXT",
+            domain,
+            suggest_spf(&hostname, &spf_records, covered),
+            &spf_live,
+            spf.status == Status::Ok,
+        ),
+    ];
+    if let Some(entry) = &expected {
+        records.push(publish(
+            "TXT",
+            entry.dns_name.clone(),
+            entry.dns_value.clone(),
+            &dkim_txt,
+            dkim.status == Status::Ok,
+        ));
+    }
+    let dmarc_live: Live = dmarc_txt
+        .as_ref()
+        .map_err(|_| ())
+        .map(|_| dmarc.records.clone());
+    let dmarc_value = suggest_dmarc(&dmarc, spf.status == Status::Ok, dkim.status == Status::Ok);
+    // p=none published as suggested (SPF or DKIM not passing yet) matches too.
+    let dmarc_ok = dmarc.status == Status::Ok || dmarc.records == [dmarc_value.clone()];
+    records.push(publish(
+        "TXT",
+        dmarc_name,
+        dmarc_value,
+        &dmarc_live,
+        dmarc_ok,
+    ));
+    // Account setup (Thunderbird autoconfig, Outlook autodiscover) is served
+    // by rmail's HTTP listener under the mail hostname.
+    for (name, live) in [
+        (autoconfig_name, &autoconfig),
+        (autodiscover_name, &autodiscover),
+    ] {
+        let ok = live.as_ref().is_ok_and(|names| {
+            names
+                .iter()
+                .any(|name| name.trim_end_matches('.').eq_ignore_ascii_case(&hostname))
+        });
+        records.push(Publish {
+            optional: true,
+            ..publish("CNAME", name, format!("{hostname}."), live, ok)
+        });
+    }
+    // The resolver has no SRV support: shown, not checked.
+    records.push(Publish {
+        kind: "SRV",
+        name: format!("_autodiscover._tcp.{domain}"),
+        value: format!("0 0 443 {hostname}."),
+        live: Vec::new(),
+        status: "unchecked",
+        optional: true,
+    });
+    for ip in report.iter().flat_map(|report| report.ips.iter()) {
+        let suffix = if ip.ip.is_ipv4() {
+            "in-addr.arpa"
+        } else {
+            "ip6.arpa"
+        };
+        records.push(publish(
+            "PTR",
+            format!("{}.{suffix}", crate::ops_checks::reverse_name(ip.ip)),
+            format!("{hostname}."),
+            &Ok(ip.ptr.clone()),
+            ip.fcrdns && ip.ptr.contains(&hostname),
+        ));
+    }
+
+    let checks = [mx, spf, dkim, dmarc, ptr, blocklists];
+    let score = score(&checks).map(|(points, grade)| json!({ "points": points, "grade": grade }));
+    json!({
+        "domain": domain,
+        "hostname": hostname,
+        "resolver": resolver.is_some(),
+        "score": score,
+        "checks": checks,
+        "publish": records,
+        "checked_at": report.map(|report| report.checked_at),
+    })
 }
 
 #[cfg(test)]
@@ -625,5 +1091,297 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
         let unconfigured = state(token).oneshot(get(true)).await.unwrap();
         assert_eq!(unconfigured.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    fn ips(list: &[&str]) -> Vec<IpAddr> {
+        list.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn spf_coverage_of_this_server() {
+        let host = "mail.example.com";
+        let ours = ips(&["192.0.2.10", "2001:db8::25"]);
+        let covers = |record: &str, mx_ours| spf_covers(record, host, &ours, mx_ours);
+        assert_eq!(covers("v=spf1 mx -all", true), Some(true));
+        assert_eq!(covers("v=spf1 mx -all", false), Some(false));
+        assert_eq!(covers("v=spf1 a:MAIL.example.com ~all", false), Some(true));
+        assert_eq!(covers("v=spf1 ip4:192.0.2.0/24 -all", false), Some(true));
+        assert_eq!(covers("v=spf1 +ip4:192.0.2.10 -all", false), Some(true));
+        assert_eq!(covers("v=spf1 ip6:2001:db8::/32 -all", false), Some(true));
+        assert_eq!(
+            covers("v=spf1 ip4:198.51.100.0/24 -all", false),
+            Some(false)
+        );
+        // A fail/softfail qualifier never authorizes.
+        assert_eq!(
+            covers("v=spf1 -ip4:192.0.2.10 ~a:mail.example.com -all", false),
+            Some(false)
+        );
+        assert_eq!(covers("v=spf1 include:_spf.example.net -all", false), None);
+        assert_eq!(covers("v=spf1 redirect=_spf.example.net", false), None);
+        assert_eq!(covers("v=spf1 a -all", false), None);
+        // Without known IPs an ip4 range cannot be judged.
+        assert_eq!(
+            spf_covers("v=spf1 ip4:192.0.2.0/24 -all", host, &[], false),
+            None
+        );
+        assert!(cidr_contains("0.0.0.0/0", "203.0.113.1".parse().unwrap()));
+        assert!(!cidr_contains("192.0.2.0/33", "192.0.2.1".parse().unwrap()));
+        assert!(!cidr_contains(
+            "192.0.2.0/24",
+            "2001:db8::1".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn record_suggestions() {
+        let host = "mail.example.com";
+        assert_eq!(
+            suggest_spf(host, &[], Some(false)),
+            "v=spf1 a:mail.example.com ~all"
+        );
+        assert_eq!(
+            suggest_spf(host, &s(&["v=spf1 include:x.net -all"]), Some(false)),
+            "v=spf1 include:x.net a:mail.example.com -all"
+        );
+        assert_eq!(
+            suggest_spf(host, &s(&["v=spf1 mx -all"]), Some(true)),
+            "v=spf1 mx -all"
+        );
+        assert_eq!(
+            suggest_spf(host, &s(&["v=spf1 a", "v=spf1 mx"]), Some(false)),
+            "v=spf1 a:mail.example.com ~all"
+        );
+        let none = evaluate_dmarc(&[]);
+        assert_eq!(
+            suggest_dmarc(&none, true, true),
+            "v=DMARC1; p=quarantine; adkim=r; aspf=r"
+        );
+        assert_eq!(suggest_dmarc(&none, true, false), "v=DMARC1; p=none");
+        let reject = evaluate_dmarc(&s(&["v=DMARC1; p=reject"]));
+        assert_eq!(suggest_dmarc(&reject, false, false), "v=DMARC1; p=reject");
+        // An existing p=none record keeps its other tags.
+        let monitoring = evaluate_dmarc(&s(&["v=DMARC1; p=none; rua=mailto:d@x.net"]));
+        assert_eq!(
+            suggest_dmarc(&monitoring, true, true),
+            "v=DMARC1; p=quarantine; rua=mailto:d@x.net"
+        );
+        assert_eq!(
+            suggest_dmarc(&monitoring, false, true),
+            "v=DMARC1; p=none; rua=mailto:d@x.net"
+        );
+        // A permissive or missing ending is never offered for publishing.
+        assert_eq!(
+            suggest_spf(host, &s(&["v=spf1 mx +all"]), Some(true)),
+            "v=spf1 mx ~all"
+        );
+        assert_eq!(
+            suggest_spf(host, &s(&["v=spf1 ip4:198.51.100.1"]), Some(false)),
+            "v=spf1 ip4:198.51.100.1 a:mail.example.com ~all"
+        );
+        assert_eq!(
+            suggest_spf(host, &s(&["v=spf1 redirect=_spf.x.net"]), None),
+            "v=spf1 redirect=_spf.x.net"
+        );
+    }
+
+    fn report(ptr: &[&str], fcrdns: bool, lists: &[ListStatus]) -> Report {
+        Report {
+            checked_at: 1,
+            hostname: "mail.example.com".into(),
+            ips: vec![crate::dnsbl_monitor::IpReport {
+                ip: "192.0.2.10".parse().unwrap(),
+                source: "hostname".into(),
+                ptr: s(ptr),
+                fcrdns,
+                lists: lists
+                    .iter()
+                    .enumerate()
+                    .map(|(i, status)| crate::dnsbl_monitor::ZoneResult {
+                        zone: format!("z{i}.example.org"),
+                        status: *status,
+                        codes: Vec::new(),
+                    })
+                    .collect(),
+            }],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn ptr_and_blocklist_checks() {
+        let host = "mail.example.com";
+        use ListStatus::*;
+        assert_eq!(evaluate_ptr(None, host).status, Status::Unknown);
+        assert_eq!(
+            evaluate_ptr(Some(&report(&["mail.example.com"], true, &[])), host).status,
+            Status::Ok
+        );
+        assert_eq!(
+            evaluate_ptr(Some(&report(&["vps-1.hoster.net"], true, &[])), host).status,
+            Status::Warning
+        );
+        assert_eq!(
+            evaluate_ptr(Some(&report(&["mail.example.com"], false, &[])), host).status,
+            Status::Warning
+        );
+        assert_eq!(
+            evaluate_ptr(Some(&report(&[], false, &[])), host).status,
+            Status::Error
+        );
+
+        assert_eq!(evaluate_blocklists(None).status, Status::Unknown);
+        let check = |lists: &[ListStatus]| evaluate_blocklists(Some(&report(&[], false, lists)));
+        assert_eq!(check(&[Clean, Clean]).status, Status::Ok);
+        assert_eq!(check(&[Clean, Refused]).status, Status::Ok);
+        assert!(check(&[Clean, Refused]).detail.contains("not possible"));
+        let listed = check(&[Clean, Listed]);
+        assert_eq!(listed.status, Status::Error);
+        assert_eq!(listed.records, vec!["192.0.2.10 listed on z1.example.org"]);
+        // A refused query is never "listed".
+        assert_eq!(check(&[Refused, Refused]).status, Status::Unknown);
+        assert_eq!(check(&[Error]).status, Status::Unknown);
+        assert_eq!(check(&[]).status, Status::Unknown);
+    }
+
+    #[test]
+    fn score_and_grade() {
+        let c = |name: &'static str, status| check(name, status, "", Vec::new());
+        let all = |status| {
+            ["MX", "SPF", "DKIM", "DMARC", "PTR", "Blocklists"]
+                .map(|name| c(name, status))
+                .to_vec()
+        };
+        assert_eq!(score(&all(Status::Ok)), Some((100, "A")));
+        assert_eq!(score(&all(Status::Warning)), Some((50, "D")));
+        assert_eq!(score(&all(Status::Error)), Some((0, "F")));
+        assert_eq!(score(&all(Status::Unknown)), None);
+        // Unknown checks leave the denominator: 4 of 4 known pass.
+        let mut checks = all(Status::Ok);
+        checks[4].status = Status::Unknown;
+        checks[5].status = Status::Unknown;
+        assert_eq!(score(&checks), Some((100, "A")));
+        // DMARC p=none (warning, 15 of 100 weight) costs 7.5 points.
+        let mut checks = all(Status::Ok);
+        checks[3].status = Status::Warning;
+        assert_eq!(score(&checks), Some((93, "A")));
+        checks[0].status = Status::Error;
+        assert_eq!(score(&checks), Some((73, "C")));
+    }
+
+    const TOKEN: &str = "rmail-admin-token-0123456789";
+
+    fn wizard_state(resolver: Option<Arc<dyn DnsResolver>>) -> Router {
+        Arc::new(DnsHealthState {
+            resolver,
+            hostname: "mail.example.com".into(),
+            dkim_dir: None,
+            authorizer: Arc::new(crate::admin_auth::StaticToken::new(TOKEN).unwrap()),
+            dnsbl: None,
+        })
+        .router()
+    }
+
+    async fn get_health(
+        app: Router,
+        query: &str,
+        scope: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let mut builder = axum::http::Request::get(format!("/api/v1/admin/dns-health?{query}"))
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+        if let Some(scope) = scope {
+            builder = builder.header(crate::admin_scope::DOMAIN_MARKER, scope);
+        }
+        let response = app
+            .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn wizard_lists_records_with_live_values_and_a_score() {
+        let mut dns = crate::dns::MemoryResolver::new();
+        dns.insert(
+            "example.com",
+            RecordType::Mx,
+            vec![Record::Mx {
+                preference: 10,
+                exchange: "mail.example.com.".into(),
+            }],
+        )
+        .unwrap();
+        dns.insert(
+            "example.com",
+            RecordType::Txt,
+            vec![Record::Txt("v=spf1 mx -all".into())],
+        )
+        .unwrap();
+        dns.insert(
+            "autoconfig.example.com",
+            RecordType::Cname,
+            vec![Record::Cname("mail.example.com.".into())],
+        )
+        .unwrap();
+        let app = wizard_state(Some(Arc::new(dns)));
+        let (status, body) = get_health(app, "domain=Example.COM", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["domain"], "example.com");
+        let publish = body["publish"].as_array().unwrap();
+        let find = |kind: &str, name: &str| {
+            publish
+                .iter()
+                .find(|r| r["type"] == kind && r["name"] == name)
+                .unwrap_or_else(|| panic!("{kind} {name}: {body}"))
+        };
+        assert_eq!(find("MX", "example.com")["value"], "10 mail.example.com.");
+        assert_eq!(find("MX", "example.com")["status"], "ok");
+        assert_eq!(find("TXT", "example.com")["status"], "ok");
+        assert_eq!(find("TXT", "example.com")["value"], "v=spf1 mx -all");
+        let dmarc = find("TXT", "_dmarc.example.com");
+        assert_eq!(dmarc["status"], "missing");
+        assert_eq!(dmarc["value"], "v=DMARC1; p=none");
+        assert_eq!(find("CNAME", "autoconfig.example.com")["status"], "ok");
+        assert_eq!(
+            find("CNAME", "autodiscover.example.com")["status"],
+            "missing"
+        );
+        assert_eq!(
+            find("SRV", "_autodiscover._tcp.example.com")["status"],
+            "unchecked"
+        );
+        // MX 20 + SPF 20 ok, DKIM (no key) half of 20, DMARC missing half of 15;
+        // PTR and blocklists unknown: (40 + 10 + 7.5) / 75.
+        assert_eq!(body["score"]["points"], 77);
+        assert_eq!(body["score"]["grade"], "B");
+    }
+
+    #[tokio::test]
+    async fn wizard_without_resolver_and_domain_scope() {
+        let (status, body) = get_health(wizard_state(None), "domain=example.com", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["resolver"], false);
+        assert_eq!(body["publish"][0]["status"], "unknown");
+        assert_eq!(body["checks"][0]["status"], "unknown");
+        // DKIM (no key) is the only known check.
+        assert_eq!(body["score"]["points"], 50);
+
+        let (status, _) =
+            get_health(wizard_state(None), "domain=other.org", Some("example.com")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = get_health(
+            wizard_state(None),
+            "domain=example.com",
+            Some("example.com"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = get_health(wizard_state(None), "domain=bad%20name", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

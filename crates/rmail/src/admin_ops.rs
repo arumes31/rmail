@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! GET  /api/v1/admin/overview       one call for the overview tiles
+//! GET  /api/v1/admin/certificate    the configured certificate: expiry, issuer, names
 //! GET  /api/v1/admin/maintenance    {"enabled","message"}
 //! PUT  /api/v1/admin/maintenance    {"enabled":true,"message":"Upgrade until 22:00"}
 //! GET  /api/v1/admin/reload         {"components":[{"id","label"}]}
@@ -207,6 +208,8 @@ pub struct OpsParts {
     pub filter: Option<crate::mx::ContentFilter>,
     pub logins: Option<Arc<LoginAuditor>>,
     pub reloads: Vec<Reload>,
+    /// Last blocklist check of the server IPs, for its tile.
+    pub dnsbl: Option<Arc<crate::dnsbl_monitor::DnsblMonitor>>,
 }
 
 pub struct OpsState {
@@ -230,6 +233,7 @@ impl OpsState {
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/admin/overview", get(overview))
+            .route("/api/v1/admin/certificate", get(certificate))
             .route(
                 "/api/v1/admin/maintenance",
                 get(show_maintenance).put(save_maintenance),
@@ -360,6 +364,13 @@ async fn overview(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Res
         Some(registry) => json!({ "open": registry.len() }),
         None => json!({ "error": "unavailable" }),
     };
+    let dnsbl = match &state.parts.dnsbl {
+        Some(monitor) => monitor
+            .report()
+            .map(|report| report.summary())
+            .unwrap_or_else(|| json!({ "pending": true })),
+        None => json!({ "configured": false }),
+    };
     Json(json!({
         "maintenance": state.parts.maintenance.json(),
         "queue": queue,
@@ -370,8 +381,41 @@ async fn overview(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Res
         "traffic": traffic,
         "sign_ins": sign_ins,
         "connections": connections,
+        "dnsbl": dnsbl,
     }))
     .into_response()
+}
+
+/// The certificate the listeners use, ACME-managed or not.
+async fn certificate(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(file) = state.parts.certificate_file.clone() else {
+        return Json(json!({ "configured": false })).into_response();
+    };
+    let report = tile(blocking(&state.blocking, move || {
+        let mut report = crate::rmail_http::certificate_report(Some(&file));
+        if let Some(fields) = report.as_object_mut() {
+            fields.insert(
+                "issuer".into(),
+                json!(rmail_tls::certificate_issuer(&file).ok()),
+            );
+            fields.insert(
+                "names".into(),
+                json!(rmail_tls::certificate_dns_names(&file).unwrap_or_default()),
+            );
+        }
+        Some(report)
+    }))
+    .await;
+    if report.is_null() || report["error"].is_string() {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the certificate file cannot be read",
+        );
+    }
+    Json(report).into_response()
 }
 
 async fn show_maintenance(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Response {
