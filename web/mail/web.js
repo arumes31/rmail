@@ -1892,6 +1892,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const folders = state.folders.filter((f) => f.name !== state.folder);
     const parts = [];
     const list = node("div", "web-submenu__list");
+    list.setAttribute("role", "none"); // a scroll box only: the choices belong to the menu
     const buttons = folders.map((folder) => {
       const choice = node("button", "mt-flyout__item", folderLabel(folder.name));
       choice.type = "button";
