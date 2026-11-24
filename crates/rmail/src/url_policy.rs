@@ -98,10 +98,10 @@ fn for_each_host(text: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
             from = start + slashes + length;
             let host = authority.rsplit('@').next().unwrap_or("");
             let host = host.split(':').next().unwrap_or("");
-            // ASCII hosts are already lowercase and IDNA would return them
-            // unchanged (or fail and fall back to them); skipping it keeps
-            // link floods cheap.
-            let host = if host.is_ascii() {
+            // Plain ASCII hosts (no punycode labels) are already lowercase and
+            // IDNA returns them unchanged (or fails and falls back to them);
+            // skipping it keeps link floods cheap.
+            let host = if host.is_ascii() && !host.contains("xn--") {
                 std::borrow::Cow::Borrowed(host)
             } else {
                 std::borrow::Cow::Owned(
