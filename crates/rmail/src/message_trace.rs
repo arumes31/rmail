@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! GET /api/v1/admin/trace?sender=&recipient=&message_id=&days=7&limit=200
-//! GET /api/v1/admin/trace/top?hours=24       top senders, recipients, client IPs
+//! GET /api/v1/admin/trace/top?hours=24       top senders, recipients, client IPs, domains
+//! GET /api/v1/admin/trace/traffic            in/out per hour (24 h) and day (30 d), reject rates
 //! GET /api/v1/admin/trace/live               live events (text/event-stream)
 //! ```
 
@@ -309,6 +310,7 @@ impl TraceAdminState {
         Router::new()
             .route("/api/v1/admin/trace", get(search))
             .route("/api/v1/admin/trace/top", get(top))
+            .route("/api/v1/admin/trace/traffic", get(traffic))
             .route("/api/v1/admin/trace/live", get(live))
             .with_state(self)
     }
@@ -493,8 +495,9 @@ struct TopQuery {
     hours: Option<i32>,
 }
 
-/// Dashboard aggregates over the last `$1` hours, ten rows each.
-const TOP_QUERIES: [&str; 3] = [
+/// Dashboard aggregates over the last `$1` hours, ten rows each: senders,
+/// recipients, client addresses, sender domains, recipient domains.
+const TOP_QUERIES: [&str; 5] = [
     "SELECT lower(sender), count(*) FROM rmail.message_trace
      WHERE at >= clock_timestamp() - make_interval(hours => $1)
        AND event IN ('received', 'sent') AND sender <> '<>'
@@ -507,7 +510,93 @@ const TOP_QUERIES: [&str; 3] = [
      WHERE at >= clock_timestamp() - make_interval(hours => $1)
        AND client_ip IS NOT NULL
      GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
+    "SELECT lower(substring(sender from '@([^@]+)$')), count(*) FROM rmail.message_trace
+     WHERE at >= clock_timestamp() - make_interval(hours => $1)
+       AND event IN ('received', 'sent') AND sender ~ '@[^@]+$'
+     GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
+    "SELECT lower(substring(r from '@([^@]+)$')), count(*) FROM rmail.message_trace, unnest(recipients) AS r
+     WHERE at >= clock_timestamp() - make_interval(hours => $1)
+       AND event IN ('received', 'sent') AND r ~ '@[^@]+$'
+     GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
 ];
+
+/// Inbound messages accepted (not rejected) and outbound messages sent per
+/// UTC hour, the last 24 hours with empty hours as 0. The buckets are UTC
+/// `timestamp` values, so the session time zone (half-hour offsets, DST)
+/// cannot shift them.
+const TRAFFIC_HOURLY: &str = "SELECT to_char(g.h, 'YYYY-MM-DD\"T\"HH24\":00Z\"'),
+        count(t.id) FILTER (WHERE t.direction = 'inbound' AND t.event <> 'rejected'),
+        count(t.id) FILTER (WHERE t.direction = 'outbound' AND t.event = 'sent')
+     FROM generate_series(date_trunc('hour', to_timestamp($1) AT TIME ZONE 'UTC') - interval '23 hours',
+                          date_trunc('hour', to_timestamp($1) AT TIME ZONE 'UTC'), interval '1 hour') AS g(h)
+     LEFT JOIN rmail.message_trace t
+       ON t.at >= g.h AT TIME ZONE 'UTC' AND t.at < (g.h + interval '1 hour') AT TIME ZONE 'UTC'
+     GROUP BY g.h ORDER BY g.h";
+
+/// Per UTC day over the retention: accepted in, sent out, and of all inbound
+/// attempts the rejected (any reason, MAIL time included), virus (ClamAV's
+/// "virus found" reply) and quarantined ones.
+const TRAFFIC_DAILY: &str = "SELECT to_char(g.d, 'YYYY-MM-DD'),
+        count(t.id) FILTER (WHERE t.direction = 'inbound' AND t.event <> 'rejected'),
+        count(t.id) FILTER (WHERE t.direction = 'outbound' AND t.event = 'sent'),
+        count(t.id) FILTER (WHERE t.direction = 'inbound'),
+        count(t.id) FILTER (WHERE t.direction = 'inbound' AND t.event = 'rejected'),
+        count(t.id) FILTER (WHERE t.direction = 'inbound' AND t.event = 'rejected'
+                            AND t.detail LIKE '%virus found%'),
+        count(t.id) FILTER (WHERE t.direction = 'inbound' AND t.event = 'quarantined')
+     FROM generate_series(date_trunc('day', to_timestamp($1) AT TIME ZONE 'UTC') - interval '29 days',
+                          date_trunc('day', to_timestamp($1) AT TIME ZONE 'UTC'), interval '1 day') AS g(d)
+     LEFT JOIN rmail.message_trace t
+       ON t.at >= g.d AT TIME ZONE 'UTC' AND t.at < (g.d + interval '1 day') AT TIME ZONE 'UTC'
+     GROUP BY g.d ORDER BY g.d";
+
+type DailyRow = (String, i64, i64, i64, i64, i64, i64);
+
+/// Messages in and out per hour (24 h) and per day (30 days), with the daily
+/// rejected / virus / quarantined counts. Junk is not in the trace.
+async fn traffic(State(state): State<Arc<TraceAdminState>>, headers: HeaderMap) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return unauthorized();
+    }
+    // One reference time for both series and one snapshot for both counts.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let counts = async {
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let hourly = sqlx::query_as::<_, (String, i64, i64)>(TRAFFIC_HOURLY)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+        let daily = sqlx::query_as::<_, DailyRow>(TRAFFIC_DAILY)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+        Ok::<_, sqlx::Error>((hourly, daily))
+    };
+    let Ok((hourly, daily)) = counts.await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "message trace unavailable" })),
+        )
+            .into_response();
+    };
+    Json(json!({
+        "hourly": hourly.into_iter().map(|(at, inbound, outbound)| {
+            json!({ "at": at, "in": inbound, "out": outbound })
+        }).collect::<Vec<_>>(),
+        "daily": daily.into_iter().map(|(day, inbound, outbound, attempts, rejected, virus, quarantined)| {
+            json!({
+                "day": day, "in": inbound, "out": outbound, "inbound": attempts,
+                "rejected": rejected, "virus": virus, "quarantined": quarantined,
+            })
+        }).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
 
 /// Window in hours: `hours` wins over `days`; bounded by the retention.
 fn top_hours(days: Option<i32>, hours: Option<i32>) -> i32 {
@@ -551,6 +640,8 @@ async fn top(
         "senders": lists[0],
         "recipients": lists[1],
         "clients": lists[2],
+        "sender_domains": lists[3],
+        "recipient_domains": lists[4],
     }))
     .into_response()
 }
@@ -659,6 +750,50 @@ mod tests {
         assert_eq!(top_hours(None, Some(24)), 24);
         assert_eq!(top_hours(Some(1), Some(0)), 1);
         assert_eq!(top_hours(Some(i32::MAX), None), RETENTION_DAYS * 24);
+        // Domain lists only count rows with a domain (no NULL group).
+        assert!(TOP_QUERIES[3].contains("sender ~ '@[^@]+$'"));
+        assert!(TOP_QUERIES[4].contains("r ~ '@[^@]+$'"));
+    }
+
+    #[test]
+    fn traffic_queries_fill_every_bucket_and_match_the_virus_reply() {
+        assert!(TRAFFIC_HOURLY.contains("interval '23 hours'"));
+        for sql in [TRAFFIC_HOURLY, TRAFFIC_DAILY] {
+            // Both bounds of each series come from the one bound reference time.
+            assert_eq!(sql.matches("to_timestamp($1)").count(), 2, "{sql}");
+            assert!(!sql.contains("clock_timestamp"), "{sql}");
+        }
+        assert!(TRAFFIC_DAILY.contains(&format!("interval '{} days'", RETENTION_DAYS - 1)));
+        for sql in [TRAFFIC_HOURLY, TRAFFIC_DAILY] {
+            assert!(
+                sql.contains("generate_series") && sql.contains("LEFT JOIN"),
+                "{sql}"
+            );
+        }
+        // The pattern must match the reply ClamAV rejections are traced with.
+        assert!("554 5.7.1 Message rejected: virus found".contains("virus found"));
+        assert!(TRAFFIC_DAILY.contains("LIKE '%virus found%'"));
+    }
+
+    #[tokio::test]
+    async fn traffic_and_top_need_authorization() {
+        use tower::ServiceExt;
+        let state = Arc::new(TraceAdminState::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://rmail_app:unused@127.0.0.1:1/rmail")
+                .unwrap(),
+            Arc::new(Toggle(Arc::new(std::sync::atomic::AtomicBool::new(false)))),
+        ));
+        for uri in [
+            "/api/v1/admin/trace/traffic",
+            "/api/v1/admin/trace/top?hours=24",
+        ] {
+            let request = axum::http::Request::get(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = state.clone().router().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
     }
 
     struct Toggle(Arc<std::sync::atomic::AtomicBool>);
