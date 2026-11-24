@@ -2162,11 +2162,19 @@
     field(form, "Account type", kind);
     const result = node("div");
     const request = () => create({ exchange: kind.value === "exchange" });
+    // Only the latest request for the current account type is shown.
+    let generation = 0;
+    kind.addEventListener("change", () => {
+      generation += 1;
+      result.replaceChildren();
+    });
     const actions = node("div", "adm-form__actions");
     actions.append(
       button("Show QR code", "mt-btn mt-btn--primary", async () => {
+        const seq = ++generation;
         try {
           const data = await request();
+          if (seq !== generation) return;
           result.replaceChildren();
           const apple = section("iPhone and iPad");
           apple.append(

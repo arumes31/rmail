@@ -342,11 +342,19 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     kind.setAttribute("aria-label", t("Account type"));
     const result = node("div", "");
     const request = () => api("/device-setup", { method: "POST", body: { exchange: kind.value === "exchange" } });
+    // Only the latest request for the current account type is shown.
+    let generation = 0;
+    kind.addEventListener("change", () => {
+      generation += 1;
+      result.textContent = "";
+    });
     const show = node("button", "mt-btn", t("Show QR code"));
     show.type = "button";
     show.addEventListener("click", async () => {
+      const seq = ++generation;
       try {
         const data = await request();
+        if (seq !== generation) return;
         result.textContent = "";
         result.append(
           node("h4", "", t("iPhone and iPad")),

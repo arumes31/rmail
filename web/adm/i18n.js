@@ -483,7 +483,6 @@
     "MTA-STS and TLS-RPT are not suggested: rmail does not serve an MTA-STS policy or collect TLS reports. DMARC has no rua= because rmail does not collect DMARC reports.":
       "MTA-STS und TLS-RPT werden nicht vorgeschlagen: rmail stellt keine MTA-STS-Richtlinie bereit und sammelt keine TLS-Berichte. DMARC hat kein rua=, weil rmail keine DMARC-Berichte sammelt.",
     "Add an accepted domain first.": "Zuerst eine akzeptierte Domäne hinzufügen.",
-    Domain: "Domäne",
     "The records this domain needs, compared with what DNS returns now.":
       "Die Einträge, die diese Domäne braucht, verglichen mit dem, was DNS jetzt liefert.",
     "Looking up...": "Wird abgefragt...",
@@ -549,10 +548,7 @@
     "Inbound (MX)": "Eingehend (MX)",
     "Outbound (submission)": "Ausgehend (Submission)",
     "Direction": "Richtung",
-    "Sender": "Absender",
-    "Recipients": "Empfänger",
     "Comma-separated addresses.": "Adressen, durch Kommas getrennt.",
-    "Subject": "Betreff",
     "Message (optional)": "Nachricht (optional)",
     "Paste a full message with headers to test header and attachment conditions. When given, it is used instead of the subject field.": "Fügen Sie eine vollständige Nachricht mit Kopfzeilen ein, um Kopfzeilen- und Anhangsbedingungen zu testen. Wenn angegeben, wird sie statt des Betreff-Felds verwendet.",
     "Test": "Testen",
@@ -583,7 +579,6 @@
     "The last {limit} verdicts of the classifier in observe mode (ANTISPAM_MODE=observe), kept in memory since the last restart. Only sender, recipient, subject, label and scores are kept, never the message body.": "Die letzten {limit} Urteile des Klassifikators im Beobachtungsmodus (ANTISPAM_MODE=observe), seit dem letzten Neustart im Speicher. Gespeichert werden nur Absender, Empfänger, Betreff, Label und Werte, nie der Nachrichtentext.",
     "All labels": "Alle Labels",
     "Label": "Label",
-    "Recipient": "Empfänger",
     "Scores": "Werte",
     "Time taken": "Dauer",
     "threshold simulation": "Schwellenwert-Simulation",

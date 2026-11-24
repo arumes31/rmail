@@ -225,7 +225,13 @@ impl DeviceSetup {
         let host = &self.settings.hostname;
         let (web, web_port, https) = self.web_host();
         let name = name.map(clean_name).filter(|name| !name.is_empty());
-        let base = format!("rmail.{}.{}", identifier(host), identifier(address));
+        // The digest keeps a+b@ and a-b@ apart after identifier() folds them.
+        let digest = &token_key(address)[..12];
+        let base = format!(
+            "rmail.{}.{}-{digest}",
+            identifier(host),
+            identifier(address)
+        );
         let payload = |kind: &str, title: String, mut entries: Vec<(&'static str, Plist)>| {
             let id = format!("{base}.{kind}");
             entries.extend([
@@ -297,7 +303,8 @@ impl DeviceSetup {
             }
             payloads.push(payload("mail.managed", format!("Mail ({address})"), mail));
             if self.settings.dav_enabled {
-                for (kind, title, [description, hostname, port, ssl, username]) in [
+                let principal = format!("{}/dav/principals/{address}/", self.origin);
+                for (kind, title, [description, hostname, port, ssl, username, url]) in [
                     (
                         "caldav.account",
                         "Calendar",
@@ -307,6 +314,7 @@ impl DeviceSetup {
                             "CalDAVPort",
                             "CalDAVUseSSL",
                             "CalDAVUsername",
+                            "CalDAVPrincipalURL",
                         ],
                     ),
                     (
@@ -318,6 +326,7 @@ impl DeviceSetup {
                             "CardDAVPort",
                             "CardDAVUseSSL",
                             "CardDAVUsername",
+                            "CardDAVPrincipalURL",
                         ],
                     ),
                 ] {
@@ -331,12 +340,15 @@ impl DeviceSetup {
                             (port, Plist::I(web_port)),
                             (ssl, Plist::B(https)),
                             (username, Plist::S(address.to_owned())),
+                            (url, Plist::S(principal.clone())),
                         ],
                     ));
                 }
             }
         }
-        let top = format!("{base}.{}", if exchange { "eas" } else { "imap" });
+        // One top-level identifier for both account types: installing the
+        // other type replaces the old profile instead of adding a second one.
+        let top = format!("{base}.profile");
         let mut out = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -621,6 +633,24 @@ mod tests {
             assert!(profile.contains(needle), "{needle}");
         }
         assert!(!profile.contains("com.apple.eas.account"));
+        assert!(profile.contains(
+            "<key>CalDAVPrincipalURL</key><string>https://mail.example.test/dav/principals/ann@example.test/</string>"
+        ));
+        // Same top-level identifier for both types; different for a+b@ and a-b@.
+        let top = |profile: &str| {
+            let at = profile
+                .rfind("<key>PayloadIdentifier</key><string>")
+                .unwrap();
+            profile[at..].split("</string>").next().unwrap().to_owned()
+        };
+        assert_eq!(
+            top(&profile),
+            top(&setup.profile("ann@example.test", None, true).unwrap())
+        );
+        assert_ne!(
+            top(&setup.profile("a+b@example.test", None, false).unwrap()),
+            top(&setup.profile("a-b@example.test", None, false).unwrap())
+        );
         // Stable identifiers: a reinstall replaces the old profile.
         assert_eq!(
             profile,
