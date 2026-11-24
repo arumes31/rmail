@@ -434,6 +434,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     el("web-me-name").textContent = t("Not signed in");
     el("web-nav").textContent = "";
     el("web-messages").textContent = "";
+    otherLoad++; // drops "Other results" still loading
+    el("web-other").hidden = true;
+    el("web-other").textContent = "";
     clearReading();
     showSignIn();
   }
@@ -484,7 +487,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const nav = el("web-nav");
     nav.textContent = "";
     const collapsed = collapsedFolders();
-    const under = (parent, name) => name.toLowerCase().startsWith(`${parent.toLowerCase()}.`);
+    // Folder names are case-sensitive; only INBOX is matched in any case.
+    const under = (parent, name) =>
+      parent.toUpperCase() === "INBOX" ? name.toUpperCase().startsWith("INBOX.") : name.startsWith(`${parent}.`);
     const toggleFolder = (name) => {
       if (collapsed.has(name)) collapsed.delete(name);
       else collapsed.add(name);
@@ -662,6 +667,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   // A new label gets the next palette colour and goes on the selected mail.
   function newLabel() {
+    const target = { folder: state.folder, uids: selection() };
     askText(t("New label"), "", t("Add"), async (typed) => {
       if (!validLabel(typed)) {
         toast(t("A label is one word (no spaces) of up to 64 characters and does not start with $."), "error");
@@ -672,7 +678,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         const colors = { ...state.labelColors, [name]: STYLE_COLORS[Object.keys(state.labelColors).length % STYLE_COLORS.length][0] };
         if (await saveStyles({ label_colors: colors })) state.labelColors = colors;
       }
-      if (selection().length) await setFlag(name, true);
+      if (target.uids.length) await setFlag(name, true, target);
       return true;
     });
   }
@@ -1296,7 +1302,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const subjectRow = node("div", "web-reading__subjectrow");
     const title = node("h2", "web-reading__subject", data.subject || "(no subject)");
     const labels = node("span", "web-reading__labels");
-    labels.append(...labelChips(data.keywords));
+    labels.dataset.uid = String(uid);
+    labels.dataset.folder = data.folder || state.folder;
+    labels.keywords = data.keywords || [];
+    labels.append(...labelChips(labels.keywords));
     title.appendChild(labels);
     subjectRow.appendChild(title);
     const actions = node("div", "web-reading__subjectactions");
@@ -1881,17 +1890,22 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     act("/mail/move", { folder, uids, to: findFolder(target).name }, done);
   }
 
-  async function setFlag(flag, on) {
+  // `target`: the folder and messages, taken when the command is given, so a
+  // selection that changes while the request runs is not touched.
+  async function setFlag(flag, on, target = { folder: state.folder, uids: selection() }) {
+    const { folder, uids } = target;
     try {
       await api("/mail/flags", {
         method: "POST",
-        body: { folder: state.folder, uids: selection(), add: on ? [flag] : [], remove: on ? [] : [flag] },
+        body: { folder, uids, add: on ? [flag] : [], remove: on ? [] : [flag] },
       });
       const keyword = !flag.startsWith("\\");
+      const changed = new Set(uids);
+      const ours = (m) => changed.has(m.uid) && (m.folder || state.folder) === folder;
       if (state.search) {
         // Keep the results on screen: update the rows in place.
         const key = flag === "\\Seen" ? "seen" : "flagged";
-        for (const m of selectedMessages()) {
+        for (const m of state.messages.filter(ours)) {
           if (!keyword) m[key] = on;
           else m.keywords = (m.keywords || []).filter((k) => k.toLowerCase() !== flag.toLowerCase()).concat(on ? [flag] : []);
         }
@@ -1899,13 +1913,17 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         await loadFolders();
       } else {
         // Pinning reorders the folder: reload from its first page.
-        if (keyword) state.offset = 0;
+        if (keyword && state.folder === folder) state.offset = 0;
         await Promise.all([loadMessages(), loadFolders()]);
       }
-      // The open message's labels.
-      const open = current && state.messages.find((m) => m.uid === current.uid);
-      const labels = document.querySelector(".web-reading__labels");
-      if (keyword && open && labels) labels.replaceChildren(...labelChips(open.keywords));
+      // Each changed message open in the reading pane (a conversation shows several)
+      // updates its own labels: it may not be on the page just reloaded.
+      if (!keyword) return;
+      for (const labels of document.querySelectorAll(".web-reading__labels")) {
+        if (labels.dataset.folder !== folder || !changed.has(Number(labels.dataset.uid))) continue;
+        labels.keywords = labels.keywords.filter((k) => k.toLowerCase() !== flag.toLowerCase()).concat(on ? [flag] : []);
+        labels.replaceChildren(...labelChips(labels.keywords));
+      }
     } catch (error) {
       toast(error.message, "error");
     }
@@ -2260,13 +2278,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     box.hidden = true;
     box.textContent = "";
     if (!terms.length) return;
-    const day = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+    const session = state.token;
+    const day =(offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
     const [contacts, events, tasks] = await Promise.all([
       contactsCache.length ? contactsCache : loadContacts().catch(() => []),
       api(`/calendar/events?from=${day(-90)}&to=${day(365)}`).then((data) => data.events || []).catch(() => []),
       api("/tasks").then((data) => data.tasks || []).catch(() => []),
     ]);
-    if (load !== otherLoad || !state.search) return;
+    // A newer search, the search ended, or another session (sign-out) since.
+    if (load !== otherLoad || !state.search || state.token !== session) return;
     const matches = (...texts) => {
       const text = texts.filter(Boolean).join(" ").toLowerCase();
       return terms.every((term) => text.includes(term));
@@ -2280,11 +2300,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       // A repeating event is listed once, at its first occurrence in the range.
       [t("Events"), "Calendar", events.filter((e) => matches(e.summary, e.location)).sort((a, b) => when(a) - when(b)).filter((e) => !seen.has(e.uid) && seen.add(e.uid)),
         (e) => [e.summary || t("(no title)"), [when(e).toLocaleDateString(), e.location].filter(Boolean).join(" · ")],
-        async (e) => {
-          await openCalendar();
+        (e) => {
+          // That day in day view, with nothing filtering it out (the saved view is kept).
+          if (!calState.date) calState.sideClosed = calOpt("side", "open") === "closed";
           calState.date = calDay(when(e));
           calState.mini = calState.date;
-          calLoad();
+          calState.view = "day";
+          calState.scroll = undefined;
+          calState.search = "";
+          calState.hidden.delete(e.owner);
+          openCalendar();
         }],
       [t("Tasks"), "CheckList", tasks.filter((task) => matches(task.summary)),
         (task) => [task.summary, task.due || ""],
@@ -6715,6 +6740,40 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       }
     })
     .catch(() => {});
+
+  // Maintenance banner (set in the admin center; SMTP clients get 421 meanwhile),
+  // re-checked every minute and when the tab becomes visible again.
+  // Only the newest check applies; an older answer that arrives late is dropped.
+  let maintenanceCheck = 0;
+  function checkMaintenance() {
+    const check = ++maintenanceCheck;
+    fetch("/api/v1/maintenance", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((maintenance) => {
+        if (!maintenance || check !== maintenanceCheck) return;
+        let banner = el("web-maintenance");
+        if (!maintenance.enabled) {
+          banner?.remove();
+          return;
+        }
+        if (!banner) {
+          banner = document.createElement("div");
+          banner.id = "web-maintenance";
+          banner.className = "web-maintenance";
+          banner.setAttribute("role", "status");
+          document.querySelector(".web-topbar").after(banner);
+        }
+        banner.textContent = maintenance.message || t("The mail server is in maintenance. Sending from mail programs may be delayed.");
+      })
+      .catch(() => {});
+  }
+  checkMaintenance();
+  window.setInterval(() => {
+    if (!document.hidden) checkMaintenance();
+  }, 60000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) checkMaintenance();
+  });
 
   const saved = storage("get");
   if (saved) {

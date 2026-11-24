@@ -140,7 +140,7 @@ async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
     // Ports are reserved by binding and releasing them, so a parallel test can
     // take one in between; a failed TLS handshake retries with fresh ports.
     let mut passed = false;
-    for (enabled, attempt) in [(false, 0), (false, 1), (false, 2), (true, 0)] {
+    'attempts: for (enabled, attempt) in [(false, 0), (false, 1), (false, 2), (true, 0)] {
         if !enabled && passed {
             continue;
         }
@@ -190,31 +190,45 @@ async fn executable_passes_explicit_input_profile_to_the_real_smtps_listener() {
             assert!(!status.success());
             continue;
         }
-        let socket = loop {
-            assert!(
-                process.0.try_wait().unwrap().is_none(),
-                "serve exited before SMTPS startup"
-            );
-            if let Ok(socket) = TcpStream::connect(addresses[2]).await {
-                break socket;
+        // Until the stored maintenance state is read (here: an unreachable
+        // database, about 30 s of retries), SMTP answers 421 4.3.2.
+        let maintenance_deadline = Instant::now() + Duration::from_secs(60);
+        let mut tls = loop {
+            let socket = loop {
+                assert!(
+                    process.0.try_wait().unwrap().is_none(),
+                    "serve exited before SMTPS startup"
+                );
+                if let Ok(socket) = TcpStream::connect(addresses[2]).await {
+                    break socket;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "serve did not open SMTPS listener"
+                );
+                sleep(Duration::from_millis(20)).await;
+            };
+            let mut tls = match timeout(
+                Duration::from_secs(3),
+                client.connect(ServerName::try_from("localhost").unwrap(), socket),
+            )
+            .await
+            {
+                Ok(Ok(tls)) => tls,
+                _ if attempt < 2 => continue 'attempts,
+                other => panic!("SMTPS handshake failed: {other:?}"),
+            };
+            let code = smtp_code(&mut tls).await;
+            if code == 220 {
+                break tls;
             }
+            assert_eq!(code, 421);
             assert!(
-                Instant::now() < deadline,
-                "serve did not open SMTPS listener"
+                Instant::now() < maintenance_deadline,
+                "SMTPS kept deferring after the startup retries"
             );
-            sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(500)).await;
         };
-        let mut tls = match timeout(
-            Duration::from_secs(3),
-            client.connect(ServerName::try_from("localhost").unwrap(), socket),
-        )
-        .await
-        {
-            Ok(Ok(tls)) => tls,
-            _ if attempt < 2 => continue,
-            other => panic!("SMTPS handshake failed: {other:?}"),
-        };
-        assert_eq!(smtp_code(&mut tls).await, 220);
         // SMTPS runs the shared submission session; the legacy Haraka input
         // profile no longer changes the wire behaviour.
         let commands: Vec<(&[u8], u16)> = vec![

@@ -89,6 +89,9 @@ impl LoginCounters {
 pub struct LoginAuditor {
     records: Mutex<VecDeque<String>>,
     counters: Mutex<LoginCounters>,
+    /// (hour, successes, failures) per hour of the last day, apart from the
+    /// bounded record ring so busy servers are not undercounted.
+    hourly: Mutex<[(u64, u64, u64); 24]>,
     capacity: usize,
     /// Address -> (failures, first failure of the window).
     failures: Mutex<std::collections::HashMap<IpAddr, (u32, u64)>>,
@@ -108,6 +111,7 @@ impl LoginAuditor {
         Self {
             records: Mutex::new(VecDeque::with_capacity(capacity.min(MAX_RECORDS))),
             counters: Mutex::new(LoginCounters::default()),
+            hourly: Mutex::new([(0, 0, 0); 24]),
             capacity,
             failures: Mutex::default(),
             blocked: Mutex::default(),
@@ -220,6 +224,20 @@ impl LoginAuditor {
         if let Ok(mut counters) = self.counters.lock() {
             counters.increment(service, outcome);
         }
+        if outcome != LoginOutcome::Unavailable
+            && let Ok(mut hourly) = self.hourly.lock()
+        {
+            let hour = now_unix / 3600;
+            let slot = &mut hourly[(hour % 24) as usize];
+            if slot.0 != hour {
+                *slot = (hour, 0, 0);
+            }
+            if outcome == LoginOutcome::Success {
+                slot.1 = slot.1.saturating_add(1);
+            } else {
+                slot.2 = slot.2.saturating_add(1);
+            }
+        }
         self.track(outcome, peer, now_unix);
         if let Ok(mut records) = self.records.lock() {
             if records.len() == self.capacity {
@@ -238,6 +256,21 @@ impl LoginAuditor {
         self.records
             .lock()
             .map(|records| records.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Successful and failed sign-ins in the 24 hourly buckets ending with
+    /// the hour of `now_unix`.
+    pub fn outcomes_last_day(&self, now_unix: u64) -> (u64, u64) {
+        let hour = now_unix / 3600;
+        self.hourly
+            .lock()
+            .map(|hourly| {
+                hourly
+                    .iter()
+                    .filter(|slot| slot.0 + 24 > hour && slot.0 <= hour)
+                    .fold((0, 0), |sum, slot| (sum.0 + slot.1, sum.1 + slot.2))
+            })
             .unwrap_or_default()
     }
 
@@ -275,6 +308,27 @@ mod tests {
 
     fn peer() -> IpAddr {
         "203.0.113.7".parse().unwrap()
+    }
+
+    #[test]
+    fn last_day_counts_outlive_the_record_ring() {
+        // A ring of one record: the hourly counters still see everything.
+        let auditor = LoginAuditor::new(1);
+        let day = 86_400 * 100;
+        for (outcome, at) in [
+            (LoginOutcome::Success, day - 3600),
+            (LoginOutcome::Success, day + 10),
+            (LoginOutcome::Success, day + 20),
+            (LoginOutcome::Failure, day + 30),
+            (LoginOutcome::Unavailable, day + 40),
+        ] {
+            auditor.record(LoginService::Imap, outcome, "a", peer(), true, at);
+        }
+        assert_eq!(auditor.len(), 1);
+        assert_eq!(auditor.outcomes_last_day(day + 50), (3, 1));
+        // A day later the old hours have dropped out, even unrewritten.
+        assert_eq!(auditor.outcomes_last_day(day + 23 * 3600), (2, 1));
+        assert_eq!(auditor.outcomes_last_day(day + 24 * 3600), (0, 0));
     }
 
     #[test]

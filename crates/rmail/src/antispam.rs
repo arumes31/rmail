@@ -52,6 +52,7 @@ use tokio::time::Instant;
 /// ANTISPAM_CA_FILE / ANTISPAM_CLIENT_CERT_FILE / ANTISPAM_CLIENT_KEY_FILE   https
 /// ANTISPAM_GRAY_BAND=0.35-0.65                            scores the LLM reviews
 /// ANTISPAM_SUSPECT_THRESHOLD / _SPAM_ / _PHISHING_THRESHOLD   0..1, ascending
+/// ANTISPAM_MODE=enforce|observe                           observe: stamp only
 /// ```
 pub fn config_from_lookup(
     lookup: impl Fn(&str) -> Option<String>,
@@ -111,14 +112,20 @@ pub fn config_from_lookup(
         Some(url) => Some(endpoint(&url)?),
         None => None,
     };
-    AntispamConfig::new(
+    let observe = match lookup("ANTISPAM_MODE").as_deref().map(str::trim) {
+        None | Some("") | Some("enforce") => false,
+        Some("observe") => true,
+        Some(_) => return Err("ANTISPAM_MODE must be enforce or observe"),
+    };
+    let mut config = AntispamConfig::new(
         Some(classifier),
         llm,
         thresholds(&lookup)?,
         Limits::default(),
     )
-    .map(Some)
-    .map_err(|_| "invalid antispam configuration")
+    .map_err(|_| "invalid antispam configuration")?;
+    config.observe = observe;
+    Ok(Some(config))
 }
 
 /// [`gray_band`] plus the `ANTISPAM_*_THRESHOLD` overrides, validated.
@@ -567,6 +574,8 @@ pub struct AntispamConfig {
     /// would scale memory with caller concurrency.
     pub(crate) build_permits: Arc<Semaphore>,
     pub(crate) llm_permits: Arc<Semaphore>,
+    /// `ANTISPAM_MODE=observe`: verdicts only stamp information headers.
+    pub(crate) observe: bool,
 }
 
 impl AntispamConfig {
@@ -589,6 +598,7 @@ impl AntispamConfig {
             permits: Arc::new(Semaphore::new(limits.permits)),
             build_permits: Arc::new(Semaphore::new(limits.permits)),
             llm_permits: Arc::new(Semaphore::new(limits.llm_permits)),
+            observe: false,
         })
     }
 
@@ -613,6 +623,11 @@ impl AntispamConfig {
     pub fn limits(&self) -> Limits {
         self.limits
     }
+
+    /// `ANTISPAM_MODE=observe`: stamp verdicts, never junk, quarantine or hold.
+    pub fn observe(&self) -> bool {
+        self.observe
+    }
 }
 
 impl fmt::Debug for AntispamConfig {
@@ -622,6 +637,7 @@ impl fmt::Debug for AntispamConfig {
             .field("llm", &self.llm)
             .field("thresholds", &self.thresholds)
             .field("limits", &self.limits)
+            .field("observe", &self.observe)
             .field("available_permits", &self.permits.available_permits())
             .field(
                 "available_build_permits",
@@ -1091,6 +1107,22 @@ mod tests {
         ] {
             assert!(thresholds(&env(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn mode_comes_from_the_environment() {
+        let config = |mode: Option<&'static str>| {
+            config_from_lookup(move |key| match key {
+                "ANTISPAM_CLASSIFIER_URL" => Some("http://laya:8080/v1/systemone".to_owned()),
+                "ANTISPAM_MODE" => mode.map(str::to_owned),
+                _ => None,
+            })
+        };
+        let observe = |mode| config(mode).unwrap().unwrap().observe();
+        assert!(!observe(None));
+        assert!(!observe(Some("enforce")));
+        assert!(observe(Some(" observe ")));
+        assert!(config(Some("off")).is_err());
     }
 
     #[test]

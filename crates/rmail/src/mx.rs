@@ -499,6 +499,7 @@ impl ContentFilter {
             parts.auth_results_trusted = !parts.auth_results.is_empty();
             // No verdict: the sink holds the message and the scan is retried.
             match crate::antispam::evaluate_parts(config, parts).await {
+                Ok(outcome) if config.observe() => observe_classifier(&mut verdict, &outcome),
                 Ok(outcome) => match outcome.verdict {
                     // A retry can never scan this message: Junk it now
                     // instead of holding it for 24 hours.
@@ -516,6 +517,7 @@ impl ContentFilter {
                     }
                     other => merge_classifier(&mut verdict, other),
                 },
+                Err(_) if config.observe() => observe_misconfigured(&mut verdict),
                 Err(_) => {
                     eprintln!("antispam pipeline misconfigured");
                     return Err(Failure::temporary("4.3.0", "Spam filter unavailable"));
@@ -1661,7 +1663,12 @@ async fn scan_retry_one(
     junk: &str,
     classifier_down: &mut bool,
 ) -> Result<bool, crate::quarantine_store::QuarantineError> {
-    let unscanned = format!("{junk}X-Rmail-Antispam: unscanned\r\n");
+    // Observe mode never junks, also not mail held before the switch.
+    let unscanned = if filter.antispam.as_ref().is_some_and(|c| c.observe()) {
+        "X-Rmail-Antispam: unscanned\r\nX-Rmail-Antispam-Mode: observe\r\n".to_owned()
+    } else {
+        format!("{junk}X-Rmail-Antispam: unscanned\r\n")
+    };
     if now.saturating_sub(item.held_at) >= max_age {
         scan.release_prefixed(&item.id, unscanned.as_bytes())?;
         return Ok(true);
@@ -1687,6 +1694,16 @@ async fn scan_retry_one(
     parts.auth_results = own_auth_results(crate::mime::split(&payload).0, &filter.authserv_id);
     parts.auth_results_trusted = !parts.auth_results.is_empty();
     let outcome = match crate::antispam::evaluate_parts(config, parts).await {
+        Ok(outcome) if config.observe() => {
+            let mut verdict = crate::spam_policy::Verdict {
+                headers: String::new(),
+                quarantine: false,
+                scan_pending: false,
+            };
+            observe_classifier(&mut verdict, &outcome);
+            scan.release_prefixed(&item.id, verdict.headers.as_bytes())?;
+            return Ok(true);
+        }
         Ok(outcome) => match outcome.verdict {
             crate::antispam::Verdict::Unavailable { .. } if unscannable(&outcome) => {
                 // This message can never be scanned; the classifier is fine.
@@ -1699,6 +1716,16 @@ async fn scan_retry_one(
             }
             verdict => verdict,
         },
+        Err(_) if config.observe() => {
+            let mut verdict = crate::spam_policy::Verdict {
+                headers: String::new(),
+                quarantine: false,
+                scan_pending: false,
+            };
+            observe_misconfigured(&mut verdict);
+            scan.release_prefixed(&item.id, verdict.headers.as_bytes())?;
+            return Ok(true);
+        }
         Err(_) => {
             *classifier_down = true;
             return Ok(false);
@@ -1875,17 +1902,70 @@ fn authentication_results(authserv_id: &str, symbols: &[crate::rspamd::RspamdSym
     }
 }
 
-fn merge_classifier(verdict: &mut crate::spam_policy::Verdict, outcome: crate::antispam::Verdict) {
+fn classifier_label(outcome: crate::antispam::Verdict) -> &'static str {
     use crate::antispam::Verdict as V;
-    let tag = "X-Spam: Yes\r\nX-Spam-Flag: YES\r\n";
-    let junk = format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER);
-    let label = match outcome {
+    match outcome {
         V::Clean => "clean",
         V::Suspect => "suspect",
         V::Spam => "spam",
         V::Phishing => "phishing",
         V::Unavailable { .. } => "unavailable",
+    }
+}
+
+/// `ANTISPAM_MODE=observe`: label and scores only (no message content),
+/// logged for review; never junks, quarantines or holds.
+fn observe_classifier(
+    verdict: &mut crate::spam_policy::Verdict,
+    outcome: &crate::antispam::AntispamOutcome,
+) {
+    let label = classifier_label(outcome.verdict);
+    let evidence = &outcome.evidence;
+    let mut scores = Vec::new();
+    if let Some(c) = &evidence.classifier {
+        scores.push(format!(
+            "spam={:.3} phishing={:.3} risk={:.3}",
+            c.spam, c.phishing, c.risk
+        ));
+    }
+    if let Some(llm) = &evidence.llm {
+        scores.push(format!("llm_risk={}", llm.risk));
+    }
+    let scores = scores.join(" ");
+    let mut headers = format!("X-Rmail-Antispam: {label}\r\nX-Rmail-Antispam-Mode: observe\r\n");
+    if !scores.is_empty() {
+        headers.push_str(&format!("X-Rmail-Antispam-Score: {scores}\r\n"));
+    }
+    verdict.headers.insert_str(0, &headers);
+    let digest: String = if evidence.snapshot_bytes == 0 {
+        "-".into()
+    } else {
+        evidence.digest.iter().map(|b| format!("{b:02x}")).collect()
     };
+    let reason = match outcome.verdict {
+        crate::antispam::Verdict::Unavailable { tier, reason } => format!(" ({tier:?} {reason:?})"),
+        _ => String::new(),
+    };
+    eprintln!(
+        "antispam observe: {label}{reason} [{scores}] after {} ms digest={digest}",
+        evidence.elapsed_ms
+    );
+}
+
+/// Observe mode on a pipeline configuration error: deliver, labelled.
+fn observe_misconfigured(verdict: &mut crate::spam_policy::Verdict) {
+    eprintln!("antispam observe: unavailable (pipeline misconfigured)");
+    verdict.headers.insert_str(
+        0,
+        "X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\n",
+    );
+}
+
+fn merge_classifier(verdict: &mut crate::spam_policy::Verdict, outcome: crate::antispam::Verdict) {
+    use crate::antispam::Verdict as V;
+    let tag = "X-Spam: Yes\r\nX-Spam-Flag: YES\r\n";
+    let junk = format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER);
+    let label = classifier_label(outcome);
     let tagged = verdict.headers.contains("X-Spam: Yes");
     if matches!(outcome, V::Suspect | V::Spam | V::Phishing) && !tagged {
         verdict.headers.insert_str(0, tag);
@@ -2010,6 +2090,7 @@ pub async fn serve<S, F>(
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
     stats: Option<crate::stats::StatsRecorder>,
     checks: Option<Arc<crate::connection_checks::ConnectionChecks>>,
+    maintenance: Option<Arc<crate::admin_ops::Maintenance>>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), &'static str>
 where
@@ -2085,6 +2166,7 @@ where
                 let registry = registry.clone();
                 let stats = stats.clone();
                 let checks = checks.clone();
+                let maintenance = maintenance.clone();
                 sessions.spawn(async move {
                     let _permit = permit;
                     let _peer_slot = peer_slot;
@@ -2097,7 +2179,7 @@ where
                         session = session.with_recorder(stats);
                     }
                     let session = session.with_peer(peer.ip());
-                    let _ = handle_connection(stream, session, mode, tls, tracked.as_ref(), checks.as_deref(), peer.ip()).await;
+                    let _ = handle_connection(stream, session, mode, tls, tracked.as_ref(), checks.as_deref(), maintenance.as_deref(), peer.ip()).await;
                 });
             }
         }
@@ -2110,6 +2192,7 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection<S: RecipientSink + Send + 'static>(
     mut stream: tokio::net::TcpStream,
     mut session: Session<S>,
@@ -2117,10 +2200,28 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
     tls: Arc<rustls::ServerConfig>,
     tracked: Option<&crate::connection_registry::TrackedConnection>,
     checks: Option<&crate::connection_checks::ConnectionChecks>,
+    maintenance: Option<&crate::admin_ops::Maintenance>,
     peer: std::net::IpAddr,
 ) -> Result<(), &'static str> {
     let _ = stream.set_nodelay(true);
     let deadline = tokio::time::Instant::now() + SESSION_DEADLINE;
+    // Maintenance: 421 in place of the greeting (RFC 5321 3.1), before any
+    // check, so no karma is recorded and the client retries later. Implicit
+    // TLS clients only understand the reply after the handshake.
+    if let Some(line) = maintenance.and_then(crate::admin_ops::Maintenance::smtp_reply) {
+        if mode == TlsMode::Implicit {
+            let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+            let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                .await
+                .map_err(|_| "SMTP TLS handshake timed out")?
+                .map_err(|_| "SMTP TLS handshake failed")?;
+            let _ = stream.write_all(line.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        } else {
+            let _ = stream.write_all(line.as_bytes()).await;
+        }
+        return Ok(());
+    }
     if let Some(checks) = checks {
         if let Some(failure) = checks.connect(peer) {
             let line = format!("{} {} {}\r\n", failure.code, failure.status, failure.text);
@@ -2854,6 +2955,7 @@ mod tests {
             None,
             Some(stats.clone()),
             None,
+            None,
             stop_rx,
         ));
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -2889,6 +2991,67 @@ mod tests {
         assert_eq!(snapshot.get(Counter::SmtpConnections), 1);
         assert_eq!(snapshot.get(Counter::SmtpRecipients), 1);
         assert_eq!(snapshot.get(Counter::SmtpMessages), 1);
+        stop_tx.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_mode_answers_421_at_connect_without_a_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queue = Arc::new(Queue::default());
+        let maintenance = Arc::new(crate::admin_ops::Maintenance::default());
+        let (_tls_tx, tls_rx) = watch::channel(test_tls());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let server = tokio::spawn(serve(
+            listener,
+            Config::smtp("mx.test", true),
+            TlsMode::StartTls,
+            MxServices {
+                directory: Arc::new(Directory),
+                queue: queue.clone(),
+                wake: Arc::new(Notify::new()),
+                filter: ContentFilter::default(),
+                quarantine: None,
+                scan_hold: None,
+                lists: None,
+                checks: None,
+                rules: None,
+                srs: None,
+                stats: None,
+                trace: None,
+                greylist: None,
+                known: None,
+                urls: None,
+                postmaster: "postmaster@mx.test".into(),
+            }
+            .sink_factory("mx.test".into()),
+            crate::connection_diagnostics::Service::Smtp,
+            tls_rx,
+            None,
+            None,
+            None,
+            Some(maintenance.clone()),
+            stop_rx,
+        ));
+        let first_line = |address| async move {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut buf = [0u8; 512];
+            let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            text(buf[..read].to_vec())
+        };
+        assert!(first_line(address).await.starts_with("220 mx.test"));
+        maintenance.set(Some("Upgrade until 22:00".into()));
+        assert_eq!(
+            first_line(address).await,
+            "421 4.3.2 Upgrade until 22:00\r\n"
+        );
+        maintenance.set(None);
+        assert!(first_line(address).await.starts_with("220 mx.test"));
+        assert!(queue.0.lock().unwrap().is_empty());
         stop_tx.send(true).unwrap();
         server.await.unwrap().unwrap();
     }
@@ -3063,15 +3226,232 @@ mod tests {
 
     /// A classifier URL on a closed local port: every call is `Unavailable`.
     fn unreachable_classifier() -> ContentFilter {
+        unreachable_classifier_in("enforce")
+    }
+
+    fn unreachable_classifier_in(mode: &str) -> ContentFilter {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/systemone", closed.local_addr().unwrap());
         drop(closed);
         let mut filter = ContentFilter::new(None, None);
-        filter.antispam = crate::antispam::config_from_lookup(|key| {
-            (key == "ANTISPAM_CLASSIFIER_URL").then(|| url.clone())
+        filter.antispam = crate::antispam::config_from_lookup(|key| match key {
+            "ANTISPAM_CLASSIFIER_URL" => Some(url.clone()),
+            "ANTISPAM_MODE" => Some(mode.to_owned()),
+            _ => None,
         })
         .unwrap();
         filter
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observe_mode_delivers_when_the_classifier_is_down() {
+        let verdict = unreachable_classifier_in("observe")
+            .check(
+                b"Subject: hi\r\n\r\nhi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                SenderClaim::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!verdict.scan_pending && !verdict.quarantine);
+        assert_eq!(
+            verdict.headers,
+            "X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\n"
+        );
+    }
+
+    /// Laya `/v1/systemone` answer with the given spam and phishing scores.
+    const LAYA_SPAM: &str = r#"{"model":"laya","answers":{"is_spam":{"type":"noul","noul":0.95},"is_phishing":{"type":"noul","noul":0.10},"is_bulk":{"type":"noul","noul":0.10},"is_auto_reply":{"type":"noul","noul":0.02},"risk":{"type":"score","score":1.0,"probabilities":{"0":0.05,"1":0.55,"2":0.30,"3":0.10},"confidence":0.82}}}"#;
+    const LAYA_PHISHING: &str = r#"{"model":"laya","answers":{"is_spam":{"type":"noul","noul":0.95},"is_phishing":{"type":"noul","noul":0.97},"is_bulk":{"type":"noul","noul":0.10},"is_auto_reply":{"type":"noul","noul":0.02},"risk":{"type":"score","score":1.0,"probabilities":{"0":0.05,"1":0.55,"2":0.30,"3":0.10},"confidence":0.82}}}"#;
+
+    /// A classifier sidecar (`fake_rspamd` is a generic one-shot HTTP JSON
+    /// responder) answering `body` once.
+    fn classifier_answering(body: &'static str, mode: &str) -> ContentFilter {
+        let url = format!("http://127.0.0.1:{}/v1/systemone", fake_rspamd(vec![body]));
+        let mut filter = ContentFilter::new(None, None);
+        filter.antispam = crate::antispam::config_from_lookup(|key| match key {
+            "ANTISPAM_CLASSIFIER_URL" => Some(url.clone()),
+            "ANTISPAM_MODE" => Some(mode.to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        filter
+    }
+
+    async fn check_hi(filter: &ContentFilter) -> crate::spam_policy::Verdict {
+        filter
+            .check(
+                b"Subject: hi\r\n\r\nhi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                SenderClaim::default(),
+                false,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observe_mode_stamps_spam_and_phishing_end_to_end() {
+        for (body, label, phishing) in [
+            (LAYA_SPAM, "spam", "0.100"),
+            (LAYA_PHISHING, "phishing", "0.970"),
+        ] {
+            let verdict = check_hi(&classifier_answering(body, "observe")).await;
+            assert!(!verdict.quarantine && !verdict.scan_pending, "{label}");
+            assert_eq!(
+                verdict.headers,
+                format!(
+                    "X-Rmail-Antispam: {label}\r\nX-Rmail-Antispam-Mode: observe\r\n\
+                     X-Rmail-Antispam-Score: spam=0.950 phishing={phishing} risk=1.000\r\n"
+                )
+            );
+        }
+        // The same answers still junk and quarantine in enforce mode.
+        let spam = check_hi(&classifier_answering(LAYA_SPAM, "enforce")).await;
+        assert!(
+            spam.headers.contains("X-Spam: Yes") && spam.headers.contains("X-Rmail-Spam: junk")
+        );
+        let phish = check_hi(&classifier_answering(LAYA_PHISHING, "enforce")).await;
+        assert!(phish.quarantine);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observe_mode_delivers_on_a_pipeline_config_error() {
+        let broken = |mode| {
+            let mut filter = unreachable_classifier_in(mode);
+            filter.antispam.as_mut().unwrap().limits.max_state_bytes = 0;
+            filter
+        };
+        let verdict = check_hi(&broken("observe")).await;
+        assert!(!verdict.scan_pending && !verdict.quarantine);
+        assert_eq!(
+            verdict.headers,
+            "X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\n"
+        );
+        let enforce = broken("enforce")
+            .check(
+                b"Subject: hi\r\n\r\nhi\r\n",
+                None,
+                &["a@example.test"],
+                None,
+                None,
+                None,
+                SenderClaim::default(),
+                false,
+            )
+            .await;
+        assert!(enforce.is_err());
+
+        // A held message is released, labelled, not kept on hold.
+        let root = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let scan =
+            crate::quarantine_store::QuarantineStore::open(root.path(), queue.clone()).unwrap();
+        scan.hold(
+            Some("a@example.test"),
+            &["b@example.test".into()],
+            b"Subject: hi\r\n\r\nhi\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            scan_retry_pass(&broken("observe"), &scan, None, 3600).await,
+            Ok(1)
+        );
+        assert_eq!(
+            queue.0.lock().unwrap()[0].2,
+            b"X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\nSubject: hi\r\n\r\nhi\r\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observe_mode_releases_held_mail_without_junk() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let scan =
+            crate::quarantine_store::QuarantineStore::open(root.path(), queue.clone()).unwrap();
+        let message = b"Subject: hi\r\n\r\nhi\r\n";
+        for _ in 0..2 {
+            scan.hold(Some("a@example.test"), &["b@example.test".into()], message)
+                .unwrap();
+        }
+        let filter = unreachable_classifier_in("observe");
+        // Held before the switch: delivered with the label at the next pass.
+        assert_eq!(scan_retry_pass(&filter, &scan, None, 3600).await, Ok(2));
+        // Past the limit: unscanned, still not junked.
+        scan.hold(Some("a@example.test"), &["b@example.test".into()], message)
+            .unwrap();
+        assert_eq!(scan_retry_pass(&filter, &scan, None, 0).await, Ok(1));
+        let published = queue.0.lock().unwrap();
+        let delivered: Vec<&[u8]> = published.iter().map(|(_, _, m)| m.as_slice()).collect();
+        assert_eq!(
+            delivered,
+            [
+                &b"X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\nSubject: hi\r\n\r\nhi\r\n"[..],
+                b"X-Rmail-Antispam: unavailable\r\nX-Rmail-Antispam-Mode: observe\r\nSubject: hi\r\n\r\nhi\r\n",
+                b"X-Rmail-Antispam: unscanned\r\nX-Rmail-Antispam-Mode: observe\r\nSubject: hi\r\n\r\nhi\r\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn observe_mode_only_stamps_label_and_scores() {
+        use crate::antispam::Verdict as V;
+        for (outcome, label) in [
+            (V::Clean, "clean"),
+            (V::Suspect, "suspect"),
+            (V::Spam, "spam"),
+            (V::Phishing, "phishing"),
+        ] {
+            let mut verdict = crate::spam_policy::Verdict {
+                headers: "X-Spam-Score: 1.00 / 15.00\r\n".into(),
+                quarantine: false,
+                scan_pending: false,
+            };
+            let outcome = crate::antispam::AntispamOutcome {
+                verdict: outcome,
+                evidence: crate::antispam::Evidence {
+                    digest: [0xab; 32],
+                    snapshot_bytes: 10,
+                    heuristics: crate::antispam::HeuristicReport {
+                        signals: crate::antispam::HeuristicSignals::default(),
+                        delta: 0.0,
+                        reasons: Vec::new(),
+                    },
+                    classifier: Some(crate::antispam::ClassifierEvidence {
+                        model: "m".into(),
+                        spam: 0.5,
+                        phishing: 0.25,
+                        bulk: 0.0,
+                        auto_reply: 0.0,
+                        risk: 0.75,
+                        latency_ms: 3,
+                    }),
+                    llm: None,
+                    tier2_invoked: false,
+                    degraded: false,
+                    elapsed_ms: 4,
+                },
+            };
+            observe_classifier(&mut verdict, &outcome);
+            assert!(!verdict.quarantine && !verdict.scan_pending);
+            assert_eq!(
+                verdict.headers,
+                format!(
+                    "X-Rmail-Antispam: {label}\r\nX-Rmail-Antispam-Mode: observe\r\n\
+                     X-Rmail-Antispam-Score: spam=0.500 phishing=0.250 risk=0.750\r\n\
+                     X-Spam-Score: 1.00 / 15.00\r\n"
+                )
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

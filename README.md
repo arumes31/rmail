@@ -373,6 +373,7 @@ without a limit rule notifies the admin only.
 | `OUTBOUND_IPV6` | `on` | `off` never delivers over IPv6 |
 | `QUEUE_EXPIRY_SECS` / `QUEUE_MAX_RETRY_SECS` | `432000` / `14400` | Outbound queue lifetime and longest retry gap; a "delayed" DSN goes out once after 4 h |
 | `ANTISPAM_SUSPECT_THRESHOLD` / `ANTISPAM_SPAM_THRESHOLD` / `ANTISPAM_PHISHING_THRESHOLD` | `0.35` / `0.65` / `0.90` | Local classifier cut-offs; calibrate on your own labelled mail (`antispam-eval`) before relying on them |
+| `ANTISPAM_MODE` | `enforce` | `observe` still runs the local classifier (and LLM) on every MX message but only stamps `X-Rmail-Antispam: <label>`, `X-Rmail-Antispam-Mode: observe` and `X-Rmail-Antispam-Score` (numbers only) and logs one `antispam observe:` line per scan; it never adds `X-Spam`, files in Junk, quarantines or holds mail, even when the sidecar is down |
 | `LIMIT_NOTICE_ADMIN` | `OUTBOUND_POSTMASTER`, if set | Admin copy of limit notices; `off` sends none |
 | `ITIP_CLIENT_AGENTS` | `Thunderbird,Evolution,eM Client` | CalDAV clients (User-Agent substrings, case-insensitive) that mail meeting invitations themselves; the server sends none for their changes. `none` makes the server schedule for every client |
 
@@ -580,8 +581,17 @@ dependency/            Dependency inventory and CVE audit
   passkeys for admins, and API tokens. Its settings pages show the running configuration
   (secret-free) with the environment variable behind each value; the karma
   defer threshold and per-address karma entries can be changed live. The
-  dashboard shows top senders, recipients and client IPs (24 h / 7 days) and a
-  live event stream; a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
+  overview page shows tiles for queue, quarantine, certificate expiry, free
+  disk space, antispam scanners, today's mail, sign-ins (24 h), open
+  connections and maintenance mode (`GET /api/v1/admin/overview`, each tile
+  best effort), plus top senders, recipients and client IPs (24 h / 7 days) and a
+  live event stream. **Maintenance mode** (servers -> maintenance) makes the MX
+  and submission ports answer every new connection with `421 4.3.2 <message>`
+  while IMAP, POP3 and the webmail keep working (the webmail shows the message
+  as a banner); it is stored in the database and takes effect without a
+  restart. The same page reloads admin settings from the database and the
+  Sieve library (`POST /api/v1/admin/reload/{settings|sieve}`). The admin
+  center speaks English and German (automatic, or chosen in the settings menu); a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
   "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
   days) without removing the mailbox.
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
