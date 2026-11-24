@@ -11,8 +11,13 @@
 //! POST   /api/v1/admin/rules        {"name","priority","enabled","applies_to","conditions","actions","stop"}
 //! PUT    /api/v1/admin/rules/{id}   same body
 //! DELETE /api/v1/admin/rules/{id}
+//! POST   /api/v1/admin/rules/test   {"direction","sender","recipients","subject","message"}
 //! ```
+//!
+//! `GET` also returns `hits` (matches per rule id since start or the rule's
+//! last change, in memory) and `templates` for the rule editor.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -188,8 +193,8 @@ pub struct Outcome {
     pub add_recipients: Vec<String>,
     pub quarantine: bool,
     pub junk: bool,
-    /// Names of the rules that matched (for logs).
-    pub matched: Vec<String>,
+    /// Ids and names of the rules that matched (hit counters, rule tester).
+    pub matched: Vec<(i64, String)>,
 }
 
 impl Outcome {
@@ -379,7 +384,7 @@ pub fn evaluate(rules: &[Rule], facts: &MessageFacts<'_>) -> Outcome {
         if !rule.conditions.iter().all(|c| condition_matches(c, &view)) {
             continue;
         }
-        outcome.matched.push(rule.name.clone());
+        outcome.matched.push((rule.id, rule.name.clone()));
         for action in &rule.actions {
             match action {
                 Action::Reject { message } => {
@@ -416,6 +421,8 @@ pub struct MailRules {
     cache: Mutex<(Option<Instant>, Option<Rules>)>,
     /// Held by the one thread reloading; the others use the stale rules.
     loader: Mutex<()>,
+    /// Matches per rule id since start (or since the rule last changed).
+    hits: Mutex<HashMap<i64, u64>>,
 }
 
 type Rules = Arc<Vec<Rule>>;
@@ -428,7 +435,30 @@ impl MailRules {
             runtime: tokio::runtime::Handle::current(),
             cache: Mutex::new((None, None)),
             loader: Mutex::new(()),
+            hits: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Count the rules a delivered message matched (not the rule tester).
+    pub fn record_hits(&self, outcome: &Outcome) {
+        if outcome.matched.is_empty() {
+            return;
+        }
+        let mut hits = self.hits.lock().unwrap_or_else(|p| p.into_inner());
+        for (id, _) in &outcome.matched {
+            *hits.entry(*id).or_default() += 1;
+        }
+    }
+
+    fn hit_counts(&self) -> HashMap<i64, u64> {
+        self.hits.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn reset_hits(&self, id: i64) {
+        self.hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
     }
 
     /// Enabled rules for one direction, in priority order (blocking).
@@ -548,6 +578,11 @@ impl RulesAdminState {
     }
 
     pub fn router(self: Arc<Self>) -> Router {
+        // A pasted test message may be larger than a rule.
+        let tester = Router::new()
+            .route("/api/v1/admin/rules/test", axum::routing::post(test))
+            .layer(axum::extract::DefaultBodyLimit::max(TEST_MAX_BYTES))
+            .with_state(self.clone());
         Router::new()
             .route("/api/v1/admin/rules", get(list).post(create))
             .route(
@@ -556,7 +591,121 @@ impl RulesAdminState {
             )
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
             .with_state(self)
+            .merge(tester)
     }
+}
+
+const TEST_MAX_BYTES: usize = 1024 * 1024;
+
+/// Built-in starting points for the rule editor, each a valid [`Rule`]
+/// (placeholder addresses use example.com).
+const TEMPLATES: &str = r#"[
+ {"title":"Newsletters to Junk","description":"Mail with a List-Unsubscribe header (newsletters, mailing lists) goes to the Junk folder.",
+  "rule":{"name":"Newsletters to Junk","priority":200,"enabled":true,"applies_to":"inbound","conditions":[{"type":"header_contains","name":"List-Unsubscribe","value":"<"}],"actions":[{"type":"junk"}],"stop":false}},
+ {"title":"Quarantine executable attachments","description":"Holds inbound mail with program or script attachments for review.",
+  "rule":{"name":"Quarantine executable attachments","priority":10,"enabled":true,"applies_to":"inbound","conditions":[{"type":"attachment_extension","extensions":["exe","scr","com","pif","bat","cmd","js","jse","vbs","vbe","wsf","ps1","msi","jar","hta","lnk"]}],"actions":[{"type":"quarantine"}],"stop":true}},
+ {"title":"Tag external senders","description":"Every message arriving over the MX comes from outside; this adds a header clients and Sieve filters can show or sort on.",
+  "rule":{"name":"Tag external senders","priority":900,"enabled":true,"applies_to":"inbound","conditions":[{"type":"size_over","bytes":1}],"actions":[{"type":"add_header","name":"X-Rmail-External","value":"yes"}],"stop":false}},
+ {"title":"Reject very large messages","description":"Refuses inbound messages over 25 MB with a clear error.",
+  "rule":{"name":"Reject very large messages","priority":5,"enabled":true,"applies_to":"inbound","conditions":[{"type":"size_over","bytes":26214400}],"actions":[{"type":"reject","message":"Messages over 25 MB are not accepted"}],"stop":true}},
+ {"title":"Copy a domain's mail to an archive","description":"Delivers a copy of mail from one sender domain to an archive mailbox. Replace both example addresses.",
+  "rule":{"name":"Archive copy","priority":100,"enabled":true,"applies_to":"all","conditions":[{"type":"sender","value":"@partner.example.com"}],"actions":[{"type":"add_recipient","to":["archive@example.com"]}],"stop":false}}
+]"#;
+
+/// `POST /api/v1/admin/rules/test`: a sample message to run through the
+/// saved rules without delivering it.
+#[derive(Debug, Deserialize)]
+struct TestRequest {
+    #[serde(default = "default_direction")]
+    direction: Direction,
+    #[serde(default)]
+    sender: String,
+    #[serde(default)]
+    recipients: Vec<String>,
+    #[serde(default)]
+    subject: String,
+    /// Full message (headers and body); built from sender and subject when empty.
+    #[serde(default)]
+    message: String,
+}
+
+fn test_report(rules: &[Rule], request: &TestRequest) -> Result<serde_json::Value, &'static str> {
+    let sender = request.sender.trim();
+    let recipients: Vec<String> = request
+        .recipients
+        .iter()
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty())
+        .take(MAX_ITEMS)
+        .collect();
+    if sender.chars().any(char::is_control) || request.subject.chars().any(char::is_control) {
+        return Err("sender and subject must be one line");
+    }
+    let message = if request.message.trim().is_empty() {
+        let from = if sender.is_empty() {
+            String::new()
+        } else {
+            format!("From: {sender}\r\n")
+        };
+        format!("{from}Subject: {}\r\n\r\n", request.subject.trim())
+    } else {
+        request.message.clone()
+    };
+    let inbound = request.direction != Direction::Outbound;
+    let active: Vec<Rule> = rules
+        .iter()
+        .filter(|r| match r.applies_to {
+            Direction::All => true,
+            Direction::Inbound => inbound,
+            Direction::Outbound => !inbound,
+        })
+        .cloned()
+        .collect();
+    let outcome = evaluate(
+        &active,
+        &MessageFacts {
+            sender: (!sender.is_empty()).then_some(sender),
+            recipients: &recipients,
+            message: message.as_bytes(),
+        },
+    );
+    let matched: Vec<serde_json::Value> = outcome
+        .matched
+        .iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect();
+    Ok(json!({
+        "matched": matched,
+        "reject": outcome.reject.as_ref().map(|f| f.text.clone()),
+        "headers": outcome.headers,
+        "recipients": outcome.recipients(&recipients),
+        "quarantine": outcome.quarantine,
+        "junk": outcome.junk,
+    }))
+}
+
+async fn test(
+    State(state): State<Arc<RulesAdminState>>,
+    headers: HeaderMap,
+    Json(request): Json<TestRequest>,
+) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return reply(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let rules = match load(&state.rules.pool).await {
+        Ok(rules) => rules,
+        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "rules unavailable"),
+    };
+    match test_report(&rules, &request) {
+        Ok(report) => Json(report).into_response(),
+        Err(message) => reply(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
+
+fn client_ip(client: Client) -> Option<std::net::IpAddr> {
+    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
 }
 
 fn reply(status: StatusCode, message: &str) -> Response {
@@ -582,7 +731,12 @@ fn direction_text(direction: Direction) -> &'static str {
 async fn list(State(state): State<Arc<RulesAdminState>>, headers: HeaderMap) -> Response {
     authorize!(state, headers);
     match load(&state.rules.pool).await {
-        Ok(rules) => Json(json!({ "rules": rules })).into_response(),
+        Ok(rules) => Json(json!({
+            "rules": rules,
+            "hits": state.rules.hit_counts(),
+            "templates": serde_json::from_str::<serde_json::Value>(TEMPLATES).unwrap_or_default(),
+        }))
+        .into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "rules unavailable"),
     }
 }
@@ -590,23 +744,31 @@ async fn list(State(state): State<Arc<RulesAdminState>>, headers: HeaderMap) -> 
 async fn create(
     State(state): State<Arc<RulesAdminState>>,
     headers: HeaderMap,
+    client: Client,
     Json(rule): Json<Rule>,
 ) -> Response {
     authorize!(state, headers);
-    save(&state, None, rule).await
+    save(&state, &headers, client, None, rule).await
 }
 
 async fn update(
     State(state): State<Arc<RulesAdminState>>,
     headers: HeaderMap,
     Path(id): Path<i64>,
+    client: Client,
     Json(rule): Json<Rule>,
 ) -> Response {
     authorize!(state, headers);
-    save(&state, Some(id), rule).await
+    save(&state, &headers, client, Some(id), rule).await
 }
 
-async fn save(state: &RulesAdminState, id: Option<i64>, rule: Rule) -> Response {
+async fn save(
+    state: &RulesAdminState,
+    headers: &HeaderMap,
+    client: Client,
+    id: Option<i64>,
+    rule: Rule,
+) -> Response {
     if let Err(message) = rule.validate() {
         return reply(StatusCode::BAD_REQUEST, message);
     }
@@ -642,6 +804,16 @@ async fn save(state: &RulesAdminState, id: Option<i64>, rule: Rule) -> Response 
     match result {
         Ok(Some(saved)) => {
             state.rules.invalidate();
+            // A changed rule counts its matches afresh.
+            state.rules.reset_hits(saved);
+            crate::admin_audit::record_global(
+                headers,
+                client_ip(client),
+                if id.is_some() { "rule.update" } else { "rule.create" },
+                &saved.to_string(),
+                json!({ "name": rule.name.trim(), "priority": rule.priority, "enabled": rule.enabled }),
+            )
+            .await;
             let status = if id.is_some() {
                 StatusCode::OK
             } else {
@@ -658,6 +830,7 @@ async fn remove(
     State(state): State<Arc<RulesAdminState>>,
     headers: HeaderMap,
     Path(id): Path<i64>,
+    client: Client,
 ) -> Response {
     authorize!(state, headers);
     match sqlx::query("DELETE FROM rmail.mail_rules WHERE id = $1")
@@ -667,6 +840,15 @@ async fn remove(
     {
         Ok(done) if done.rows_affected() == 1 => {
             state.rules.invalidate();
+            state.rules.reset_hits(id);
+            crate::admin_audit::record_global(
+                &headers,
+                client_ip(client),
+                "rule.delete",
+                &id.to_string(),
+                json!({}),
+            )
+            .await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(_) => reply(StatusCode::NOT_FOUND, "no such rule"),
@@ -900,5 +1082,127 @@ Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
         assert_eq!(rules.for_direction(true).map(|r| r.len()), Some(1));
         assert_eq!(rules.cache.lock().unwrap().0, Some(stale));
         drop(held);
+    }
+
+    #[test]
+    fn templates_are_valid_rules() {
+        let templates: Vec<serde_json::Value> = serde_json::from_str(TEMPLATES).unwrap();
+        assert!(templates.len() >= 3);
+        for template in templates {
+            assert!(template["title"].is_string() && template["description"].is_string());
+            let rule: Rule = serde_json::from_value(template["rule"].clone()).unwrap();
+            rule.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_tester_reports_matches_without_side_effects() {
+        let mut junk = rule(
+            r#"{"name":"news","conditions":[{"type":"header_contains","name":"List-Unsubscribe","value":"<"}],"actions":[{"type":"junk"}]}"#,
+        );
+        junk.id = 7;
+        let mut out = rule(
+            r#"{"name":"out","applies_to":"outbound","conditions":[{"type":"subject_contains","value":"hi"}],"actions":[{"type":"quarantine"}]}"#,
+        );
+        out.id = 8;
+        let mut off = rule(
+            r#"{"name":"off","enabled":false,"conditions":[{"type":"size_over","bytes":1}],"actions":[{"type":"reject","message":"no"}]}"#,
+        );
+        off.id = 9;
+        let rules = vec![junk, out, off];
+        let request = |body: &str| -> TestRequest { serde_json::from_str(body).unwrap() };
+        // A pasted message with bare LF line ends.
+        let report = test_report(
+            &rules,
+            &request(
+                r#"{"recipients":["a@example.test"],"message":"From: n@news.example\nList-Unsubscribe: <mailto:x@news.example>\nSubject: hi\n\nbody\n"}"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(report["matched"], json!([{ "id": 7, "name": "news" }]));
+        assert_eq!(report["junk"], true);
+        assert_eq!(report["quarantine"], false);
+        assert!(report["reject"].is_null());
+        // Fields only, outbound: the subject rule matches.
+        let report = test_report(
+            &rules,
+            &request(r#"{"direction":"outbound","sender":"me@example.test","subject":"Hi there"}"#),
+        )
+        .unwrap();
+        assert_eq!(report["matched"][0]["name"], "out");
+        assert_eq!(report["quarantine"], true);
+        assert!(test_report(&rules, &request(r#"{"subject":"a\nb"}"#)).is_err());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let store = {
+            let _entered = runtime.enter();
+            MailRules::new(
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://rmail@127.0.0.1:1/rmail")
+                    .unwrap(),
+            )
+        };
+        let outcome = evaluate(
+            &rules,
+            &MessageFacts {
+                sender: None,
+                recipients: &[],
+                message: b"List-Unsubscribe: <x>\r\n\r\n",
+            },
+        );
+        store.record_hits(&outcome);
+        store.record_hits(&outcome);
+        assert_eq!(store.hit_counts().get(&7), Some(&2));
+        store.reset_hits(7);
+        assert!(store.hit_counts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rule_routes_need_a_token() {
+        use tower::ServiceExt;
+        const TOKEN: &str = "rmail-admin-token-0123456789";
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://rmail@127.0.0.1:1/rmail")
+            .unwrap();
+        let app = Arc::new(RulesAdminState::new(
+            MailRules::new(pool),
+            Arc::new(crate::admin_auth::StaticToken::new(TOKEN).unwrap()),
+        ))
+        .router();
+        let body = r#"{"subject":"hi"}"#;
+        for (token, expected) in [
+            (false, StatusCode::UNAUTHORIZED),
+            // Authorized, but the database is down.
+            (true, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/rules/test")
+                .header(axum::http::header::CONTENT_TYPE, "application/json");
+            if token {
+                request =
+                    request.header(axum::http::header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(axum::body::Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/admin/rules")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
     }
 }

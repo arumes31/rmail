@@ -106,6 +106,39 @@ impl LearnWorker {
     }
 }
 
+/// The rspamd controller client and password: `RSPAMD_HOST` (unless
+/// `DISABLE_RSPAMD`), `RSPAMD_CONTROLLER_PORT` (11334), `RSPAMD_PASSWORD`.
+#[allow(clippy::type_complexity)]
+pub fn controller_from_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<(RspamdClient, Option<String>)>, &'static str> {
+    let disabled = lookup("DISABLE_RSPAMD").is_some_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !v.is_empty() && !matches!(v.as_str(), "0" | "false" | "no" | "off")
+    });
+    let Some(host) = lookup("RSPAMD_HOST") else {
+        return Ok(None);
+    };
+    if disabled {
+        return Ok(None);
+    }
+    let port = lookup("RSPAMD_CONTROLLER_PORT").map_or(Ok(11_334), |v| {
+        v.trim()
+            .parse()
+            .map_err(|_| "invalid RSPAMD_CONTROLLER_PORT")
+    })?;
+    let client = RspamdClient::new(RspamdConfig {
+        host,
+        port,
+        ..Default::default()
+    })
+    .map_err(|_| "invalid rspamd controller configuration")?;
+    Ok(Some((
+        client,
+        lookup("RSPAMD_PASSWORD").filter(|v| !v.is_empty()),
+    )))
+}
+
 /// Enabled with rspamd (`RSPAMD_HOST`, not `DISABLE_RSPAMD`) unless
 /// `RSPAMD_LEARN` is falsy. Controller port `RSPAMD_CONTROLLER_PORT`
 /// (11334), optional `RSPAMD_PASSWORD`.
@@ -120,25 +153,12 @@ pub fn from_lookup(
             )
         })
     };
-    let truthy = |key: &str| lookup(key).is_some_and(|v| !v.trim().is_empty()) && !falsy(key);
-    let Some(host) = lookup("RSPAMD_HOST") else {
-        return Ok(None);
-    };
-    if truthy("DISABLE_RSPAMD") || falsy("RSPAMD_LEARN") {
+    if falsy("RSPAMD_LEARN") {
         return Ok(None);
     }
-    let port = lookup("RSPAMD_CONTROLLER_PORT").map_or(Ok(11_334), |v| {
-        v.trim()
-            .parse()
-            .map_err(|_| "invalid RSPAMD_CONTROLLER_PORT")
-    })?;
-    let client = RspamdClient::new(RspamdConfig {
-        host,
-        port,
-        ..Default::default()
-    })
-    .map_err(|_| "invalid rspamd controller configuration")?;
-    let password = lookup("RSPAMD_PASSWORD").filter(|v| !v.is_empty());
+    let Some((client, password)) = controller_from_lookup(&lookup)? else {
+        return Ok(None);
+    };
     let (tx, rx) = mpsc::channel(QUEUE);
     Ok(Some((
         Learner { tx },

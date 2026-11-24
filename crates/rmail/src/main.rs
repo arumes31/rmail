@@ -939,9 +939,12 @@ async fn serve() -> Result<(), String> {
                         spam_settings.clone(),
                         dkim_authorizer.clone(),
                     )
-                    .with_filter(rmail::mx::ContentFilter::from_lookup(
-                        |key| std::env::var(key).ok(),
-                    )?),
+                    .with_filter(rmail::mx::ContentFilter::from_lookup(|key| {
+                        std::env::var(key).ok()
+                    })?)
+                    .with_controller(
+                        rmail::spam_learn::controller_from_lookup(|key| std::env::var(key).ok())?,
+                    ),
                 )
                 .router(),
             );

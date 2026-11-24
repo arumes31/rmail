@@ -1005,6 +1005,34 @@ body.adm {
   min-height: 160px;
 }
 
+.adm-order {
+  margin: 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.adm-order__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--mt-border, #e1dfdd);
+  cursor: grab;
+}
+
+.adm-order__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.adm-order__meta {
+  color: var(--mt-text-secondary);
+  font-size: 11px;
+}
+
 .adm-section__title {
   margin: 0 0 8px;
   color: var(--mt-text);

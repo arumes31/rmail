@@ -580,7 +580,15 @@ dependency/            Dependency inventory and CVE audit
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
   passkeys for admins, and API tokens. Its settings pages show the running configuration
   (secret-free) with the environment variable behind each value; the karma
-  defer threshold and per-address karma entries can be changed live. The
+  defer threshold and per-address karma entries can be changed live. In
+  `ANTISPAM_MODE=observe` the LLM antispam page lists the last 500 verdicts
+  (sender, recipient, subject unless `MESSAGE_TRACE_SUBJECTS=false`, label,
+  scores, latency; in memory, never bodies) with a threshold simulation; the
+  spam filter page shows rspamd's Bayes statistics from the controller
+  (`RSPAMD_CONTROLLER_PORT`, `RSPAMD_PASSWORD`). Mail flow rules show hit
+  counts since start, can be reordered by drag and drop or arrow buttons,
+  started from built-in templates and tried on a pasted sample message
+  (`POST /api/v1/admin/rules/test`, nothing is delivered). The
   overview page shows tiles for queue, quarantine, certificate expiry, free
   disk space, antispam scanners, today's mail, sign-ins (24 h), open
   connections and maintenance mode (`GET /api/v1/admin/overview`, each tile
