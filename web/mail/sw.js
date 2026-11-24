@@ -28,18 +28,10 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (request.mode === "navigate" && (url.pathname === "/web/" || url.pathname === "/web")) {
-    // Network first, so a new deploy's page (with new asset versions) loads at once.
-    event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE).then((cache) => cache.put(PAGE, copy));
-          }
-          return response;
-        })
-        .catch(() => caches.match(PAGE).then((cached) => cached || Response.error()))
-    );
+    // Network first, so a new deploy's page (with new asset versions) loads at
+    // once. Offline it is the page cached with this worker's own shell: only a
+    // complete install replaces it, never a page whose assets are not cached.
+    event.respondWith(fetch(request).catch(() => caches.match(PAGE).then((cached) => cached || Response.error())));
     return;
   }
   // Exact versioned asset URLs only; anything else goes to the network untouched.

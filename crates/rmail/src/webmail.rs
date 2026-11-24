@@ -494,13 +494,21 @@ struct EventStream {
     headers: HeaderMap,
     mailbox: Option<UserMailbox>,
     marks: FolderMarks,
+    /// The first check (sent at once) is done; later ones wait EVENT_POLL.
+    polled: bool,
+    /// Checks in a row whose INBOX could not be read.
+    failures: u8,
     last_sent: tokio::time::Instant,
     deadline: tokio::time::Instant,
 }
 
+/// A stream ends after this many checks in a row with an unreadable INBOX.
+const EVENT_FAILURES: u8 = 3;
+
 /// Folders (INBOX and subscribed ones) whose counts changed since `marks`;
-/// counts are only read for a folder whose change token moved.
-fn changed_counts(mailbox: &UserMailbox, marks: &mut FolderMarks) -> Vec<Value> {
+/// counts are only read for a folder whose change token moved. `None` when
+/// the INBOX could not be read.
+fn changed_counts(mailbox: &UserMailbox, marks: &mut FolderMarks) -> Option<Vec<Value>> {
     let mut names = vec!["INBOX".to_owned()];
     names.extend(
         mailbox
@@ -518,6 +526,9 @@ fn changed_counts(mailbox: &UserMailbox, marks: &mut FolderMarks) -> Vec<Value> 
             continue;
         }
         let Ok(Some(counts)) = mailbox.counts(&name) else {
+            if name == "INBOX" {
+                return None;
+            }
             continue;
         };
         if marks.get(&name).map(|(_, c)| *c) != Some(counts) {
@@ -525,16 +536,17 @@ fn changed_counts(mailbox: &UserMailbox, marks: &mut FolderMarks) -> Vec<Value> 
         }
         marks.insert(name, (token, counts));
     }
-    changed
+    Some(changed)
 }
 
 /// The next SSE chunk, or `None` when the stream ends (signed out, session
 /// expired, too old). The session is checked again before every chunk.
 async fn next_event(stream: &mut EventStream) -> Option<String> {
     loop {
-        if !stream.marks.is_empty() {
+        if stream.polled {
             tokio::time::sleep(EVENT_POLL).await;
         }
+        stream.polled = true;
         if tokio::time::Instant::now() >= stream.deadline
             || stream
                 .slot
@@ -556,6 +568,14 @@ async fn next_event(stream: &mut EventStream) -> Option<String> {
         .ok()?;
         stream.mailbox = Some(mailbox);
         stream.marks = marks;
+        let Some(changed) = changed else {
+            stream.failures += 1;
+            if stream.failures >= EVENT_FAILURES {
+                return None;
+            }
+            continue;
+        };
+        stream.failures = 0;
         if !changed.is_empty() {
             stream.last_sent = tokio::time::Instant::now();
             return Some(format!("data: {}\n\n", json!({ "folders": changed })));
@@ -589,6 +609,8 @@ async fn mail_events(State(state): State<Arc<WebmailState>>, headers: HeaderMap)
         headers,
         mailbox: Some(mailbox),
         marks: FolderMarks::new(),
+        polled: false,
+        failures: 0,
         last_sent: now,
         deadline: now + EVENT_MAX_AGE,
     };
@@ -6355,5 +6377,14 @@ In-Reply-To: <a@x>\r\nSubject: Listed\r\n\r\nhi\r\n",
         assert_eq!(open(Some(&token)).await.unwrap().status(), StatusCode::OK);
         drop(three);
         drop(body);
+
+        // A mailbox that cannot be read ends the stream instead of spinning.
+        let mut body = open(Some(&token)).await.unwrap().into_body();
+        next(&mut body).await;
+        std::fs::remove_dir_all(&maildir_path).unwrap();
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+            .await
+            .expect("the stream ends");
+        assert!(end.is_none(), "{end:?}");
     }
 }

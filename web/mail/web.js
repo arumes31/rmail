@@ -1237,7 +1237,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const start = icalDate(invite.start);
     if (!start) return [];
     const allDay = !/T/.test(invite.start);
-    const end = icalDate(invite.end) || new Date(start.getTime() + (allDay ? 86400000 : 3600000));
+    const end = icalDate(invite.end) || (allDay ? calAddDays(start, 1) : new Date(start.getTime() + 3600000));
     const day = (date, offset) => {
       const d = new Date(date.getTime() + offset * 86400000);
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -1246,9 +1246,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return (data.events || []).filter((event) => {
       if (event.owner && state.address && event.owner.toLowerCase() !== state.address.toLowerCase()) return false; // shared with me
       const from = new Date(event.all_day ? `${event.start}T00:00:00` : event.start);
-      const until = event.end ? new Date(event.all_day ? `${event.end}T00:00:00` : event.end) : new Date(from.getTime() + (event.all_day ? 86400000 : 0));
+      const until = event.end ? new Date(event.all_day ? `${event.end}T00:00:00` : event.end) : event.all_day ? calAddDays(from, 1) : from;
       // The invitation itself, once accepted.
-      if (event.summary === invite.summary && from.getTime() === start.getTime()) return false;
+      if (invite.uid && event.ical_uid === invite.uid) return false;
       return from < end && until > start;
     });
   }
@@ -1610,11 +1610,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   async function openLinkedMessage(uid, folder) {
     showView("mail");
-    if (!findFolder(folder)) {
+    const target = findFolder(folder);
+    if (!target) {
       toast(t("The folder {folder} no longer exists.", { folder }), "error");
       return;
     }
-    await openFolder(findFolder(folder).name);
+    await openFolder(target.name);
+    // Someone went elsewhere meanwhile: the same uid there is another message.
+    if (state.folder !== target.name || el("web-view")) return;
     // A moved or deleted message: openMessage reports that it is not found.
     openMessage(uid);
   }
@@ -1623,6 +1626,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // others, then the message (optionally every one from the sender in this
   // folder) to Junk. Unblocking is removing that rule in Settings.
   async function blockSender(address, uid) {
+    // Fixed now: the user may switch folders while this waits.
+    const folder = state.folder;
     let settings;
     try {
       settings = await api("/mail/settings");
@@ -1636,7 +1641,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     }
     const lower = address.toLowerCase();
     const rules = settings.rules || [];
-    const exists = rules.some((r) => r.action === "delete" && (r.conditions || []).length === 1 && r.conditions[0].field === "from" && String(r.conditions[0].contains).toLowerCase() === lower);
+    // An earlier block of the same address (also an old single-condition or
+    // turned-off one) is replaced by the new rule at the front, not repeated.
+    const isBlock = (r) => {
+      const conditions = r.conditions && r.conditions.length ? r.conditions : [{ field: r.field, contains: r.contains }];
+      return r.action === "delete" && conditions.length === 1 && conditions[0].field === "from" && String(conditions[0].contains).toLowerCase() === lower;
+    };
+    const exists = rules.some(isBlock);
     // The cap counts rules that are turned off too.
     if (!exists && rules.length >= 50) {
       toast(t("You already have 50 rules, the most allowed. Remove one in Settings first."), "error");
@@ -1651,19 +1662,17 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     box.appendChild(allRow);
     dialog(t("Block sender"), box, t("Block"), async () => {
       try {
-        if (!exists) {
-          const rule = { conditions: [{ field: "from", contains: address }], action: "delete" };
-          await api("/mail/settings", { method: "PUT", body: { vacation: settings.vacation, rules: [rule, ...rules], spam_to_junk: settings.spam_to_junk } });
-        }
+        const rule = { conditions: [{ field: "from", contains: address }], action: "delete" };
+        await api("/mail/settings", { method: "PUT", body: { vacation: settings.vacation, rules: [rule, ...rules.filter((r) => !isBlock(r))], spam_to_junk: settings.spam_to_junk } });
         let uids = [uid];
         if (all.checked) {
-          const found = await api(`/mail/search?folder=${encodeURIComponent(state.folder)}&q=${encodeURIComponent(`from:${address}`)}`);
+          const found = await api(`/mail/search?folder=${encodeURIComponent(folder)}&q=${encodeURIComponent(`from:${address}`)}`);
           const same = found.messages.filter((m) => addressesOf(m.from).some((a) => a.toLowerCase() === lower)).map((m) => m.uid);
           uids = [...new Set([uid, ...same])].slice(0, 1000);
         }
         const done = t("Blocked {address}.", { address });
-        if (state.folder.toLowerCase() === "junk") toast(done);
-        else moveTo("Junk", done, uids);
+        if (folder.toLowerCase() === "junk") toast(done);
+        else moveTo("Junk", done, uids, folder);
       } catch (error) {
         toast(error.message, "error");
         return false;
@@ -6552,13 +6561,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        received = true;
-        streamSeen = Date.now();
-        streamRetry = 0;
-        buffer += decoder.decode(value, { stream: true });
+        // rmail sends LF; CRLF (a rewriting proxy) is read the same.
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
         for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
           const data = buffer.slice(0, end).split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5)).join("\n");
           buffer = buffer.slice(end + 2);
+          // Only a whole event or keepalive counts as alive (and holds off polling).
+          received = true;
+          streamSeen = Date.now();
+          streamRetry = 0;
           if (data) mailChanged(JSON.parse(data).folders || []);
         }
       }
@@ -6575,14 +6586,23 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // Folder counts from the stream (all of them first): refresh what changed.
   function mailChanged(folders) {
     const known = new Map(state.folders.map((f) => [f.name, f]));
-    const changed = folders.filter((f) => !known.has(f.name) || known.get(f.name).total !== f.total || known.get(f.name).unread !== f.unread);
-    if (!changed.length) return;
+    const changed = folders.some((f) => !known.has(f.name) || known.get(f.name).total !== f.total || known.get(f.name).unread !== f.unread);
+    // Against the list on screen, not the folder pane (another refresh may
+    // have updated that first).
+    const open = folders.find((f) => f.name === state.folder);
+    const stale = Boolean(open && !state.search && open.total !== state.total);
+    if (!changed && !stale) return;
     loadFolders().catch(() => {});
-    pollNewMail(changed.some((f) => f.name === state.folder && known.has(f.name) && known.get(f.name).total !== f.total));
+    pollNewMail(stale);
   }
 
+  // Counts miss a change that keeps them equal (one message gone, one new in
+  // the same few seconds): with a live stream the open list is still reloaded
+  // every five minutes.
+  let pollTicks = 0;
   window.setInterval(() => {
     if (Date.now() - streamSeen > 60000) pollNewMail();
+    else if (++pollTicks % 5 === 0) pollNewMail(true);
   }, 60000);
 
   // Event reminders while the page is open (no server push): the next four
