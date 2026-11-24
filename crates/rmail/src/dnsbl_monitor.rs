@@ -158,7 +158,10 @@ pub struct IpReport {
     /// "configured" or "hostname".
     pub source: String,
     pub ptr: Vec<String>,
-    /// A PTR name resolves back to this IP.
+    /// The PTR lookup failed (timeout, SERVFAIL): `ptr` is unknown, not empty.
+    #[serde(default)]
+    pub ptr_error: bool,
+    /// The mail hostname is a PTR name of this IP and resolves back to it.
     pub fcrdns: bool,
     pub lists: Vec<ZoneResult>,
 }
@@ -214,6 +217,8 @@ pub struct DnsblMonitor {
     settings: Mutex<Settings>,
     report: Mutex<Option<Report>>,
     checking: tokio::sync::Mutex<()>,
+    /// Orders settings saves and the startup load.
+    writes: tokio::sync::Mutex<()>,
 }
 
 async fn bounded<T>(
@@ -242,6 +247,7 @@ impl DnsblMonitor {
             settings: Mutex::new(Settings::default()),
             report: Mutex::new(None),
             checking: tokio::sync::Mutex::new(()),
+            writes: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -283,36 +289,37 @@ impl DnsblMonitor {
         (ips, "hostname")
     }
 
-    /// PTR names of `ip` and whether one resolves back to it.
-    async fn reverse(&self, ip: IpAddr) -> (Vec<String>, bool) {
-        let names: Vec<String> = bounded(
+    /// PTR names of `ip` (`Err` when the lookup failed; NXDOMAIN / no data is
+    /// an empty list) and whether the mail hostname is one of them and
+    /// resolves back to `ip`.
+    async fn reverse(&self, ip: IpAddr) -> (Result<Vec<String>, ()>, bool) {
+        let names: Vec<String> = match bounded(
             self.resolver
                 .lookup(&reverse_lookup_name(ip), RecordType::Ptr),
         )
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|record| match record {
-            Record::Ptr(name) => Some(name.trim_end_matches('.').to_ascii_lowercase()),
-            _ => None,
-        })
-        .take(MAX_PTR_NAMES)
-        .collect();
-        let mut confirmed = false;
-        for name in &names {
-            confirmed = match ip {
-                IpAddr::V4(v4) => bounded(self.resolver.a(name))
+        {
+            Ok(records) => records
+                .into_iter()
+                .filter_map(|record| match record {
+                    Record::Ptr(name) => Some(name.trim_end_matches('.').to_ascii_lowercase()),
+                    _ => None,
+                })
+                .take(MAX_PTR_NAMES)
+                .collect(),
+            Err(DnsError::NxDomain | DnsError::NoData) => Vec::new(),
+            Err(_) => return (Err(()), false),
+        };
+        let confirmed = names.contains(&self.hostname)
+            && match ip {
+                IpAddr::V4(v4) => bounded(self.resolver.a(&self.hostname))
                     .await
                     .is_ok_and(|all| all.contains(&v4)),
-                IpAddr::V6(v6) => bounded(self.resolver.aaaa(name))
+                IpAddr::V6(v6) => bounded(self.resolver.aaaa(&self.hostname))
                     .await
                     .is_ok_and(|all| all.contains(&v6)),
             };
-            if confirmed {
-                break;
-            }
-        }
-        (names, confirmed)
+        (Ok(names), confirmed)
     }
 
     async fn zone(&self, ip: IpAddr, zone: String, slots: &tokio::sync::Semaphore) -> ZoneResult {
@@ -350,7 +357,8 @@ impl DnsblMonitor {
             reports.push(IpReport {
                 ip: *ip,
                 source: source.to_owned(),
-                ptr,
+                ptr_error: ptr.is_err(),
+                ptr: ptr.unwrap_or_default(),
                 fcrdns,
                 lists,
             });
@@ -380,17 +388,27 @@ impl DnsblMonitor {
     }
 
     /// Load the stored settings and report, then check now and every 6 hours.
+    ///
+    /// Supervised with the listeners, so it returns only when `stop` fires:
+    /// the loads fall back to defaults (a database that stays down is
+    /// retried by the next save), [`Self::check`] cannot fail (lookup errors
+    /// become per-zone results) and the arithmetic saturates.
     pub async fn run(
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         if let Some(pool) = &self.pool {
-            if let Some(settings) = crate::admin_settings::startup_setting(pool, SETTINGS_KEY)
-                .await
-                .and_then(|value| serde_json::from_value::<Settings>(value).ok())
-                .and_then(|settings| settings.validated().ok())
             {
-                *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings;
+                // Read and publish under the write lock: a save during the
+                // read is not overwritten by the older stored value.
+                let _writes = self.writes.lock().await;
+                if let Some(settings) = crate::admin_settings::startup_setting(pool, SETTINGS_KEY)
+                    .await
+                    .and_then(|value| serde_json::from_value::<Settings>(value).ok())
+                    .and_then(|settings| settings.validated().ok())
+                {
+                    *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings;
+                }
             }
             if let Some(report) = crate::admin_settings::startup_setting(pool, STATUS_KEY)
                 .await
@@ -402,9 +420,11 @@ impl DnsblMonitor {
         loop {
             let due = self
                 .report()
-                .map(|report| report.checked_at + INTERVAL.as_secs())
+                .map(|report| report.checked_at.saturating_add(INTERVAL.as_secs()))
                 .unwrap_or(0);
-            let wait = Duration::from_secs(due.saturating_sub(crate::util::unix_now()));
+            // A stored time in the future (clock change) waits one interval at most.
+            let wait =
+                Duration::from_secs(due.saturating_sub(crate::util::unix_now())).min(INTERVAL);
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = stop.wait_for(|stop| *stop) => return Ok(()),
@@ -490,16 +510,21 @@ async fn update(
         Err(message) => return reply(StatusCode::BAD_REQUEST, message),
     };
     let value = json!(settings);
-    if let Some(pool) = &state.monitor.pool
-        && save(pool, SETTINGS_KEY, &value).await.is_err()
     {
-        return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
+        // Save and publish together, so concurrent saves end with the
+        // database and memory on the same settings.
+        let _writes = state.monitor.writes.lock().await;
+        if let Some(pool) = &state.monitor.pool
+            && save(pool, SETTINGS_KEY, &value).await.is_err()
+        {
+            return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
+        }
+        *state
+            .monitor
+            .settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = settings;
     }
-    *state
-        .monitor
-        .settings
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = settings;
     crate::admin_audit::record_global(&headers, client_ip(client), "dnsbl_settings", "", value)
         .await;
     Json(status_json(&state.monitor)).into_response()
@@ -522,11 +547,9 @@ async fn check_now(
     let Ok(running) = state.monitor.checking.try_lock() else {
         return busy();
     };
-    if state
-        .monitor
-        .report()
-        .is_some_and(|report| crate::util::unix_now() < report.checked_at + MANUAL_COOLDOWN_SECS)
-    {
+    if state.monitor.report().is_some_and(|report| {
+        crate::util::unix_now() < report.checked_at.saturating_add(MANUAL_COOLDOWN_SECS)
+    }) {
         return busy();
     }
     let report = state.monitor.check_locked().await;
@@ -682,6 +705,78 @@ mod tests {
         let report = monitor.check().await;
         assert!(report.ips.is_empty());
         assert!(report.error.unwrap().contains("No public IP"));
+    }
+
+    fn failing_resolver() -> MemoryResolver {
+        let mut dns = MemoryResolver::new();
+        for (name, kind) in [
+            ("mail.example.test", RecordType::A),
+            ("mail.example.test", RecordType::Aaaa),
+            ("7.2.0.192.in-addr.arpa", RecordType::Ptr),
+            ("7.2.0.192.bl.example.org", RecordType::A),
+        ] {
+            dns.insert_error(name, kind, DnsError::ServFail).unwrap();
+        }
+        dns
+    }
+
+    #[tokio::test]
+    async fn a_failing_resolver_gives_unknown_results_and_the_loop_keeps_running() {
+        let monitor = Arc::new(DnsblMonitor::new(
+            Arc::new(failing_resolver()),
+            "mail.example.test".into(),
+            None,
+        ));
+        *monitor.settings.lock().unwrap() = Settings {
+            zones: vec!["bl.example.org".into()],
+            ips: vec!["192.0.2.7".parse().unwrap()],
+        };
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(monitor.clone().run(stopped));
+        let report = loop {
+            if let Some(report) = monitor.report() {
+                break report;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        // SERVFAIL on the PTR is unknown, not "no PTR record".
+        assert!(report.ips[0].ptr_error);
+        assert!(report.ips[0].ptr.is_empty());
+        assert_eq!(report.ips[0].lists[0].status, ListStatus::Error);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished(), "the monitor must only end on stop");
+        stop.send(true).unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn fcrdns_counts_only_the_mail_hostname() {
+        let mut dns = MemoryResolver::new();
+        dns.insert(
+            "7.2.0.192.in-addr.arpa",
+            RecordType::Ptr,
+            vec![Record::Ptr("vps-7.hoster.net.".into())],
+        )
+        .unwrap();
+        // The other name resolves back, but it is not ours.
+        dns.insert(
+            "vps-7.hoster.net",
+            RecordType::A,
+            vec![Record::A(Ipv4Addr::new(192, 0, 2, 7))],
+        )
+        .unwrap();
+        let monitor = DnsblMonitor::new(Arc::new(dns), "mail.example.test".into(), None);
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let (names, confirmed) = monitor.reverse(ip).await;
+        assert_eq!(names, Ok(vec!["vps-7.hoster.net".to_owned()]));
+        assert!(!confirmed);
+        // NXDOMAIN is "no PTR record", not a lookup failure.
+        let empty = DnsblMonitor::new(
+            Arc::new(MemoryResolver::new()),
+            "mail.example.test".into(),
+            None,
+        );
+        assert_eq!(empty.reverse(ip).await, (Ok(Vec::new()), false));
     }
 
     #[tokio::test]

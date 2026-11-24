@@ -495,7 +495,7 @@
 
     update();
     showDetail();
-    return { element: master, update, status };
+    return { element: master, update, status, showDetail };
   }
 
   function detailHead(pane, title, subtitle, badge) {
@@ -1615,7 +1615,12 @@
         ]);
         if (row.checks) {
           const failed = row.checks.filter((check) => check.status === "warning" || check.status === "error");
-          detailSection(pane, "DNS health", failed.length ? failed.map((check) => [check.name, `${check.detail} ${t(DNS_FIXES[check.name] || "")}`]) : [["Checks", t("All checks passed.")]]);
+          const passed = row.checks.length > 0 && row.checks.every((check) => check.status === "ok");
+          detailSection(
+            pane,
+            "DNS health",
+            failed.length ? failed.map((check) => [check.name, `${check.detail} ${t(DNS_FIXES[check.name] || "")}`]) : [["Checks", t(passed ? "All checks passed." : "No failed checks; some could not run.")]]
+          );
         }
       }
     );
@@ -1639,6 +1644,7 @@
           row.health = "-";
         }
         view.update();
+        if (String(state.selectedId) === String(row.id)) view.showDetail();
       }
     };
     await Promise.all([worker(), worker(), worker()]);
@@ -2619,12 +2625,17 @@
       if (domains.includes(state.dnsDomain)) choice.value = state.dnsDomain;
       field(form, "Domain", choice, "The records this domain needs, compared with what DNS returns now.");
       const results = node("div");
+      // Only the latest request may fill the results (an older, slower one is dropped).
+      let generation = 0;
       const show = async () => {
+        const current = ++generation;
         state.dnsDomain = choice.value;
         results.replaceChildren(node("div", "adm-listempty", t("Looking up...")));
         try {
-          results.replaceChildren(dnsWizard(await api(`/dns-health?domain=${encodeURIComponent(choice.value)}`)));
+          const result = await api(`/dns-health?domain=${encodeURIComponent(choice.value)}`);
+          if (current === generation) results.replaceChildren(dnsWizard(result));
         } catch (error) {
+          if (current !== generation) return;
           if (error.status === 401) return handleError(error);
           results.replaceChildren(node("div", "adm-listempty", error.message));
         }
@@ -2656,7 +2667,9 @@
         body.appendChild(node("p", "adm-hint", t("Last check {time}; IPs from {source}.", { time: fmtTime(report.checked_at), source: report.ips[0]?.source === "configured" ? t("the settings below") : current.hostname })));
         if (report.error) body.appendChild(node("p", "adm-hint", report.error));
         const rows = report.ips.flatMap((ip) => [
-          { ip: ip.ip, zone: t("reverse DNS"), state: ip.ptr.length ? (ip.fcrdns ? "ok" : "warning") : "failed", detail: ip.ptr.join(", ") || t("no PTR record") },
+          ip.ptr_error
+            ? { ip: ip.ip, zone: t("reverse DNS"), state: "warning", detail: t("lookup failed") }
+            : { ip: ip.ip, zone: t("reverse DNS"), state: ip.ptr.length ? (ip.fcrdns ? "ok" : "warning") : "failed", detail: ip.ptr.join(", ") || t("no PTR record") },
           ...ip.lists.map((list) => ({ ip: ip.ip, zone: list.zone, state: list.status === "listed" ? "bad" : list.status === "clean" ? "ok" : "warning", detail: t(LIST_STATE[list.status]) + (list.codes.length ? ` (${list.codes.join(", ")})` : "") })),
         ]);
         body.appendChild(

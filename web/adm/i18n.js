@@ -427,6 +427,7 @@
     "Saved.": "Gespeichert.",
     "Check now": "Jetzt prüfen",
     "All checks passed.": "Alle Prüfungen bestanden.",
+    "No failed checks; some could not run.": "Keine fehlgeschlagenen Prüfungen; einige konnten nicht laufen.",
     Checks: "Prüfungen",
     "not checked yet": "noch nicht geprüft",
     "no public IP known": "keine öffentliche IP bekannt",

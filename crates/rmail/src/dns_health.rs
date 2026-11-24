@@ -237,38 +237,40 @@ pub fn evaluate_dmarc(txt: &[String]) -> Check {
     }
 }
 
-/// Whether an SPF record authorizes this server: `Some(true)` for `mx` (when
-/// the MX is ours), `a:<hostname>` or an `ip4:`/`ip6:` range holding a server
-/// IP; `None` when it depends on terms not followed here.
-// shortcut: include:/redirect=/a/exists are not resolved, so they make the
-// answer unknown; use a full SPF evaluator if one is added to the crate.
+/// Whether an SPF record authorizes this server, evaluated left to right like
+/// SPF: the first mechanism that matches decides (a pass qualifier covers,
+/// `-`/`~`/`?` does not). Matches: `mx` (when the MX is ours),
+/// `a:<hostname>`, an `ip4:`/`ip6:` range holding a server IP, `all`.
+/// `None` when a mechanism before the decision cannot be evaluated here.
+// shortcut: include:/redirect=/a/exists/ptr are not resolved, so reaching one
+// makes the answer unknown; use a full SPF evaluator if one is added.
 pub fn spf_covers(record: &str, hostname: &str, ips: &[IpAddr], mx_ours: bool) -> Option<bool> {
     let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
-    let mut unknown = false;
     for term in record.split_whitespace().skip(1) {
         let term = term.to_ascii_lowercase();
-        // Only a pass qualifier authorizes.
-        let term = match term.as_bytes().first() {
-            Some(b'-' | b'~' | b'?') => continue,
-            Some(b'+') => &term[1..],
-            _ => &term[..],
+        let (pass, term) = match term.as_bytes().first() {
+            Some(b'-' | b'~' | b'?') => (false, &term[1..]),
+            Some(b'+') => (true, &term[1..]),
+            _ => (true, &term[..]),
         };
         let (mechanism, argument) = term.split_once([':', '=']).unwrap_or((term, ""));
         let mechanism = mechanism.split('/').next().unwrap_or_default();
         let target = argument.split('/').next().unwrap_or_default();
-        match mechanism {
-            "mx" if argument.is_empty() && mx_ours => return Some(true),
-            "mx" if argument.is_empty() => {}
-            "a" if target.trim_end_matches('.') == hostname => return Some(true),
-            "ip4" | "ip6" if ips.iter().any(|ip| cidr_contains(argument, *ip)) => {
-                return Some(true);
-            }
-            "ip4" | "ip6" => unknown |= ips.is_empty(),
-            "include" | "redirect" | "exists" | "a" | "mx" | "ptr" => unknown = true,
-            _ => {}
+        let matches = match mechanism {
+            "all" => true,
+            "mx" if argument.is_empty() => mx_ours,
+            "a" if target.trim_end_matches('.') == hostname => true,
+            "ip4" | "ip6" if ips.is_empty() => return None,
+            "ip4" | "ip6" => ips.iter().any(|ip| cidr_contains(argument, *ip)),
+            "include" | "redirect" | "exists" | "a" | "mx" | "ptr" => return None,
+            // Other modifiers (exp=, unknown ones) do not match.
+            _ => false,
+        };
+        if matches {
+            return Some(pass);
         }
     }
-    (!unknown).then_some(false)
+    Some(false)
 }
 
 /// `addr[/len]` holds `ip` (same family only).
@@ -308,6 +310,17 @@ pub fn evaluate_ptr(report: Option<&Report>, hostname: &str) -> Check {
         .iter()
         .map(|ip| format!("{} -> {}", ip.ip, ip.ptr.join(", ")))
         .collect();
+    if let Some(ip) = report.ips.iter().find(|ip| ip.ptr_error) {
+        return check(
+            "PTR",
+            Status::Unknown,
+            format!(
+                "The PTR lookup of {} failed; it is checked again later.",
+                ip.ip
+            ),
+            records,
+        );
+    }
     if let Some(ip) = report.ips.iter().find(|ip| ip.ptr.is_empty()) {
         return check(
             "PTR",
@@ -322,6 +335,7 @@ pub fn evaluate_ptr(report: Option<&Report>, hostname: &str) -> Check {
     match report
         .ips
         .iter()
+        // `fcrdns` is about the mail hostname only (see IpReport).
         .find(|ip| !ip.fcrdns || !ip.ptr.contains(&hostname))
     {
         Some(ip) => check(
@@ -854,9 +868,13 @@ async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> serde_json::Va
                         spf.status = Status::Warning;
                         spf.detail = format!("The SPF record does not include {hostname}.");
                     }
-                    None => spf.detail.push_str(
-                        " Whether it includes this server was not verified (include/redirect).",
-                    ),
+                    // Not counted as passing: unknown in the score, the
+                    // wizard state and the DMARC suggestion.
+                    None if spf.status == Status::Ok => {
+                        spf.status = Status::Unknown;
+                        spf.detail = "One SPF record; whether it includes this server depends on include/redirect/a terms that are not followed here.".to_owned();
+                    }
+                    None => {}
                 }
             }
             spf
@@ -893,6 +911,9 @@ async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> serde_json::Va
             spf.status == Status::Ok,
         ),
     ];
+    if spf.status == Status::Unknown {
+        records[1].status = "unknown";
+    }
     if let Some(entry) = &expected {
         records.push(publish(
             "TXT",
@@ -951,7 +972,7 @@ async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> serde_json::Va
             "PTR",
             format!("{}.{suffix}", crate::ops_checks::reverse_name(ip.ip)),
             format!("{hostname}."),
-            &Ok(ip.ptr.clone()),
+            &(!ip.ptr_error).then(|| ip.ptr.clone()).ok_or(()),
             ip.fcrdns && ip.ptr.contains(&hostname),
         ));
     }
@@ -1120,6 +1141,16 @@ mod tests {
         assert_eq!(covers("v=spf1 include:_spf.example.net -all", false), None);
         assert_eq!(covers("v=spf1 redirect=_spf.example.net", false), None);
         assert_eq!(covers("v=spf1 a -all", false), None);
+        // The first matching mechanism decides, negative ones too.
+        assert_eq!(covers("v=spf1 -ip4:192.0.2.10 mx -all", true), Some(false));
+        assert_eq!(covers("v=spf1 ~all mx", true), Some(false));
+        assert_eq!(
+            covers("v=spf1 mx include:_spf.x.net -all", true),
+            Some(true)
+        );
+        // An earlier term that cannot be evaluated makes it unknown.
+        assert_eq!(covers("v=spf1 include:_spf.x.net mx -all", true), None);
+        assert_eq!(covers("v=spf1 exp=explain.x.net mx -all", true), Some(true));
         // Without known IPs an ip4 range cannot be judged.
         assert_eq!(
             spf_covers("v=spf1 ip4:192.0.2.0/24 -all", host, &[], false),
@@ -1193,6 +1224,7 @@ mod tests {
                 ip: "192.0.2.10".parse().unwrap(),
                 source: "hostname".into(),
                 ptr: s(ptr),
+                ptr_error: false,
                 fcrdns,
                 lists: lists
                     .iter()
@@ -1229,6 +1261,10 @@ mod tests {
             evaluate_ptr(Some(&report(&[], false, &[])), host).status,
             Status::Error
         );
+        // A failed PTR lookup is unknown, not "no PTR record".
+        let mut failed = report(&[], false, &[]);
+        failed.ips[0].ptr_error = true;
+        assert_eq!(evaluate_ptr(Some(&failed), host).status, Status::Unknown);
 
         assert_eq!(evaluate_blocklists(None).status, Status::Unknown);
         let check = |lists: &[ListStatus]| evaluate_blocklists(Some(&report(&[], false, lists)));
@@ -1359,6 +1395,30 @@ mod tests {
         // PTR and blocklists unknown: (40 + 10 + 7.5) / 75.
         assert_eq!(body["score"]["points"], 77);
         assert_eq!(body["score"]["grade"], "B");
+    }
+
+    #[tokio::test]
+    async fn unverifiable_spf_is_unknown_not_passing() {
+        let mut dns = crate::dns::MemoryResolver::new();
+        dns.insert(
+            "example.com",
+            RecordType::Txt,
+            vec![Record::Txt("v=spf1 include:_spf.x.net -all".into())],
+        )
+        .unwrap();
+        let (status, body) = get_health(
+            wizard_state(Some(Arc::new(dns))),
+            "domain=example.com",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["checks"][1]["name"], "SPF");
+        assert_eq!(body["checks"][1]["status"], "unknown");
+        let spf = &body["publish"][1];
+        assert_eq!(spf["name"], "example.com");
+        assert_eq!(spf["status"], "unknown");
+        assert_eq!(spf["value"], "v=spf1 include:_spf.x.net -all");
     }
 
     #[tokio::test]
