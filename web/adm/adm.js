@@ -1204,8 +1204,14 @@
       ])
     );
     // The date fields are local days; the API takes Unix seconds.
-    const day = (value, plus) => (value ? String(new Date(`${value}T00:00`).getTime() / 1000 + plus) : "");
-    const params = { ...quarantineFilter, since: day(quarantineFilter.since, 0), until: day(quarantineFilter.until, 86400) };
+    // Advance by calendar day, not 86400 s, so DST days end at the next local midnight.
+    const day = (value, plus) => {
+      if (!value) return "";
+      const date = new Date(`${value}T00:00`);
+      date.setDate(date.getDate() + plus);
+      return String(date.getTime() / 1000);
+    };
+    const params = { ...quarantineFilter, since: day(quarantineFilter.since, 0), until: day(quarantineFilter.until, 1) };
     const data = await api(`/quarantine${queryString(params)}`);
     const rows = (data.messages || []).map((held) => ({
       id: held.id,

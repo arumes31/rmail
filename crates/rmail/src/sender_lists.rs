@@ -186,7 +186,8 @@ impl SenderLists {
     /// Add an admin-wide allow entry for one sender address (quarantine
     /// "release and allow"); `false` for a bad address or a database error.
     pub async fn allow_sender(&self, address: &str) -> bool {
-        let Some((pattern, Pattern::Address(_))) = parse_pattern(address) else {
+        let Some((pattern, Pattern::Address(_))) = parse_pattern(address.trim_end_matches('.'))
+        else {
             return false;
         };
         let added = sqlx::query(
