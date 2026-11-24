@@ -1804,9 +1804,17 @@
         confirmLabel: "Add",
         onConfirm: () => {
           const group = groups.find((row) => row.address === choice.value);
-          const members = (group.box.redirect_to || "").split(",").map((m) => m.trim()).filter(Boolean);
-          for (const row of list) if (row.address !== group.address && !members.includes(row.address)) members.push(row.address);
-          window.setTimeout(() => runBulk("Add to group", [group], (row) => api("/mailboxes", "POST", { address: row.address, redirect_to: members.join(",") })), 0);
+          // Re-read the members just before writing, so a member another admin
+          // added since this page loaded is kept.
+          const add = async (row) => {
+            const domain = row.address.split("@")[1];
+            const fresh = ((await api(`/mailboxes?domain=${encodeURIComponent(domain)}`)).mailboxes || []).find((box) => box.address === row.address);
+            if (!fresh) throw new Error(t("The group no longer exists."));
+            const members = (fresh.redirect_to || "").split(",").map((m) => m.trim()).filter(Boolean);
+            for (const item of list) if (item.address !== row.address && !members.includes(item.address)) members.push(item.address);
+            return api("/mailboxes", "POST", { address: row.address, redirect_to: members.join(",") });
+          };
+          window.setTimeout(() => runBulk("Add to group", [group], add), 0);
           return true;
         },
       });
@@ -1989,17 +1997,22 @@
     const panel = node("div", "adm-page");
     panel.setAttribute("role", "tabpanel");
     main.append(bar, panel);
+    // Each load fills its own container; a slower earlier tab is dropped.
+    let shown = 0;
     const show = async (index) => {
+      const seq = ++shown;
       [...bar.children].forEach((tab, i) => {
         tab.classList.toggle("is-selected", i === index);
         tab.setAttribute("aria-selected", String(i === index));
       });
-      panel.textContent = "";
+      panel.replaceChildren(node("div", "adm-listempty", t("Loading...")));
+      const pane = node("div");
       try {
-        await tabs[index][1](panel);
+        await tabs[index][1](pane);
       } catch (error) {
-        handleError(error, panel);
+        if (seq === shown) handleError(error, pane);
       }
+      if (seq === shown) panel.replaceChildren(pane);
     };
     tabs.forEach(([label], index) => {
       const tab = button(label, "adm-secnav__item", () => show(index));
@@ -3175,13 +3188,19 @@
       const notifySection = node("div", "adm-form__section");
       notifySection.appendChild(node("h3", "", t("notice mails")));
       const box = checkbox(notifySection, "Mail users when their mailbox reaches 80 % and 95 % of its quota", notify.enabled);
+      let confirmed = Boolean(notify.enabled);
       box.addEventListener("change", async () => {
+        // Disabled while saving: one request at a time.
+        box.disabled = true;
         try {
-          await api("/quota/notify", "PUT", { enabled: box.checked });
-          toast(box.checked ? "Quota notices on." : "Quota notices off.");
+          const saved = await api("/quota/notify", "PUT", { enabled: box.checked });
+          confirmed = Boolean(saved.enabled);
+          toast(confirmed ? "Quota notices on." : "Quota notices off.");
         } catch (error) {
-          box.checked = !box.checked;
           handleError(error);
+        } finally {
+          box.checked = confirmed;
+          box.disabled = false;
         }
       });
       notifySection.appendChild(node("div", "adm-field__help", t("One mail per crossing, not repeated while the mailbox stays above it. Uses the usage of the last recalculation.")));

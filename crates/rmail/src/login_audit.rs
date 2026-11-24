@@ -209,6 +209,7 @@ impl LoginAuditor {
         tls: bool,
         now_unix: u64,
     ) -> String {
+        let login = username;
         let username = sanitize_username(username);
         let mut line = String::with_capacity(160);
         let _ = write!(
@@ -240,7 +241,8 @@ impl LoginAuditor {
         }
         self.track(outcome, peer, now_unix);
         if outcome == LoginOutcome::Success {
-            crate::last_seen::touch(&username, service.as_str());
+            // The full login, not the shortened copy kept for the log line.
+            crate::last_seen::touch(login, service.as_str());
         }
         if let Ok(mut records) = self.records.lock() {
             if records.len() == self.capacity {
@@ -311,6 +313,27 @@ mod tests {
 
     fn peer() -> IpAddr {
         "203.0.113.7".parse().unwrap()
+    }
+
+    #[test]
+    fn last_activity_keeps_the_full_login_beyond_the_log_cut() {
+        let address = format!("{}@long.example.test", "l".repeat(150));
+        assert!(address.len() > MAX_USERNAME_BYTES);
+        let line = LoginAuditor::new(4).record(
+            LoginService::Imap,
+            LoginOutcome::Success,
+            &address,
+            peer(),
+            true,
+            1,
+        );
+        assert!(!line.contains("@long.example.test"), "the log line is cut");
+        assert_eq!(
+            crate::last_seen::pending()
+                .get(&address)
+                .map(|(_, via)| *via),
+            Some("imap")
+        );
     }
 
     #[test]

@@ -37,6 +37,8 @@
     address: "",
     // A shared mailbox on screen (read-only), or null for the own one.
     shared: null,
+    // Bumped on every mailbox switch; answers to older mail calls are dropped.
+    mailboxGen: 0,
     folders: [],
     folder: "INBOX",
     messages: [],
@@ -127,9 +129,12 @@
     if (state.token) headers.Authorization = `Bearer ${state.token}`;
     // In a shared mailbox every mail call names it, so the server reads it or
     // refuses (writes, sending) instead of acting on the own mailbox.
-    if (state.shared && path.startsWith("/mail/") && !OWN_ROUTES.includes(path.split("?")[0])) {
-      headers["X-Rmail-Mailbox"] = state.shared;
-    }
+    const scoped = path.startsWith("/mail/") && !OWN_ROUTES.includes(path.split("?")[0]);
+    if (state.shared && scoped) headers["X-Rmail-Mailbox"] = state.shared;
+    // An answer about the mailbox shown before a switch never completes, so
+    // no caller renders or acts on another mailbox's folders or uids.
+    const generation = state.mailboxGen;
+    const stale = () => scoped && generation !== state.mailboxGen;
     if (opts.body) headers["Content-Type"] = "application/json";
     const response = await fetch(`/api/v1/user${path}`, {
       method: opts.method || "GET",
@@ -140,12 +145,16 @@
       signOut(false);
       throw new Error("Your session has ended. Sign in again.");
     }
+    if (stale()) return new Promise(() => {});
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
+      if (stale()) return new Promise(() => {});
       throw new Error(data.error || `Request failed (${response.status})`);
     }
     if (opts.raw) return response;
-    return response.status === 204 ? null : response.json();
+    const data = response.status === 204 ? null : await response.json();
+    if (stale()) return new Promise(() => {});
+    return data;
   }
 
   // ---- sign-in -------------------------------------------------------------
@@ -457,6 +466,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   function switchMailbox(address) {
+    state.mailboxGen += 1;
     state.shared = address;
     const badge = el("web-delegated");
     badge.hidden = !address;
@@ -469,6 +479,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     state.anchor = null;
     state.rowGroups = [];
     state.messages = [];
+    state.folders = [];
+    // Nothing of the previous mailbox stays on screen or clickable.
+    el("web-messages").textContent = "";
+    el("web-messages").classList.remove("is-search-all");
+    el("web-nav").textContent = "";
+    el("web-search").value = "";
+    el("web-search-clear").hidden = true;
     clearReading();
     loadFolders()
       .then(() => openFolder("INBOX"))

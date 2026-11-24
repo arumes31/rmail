@@ -362,6 +362,7 @@
       "Eine Mail pro Überschreitung, keine Wiederholung, solange das Postfach darüber bleibt. Verwendet die Belegung der letzten Neuberechnung.",
     "Quota notices on.": "Kontingent-Hinweise an.",
     "Quota notices off.": "Kontingent-Hinweise aus.",
+    "The group no longer exists.": "Die Gruppe existiert nicht mehr.",
   };
 
   const TABLES = { de: DE };
