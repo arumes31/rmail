@@ -1244,12 +1244,14 @@ fn search_all(
             hit["folder"] = Value::from(entry.name.clone());
             hit
         }));
-        // Out of budget or full: later folders go unsearched, so say so.
-        if cut || found.len() >= SEARCH_RESULTS {
+        // Every folder is searched (each yields at most SEARCH_RESULTS) so the
+        // newest hits win whatever the folder order; only the budget stops early.
+        if cut {
             truncated = true;
             break;
         }
     }
+    truncated |= found.len() >= SEARCH_RESULTS;
     found.sort_by_key(|hit| {
         std::cmp::Reverse(arrival_secs(hit["internal_date"].as_str().unwrap_or("")))
     });
