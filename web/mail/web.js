@@ -419,12 +419,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     document.querySelector('[data-action="new-folder"]').disabled = false;
     el("web-list-empty").hidden = true;
     loadFolders().then(() => openFolder(state.folder));
+    streamMail();
   }
 
   async function signOut(revoke) {
     if (revoke && state.token) await api("/session", { method: "DELETE" }).catch(() => {});
     state.token = null;
+    if (streamAbort) streamAbort.abort();
     recentRecipients = null;
+    knownSenders = null;
     contactsCache = [];
     storage("clear");
     document.body.classList.remove("web--in");
@@ -1218,12 +1221,42 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // iCalendar DATE / DATE-TIME (20261119T100000Z) in the reader's locale;
   // anything else is shown as sent. Times without Z are floating or TZID-bound.
   function icalTime(value) {
-    const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z?))?$/.exec(value);
-    if (!m) return value;
-    const [, y, mo, d, h, mi, s, utc] = m;
-    if (h === undefined) return new Date(+y, mo - 1, +d).toLocaleDateString();
-    const date = utc ? new Date(Date.UTC(+y, mo - 1, +d, +h, +mi, +s)) : new Date(+y, mo - 1, +d, +h, +mi, +s);
+    const date = icalDate(value);
+    if (!date) return value;
+    if (!/T/.test(value)) return date.toLocaleDateString();
     return date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  }
+
+  // The same values as a Date (null when not one); like the calendar view, a
+  // TZID-bound time is read as local time.
+  function icalDate(value) {
+    const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z?))?$/.exec(value || "");
+    if (!m) return null;
+    const [, y, mo, d, h, mi, s, utc] = m;
+    if (h === undefined) return new Date(+y, mo - 1, +d);
+    return utc ? new Date(Date.UTC(+y, mo - 1, +d, +h, +mi, +s)) : new Date(+y, mo - 1, +d, +h, +mi, +s);
+  }
+
+  // The user's own events overlapping the invitation's time.
+  // shortcut: only the invitation's first occurrence is checked, not its repeats.
+  async function inviteConflicts(invite) {
+    const start = icalDate(invite.start);
+    if (!start) return [];
+    const allDay = !/T/.test(invite.start);
+    const end = icalDate(invite.end) || (allDay ? calAddDays(start, 1) : new Date(start.getTime() + 3600000));
+    const day = (date, offset) => {
+      const d = new Date(date.getTime() + offset * 86400000);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    };
+    const data = await api(`/calendar/events?from=${day(start, -1)}&to=${day(end, 1)}`);
+    return (data.events || []).filter((event) => {
+      if (event.owner && state.address && event.owner.toLowerCase() !== state.address.toLowerCase()) return false; // shared with me
+      const from = new Date(event.all_day ? `${event.start}T00:00:00` : event.start);
+      const until = event.end ? new Date(event.all_day ? `${event.end}T00:00:00` : event.end) : event.all_day ? calAddDays(from, 1) : from;
+      // The invitation itself, once accepted.
+      if (invite.uid && event.ical_uid === invite.uid) return false;
+      return from < end && until > start;
+    });
   }
 
   // A calendar invitation: what, when, and Accept / Tentative / Decline.
@@ -1233,9 +1266,17 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const info = node("div", "web-invite__info", "Calendar invitation");
     box.appendChild(info);
     api(`/mail/invite?${query}`).then((invite) => {
-      const when = invite.start ? ` · ${icalTime(invite.start)}` : "";
+      const at = invite.start ? ` · ${icalTime(invite.start)}` : "";
       const where = invite.location ? ` · ${invite.location}` : "";
-      info.textContent = `Invitation: ${invite.summary || "(no title)"}${when}${where}`;
+      info.textContent = `Invitation: ${invite.summary || "(no title)"}${at}${where}`;
+      inviteConflicts(invite).then((events) => {
+        if (!events.length) return;
+        const names = events.slice(0, 3).map((event) => `${event.summary || t("(no title)")} (${when(event)})`).join("; ");
+        const more = events.length > 3 ? ` ${t("and {count} more", { count: events.length - 3 })}` : "";
+        const notice = node("div", "web-invite__conflicts");
+        notice.append(icon("Warning"), document.createTextNode(` ${t("Conflicts with: {events}", { events: names })}${more}`));
+        info.after(notice);
+      }).catch(() => {});
     }).catch(() => box.remove());
     for (const [partstat, label] of [["ACCEPTED", "Accept"], ["TENTATIVE", "Tentative"], ["DECLINED", "Decline"]]) {
       const button = node("button", "mt-btn", label);
@@ -1325,6 +1366,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const notice = node("div", "web-security web-security--warning");
       notice.append(icon("Warning"), document.createTextNode(` ${text}`));
       reading.appendChild(notice);
+    }
+    // First mail from someone unknown: not a contact, not trusted, never written to.
+    if (address && !data.trusted && address !== state.address.toLowerCase() && !/^(sent|drafts)$/i.test(data.folder || "")) {
+      knownSender(address).then((known) => {
+        if (known !== false) return;
+        const notice = node("div", "web-security");
+        notice.append(icon("Info"), document.createTextNode(` ${t("First message from this sender.")}`));
+        header.after(notice);
+      });
     }
     const SECURITY = {
       "pgp-signed": ["Lock", "Signed with PGP. The signature is not checked here; open the message in a PGP-capable app to verify it."],
@@ -1537,6 +1587,106 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   function downloadEml(message) {
     const name = (message.subject || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "").trim() || "message";
     download(message.uid, { name: `${name}.eml` }, `/mail/source?folder=${encodeURIComponent(message.folder)}&uid=${message.uid}&download=true`);
+  }
+
+  // Tasks have no link field: the note carries this fixed (untranslated)
+  // line, uid then folder, which the task details turn into "Open message".
+  const TASK_MAIL = /^rmail-message: (\d+) (.+)$/m;
+
+  function createTaskFrom(message) {
+    const form = node("div");
+    const title = node("input", "mt-input");
+    title.maxLength = 250;
+    title.value = (message.subject || t("(no subject)")).slice(0, 250);
+    const due = node("input", "mt-input");
+    due.type = "date";
+    form.append(labelled(t("Title"), title), labelled(t("Due date"), due));
+    dialog(t("Create task"), form, t("Create"), async () => {
+      const summary = title.value.trim();
+      if (!summary) return false;
+      const notes = `${t("From {sender}", { sender: (message.from || "").slice(0, 500) })}\nrmail-message: ${message.uid} ${state.folder}`;
+      try {
+        await api("/tasks", { method: "POST", body: { summary, due: due.value || null, notes } });
+        toast(t("Task created."));
+      } catch (error) {
+        toast(error.message, "error");
+        return false;
+      }
+    });
+    title.focus();
+    title.select();
+  }
+
+  async function openLinkedMessage(uid, folder) {
+    showView("mail");
+    const target = findFolder(folder);
+    if (!target) {
+      toast(t("The folder {folder} no longer exists.", { folder }), "error");
+      return;
+    }
+    await openFolder(target.name);
+    // Someone went elsewhere meanwhile: the same uid there is another message.
+    if (state.folder !== target.name || el("web-view")) return;
+    // A moved or deleted message: openMessage reports that it is not found.
+    openMessage(uid);
+  }
+
+  // Block: an inbox rule "From contains <address> -> Delete" ahead of the
+  // others, then the message (optionally every one from the sender in this
+  // folder) to Junk. Unblocking is removing that rule in Settings.
+  async function blockSender(address, uid) {
+    // Fixed now: the user may switch folders while this waits.
+    const folder = state.folder;
+    let settings;
+    try {
+      settings = await api("/mail/settings");
+    } catch (error) {
+      toast(error.message, "error");
+      return;
+    }
+    if (settings.custom_script) {
+      toast(t("Your filters are a hand-written Sieve script, which blocking would replace. Add the block to the script in Settings instead."), "error");
+      return;
+    }
+    const lower = address.toLowerCase();
+    const rules = settings.rules || [];
+    // An earlier block of the same address (also an old single-condition or
+    // turned-off one) is replaced by the new rule at the front, not repeated.
+    const isBlock = (r) => {
+      const conditions = r.conditions && r.conditions.length ? r.conditions : [{ field: r.field, contains: r.contains }];
+      return r.action === "delete" && conditions.length === 1 && conditions[0].field === "from" && String(conditions[0].contains).toLowerCase() === lower;
+    };
+    const exists = rules.some(isBlock);
+    // The cap counts rules that are turned off too.
+    if (!exists && rules.length >= 50) {
+      toast(t("You already have 50 rules, the most allowed. Remove one in Settings first."), "error");
+      return;
+    }
+    const box = node("div");
+    box.appendChild(node("p", "", t("Mail from {address} will be deleted when it arrives, and this message moves to Junk. To unblock, remove the rule in Settings.", { address })));
+    const all = node("input");
+    all.type = "checkbox";
+    const allRow = node("label", "web-setting");
+    allRow.append(all, node("span", "", t("Also move every message from {address} in this folder to Junk", { address })));
+    box.appendChild(allRow);
+    dialog(t("Block sender"), box, t("Block"), async () => {
+      try {
+        const rule = { conditions: [{ field: "from", contains: address }], action: "delete" };
+        await api("/mail/settings", { method: "PUT", body: { vacation: settings.vacation, rules: [rule, ...rules.filter((r) => !isBlock(r))], spam_to_junk: settings.spam_to_junk } });
+        let uids = [uid];
+        if (all.checked) {
+          const found = await api(`/mail/search?folder=${encodeURIComponent(folder)}&q=${encodeURIComponent(`from:${address}`)}`);
+          const same = found.messages.filter((m) => addressesOf(m.from).some((a) => a.toLowerCase() === lower)).map((m) => m.uid);
+          uids = [...new Set([uid, ...same])].slice(0, 1000);
+        }
+        const done = t("Blocked {address}.", { address });
+        if (folder.toLowerCase() === "junk") toast(done);
+        else moveTo("Junk", done, uids, folder);
+      } catch (error) {
+        toast(error.message, "error");
+        return false;
+      }
+    });
   }
 
   // List-Unsubscribe: a mailto link opens a prefilled message, an https link
@@ -1868,7 +2018,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const sender = bulk ? null : (/<([^<>@\s]+@[^<>\s]+)>/.exec(message.from || "") || [])[1] || (/\S+@\S+/.exec(message.from || "") || [])[0];
     if (sender) {
       entries.push([t("Create rule…"), () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
+      if (sender.toLowerCase() !== state.address.toLowerCase()) entries.push([t("Block sender"), () => blockSender(sender, message.uid)]);
     }
+    if (!bulk) entries.push([t("Create task…"), () => createTaskFrom(message)]);
     // The message open in the reading pane (a right-clicked row is opened first).
     const open = !bulk && current && current.uid === message.uid ? current : null;
     if (open) {
@@ -2377,6 +2529,30 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const name = match ? match[1].trim().replace(/^"|"$/g, "") : "";
       return { name, address };
     }).filter((r) => r.address.includes("@"));
+  }
+
+  // Whether `address` is a contact or someone the user wrote to; null when
+  // that cannot be told (a failed load shows no "first message" banner).
+  // shortcut: "wrote to" is the To of the newest 200 Sent messages (as for
+  // suggestions); a bounded server lookup would cover all of Sent.
+  let knownSenders = null;
+  function knownSender(address) {
+    if (!knownSenders) {
+      knownSenders = Promise.all([api("/contacts"), api("/mail/messages?folder=Sent&limit=200")])
+        .then(([contacts, sent]) => {
+          const known = new Set();
+          for (const c of contacts.contacts || []) {
+            for (const a of [c.email, ...(c.emails || []).map((e) => e.value)]) if (a) known.add(a.toLowerCase());
+          }
+          for (const m of sent.messages || []) for (const r of splitRecipients(m.to)) known.add(r.address.toLowerCase());
+          return known;
+        })
+        .catch(() => {
+          knownSenders = null;
+          return null;
+        });
+    }
+    return knownSenders.then((known) => (known ? known.has(address) : null));
   }
 
   // Suggestions: contacts, then people the user wrote to recently (the To of
@@ -5643,6 +5819,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     notes.setAttribute("aria-label", "Note");
     notes.addEventListener("change", () => { if (notes.value !== t.notes) tdChange(t, { notes: notes.value }); });
     notesBox.appendChild(notes);
+    const linked = TASK_MAIL.exec(t.notes);
+    if (linked) notesBox.appendChild(tdButton(i18n.t("Open message"), "mt-btn mt-btn--link", () => openLinkedMessage(Number(linked[1]), linked[2])));
     scroll.appendChild(notesBox);
     panel.appendChild(scroll);
     // Footer: close, dates, delete
@@ -6359,15 +6537,17 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   let lastUnread = null;
 
-  async function pollNewMail() {
+  // `reload`: the open folder's message count changed (a push event).
+  async function pollNewMail(reload) {
     if (!state.token) return;
     try {
       const data = await api("/mail/folders");
       const inbox = data.folders.find((f) => f.name === "INBOX");
       const unread = inbox ? inbox.unread : 0;
       document.title = unread ? `(${unread}) Mail - Rmail` : "Mail - Rmail";
-      if (lastUnread !== null && unread > lastUnread) {
-        if (state.folder === "INBOX" && state.offset === 0 && !el("web-search").value) loadMessages();
+      const grew = lastUnread !== null && unread > lastUnread;
+      if ((reload || (grew && state.folder === "INBOX")) && state.offset === 0 && !el("web-search").value) loadMessages();
+      if (grew) {
         loadFolders().catch(() => {});
         if (window.Notification && Notification.permission === "granted" && document.hidden) {
           new Notification("New mail", { body: `${unread - lastUnread} new message(s)` });
@@ -6378,7 +6558,77 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       // Next poll tries again.
     }
   }
-  window.setInterval(pollNewMail, 60000);
+
+  // Push: the server streams folder counts over fetch, so the token stays in
+  // the Authorization header (never in a URL). Polling is the fallback and
+  // runs whenever nothing (event or keepalive) arrived for a minute, for
+  // example behind a proxy that buffers the stream.
+  let streamSeen = 0;
+  let streamAbort = null;
+  let streamRetry = 0;
+
+  async function streamMail() {
+    if (!state.token || streamAbort) return;
+    const abort = new AbortController();
+    streamAbort = abort;
+    let wait = 1000; // the server ends a stream after ten minutes: reconnect soon
+    try {
+      const response = await fetch("/api/v1/user/mail/events", { headers: { Authorization: `Bearer ${state.token}` }, signal: abort.signal });
+      if (response.status === 401) {
+        signOut(false);
+        return;
+      }
+      if (!response.ok || !response.body) throw new Error(`events: ${response.status}`);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let received = false;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        // rmail sends LF; CRLF (a rewriting proxy) is read the same.
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+        for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
+          const data = buffer.slice(0, end).split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5)).join("\n");
+          buffer = buffer.slice(end + 2);
+          // Only a whole event or keepalive counts as alive (and holds off polling).
+          received = true;
+          streamSeen = Date.now();
+          streamRetry = 0;
+          if (data) mailChanged(JSON.parse(data).folders || []);
+        }
+      }
+      if (!received) throw new Error("events: closed");
+    } catch (_) {
+      // Too many streams (429), no server support, network down: back off.
+      wait = Math.min(300000, 2000 * 2 ** ++streamRetry);
+    } finally {
+      if (streamAbort === abort) streamAbort = null;
+    }
+    if (state.token && !abort.signal.aborted) window.setTimeout(streamMail, wait);
+  }
+
+  // Folder counts from the stream (all of them first): refresh what changed.
+  function mailChanged(folders) {
+    const known = new Map(state.folders.map((f) => [f.name, f]));
+    const changed = folders.some((f) => !known.has(f.name) || known.get(f.name).total !== f.total || known.get(f.name).unread !== f.unread);
+    // Against the list on screen, not the folder pane (another refresh may
+    // have updated that first).
+    const open = folders.find((f) => f.name === state.folder);
+    const stale = Boolean(open && !state.search && open.total !== state.total);
+    if (!changed && !stale) return;
+    loadFolders().catch(() => {});
+    pollNewMail(stale);
+  }
+
+  // Counts miss a change that keeps them equal (one message gone, one new in
+  // the same few seconds): with a live stream the open list is still reloaded
+  // every five minutes.
+  let pollTicks = 0;
+  window.setInterval(() => {
+    if (Date.now() - streamSeen > 60000) pollNewMail();
+    else if (++pollTicks % 5 === 0) pollNewMail(true);
+  }, 60000);
 
   // Event reminders while the page is open (no server push): the next four
   // weeks are reloaded every 15 minutes, the calendar view refreshes them too.
@@ -6476,6 +6726,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   });
 
   // ---- start ---------------------------------------------------------------
+
+  // Installable app: the worker caches only the static page and assets (sw.js).
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/web/sw.js", { scope: "/web/" }).catch(() => {});
 
   // Organization name in the header (public branding endpoint).
   fetch("/api/v1/branding")

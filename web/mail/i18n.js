@@ -224,6 +224,30 @@
     "Undone.": "Rückgängig gemacht.",
     "Resize folder pane": "Ordnerbereich anpassen",
     "Resize message list": "Nachrichtenliste anpassen",
+    // Message to task, block sender, new senders, invitation conflicts
+    "Create task…": "Aufgabe erstellen…",
+    "Create task": "Aufgabe erstellen",
+    "(no subject)": "(kein Betreff)",
+    Title: "Titel",
+    "Due date": "Fälligkeitsdatum",
+    Create: "Erstellen",
+    "From {sender}": "Von {sender}",
+    "Task created.": "Aufgabe erstellt.",
+    "Open message": "Nachricht öffnen",
+    "The folder {folder} no longer exists.": "Der Ordner {folder} existiert nicht mehr.",
+    "Block sender": "Absender blockieren",
+    Block: "Blockieren",
+    "Blocked {address}.": "{address} blockiert.",
+    "Your filters are a hand-written Sieve script, which blocking would replace. Add the block to the script in Settings instead.":
+      "Ihre Filter sind ein selbst geschriebenes Sieve-Skript, das durch das Blockieren ersetzt würde. Ergänzen Sie die Sperre stattdessen im Skript in den Einstellungen.",
+    "You already have 50 rules, the most allowed. Remove one in Settings first.":
+      "Sie haben bereits 50 Regeln, das Maximum. Entfernen Sie zuerst eine in den Einstellungen.",
+    "Mail from {address} will be deleted when it arrives, and this message moves to Junk. To unblock, remove the rule in Settings.":
+      "E-Mails von {address} werden beim Eingang gelöscht, und diese Nachricht wird nach Junk verschoben. Zum Entsperren entfernen Sie die Regel in den Einstellungen.",
+    "Also move every message from {address} in this folder to Junk": "Auch alle Nachrichten von {address} in diesem Ordner nach Junk verschieben",
+    "First message from this sender.": "Erste Nachricht von diesem Absender.",
+    "Conflicts with: {events}": "Überschneidet sich mit: {events}",
+    "and {count} more": "und {count} weitere",
   };
 
   // Names of the standard top-level folders (the folder "Archive" is a noun,

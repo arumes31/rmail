@@ -561,6 +561,21 @@ dependency/            Dependency inventory and CVE audit
   collapsible subfolders whose unread mail counts on the parent. Pins and
   labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
   format (at most 26 per folder), so IMAP apps and migrated Dovecot mail share them.
+  A message can become a To Do task (its note links back to the message) or
+  block its sender (an inbox rule "From contains -> Delete" plus a move to
+  Junk; refused while a hand-written Sieve script is in use); a banner marks
+  the first message from someone who is not a contact, not trusted and not
+  in the newest 200 sent messages; invitations show overlapping events of
+  your own calendar. New mail arrives by push (`GET /api/v1/user/mail/events`,
+  read with `fetch` so the token stays in the Authorization header; at most
+  3 streams per account and 200 in all, ended after 10 minutes or when the
+  session ends) with polling as the fallback.
+  The webmail is an installable app (manifest and a service worker at
+  `/web/sw.js`, scope `/web/`). This is safe because the worker caches only
+  the static app shell (page, CSS, JS, fonts) under the asset version of the
+  deploy, so a deploy replaces it; it never intercepts or stores API
+  responses, mail or attachments, so nothing is readable offline. The token
+  still lives only in the tab's sessionStorage.
 - **Web admin**: admin center at `/adm/` for domains, mailboxes,
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
   passkeys for admins, and API tokens. Its settings pages show the running configuration

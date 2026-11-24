@@ -2332,6 +2332,7 @@ body.web.is-dark {
 .web-security { margin: 8px 0; padding: 8px 12px; background: var(--mt-bg); border-left: 3px solid var(--mt-accent); font-size: 13px; }
 .web-invite { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .web-invite__info { flex: 1 1 100%; }
+.web-invite__conflicts { flex: 1 1 100%; color: var(--mt-warning-text); }
 
 .web-event__repeat-end {
   display: flex;

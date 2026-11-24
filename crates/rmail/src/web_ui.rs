@@ -33,6 +33,10 @@ const SELAWIK_REGULAR: &[u8] = include_bytes!("../../../web/shared/fonts/selawik
 const SELAWIK_LIGHT: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-light.ttf");
 const SELAWIK_BOLD: &[u8] = include_bytes!("../../../web/shared/fonts/selawik-bold.ttf");
 const LUCIDE_ICONS: &[u8] = include_bytes!("../../../web/shared/fonts/lucide.woff2");
+const SW_JS: &str = include_str!("../../../web/mail/sw.js");
+const WEB_MANIFEST: &str = include_str!("../../../web/mail/manifest.webmanifest");
+const ICON_192: &[u8] = include_bytes!("../../../web/mail/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../../../web/mail/icon-512.png");
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; \
 style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; \
@@ -48,6 +52,7 @@ where
         .route("/", get(webmail_redirect))
         .route("/web", get(web_page))
         .route("/web/", get(web_page))
+        .route("/web/sw.js", get(service_worker))
         .route("/adm", get(adm_page))
         .route("/adm/", get(adm_page))
         .route("/quarantine", get(quarantine_page))
@@ -64,28 +69,6 @@ where
 /// Manager's "cache assets" keeps them 30 minutes), so without a new URL a
 /// deploy would run old scripts against the new server.
 fn versioned(page: &str) -> String {
-    use sha2::{Digest, Sha256};
-    static TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let mut hash = Sha256::new();
-        for asset in [
-            BASE_CSS,
-            ICONS_CSS,
-            WEB_CSS,
-            WEB_JS,
-            I18N_JS,
-            ADM_CSS,
-            ADM_JS,
-            ADM_I18N_JS,
-            PASSKEYS_JS,
-            QUARANTINE_JS,
-        ] {
-            hash.update(asset.as_bytes());
-        }
-        hash.finalize()[..5]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    });
     let mut out = String::with_capacity(page.len() + 128);
     let mut rest = page;
     while let Some(at) = rest.find("\"/assets/") {
@@ -100,6 +83,59 @@ fn versioned(page: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The hash of every asset: the `?v=` tag and the service worker's cache name.
+static TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for asset in [
+        BASE_CSS,
+        ICONS_CSS,
+        WEB_CSS,
+        WEB_JS,
+        I18N_JS,
+        ADM_CSS,
+        ADM_JS,
+        ADM_I18N_JS,
+        PASSKEYS_JS,
+        QUARANTINE_JS,
+        SW_JS,
+        WEB_MANIFEST,
+    ] {
+        hash.update(asset.as_bytes());
+    }
+    hash.finalize()[..5]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+});
+
+/// The worker with this deploy's version and app shell: the page plus the
+/// exact asset URLs it loads (versioned page, fonts from the stylesheet).
+static SERVICE_WORKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut shell = vec!["/web/".to_owned()];
+    for text in [WEB_PAGE.as_str(), ICONS_CSS] {
+        for src in text.split("\"/assets/").skip(1) {
+            if let Some(len) = src.find('"') {
+                shell.push(format!("/assets/{}", &src[..len]));
+            }
+        }
+    }
+    SW_JS.replace("__VERSION__", &TAG).replace(
+        "__SHELL__",
+        &serde_json::to_string(&shell).unwrap_or_else(|_| "[]".into()),
+    )
+});
+
+/// Served from `/web/` so its default scope is the web client only.
+async fn service_worker() -> Response {
+    let mut response = Response::new(Body::from(SERVICE_WORKER.as_str()));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    finish(response, "no-cache", false)
 }
 
 static WEB_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| versioned(WEB_HTML));
@@ -179,6 +215,13 @@ async fn asset(Path(path): Path<String>) -> Response {
             "text/javascript; charset=utf-8",
             "public, max-age=3600",
         ),
+        "web.webmanifest" => static_body(
+            WEB_MANIFEST.as_bytes(),
+            "application/manifest+json",
+            "public, max-age=3600",
+        ),
+        "icon-192.png" => static_body(ICON_192, "image/png", "public, max-age=3600"),
+        "icon-512.png" => static_body(ICON_512, "image/png", "public, max-age=3600"),
         "fonts/selawik-regular.ttf" => static_body(
             SELAWIK_REGULAR,
             "font/ttf",
@@ -291,6 +334,60 @@ mod tests {
             page.matches("?v=").count(),
             WEB_HTML.matches("\"/assets/").count()
         );
+    }
+
+    #[tokio::test]
+    async fn the_installable_app_caches_only_the_versioned_shell() {
+        use tower::ServiceExt as _;
+        let router: Router = router();
+        let get = |uri: &str| {
+            router
+                .clone()
+                .oneshot(axum::http::Request::get(uri).body(Body::empty()).unwrap())
+        };
+        let response = get("/web/sw.js").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+        // Scope /web/ is the worker's own directory: no wider scope is granted.
+        assert!(response.headers().get("service-worker-allowed").is_none());
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let worker = String::from_utf8(body.to_vec()).unwrap();
+        assert!(worker.contains(&format!("\"rmail-shell-{}\"", *TAG)));
+        let start = worker.find("const SHELL = ").unwrap() + "const SHELL = ".len();
+        let end = start + worker[start..].find(';').unwrap();
+        let shell: Vec<String> = serde_json::from_str(&worker[start..end]).unwrap();
+        assert_eq!(shell[0], "/web/");
+        assert!(shell.contains(&format!("/assets/web.js?v={}", *TAG)));
+        assert!(shell.contains(&"/assets/fonts/lucide.woff2".to_owned()));
+        // Install fails as a whole if one URL is missing; nothing from the API.
+        for url in &shell {
+            assert!(!url.contains("/api/"), "{url}");
+            assert_eq!(get(url).await.unwrap().status(), StatusCode::OK, "{url}");
+        }
+
+        let manifest = get("/assets/web.webmanifest").await.unwrap();
+        assert_eq!(
+            manifest.headers()[header::CONTENT_TYPE],
+            "application/manifest+json"
+        );
+        let body = axum::body::to_bytes(manifest.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(manifest["scope"], "/web/");
+        assert_eq!(manifest["start_url"], "/web/");
+        for icon in manifest["icons"].as_array().unwrap() {
+            let response = get(icon["src"].as_str().unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        }
+        assert!(WEB_HTML.contains("rel=\"manifest\" href=\"/assets/web.webmanifest\""));
     }
 
     #[test]

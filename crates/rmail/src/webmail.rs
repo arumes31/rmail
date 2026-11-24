@@ -14,6 +14,9 @@
 //!                                 "auth" (own Authentication-Results), "unsubscribe"
 //! GET  /api/v1/user/mail/source?folder=INBOX&uid=7  raw message as text (first 5 MB)
 //! GET  /api/v1/user/mail/source?folder=INBOX&uid=7&download=true   the whole .eml
+//! GET  /api/v1/user/mail/events   text/event-stream: `data: {"folders":[{name,total,unread}]}`
+//!                                 for INBOX and subscribed folders whose counts changed
+//!                                 (all of them first); `: keepalive` every 25 s
 //! GET  /api/v1/user/mail/search?folder=INBOX&q=invoice              headers + small bodies
 //! GET  /api/v1/user/mail/search?all=true&q=invoice   every folder; each hit has "folder"
 //!                                 q: words, "phrases", from: to: subject: body:
@@ -107,6 +110,8 @@ pub struct WebmailState {
     /// Each search may read up to SEARCH_TOTAL_BYTES: how many run at once,
     /// server-wide and per account.
     searches: BodySlots,
+    /// Accounts with an open change stream (`mail/events`), one entry each.
+    event_streams: std::sync::Mutex<Vec<String>>,
 }
 
 impl WebmailState {
@@ -126,6 +131,7 @@ impl WebmailState {
             authserv: None,
             queue: std::sync::OnceLock::new(),
             searches: BodySlots::new(4, 1),
+            event_streams: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -185,6 +191,7 @@ impl WebmailState {
             .route("/api/v1/user/mail/messages", get(messages))
             .route("/api/v1/user/mail/message", get(message))
             .route("/api/v1/user/mail/search", get(search))
+            .route("/api/v1/user/mail/events", get(mail_events))
             .route("/api/v1/user/mail/attachment", get(attachment))
             .route("/api/v1/user/mail/attachments.zip", get(attachments_zip))
             .route("/api/v1/user/mail/source", get(source))
@@ -421,6 +428,206 @@ async fn folders(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> 
         Ok(Json(json!({ "folders": folders })).into_response())
     })
     .await
+}
+
+/// Change streams the server keeps open, and per account (tabs, devices).
+const EVENT_STREAMS: usize = 200;
+const EVENT_STREAMS_PER_USER: usize = 3;
+/// How often a stream compares the folders' change tokens.
+const EVENT_POLL: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(50)
+} else {
+    std::time::Duration::from_secs(5)
+};
+/// A comment line this often keeps proxies from closing a quiet stream.
+const EVENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(25);
+/// Streams end after this long; the reconnect passes the session check
+/// (grant re-validation) again.
+const EVENT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+/// Subscribed folders a stream watches besides INBOX.
+const EVENT_FOLDERS: usize = 100;
+
+/// One open change stream; dropping it frees the account's share.
+struct EventSlot {
+    state: Arc<WebmailState>,
+    user: String,
+}
+
+impl EventSlot {
+    fn acquire(state: &Arc<WebmailState>, user: &str) -> Option<Self> {
+        let user = user.to_ascii_lowercase();
+        let mut open = state
+            .event_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if open.len() >= EVENT_STREAMS
+            || open.iter().filter(|u| **u == user).count() >= EVENT_STREAMS_PER_USER
+        {
+            return None;
+        }
+        open.push(user.clone());
+        Some(Self {
+            state: state.clone(),
+            user,
+        })
+    }
+}
+
+impl Drop for EventSlot {
+    fn drop(&mut self) {
+        let mut open = self
+            .state
+            .event_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = open.iter().position(|u| *u == self.user) {
+            open.swap_remove(i);
+        }
+    }
+}
+
+/// Last change token and counts per watched folder.
+type FolderMarks = BTreeMap<String, (Option<Vec<std::time::SystemTime>>, (usize, usize))>;
+
+struct EventStream {
+    slot: EventSlot,
+    headers: HeaderMap,
+    mailbox: Option<UserMailbox>,
+    marks: FolderMarks,
+    /// The first check (sent at once) is done; later ones wait EVENT_POLL.
+    polled: bool,
+    /// Checks in a row whose INBOX could not be read.
+    failures: u8,
+    last_sent: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+}
+
+/// A stream ends after this many checks in a row with an unreadable INBOX.
+const EVENT_FAILURES: u8 = 3;
+
+/// Folders (INBOX and subscribed ones) whose counts changed since `marks`;
+/// counts are only read for a folder whose change token moved. `None` when
+/// the INBOX could not be read.
+fn changed_counts(mailbox: &UserMailbox, marks: &mut FolderMarks) -> Option<Vec<Value>> {
+    let mut names = vec!["INBOX".to_owned()];
+    names.extend(
+        mailbox
+            .subscriptions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| !name.eq_ignore_ascii_case("INBOX"))
+            .take(EVENT_FOLDERS),
+    );
+    let mut changed = Vec::new();
+    for name in names {
+        // Taken before the counts: a change in between shows next time.
+        let token = mailbox.change_token(&name);
+        if token.is_some() && marks.get(&name).is_some_and(|(t, _)| *t == token) {
+            continue;
+        }
+        let Ok(Some(counts)) = mailbox.counts(&name) else {
+            if name == "INBOX" {
+                return None;
+            }
+            continue;
+        };
+        if marks.get(&name).map(|(_, c)| *c) != Some(counts) {
+            changed.push(json!({ "name": name, "total": counts.0, "unread": counts.1 }));
+        }
+        marks.insert(name, (token, counts));
+    }
+    Some(changed)
+}
+
+/// The next SSE chunk, or `None` when the stream ends (signed out, session
+/// expired, too old). The session is checked again before every chunk.
+async fn next_event(stream: &mut EventStream) -> Option<String> {
+    loop {
+        if stream.polled {
+            tokio::time::sleep(EVENT_POLL).await;
+        }
+        stream.polled = true;
+        if tokio::time::Instant::now() >= stream.deadline
+            || stream
+                .slot
+                .state
+                .users
+                .signed_in(&stream.headers)
+                .as_deref()
+                != Some(stream.slot.user.as_str())
+        {
+            return None;
+        }
+        let mailbox = stream.mailbox.take()?;
+        let mut marks = std::mem::take(&mut stream.marks);
+        let (mailbox, marks, changed) = tokio::task::spawn_blocking(move || {
+            let changed = changed_counts(&mailbox, &mut marks);
+            (mailbox, marks, changed)
+        })
+        .await
+        .ok()?;
+        stream.mailbox = Some(mailbox);
+        stream.marks = marks;
+        let Some(changed) = changed else {
+            stream.failures += 1;
+            if stream.failures >= EVENT_FAILURES {
+                return None;
+            }
+            continue;
+        };
+        stream.failures = 0;
+        if !changed.is_empty() {
+            stream.last_sent = tokio::time::Instant::now();
+            return Some(format!("data: {}\n\n", json!({ "folders": changed })));
+        }
+        if stream.last_sent.elapsed() >= EVENT_KEEPALIVE {
+            stream.last_sent = tokio::time::Instant::now();
+            return Some(": keepalive\n\n".to_owned());
+        }
+    }
+}
+
+/// Server-Sent Events of folder count changes for the signed-in user (read
+/// with `fetch`, so the token stays in the Authorization header). Counts
+/// only, never mail content. At most [`EVENT_STREAMS_PER_USER`] per account
+/// and [`EVENT_STREAMS`] in all.
+async fn mail_events(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> Response {
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let user = state.users.signed_in(&headers).unwrap_or_default();
+    let Some(slot) = EventSlot::acquire(&state, &user) else {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many open mail update streams",
+        );
+    };
+    let now = tokio::time::Instant::now();
+    let stream = EventStream {
+        slot,
+        headers,
+        mailbox: Some(mailbox),
+        marks: FolderMarks::new(),
+        polled: false,
+        failures: 0,
+        last_sent: now,
+        deadline: now + EVENT_MAX_AGE,
+    };
+    let body = futures_util::stream::unfold(stream, |mut stream| async move {
+        let chunk = next_event(&mut stream).await?;
+        Some((Ok::<_, std::convert::Infallible>(chunk), stream))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+            // Nginx (Proxy Manager) would otherwise hold the events back.
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        axum::body::Body::from_stream(body),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -6167,5 +6374,76 @@ In-Reply-To: <a@x>\r\nSubject: Listed\r\n\r\nhi\r\n",
         assert_eq!(eml_name(""), "message.eml");
         assert_eq!(eml_name(" ..\"/\r\n.. "), "message.eml");
         assert_eq!(eml_name("Re: Plan?"), "Re Plan.eml");
+    }
+
+    #[tokio::test]
+    async fn mail_events_stream_count_changes_to_the_signed_in_user_only() {
+        use http_body_util::BodyExt as _;
+        let (_dir, router, token, maildir_path) = setup();
+        let open = |token: Option<&str>| {
+            let mut builder = Request::get("/api/v1/user/mail/events");
+            if let Some(token) = token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            router.clone().oneshot(builder.body(Body::empty()).unwrap())
+        };
+        assert_eq!(open(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            open(Some("not-a-session")).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let response = open(Some(&token)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        let mut body = response.into_body();
+        async fn next(body: &mut Body) -> String {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+                .await
+                .expect("an event in time")
+                .unwrap()
+                .unwrap();
+            String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap()
+        }
+        // First the current counts, then only what changed.
+        let first = next(&mut body).await;
+        let counts = json_of(first.strip_prefix("data: ").unwrap().trim().as_bytes());
+        assert_eq!(
+            counts["folders"][0],
+            json!({ "name": "INBOX", "total": 2, "unread": 2 })
+        );
+        Maildir::open(&maildir_path)
+            .unwrap()
+            .deliver(b"Subject: New\r\n\r\nhi\r\n", MaildirLimits::default())
+            .unwrap();
+        let second = next(&mut body).await;
+        assert!(second.contains("\"total\":3"), "{second}");
+        assert!(!second.contains("Subject") && !second.contains("New"));
+
+        // Three streams per account: a fourth waits until one closes.
+        let two = open(Some(&token)).await.unwrap();
+        let three = open(Some(&token)).await.unwrap();
+        assert_eq!(three.status(), StatusCode::OK);
+        assert_eq!(
+            open(Some(&token)).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(two);
+        assert_eq!(open(Some(&token)).await.unwrap().status(), StatusCode::OK);
+        drop(three);
+        drop(body);
+
+        // A mailbox that cannot be read ends the stream instead of spinning.
+        let mut body = open(Some(&token)).await.unwrap().into_body();
+        next(&mut body).await;
+        std::fs::remove_dir_all(&maildir_path).unwrap();
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+            .await
+            .expect("the stream ends");
+        assert!(end.is_none(), "{end:?}");
     }
 }
