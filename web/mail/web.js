@@ -9,6 +9,8 @@
   // Interface language (i18n.js): English text is the key.
   const i18n = window.RmailI18n || { t: (text) => text, folderName: (name) => (name.toUpperCase() === "INBOX" ? "Inbox" : name) };
   const t = (text, vars) => i18n.t(text, vars);
+  // Dates in the interface language: the browser's own locale when it is in that language.
+  const LOCALE = (navigator.language || "").toLowerCase().startsWith(i18n.lang || "en") ? [] : i18n.lang;
   const TOKEN_KEY = "rmail.web.token";
   const PAGE = 50;
   const FOLDER_ICONS = {
@@ -143,13 +145,13 @@
     });
     if (response.status === 401 && state.token) {
       signOut(false);
-      throw new Error("Your session has ended. Sign in again.");
+      throw new Error(t("Your session has ended. Sign in again."));
     }
     if (stale()) return new Promise(() => {});
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       if (stale()) return new Promise(() => {});
-      throw new Error(data.error || `Request failed (${response.status})`);
+      throw new Error(data.error || t("Request failed ({status})", { status: response.status }));
     }
     if (opts.raw) return response;
     const data = response.status === 204 ? null : await response.json();
@@ -165,27 +167,27 @@
     overlay.id = "web-signin";
     const brand = node("div", "mt-login__brand", "Rmail");
     brand.appendChild(node("i", "", "."));
-    overlay.append(brand, node("div", "mt-login__foot", "Mail · Calendar · Contacts"));
+    overlay.append(brand, node("div", "mt-login__foot", t("Mail · Calendar · Contacts")));
     const panel = node("div", "mt-login__box");
     const word = node("div", "mt-login__word", "Rmail");
     word.appendChild(node("i", "", "."));
     panel.appendChild(word);
-    panel.appendChild(node("h1", "", "Hello again"));
-    panel.appendChild(node("p", "", "Use your mailbox address and password."));
+    panel.appendChild(node("h1", "", t("Hello again")));
+    panel.appendChild(node("p", "", t("Use your mailbox address and password.")));
     const form = node("form", "mt-login__fields");
     const address = node("input", "mt-input");
     address.type = "email";
     address.required = true;
     address.autocomplete = "username";
-    address.placeholder = "Mailbox address";
-    address.setAttribute("aria-label", "Mailbox address");
+    address.placeholder = t("Mailbox address");
+    address.setAttribute("aria-label", t("Mailbox address"));
     const password = node("input", "mt-input");
     password.type = "password";
     password.required = true;
     password.autocomplete = "current-password";
-    password.placeholder = "Password";
-    password.setAttribute("aria-label", "Password");
-    const submit = node("button", "mt-btn mt-btn--primary", "Sign in");
+    password.placeholder = t("Password");
+    password.setAttribute("aria-label", t("Password"));
+    const submit = node("button", "mt-btn mt-btn--primary", t("Sign in"));
     submit.type = "submit";
     form.append(address, password, submit);
     form.addEventListener("submit", async (event) => {
@@ -205,7 +207,7 @@
       }
     });
     panel.appendChild(form);
-    const passkey = node("button", "mt-btn", "Sign in with a passkey");
+    const passkey = node("button", "mt-btn", t("Sign in with a passkey"));
     passkey.type = "button";
     passkey.addEventListener("click", async () => {
       passkey.disabled = true;
@@ -310,15 +312,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   const { createPasskey, getPasskey } = window.rmailPasskeys;
 
   function passkeyError(error) {
-    return window.rmailPasskeys.passkeyError(error, "the mail server");
+    // passkeys.js is shared with the admin page and returns English; its fixed messages are keys here.
+    return t(window.rmailPasskeys.passkeyError(error, "the mail server"));
   }
 
   // Settings section: list, add, rename and remove the mailbox's passkeys.
   async function passkeySection() {
     const section = node("section", "web-settings__section");
-    section.appendChild(node("h3", "", "Passkeys"));
+    section.appendChild(node("h3", "", t("Passkeys")));
     section.appendChild(
-      node("p", "web-setting__hint", "Sign in with your device's screen lock or a security key instead of your password. Changing your password removes your passkeys.")
+      node("p", "web-setting__hint", t("Sign in with your device's screen lock or a security key instead of your password. Changing your password removes your passkeys."))
     );
     const list = node("div", "");
     section.appendChild(list);
@@ -331,18 +334,18 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         list.appendChild(node("p", "web-setting__hint", error.message));
         return;
       }
-      if (!data.passkeys.length) list.appendChild(node("p", "web-setting__hint", "No passkeys yet."));
+      if (!data.passkeys.length) list.appendChild(node("p", "web-setting__hint", t("No passkeys yet.")));
       for (const passkey of data.passkeys) {
         const row = node("div", "web-setting__row");
-        const used = passkey.last_used_at ? `last used ${new Date(passkey.last_used_at * 1000).toLocaleString()}` : "never used";
+        const used = passkey.last_used_at ? t("last used {when}", { when: new Date(passkey.last_used_at * 1000).toLocaleString(LOCALE) }) : t("never used");
         row.appendChild(node("span", "", `${passkey.name} (${used})`));
         const rename = node("button", "mt-icon-btn");
         rename.type = "button";
-        rename.title = "Rename passkey";
-        rename.setAttribute("aria-label", "Rename passkey");
+        rename.title = t("Rename passkey");
+        rename.setAttribute("aria-label", t("Rename passkey"));
         rename.appendChild(icon("Edit"));
         rename.addEventListener("click", async () => {
-          const name = window.prompt("New name for this passkey", passkey.name);
+          const name = window.prompt(t("New name for this passkey"), passkey.name);
           if (name === null) return;
           try {
             await api(`/passkeys/${passkey.id}`, { method: "PUT", body: { name: name.trim() } });
@@ -353,11 +356,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         });
         const remove = node("button", "mt-icon-btn");
         remove.type = "button";
-        remove.title = "Remove passkey";
-        remove.setAttribute("aria-label", "Remove passkey");
+        remove.title = t("Remove passkey");
+        remove.setAttribute("aria-label", t("Remove passkey"));
         remove.appendChild(icon("Delete"));
         remove.addEventListener("click", async () => {
-          if (!window.confirm(`Remove the passkey "${passkey.name}"?`)) return;
+          if (!window.confirm(t("Remove the passkey \"{name}\"?", { name: passkey.name }))) return;
           try {
             await api(`/passkeys/${passkey.id}`, { method: "DELETE" });
             render();
@@ -371,21 +374,21 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     };
     const name = node("input", "mt-input");
     name.maxLength = 100;
-    name.placeholder = "For example: Work laptop";
-    section.appendChild(labelled("New passkey name ", name));
+    name.placeholder = t("For example: Work laptop");
+    section.appendChild(labelled(t("New passkey name") + " ", name));
     const password = node("input", "mt-input");
     password.type = "password";
     password.autocomplete = "current-password";
-    section.appendChild(labelled("Current password ", password));
-    const add = node("button", "mt-btn", "Add passkey");
+    section.appendChild(labelled(t("Current password") + " ", password));
+    const add = node("button", "mt-btn", t("Add passkey"));
     add.type = "button";
     add.addEventListener("click", async () => {
       if (!name.value.trim()) {
-        toast("Give the new passkey a name.", "error");
+        toast(t("Give the new passkey a name."), "error");
         return;
       }
       if (!password.value) {
-        toast("Enter your current password to add a passkey.", "error");
+        toast(t("Enter your current password to add a passkey."), "error");
         return;
       }
       add.disabled = true;
@@ -397,7 +400,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         });
         await api("/passkeys", { method: "POST", body: { request: start.request, name: name.value.trim(), credential } });
         name.value = "";
-        toast("Passkey added.");
+        toast(t("Passkey added."));
         render();
       } catch (error) {
         toast(error.message, "error");
@@ -417,7 +420,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const overlay = el("web-signin");
     if (overlay) overlay.remove();
     document.body.classList.add("web--in");
-    el("web-me-name").textContent = state.address || "Signed in";
+    el("web-me-name").textContent = state.address || t("Signed in");
     api("/mail/prefs")
       .then((prefs) => {
         state.signature = prefs.signature || "";
@@ -427,7 +430,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         if (state.folders.length) renderFolders();
         if (state.messages.length) renderList();
         if (!state.address && prefs.address) state.address = prefs.address;
-        el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || "Signed in";
+        el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || t("Signed in");
       })
       .catch(() => {});
     el("web-search").disabled = false;
@@ -634,7 +637,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const toggle = node(
         "button",
         "mt-btn mt-btn--link web-nav__more",
-        state.allFolders ? "Show subscribed folders only" : `Show ${hidden} unsubscribed folder${hidden === 1 ? "" : "s"}`
+        state.allFolders ? t("Show subscribed folders only") : hidden === 1 ? t("Show 1 unsubscribed folder") : t("Show {count} unsubscribed folders", { count: hidden })
       );
       toggle.type = "button";
       toggle.addEventListener("click", () => {
@@ -659,7 +662,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   function senderName(from) {
     const match = from.match(/^\s*"?([^"<]+?)"?\s*</);
-    return (match ? match[1] : from).trim() || "(unknown sender)";
+    return (match ? match[1] : from).trim() || t("(unknown sender)");
   }
 
   // ---- pins and labels (IMAP keywords) -----------------------------------------
@@ -811,8 +814,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (Number.isNaN(date.getTime())) return "";
     const now = new Date();
     return date.toDateString() === now.toDateString()
-      ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-      : date.toLocaleDateString();
+      ? date.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" })
+      : date.toLocaleDateString(LOCALE);
   }
 
   async function openFolder(name) {
@@ -997,7 +1000,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       side.appendChild(node("span", "web-row__date", shortDate(message.date || message.internal_date)));
       line1.appendChild(side);
       main.appendChild(line1);
-      const subjectLine = node("div", "web-row__subject", message.subject || "(no subject)");
+      const subjectLine = node("div", "web-row__subject", message.subject || t("(no subject)"));
       if (group.length > 1) subjectLine.prepend(node("span", "web-row__threadcount", String(group.length)));
       if (message.folder) subjectLine.prepend(node("span", "web-row__folder", folderLabel(message.folder)));
       const labels = [...new Set(group.flatMap((m) => m.keywords || []))];
@@ -1031,14 +1034,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       list.appendChild(row);
     }
     if (!state.search && state.offset + pageSize() < state.total) {
-      const more = node("button", "mt-btn mt-btn--link", "Load more");
+      const more = node("button", "mt-btn mt-btn--link", t("Load more"));
       more.type = "button";
       const folder = state.folder;
       let loading = false;
       const loadMore = async () => {
         if (loading || state.jumping || folder !== state.folder) return;
         loading = true;
-        more.textContent = "Loading…";
+        more.textContent = t("Loading…");
         const offset = state.offset + pageSize();
         const data = await api(
           `/mail/messages?folder=${encodeURIComponent(folder)}&offset=${offset}&limit=${pageSize()}`
@@ -1049,7 +1052,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
           renderList();
         } else {
           loading = false;
-          more.textContent = "Load more";
+          more.textContent = t("Load more");
         }
       };
       more.addEventListener("click", loadMore);
@@ -1070,7 +1073,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (!empty.hidden) {
       empty.textContent = "";
       empty.appendChild(icon("Mail"));
-      empty.appendChild(node("div", "mt-empty__title", "Nothing in this folder"));
+      empty.appendChild(node("div", "mt-empty__title", t("Nothing in this folder")));
     }
     list.classList.toggle("has-checks", state.checked.size > 0);
     setCommandsEnabled(state.selected !== null);
@@ -1288,8 +1291,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     // On narrow screens the pane covers the list; CSS shows this button there.
     const close = node("button", "mt-icon-btn web-reading__close");
     close.type = "button";
-    close.title = "Back to the list";
-    close.setAttribute("aria-label", "Back to the list");
+    close.title = t("Back to the list");
+    close.setAttribute("aria-label", t("Back to the list"));
     close.appendChild(icon("Close"));
     close.addEventListener("click", clearReading);
     pane.appendChild(close);
@@ -1302,8 +1305,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   function icalTime(value) {
     const date = icalDate(value);
     if (!date) return value;
-    if (!/T/.test(value)) return date.toLocaleDateString();
-    return date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    if (!/T/.test(value)) return date.toLocaleDateString(LOCALE);
+    return date.toLocaleString(LOCALE, { dateStyle: "medium", timeStyle: "short" });
   }
 
   // The same values as a Date (null when not one); like the calendar view, a
@@ -1342,12 +1345,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   function renderInvite(data) {
     const box = node("div", "web-security web-invite");
     const query = `folder=${encodeURIComponent(data.folder)}&uid=${data.uid}`;
-    const info = node("div", "web-invite__info", "Calendar invitation");
+    const info = node("div", "web-invite__info", t("Calendar invitation"));
     box.appendChild(info);
     api(`/mail/invite?${query}`).then((invite) => {
       const at = invite.start ? ` · ${icalTime(invite.start)}` : "";
       const where = invite.location ? ` · ${invite.location}` : "";
-      info.textContent = `Invitation: ${invite.summary || "(no title)"}${at}${where}`;
+      info.textContent = `${t("Invitation: {title}", { title: invite.summary || t("(no title)") })}${at}${where}`;
       inviteConflicts(invite).then((events) => {
         if (!events.length) return;
         const names = events.slice(0, 3).map((event) => `${event.summary || t("(no title)")} (${when(event)})`).join("; ");
@@ -1358,12 +1361,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       }).catch(() => {});
     }).catch(() => box.remove());
     for (const [partstat, label] of [["ACCEPTED", "Accept"], ["TENTATIVE", "Tentative"], ["DECLINED", "Decline"]]) {
-      const button = node("button", "mt-btn", label);
+      const button = node("button", "mt-btn", t(label));
       button.type = "button";
       button.addEventListener("click", async () => {
         try {
           await api("/mail/invite", { method: "POST", body: { folder: data.folder, uid: data.uid, partstat } });
-          toast(`Answer sent: ${label}`);
+          toast(t("Answer sent: {answer}", { answer: t(label) }));
           for (const b of box.querySelectorAll("button")) b.disabled = true;
         } catch (error) {
           toast(error.message, "error");
@@ -1379,7 +1382,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const reading = node("article", "web-reading");
     const header = node("header", "web-reading__header");
     const subjectRow = node("div", "web-reading__subjectrow");
-    const title = node("h2", "web-reading__subject", data.subject || "(no subject)");
+    const title = node("h2", "web-reading__subject", data.subject || t("(no subject)"));
     const labels = node("span", "web-reading__labels");
     labels.dataset.uid = String(uid);
     labels.dataset.folder = data.folder || state.folder;
@@ -1425,7 +1428,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       : t("No sender check from our mail server for this message.");
     from.appendChild(badge);
     sender.appendChild(from);
-    sender.appendChild(node("div", "web-reading__to", `To: ${data.to}${data.cc ? `; Cc: ${data.cc}` : ""}`));
+    sender.appendChild(node("div", "web-reading__to", data.cc ? t("To: {to}; Cc: {cc}", { to: data.to, cc: data.cc }) : t("To: {to}", { to: data.to })));
     sender.appendChild(node("div", "web-reading__date", data.date));
     senderRow.appendChild(sender);
     header.appendChild(senderRow);
@@ -1464,7 +1467,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (SECURITY[data.security]) {
       const [iconName, text] = SECURITY[data.security];
       const notice = node("div", "web-security");
-      notice.append(icon(iconName), document.createTextNode(` ${text}`));
+      notice.append(icon(iconName), document.createTextNode(` ${t(text)}`));
       reading.appendChild(notice);
     }
 
@@ -1475,7 +1478,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       for (const attachment of data.attachments) {
         const link = node("button", "web-attachment");
         link.type = "button";
-        link.title = `Download ${attachment.name}`;
+        link.title = t("Download {name}", { name: attachment.name });
         link.appendChild(icon("Attach"));
         link.appendChild(node("span", "web-attachment__name", attachment.name));
         link.appendChild(node("span", "web-attachment__size", formatSize(attachment.size)));
@@ -1489,7 +1492,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         }
       }
       if (data.attachments.length > 1) {
-        const all = node("button", "mt-btn", "Download all");
+        const all = node("button", "mt-btn", t("Download all"));
         all.type = "button";
         all.addEventListener("click", () =>
           download(uid, { name: "attachments.zip" }, `/mail/attachments.zip?folder=${encodeURIComponent(state.folder)}&uid=${uid}`)
@@ -1510,8 +1513,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       if (html && data.html_view) {
         if (data.remote_images && !remote) {
           const bar = node("div", "web-reading__blocked");
-          bar.appendChild(node("span", "", "Images and external content in this message were blocked to protect your privacy."));
-          const load = node("button", "mt-btn mt-btn--link", "Load images");
+          bar.appendChild(node("span", "", t("Images and external content in this message were blocked to protect your privacy.")));
+          const load = node("button", "mt-btn mt-btn--link", t("Load images"));
           load.type = "button";
           load.addEventListener("click", () => {
             remote = true;
@@ -1519,14 +1522,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
           });
           bar.appendChild(load);
           if (data.from_address) {
-            const trust = node("button", "mt-btn mt-btn--link", `Always trust ${data.from_address}`);
+            const trust = node("button", "mt-btn mt-btn--link", t("Always trust {address}", { address: data.from_address }));
             trust.type = "button";
             trust.addEventListener("click", async () => {
               try {
                 await api("/mail/trusted", { method: "POST", body: { sender: data.from_address, trusted: true } });
                 data.trusted = true;
                 remote = true;
-                toast(`Images from ${data.from_address} will load.`);
+                toast(t("Images from {address} will load.", { address: data.from_address }));
                 showBody(true);
               } catch (error) {
                 toast(error.message, "error");
@@ -1540,19 +1543,19 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         frame.className = "web-reading__frame";
         frame.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
         frame.setAttribute("referrerpolicy", "no-referrer");
-        frame.title = "Message content";
+        frame.title = t("Message content");
         frame.src = data.html_view + (remote ? "&remote=1" : "");
         content.appendChild(frame);
         content.classList.add("has-frame");
       } else {
         content.classList.remove("has-frame");
-        const text = node("div", "web-reading__text", data.text || "(This message has no text.)");
+        const text = node("div", "web-reading__text", data.text || t("(This message has no text.)"));
         // The formatted view is a sandboxed frame out of reach: only plain text is highlighted.
         if (state.search && data.text) highlight(text, state.search.terms);
         content.appendChild(text);
       }
       if (data.text && data.html_view) {
-        const toggle = node("button", "mt-btn mt-btn--link", html ? "Show plain text" : "Show formatted");
+        const toggle = node("button", "mt-btn mt-btn--link", html ? t("Show plain text") : t("Show formatted"));
         toggle.type = "button";
         toggle.addEventListener("click", () => showBody(!html));
         content.prepend(toggle);
@@ -1965,7 +1968,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   function moveTo(target, done, uids = selection(), folder = state.folder) {
     if (!findFolder(target)) {
-      toast(`There is no ${target} folder.`, "error");
+      toast(t("There is no {folder} folder.", { folder: folderLabel(target) }), "error");
       return;
     }
     act("/mail/move", { folder, uids, to: findFolder(target).name }, done);
@@ -2046,7 +2049,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (state.address && state.address !== name) {
       menu.appendChild(node("div", "mt-flyout__item web-account__address", state.address));
     }
-    for (const [label, run] of [["Settings", () => openSettings()], ["Sign out", () => signOut(true)]]) {
+    for (const [label, run] of [[t("Settings"), () => openSettings()], [t("Sign out"), () => signOut(true)]]) {
       const item = node("button", "mt-flyout__item", label);
       item.type = "button";
       item.addEventListener("click", () => {
@@ -2195,8 +2198,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     } else if (action === "calendar") openCalendar();
     else if (action === "people") openPeople();
     else if (action === "tasks") openTasks();
-    else if (action === "unavailable") toast(`${target.dataset.feature || "This app"} is not available yet.`);
-    else toast("This is not available yet.");
+    else if (action === "unavailable") toast(target.dataset.feature ? t("{app} is not available yet.", { app: t(target.dataset.feature) }) : t("This app is not available yet."));
+    else toast(t("This is not available yet."));
   });
 
   el("web-search").addEventListener("input", () => {
@@ -2381,7 +2384,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         (c) => { ctState.selected = c.uid; openPeople(); }],
       // A repeating event is listed once, at its first occurrence in the range.
       [t("Events"), "Calendar", events.filter((e) => matches(e.summary, e.location)).sort((a, b) => when(a) - when(b)).filter((e) => !seen.has(e.uid) && seen.add(e.uid)),
-        (e) => [e.summary || t("(no title)"), [when(e).toLocaleDateString(), e.location].filter(Boolean).join(" · ")],
+        (e) => [e.summary || t("(no title)"), [when(e).toLocaleDateString(LOCALE), e.location].filter(Boolean).join(" · ")],
         (e) => {
           // That day in day view, with nothing filtering it out (the saved view is kept).
           if (!calState.date) calState.sideClosed = calOpt("side", "open") === "closed";
@@ -2508,7 +2511,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   function quote(message) {
     const lines = (message.text || "").split(/\r?\n/).map((line) => `> ${line}`);
-    return `\n\nOn ${message.date}, ${message.from} wrote:\n${lines.join("\n")}`;
+    return `\n\n${t("On {date}, {from} wrote:", { date: message.date, from: message.from })}\n${lines.join("\n")}`;
   }
 
   function prefixed(prefix, subject) {
@@ -2755,7 +2758,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
     menu.setAttribute("role", "menu");
-    const when = (date) => date.toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    const when = (date) => date.toLocaleString(LOCALE, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
     const monday = morningIn(((8 - new Date().getDay()) % 7) || 7);
     const entries = [
       [t("Tomorrow 8:00"), morningIn(1)],
@@ -2824,8 +2827,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       if (mode === "forward") {
         draft.forward = { folder: original.folder, uid: original.uid, attachments: original.attachments };
         draft.subject = prefixed("Fw:", original.subject);
-        draft.text = `\n\n---------- Forwarded message ----------\nFrom: ${original.from}\nDate: ${original.date}\nSubject: ${original.subject}\nTo: ${original.to}\n\n${original.text || ""}`;
-        quoted.prepend(textFragment(`---------- Forwarded message ----------\nFrom: ${original.from}\nDate: ${original.date}\nSubject: ${original.subject}\nTo: ${original.to}\n\n`));
+        const forwarded = t("---------- Forwarded message ----------\nFrom: {from}\nDate: {date}\nSubject: {subject}\nTo: {to}\n\n", { from: original.from, date: original.date, subject: original.subject, to: original.to });
+        draft.text = `\n\n${forwarded}${original.text || ""}`;
+        quoted.prepend(textFragment(forwarded));
       } else {
         const own = state.address.toLowerCase();
         draft.to = addressesOf(original.reply_to || original.from).join(", ");
@@ -2838,16 +2842,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         draft.text = quote(original);
         draft.inReplyTo = original.message_id || "";
         draft.references = original.message_id || "";
-        richStart.appendChild(node("div", "", `On ${original.date}, ${original.from} wrote:`));
+        richStart.appendChild(node("div", "", t("On {date}, {from} wrote:", { date: original.date, from: original.from })));
       }
       richStart.appendChild(quoted);
     }
 
     const pane = node("section", "web-compose");
     pane.id = "web-compose";
-    pane.setAttribute("aria-label", "New message");
+    pane.setAttribute("aria-label", t("New message"));
     const head = node("header", "web-compose__head");
-    head.appendChild(node("h2", "", mode === "new" ? "New message" : draft.subject));
+    head.appendChild(node("h2", "", mode === "new" ? t("New message") : draft.subject));
     const headActions = node("div", "web-compose__headactions");
     const close = node("button", "web-compose__headbtn");
     close.type = "button";
@@ -2870,9 +2874,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       return input;
     };
     const fromRow = node("label", "web-compose__field");
-    fromRow.appendChild(node("span", "web-compose__label", "From"));
+    fromRow.appendChild(node("span", "web-compose__label", t("From")));
     const fromSelect = node("select", "mt-select");
-    fromSelect.setAttribute("aria-label", "From");
+    fromSelect.setAttribute("aria-label", t("From"));
     fromRow.appendChild(fromSelect);
     fields.appendChild(fromRow);
     api("/mail/identities")
@@ -2887,11 +2891,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       .catch(() => {
         fromRow.hidden = true;
       });
-    const to = field("To", draft.to);
-    const cc = field("Cc", draft.cc);
-    const bcc = field("Bcc", "");
+    const to = field(t("To"), draft.to);
+    const cc = field(t("Cc"), draft.cc);
+    const bcc = field(t("Bcc"), "");
     for (const input of [to, cc, bcc]) attachSuggestions(input);
-    const subject = field("Subject", draft.subject, " web-compose__input--subject");
+    const subject = field(t("Subject"), draft.subject, " web-compose__input--subject");
     pane.appendChild(fields);
 
     // Rich editor (default) or plain text, remembered per browser.
@@ -2908,7 +2912,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     editor.contentEditable = "true";
     editor.setAttribute("role", "textbox");
     editor.setAttribute("aria-multiline", "true");
-    editor.setAttribute("aria-label", "Message body");
+    editor.setAttribute("aria-label", t("Message body"));
     const format = (command, value) => {
       editor.focus();
       document.execCommand(command, false, value);
@@ -2979,7 +2983,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       format(command);
     });
     const body = node("textarea", "web-compose__body");
-    body.setAttribute("aria-label", "Message body");
+    body.setAttribute("aria-label", t("Message body"));
     const signature = state.signature ? `\n\n-- \n${state.signature}` : "";
     if (mode === "draft") {
       body.value = draft.text;
@@ -3120,7 +3124,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         originalList.appendChild(node("span", "web-setting__label", t("Attachments:")));
       } else {
         const label = node("label", "web-setting");
-        label.append(keepOriginal, node("span", "web-setting__label", " Include the original attachments:"));
+        label.append(keepOriginal, node("span", "web-setting__label", ` ${t("Include the original attachments:")}`));
         originalList.appendChild(label);
       }
       for (const attachment of draft.forward.attachments) {
@@ -3135,15 +3139,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     pane.appendChild(originalList);
 
     const foot = node("footer", "web-compose__foot");
-    const send = node("button", "web-send", "Send");
+    const send = node("button", "web-send", t("Send"));
     send.type = "button";
     const later = node("button", "mt-btn", t("Send later"));
     later.type = "button";
     later.setAttribute("aria-haspopup", "menu");
-    const attach = node("button", "mt-btn", "Attach");
+    const attach = node("button", "mt-btn", t("Attach"));
     attach.type = "button";
     attach.addEventListener("click", () => files.click());
-    const save = node("button", "mt-btn", "Save draft");
+    const save = node("button", "mt-btn", t("Save draft"));
     save.type = "button";
     const discard = node("button", "mt-btn", t("Discard"));
     discard.type = "button";
@@ -3152,8 +3156,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     foot.append(send, later, attach, save, discard, plainToggle);
     if (state.canned.length) {
       const canned = node("select", "mt-select");
-      canned.setAttribute("aria-label", "Insert a canned response");
-      canned.appendChild(node("option", "", "Insert canned response"));
+      canned.setAttribute("aria-label", t("Insert a canned response"));
+      canned.appendChild(node("option", "", t("Insert canned response")));
       canned.options[0].value = "";
       state.canned.forEach((entry, index) => {
         const option = node("option", "", entry.name);
@@ -3239,7 +3243,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         const data = await new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
-          reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+          reader.onerror = () => reject(new Error(t("Could not read {name}", { name: file.name })));
           reader.readAsDataURL(file);
         });
         attachments.push({ name: file.name, type: file.type || "application/octet-stream", data });
@@ -3280,7 +3284,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
               renderOriginal();
             }
           }
-          saved.textContent = t("Saved {time}", { time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) });
+          saved.textContent = t("Saved {time}", { time: new Date().toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" }) });
           return true;
         } catch (error) {
           dirty = true;
@@ -3343,7 +3347,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
             body: { folder: original.folder, uids: [original.uid], add: ["\\Answered"] },
           }).catch(() => {});
         }
-        toast(sendAt ? t("Scheduled for {time}.", { time: sendAt.toLocaleString() }) : "Sent.");
+        toast(sendAt ? t("Scheduled for {time}.", { time: sendAt.toLocaleString(LOCALE) }) : t("Sent."));
         dirty = false;
         closeCompose();
         refresh();
@@ -3374,7 +3378,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     save.addEventListener("click", async () => {
       dirty = true;
       if (await saveDraft(false)) {
-        toast("Draft saved.");
+        toast(t("Draft saved."));
         closeCompose();
         refresh();
       }
@@ -3444,13 +3448,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const panel = node("aside", "web-settings");
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-modal", "true");
-    panel.setAttribute("aria-label", "Settings");
+    panel.setAttribute("aria-label", t("Settings"));
     const head = node("header", "web-settings__head");
-    head.appendChild(node("h2", "", "Settings"));
+    head.appendChild(node("h2", "", t("Settings")));
     const close = node("button", "mt-icon-btn");
     close.type = "button";
-    close.title = "Close settings";
-    close.setAttribute("aria-label", "Close settings");
+    close.title = t("Close settings");
+    close.setAttribute("aria-label", t("Close settings"));
     close.appendChild(icon("Close"));
     close.addEventListener("click", closeSettings);
     head.appendChild(close);
@@ -3462,7 +3466,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     look.appendChild(node("h3", "", t("Appearance")));
     const theme = node("div", "web-segmented");
     theme.setAttribute("role", "radiogroup");
-    theme.setAttribute("aria-label", "Theme");
+    theme.setAttribute("aria-label", t("Theme"));
     const markTheme = () => {
       for (const item of theme.children) item.setAttribute("aria-checked", String((localSetting("rmail.web.theme") || "") === item.value));
     };
@@ -3501,12 +3505,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     look.appendChild(node("span", "web-setting__label", t("Language")));
     look.appendChild(language);
     if (window.Notification && Notification.permission !== "granted") {
-      const notify = node("button", "mt-btn", "Show desktop notifications for new mail and reminders");
+      const notify = node("button", "mt-btn", t("Show desktop notifications for new mail and reminders"));
       notify.type = "button";
       notify.addEventListener("click", () => Notification.requestPermission());
       look.appendChild(notify);
     }
-    look.appendChild(node("p", "web-setting__hint", "Shortcuts: n new, r reply, a reply all, f forward, e archive, j/k next/previous, / search, Delete delete."));
+    look.appendChild(node("p", "web-setting__hint", t("Shortcuts: n new, r reply, a reply all, f forward, e archive, j/k next/previous, / search, Delete delete.")));
     body.appendChild(look);
 
     // Writing: the reply-all warning (per browser) and scheduled messages.
@@ -3528,8 +3532,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       if (!data.scheduled.length) scheduledList.appendChild(node("li", "web-setting__hint", t("No scheduled messages.")));
       for (const job of data.scheduled) {
         const row = node("li", "web-scheduled__item");
-        const when = new Date(job.send_at * 1000).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-        row.appendChild(node("span", "web-scheduled__text", `${when} · ${job.to} · ${job.subject || "(no subject)"}`));
+        const when = new Date(job.send_at * 1000).toLocaleString(LOCALE, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+        row.appendChild(node("span", "web-scheduled__text", `${when} · ${job.to} · ${job.subject || t("(no subject)")}`));
         const cancel = node("button", "mt-btn", t("Cancel sending"));
         cancel.type = "button";
         cancel.addEventListener("click", async () => {
@@ -3552,42 +3556,42 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     // Personal: display name, signature, password
     const prefs = await api("/mail/prefs").catch(() => ({ display_name: "", signature: "" }));
     const personal = node("section", "web-settings__section");
-    personal.appendChild(node("h3", "", "Your account"));
+    personal.appendChild(node("h3", "", t("Your account")));
     const displayName = node("input", "mt-input");
     displayName.value = prefs.display_name || "";
-    personal.appendChild(labelled("Display name ", displayName));
+    personal.appendChild(labelled(t("Display name") + " ", displayName));
     const signature = node("textarea", "mt-textarea");
     signature.rows = 4;
     signature.value = prefs.signature || "";
-    signature.setAttribute("aria-label", "Signature");
-    personal.appendChild(node("span", "web-setting__label", "Signature"));
+    signature.setAttribute("aria-label", t("Signature"));
+    personal.appendChild(node("span", "web-setting__label", t("Signature")));
     personal.appendChild(signature);
     const pgpKey = node("textarea", "mt-textarea");
     pgpKey.rows = 4;
     pgpKey.value = prefs.pgp_public_key || "";
     pgpKey.placeholder = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
-    pgpKey.setAttribute("aria-label", "PGP public key");
-    personal.appendChild(node("span", "web-setting__label", "PGP public key (optional)"));
+    pgpKey.setAttribute("aria-label", t("PGP public key"));
+    personal.appendChild(node("span", "web-setting__label", t("PGP public key (optional)")));
     personal.appendChild(pgpKey);
-    personal.appendChild(node("p", "web-setting__hint", "Sent with your mail (Autocrypt), so recipients' mail apps can encrypt replies to you. Only the public key; keep the private key in your mail app."));
+    personal.appendChild(node("p", "web-setting__hint", t("Sent with your mail (Autocrypt), so recipients' mail apps can encrypt replies to you. Only the public key; keep the private key in your mail app.")));
     // Canned responses are part of the same preferences record.
     const cannedList = node("div", "web-rules");
     const addCanned = (entry) => {
       const row = node("div", "web-setting web-canned");
       const name = node("input", "mt-input");
-      name.placeholder = "Name";
+      name.placeholder = t("Name");
       name.maxLength = 80;
       name.value = entry.name || "";
-      name.setAttribute("aria-label", "Canned response name");
+      name.setAttribute("aria-label", t("Canned response name"));
       const text = node("textarea", "mt-textarea");
       text.rows = 3;
       text.maxLength = 8000;
       text.value = entry.text || "";
-      text.setAttribute("aria-label", "Canned response text");
+      text.setAttribute("aria-label", t("Canned response text"));
       const remove = node("button", "mt-icon-btn");
       remove.type = "button";
-      remove.title = "Remove canned response";
-      remove.setAttribute("aria-label", "Remove canned response");
+      remove.title = t("Remove canned response");
+      remove.setAttribute("aria-label", t("Remove canned response"));
       remove.appendChild(icon("Delete"));
       remove.addEventListener("click", () => row.remove());
       row.append(name, text, remove);
@@ -3595,7 +3599,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       cannedList.appendChild(row);
     };
     for (const entry of prefs.canned || []) addCanned(entry);
-    const savePrefs = node("button", "mt-btn mt-btn--primary", "Save account settings");
+    const savePrefs = node("button", "mt-btn mt-btn--primary", t("Save account settings"));
     savePrefs.type = "button";
     // The name and signature also save when the field is left, so closing Settings never loses them.
     const saveAccount = async () => {
@@ -3607,8 +3611,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         });
         state.signature = signature.value;
         state.canned = canned;
-        el("web-me-name").textContent = displayName.value.trim() || prefs.mailbox_name || state.address || "Signed in";
-        toast("Saved.");
+        el("web-me-name").textContent = displayName.value.trim() || prefs.mailbox_name || state.address || t("Signed in");
+        toast(t("Saved."));
       } catch (error) {
         toast(error.message, "error");
       }
@@ -3616,24 +3620,24 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     savePrefs.addEventListener("click", saveAccount);
     displayName.addEventListener("change", saveAccount);
     signature.addEventListener("change", saveAccount);
-    personal.appendChild(node("span", "web-setting__label", "Canned responses"));
+    personal.appendChild(node("span", "web-setting__label", t("Canned responses")));
     personal.appendChild(cannedList);
-    const newCanned = node("button", "mt-btn", "Add canned response");
+    const newCanned = node("button", "mt-btn", t("Add canned response"));
     newCanned.type = "button";
     newCanned.addEventListener("click", () => addCanned({}));
     personal.appendChild(newCanned);
-    personal.appendChild(node("p", "web-setting__hint", "Insert them while writing from the list next to Send."));
+    personal.appendChild(node("p", "web-setting__hint", t("Insert them while writing from the list next to Send.")));
     personal.appendChild(savePrefs);
     // Senders whose messages load remote images ("Always trust" in a message).
-    personal.appendChild(node("span", "web-setting__label", "Trusted senders"));
+    personal.appendChild(node("span", "web-setting__label", t("Trusted senders")));
     const trusted = node("div", "web-trusted");
     const renderTrusted = (list) => {
       trusted.textContent = "";
-      if (!list.length) trusted.appendChild(node("p", "web-setting__hint", "None yet. Use “Always trust” above a message to add one."));
+      if (!list.length) trusted.appendChild(node("p", "web-setting__hint", t("None yet. Use “Always trust” above a message to add one.")));
       for (const sender of list) {
         const row = node("div", "web-trusted__row");
         row.appendChild(node("span", "", sender));
-        const remove = node("button", "mt-btn mt-btn--link", "Remove");
+        const remove = node("button", "mt-btn mt-btn--link", t("Remove"));
         remove.type = "button";
         remove.addEventListener("click", async () => {
           try {
@@ -3655,15 +3659,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const newPassword = node("input", "mt-input");
     newPassword.type = "password";
     newPassword.autocomplete = "new-password";
-    personal.append(labelled("Current password ", currentPassword), labelled("New password (12+ characters) ", newPassword));
-    const changePassword = node("button", "mt-btn", "Change password");
+    personal.append(labelled(t("Current password") + " ", currentPassword), labelled(t("New password (12+ characters)") + " ", newPassword));
+    const changePassword = node("button", "mt-btn", t("Change password"));
     changePassword.type = "button";
     changePassword.addEventListener("click", async () => {
       try {
         await api("/password", { method: "POST", body: { current: currentPassword.value, new: newPassword.value } });
         currentPassword.value = "";
         newPassword.value = "";
-        toast("Password changed. Update it in your other mail apps too.");
+        toast(t("Password changed. Update it in your other mail apps too."));
       } catch (error) {
         toast(error.message, "error");
       }
@@ -3673,35 +3677,35 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     body.appendChild(await passkeySection());
 
     if (!data) {
-      body.appendChild(node("p", "web-setting__hint", `Automatic replies and filters are not available: ${filterError}`));
+      body.appendChild(node("p", "web-setting__hint", t("Automatic replies and filters are not available: {error}", { error: filterError })));
       mountSettings(panel, body);
       return;
     }
 
     if (data.custom_script) {
       body.appendChild(
-        node("p", "web-setting__hint", "Your mailbox has a filter script that was set up with another program. Saving here replaces it.")
+        node("p", "web-setting__hint", t("Your mailbox has a filter script that was set up with another program. Saving here replaces it."))
       );
     }
 
     // Out of office
     const away = node("section", "web-settings__section");
-    away.appendChild(node("h3", "", "Automatic replies"));
+    away.appendChild(node("h3", "", t("Automatic replies")));
     const enabledRow = node("label", "web-setting");
     const enabled = node("input");
     enabled.type = "checkbox";
     enabled.checked = Boolean(data.vacation.enabled);
-    enabledRow.append(enabled, node("span", "web-setting__label", " Send automatic replies"));
+    enabledRow.append(enabled, node("span", "web-setting__label", ` ${t("Send automatic replies")}`));
     away.appendChild(enabledRow);
     const subject = node("input", "mt-input");
-    subject.placeholder = "Subject (optional)";
-    subject.setAttribute("aria-label", "Reply subject");
+    subject.placeholder = t("Subject (optional)");
+    subject.setAttribute("aria-label", t("Reply subject"));
     subject.value = data.vacation.subject || "";
     away.appendChild(subject);
     const message = node("textarea", "mt-textarea");
     message.rows = 6;
-    message.placeholder = "I am out of the office until …";
-    message.setAttribute("aria-label", "Reply message");
+    message.placeholder = t("I am out of the office until …");
+    message.setAttribute("aria-label", t("Reply message"));
     message.value = data.vacation.message || "";
     away.appendChild(message);
     const daysRow = node("label", "web-setting");
@@ -3710,22 +3714,22 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     days.min = "1";
     days.max = "30";
     days.value = String(data.vacation.days || 7);
-    daysRow.append(node("span", "web-setting__label", "Reply to the same sender at most every (days) "), days);
+    daysRow.append(node("span", "web-setting__label", t("Reply to the same sender at most every (days)") + " "), days);
     away.appendChild(daysRow);
-    away.appendChild(node("p", "web-setting__hint", "No reply goes to mailing lists, automatic mail or spam."));
+    away.appendChild(node("p", "web-setting__hint", t("No reply goes to mailing lists, automatic mail or spam.")));
     body.appendChild(away);
 
     // Inbox rules
     const rulesSection = node("section", "web-settings__section");
-    rulesSection.appendChild(node("h3", "", "Inbox rules"));
+    rulesSection.appendChild(node("h3", "", t("Inbox rules")));
     const list = node("div", "web-rules");
-    const fieldOptions = [["from", "From contains"], ["to", "To or Cc contains"], ["subject", "Subject contains"], ["body", "Body contains"]];
-    const actionOptions = [["move", "Move to folder"], ["copy", "Copy to folder"], ["delete", "Delete"], ["forward", "Forward to"], ["keep", "Keep in Inbox (skip later rules)"]];
+    const fieldOptions = [["from", t("From contains")], ["to", t("To or Cc contains")], ["subject", t("Subject contains")], ["body", t("Body contains")]];
+    const actionOptions = [["move", t("Move to folder")], ["copy", t("Copy to folder")], ["delete", t("Delete")], ["forward", t("Forward to")], ["keep", t("Keep in Inbox (skip later rules)")]];
     const spamRow = node("label", "web-setting");
     const spamToJunk = node("input");
     spamToJunk.type = "checkbox";
     spamToJunk.checked = data.spam_to_junk !== false;
-    spamRow.append(spamToJunk, node("span", "web-setting__label", " Move mail marked as spam to Junk"));
+    spamRow.append(spamToJunk, node("span", "web-setting__label", ` ${t("Move mail marked as spam to Junk")}`));
     rulesSection.appendChild(spamRow);
     const select = (options, value) => {
       const element = node("select", "mt-select");
@@ -3768,57 +3772,57 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     let editing = null;
     const summary = (rule) => {
       const when = rule.conditions
-        .map((c) => `${fieldLabel[c.field] || c.field} “${c.contains}”`)
-        .join(rule.match_any ? " or " : " and ");
+        .map((c) => t("{field} “{text}”", { field: fieldLabel[c.field] || c.field, text: c.contains }))
+        .join(rule.match_any ? t(" or ") : t(" and "));
       const then = rule.action === "delete"
-        ? "Delete"
+        ? t("Delete")
         : rule.action === "keep"
-          ? "Keep in Inbox, skip later rules"
+          ? t("Keep in Inbox, skip later rules")
           : rule.action === "forward"
-          ? `Forward to ${rule.target}`
-          : `${rule.action === "copy" ? "Copy" : "Move"} to ${folderLabel(rule.target || "INBOX")}`;
+          ? t("Forward to {address}", { address: rule.target })
+          : t(rule.action === "copy" ? "Copy to {folder}" : "Move to {folder}", { folder: folderLabel(rule.target || "INBOX") });
       return `${when} → ${then}`;
     };
     const filter = node("input", "mt-input web-rules__filter");
     filter.type = "search";
-    filter.placeholder = "Filter rules";
-    filter.setAttribute("aria-label", "Filter rules");
+    filter.placeholder = t("Filter rules");
+    filter.setAttribute("aria-label", t("Filter rules"));
     // The full form for one rule; commit() writes it back into the rule.
     const editor = (rule) => {
       const row = node("div", "web-rule");
       const head = node("div", "web-rule__head");
-      const matchAny = select([["all", "All of these match"], ["any", "Any of these match"]], rule.match_any ? "any" : "all");
-      matchAny.setAttribute("aria-label", "How conditions combine");
-      head.append(node("span", "web-rule__when", "When"), matchAny);
+      const matchAny = select([["all", t("All of these match")], ["any", t("Any of these match")]], rule.match_any ? "any" : "all");
+      matchAny.setAttribute("aria-label", t("How conditions combine"));
+      head.append(node("span", "web-rule__when", t("When")), matchAny);
       const conditions = node("div", "web-rule__conditions");
       const addCondition = (condition) => {
         const line = node("div", "web-rule__condition");
         const field = select(fieldOptions, condition.field || "from");
-        field.setAttribute("aria-label", "Condition");
+        field.setAttribute("aria-label", t("Condition"));
         const contains = node("input", "mt-input");
-        contains.placeholder = "text to look for";
+        contains.placeholder = t("text to look for");
         contains.maxLength = 200;
         contains.value = condition.contains || "";
-        contains.setAttribute("aria-label", "Text to look for");
-        const drop = iconButton("Close", "Remove condition", () => { if (conditions.children.length > 1) line.remove(); });
+        contains.setAttribute("aria-label", t("Text to look for"));
+        const drop = iconButton("Close", t("Remove condition"), () => { if (conditions.children.length > 1) line.remove(); });
         line.append(field, contains, drop);
         line.read = () => ({ field: field.value, contains: contains.value.trim() });
         conditions.appendChild(line);
         return contains;
       };
       for (const condition of rule.conditions) addCondition(condition);
-      const more = node("button", "mt-btn mt-btn--link", "Add condition");
+      const more = node("button", "mt-btn mt-btn--link", t("Add condition"));
       more.type = "button";
       more.prepend(icon("Add"));
       more.addEventListener("click", () => { if (conditions.children.length < 10) addCondition({ field: "body" }).focus(); });
       const then = node("div", "web-rule__then");
       const action = select(actionOptions, rule.action);
-      action.setAttribute("aria-label", "Action");
+      action.setAttribute("aria-label", t("Action"));
       const folder = select(folderOptions, rule.target);
-      folder.setAttribute("aria-label", "Folder");
+      folder.setAttribute("aria-label", t("Folder"));
       // A folder saved earlier that no longer exists stays selectable.
       if (["move", "copy"].includes(rule.action) && rule.target && !folderOptions.some(([n]) => n === rule.target)) {
-        const option = node("option", "", rule.target.toUpperCase() === "INBOX" ? "Inbox" : `${folderLabel(rule.target)} (missing)`);
+        const option = node("option", "", rule.target.toUpperCase() === "INBOX" ? t("Inbox") : t("{folder} (missing)", { folder: folderLabel(rule.target) }));
         option.value = rule.target;
         option.selected = true;
         folder.appendChild(option);
@@ -3827,15 +3831,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       address.type = "email";
       address.placeholder = "name@example.org";
       address.value = rule.action === "forward" ? rule.target : "";
-      address.setAttribute("aria-label", "Forward to address");
+      address.setAttribute("aria-label", t("Forward to address"));
       const sync = () => {
         folder.hidden = !["move", "copy"].includes(action.value);
         address.hidden = action.value !== "forward";
       };
       action.addEventListener("change", sync);
       sync();
-      then.append(node("span", "web-rule__when", "Then"), action, folder, address);
-      const done = node("button", "mt-btn", "Done");
+      then.append(node("span", "web-rule__when", t("Then")), action, folder, address);
+      const done = node("button", "mt-btn", t("Done"));
       done.type = "button";
       done.addEventListener("click", () => {
         commit();
@@ -3843,25 +3847,26 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         renderRules();
       });
       // Run the rule as edited (saved or not) over the mail already in the Inbox.
-      const run = node("button", "mt-btn", "Run on Inbox now");
+      const run = node("button", "mt-btn", t("Run on Inbox now"));
       run.type = "button";
-      run.title = "Apply this rule to the messages already in the Inbox";
+      run.title = t("Apply this rule to the messages already in the Inbox");
       run.addEventListener("click", () => {
         commit();
         if (rule.action === "forward") {
-          toast("Forwarding applies only to new mail.", "error");
+          toast(t("Forwarding applies only to new mail."), "error");
           return;
         }
-        const ask = document.createTextNode(`Apply “${summary(rule)}” to all messages in the Inbox now?`);
-        dialog("Run rule on Inbox", ask, "Run", async () => {
+        const ask = document.createTextNode(t("Apply “{rule}” to all messages in the Inbox now?", { rule: summary(rule) }));
+        dialog(t("Run rule on Inbox"), ask, t("Run"), async () => {
           try {
             const result = await api("/mail/rules/apply", { method: "POST", body: { rule: { ...rule, target: rule.target.trim() } } });
             const done = [
-              result.moved && `${result.moved} moved`,
-              result.copied && `${result.copied} copied`,
-              result.deleted && `${result.deleted} deleted`,
+              result.moved && t("{count} moved", { count: result.moved }),
+              result.copied && t("{count} copied", { count: result.copied }),
+              result.deleted && t("{count} deleted", { count: result.deleted }),
             ].filter(Boolean);
-            toast(`${result.matched} matched${done.length ? `: ${done.join(", ")}` : ""}.${result.truncated ? " Stopped early: the Inbox is too large to search in one go." : ""}`);
+            const matched = done.length ? t("{count} matched: {details}.", { count: result.matched, details: done.join(", ") }) : t("{count} matched.", { count: result.matched });
+            toast(result.truncated ? `${matched} ${t("Stopped early: the Inbox is too large to search in one go.")}` : matched);
             if (state.folder.toUpperCase() === "INBOX") loadMessages();
             loadFolders().catch(() => {});
             return true;
@@ -3911,21 +3916,21 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         const on = node("input");
         on.type = "checkbox";
         on.checked = rule.enabled;
-        on.title = rule.enabled ? "Rule is on; clear to turn it off" : "Rule is off; check to turn it on";
-        on.setAttribute("aria-label", "Rule on");
+        on.title = rule.enabled ? t("Rule is on; clear to turn it off") : t("Rule is off; check to turn it on");
+        on.setAttribute("aria-label", t("Rule on"));
         on.addEventListener("change", () => {
           rule.enabled = on.checked;
           renderRules();
         });
         const label = node("button", "web-rule-row__text", text);
         label.type = "button";
-        label.title = "Edit rule";
+        label.title = t("Edit rule");
         label.addEventListener("click", () => edit(rule));
-        const up = iconButton("ChevronUp", "Move rule up", () => move(index, -1));
+        const up = iconButton("ChevronUp", t("Move rule up"), () => move(index, -1));
         up.disabled = index === 0;
-        const down = iconButton("ChevronDown", "Move rule down", () => move(index, 1));
+        const down = iconButton("ChevronDown", t("Move rule down"), () => move(index, 1));
         down.disabled = index === rules.length - 1;
-        const remove = iconButton("Delete", "Remove rule", () => {
+        const remove = iconButton("Delete", t("Remove rule"), () => {
           rules.splice(index, 1);
           renderRules();
         });
@@ -3933,7 +3938,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         list.appendChild(row);
       });
       if (!list.children.length) {
-        list.appendChild(node("p", "web-setting__hint", rules.length ? "No rule matches the filter." : "No rules yet."));
+        list.appendChild(node("p", "web-setting__hint", rules.length ? t("No rule matches the filter.") : t("No rules yet.")));
       }
     };
     filter.addEventListener("input", renderRules);
@@ -3947,7 +3952,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     }
     renderRules();
     rulesSection.append(filter, list);
-    const add = node("button", "mt-btn", "Add rule");
+    const add = node("button", "mt-btn", t("Add rule"));
     add.type = "button";
     add.addEventListener("click", () => {
       filter.value = "";
@@ -3955,10 +3960,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       edit(rules[rules.length - 1]);
     });
     rulesSection.appendChild(add);
-    rulesSection.appendChild(node("p", "web-setting__hint", "Rules run in order when mail arrives; the first move or delete that matches ends the list. Use the arrows to change the order; a rule that is turned off is kept but skipped."));
+    rulesSection.appendChild(node("p", "web-setting__hint", t("Rules run in order when mail arrives; the first move or delete that matches ends the list. Use the arrows to change the order; a rule that is turned off is kept but skipped.")));
     body.appendChild(rulesSection);
 
-    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    const save = node("button", "mt-btn mt-btn--primary", t("Save"));
     save.type = "button";
     save.addEventListener("click", async () => {
       const payload = {
@@ -3968,7 +3973,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       };
       try {
         await api("/mail/settings", { method: "PUT", body: payload });
-        toast("Settings saved.");
+        toast(t("Settings saved."));
         closeSettings();
       } catch (error) {
         toast(error.message, "error");
@@ -3978,22 +3983,22 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
     // Advanced: the Sieve script itself.
     const raw = node("section", "web-settings__section");
-    raw.appendChild(node("h3", "", "Filter script (Sieve)"));
+    raw.appendChild(node("h3", "", t("Filter script (Sieve)")));
     raw.appendChild(
-      node("p", "web-setting__hint", "For people who write Sieve themselves. Saving the script replaces the automatic replies and rules above, and saving those replaces this script.")
+      node("p", "web-setting__hint", t("For people who write Sieve themselves. Saving the script replaces the automatic replies and rules above, and saving those replaces this script."))
     );
     const script = node("textarea", "mt-textarea web-sieve");
     script.rows = 12;
     script.spellcheck = false;
     script.value = data.script || "";
-    script.setAttribute("aria-label", "Sieve script");
+    script.setAttribute("aria-label", t("Sieve script"));
     raw.appendChild(script);
-    const saveScript = node("button", "mt-btn", "Save script");
+    const saveScript = node("button", "mt-btn", t("Save script"));
     saveScript.type = "button";
     saveScript.addEventListener("click", async () => {
       try {
         await api("/mail/sieve", { method: "PUT", body: { script: script.value } });
-        toast(script.value.trim() ? "Script saved." : "Script removed.");
+        toast(script.value.trim() ? t("Script saved.") : t("Script removed."));
         closeSettings();
       } catch (error) {
         toast(error.message, "error");
@@ -4008,7 +4013,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // Settings opens as a centered window: one topic at a time, picked from the menu on the left.
   function mountSettings(panel, body, startSection) {
     const nav = node("nav", "web-settings__nav");
-    nav.setAttribute("aria-label", "Settings topics");
+    nav.setAttribute("aria-label", t("Settings topics"));
     const sections = [...body.querySelectorAll(":scope > .web-settings__section")];
     const show = (index) => {
       sections.forEach((section, i) => {
@@ -4037,7 +4042,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       if (event.key === "Escape") closeSettings();
     });
     for (const button of body.querySelectorAll(".mt-btn:not(.mt-btn--link):not(.mt-btn--danger)")) {
-      if (/^(Save|Change password)/.test(button.textContent)) button.classList.add("mt-btn--primary");
+      if ([t("Save"), t("Save account settings"), t("Save script"), t("Change password")].includes(button.textContent)) button.classList.add("mt-btn--primary");
     }
     document.body.appendChild(backdrop);
     const first = Math.max(0, sections.indexOf(startSection));
@@ -4073,7 +4078,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const foot = node("div", "mt-dialog__foot");
     const ok = node("button", "mt-btn mt-btn--primary", confirmLabel);
     ok.type = "button";
-    const cancel = node("button", "mt-btn", "Cancel");
+    const cancel = node("button", "mt-btn", t("Cancel"));
     cancel.type = "button";
     foot.append(ok, cancel);
     box.append(head, body, foot);
@@ -4114,8 +4119,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   function newFolder(parent) {
-    askText(parent ? `New subfolder of ${folderLabel(parent)}` : "New folder", "", "Create", (name) =>
-      folderAction("/mail/folders", { name: folderPath(parent, name) }, "Folder created."));
+    askText(parent ? t("New subfolder of {folder}", { folder: folderLabel(parent) }) : t("New folder"), "", t("Create"), (name) =>
+      folderAction("/mail/folders", { name: folderPath(parent, name) }, t("Folder created.")));
   }
 
   // The folder's colour and icon in the folder list (saved with the preferences).
@@ -4202,38 +4207,38 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
     const folder = findFolder(name) || { name, subscribed: true };
-    const entries = [["New subfolder", () => newFolder(folder.name)], [t("Colour and icon…"), () => folderStyle(folder.name)]];
+    const entries = [[t("New subfolder"), () => newFolder(folder.name)], [t("Colour and icon…"), () => folderStyle(folder.name)]];
     // From the list's options button: the open folder's list.
     if (anchor && !state.search) entries.unshift([t("Jump to date…"), jumpToDate]);
     if (folder.name.toUpperCase() !== "INBOX") entries.push(
-      [folder.subscribed ? "Unsubscribe" : "Subscribe", async () => {
+      [folder.subscribed ? t("Unsubscribe") : t("Subscribe"), async () => {
         if (await folderAction("/mail/folders/subscribe", { name: folder.name, subscribed: !folder.subscribed },
-          folder.subscribed ? "Unsubscribed. Mail apps hide the folder." : "Subscribed.")) {
+          folder.subscribed ? t("Unsubscribed. Mail apps hide the folder.") : t("Subscribed."))) {
           renderList();
         }
       }],
-      ["Rename folder", () =>
-        askText("Rename folder", folder.name, "Rename", async (to) => {
+      [t("Rename folder"), () =>
+        askText(t("Rename folder"), folder.name, t("Rename"), async (to) => {
           to = folderPath("", to);
-          const ok = await folderAction("/mail/folders/rename", { from: folder.name, to }, "Folder renamed.");
+          const ok = await folderAction("/mail/folders/rename", { from: folder.name, to }, t("Folder renamed."));
           if (ok && folder.name === state.folder) openFolder(to);
           return ok;
         })],
-      ["Delete folder", () =>
-        askText(`Type ${folderLabel(folder.name)} to delete the folder and its messages`, "", "Delete", async (typed) => {
+      [t("Delete folder"), () =>
+        askText(t("Type {folder} to delete the folder and its messages", { folder: folderLabel(folder.name) }), "", t("Delete"), async (typed) => {
           if (typed !== folder.name && typed !== folderLabel(folder.name)) {
-            toast("The name does not match.", "error");
+            toast(t("The name does not match."), "error");
             return false;
           }
-          const ok = await folderAction("/mail/folders/delete", { name: folder.name }, "Folder deleted.");
+          const ok = await folderAction("/mail/folders/delete", { name: folder.name }, t("Folder deleted."));
           if (ok && folder.name === state.folder) openFolder("INBOX");
           return ok;
         })],
     );
     if (["trash", "junk"].includes(folder.name.toLowerCase())) {
-      entries.unshift(["Empty folder", () =>
-        dialog(`Empty ${folder.name}`, node("p", "", "All messages in this folder are deleted for good."), "Empty", async () => {
-          const ok = await folderAction("/mail/folders/empty", { name: folder.name }, "Folder emptied.");
+      entries.unshift([t("Empty folder"), () =>
+        dialog(t("Empty {folder}", { folder: folderLabel(folder.name) }), node("p", "", t("All messages in this folder are deleted for good.")), t("Empty"), async () => {
+          const ok = await folderAction("/mail/folders/empty", { name: folder.name }, t("Folder emptied."));
           if (ok && folder.name === state.folder) openFolder(state.folder);
           return ok;
         })]);
@@ -4283,27 +4288,27 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   function when(event) {
-    if (event.all_day) return new Date(`${event.start}T00:00:00`).toLocaleDateString();
+    if (event.all_day) return new Date(`${event.start}T00:00:00`).toLocaleDateString(LOCALE);
     const start = new Date(event.start);
     if (Number.isNaN(start.getTime())) return event.start;
-    return start.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    return start.toLocaleString(LOCALE, { dateStyle: "medium", timeStyle: "short" });
   }
 
   const REMINDERS = [
-    ["", "No reminder"],
-    ["0", "At start"],
-    ["5", "5 minutes before"],
-    ["15", "15 minutes before"],
-    ["30", "30 minutes before"],
-    ["60", "1 hour before"],
-    ["1440", "1 day before"],
+    ["", t("No reminder")],
+    ["0", t("At start")],
+    ["5", t("{count} minutes before", { count: 5 })],
+    ["15", t("{count} minutes before", { count: 15 })],
+    ["30", t("{count} minutes before", { count: 30 })],
+    ["60", t("1 hour before")],
+    ["1440", t("1 day before")],
   ];
 
   // Reminder choice (minutes before start); keeps an uncommon value set elsewhere.
   function reminderSelect(minutes) {
     const select = node("select", "mt-input");
     const current = minutes === null || minutes === undefined ? "" : String(minutes);
-    const choices = REMINDERS.some(([value]) => value === current) ? REMINDERS : REMINDERS.concat([[current, `${current} minutes before`]]);
+    const choices = REMINDERS.some(([value]) => value === current) ? REMINDERS : REMINDERS.concat([[current, t("{count} minutes before", { count: current })]]);
     for (const [value, label] of choices) {
       const option = node("option", "", label);
       option.value = value;
@@ -4339,27 +4344,27 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (current.until && current.until.endsWith("Z")) current.until = wallTime(new Date(current.until));
     if (current.until) current.until = current.until.slice(0, 10);
     const freq = node("select", "mt-input");
-    addOptions(freq, [["none", "Does not repeat"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["yearly", "Yearly"]]);
-    if (current.freq === "custom") addOptions(freq, [["custom", "Custom (set in another app)"]]);
+    addOptions(freq, [["none", t("Does not repeat")], ["daily", t("Daily")], ["weekly", t("Weekly")], ["monthly", t("Monthly")], ["yearly", t("Yearly")]]);
+    if (current.freq === "custom") addOptions(freq, [["custom", t("Custom (set in another app)")]]);
     freq.value = current.freq;
     const ends = node("select", "mt-input");
-    ends.setAttribute("aria-label", "Repeat ends");
-    addOptions(ends, [["never", "Never"], ["until", "On date"], ["count", "After a number of times"]]);
+    ends.setAttribute("aria-label", t("Repeat ends"));
+    addOptions(ends, [["never", t("Never")], ["until", t("On date")], ["count", t("After a number of times")]]);
     ends.value = current.until ? "until" : current.count ? "count" : "never";
     const until = node("input", "mt-input");
     until.type = "date";
     until.value = current.until || "";
-    until.setAttribute("aria-label", "Last day");
+    until.setAttribute("aria-label", t("Last day"));
     const count = node("input", "mt-input");
     count.type = "number";
     count.min = "1";
     count.max = "1000";
     count.value = String(current.count || 10);
-    count.setAttribute("aria-label", "Number of times");
+    count.setAttribute("aria-label", t("Number of times"));
     const end = node("span", "web-event__repeat-end");
     end.append(ends, until, count);
     const controls = {
-      rows: [labelled("Repeat ", freq), labelled("Repeat ends ", end)],
+      rows: [labelled(t("Repeat") + " ", freq), labelled(t("Repeat ends") + " ", end)],
       changed: false,
       // null for a custom rule (keep it). `clock` ("10:00:00", local) is the
       // start time of a timed event: UNTIL is then the last day's occurrence
@@ -4405,8 +4410,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   const calSame = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
   const calIso = (d) => wallTime(d).slice(0, 10);
   const calFromIso = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
-  const calHm = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const calFmt = (d, options) => d.toLocaleDateString([], options);
+  const calHm = (d) => d.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
+  const calFmt = (d, options) => d.toLocaleDateString(LOCALE, options);
   const calMinutes = (d) => d.getHours() * 60 + d.getMinutes();
   // Wall-clock minutes between two local times (a move keeps the local time across DST).
   const calWallDelta = (from, to) => Math.round((calDay(to) - calDay(from)) / 86400000) * 1440 + calMinutes(to) - calMinutes(from);
@@ -4443,7 +4448,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return { event, start, end, key: `${event.uid}@${start.getTime()}`, mine, editable: mine && !event.scheduled, allDay: event.all_day || end - start >= 86400000 };
   }
   const calColor = (occ) => CAL_COLORS[Math.max(0, calState.owners.indexOf(occ.event.owner)) % CAL_COLORS.length];
-  const calOwnerName = (owner) => (owner === state.address || !owner ? "Calendar" : owner);
+  const calOwnerName = (owner) => (owner === state.address || !owner ? t("Calendar") : owner);
 
   function calVisible() {
     const q = calState.search.trim().toLowerCase();
@@ -4462,7 +4467,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     view.appendChild(calCommandBar());
     const main = node("div", "web-cal__main");
     main.append(node("aside", "web-cal__side"), node("section", "web-cal__view"));
-    main.querySelector(".web-cal__view").setAttribute("aria-label", "Calendar");
+    main.querySelector(".web-cal__view").setAttribute("aria-label", t("Calendar"));
     view.appendChild(main);
     view.classList.toggle("is-side-closed", calState.sideClosed);
     calPointer(main.querySelector(".web-cal__view"));
@@ -4489,11 +4494,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
           view.classList.toggle("is-side-closed", calState.sideClosed);
           calRender();
         }
-      }, "GlobalNavButton", "Show or hide the side panel"),
-      button("New event", "mt-btn mt-btn--primary", () => calNewEvent(), "Add"),
-      button("Today", "mt-btn", () => { calState.date = calDay(new Date()); calState.mini = calState.date; calLoad(); }),
-      button("", "mt-icon-btn", () => calGo(-1), "ChevronLeft", "Previous"),
-      button("", "mt-icon-btn", () => calGo(1), "ChevronRight", "Next"),
+      }, "GlobalNavButton", t("Show or hide the side panel")),
+      button(t("New event"), "mt-btn mt-btn--primary", () => calNewEvent(), "Add"),
+      button(t("Today"), "mt-btn", () => { calState.date = calDay(new Date()); calState.mini = calState.date; calLoad(); }),
+      button("", "mt-icon-btn", () => calGo(-1), "ChevronLeft", t("Previous")),
+      button("", "mt-icon-btn", () => calGo(1), "ChevronRight", t("Next")),
     );
     const title = node("h1", "web-cal__title");
     title.id = "web-cal-title";
@@ -4502,15 +4507,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     bar.appendChild(node("span", "web-cal__spacer"));
     const search = node("input", "mt-input web-cal__search");
     search.type = "search";
-    search.placeholder = "Search calendar";
-    search.setAttribute("aria-label", "Search calendar");
+    search.placeholder = t("Search calendar");
+    search.setAttribute("aria-label", t("Search calendar"));
     search.value = calState.search;
     search.addEventListener("input", () => { calState.search = search.value; calRender(); });
     bar.appendChild(search);
     const views = node("div", "web-cal__views");
     views.setAttribute("role", "group");
-    views.setAttribute("aria-label", "View");
-    for (const [value, label] of [["day", "Day"], ["workweek", "Work week"], ["week", "Week"], ["month", "Month"], ["agenda", "Agenda"]]) {
+    views.setAttribute("aria-label", t("View"));
+    for (const [value, label] of [["day", t("Day")], ["workweek", t("Work week")], ["week", t("Week")], ["month", t("Month")], ["agenda", t("Agenda")]]) {
       const b = node("button", "", label);
       b.type = "button";
       b.dataset.calView = value;
@@ -4519,9 +4524,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     }
     bar.appendChild(views);
     bar.append(
-      button("Share", "mt-btn", calShare, "SharedFolder"),
-      button("", "mt-icon-btn", (e) => calSettingsMenu(e.currentTarget), "Settings", "Calendar settings"),
-      button("", "mt-icon-btn", () => showView("mail"), "Mail", "Back to mail"),
+      button(t("Share"), "mt-btn", calShare, "SharedFolder"),
+      button("", "mt-icon-btn", (e) => calSettingsMenu(e.currentTarget), "Settings", t("Calendar settings")),
+      button("", "mt-icon-btn", () => showView("mail"), "Mail", t("Back to mail")),
     );
     return bar;
   }
@@ -4553,7 +4558,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       calState.occ = data.events.map(calOccurrence).filter(Boolean).sort((x, y) => x.start - y.start || (y.end - y.start) - (x.end - x.start));
       const owners = [state.address, ...new Set(data.events.map((e) => e.owner))].filter(Boolean);
       calState.owners = [...new Set(owners)];
-      if (data.note) toast(`Some shared calendars are too large to show: ${(data.too_large || []).join(", ")}`, "error");
+      if (data.note) toast(t("Some shared calendars are too large to show: {calendars}", { calendars: (data.too_large || []).join(", ") }), "error");
     } catch (error) {
       toast(error.message, "error");
     }
@@ -4570,7 +4575,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const last = calAddDays(b, -1);
     el("web-cal-title").textContent = calState.view === "day" ? calFmt(d, { weekday: "long", day: "numeric", month: "long", year: "numeric" })
       : calState.view === "month" ? calFmt(d, { month: "long", year: "numeric" })
-      : calState.view === "agenda" ? `From ${calFmt(d, { day: "numeric", month: "long", year: "numeric" })}`
+      : calState.view === "agenda" ? t("From {date}", { date: calFmt(d, { day: "numeric", month: "long", year: "numeric" }) })
       : `${calFmt(a, a.getMonth() === last.getMonth() ? { day: "numeric" } : { day: "numeric", month: "short" })} – ${calFmt(last, { day: "numeric", month: "long", year: "numeric" })}`;
     calSide(view.querySelector(".web-cal__side"));
     const pane = view.querySelector(".web-cal__view");
@@ -4599,7 +4604,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       b2.addEventListener("click", () => { calState.mini = calAddMonths(calState.mini, step); calLoad(); });
       return b2;
     };
-    head.append(move(-1, "Previous month", "ChevronLeft"), node("span", "", calFmt(m, { month: "long", year: "numeric" })), move(1, "Next month", "ChevronRight"));
+    head.append(move(-1, t("Previous month"), "ChevronLeft"), node("span", "", calFmt(m, { month: "long", year: "numeric" })), move(1, t("Next month"), "ChevronRight"));
     mini.appendChild(head);
     const grid = node("div", weekNumbers ? "web-cal__mini-grid has-weeks" : "web-cal__mini-grid");
     if (weekNumbers) grid.appendChild(node("span"));
@@ -4627,7 +4632,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     mini.appendChild(grid);
     side.appendChild(mini);
     const list = node("div", "web-cal__cals");
-    list.appendChild(node("h2", "", "Calendars"));
+    list.appendChild(node("h2", "", t("Calendars")));
     for (const owner of calState.owners) {
       const row = node("label", "web-cal__cal");
       row.style.setProperty("--c", CAL_COLORS[calState.owners.indexOf(owner) % CAL_COLORS.length]);
@@ -4640,12 +4645,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         calRender();
       });
       const name = node("span", "web-cal__calname", calOwnerName(owner));
-      if (owner !== state.address) name.appendChild(node("small", "", " shared with you"));
+      if (owner !== state.address) name.appendChild(node("small", "", ` ${t("shared with you")}`));
       row.append(check, name);
       list.appendChild(row);
     }
     side.appendChild(list);
-    side.appendChild(node("p", "web-setting__hint", `Calendar apps: CalDAV at ${window.location.origin}/dav/ with your mailbox address and password.`));
+    side.appendChild(node("p", "web-setting__hint", t("Calendar apps: CalDAV at {url} with your mailbox address and password.", { url: `${window.location.origin}/dav/` })));
   }
 
   function calEventFlags(occ, target) {
@@ -4669,9 +4674,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     wrap.style.setProperty("--hh", `${hour}px`);
     const head = node("div", "web-cal__head");
     const weekNumbers = calOpt("weeknums", "1") === "1";
-    head.appendChild(node("div", "web-cal__gut", weekNumbers ? `W${calWeek(calAddDays(a, Math.min(3, days.length - 1)))}` : ""));
+    head.appendChild(node("div", "web-cal__gut", weekNumbers ? t("W{week}", { week: calWeek(calAddDays(a, Math.min(3, days.length - 1))) }) : ""));
     const allRow = node("div", "web-cal__allday");
-    allRow.appendChild(node("div", "web-cal__gut", "All day"));
+    allRow.appendChild(node("div", "web-cal__gut", t("All day")));
     const body = node("div", "web-cal__body");
     body.style.height = `${24 * hour}px`;
     const hours = node("div", "web-cal__hours");
@@ -4687,7 +4692,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const dayHead = node("button", isToday ? "web-cal__day is-today" : "web-cal__day");
       dayHead.type = "button";
       dayHead.append(node("span", "web-cal__wd", calFmt(d, { weekday: "short" })), node("span", "web-cal__dn", String(d.getDate())));
-      dayHead.title = "Open this day";
+      dayHead.title = t("Open this day");
       dayHead.addEventListener("click", () => { calState.date = d; calState.mini = d; calSetView("day"); });
       head.appendChild(dayHead);
       const cell = node("div", "web-cal__allcell");
@@ -4738,9 +4743,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         ev.style.left = `calc(${(it.lane / it.lanes) * 100}% + 2px)`;
         ev.style.width = `calc(${100 / it.lanes}% - 5px)`;
         calEventFlags(it.o, ev);
-        ev.appendChild(node("b", "", it.o.event.summary || "(no title)"));
+        ev.appendChild(node("b", "", it.o.event.summary || t("(no title)")));
         ev.appendChild(node("span", "web-cal__when", `${calHm(it.o.start)} – ${calHm(it.o.end)}${it.o.event.location ? ` · ${it.o.event.location}` : ""}`));
-        ev.setAttribute("aria-label", `${it.o.event.summary}, ${calHm(it.o.start)} to ${calHm(it.o.end)}`);
+        ev.setAttribute("aria-label", t("{title}, {start} to {end}", { title: it.o.event.summary, start: calHm(it.o.start), end: calHm(it.o.end) }));
         if (it.o.editable) ev.appendChild(node("i", "web-cal__resize"));
         col.appendChild(ev);
       }
@@ -4772,7 +4777,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     chip.style.setProperty("--c", calColor(occ));
     chip.title = occ.event.summary;
     if (!allDay) chip.appendChild(node("span", "web-cal__tm", calHm(occ.start)));
-    chip.appendChild(node("b", "", occ.event.summary || "(no title)"));
+    chip.appendChild(node("b", "", occ.event.summary || t("(no title)")));
     return chip;
   }
 
@@ -4799,14 +4804,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         cell.classList.toggle("is-today", calSame(d, today));
         const number = node("button", "web-cal__mdn", d.getDate() === 1 ? calFmt(d, { day: "numeric", month: "short" }) : String(d.getDate()));
         number.type = "button";
-        number.title = "Open this day";
+        number.title = t("Open this day");
         number.addEventListener("click", () => { calState.date = d; calState.mini = d; calSetView("day"); });
         cell.appendChild(number);
         const items = list.filter((o) => o.start < calAddDays(d, 1) && o.end > d);
         const shown = items.length > fits ? items.slice(0, fits - 1) : items;
         for (const occ of shown) cell.appendChild(calChip(occ, occ.allDay));
         if (items.length > shown.length) {
-          const more = node("button", "web-cal__more", `+${items.length - shown.length} more`);
+          const more = node("button", "web-cal__more", t("+{count} more", { count: items.length - shown.length }));
           more.type = "button";
           more.addEventListener("click", () => { calState.date = d; calState.mini = d; calSetView("day"); });
           cell.appendChild(more);
@@ -4835,16 +4840,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         row.tabIndex = 0;
         row.setAttribute("role", "button");
         row.style.setProperty("--c", calColor(occ));
-        row.appendChild(node("span", "web-cal__tm", occ.allDay ? "All day" : `${calHm(occ.start)} – ${calHm(occ.end)}`));
+        row.appendChild(node("span", "web-cal__tm", occ.allDay ? t("All day") : `${calHm(occ.start)} – ${calHm(occ.end)}`));
         const text = node("div");
-        text.append(node("b", "", occ.event.summary || "(no title)"), node("small", "", [occ.event.location, calOwnerName(occ.event.owner)].filter(Boolean).join(" · ")));
+        text.append(node("b", "", occ.event.summary || t("(no title)")), node("small", "", [occ.event.location, calOwnerName(occ.event.owner)].filter(Boolean).join(" · ")));
         row.appendChild(text);
         rows.appendChild(row);
       }
       day.append(date, rows);
       box.appendChild(day);
     }
-    if (!box.childNodes.length) box.appendChild(node("p", "web-cal__empty", calState.search ? `Nothing matches “${calState.search}” in the next 30 days.` : "Nothing planned in the next 30 days."));
+    if (!box.childNodes.length) box.appendChild(node("p", "web-cal__empty", calState.search ? t("Nothing matches “{text}” in the next 30 days.", { text: calState.search }) : t("Nothing planned in the next 30 days.")));
     pane.appendChild(box);
   }
 
@@ -4935,7 +4940,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         return;
       }
       const body = resize ? { extend_minutes: minutes } : { shift_minutes: days * 1440 + minutes };
-      await calSave(occ, body, resize ? "Length changed." : occ.event.recurring ? "Series moved." : "Event moved.", resize ? { extend_minutes: -minutes } : { shift_minutes: -(days * 1440 + minutes) });
+      await calSave(occ, body, resize ? t("Length changed.") : occ.event.recurring ? t("Series moved.") : t("Event moved."), resize ? { extend_minutes: -minutes } : { shift_minutes: -(days * 1440 + minutes) });
     });
   }
 
@@ -4987,7 +4992,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         calRender();
         return;
       }
-      await calSave(occ, { shift_minutes: days * 1440 }, occ.event.recurring ? "Series moved." : "Event moved.", { shift_minutes: -days * 1440 });
+      await calSave(occ, { shift_minutes: days * 1440 }, occ.event.recurring ? t("Series moved.") : t("Event moved."), { shift_minutes: -days * 1440 });
     });
   }
 
@@ -5013,7 +5018,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const item = node("div", "mt-toast");
     item.appendChild(icon("Info"));
     item.appendChild(node("span", "", message));
-    const button = node("button", "mt-btn mt-btn--link", "Undo");
+    const button = node("button", "mt-btn mt-btn--link", t("Undo"));
     button.type = "button";
     button.addEventListener("click", () => { item.remove(); undo(); });
     item.appendChild(button);
@@ -5057,25 +5062,25 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   function calWhen(occ) {
     if (occ.allDay) {
       const last = calAddDays(occ.end, -1);
-      return calSame(occ.start, last) ? `${calFmt(occ.start, { weekday: "long", day: "numeric", month: "long" })}, all day` : `${calFmt(occ.start, { day: "numeric", month: "short" })} – ${calFmt(last, { day: "numeric", month: "short", year: "numeric" })}, all day`;
+      return t("{date}, all day", { date: calSame(occ.start, last) ? calFmt(occ.start, { weekday: "long", day: "numeric", month: "long" }) : `${calFmt(occ.start, { day: "numeric", month: "short" })} – ${calFmt(last, { day: "numeric", month: "short", year: "numeric" })}` });
     }
     return `${calFmt(occ.start, { weekday: "long", day: "numeric", month: "long" })}, ${calHm(occ.start)} – ${calHm(occ.end)}`;
   }
 
-  const CAL_REPEAT_TEXT = { daily: "Repeats every day", weekly: "Repeats every week", monthly: "Repeats every month", yearly: "Repeats every year", custom: "Repeats (custom rule)" };
+  const CAL_REPEAT_TEXT = { daily: t("Repeats every day"), weekly: t("Repeats every week"), monthly: t("Repeats every month"), yearly: t("Repeats every year"), custom: t("Repeats (custom rule)") };
 
   function calPeek(occ, x, y) {
     calClosePop();
     const pop = node("div", "web-cal__pop");
     pop.setAttribute("role", "dialog");
-    pop.setAttribute("aria-label", occ.event.summary || "Event");
+    pop.setAttribute("aria-label", occ.event.summary || t("Event"));
     pop.style.setProperty("--c", calColor(occ));
     const head = node("div", "web-cal__pophead");
-    head.append(node("i", "web-cal__swatch"), node("h3", "", occ.event.summary || "(no title)"));
+    head.append(node("i", "web-cal__swatch"), node("h3", "", occ.event.summary || t("(no title)")));
     const close = node("button", "mt-icon-btn");
     close.type = "button";
-    close.title = "Close";
-    close.setAttribute("aria-label", "Close");
+    close.title = t("Close");
+    close.setAttribute("aria-label", t("Close"));
     close.appendChild(icon("Close"));
     close.addEventListener("click", calClosePop);
     head.appendChild(close);
@@ -5090,30 +5095,30 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     line("Clock", calWhen(occ), repeat);
     if (occ.event.location) line("Globe", occ.event.location);
     line("Calendar", calOwnerName(occ.event.owner));
-    if (occ.event.reminder !== null && occ.event.reminder !== undefined) line("Ringer", (REMINDERS.find(([v]) => v === String(occ.event.reminder)) || [0, `${occ.event.reminder} minutes before`])[1]);
+    if (occ.event.reminder !== null && occ.event.reminder !== undefined) line("Ringer", (REMINDERS.find(([v]) => v === String(occ.event.reminder)) || [0, t("{count} minutes before", { count: occ.event.reminder })])[1]);
     if (occ.event.description) line("TextDocument", occ.event.description);
-    if (occ.event.scheduled) pop.appendChild(node("p", "web-setting__hint", "This is a meeting: time and details change through its organiser. You can still set your reminder."));
-    else if (!occ.mine) pop.appendChild(node("p", "web-setting__hint", "This calendar is shared with you to read."));
+    if (occ.event.scheduled) pop.appendChild(node("p", "web-setting__hint", t("This is a meeting: time and details change through its organiser. You can still set your reminder.")));
+    else if (!occ.mine) pop.appendChild(node("p", "web-setting__hint", t("This calendar is shared with you to read.")));
     const actions = node("div", "web-cal__popacts");
     if (occ.mine) {
-      const remove = node("button", "mt-btn", "Delete");
+      const remove = node("button", "mt-btn", t("Delete"));
       remove.type = "button";
       remove.addEventListener("click", async () => {
         if (!remove.dataset.sure) {
           remove.dataset.sure = "1";
-          remove.textContent = occ.event.recurring ? "Delete the whole series?" : "Delete this event?";
+          remove.textContent = occ.event.recurring ? t("Delete the whole series?") : t("Delete this event?");
           remove.classList.add("mt-btn--danger");
           return;
         }
         try {
           await api(`/calendar/events/${encodeURIComponent(occ.event.uid)}`, { method: "DELETE" });
-          toast("Event deleted.");
+          toast(t("Event deleted."));
         } catch (error) {
           toast(error.message, "error");
         }
         calLoad();
       });
-      const edit = node("button", "mt-btn mt-btn--primary", occ.editable ? "Edit" : "Reminder");
+      const edit = node("button", "mt-btn mt-btn--primary", occ.editable ? t("Edit") : t("Reminder"));
       edit.type = "button";
       edit.addEventListener("click", () => { calClosePop(); calEditor(occ); });
       actions.append(remove, edit);
@@ -5128,29 +5133,29 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     calSelection = selection || null;
     const pop = node("div", "web-cal__pop");
     pop.setAttribute("role", "dialog");
-    pop.setAttribute("aria-label", "New event");
+    pop.setAttribute("aria-label", t("New event"));
     const title = node("input", "mt-input web-cal__titlefield");
-    title.placeholder = "Add a title";
+    title.placeholder = t("Add a title");
     title.maxLength = 200;
-    title.setAttribute("aria-label", "Title");
+    title.setAttribute("aria-label", t("Title"));
     pop.appendChild(title);
     const last = calAddDays(end, -1);
     const text = allDay
-      ? `${calFmt(start, { weekday: "short", day: "numeric", month: "short" })}${last > start ? ` – ${calFmt(last, { weekday: "short", day: "numeric", month: "short" })}` : ""}, all day`
+      ? t("{date}, all day", { date: `${calFmt(start, { weekday: "short", day: "numeric", month: "short" })}${last > start ? ` – ${calFmt(last, { weekday: "short", day: "numeric", month: "short" })}` : ""}` })
       : `${calFmt(start, { weekday: "short", day: "numeric", month: "short" })}, ${calHm(start)} – ${calHm(end)}`;
     const when = node("div", "web-cal__poprow");
     when.append(icon("Clock"), node("span", "", text));
     pop.appendChild(when);
     const location = node("input", "mt-input");
-    location.placeholder = "Add a location";
-    location.setAttribute("aria-label", "Location");
+    location.placeholder = t("Add a location");
+    location.setAttribute("aria-label", t("Location"));
     const where = node("div", "web-cal__poprow");
     where.append(icon("Globe"), location);
     pop.appendChild(where);
     const actions = node("div", "web-cal__popacts");
-    const more = node("button", "mt-btn", "More options");
+    const more = node("button", "mt-btn", t("More options"));
     more.type = "button";
-    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    const save = node("button", "mt-btn mt-btn--primary", t("Save"));
     save.type = "button";
     actions.append(more, save);
     pop.appendChild(actions);
@@ -5184,7 +5189,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         method: "POST",
         body: { summary: draft.summary, location: draft.location, description: draft.description || "", reminder: draft.reminder, repeat: draft.repeat || undefined, ...calTimes(draft.start, draft.end, draft.allDay) },
       });
-      toast(`Added “${draft.summary}”.`);
+      toast(t("Added “{title}”.", { title: draft.summary }));
     } catch (error) {
       toast(error.message, "error");
     }
@@ -5203,16 +5208,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-modal", "true");
     const head = node("div", "mt-dialog__head");
-    head.appendChild(node("h2", "mt-dialog__title", existing ? (readOnly ? "Reminder" : "Edit event") : "New event"));
+    head.appendChild(node("h2", "mt-dialog__title", existing ? (readOnly ? t("Reminder") : t("Edit event")) : t("New event")));
     box.appendChild(head);
     const body = node("div", "mt-dialog__body web-cal__form");
     const title = node("input", "mt-input web-cal__titlefield");
     title.value = data.summary === "(no title)" ? "" : data.summary || "";
-    title.placeholder = "Add a title";
+    title.placeholder = t("Add a title");
     title.maxLength = 200;
     title.required = true;
     title.disabled = readOnly;
-    title.setAttribute("aria-label", "Title");
+    title.setAttribute("aria-label", t("Title"));
     body.appendChild(title);
     const allDay = node("input");
     allDay.type = "checkbox";
@@ -5226,7 +5231,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     startTime.type = "time";
     startTime.step = 900;
     startTime.value = wallTime(data.start).slice(11, 16);
-    startTime.setAttribute("aria-label", "Start time");
+    startTime.setAttribute("aria-label", t("Start time"));
     const endShown = data.allDay ? calAddDays(data.end, -1) : data.end;
     const endDate = node("input", "mt-input");
     endDate.type = "date";
@@ -5235,24 +5240,24 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     endTime.type = "time";
     endTime.step = 900;
     endTime.value = wallTime(data.end).slice(11, 16);
-    endTime.setAttribute("aria-label", "End time");
+    endTime.setAttribute("aria-label", t("End time"));
     for (const field of [startDate, startTime, endDate, endTime]) field.disabled = readOnly;
     const pair = (a, b) => { const span = node("span", "web-cal__pair"); span.append(a, b); return span; };
     const location = node("input", "mt-input");
     location.value = data.location || "";
-    location.placeholder = "Room, address or call link";
+    location.placeholder = t("Room, address or call link");
     location.disabled = readOnly;
     const notes = node("textarea", "mt-textarea");
     notes.rows = 4;
     notes.value = data.description || "";
-    notes.placeholder = "Agenda, links, details";
+    notes.placeholder = t("Agenda, links, details");
     notes.disabled = readOnly;
     const reminder = reminderSelect(data.reminder);
     const repeat = repeatControls(existing ? data.repeat : null);
-    body.append(labelled("All day ", allDay), labelled("Starts ", pair(startDate, startTime)), labelled("Ends ", pair(endDate, endTime)));
+    body.append(labelled(t("All day") + " ", allDay), labelled(t("Starts") + " ", pair(startDate, startTime)), labelled(t("Ends") + " ", pair(endDate, endTime)));
     if (!readOnly && !(existing && occ.event.scheduled)) body.append(...repeat.rows);
-    body.append(labelled("Reminder ", reminder), labelled("Location ", location), labelled("Notes ", notes));
-    if (existing && occ.event.recurring && !readOnly) body.appendChild(node("p", "web-setting__hint", "Changes apply to every event in the series."));
+    body.append(labelled(t("Reminder") + " ", reminder), labelled(t("Location") + " ", location), labelled(t("Notes") + " ", notes));
+    if (existing && occ.event.recurring && !readOnly) body.appendChild(node("p", "web-setting__hint", t("Changes apply to every event in the series.")));
     const problem = node("p", "web-cal__problem");
     problem.setAttribute("role", "alert");
     body.appendChild(problem);
@@ -5261,9 +5266,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     allDay.addEventListener("change", sync);
     sync();
     const foot = node("div", "mt-dialog__foot");
-    const cancel = node("button", "mt-btn", "Cancel");
+    const cancel = node("button", "mt-btn", t("Cancel"));
     cancel.type = "button";
-    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    const save = node("button", "mt-btn mt-btn--primary", t("Save"));
     save.type = "submit";
     foot.append(cancel, save);
     box.appendChild(foot);
@@ -5277,9 +5282,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const isAllDay = allDay.checked;
       const start = isAllDay ? calFromIso(startDate.value) : new Date(`${startDate.value}T${startTime.value || "09:00"}`);
       const end = isAllDay ? calAddDays(calFromIso(endDate.value || startDate.value), 1) : new Date(`${endDate.value || startDate.value}T${endTime.value || "09:30"}`);
-      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) { problem.textContent = "Enter a start and an end."; return; }
-      if (end <= start) { problem.textContent = "The end must be after the start. Change the end date or time."; return; }
-      if (!readOnly && !title.value.trim()) { problem.textContent = "Give the event a title."; title.focus(); return; }
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) { problem.textContent = t("Enter a start and an end."); return; }
+      if (end <= start) { problem.textContent = t("The end must be after the start. Change the end date or time."); return; }
+      if (!readOnly && !title.value.trim()) { problem.textContent = t("Give the event a title."); title.focus(); return; }
       save.disabled = true;
       try {
         if (!existing) {
@@ -5288,7 +5293,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
             method: "POST",
             body: { summary: title.value.trim(), location: location.value.trim(), description: notes.value, reminder: reminderValue(reminder), repeat: series && series.freq !== "none" ? series : undefined, ...calTimes(start, end, isAllDay) },
           });
-          toast(`Added “${title.value.trim()}”.`);
+          toast(t("Added “{title}”.", { title: title.value.trim() }));
         } else {
           const change = { reminder: reminderValue(reminder) };
           if (!readOnly) {
@@ -5305,7 +5310,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
             }
           }
           await api(`/calendar/events/${encodeURIComponent(occ.event.uid)}`, { method: "PUT", body: change });
-          toast("Saved.");
+          toast(t("Saved."));
         }
         closeEditor();
         calLoad();
@@ -5324,10 +5329,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-modal", "true");
     const head = node("div", "mt-dialog__head");
-    head.appendChild(node("h2", "mt-dialog__title", "Share my calendar"));
+    head.appendChild(node("h2", "mt-dialog__title", t("Share my calendar")));
     box.appendChild(head);
     const body = node("div", "mt-dialog__body web-cal__form");
-    body.appendChild(node("p", "web-setting__hint", "People you share with see your calendar in their webmail and calendar apps."));
+    body.appendChild(node("p", "web-setting__hint", t("People you share with see your calendar in their webmail and calendar apps.")));
     let shares = [];
     try {
       shares = (await api("/calendar/shares")).shares || [];
@@ -5337,11 +5342,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const who = node("input", "mt-input");
     who.type = "email";
     who.placeholder = "name@example.org";
-    who.setAttribute("aria-label", "Share with");
+    who.setAttribute("aria-label", t("Share with"));
     const mode = node("select", "mt-input");
-    mode.setAttribute("aria-label", "Permission");
-    addOptions(mode, [["read", "Can view"], ["write", "Can edit"]]);
-    const add = node("button", "mt-btn mt-btn--primary", "Add");
+    mode.setAttribute("aria-label", t("Permission"));
+    addOptions(mode, [["read", t("Can view")], ["write", t("Can edit")]]);
+    const add = node("button", "mt-btn mt-btn--primary", t("Add"));
     add.type = "button";
     const row = node("span", "web-cal__pair");
     row.append(who, mode, add);
@@ -5351,20 +5356,20 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const store = async () => {
       try {
         await api("/calendar/shares", { method: "PUT", body: { shares } });
-        toast("Sharing saved.");
+        toast(t("Sharing saved."));
       } catch (error) {
         toast(error.message, "error");
       }
     };
     const draw = () => {
       list.textContent = "";
-      if (!shares.length) list.appendChild(node("p", "web-setting__hint", "Not shared with anyone."));
+      if (!shares.length) list.appendChild(node("p", "web-setting__hint", t("Not shared with anyone.")));
       shares.forEach((share, index) => {
         const item = node("div", "web-cal__share");
-        item.append(node("span", "", share.address), node("small", "", share.write ? "Can edit" : "Can view"));
+        item.append(node("span", "", share.address), node("small", "", share.write ? t("Can edit") : t("Can view")));
         const remove = node("button", "mt-icon-btn");
         remove.type = "button";
-        remove.title = `Stop sharing with ${share.address}`;
+        remove.title = t("Stop sharing with {address}", { address: share.address });
         remove.setAttribute("aria-label", remove.title);
         remove.appendChild(icon("Close"));
         remove.addEventListener("click", async () => { shares.splice(index, 1); draw(); await store(); });
@@ -5383,7 +5388,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     draw();
     box.appendChild(body);
     const foot = node("div", "mt-dialog__foot");
-    const done = node("button", "mt-btn", "Done");
+    const done = node("button", "mt-btn", t("Done"));
     done.type = "button";
     done.addEventListener("click", () => backdrop.remove());
     foot.appendChild(done);
@@ -5399,8 +5404,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     calClosePop();
     const pop = node("div", "web-cal__pop web-cal__menu");
     pop.setAttribute("role", "dialog");
-    pop.setAttribute("aria-label", "Calendar settings");
-    pop.appendChild(node("h3", "", "Calendar settings"));
+    pop.setAttribute("aria-label", t("Calendar settings"));
+    pop.appendChild(node("h3", "", t("Calendar settings")));
     const select = (label, key, fallback, options) => {
       const control = node("select", "mt-input");
       addOptions(control, options);
@@ -5415,12 +5420,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       control.addEventListener("change", () => { localSetting(`rmail.cal.${key}`, control.checked ? "1" : "0"); calLoad(); });
       pop.appendChild(labelled(label, control));
     };
-    select("Week starts on ", "weekstart", "1", [["1", "Monday"], ["0", "Sunday"]]);
-    select("Working hours ", "work", "8-17", [["7-16", "7:00 – 16:00"], ["8-17", "8:00 – 17:00"], ["9-18", "9:00 – 18:00"]]);
-    select("Time scale ", "zoom", "1", [["0.8", "Compact"], ["1", "Normal"], ["1.4", "Large"]]);
-    toggle("Week numbers ", "weeknums");
-    toggle("Shade non-working hours ", "shade");
-    pop.appendChild(node("p", "web-setting__hint", "Keys: N new event, T today, ← → previous/next, 1 day, 2 work week, 3 week, 4 month, 5 agenda."));
+    select(t("Week starts on") + " ", "weekstart", "1", [["1", t("Monday")], ["0", t("Sunday")]]);
+    select(t("Working hours") + " ", "work", "8-17", [["7-16", "7:00 – 16:00"], ["8-17", "8:00 – 17:00"], ["9-18", "9:00 – 18:00"]]);
+    select(t("Time scale") + " ", "zoom", "1", [["0.8", t("Compact")], ["1", t("Normal")], ["1.4", t("Large")]]);
+    toggle(t("Week numbers") + " ", "weeknums");
+    toggle(t("Shade non-working hours") + " ", "shade");
+    pop.appendChild(node("p", "web-setting__hint", t("Keys: N new event, T today, ← → previous/next, 1 day, 2 work week, 3 week, 4 month, 5 agenda.")));
     const rect = anchor.getBoundingClientRect();
     calPlace(pop, rect.left - 300, rect.bottom);
   }
@@ -5462,25 +5467,28 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // ---- To Do (design #7: lists on the left, a board of due-date columns) ----------
 
   const TD_COLORS = ["#0b6bcb", "#0f8a7e", "#c2410c", "#a21caf", "#4d7c0f", "#b45309", "#0e7490"];
-  const TD_SMART = [["myday", "My Day", "Clock"], ["important", "Important", "FavoriteStar"], ["planned", "Planned", "Calendar"], ["all", "All", "CheckList"], ["completed", "Completed", "CheckMark"]];
-  const TD_BUCKETS = [["over", "Overdue"], ["today", "Today"], ["tomorrow", "Tomorrow"], ["week", "This week"], ["later", "Later"], ["none", "No date"]];
+  // `t` is often a task in the To Do code, so its text goes through i18n.t.
+  const TD_SMART = [["myday", i18n.t("My Day"), "Clock"], ["important", i18n.t("Important"), "FavoriteStar"], ["planned", i18n.t("Planned"), "Calendar"], ["all", i18n.t("All"), "CheckList"], ["completed", i18n.t("Completed"), "CheckMark"]];
+  const TD_BUCKETS = [["over", i18n.t("Overdue")], ["today", i18n.t("Today")], ["tomorrow", i18n.t("Tomorrow")], ["week", i18n.t("This week")], ["later", i18n.t("Later")], ["none", i18n.t("No date")]];
   const TD_BUCKET_DAYS = { today: 0, tomorrow: 1, week: 4, later: 14, none: null };
-  const TD_REPEAT = [["none", "Doesn't repeat"], ["daily", "Daily"], ["weekdays", "Weekdays"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["yearly", "Yearly"]];
+  const TD_REPEAT = [["none", i18n.t("Doesn't repeat")], ["daily", i18n.t("Daily")], ["weekdays", i18n.t("Weekdays")], ["weekly", i18n.t("Weekly")], ["monthly", i18n.t("Monthly")], ["yearly", i18n.t("Yearly")]];
   const tdState = { list: localSetting("rmail.todo.list") || "myday", q: "", sort: "custom", showDone: false, selected: null, tasks: [], addDue: "", addImportant: false };
   const tdDay = (offset = 0) => { const d = new Date(); d.setDate(d.getDate() + offset); return wallTime(d).slice(0, 10); };
   const tdDays = (day) => Math.round((new Date(`${day}T00:00:00`) - new Date(`${tdDay()}T00:00:00`)) / 86400000);
   const tdDueText = (day) => {
     const n = tdDays(day);
-    if (n === 0) return "Today";
-    if (n === 1) return "Tomorrow";
-    if (n === -1) return "Yesterday";
+    if (n === 0) return i18n.t("Today");
+    if (n === 1) return i18n.t("Tomorrow");
+    if (n === -1) return i18n.t("Yesterday");
     const d = new Date(`${day}T00:00:00`);
-    return d.toLocaleDateString([], { weekday: n > 1 && n < 7 ? "short" : undefined, day: "numeric", month: "short", year: d.getFullYear() !== new Date().getFullYear() ? "numeric" : undefined });
+    return d.toLocaleDateString(LOCALE, { weekday: n > 1 && n < 7 ? "short" : undefined, day: "numeric", month: "short", year: d.getFullYear() !== new Date().getFullYear() ? "numeric" : undefined });
   };
+  // Inside a sentence: "today", but a date keeps its capitals ("3. Dez.").
+  const tdDueInline = (day) => (Math.abs(tdDays(day)) <= 1 ? tdDueText(day).toLowerCase() : tdDueText(day));
   const tdExtraLists = () => { try { return JSON.parse(localSetting("rmail.todo.lists") || "[]"); } catch (_) { return []; } };
   const tdLists = () => [...new Set([...tdState.tasks.map((t) => t.list).filter(Boolean), ...tdExtraLists()])].sort((a, b) => a.localeCompare(b));
   const tdColor = (list) => { if (!list) return TD_COLORS[0]; let h = 0; for (const ch of list) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return TD_COLORS[1 + (h % (TD_COLORS.length - 1))]; };
-  const tdListName = (list) => list || "Tasks";
+  const tdListName = (list) => list || i18n.t("Tasks");
   const tdMyDay = (t) => t.my_day === tdDay() || t.due === tdDay();
   const tdFind = (uid) => tdState.tasks.find((t) => t.uid === uid);
   // Reminders travel as UTC ("…Z") so the server can mail them on time; shown in local time.
@@ -5520,12 +5528,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const view = showView("tasks");
     view.classList.add("web-td");
     const side = node("nav", "web-td__side");
-    side.setAttribute("aria-label", "Lists");
+    side.setAttribute("aria-label", i18n.t("Lists"));
     const center = node("section", "web-td__center");
-    center.setAttribute("aria-label", "Tasks");
+    center.setAttribute("aria-label", i18n.t("Tasks"));
     center.append(node("div", "web-td__head"), tdAddForm(), node("div", "web-td__scroll"));
     const detail = node("aside", "web-td__detail");
-    detail.setAttribute("aria-label", "Task details");
+    detail.setAttribute("aria-label", i18n.t("Task details"));
     detail.hidden = true;
     view.append(side, center, detail);
     await tdReload();
@@ -5559,14 +5567,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const title = node("input");
     title.type = "text";
     title.maxLength = 250;
-    title.placeholder = "Add a task";
-    title.setAttribute("aria-label", "Add a task");
-    const star = tdButton("", "web-td__chip", () => { tdState.addImportant = !tdState.addImportant; star.classList.toggle("is-on", tdState.addImportant); }, "FavoriteStar", "Mark as important");
+    title.placeholder = i18n.t("Add a task");
+    title.setAttribute("aria-label", i18n.t("Add a task"));
+    const star = tdButton("", "web-td__chip", () => { tdState.addImportant = !tdState.addImportant; star.classList.toggle("is-on", tdState.addImportant); }, "FavoriteStar", i18n.t("Mark as important"));
     const due = node("input");
     due.type = "date";
-    due.setAttribute("aria-label", "Due date");
+    due.setAttribute("aria-label", i18n.t("Due date"));
     due.addEventListener("change", () => { tdState.addDue = due.value; });
-    const add = node("button", "mt-btn mt-btn--primary", "Add");
+    const add = node("button", "mt-btn mt-btn--primary", i18n.t("Add"));
     add.type = "submit";
     form.append(icon("Add"), title, star, due, add);
     form.addEventListener("submit", async (event) => {
@@ -5614,7 +5622,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (!undo) return toast(message);
     const item = node("div", "mt-toast web-cal__undo");
     item.append(icon("Info"), node("span", "", message));
-    const button = node("button", "mt-btn mt-btn--link", "Undo");
+    const button = node("button", "mt-btn mt-btn--link", t("Undo"));
     button.type = "button";
     button.addEventListener("click", async () => { item.remove(); await undo(); tdReload(); });
     item.appendChild(button);
@@ -5642,7 +5650,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
           method: "POST",
           body: { summary: t.summary, notes: t.notes, due, list: t.list, important: t.important, steps: t.steps.map((s) => ({ text: s.text, done: false })), reminder, repeat: t.repeat, order: t.order ?? undefined },
         });
-        await tdChange(t, { completed: true, repeat: "none" }, `Completed. Next one planned for ${tdDueText(due)}.`, async () => {
+        await tdChange(t, { completed: true, repeat: "none" }, i18n.t("Completed. Next one planned for {date}.", { date: tdDueText(due) }), async () => {
           await api(`/tasks/${encodeURIComponent(created.uid)}`, { method: "DELETE" });
           await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat: t.repeat } });
         });
@@ -5652,14 +5660,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       return;
     }
     const done = !t.completed;
-    await tdChange(t, { completed: done }, done ? "Task completed." : "Task marked as not done.", () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: !done } }));
+    await tdChange(t, { completed: done }, done ? i18n.t("Task completed.") : i18n.t("Task marked as not done."), () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: !done } }));
   }
 
   async function tdDelete(t) {
     try {
       await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "DELETE" });
       if (tdState.selected === t.uid) tdState.selected = null;
-      tdToast(`Deleted “${t.summary}”.`, () => api("/tasks", {
+      tdToast(i18n.t("Deleted “{title}”.", { title: t.summary }), () => api("/tasks", {
         method: "POST",
         body: { summary: t.summary, notes: t.notes, due: t.due, list: t.list, important: t.important, my_day: t.my_day, steps: t.steps, reminder: t.reminder ? `${new Date(t.reminder).toISOString().slice(0, 16)}Z` : "", repeat: t.repeat === "custom" ? "none" : t.repeat, order: t.order ?? undefined },
       }));
@@ -5683,8 +5691,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const done = tdState.list === "completed" && !tdState.q ? [] : shown.filter((t) => t.completed);
     if (!shown.length) {
       const empty = node("div", "web-td__empty");
-      empty.append(icon(tdState.list === "myday" ? "Clock" : "CheckList"), node("strong", "", tdState.q ? `Nothing matches “${tdState.q}”.` : tdState.list === "myday" ? "Focus on your day" : "No tasks here"));
-      empty.appendChild(node("p", "", tdState.q ? "Try another word." : tdState.list === "myday" ? "Add tasks for today above. Tasks due today show here too." : "Add a task above."));
+      empty.append(icon(tdState.list === "myday" ? "Clock" : "CheckList"), node("strong", "", tdState.q ? i18n.t("Nothing matches “{text}”.", { text: tdState.q }) : tdState.list === "myday" ? i18n.t("Focus on your day") : i18n.t("No tasks here")));
+      empty.appendChild(node("p", "", tdState.q ? i18n.t("Try another word.") : tdState.list === "myday" ? i18n.t("Add tasks for today above. Tasks due today show here too.") : i18n.t("Add a task above.")));
       box.appendChild(empty);
     } else if (tdState.list === "completed" && !tdState.q) {
       const list = node("div", "web-td__plain");
@@ -5707,7 +5715,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       box.appendChild(board);
     }
     if (done.length) {
-      const toggle = tdButton(`Completed ${done.length}`, "web-td__donetoggle", () => { tdState.showDone = !tdState.showDone; tdRender(); }, tdState.showDone ? "ChevronDown" : "ChevronRight");
+      const toggle = tdButton(i18n.t("Completed {count}", { count: done.length }), "web-td__donetoggle", () => { tdState.showDone = !tdState.showDone; tdRender(); }, tdState.showDone ? "ChevronDown" : "ChevronRight");
       toggle.setAttribute("aria-expanded", String(tdState.showDone));
       box.appendChild(toggle);
       if (tdState.showDone) {
@@ -5732,45 +5740,45 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       side.appendChild(b);
     };
     for (const [id, name, ic] of TD_SMART) item(id, name, ic);
-    side.appendChild(node("h4", "", "My lists"));
-    item("tasks", "Tasks", null, tdColor(""));
+    side.appendChild(node("h4", "", i18n.t("My lists")));
+    item("tasks", i18n.t("Tasks"), null, tdColor(""));
     for (const list of tdLists()) item(list, list, null, tdColor(list));
-    side.appendChild(tdButton("New list", "web-td__list web-td__newlist", tdNewList, "Add"));
+    side.appendChild(tdButton(i18n.t("New list"), "web-td__list web-td__newlist", tdNewList, "Add"));
   }
 
   function tdRenderHead(head) {
     head.textContent = "";
     const smart = TD_SMART.find(([id]) => id === tdState.list);
-    const name = tdState.q ? `Search: “${tdState.q}”` : smart ? smart[1] : tdListName(tdState.list === "tasks" ? "" : tdState.list);
+    const name = tdState.q ? i18n.t("Search: “{text}”", { text: tdState.q }) : smart ? smart[1] : tdListName(tdState.list === "tasks" ? "" : tdState.list);
     const h = node("h1", "web-td__title", name);
     if (smart && !tdState.q) h.prepend(icon(smart[2]));
     const sub = tdState.list === "myday" && !tdState.q
-      ? new Date().toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })
-      : `${tdCount(tdState.list)} open task${tdCount(tdState.list) === 1 ? "" : "s"}`;
+      ? new Date().toLocaleDateString(LOCALE, { weekday: "long", day: "numeric", month: "long" })
+      : tdCount(tdState.list) === 1 ? i18n.t("1 open task") : i18n.t("{count} open tasks", { count: tdCount(tdState.list) });
     const search = node("input", "mt-input web-td__search");
     search.type = "search";
     search.id = "web-td-search";
-    search.placeholder = "Search tasks";
-    search.setAttribute("aria-label", "Search tasks");
+    search.placeholder = i18n.t("Search tasks");
+    search.setAttribute("aria-label", i18n.t("Search tasks"));
     search.value = tdState.q;
     search.addEventListener("input", () => { tdState.q = search.value; tdRender(); el("web-td-search")?.focus(); });
     const sort = node("select", "mt-input web-td__sort");
-    sort.setAttribute("aria-label", "Sort");
-    addOptions(sort, [["custom", "My order"], ["due", "Due date"], ["important", "Importance"], ["alpha", "Alphabetical"], ["created", "Newest first"]]);
+    sort.setAttribute("aria-label", i18n.t("Sort"));
+    addOptions(sort, [["custom", i18n.t("My order")], ["due", i18n.t("Due date")], ["important", i18n.t("Importance")], ["alpha", i18n.t("Alphabetical")], ["created", i18n.t("Newest first")]]);
     sort.value = tdState.sort;
     sort.addEventListener("change", () => { tdState.sort = sort.value; tdRender(); });
     const titleBox = node("div", "web-td__titlebox");
     titleBox.append(h, node("p", "web-td__sub", sub));
     // Narrow screens hide the side panel; the lists come from this menu.
     const lists = node("select", "mt-input web-td__listsel");
-    lists.setAttribute("aria-label", "List");
-    addOptions(lists, [...TD_SMART.map(([id, n]) => [id, n]), ["tasks", "Tasks"], ...tdLists().map((l) => [l, l])]);
+    lists.setAttribute("aria-label", i18n.t("List"));
+    addOptions(lists, [...TD_SMART.map(([id, n]) => [id, n]), ["tasks", i18n.t("Tasks")], ...tdLists().map((l) => [l, l])]);
     lists.value = tdState.list;
     lists.addEventListener("change", () => { tdState.list = lists.value; tdState.selected = null; localSetting("rmail.todo.list", lists.value); tdRender(); });
     head.append(titleBox, node("span", "web-td__spacer"), lists, search, sort);
     const custom = tdLists().includes(tdState.list);
-    if (custom && !tdState.q) head.appendChild(tdButton("List", "mt-btn", () => tdEditList(tdState.list), "Edit", null));
-    head.appendChild(tdButton("", "mt-icon-btn", () => showView("mail"), "Mail", "Back to mail"));
+    if (custom && !tdState.q) head.appendChild(tdButton(i18n.t("List"), "mt-btn", () => tdEditList(tdState.list), "Edit", null));
+    head.appendChild(tdButton("", "mt-icon-btn", () => showView("mail"), "Mail", i18n.t("Back to mail")));
     // Focus stays in the search box while typing.
     if (document.activeElement?.id === "web-td-search") search.focus();
   }
@@ -5782,20 +5790,20 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     card.draggable = !t.completed;
     card.setAttribute("role", "button");
     card.setAttribute("aria-selected", String(tdState.selected === t.uid));
-    const check = tdButton("", "web-td__check", (event) => { event.stopPropagation(); tdToggle(t); }, "CheckMark", t.completed ? `Mark as not done: ${t.summary}` : `Mark as done: ${t.summary}`);
+    const check = tdButton("", "web-td__check", (event) => { event.stopPropagation(); tdToggle(t); }, "CheckMark", t.completed ? i18n.t("Mark as not done: {title}", { title: t.summary }) : i18n.t("Mark as done: {title}", { title: t.summary }));
     const body = node("span", "web-td__body");
     body.appendChild(node("span", "web-td__name", t.summary));
     const meta = node("span", "web-td__meta");
     const bit = (iconName, text, cls) => { const s = node("span", cls || ""); if (iconName) s.appendChild(icon(iconName)); s.appendChild(document.createTextNode(text)); meta.appendChild(s); };
     if (tdState.list !== (t.list || "tasks")) { const s = node("span", "web-td__listname", tdListName(t.list)); s.style.setProperty("--c", tdColor(t.list)); meta.appendChild(s); }
-    if (t.my_day === tdDay() && tdState.list !== "myday") bit("Clock", "My Day");
-    if (t.steps.length) bit("CheckList", `${t.steps.filter((s) => s.done).length} of ${t.steps.length}`);
+    if (t.my_day === tdDay() && tdState.list !== "myday") bit("Clock", i18n.t("My Day"));
+    if (t.steps.length) bit("CheckList", i18n.t("{done} of {total}", { done: t.steps.filter((s) => s.done).length, total: t.steps.length }));
     if (t.due) bit("Calendar", tdDueText(t.due), !t.completed && tdDays(t.due) < 0 ? "is-over" : tdDays(t.due) === 0 ? "is-today" : "");
-    if (t.reminder) bit("Ringer", new Date(t.reminder).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
-    if (t.repeat !== "none") bit("Sync", t.repeat);
-    if (t.notes) bit("TextDocument", "Note");
+    if (t.reminder) bit("Ringer", new Date(t.reminder).toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" }));
+    if (t.repeat !== "none") bit("Sync", (TD_REPEAT.find(([value]) => value === t.repeat) || [, t.repeat])[1]);
+    if (t.notes) bit("TextDocument", i18n.t("Note"));
     if (meta.childNodes.length) body.appendChild(meta);
-    const star = tdButton("", t.important ? "web-td__star is-on" : "web-td__star", (event) => { event.stopPropagation(); tdChange(t, { important: !t.important }, t.important ? "Importance removed." : "Marked as important."); }, t.important ? "FavoriteStarFill" : "FavoriteStar", t.important ? "Remove importance" : "Mark as important");
+    const star = tdButton("", t.important ? "web-td__star is-on" : "web-td__star", (event) => { event.stopPropagation(); tdChange(t, { important: !t.important }, t.important ? i18n.t("Importance removed.") : i18n.t("Marked as important.")); }, t.important ? "FavoriteStarFill" : "FavoriteStar", t.important ? i18n.t("Remove importance") : i18n.t("Mark as important"));
     card.append(check, body, star);
     card.addEventListener("click", () => { tdState.selected = tdState.selected === t.uid ? null : t.uid; tdRender(); });
     card.addEventListener("keydown", (event) => { if (event.key === "Enter") { tdState.selected = t.uid; tdRender(); } });
@@ -5815,30 +5823,30 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     title.rows = 1;
     title.maxLength = 250;
     title.value = t.summary;
-    title.setAttribute("aria-label", "Task title");
+    title.setAttribute("aria-label", i18n.t("Task title"));
     title.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); title.blur(); } });
     title.addEventListener("change", () => { const v = title.value.trim(); if (v && v !== t.summary) tdChange(t, { summary: v }); else title.value = t.summary; });
     titleRow.append(
-      tdButton("", "web-td__check", () => tdToggle(t), "CheckMark", t.completed ? "Mark as not done" : "Mark as done"),
+      tdButton("", "web-td__check", () => tdToggle(t), "CheckMark", t.completed ? i18n.t("Mark as not done") : i18n.t("Mark as done")),
       title,
-      tdButton("", t.important ? "web-td__star is-on" : "web-td__star", () => tdChange(t, { important: !t.important }), t.important ? "FavoriteStarFill" : "FavoriteStar", "Important"),
+      tdButton("", t.important ? "web-td__star is-on" : "web-td__star", () => tdChange(t, { important: !t.important }), t.important ? "FavoriteStarFill" : "FavoriteStar", i18n.t("Important")),
     );
     top.appendChild(titleRow);
     t.steps.forEach((step, index) => {
       const row = node("div", step.done ? "web-td__step is-done" : "web-td__step");
       const steps = () => t.steps.map((s) => ({ text: s.text, done: s.done }));
       row.append(
-        tdButton("", "web-td__check web-td__check--sm", () => { const s = steps(); s[index].done = !s[index].done; tdChange(t, { steps: s }); }, "CheckMark", step.done ? "Mark step as not done" : "Mark step as done"),
+        tdButton("", "web-td__check web-td__check--sm", () => { const s = steps(); s[index].done = !s[index].done; tdChange(t, { steps: s }); }, "CheckMark", step.done ? i18n.t("Mark step as not done") : i18n.t("Mark step as done")),
         node("span", "", step.text),
-        tdButton("", "mt-icon-btn web-td__stepx", () => { const s = steps(); s.splice(index, 1); tdChange(t, { steps: s }); }, "Close", "Remove step"),
+        tdButton("", "mt-icon-btn web-td__stepx", () => { const s = steps(); s.splice(index, 1); tdChange(t, { steps: s }); }, "Close", i18n.t("Remove step")),
       );
       top.appendChild(row);
     });
     const addStep = node("label", "web-td__addstep");
     const stepInput = node("input");
     stepInput.maxLength = 300;
-    stepInput.placeholder = t.steps.length ? "Next step" : "Add step";
-    stepInput.setAttribute("aria-label", "Add a step");
+    stepInput.placeholder = t.steps.length ? i18n.t("Next step") : i18n.t("Add step");
+    stepInput.setAttribute("aria-label", i18n.t("Add a step"));
     stepInput.addEventListener("keydown", async (event) => {
       if (event.key !== "Enter" || !stepInput.value.trim()) return;
       event.preventDefault();
@@ -5851,7 +5859,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     // My Day
     const dayBox = node("div", "web-td__dbox");
     const inDay = t.my_day === tdDay();
-    dayBox.appendChild(tdButton(inDay ? "Added to My Day" : "Add to My Day", inDay ? "web-td__drow is-on" : "web-td__drow", () => tdChange(t, { my_day: inDay ? "" : tdDay() }, inDay ? "Removed from My Day." : "Added to My Day."), "Clock"));
+    dayBox.appendChild(tdButton(inDay ? i18n.t("Added to My Day") : i18n.t("Add to My Day"), inDay ? "web-td__drow is-on" : "web-td__drow", () => tdChange(t, { my_day: inDay ? "" : tdDay() }, inDay ? i18n.t("Removed from My Day.") : i18n.t("Added to My Day.")), "Clock"));
     scroll.appendChild(dayBox);
     // Reminder, due, repeat, list
     const box = node("div", "web-td__dbox");
@@ -5864,43 +5872,43 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const reminder = node("input");
     reminder.type = "time";
     reminder.value = tdRemHm(t);
-    reminder.setAttribute("aria-label", t.due ? "Reminder time on the due date" : "Reminder time today");
+    reminder.setAttribute("aria-label", t.due ? i18n.t("Reminder time on the due date") : i18n.t("Reminder time today"));
     reminder.addEventListener("change", () => {
       if (reminder.value && window.Notification && Notification.permission === "default") Notification.requestPermission();
     });
-    reminder.addEventListener("change", () => tdChange(t, { reminder: reminder.value ? tdRemAt(t.due || tdDay(), reminder.value) : "" }, reminder.value ? `Reminder at ${reminder.value} ${t.due ? tdDueText(t.due).toLowerCase() : "today"}: a notification here and a mail from To Do.` : "Reminder removed."));
-    row("Ringer", reminder, Boolean(t.reminder), "Remove reminder", () => tdChange(t, { reminder: "" }));
+    reminder.addEventListener("change", () => tdChange(t, { reminder: reminder.value ? tdRemAt(t.due || tdDay(), reminder.value) : "" }, reminder.value ? i18n.t("Reminder at {time} {day}: a notification here and a mail from To Do.", { time: reminder.value, day: t.due ? tdDueInline(t.due) : i18n.t("today") }) : i18n.t("Reminder removed.")));
+    row("Ringer", reminder, Boolean(t.reminder), i18n.t("Remove reminder"), () => tdChange(t, { reminder: "" }));
     const due = node("input");
     due.type = "date";
     due.value = t.due || "";
-    due.setAttribute("aria-label", "Due date");
+    due.setAttribute("aria-label", i18n.t("Due date"));
     due.addEventListener("change", () => {
       const change = { due: due.value };
       // The reminder moves with the due date.
       if (t.reminder && due.value) change.reminder = tdRemAt(due.value, tdRemHm(t));
       tdChange(t, change);
     });
-    row("Calendar", due, Boolean(t.due), "Remove due date", () => tdChange(t, { due: "" }));
+    row("Calendar", due, Boolean(t.due), i18n.t("Remove due date"), () => tdChange(t, { due: "" }));
     const repeat = node("select");
-    repeat.setAttribute("aria-label", "Repeat");
-    addOptions(repeat, t.repeat === "custom" ? [...TD_REPEAT, ["custom", "Custom (set in another app)"]] : TD_REPEAT);
+    repeat.setAttribute("aria-label", i18n.t("Repeat"));
+    addOptions(repeat, t.repeat === "custom" ? [...TD_REPEAT, ["custom", i18n.t("Custom (set in another app)")]] : TD_REPEAT);
     repeat.value = t.repeat;
     repeat.addEventListener("change", () => tdChange(t, repeat.value !== "none" && !t.due ? { repeat: repeat.value, due: tdDay() } : { repeat: repeat.value }));
     row("Sync", repeat, t.repeat !== "none");
     const list = node("select");
-    list.setAttribute("aria-label", "List");
-    addOptions(list, [["", "Tasks"], ...tdLists().map((l) => [l, l])]);
+    list.setAttribute("aria-label", i18n.t("List"));
+    addOptions(list, [["", i18n.t("Tasks")], ...tdLists().map((l) => [l, l])]);
     list.value = t.list || "";
-    list.addEventListener("change", () => tdChange(t, { list: list.value }, `Moved to ${tdListName(list.value)}.`));
+    list.addEventListener("change", () => tdChange(t, { list: list.value }, i18n.t("Moved to {folder}.", { folder: tdListName(list.value) })));
     row("CheckList", list, false);
     scroll.appendChild(box);
     // Notes
     const notesBox = node("div", "web-td__dbox");
     const notes = node("textarea", "web-td__notes");
     notes.maxLength = 2000;
-    notes.placeholder = "Add a note";
+    notes.placeholder = i18n.t("Add a note");
     notes.value = t.notes;
-    notes.setAttribute("aria-label", "Note");
+    notes.setAttribute("aria-label", i18n.t("Note"));
     notes.addEventListener("change", () => { if (notes.value !== t.notes) tdChange(t, { notes: notes.value }); });
     notesBox.appendChild(notes);
     const linked = TASK_MAIL.exec(t.notes);
@@ -5909,23 +5917,23 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     panel.appendChild(scroll);
     // Footer: close, dates, delete
     const foot = node("div", "web-td__dfoot");
-    const when = t.completed && t.completed_at ? `Completed ${new Date(t.completed_at).toLocaleDateString([], { day: "numeric", month: "short" })}` : t.created ? `Created ${new Date(t.created).toLocaleDateString([], { day: "numeric", month: "short" })}` : "";
+    const when = t.completed && t.completed_at ? i18n.t("Completed {date}", { date: new Date(t.completed_at).toLocaleDateString(LOCALE, { day: "numeric", month: "short" }) }) : t.created ? i18n.t("Created {date}", { date: new Date(t.created).toLocaleDateString(LOCALE, { day: "numeric", month: "short" }) }) : "";
     const remove = tdButton("", "mt-icon-btn", () => {
-      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.className = "mt-btn mt-btn--danger"; remove.textContent = "Delete task?"; return; }
+      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.className = "mt-btn mt-btn--danger"; remove.textContent = i18n.t("Delete task?"); return; }
       tdDelete(t);
-    }, "Delete", "Delete task");
-    foot.append(tdButton("", "mt-icon-btn", () => { tdState.selected = null; tdRender(); }, "Close", "Close details"), node("span", "web-td__spacer"), node("span", "", when), node("span", "web-td__spacer"), remove);
+    }, "Delete", i18n.t("Delete task"));
+    foot.append(tdButton("", "mt-icon-btn", () => { tdState.selected = null; tdRender(); }, "Close", i18n.t("Close details")), node("span", "web-td__spacer"), node("span", "", when), node("span", "web-td__spacer"), remove);
     panel.appendChild(foot);
   }
 
   function tdNewList() {
     const field = node("input", "mt-input");
     field.maxLength = 50;
-    field.placeholder = "For example: Garden";
-    dialog("New list", field, "Create", () => {
+    field.placeholder = i18n.t("For example: Garden");
+    dialog(i18n.t("New list"), field, i18n.t("Create"), () => {
       const name = field.value.trim().replace(/,/g, " ");
       if (!name) return false;
-      if (["tasks", ...TD_SMART.map(([, n]) => n.toLowerCase())].includes(name.toLowerCase())) { toast("That name is taken by a built-in list.", "error"); return false; }
+      if (["tasks", ...TD_SMART.flatMap(([id, n]) => [id, n.toLowerCase()])].includes(name.toLowerCase())) { toast(i18n.t("That name is taken by a built-in list."), "error"); return false; }
       if (!tdLists().some((l) => l.toLowerCase() === name.toLowerCase())) localSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists(), name]));
       tdState.list = tdLists().find((l) => l.toLowerCase() === name.toLowerCase()) || name;
       tdRender();
@@ -5942,23 +5950,23 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-modal", "true");
     const head = node("div", "mt-dialog__head");
-    head.appendChild(node("h2", "mt-dialog__title", "Edit list"));
+    head.appendChild(node("h2", "mt-dialog__title", i18n.t("Edit list")));
     const body = node("div", "mt-dialog__body");
-    field.setAttribute("aria-label", "List name");
+    field.setAttribute("aria-label", i18n.t("List name"));
     const count = tdState.tasks.filter((t) => t.list === list).length;
-    body.append(field, node("p", "web-setting__hint", `${count} task${count === 1 ? "" : "s"} in this list. The list name is saved with each task, so phones see it as the task's category.`));
+    body.append(field, node("p", "web-setting__hint", count === 1 ? i18n.t("1 task in this list. The list name is saved with each task, so phones see it as the task's category.") : i18n.t("{count} tasks in this list. The list name is saved with each task, so phones see it as the task's category.", { count })));
     const foot = node("div", "mt-dialog__foot");
     const close = () => backdrop.remove();
-    const remove = tdButton("Delete list", "mt-btn", async () => {
-      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = count ? `Delete the list and ${count} tasks?` : "Delete this list?"; remove.classList.add("mt-btn--danger"); return; }
+    const remove = tdButton(i18n.t("Delete list"), "mt-btn", async () => {
+      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = count ? i18n.t("Delete the list and {count} tasks?", { count }) : i18n.t("Delete this list?"); remove.classList.add("mt-btn--danger"); return; }
       await Promise.all(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "DELETE" }).catch((error) => toast(error.message, "error"))));
       localSetting("rmail.todo.lists", JSON.stringify(tdExtraLists().filter((l) => l !== list)));
       tdState.list = "tasks";
       close();
-      toast(`List “${list}” deleted.`);
+      toast(i18n.t("List “{list}” deleted.", { list }));
       tdReload();
     });
-    const save = tdButton("Save", "mt-btn mt-btn--primary", async () => {
+    const save = tdButton(i18n.t("Save"), "mt-btn mt-btn--primary", async () => {
       const name = field.value.trim().replace(/,/g, " ");
       if (!name || name === list) return close();
       await Promise.all(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { list: name } }).catch((error) => toast(error.message, "error"))));
@@ -5967,7 +5975,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       close();
       tdReload();
     });
-    foot.append(remove, node("span", "web-td__spacer"), tdButton("Cancel", "mt-btn", close), save);
+    foot.append(remove, node("span", "web-td__spacer"), tdButton(i18n.t("Cancel"), "mt-btn", close), save);
     box.append(head, body, foot);
     backdrop.appendChild(box);
     backdrop.addEventListener("keydown", (event) => { if (event.key === "Escape") close(); if (event.key === "Enter" && event.target === field) save.click(); });
@@ -6007,9 +6015,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     event.preventDefault();
     if (list) {
       const id = list.dataset.list;
-      if (id === "myday") tdChange(t, { my_day: tdDay() }, "Added to My Day.");
-      else if (id === "important") tdChange(t, { important: true }, "Marked as important.");
-      else if (!["all", "completed", "planned"].includes(id)) tdChange(t, { list: id === "tasks" ? "" : id }, `Moved to ${id === "tasks" ? "Tasks" : id}.`, () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { list: t.list } }));
+      if (id === "myday") tdChange(t, { my_day: tdDay() }, i18n.t("Added to My Day."));
+      else if (id === "important") tdChange(t, { important: true }, i18n.t("Marked as important."));
+      else if (!["all", "completed", "planned"].includes(id)) tdChange(t, { list: id === "tasks" ? "" : id }, i18n.t("Moved to {folder}.", { folder: id === "tasks" ? i18n.t("Tasks") : id }), () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { list: t.list } }));
       return;
     }
     const bucket = col?.dataset.bucket;
@@ -6030,7 +6038,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const due = n === null ? "" : tdDay(n);
       const change = { due };
       if (t.reminder && due) change.reminder = tdRemAt(due, tdRemHm(t));
-      tdChange(t, change, due ? `Due ${tdDueText(due).toLowerCase()}.` : "Due date removed.", () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { due: t.due || "" } }));
+      tdChange(t, change, due ? i18n.t("Due {date}.", { date: tdDueInline(due) }) : i18n.t("Due date removed."), () => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { due: t.due || "" } }));
     }
   });
   document.addEventListener("keydown", (event) => {
@@ -6063,7 +6071,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   const ctState = { group: "all", q: "", sort: localSetting("rmail.contacts.sort") || "first", selected: null, checked: new Set(), contacts: [] };
   const ctExtraGroups = () => { try { return JSON.parse(localSetting("rmail.contacts.groups") || "[]"); } catch (_) { return []; } };
-  const ctName = (c) => c.name || [c.first, c.last].filter(Boolean).join(" ") || c.org || c.email || "(no name)";
+  const ctName = (c) => c.name || [c.first, c.last].filter(Boolean).join(" ") || c.org || c.email || t("(no name)");
   const ctInitials = (c) => {
     const parts = [c.first, c.last].filter(Boolean);
     return (parts.length ? parts.map((p) => p[0]) : ctName(c).split(/\s+/).slice(0, 2).map((p) => p[0])).join("").toUpperCase();
@@ -6094,9 +6102,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     view.append(ctBar(), node("div", "web-ct__bulk"), node("div", "web-ct__tabs"));
     const main = node("div", "web-ct__main");
     const listPane = node("section", "web-ct__listpane");
-    listPane.setAttribute("aria-label", "Contacts");
+    listPane.setAttribute("aria-label", t("Contacts"));
     listPane.append(node("div", "web-ct__listhead"), node("div", "web-ct__list"), node("nav", "web-ct__rail"));
-    listPane.lastChild.setAttribute("aria-label", "Jump to letter");
+    listPane.lastChild.setAttribute("aria-label", t("Jump to letter"));
     const detail = node("section", "web-ct__detail");
     detail.setAttribute("aria-live", "polite");
     main.append(listPane, detail);
@@ -6128,13 +6136,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const search = node("input", "mt-input web-ct__search");
     search.type = "search";
     search.id = "web-ct-search";
-    search.placeholder = "Search name, email, company or phone";
-    search.setAttribute("aria-label", "Search contacts");
+    search.placeholder = t("Search name, email, company or phone");
+    search.setAttribute("aria-label", t("Search contacts"));
     search.value = ctState.q;
     search.addEventListener("input", () => { ctState.q = search.value; ctRender(); });
     const sort = node("select", "mt-input web-ct__sort");
-    sort.setAttribute("aria-label", "Sort");
-    addOptions(sort, [["first", "Sort by first name"], ["last", "Sort by last name"], ["company", "Sort by company"]]);
+    sort.setAttribute("aria-label", t("Sort"));
+    addOptions(sort, [["first", t("Sort by first name")], ["last", t("Sort by last name")], ["company", t("Sort by company")]]);
     sort.value = ctState.sort;
     sort.addEventListener("change", () => { ctState.sort = sort.value; localSetting("rmail.contacts.sort", sort.value); ctRender(); });
     const importFile = node("input");
@@ -6145,23 +6153,23 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const file = importFile.files[0];
       importFile.value = "";
       if (!file) return;
-      if (file.size > 4 * 1024 * 1024) return toast("The file is larger than 4 MB.", "error");
+      if (file.size > 4 * 1024 * 1024) return toast(t("The file is larger than 4 MB."), "error");
       try {
         const result = await api("/contacts/import", { method: "POST", body: { vcf: await file.text() } });
-        toast(`Imported ${result.imported} contact(s)${result.skipped ? `, skipped ${result.skipped}` : ""}.`);
+        toast(result.skipped ? t("Imported {count} contact(s), skipped {skipped}.", { count: result.imported, skipped: result.skipped }) : t("Imported {count} contact(s).", { count: result.imported }));
         ctReload();
       } catch (error) {
         toast(error.message, "error");
       }
     });
     bar.append(
-      ctButton("New contact", "mt-btn mt-btn--primary", () => ctEditor(null), "Add"),
+      ctButton(t("New contact"), "mt-btn mt-btn--primary", () => ctEditor(null), "Add"),
       search,
       node("span", "web-ct__spacer"),
       sort,
-      ctButton("Import", "mt-btn", () => importFile.click(), "Upload"),
-      ctButton("Export", "mt-btn", ctExport, "Download"),
-      ctButton("", "mt-icon-btn", () => showView("mail"), "Mail", "Back to mail"),
+      ctButton(t("Import"), "mt-btn", () => importFile.click(), "Upload"),
+      ctButton(t("Export"), "mt-btn", ctExport, "Download"),
+      ctButton("", "mt-icon-btn", () => showView("mail"), "Mail", t("Back to mail")),
       importFile,
     );
     return bar;
@@ -6206,7 +6214,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   function ctStar(c) {
-    const star = ctButton("", c.favorite ? "web-ct__star is-on" : "web-ct__star", (event) => { event.stopPropagation(); ctSave(c, { favorite: !c.favorite }, c.favorite ? `${ctName(c)} removed from favorites.` : `${ctName(c)} added to favorites.`); }, c.favorite ? "FavoriteStarFill" : "FavoriteStar", c.favorite ? "Remove from favorites" : "Add to favorites");
+    const star = ctButton("", c.favorite ? "web-ct__star is-on" : "web-ct__star", (event) => { event.stopPropagation(); ctSave(c, { favorite: !c.favorite }, c.favorite ? t("{name} removed from favorites.", { name: ctName(c) }) : t("{name} added to favorites.", { name: ctName(c) })); }, c.favorite ? "FavoriteStarFill" : "FavoriteStar", c.favorite ? t("Remove from favorites") : t("Add to favorites"));
     return star;
   }
 
@@ -6232,8 +6240,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const tabs = view.querySelector(".web-ct__tabs");
     tabs.textContent = "";
     tabs.setAttribute("role", "tablist");
-    tabs.setAttribute("aria-label", "Groups");
-    for (const [value, label] of [["all", "All contacts"], ["fav", "Favorites"], ...groups.map((g) => [g, g])]) {
+    tabs.setAttribute("aria-label", t("Groups"));
+    for (const [value, label] of [["all", t("All contacts")], ["fav", t("Favorites")], ...groups.map((g) => [g, g])]) {
       const tab = ctButton(label, "web-ct__tab", () => { ctState.group = value; ctState.checked.clear(); ctRender(); });
       tab.setAttribute("role", "tab");
       tab.setAttribute("aria-selected", String(ctState.group === value));
@@ -6241,7 +6249,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       tab.dataset.group = value;
       tabs.appendChild(tab);
     }
-    tabs.appendChild(ctButton("", "web-ct__tab web-ct__tab--add", ctNewGroup, "Add", "New group"));
+    tabs.appendChild(ctButton("", "web-ct__tab web-ct__tab--add", ctNewGroup, "Add", t("New group")));
 
     // Bulk actions for ticked contacts.
     const picked = ctState.contacts.filter((c) => ctState.checked.has(c.uid));
@@ -6250,30 +6258,30 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     bulk.hidden = !picked.length;
     if (picked.length) {
       const toGroup = node("select", "mt-input");
-      toGroup.setAttribute("aria-label", "Add the selected contacts to a group");
-      addOptions(toGroup, [["", "Add to group…"], ...groups.map((g) => [g, g])]);
+      toGroup.setAttribute("aria-label", t("Add the selected contacts to a group"));
+      addOptions(toGroup, [["", t("Add to group…")], ...groups.map((g) => [g, g])]);
       toGroup.addEventListener("change", async () => {
         const g = toGroup.value;
         if (!g) return;
         await Promise.all(picked.filter((c) => !(c.groups || []).includes(g)).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { groups: [...(c.groups || []), g] } }).catch((error) => toast(error.message, "error"))));
-        toast(`${picked.length} added to ${g}.`);
+        toast(t("{count} added to {group}.", { count: picked.length, group: g }));
         ctReload();
       });
-      const remove = ctButton("Delete", "mt-btn", async () => {
-        if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = `Delete ${picked.length} contacts?`; remove.classList.add("mt-btn--danger"); return; }
+      const remove = ctButton(t("Delete"), "mt-btn", async () => {
+        if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = picked.length === 1 ? t("Delete 1 contact?") : t("Delete {count} contacts?", { count: picked.length }); remove.classList.add("mt-btn--danger"); return; }
         await Promise.all(picked.map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "DELETE" }).catch((error) => toast(error.message, "error"))));
         ctState.checked.clear();
-        toast(`${picked.length} contacts deleted.`);
+        toast(picked.length === 1 ? t("1 contact deleted.") : t("{count} contacts deleted.", { count: picked.length }));
         ctReload();
       }, "Delete");
       bulk.append(
-        node("strong", "", `${picked.length} selected`), toGroup,
-        ctButton("Favorite", "mt-btn", async () => { await Promise.all(picked.filter((c) => !c.favorite).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { favorite: true } }).catch(() => {}))); ctReload(); }, "FavoriteStar"),
-        ctButton("Email", "mt-btn", () => { const to = picked.map((c) => c.email).filter(Boolean); if (to.length) writeTo(to); else toast("None of them has an email address.", "error"); }, "Mail"),
-        ctButton("Export", "mt-btn", () => ctDownload(picked, "contacts.vcf"), "Download"),
+        node("strong", "", t("{count} selected", { count: picked.length })), toGroup,
+        ctButton(t("Favorite"), "mt-btn", async () => { await Promise.all(picked.filter((c) => !c.favorite).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { favorite: true } }).catch(() => {}))); ctReload(); }, "FavoriteStar"),
+        ctButton(t("Email"), "mt-btn", () => { const to = picked.map((c) => c.email).filter(Boolean); if (to.length) writeTo(to); else toast(t("None of them has an email address."), "error"); }, "Mail"),
+        ctButton(t("Export"), "mt-btn", () => ctDownload(picked, "contacts.vcf"), "Download"),
         remove,
         node("span", "web-ct__spacer"),
-        ctButton("Clear selection", "mt-btn mt-btn--link", () => { ctState.checked.clear(); ctRender(); }),
+        ctButton(t("Clear selection"), "mt-btn mt-btn--link", () => { ctState.checked.clear(); ctRender(); }),
       );
     }
 
@@ -6283,16 +6291,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const all = node("input");
     all.type = "checkbox";
     all.checked = list.length > 0 && list.every((c) => ctState.checked.has(c.uid));
-    all.setAttribute("aria-label", "Select all shown");
+    all.setAttribute("aria-label", t("Select all shown"));
     all.addEventListener("change", () => { list.forEach((c) => (all.checked ? ctState.checked.add(c.uid) : ctState.checked.delete(c.uid))); ctRender(); });
     const allLabel = node("label", "web-ct__checkall");
-    allLabel.append(all, node("span", "", `${list.length} contact${list.length === 1 ? "" : "s"}`));
+    allLabel.append(all, node("span", "", list.length === 1 ? t("1 contact") : t("{count} contacts", { count: list.length })));
     head.appendChild(allLabel);
     const box = view.querySelector(".web-ct__list");
     const keepScroll = box.scrollTop;
     box.textContent = "";
     box.setAttribute("role", "listbox");
-    box.setAttribute("aria-label", "Contacts");
+    box.setAttribute("aria-label", t("Contacts"));
     const present = new Set();
     let last = null;
     for (const c of list) {
@@ -6313,7 +6321,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const check = node("input");
       check.type = "checkbox";
       check.checked = ctState.checked.has(c.uid);
-      check.setAttribute("aria-label", `Select ${ctName(c)}`);
+      check.setAttribute("aria-label", t("Select {name}", { name: ctName(c) }));
       check.addEventListener("click", (event) => event.stopPropagation());
       check.addEventListener("change", () => { if (check.checked) ctState.checked.add(c.uid); else ctState.checked.delete(c.uid); ctRender(); });
       const who = node("span", "web-ct__who");
@@ -6325,8 +6333,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     }
     if (!list.length) {
       const empty = node("div", "web-ct__empty");
-      empty.append(icon("People"), node("p", "", ctState.q ? `No contact matches “${ctState.q}”.` : ctState.group === "all" ? "No contacts yet." : "No contacts in this group yet. Drag a contact onto the tab, or tick contacts and use Add to group."));
-      empty.appendChild(ctButton("New contact", "mt-btn mt-btn--primary", () => ctEditor(null), "Add"));
+      empty.append(icon("People"), node("p", "", ctState.q ? t("No contact matches “{text}”.", { text: ctState.q }) : ctState.group === "all" ? t("No contacts yet.") : t("No contacts in this group yet. Drag a contact onto the tab, or tick contacts and use Add to group.")));
+      empty.appendChild(ctButton(t("New contact"), "mt-btn mt-btn--primary", () => ctEditor(null), "Add"));
       box.appendChild(empty);
     }
     box.scrollTop = keepScroll;
@@ -6334,7 +6342,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     rail.textContent = "";
     if (!ctState.q && list.length > 8) {
       for (const letter of "ABCDEFGHIJKLMNOPQRSTUVWXYZ#") {
-        const jump = ctButton(letter, "", () => el(`web-ct-L-${letter}`)?.scrollIntoView({ block: "start" }), null, `Jump to ${letter}`);
+        const jump = ctButton(letter, "", () => el(`web-ct-L-${letter}`)?.scrollIntoView({ block: "start" }), null, t("Jump to {letter}", { letter }));
         jump.textContent = letter;
         jump.disabled = !present.has(letter);
         rail.appendChild(jump);
@@ -6350,8 +6358,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   function ctNothing() {
     const empty = node("div", "web-ct__empty");
-    empty.append(icon("People"), node("p", "", ctState.contacts.length ? "Select a contact to see the details." : "Your contacts appear here."));
-    empty.appendChild(node("p", "web-setting__hint", `Phones and mail apps sync these contacts with CardDAV at ${window.location.origin}/dav/ (mailbox address and password).`));
+    empty.append(icon("People"), node("p", "", ctState.contacts.length ? t("Select a contact to see the details.") : t("Your contacts appear here.")));
+    empty.appendChild(node("p", "web-setting__hint", t("Phones and mail apps sync these contacts with CardDAV at {url} (mailbox address and password).", { url: `${window.location.origin}/dav/` })));
     return empty;
   }
 
@@ -6361,18 +6369,18 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const titleBox = node("div", "web-ct__dtitle");
     titleBox.append(node("h2", "", ctName(c)), node("p", "", [c.title, c.org].filter(Boolean).join(" · ")));
     const actions = node("div", "web-ct__dacts");
-    if (c.email) actions.appendChild(ctButton("Email", "mt-btn mt-btn--primary", () => writeTo([c.email]), "Mail"));
+    if (c.email) actions.appendChild(ctButton(t("Email"), "mt-btn mt-btn--primary", () => writeTo([c.email]), "Mail"));
     if (c.phone) {
-      const call = node("a", "mt-btn", "Call");
+      const call = node("a", "mt-btn", t("Call"));
       call.href = `tel:${c.phone.replace(/[^\d+]/g, "")}`;
       call.prepend(icon("Phone"));
       actions.appendChild(call);
     }
-    const remove = ctButton("Delete", "mt-btn", async () => {
-      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = `Delete ${ctName(c)}?`; remove.classList.add("mt-btn--danger"); return; }
+    const remove = ctButton(t("Delete"), "mt-btn", async () => {
+      if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = t("Delete {name}?", { name: ctName(c) }); remove.classList.add("mt-btn--danger"); return; }
       try {
         await api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "DELETE" });
-        toast(`${ctName(c)} deleted.`);
+        toast(t("{name} deleted.", { name: ctName(c) }));
         ctState.selected = null;
       } catch (error) {
         toast(error.message, "error");
@@ -6380,13 +6388,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       ctReload();
     }, "Delete");
     actions.append(
-      ctButton("Edit", "mt-btn", () => ctEditor(c), "Edit"),
-      ctButton(c.favorite ? "Favorite" : "Add to favorites", "mt-btn", () => ctSave(c, { favorite: !c.favorite }), c.favorite ? "FavoriteStarFill" : "FavoriteStar"),
+      ctButton(t("Edit"), "mt-btn", () => ctEditor(c), "Edit"),
+      ctButton(c.favorite ? t("Favorite") : t("Add to favorites"), "mt-btn", () => ctSave(c, { favorite: !c.favorite }), c.favorite ? "FavoriteStarFill" : "FavoriteStar"),
       ctButton("vCard", "mt-btn", () => ctDownload([c], `${ctName(c).replace(/[^\w.-]+/g, "_")}.vcf`), "Download"),
       remove,
     );
     titleBox.appendChild(actions);
-    const back = ctButton("", "mt-icon-btn web-ct__back", () => { ctState.selected = null; ctRender(); }, "ChevronLeft", "Back to the list");
+    const back = ctButton("", "mt-icon-btn web-ct__back", () => { ctState.selected = null; ctRender(); }, "ChevronLeft", t("Back to the list"));
     head.append(back, ctAvatar(c, true), titleBox);
     box.appendChild(head);
     const cards = node("div", "web-ct__dbody");
@@ -6409,23 +6417,23 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       return card;
     };
     const contactRows = [
-      ...(c.emails || []).map((m) => [`${m.type} email`, m.value, "#mail"]),
-      ...(c.phones || []).map((p) => [p.type, p.value, `tel:${p.value.replace(/[^\d+]/g, "")}`]),
+      ...(c.emails || []).map((m) => [m.type ? t("{type} email", { type: t(m.type) }) : t("Email"), m.value, "#mail"]),
+      ...(c.phones || []).map((p) => [t(p.type || "Phone"), p.value, `tel:${p.value.replace(/[^\d+]/g, "")}`]),
     ];
-    cards.appendChild(section("Contact", contactRows.length ? contactRows : [["Email", ""]]));
-    cards.appendChild(section("Work", [["Company", c.org], ["Job title", c.title]]));
-    const birthday = c.birthday ? new Date(`${c.birthday}T00:00:00`).toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" }) : "";
-    cards.appendChild(section("Personal", [["Address", c.address], ["Birthday", birthday]]));
+    cards.appendChild(section(t("Contact"), contactRows.length ? contactRows : [[t("Email"), ""]]));
+    cards.appendChild(section(t("Work"), [[t("Company"), c.org], [t("Job title"), c.title]]));
+    const birthday = c.birthday ? new Date(`${c.birthday}T00:00:00`).toLocaleDateString(LOCALE, { day: "numeric", month: "long", year: "numeric" }) : "";
+    cards.appendChild(section(t("Personal"), [[t("Address"), c.address], [t("Birthday"), birthday]]));
     const groupCard = node("div", "web-ct__section");
-    groupCard.appendChild(node("h3", "", "Groups"));
+    groupCard.appendChild(node("h3", "", t("Groups")));
     const tags = node("div", "web-ct__tags");
     for (const g of c.groups || []) tags.appendChild(node("span", "web-ct__tag", g));
-    if (!(c.groups || []).length) tags.appendChild(node("p", "web-setting__hint", "Not in a group. Drag the contact onto a group tab, or use Edit."));
+    if (!(c.groups || []).length) tags.appendChild(node("p", "web-setting__hint", t("Not in a group. Drag the contact onto a group tab, or use Edit.")));
     groupCard.appendChild(tags);
     cards.appendChild(groupCard);
     if (c.note) {
       const note = node("div", "web-ct__section web-ct__section--wide");
-      note.append(node("h3", "", "Notes"), node("p", "web-ct__note", c.note));
+      note.append(node("h3", "", t("Notes")), node("p", "web-ct__note", c.note));
       cards.appendChild(note);
     }
     box.appendChild(cards);
@@ -6435,8 +6443,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   function ctNewGroup() {
     const field = node("input", "mt-input");
     field.maxLength = 60;
-    field.placeholder = "For example: Neighbours";
-    dialog("New group", field, "Create", () => {
+    field.placeholder = t("For example: Neighbours");
+    dialog(t("New group"), field, t("Create"), () => {
       const name = field.value.trim().replace(/,/g, " ");
       if (!name) return false;
       if (ctGroups().some((g) => g.toLowerCase() === name.toLowerCase())) {
@@ -6445,7 +6453,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         // A group exists on the server once a contact is in it; until then this browser keeps it.
         localSetting("rmail.contacts.groups", JSON.stringify([...ctExtraGroups(), name]));
         ctState.group = name;
-        toast(`Group “${name}” created. Drag contacts onto its tab or tick them and use Add to group.`);
+        toast(t("Group “{name}” created. Drag contacts onto its tab or tick them and use Add to group.", { name }));
       }
       ctRender();
       return true;
@@ -6466,7 +6474,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     form.setAttribute("aria-modal", "true");
     form.noValidate = true;
     const head = node("div", "mt-dialog__head");
-    head.appendChild(node("h2", "mt-dialog__title", isNew ? "New contact" : "Edit contact"));
+    head.appendChild(node("h2", "mt-dialog__title", isNew ? t("New contact") : t("Edit contact")));
     form.appendChild(head);
     const body = node("div", "mt-dialog__body web-ct__form");
     const text = (label, key, type, placeholder) => {
@@ -6478,10 +6486,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       body.appendChild(labelled(label, input));
       return input;
     };
-    const first = text("First name ", "first");
-    text("Last name ", "last");
-    text("Company ", "org");
-    text("Job title ", "title");
+    const first = text(t("First name") + " ", "first");
+    text(t("Last name") + " ", "last");
+    text(t("Company") + " ", "org");
+    text(t("Job title") + " ", "title");
     const multi = (label, key, types, kind) => {
       const wrap = node("div", "web-ct__multi");
       const draw = () => {
@@ -6489,8 +6497,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         data[key].forEach((item, index) => {
           const row = node("div", "web-ct__multirow");
           const type = node("select", "mt-input");
-          type.setAttribute("aria-label", `${label}type`);
-          addOptions(type, types.map((t) => [t, t]));
+          type.setAttribute("aria-label", t("{field} type", { field: label }));
+          addOptions(type, types.map((name) => [name, t(name)]));
           type.value = types.includes(item.type) ? item.type : types[types.length - 1];
           item.type = type.value;
           type.addEventListener("change", () => { item.type = type.value; });
@@ -6498,20 +6506,20 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
           value.type = kind;
           value.value = item.value;
           value.placeholder = kind === "email" ? "name@example.org" : "+43 …";
-          value.setAttribute("aria-label", `${label}${index + 1}`);
+          value.setAttribute("aria-label", `${label} ${index + 1}`);
           value.addEventListener("input", () => { item.value = value.value; });
-          row.append(type, value, ctButton("", "mt-icon-btn", () => { data[key].splice(index, 1); draw(); }, "Close", "Remove"));
+          row.append(type, value, ctButton("", "mt-icon-btn", () => { data[key].splice(index, 1); draw(); }, "Close", t("Remove")));
           wrap.appendChild(row);
         });
-        wrap.appendChild(ctButton(kind === "email" ? "Add email" : "Add phone", "mt-btn mt-btn--link", () => { data[key].push({ type: types[0], value: "" }); draw(); wrap.querySelectorAll("input")[data[key].length - 1]?.focus(); }, "Add"));
+        wrap.appendChild(ctButton(kind === "email" ? t("Add email") : t("Add phone"), "mt-btn mt-btn--link", () => { data[key].push({ type: types[0], value: "" }); draw(); wrap.querySelectorAll("input")[data[key].length - 1]?.focus(); }, "Add"));
       };
       draw();
-      body.appendChild(labelled(label, wrap));
+      body.appendChild(labelled(`${label} `, wrap));
     };
-    multi("Email ", "emails", ["Work", "Home", "Other"], "email");
-    multi("Phone ", "phones", ["Mobile", "Work", "Home", "Fax", "Other"], "tel");
-    text("Address ", "address", "text", "Street, postcode, city");
-    text("Birthday ", "birthday", "date");
+    multi(t("Email"), "emails", ["Work", "Home", "Other"], "email");
+    multi(t("Phone"), "phones", ["Mobile", "Work", "Home", "Fax", "Other"], "tel");
+    text(t("Address") + " ", "address", "text", t("Street, postcode, city"));
+    text(t("Birthday") + " ", "birthday", "date");
     const groupsBox = node("div", "web-ct__checks");
     const groupNames = [...new Set([...ctGroups(), ...data.groups])];
     for (const g of groupNames) {
@@ -6528,21 +6536,21 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     fav.type = "checkbox";
     fav.checked = data.favorite;
     fav.addEventListener("change", () => { data.favorite = fav.checked; });
-    favLabel.append(fav, node("span", "", "Favorite"));
+    favLabel.append(fav, node("span", "", t("Favorite")));
     groupsBox.appendChild(favLabel);
-    body.appendChild(labelled("Groups ", groupsBox));
+    body.appendChild(labelled(t("Groups") + " ", groupsBox));
     const note = node("textarea", "mt-textarea");
     note.rows = 4;
     note.value = data.note;
     note.addEventListener("input", () => { data.note = note.value; });
-    body.appendChild(labelled("Notes ", note));
+    body.appendChild(labelled(t("Notes") + " ", note));
     const problem = node("p", "web-cal__problem");
     problem.setAttribute("role", "alert");
     body.appendChild(problem);
     form.appendChild(body);
     const foot = node("div", "mt-dialog__foot");
-    const cancel = ctButton("Cancel", "mt-btn", () => backdrop.remove());
-    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    const cancel = ctButton(t("Cancel"), "mt-btn", () => backdrop.remove());
+    const save = node("button", "mt-btn mt-btn--primary", t("Save"));
     save.type = "submit";
     foot.append(cancel, save);
     form.appendChild(foot);
@@ -6552,9 +6560,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       event.preventDefault();
       const clean = { ...data, emails: data.emails.map((m) => ({ type: m.type, value: m.value.trim() })).filter((m) => m.value), phones: data.phones.map((p) => ({ type: p.type, value: p.value.trim() })).filter((p) => p.value) };
       for (const k of ["first", "last", "org", "title", "address", "birthday"]) clean[k] = clean[k].trim();
-      if (!clean.first && !clean.last && !clean.org && !clean.emails.length) { problem.textContent = "Enter at least a name, a company or an email address."; first.focus(); return; }
+      if (!clean.first && !clean.last && !clean.org && !clean.emails.length) { problem.textContent = t("Enter at least a name, a company or an email address."); first.focus(); return; }
       const bad = clean.emails.find((m) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(m.value));
-      if (bad) { problem.textContent = `“${bad.value}” is not an email address. Check it or remove the line.`; return; }
+      if (bad) { problem.textContent = t("“{address}” is not an email address. Check it or remove the line.", { address: bad.value }); return; }
       const before = JSON.parse(original);
       const body = isNew ? clean : Object.fromEntries(Object.entries(clean).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[k])));
       if (!isNew && !Object.keys(body).length) return backdrop.remove();
@@ -6567,7 +6575,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
           await api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body });
         }
         const twin = ctState.contacts.find((x) => x.uid !== c?.uid && clean.emails.some((m) => (x.emails || []).some((n) => n.value.toLowerCase() === m.value.toLowerCase())));
-        toast(twin ? `Saved. ${ctName(twin)} has the same email address.` : isNew ? "Contact added." : "Saved.");
+        toast(twin ? t("Saved. {name} has the same email address.", { name: ctName(twin) }) : isNew ? t("Contact added.") : t("Saved."));
         backdrop.remove();
         ctReload();
       } catch (error) {
@@ -6599,8 +6607,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const c = ctState.contacts.find((x) => x.uid === event.dataTransfer.getData("text/plain"));
     if (!c) return;
     const g = tab.dataset.group;
-    if (g === "fav") return c.favorite ? null : ctSave(c, { favorite: true }, `${ctName(c)} added to favorites.`);
-    if (!(c.groups || []).includes(g)) ctSave(c, { groups: [...(c.groups || []), g] }, `${ctName(c)} added to ${g}.`);
+    if (g === "fav") return c.favorite ? null : ctSave(c, { favorite: true }, t("{name} added to favorites.", { name: ctName(c) }));
+    if (!(c.groups || []).includes(g)) ctSave(c, { groups: [...(c.groups || []), g] }, t("{name} added to {group}.", { name: ctName(c), group: g }));
   });
   document.addEventListener("keydown", (event) => {
     const view = el("web-view");
@@ -6629,13 +6637,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const data = await api("/mail/folders");
       const inbox = data.folders.find((f) => f.name === "INBOX");
       const unread = inbox ? inbox.unread : 0;
-      document.title = unread ? `(${unread}) Mail - Rmail` : "Mail - Rmail";
+      document.title = unread ? `(${unread}) ${t("Mail")} - Rmail` : `${t("Mail")} - Rmail`;
       const grew = lastUnread !== null && unread > lastUnread;
       if ((reload || (grew && state.folder === "INBOX")) && state.offset === 0 && !el("web-search").value) loadMessages();
       if (grew) {
         loadFolders().catch(() => {});
         if (window.Notification && Notification.permission === "granted" && document.hidden) {
-          new Notification("New mail", { body: `${unread - lastUnread} new message(s)` });
+          new Notification(t("New mail"), { body: unread - lastUnread === 1 ? t("1 new message") : t("{count} new messages", { count: unread - lastUnread }) });
         }
       }
       lastUnread = unread;
@@ -6760,18 +6768,18 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       // Due, and the event started at most 15 minutes ago.
       if (reminded.has(key) || Number.isNaN(start) || now < start - event.reminder * 60000 || now > start + 15 * 60000) continue;
       reminded.add(key);
-      const text = `${event.summary || "(no title)"} - ${when(event)}`;
-      if (window.Notification && Notification.permission === "granted") new Notification("Reminder", { body: text });
-      else toast(`Reminder: ${text}`);
+      const text = `${event.summary || t("(no title)")} - ${when(event)}`;
+      if (window.Notification && Notification.permission === "granted") new Notification(t("Reminder"), { body: text });
+      else toast(t("Reminder: {text}", { text }));
     }
     for (const task of taskReminders) {
       const at = new Date(task.reminder).getTime();
       const key = `task ${task.uid} ${task.reminder}`;
       if (reminded.has(key) || Number.isNaN(at) || now < at || now > at + 15 * 60000) continue;
       reminded.add(key);
-      const text = `${task.summary}${task.due ? ` - due ${tdDueText(task.due).toLowerCase()}` : ""}`;
-      if (window.Notification && Notification.permission === "granted") new Notification("To Do", { body: text, tag: key });
-      else toast(`To Do: ${text}`);
+      const text = task.due ? t("{task} - due {date}", { task: task.summary, date: tdDueInline(task.due) }) : task.summary;
+      if (window.Notification && Notification.permission === "granted") new Notification(t("To Do"), { body: text, tag: key });
+      else toast(t("To Do: {text}", { text }));
     }
   }
   window.setInterval(checkReminders, 30000);
@@ -6816,13 +6824,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // Installable app: the worker caches only the static page and assets (sw.js).
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/web/sw.js", { scope: "/web/" }).catch(() => {});
 
+  // The page's <title> is outside the body that i18n.js translates.
+  document.title = `${t("Mail")} - Rmail`;
   // Organization name in the header (public branding endpoint).
   fetch("/api/v1/branding")
     .then((response) => (response.ok ? response.json() : null))
     .then((brand) => {
       if (brand && brand.name) {
         document.querySelector(".web-brand__name").textContent = brand.name;
-        document.title = `Mail - ${brand.name}`;
+        document.title = `${t("Mail")} - ${brand.name}`;
       }
     })
     .catch(() => {});
