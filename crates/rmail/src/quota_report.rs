@@ -395,6 +395,44 @@ fn state_for(used: u64, limit: u64, warn_percent: u8) -> QuotaState {
     }
 }
 
+/// Mailbox quota warning thresholds (percent of the limit), highest first.
+pub const WARNING_LEVELS: [u8; 2] = [95, 80];
+
+/// The highest of [`WARNING_LEVELS`] that `used` reached; 0 below all of
+/// them or without a limit.
+pub fn warning_level(used: u64, limit: Option<u64>) -> u8 {
+    let Some(limit) = limit.filter(|limit| *limit > 0) else {
+        return 0;
+    };
+    WARNING_LEVELS
+        .into_iter()
+        .find(|level| u128::from(used) * 100 >= u128::from(limit) * u128::from(*level))
+        .unwrap_or(0)
+}
+
+/// Quota notices for one run: `current` are the users' levels now,
+/// `notified` the levels already mailed about. Returns the levels to keep
+/// (users above 0 only, so a user who drops below a threshold is notified
+/// again on the next crossing) and the `(address, level)` notices due: one
+/// per user whose level rose, never one for a level already mailed.
+pub fn quota_notices(
+    current: &[(String, u8)],
+    notified: &std::collections::BTreeMap<String, u8>,
+) -> (std::collections::BTreeMap<String, u8>, Vec<(String, u8)>) {
+    let mut keep = std::collections::BTreeMap::new();
+    let mut due = Vec::new();
+    for (address, level) in current {
+        if *level == 0 {
+            continue;
+        }
+        if *level > notified.get(address).copied().unwrap_or(0) {
+            due.push((address.clone(), *level));
+        }
+        keep.insert(address.clone(), *level);
+    }
+    (keep, due)
+}
+
 pub(crate) fn valid_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_NAME_BYTES
@@ -406,6 +444,48 @@ pub(crate) fn valid_name(value: &str) -> bool {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn warning_levels_start_at_exactly_80_and_95_percent() {
+        assert_eq!(warning_level(79, Some(100)), 0);
+        assert_eq!(warning_level(80, Some(100)), 80);
+        assert_eq!(warning_level(94, Some(100)), 80);
+        assert_eq!(warning_level(95, Some(100)), 95);
+        assert_eq!(warning_level(150, Some(100)), 95);
+        assert_eq!(warning_level(u64::MAX, Some(u64::MAX)), 95);
+        assert_eq!(warning_level(10, None), 0);
+        assert_eq!(warning_level(10, Some(0)), 0);
+    }
+
+    #[test]
+    fn quota_notices_fire_once_per_crossing() {
+        let run = |current: &[(&str, u8)], notified: &std::collections::BTreeMap<String, u8>| {
+            let current: Vec<(String, u8)> = current
+                .iter()
+                .map(|(address, level)| ((*address).to_owned(), *level))
+                .collect();
+            quota_notices(&current, notified)
+        };
+        let none = std::collections::BTreeMap::new();
+        // Straight from below 80 to 95: one notice, for 95.
+        let (kept, due) = run(&[("a@x.test", 95), ("b@x.test", 0)], &none);
+        assert_eq!(due, [("a@x.test".to_owned(), 95)]);
+        // The next run (and every later one) repeats nothing.
+        let (kept, due) = run(&[("a@x.test", 95)], &kept);
+        assert!(due.is_empty());
+        // Dropping to 80 sends nothing but lowers the mark...
+        let (kept, due) = run(&[("a@x.test", 80)], &kept);
+        assert!(due.is_empty());
+        assert_eq!(kept["a@x.test"], 80);
+        // ...so rising to 95 again notifies again.
+        let (kept, due) = run(&[("a@x.test", 95)], &kept);
+        assert_eq!(due, [("a@x.test".to_owned(), 95)]);
+        // Below 80 (or gone) forgets the user; the next 80 % notifies.
+        let (kept, _) = run(&[("a@x.test", 0)], &kept);
+        assert!(kept.is_empty());
+        let (_, due) = run(&[("a@x.test", 80)], &kept);
+        assert_eq!(due, [("a@x.test".to_owned(), 80)]);
+    }
 
     fn root() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();

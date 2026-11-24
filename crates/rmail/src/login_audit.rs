@@ -239,6 +239,9 @@ impl LoginAuditor {
             }
         }
         self.track(outcome, peer, now_unix);
+        if outcome == LoginOutcome::Success {
+            crate::last_seen::touch(&username, service.as_str());
+        }
         if let Ok(mut records) = self.records.lock() {
             if records.len() == self.capacity {
                 records.pop_front();

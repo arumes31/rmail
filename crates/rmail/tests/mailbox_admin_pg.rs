@@ -267,6 +267,357 @@ async fn domain_admin_contract(
     }
 }
 
+async fn user_call(
+    router: &axum::Router,
+    token: &str,
+    method: &str,
+    uri: &str,
+    mailbox: Option<&str>,
+    body: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(mailbox) = mailbox {
+        builder = builder.header(rmail::webmail::DELEGATE_HEADER, mailbox);
+    }
+    let request = builder
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// Migration 49 through the real handlers: alias expiry at RCPT and for
+/// send-as, shared mailboxes (admin grants and the webmail read path), the
+/// detail page, sign out everywhere, last activity and quota notices.
+/// Expects `ann@native.test` (enabled, with a passkey row) to exist.
+async fn extras_contract(
+    router: &axum::Router,
+    app: &sqlx::PgPool,
+    owner: &mut sqlx::PgConnection,
+    auth: &rmail::smtp_auth::SmtpAuthenticator,
+    mail_root: &std::path::Path,
+    data: &std::path::Path,
+) {
+    let mailboxes = "/api/v1/admin/mailboxes";
+    for body in [
+        r#"{"address":"bob@native.test","password":"correct horse battery"}"#,
+        r#"{"address":"team@native.test","redirect_to":"ann@native.test","redirect_only":true,"expires_at":4102444800}"#,
+    ] {
+        let (status, created) = call(router, "POST", mailboxes, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+    }
+    let directory = Arc::new(PgDirectory::new(app.clone()));
+    let team = || {
+        let directory = directory.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                (
+                    directory.route("team@native.test").unwrap(),
+                    directory
+                        .may_send_as("team@native.test", "ann@native.test")
+                        .unwrap(),
+                )
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let delivering = (Route::Deliver(vec!["ann@native.test".into()]), true);
+    assert_eq!(team().await, delivering);
+    // Expired: refused like an unknown address, no send-as, shown as expired.
+    let (status, _) = call(
+        router,
+        "POST",
+        mailboxes,
+        Some(r#"{"address":"team@native.test","expires_at":1}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (route, send_as) = team().await;
+    assert!(matches!(route, Route::Rejected(f) if f.status == "5.1.1"));
+    assert!(!send_as);
+    let (_, list) = call(router, "GET", mailboxes, None).await;
+    let row = |list: &serde_json::Value, address: &str| {
+        list["mailboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["address"] == address)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row(&list, "team@native.test")["expired"], true);
+    assert_eq!(row(&list, "team@native.test")["expires_at"], 1);
+    let (status, _) = call(
+        router,
+        "POST",
+        mailboxes,
+        Some(r#"{"address":"team@native.test","expires_at":0}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(team().await, delivering);
+
+    // Shares: only between mailboxes with storage.
+    let shares = "/api/v1/admin/mailboxes/ann@native.test/shares";
+    for (body, expected) in [
+        (r#"{"member":"Bob@native.test"}"#, StatusCode::OK),
+        (r#"{"member":"team@native.test"}"#, StatusCode::BAD_REQUEST),
+        (r#"{"member":"nobody@native.test"}"#, StatusCode::NOT_FOUND),
+    ] {
+        let (status, _) = call(router, "POST", shares, Some(body)).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let (_, members) = call(router, "GET", shares, None).await;
+    assert_eq!(members["members"], serde_json::json!(["bob@native.test"]));
+    let (status, detail) = call(
+        router,
+        "GET",
+        "/api/v1/admin/mailboxes/ann@native.test/detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["mailbox"]["shared"], true);
+    assert_eq!(detail["shares"], serde_json::json!(["bob@native.test"]));
+    assert_eq!(detail["aliases"][0]["address"], "team@native.test");
+    let (_, detail) = call(
+        router,
+        "GET",
+        "/api/v1/admin/mailboxes/bob@native.test/detail",
+        None,
+    )
+    .await;
+    assert_eq!(detail["can_open"], serde_json::json!(["ann@native.test"]));
+    let (status, _) = call(
+        router,
+        "GET",
+        "/api/v1/admin/mailboxes/nobody@native.test/detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Bob opens Ann's mailbox read-only in the webmail.
+    let queue = Arc::new(
+        rmail::alias_forward::QueueForwarder::new(
+            rmail::queue_spool::QueueSpool::create(data.join("queue")).unwrap(),
+            rmail::queue_spool::QueuePolicy::default(),
+        )
+        .unwrap(),
+    );
+    let users = Arc::new(rmail::user_quarantine::UserQuarantineState::new(
+        Arc::new(
+            rmail::quarantine_store::QuarantineStore::open(&data.join("q"), queue.clone()).unwrap(),
+        ),
+        auth.clone(),
+        rmail::submit::default_throttle(),
+    ));
+    let (bob, _) = users
+        .passkey_session("bob@native.test")
+        .await
+        .unwrap()
+        .unwrap();
+    let webmail = Arc::new(
+        rmail::webmail::WebmailState::new(users.clone(), mail_root.to_path_buf(), None)
+            .with_pool(app.clone()),
+    )
+    .router();
+    let (status, shared) = user_call(
+        &webmail,
+        &bob,
+        "GET",
+        "/api/v1/user/mail/shared",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shared["mailboxes"], serde_json::json!(["ann@native.test"]));
+    let messages = "/api/v1/user/mail/messages?folder=INBOX";
+    let ann = Some("ann@native.test");
+    let (status, _) = user_call(&webmail, &bob, "GET", messages, ann, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let flags = r#"{"folder":"INBOX","uids":[1],"add":["\\Seen"]}"#;
+    let (status, _) = user_call(
+        &webmail,
+        &bob,
+        "POST",
+        "/api/v1/user/mail/flags",
+        ann,
+        Some(flags),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = user_call(
+        &webmail,
+        &bob,
+        "GET",
+        messages,
+        Some("team@native.test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Sign out everywhere: Bob's webmail session and Ann's passkey session password.
+    let admin = Arc::new(
+        MailboxAdminState::new(
+            app.clone(),
+            Arc::new(StaticToken::new(TOKEN).unwrap()),
+            mail_root.to_path_buf(),
+            Vec::new(),
+        )
+        .with_sessions(users.clone()),
+    )
+    .router();
+    let (status, ended) = call(
+        &admin,
+        "POST",
+        "/api/v1/admin/mailboxes/bob@native.test/signout",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ended}");
+    assert_eq!(ended["sessions"], 1);
+    let (status, _) = user_call(
+        &webmail,
+        &bob,
+        "GET",
+        "/api/v1/user/mail/shared",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    sqlx::query("UPDATE rmail.identity_webauthn SET session_password='again' WHERE box_address='ann@native.test'")
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    let (_, ended) = call(
+        &admin,
+        "POST",
+        "/api/v1/admin/mailboxes/ann@native.test/signout",
+        None,
+    )
+    .await;
+    assert_eq!(ended["session_passwords"], 1);
+    let session: Option<String> = sqlx::query_scalar(
+        "SELECT session_password FROM rmail.identity_webauthn WHERE box_address='ann@native.test'",
+    )
+    .fetch_one(&mut *owner)
+    .await
+    .unwrap();
+    assert_eq!(session, None);
+
+    // Revoke, then a deleted mailbox takes its grants and expiry with it.
+    let revoke = "/api/v1/admin/mailboxes/ann@native.test/shares/bob@native.test";
+    let (status, _) = call(router, "DELETE", revoke, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(router, "DELETE", revoke, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Last activity: written once by the flusher, shown in the list.
+    rmail::last_seen::touch("Bob@native.test", "imap");
+    rmail::last_seen::flush(app).await;
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rmail.mailbox_last_seen WHERE address = 'bob@native.test' AND via = 'imap'",
+    )
+    .fetch_one(app)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1);
+    let (_, list) = call(router, "GET", mailboxes, None).await;
+    assert_eq!(row(&list, "bob@native.test")["last_seen_via"], "imap");
+    assert!(row(&list, "bob@native.test")["last_seen"].as_u64().unwrap() > 0);
+
+    // Quota notices: off by default; levels are tracked meanwhile, so turning
+    // them on mails only new crossings, each once.
+    let (_, notify) = call(router, "GET", "/api/v1/admin/quota/notify", None).await;
+    assert_eq!(notify["enabled"], false);
+    let quota = rmail::quota_store::QuotaStore::create(data.join("quota")).unwrap();
+    let usage = |used: u64| {
+        quota
+            .save_state(&rmail::quota_report::QuotaReport {
+                users: vec![rmail::quota_report::UserUsage {
+                    address: "ann@native.test".into(),
+                    used_bytes: used,
+                    limit_bytes: Some(100),
+                    state: rmail::quota_report::QuotaState::Warning,
+                    truncated: false,
+                }],
+                domains: Vec::new(),
+                total_bytes: used,
+            })
+            .unwrap();
+    };
+    let pass =
+        || rmail::quota_cli::quota_notice_pass(&quota, app, queue.as_ref(), "mx.native.test");
+    usage(85);
+    assert_eq!(pass().await, Ok(0));
+    let (status, _) = call(
+        router,
+        "PUT",
+        "/api/v1/admin/quota/notify",
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        pass().await,
+        Ok(0),
+        "80 % was reached while notices were off"
+    );
+    usage(96);
+    assert_eq!(pass().await, Ok(1));
+    assert_eq!(pass().await, Ok(0), "not repeated");
+    let (status, _) = call(
+        router,
+        "PUT",
+        "/api/v1/admin/quota/notify",
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(
+        router,
+        "POST",
+        shares,
+        Some(r#"{"member":"bob@native.test"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        router,
+        "POST",
+        mailboxes,
+        Some(r#"{"address":"team@native.test","expires_at":4102444800}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for address in ["bob@native.test", "team@native.test"] {
+        let (status, _) = call(router, "DELETE", &format!("{mailboxes}/{address}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{address}");
+    }
+    for sql in [
+        "SELECT count(*) FROM rmail.mailbox_shares",
+        "SELECT count(*) FROM rmail.alias_expiry",
+        "SELECT count(*) FROM rmail.mailbox_last_seen WHERE address = 'bob@native.test'",
+    ] {
+        let left: i64 = sqlx::query_scalar(sql).fetch_one(app).await.unwrap();
+        assert_eq!(left, 0, "{sql}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires fresh isolated PostgreSQL and app role env"]
 async fn mailbox_admin_postgres_contract() {
@@ -619,6 +970,8 @@ x@unknown.test,X,correct horse battery,
     .await
     .unwrap();
     assert_eq!(session, None);
+
+    extras_contract(&router, &app, &mut owner, &auth, &mail_root, data.path()).await;
 
     // Disable, then the domain cannot be removed while mailboxes exist.
     let (status, _) = call(

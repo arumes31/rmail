@@ -14,8 +14,19 @@
 //! DELETE /api/v1/admin/mailboxes/{address}
 //! POST   /api/v1/admin/mailboxes/import   text/csv: address,name,password[,forward]
 //! POST   /api/v1/admin/mailboxes/{address}/empty   {"confirm":true}
+//! GET    /api/v1/admin/mailboxes/{address}/detail  aliases, Sieve, created, last activity
+//! POST   /api/v1/admin/mailboxes/{address}/signout ends webmail sessions
+//! GET    /api/v1/admin/mailboxes/{address}/shares  members who may open it (webmail)
+//! POST   /api/v1/admin/mailboxes/{address}/shares  {"member":"bob@example.com"}
+//! DELETE /api/v1/admin/mailboxes/{address}/shares/{member}
+//! GET/PUT /api/v1/admin/quota/notify              {"enabled":true}  80/95 % notice mails
 //! ```
+//!
+//! `POST /mailboxes` also takes `"expires_at"` (unix seconds, 0 clears): an
+//! alias stops delivering after it. The list carries each mailbox's last
+//! activity ([`crate::last_seen`]), expiry and whether it is shared.
 
+use std::io::Read;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -46,7 +57,7 @@ struct DomainSettings {
     catch_all: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct MailboxRow {
     address: String,
     name: Option<String>,
@@ -56,7 +67,36 @@ struct MailboxRow {
     domain_admin: bool,
     super_admin: bool,
     has_password: bool,
+    /// Last sign-in or use (unix seconds) and through what.
+    last_seen: Option<u64>,
+    last_seen_via: Option<String>,
+    /// Alias expiry (unix seconds) and whether it has passed.
+    expires_at: Option<i64>,
+    expired: bool,
+    /// Other mailboxes may open it in the webmail.
+    shared: bool,
 }
+
+fn mailbox_row(row: &sqlx::postgres::PgRow) -> MailboxRow {
+    MailboxRow {
+        address: row.get("address"),
+        name: row.get("name"),
+        disabled: row.get("disabled"),
+        redirect_to: row.get("redirect_to"),
+        redirect_only: row.get("redirect_only"),
+        domain_admin: row.get("domain_admin"),
+        super_admin: row.get("super_admin"),
+        has_password: row.get("has_password"),
+        last_seen: None,
+        last_seen_via: None,
+        expires_at: None,
+        expired: false,
+        shared: false,
+    }
+}
+
+const MAILBOX_COLUMNS: &str = "SELECT address, name, disabled, redirect_to, redirect_only, \
+    domain_admin, super_admin, has_password FROM rmail.admin_mailbox_list($1)";
 
 #[derive(Deserialize)]
 struct DomainRequest {
@@ -75,7 +115,12 @@ struct MailboxRequest {
     redirect_to: Option<String>,
     redirect_only: Option<bool>,
     domain_admin: Option<bool>,
+    /// Alias expiry, unix seconds; 0 removes it.
+    expires_at: Option<i64>,
 }
+
+/// Latest accepted expiry (9999-12-31).
+const MAX_EXPIRY: i64 = 253_402_300_799;
 
 #[derive(Deserialize)]
 struct MailboxQuery {
@@ -88,6 +133,8 @@ pub struct MailboxAdminState {
     mail_root: std::path::PathBuf,
     home_roots: Vec<std::path::PathBuf>,
     cleanup: Cleanup,
+    /// Mailbox sessions (webmail, quarantine, PIM) for "sign out everywhere".
+    users: Option<Arc<crate::user_quarantine::UserQuarantineState>>,
 }
 
 /// Per-address data outside the Maildir that a mailbox delete removes.
@@ -117,7 +164,17 @@ impl MailboxAdminState {
             mail_root,
             home_roots,
             cleanup: Cleanup::default(),
+            users: None,
         }
+    }
+
+    /// The mailbox session store that "sign out everywhere" clears.
+    pub fn with_sessions(
+        mut self,
+        users: Arc<crate::user_quarantine::UserQuarantineState>,
+    ) -> Self {
+        self.users = Some(users);
+        self
     }
 
     /// Also remove the address's DAV data (`<dav_root>/<address>` and its
@@ -162,6 +219,26 @@ impl MailboxAdminState {
             .route(
                 "/api/v1/admin/mailboxes/{address}/empty",
                 axum::routing::post(empty_mailbox),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/detail",
+                get(mailbox_detail),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/signout",
+                axum::routing::post(sign_out),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/shares",
+                get(list_shares).post(add_share),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/shares/{member}",
+                axum::routing::delete(remove_share),
+            )
+            .route(
+                "/api/v1/admin/quota/notify",
+                get(get_quota_notify).put(put_quota_notify),
             )
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(self)
@@ -343,37 +420,60 @@ async fn list_mailboxes(
     {
         return outside();
     }
-    match sqlx::query(
-        "SELECT address, name, disabled, redirect_to, redirect_only, domain_admin, \
-         super_admin, has_password FROM rmail.admin_mailbox_list($1)",
-    )
-    .bind(query.domain.map(|d| d.to_ascii_lowercase()))
-    .fetch_all(&state.pool)
-    .await
+    let rows = match sqlx::query(MAILBOX_COLUMNS)
+        .bind(query.domain.map(|d| d.to_ascii_lowercase()))
+        .fetch_all(&state.pool)
+        .await
     {
-        Ok(rows) => {
-            let mailboxes: Vec<MailboxRow> = rows
-                .iter()
-                .filter(|row| {
-                    scope
-                        .as_ref()
-                        .is_none_or(|scope| address_allowed(scope, row.get("address")))
-                })
-                .map(|row| MailboxRow {
-                    address: row.get("address"),
-                    name: row.get("name"),
-                    disabled: row.get("disabled"),
-                    redirect_to: row.get("redirect_to"),
-                    redirect_only: row.get("redirect_only"),
-                    domain_admin: row.get("domain_admin"),
-                    super_admin: row.get("super_admin"),
-                    has_password: row.get("has_password"),
-                })
-                .collect();
-            Json(json!({ "mailboxes": mailboxes })).into_response()
-        }
-        Err(error) => db_error(error),
-    }
+        Ok(rows) => rows,
+        Err(error) => return db_error(error),
+    };
+    // Extras are best effort: the list still loads without them.
+    let seen = crate::last_seen::all(&state.pool).await.unwrap_or_default();
+    let expiry = expiries(&state.pool).await;
+    let shared: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT DISTINCT mailbox FROM rmail.mailbox_shares")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    let mailboxes: Vec<MailboxRow> = rows
+        .iter()
+        .filter(|row| {
+            scope
+                .as_ref()
+                .is_none_or(|scope| address_allowed(scope, row.get("address")))
+        })
+        .map(|row| {
+            let mut mailbox = mailbox_row(row);
+            if let Some((at, via)) = seen.get(&mailbox.address) {
+                mailbox.last_seen = Some(*at);
+                mailbox.last_seen_via = Some(via.clone());
+            }
+            if let Some((at, expired)) = expiry.get(&mailbox.address) {
+                mailbox.expires_at = Some(*at);
+                mailbox.expired = *expired;
+            }
+            mailbox.shared = shared.contains(&mailbox.address);
+            mailbox
+        })
+        .collect();
+    Json(json!({ "mailboxes": mailboxes })).into_response()
+}
+
+/// address -> (expiry unix seconds, passed)
+async fn expiries(pool: &PgPool) -> std::collections::HashMap<String, (i64, bool)> {
+    sqlx::query_as::<_, (String, i64, bool)>(
+        "SELECT address, extract(epoch FROM expires_at)::bigint, expires_at <= now() \
+         FROM rmail.alias_expiry",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(address, at, expired)| (address, (at, expired)))
+    .collect()
 }
 
 async fn upsert_mailbox(
@@ -389,6 +489,12 @@ async fn upsert_mailbox(
         && (!address_allowed(&scope, &address) || request.domain_admin == Some(true))
     {
         return outside();
+    }
+    if request
+        .expires_at
+        .is_some_and(|at| !(0..=MAX_EXPIRY).contains(&at))
+    {
+        return reply(StatusCode::BAD_REQUEST, "invalid expiry");
     }
     let password = request.password.map(Zeroizing::new);
     let hash = match password.as_ref().filter(|p| !p.is_empty()) {
@@ -445,9 +551,31 @@ async fn upsert_mailbox(
                     "redirect_only": request.redirect_only,
                     "domain_admin": request.domain_admin,
                     "redirect_changed": request.redirect_to.is_some(),
+                    "expires_at": request.expires_at,
                 }),
             )
             .await;
+            if let Some(at) = request.expires_at {
+                let saved = if at == 0 {
+                    sqlx::query("DELETE FROM rmail.alias_expiry WHERE address = $1")
+                        .bind(&address)
+                        .execute(&state.pool)
+                        .await
+                } else {
+                    sqlx::query(
+                        "INSERT INTO rmail.alias_expiry(address, expires_at) \
+                         VALUES($1, to_timestamp($2)) ON CONFLICT (address) \
+                         DO UPDATE SET expires_at = EXCLUDED.expires_at",
+                    )
+                    .bind(&address)
+                    .bind(at)
+                    .execute(&state.pool)
+                    .await
+                };
+                if let Err(error) = saved {
+                    return db_error(error);
+                }
+            }
             (
                 if created {
                     StatusCode::CREATED
@@ -586,6 +714,26 @@ async fn delete_mailbox(
         json!({}),
     )
     .await;
+    // A later mailbox with this address must not inherit expiry, grants or activity.
+    for sql in [
+        "DELETE FROM rmail.alias_expiry WHERE address = $1",
+        "DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 OR member = $1",
+    ] {
+        if sqlx::query(sql)
+            .bind(&address)
+            .execute(&state.pool)
+            .await
+            .is_err()
+        {
+            eprintln!("rmail: per-address records of a deleted mailbox were not removed");
+        }
+    }
+    if crate::last_seen::forget(&state.pool, &address)
+        .await
+        .is_err()
+    {
+        eprintln!("rmail: last activity of a deleted mailbox was not removed");
+    }
     // The row is gone, so nothing delivers here any more; move the stored
     // mail away so a later mailbox with the same address starts empty.
     let root = state.mail_root.clone();
@@ -604,6 +752,366 @@ async fn delete_mailbox(
             "mailbox deleted, but its stored mail, DAV data, Sieve script or quarantine share could not be removed; clean up before reusing the address",
         ),
     }
+}
+
+/// The path's mailbox address, lower-cased: refused outside a domain admin's
+/// domains, and checked before it is joined into any file path.
+// The error is the refusal handed straight back to the client.
+#[allow(clippy::result_large_err)]
+fn target(headers: &HeaderMap, address: &str) -> Result<String, Response> {
+    let address = address.trim().to_ascii_lowercase();
+    if let Some(scope) = domain_scope(headers)
+        && !address_allowed(&scope, &address)
+    {
+        return Err(outside());
+    }
+    let valid = address.rsplit_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && !local.starts_with('.') && crate::admin_scope::valid_domain(domain)
+    }) && crate::dav_server::valid_segment(&address);
+    if !valid {
+        return Err(reply(StatusCode::BAD_REQUEST, "invalid address"));
+    }
+    Ok(address)
+}
+
+/// One mailbox of the active identity generation.
+async fn find_mailbox(pool: &PgPool, address: &str) -> Result<Option<MailboxRow>, sqlx::Error> {
+    let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
+    let rows = sqlx::query(MAILBOX_COLUMNS)
+        .bind(domain)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(mailbox_row)
+        .find(|mailbox| mailbox.address == address))
+}
+
+/// Everything the detail page needs beyond the list: aliases and groups
+/// that deliver here, shares, the Sieve script (read-only), creation time of
+/// the stored mail and last activity. Devices and sign-ins come from the
+/// ActiveSync and sign-in log endpoints.
+async fn mailbox_detail(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    let rows = match sqlx::query(MAILBOX_COLUMNS)
+        .bind(None::<String>)
+        .fetch_all(&state.pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return db_error(error),
+    };
+    let all: Vec<MailboxRow> = rows.iter().map(mailbox_row).collect();
+    let Some(mut mailbox) = all.iter().find(|m| m.address == address).cloned() else {
+        return reply(StatusCode::NOT_FOUND, "no such mailbox");
+    };
+    let scope = domain_scope(&headers);
+    let aliases: Vec<_> = all
+        .iter()
+        .filter(|alias| alias.address != address)
+        .filter(|alias| {
+            scope
+                .as_ref()
+                .is_none_or(|scope| address_allowed(scope, &alias.address))
+        })
+        .filter(|alias| {
+            alias
+                .redirect_to
+                .as_deref()
+                .unwrap_or_default()
+                .split(',')
+                .any(|target| target.trim().eq_ignore_ascii_case(&address))
+        })
+        .map(|alias| {
+            json!({
+                "address": alias.address,
+                "name": alias.name,
+                "redirect_only": alias.redirect_only,
+                "members": alias.redirect_to.as_deref().unwrap_or_default().split(',').filter(|m| !m.trim().is_empty()).count(),
+                "disabled": alias.disabled,
+            })
+        })
+        .collect();
+    if let Some((at, via)) = crate::last_seen::all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .remove(&address)
+    {
+        mailbox.last_seen = Some(at);
+        mailbox.last_seen_via = Some(via);
+    }
+    if let Some((at, expired)) = expiries(&state.pool).await.remove(&address) {
+        mailbox.expires_at = Some(at);
+        mailbox.expired = expired;
+    }
+    let shares: Vec<String> = sqlx::query_scalar(
+        "SELECT member FROM rmail.mailbox_shares WHERE mailbox = $1 ORDER BY member",
+    )
+    .bind(&address)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    mailbox.shared = !shares.is_empty();
+    let can_open: Vec<String> = sqlx::query_scalar(
+        "SELECT mailbox FROM rmail.mailbox_shares WHERE member = $1 ORDER BY mailbox",
+    )
+    .bind(&address)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    let (local, domain) = address.rsplit_once('@').unwrap_or_default();
+    let maildir = state.mail_root.join(domain).join(local);
+    let sieve_dir = state.cleanup.sieve_dir.clone();
+    let sieve_name = format!("{address}.sieve");
+    let (created, script) = tokio::task::spawn_blocking(move || {
+        let created = std::fs::metadata(&maildir)
+            .and_then(|meta| meta.created())
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|at| at.as_secs());
+        // Read-only view of the user's filter script, at most 64 KiB.
+        let script = sieve_dir.as_ref().and_then(|dir| {
+            let mut text = String::new();
+            std::fs::File::open(dir.join(&sieve_name))
+                .ok()?
+                .take(64 * 1024)
+                .read_to_string(&mut text)
+                .ok()?;
+            Some(text)
+        });
+        (created, script)
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({
+        "mailbox": mailbox,
+        "created": created,
+        "aliases": aliases,
+        "shares": shares,
+        "can_open": can_open,
+        "sieve": {
+            "configured": state.cleanup.sieve_dir.is_some(),
+            "script": script,
+        },
+    }))
+    .into_response()
+}
+
+/// Sign out everywhere: end the mailbox's webmail (and quarantine/PIM)
+/// sessions and its imported passkey session passwords. IMAP, POP3, SMTP,
+/// DAV and ActiveSync clients sign in with the password on each connection,
+/// so they keep working until the password changes.
+async fn sign_out(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+    client: Client,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    let sessions = state
+        .users
+        .as_ref()
+        .map_or(0, |users| users.sign_out_everywhere(&address));
+    let imported = sqlx::query_scalar::<_, i64>("SELECT rmail.admin_mailbox_revoke_sessions($1)")
+        .bind(&address)
+        .fetch_one(&state.pool)
+        .await;
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "mailbox.signout",
+        &address,
+        json!({ "sessions": sessions, "session_passwords": imported.as_ref().ok() }),
+    )
+    .await;
+    match imported {
+        Ok(passwords) => {
+            Json(json!({ "sessions": sessions, "session_passwords": passwords })).into_response()
+        }
+        Err(error) => db_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareRequest {
+    member: String,
+}
+
+async fn list_shares(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    match sqlx::query_scalar::<_, String>(
+        "SELECT member FROM rmail.mailbox_shares WHERE mailbox = $1 ORDER BY member",
+    )
+    .bind(&address)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(members) => Json(json!({ "members": members })).into_response(),
+        Err(error) => db_error(error),
+    }
+}
+
+/// Let `member` open this mailbox (read-only) in its webmail. Both must be
+/// mailboxes with storage; a domain admin grants only within its domains.
+async fn add_share(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+    client: Client,
+    Json(request): Json<ShareRequest>,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    let member = match target(&headers, &request.member) {
+        Ok(member) => member,
+        Err(response) => return response,
+    };
+    if member == address {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "a mailbox cannot be shared with itself",
+        );
+    }
+    for candidate in [&address, &member] {
+        match find_mailbox(&state.pool, candidate).await {
+            Ok(Some(mailbox)) if !mailbox.redirect_only => {}
+            Ok(Some(_)) => {
+                return reply(
+                    StatusCode::BAD_REQUEST,
+                    "forward-only addresses have no mailbox to share",
+                );
+            }
+            Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+            Err(error) => return db_error(error),
+        }
+    }
+    if let Err(error) = sqlx::query(
+        "INSERT INTO rmail.mailbox_shares(mailbox, member) VALUES($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(&address)
+    .bind(&member)
+    .execute(&state.pool)
+    .await
+    {
+        return db_error(error);
+    }
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "mailbox.share",
+        &address,
+        json!({ "member": member }),
+    )
+    .await;
+    Json(json!({ "mailbox": address, "member": member })).into_response()
+}
+
+async fn remove_share(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path((address, member)): Path<(String, String)>,
+    headers: HeaderMap,
+    client: Client,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    // Revoking only narrows access: the member may be outside the scope.
+    let member = member.trim().to_ascii_lowercase();
+    match sqlx::query("DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 AND member = $2")
+        .bind(&address)
+        .bind(&member)
+        .execute(&state.pool)
+        .await
+    {
+        Ok(done) if done.rows_affected() == 0 => reply(StatusCode::NOT_FOUND, "no such share"),
+        Ok(_) => {
+            crate::admin_audit::record(
+                &state.pool,
+                &headers,
+                client_ip(client),
+                "mailbox.unshare",
+                &address,
+                json!({ "member": member }),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(error) => db_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct NotifyRequest {
+    enabled: bool,
+}
+
+async fn get_quota_notify(
+    State(state): State<Arc<MailboxAdminState>>,
+    headers: HeaderMap,
+) -> Response {
+    authorize!(state, headers);
+    match crate::quota_cli::notices_enabled(&state.pool).await {
+        Ok(enabled) => Json(json!({ "enabled": enabled })).into_response(),
+        Err(error) => db_error(error),
+    }
+}
+
+async fn put_quota_notify(
+    State(state): State<Arc<MailboxAdminState>>,
+    headers: HeaderMap,
+    client: Client,
+    Json(request): Json<NotifyRequest>,
+) -> Response {
+    authorize!(state, headers);
+    if let Err(error) = sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
+            revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(crate::quota_cli::NOTIFY_KEY)
+    .bind(json!({ "enabled": request.enabled }))
+    .execute(&state.pool)
+    .await
+    {
+        return db_error(error);
+    }
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "quota.notify",
+        "",
+        json!({ "enabled": request.enabled }),
+    )
+    .await;
+    Json(json!({ "enabled": request.enabled })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -950,6 +1458,255 @@ pub async fn purge_deleted_mail_loop(
 
 #[cfg(test)]
 mod tests {
+    mod routes {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use tower::ServiceExt;
+
+        use crate::admin_auth::{AdminAuthorizer, StaticToken};
+        use crate::admin_session::{AdminRecord, Role, SessionAuthorizer, SessionStore};
+
+        const TOKEN: &str = "rmail-admin-token-0123456789";
+
+        struct Lookup(AdminRecord);
+
+        impl crate::admin_session::AdminUserLookup for Lookup {
+            fn lookup(&self, _username: &str) -> crate::admin_session::LookupFuture<'_> {
+                let record = self.0.clone();
+                Box::pin(async move { Ok(Some(record)) })
+            }
+            fn record_login(&self, _id: i64) -> crate::admin_session::RecordFuture<'_> {
+                Box::pin(async {})
+            }
+        }
+
+        fn unreachable_pool() -> sqlx::PgPool {
+            sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(500))
+                .connect_lazy("postgres://rmail_app:unused@127.0.0.1:1/rmail")
+                .unwrap()
+        }
+
+        fn users(dir: &std::path::Path) -> Arc<crate::user_quarantine::UserQuarantineState> {
+            let queue = Arc::new(
+                crate::alias_forward::QueueForwarder::new(
+                    crate::queue_spool::QueueSpool::create(dir.join("queue")).unwrap(),
+                    crate::queue_spool::QueuePolicy::default(),
+                )
+                .unwrap(),
+            );
+            Arc::new(crate::user_quarantine::UserQuarantineState::new(
+                Arc::new(
+                    crate::quarantine_store::QuarantineStore::open(&dir.join("q"), queue).unwrap(),
+                ),
+                crate::smtp_auth::SmtpAuthenticator::new(
+                    "postgres://u:p@127.0.0.1:1/x",
+                    crate::smtp_auth::SmtpAuthPolicy::default(),
+                )
+                .unwrap(),
+                crate::submit::default_throttle(),
+            ))
+        }
+
+        async fn status(
+            app: &axum::Router,
+            method: &str,
+            uri: &str,
+            token: Option<&str>,
+            body: &str,
+        ) -> StatusCode {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(token) = token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let request = builder.body(Body::from(body.to_owned())).unwrap();
+            app.clone().oneshot(request).await.unwrap().status()
+        }
+
+        const ROUTES: [(&str, &str, &str); 7] = [
+            ("GET", "/api/v1/admin/mailboxes/zed@other.test/detail", ""),
+            ("POST", "/api/v1/admin/mailboxes/zed@other.test/signout", ""),
+            ("GET", "/api/v1/admin/mailboxes/zed@other.test/shares", ""),
+            (
+                "POST",
+                "/api/v1/admin/mailboxes/zed@other.test/shares",
+                r#"{"member":"ann@own.test"}"#,
+            ),
+            (
+                "DELETE",
+                "/api/v1/admin/mailboxes/zed@other.test/shares/ann@own.test",
+                "",
+            ),
+            ("GET", "/api/v1/admin/quota/notify", ""),
+            ("PUT", "/api/v1/admin/quota/notify", r#"{"enabled":true}"#),
+        ];
+
+        #[tokio::test]
+        async fn new_routes_need_auth_and_a_valid_address() {
+            let dir = tempfile::tempdir().unwrap();
+            let users = users(dir.path());
+            let app = Arc::new(
+                super::super::MailboxAdminState::new(
+                    unreachable_pool(),
+                    Arc::new(StaticToken::new(TOKEN).unwrap()),
+                    dir.path().join("mail"),
+                    Vec::new(),
+                )
+                .with_sessions(users.clone()),
+            )
+            .router();
+            for (method, uri, body) in ROUTES {
+                assert_eq!(
+                    status(&app, method, uri, None, body).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {uri}"
+                );
+            }
+            for uri in [
+                "/api/v1/admin/mailboxes/no-at-sign/detail",
+                "/api/v1/admin/mailboxes/.hidden@own.test/detail",
+                "/api/v1/admin/mailboxes/ann@nodot/signout",
+            ] {
+                let method = if uri.ends_with("signout") {
+                    "POST"
+                } else {
+                    "GET"
+                };
+                assert_eq!(
+                    status(&app, method, uri, Some(TOKEN), "").await,
+                    StatusCode::BAD_REQUEST,
+                    "{uri}"
+                );
+            }
+            let share = "/api/v1/admin/mailboxes/ann@own.test/shares";
+            assert_eq!(
+                status(
+                    &app,
+                    "POST",
+                    share,
+                    Some(TOKEN),
+                    r#"{"member":"ann@own.test"}"#
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            );
+            // An out-of-range expiry is refused before anything is written.
+            assert_eq!(
+                status(
+                    &app,
+                    "POST",
+                    "/api/v1/admin/mailboxes",
+                    Some(TOKEN),
+                    r#"{"address":"a@own.test","expires_at":-5}"#
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            );
+            // Sign out ends the webmail sessions at once, even while the
+            // database (imported session passwords) is unavailable.
+            let session = users.session_for_test("ann@own.test");
+            let other = users.session_for_test("bob@own.test");
+            let mut bearer = axum::http::HeaderMap::new();
+            bearer.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {session}").parse().unwrap(),
+            );
+            assert!(users.signed_in(&bearer).is_some());
+            let uri = "/api/v1/admin/mailboxes/Ann@own.test/signout";
+            assert_eq!(
+                status(&app, "POST", uri, Some(TOKEN), "").await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(users.signed_in(&bearer).is_none());
+            bearer.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {other}").parse().unwrap(),
+            );
+            assert!(
+                users.signed_in(&bearer).is_some(),
+                "other mailboxes keep theirs"
+            );
+        }
+
+        #[tokio::test]
+        async fn domain_admins_reach_only_their_own_mailboxes() {
+            let dir = tempfile::tempdir().unwrap();
+            let sessions = Arc::new(SessionStore::new(Default::default()).unwrap());
+            let password = b"domain admin password";
+            let record = AdminRecord {
+                id: 1,
+                password_hash: crate::admin_users::hash_with_rounds(password, 1_000).unwrap(),
+                disabled: false,
+                role: Role::Domain,
+                domains: vec!["own.test".into()],
+            };
+            let (token, _, _) = sessions
+                .login_with_code(
+                    &Lookup(record),
+                    "dom",
+                    password,
+                    None,
+                    crate::failure_throttle::now_ms(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let gate: Arc<dyn AdminAuthorizer + Send + Sync> =
+                Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin));
+            let app = crate::admin_api::with_auth_scoped(
+                Arc::new(
+                    super::super::MailboxAdminState::new(
+                        unreachable_pool(),
+                        gate.clone(),
+                        dir.path().join("mail"),
+                        Vec::new(),
+                    )
+                    .with_sessions(users(dir.path())),
+                )
+                .router(),
+                gate,
+                Some(sessions),
+            );
+            for (method, uri, body) in ROUTES {
+                assert_eq!(
+                    status(&app, method, uri, Some(&token), body).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {uri}"
+                );
+            }
+            // Own mailbox, but the member is outside the domains.
+            let share = "/api/v1/admin/mailboxes/ann@own.test/shares";
+            assert_eq!(
+                status(
+                    &app,
+                    "POST",
+                    share,
+                    Some(&token),
+                    r#"{"member":"zed@other.test"}"#
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            );
+            // Own mailbox: past the scope checks (the test database is down).
+            for (method, uri) in [
+                ("GET", "/api/v1/admin/mailboxes/ann@own.test/detail"),
+                ("POST", "/api/v1/admin/mailboxes/ann@own.test/signout"),
+                ("GET", share),
+            ] {
+                assert_eq!(
+                    status(&app, method, uri, Some(&token), "").await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{method} {uri}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn deleted_mail_older_than_the_retention_is_purged() {
         let dir = tempfile::tempdir().unwrap();

@@ -150,6 +150,13 @@ body.web.is-dark {
   text-transform: uppercase;
 }
 
+/* Switcher between the own and shared mailboxes. */
+.web-mailbox {
+  align-self: center;
+  max-width: 220px;
+  margin-left: 8px;
+}
+
 .web-search {
   display: flex;
   align-items: center;

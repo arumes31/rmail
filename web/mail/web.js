@@ -35,6 +35,8 @@
   const state = {
     token: null,
     address: "",
+    // A shared mailbox on screen (read-only), or null for the own one.
+    shared: null,
     folders: [],
     folder: "INBOX",
     messages: [],
@@ -116,10 +118,18 @@
     window.setTimeout(() => item.remove(), undo ? 8000 : 4200);
   }
 
+  // Own-account routes that never carry a shared mailbox's folder or uid.
+  const OWN_ROUTES = ["/mail/prefs", "/mail/identities", "/mail/settings", "/mail/shared"];
+
   async function api(path, options) {
     const opts = options || {};
     const headers = {};
     if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    // In a shared mailbox every mail call names it, so the server reads it or
+    // refuses (writes, sending) instead of acting on the own mailbox.
+    if (state.shared && path.startsWith("/mail/") && !OWN_ROUTES.includes(path.split("?")[0])) {
+      headers["X-Rmail-Mailbox"] = state.shared;
+    }
     if (opts.body) headers["Content-Type"] = "application/json";
     const response = await fetch(`/api/v1/user${path}`, {
       method: opts.method || "GET",
@@ -419,11 +429,58 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     document.querySelector('[data-action="new-folder"]').disabled = false;
     el("web-list-empty").hidden = true;
     loadFolders().then(() => openFolder(state.folder));
+    loadSharedMailboxes();
+  }
+
+  // Mailboxes an admin shared with this user: a switcher beside the brand.
+  async function loadSharedMailboxes() {
+    const data = await api("/mail/shared").catch(() => null);
+    document.getElementById("web-mailbox")?.remove();
+    if (!data || !data.mailboxes.length) return;
+    const select = node("select", "mt-select web-mailbox");
+    select.id = "web-mailbox";
+    select.setAttribute("aria-label", t("Mailbox"));
+    for (const address of [state.address, ...data.mailboxes]) {
+      const option = node("option", "", address === state.address ? t("My mailbox") : address);
+      option.value = address === state.address ? "" : address;
+      select.appendChild(option);
+    }
+    select.addEventListener("change", () => {
+      // An open message would keep folder/uid references of the other mailbox.
+      if (el("web-compose")) {
+        select.value = state.shared || "";
+        return toast(t("Close the message you are writing first."), "error");
+      }
+      switchMailbox(select.value || null);
+    });
+    el("web-delegated").after(select);
+  }
+
+  function switchMailbox(address) {
+    state.shared = address;
+    const badge = el("web-delegated");
+    badge.hidden = !address;
+    badge.title = address ? t("Shared mailbox {address}, read-only", { address }) : "";
+    state.folder = "INBOX";
+    state.search = null;
+    state.selected = null;
+    state.selectedUids = [];
+    state.checked.clear();
+    state.anchor = null;
+    state.rowGroups = [];
+    state.messages = [];
+    clearReading();
+    loadFolders()
+      .then(() => openFolder("INBOX"))
+      .catch((error) => toast(error.message, "error"));
   }
 
   async function signOut(revoke) {
     if (revoke && state.token) await api("/session", { method: "DELETE" }).catch(() => {});
     state.token = null;
+    state.shared = null;
+    el("web-delegated").hidden = true;
+    document.getElementById("web-mailbox")?.remove();
     recentRecipients = null;
     contactsCache = [];
     storage("clear");
@@ -2378,6 +2435,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // `preset` fills in fields of a new message ({to, subject, text}). Mode
   // "draft" edits the draft open in the reading pane.
   function openCompose(mode, preset) {
+    // Shared mailboxes are read-only: no sending as them, no replies from them.
+    if (state.shared) return toast(t("Switch to your own mailbox to write mail."), "error");
     closeCompose();
     const original = mode === "new" ? null : current;
     const draft = { to: "", cc: "", subject: "", text: "", inReplyTo: "", references: "", forward: null, ...preset };

@@ -41,11 +41,17 @@
 //! PUT  /api/v1/user/mail/sieve     {"script"}  hand-written script; replaces the form's
 //! GET/PUT /api/v1/user/mail/prefs   {"display_name","signature","canned":[{name,text}]}
 //! GET  /api/v1/user/mail/identities  own address + aliases that deliver to it
+//! GET  /api/v1/user/mail/shared      shared mailboxes this user may open
 //! POST /api/v1/user/password        {"current","new"}
 //! GET  /api/v1/user/mail/invite?folder=INBOX&uid=7   the invitation in a message
 //! POST /api/v1/user/mail/invite  {"folder","uid","partstat"}  ACCEPTED|TENTATIVE|DECLINED:
 //!                                 iTIP REPLY to the organiser, event to the calendar
 //! ```
+//! Shared mailboxes: with `X-Rmail-Mailbox: <address>` the read routes
+//! (folders, message list, message, search, source, attachments) open that
+//! mailbox instead, when an admin shared it with the signed-in user
+//! (`rmail.mailbox_shares`). Every other route refuses the header: shared
+//! access is read-only and never sends as the shared address.
 //! Sending goes through [`crate::submit::SubmitServices::submit_as`] with the
 //! session's authentication grant: the same sender rules, sending limits,
 //! outbound mail flow rules and DKIM as SMTP submission. A copy goes to Sent.
@@ -209,6 +215,11 @@ impl WebmailState {
             .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
             // Only send and draft carry attachments (see `large_body`).
             .layer(axum::extract::DefaultBodyLimit::max(SMALL_BODY_BYTES))
+            .route("/api/v1/user/mail/shared", get(shared_mailboxes))
+            .route_layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                delegation,
+            ))
             .route_layer(axum::middleware::from_fn_with_state(
                 self.users.clone(),
                 crate::user_quarantine::require_session,
@@ -222,10 +233,21 @@ impl WebmailState {
     /// The signed-in user's mailbox, or the refusal to send.
     fn open(&self, headers: &HeaderMap) -> Result<UserMailbox, Response> {
         let address = self
-            .users
-            .signed_in(headers)
+            .mailbox_address(headers)
             .ok_or_else(|| reply(StatusCode::UNAUTHORIZED, "sign in first"))?;
         self.open_address(&address)
+    }
+
+    /// The mailbox this request reads: the shared mailbox [`delegation`]
+    /// admitted, otherwise the signed-in user's own.
+    fn mailbox_address(&self, headers: &HeaderMap) -> Option<String> {
+        let own = self.users.signed_in(headers)?;
+        Some(
+            headers
+                .get(DELEGATE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map_or(own, str::to_owned),
+        )
     }
 
     fn open_address(&self, address: &str) -> Result<UserMailbox, Response> {
@@ -242,6 +264,92 @@ impl WebmailState {
             .map_err(mailbox_error)?;
         Ok(mailbox)
     }
+}
+
+/// Request header naming a shared mailbox to read instead of the own one.
+pub const DELEGATE_HEADER: &str = "x-rmail-mailbox";
+
+/// The only routes (all GET) that may read a shared mailbox.
+const DELEGATED_READS: [&str; 7] = [
+    "/api/v1/user/mail/folders",
+    "/api/v1/user/mail/messages",
+    "/api/v1/user/mail/message",
+    "/api/v1/user/mail/search",
+    "/api/v1/user/mail/source",
+    "/api/v1/user/mail/attachment",
+    "/api/v1/user/mail/attachments.zip",
+];
+
+/// Admit [`DELEGATE_HEADER`] only on [`DELEGATED_READS`] and only for a
+/// mailbox shared with the signed-in user; refuse the request otherwise. A
+/// header naming the own address is dropped. Handlers trust the header only
+/// behind this layer.
+async fn delegation(
+    State(state): State<Arc<WebmailState>>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(value) = request.headers().get(DELEGATE_HEADER) else {
+        return next.run(request).await;
+    };
+    let mailbox = value
+        .to_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let Some(own) = state.users.signed_in(request.headers()) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    if mailbox == own {
+        request.headers_mut().remove(DELEGATE_HEADER);
+        return next.run(request).await;
+    }
+    if request.method() != axum::http::Method::GET
+        || !DELEGATED_READS.contains(&request.uri().path())
+    {
+        return reply(StatusCode::FORBIDDEN, "a shared mailbox can only be read");
+    }
+    let shared = match &state.pool {
+        Some(pool) => shared_with(pool, &own)
+            .await
+            .is_ok_and(|list| list.contains(&mailbox)),
+        None => false,
+    };
+    let Ok(value) = HeaderValue::from_str(&mailbox) else {
+        return reply(StatusCode::FORBIDDEN, "this mailbox is not shared with you");
+    };
+    if !shared {
+        return reply(StatusCode::FORBIDDEN, "this mailbox is not shared with you");
+    }
+    request.headers_mut().insert(DELEGATE_HEADER, value);
+    next.run(request).await
+}
+
+/// Enabled mailboxes (with storage) shared with `member`.
+async fn shared_with(pool: &sqlx::PgPool, member: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT s.mailbox FROM rmail.mailbox_shares s \
+         JOIN rmail.identity_recipient_users u ON lower(u.address) = s.mailbox \
+         WHERE s.member = $1 AND u.disabled IS NOT TRUE AND u.redirect_only IS NOT TRUE \
+         ORDER BY s.mailbox",
+    )
+    .bind(member)
+    .fetch_all(pool)
+    .await
+}
+
+async fn shared_mailboxes(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let list = match &state.pool {
+        Some(pool) => match shared_with(pool, &address).await {
+            Ok(list) => list,
+            Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "try again later"),
+        },
+        None => Vec::new(),
+    };
+    Json(json!({ "mailboxes": list })).into_response()
 }
 
 /// Body cap for every route except send and draft.
@@ -921,17 +1029,23 @@ async fn message(
     headers: HeaderMap,
     Query(query): Query<MessageQuery>,
 ) -> Response {
-    let Some(address) = state.users.signed_in(&headers) else {
+    let (Some(own), Some(address)) = (
+        state.users.signed_in(&headers),
+        state.mailbox_address(&headers),
+    ) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
     let mut mailbox = match state.open_address(&address) {
         Ok(mailbox) => mailbox,
         Err(response) => return response,
     };
+    // The reader's own trusted senders, also in a shared mailbox.
     let trusted_senders = match &state.pool {
-        Some(pool) => load_prefs(pool, &address).await.trusted_senders,
+        Some(pool) => load_prefs(pool, &own).await.trusted_senders,
         None => Vec::new(),
     };
+    // Reading a shared mailbox leaves its owner's unread mail unread.
+    let delegated = own != address;
     let authserv = state.authserv.clone();
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;
@@ -978,7 +1092,7 @@ async fn message(
                 })
             })
             .collect();
-        if !has(&message.flags, "\\Seen") {
+        if !delegated && !has(&message.flags, "\\Seen") {
             let _ = mailbox.store_flags(
                 &query.folder,
                 message.uid,
@@ -3403,7 +3517,9 @@ async fn set_trusted(
 async fn identity_list(pool: &sqlx::PgPool, address: &str) -> Vec<String> {
     let mut list = vec![address.to_owned()];
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT address, redirect_to FROM rmail.admin_mailbox_list(NULL) WHERE redirect_only",
+        "SELECT m.address, m.redirect_to FROM rmail.admin_mailbox_list(NULL) m \
+         WHERE m.redirect_only AND NOT EXISTS (SELECT 1 FROM rmail.alias_expiry e \
+         WHERE e.address = m.address AND e.expires_at <= now())",
     )
     .fetch_all(pool)
     .await
@@ -4211,6 +4327,75 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
                 .expect("refused without reading the body")
                 .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_shared_mailbox_is_read_only_and_needs_a_grant() {
+        let (_dir, router, token, _) = setup();
+        let with_header = |method: &str, uri: &str, mailbox: &str, body: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(DELEGATE_HEADER, mailbox);
+            if body.is_some() {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+            }
+            let request = builder
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
+                .unwrap();
+            let router = router.clone();
+            async move { router.oneshot(request).await.unwrap().status() }
+        };
+        // No grant (no database here): refused, never the own mailbox instead.
+        let list = "/api/v1/user/mail/messages?folder=INBOX";
+        assert_eq!(
+            with_header("GET", list, "boss@example.test", None).await,
+            StatusCode::FORBIDDEN
+        );
+        // Writes and sending are refused before any grant lookup.
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/api/v1/user/mail/flags",
+                Some(r#"{"folder":"INBOX","uids":[1],"add":["\\Seen"]}"#),
+            ),
+            (
+                "POST",
+                "/api/v1/user/mail/delete",
+                Some(r#"{"folder":"INBOX","uids":[1]}"#),
+            ),
+            (
+                "POST",
+                "/api/v1/user/mail/send",
+                Some(r#"{"to":["x@example.org"]}"#),
+            ),
+            ("GET", "/api/v1/user/mail/settings", None),
+        ] {
+            assert_eq!(
+                with_header(method, uri, "boss@example.test", body).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri}"
+            );
+        }
+        // The own address is simply the own mailbox.
+        assert_eq!(
+            with_header("GET", list, "Alice@example.test", None).await,
+            StatusCode::OK
+        );
+        let (status, body, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/shared",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["mailboxes"],
+            json!([])
+        );
     }
 
     #[tokio::test]
