@@ -674,6 +674,16 @@ dependency/            Dependency inventory and CVE audit
   and use the usage of the last recalculation (`QUOTA_STATE_INTERVAL_SECS`).
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
   autodiscover and autoconfig for mail clients.
+- **Device setup with QR codes**: the mailbox detail page (admins, and domain
+  admins for their domains) and the webmail settings (own mailbox) show a QR
+  code for an iPhone/iPad configuration profile (.mobileconfig) with IMAP +
+  SMTP + CalDAV/CardDAV, or one Exchange ActiveSync account, plus the manual
+  settings and a QR code of them for Android. The QR code opens
+  `/device-setup/<token>` at `WEBAUTHN_ORIGIN` (default
+  `https://<MAIL_HOSTNAME>`): a random link that works once and for 10
+  minutes (kept in memory, so a restart drops open links). The profile has no
+  password (the device asks for it) and is not signed, so iOS shows it as
+  "Unverified". Admin-created links are audited (`mailbox.device_setup`).
 - **Meeting invitations (iMIP)**: saving or deleting an event you organise
   over CalDAV mails the attendees an invitation, update or cancellation
   (iTIP REQUEST/CANCEL, RFC 6047) through normal submission, with your

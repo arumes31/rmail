@@ -316,6 +316,86 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return t(window.rmailPasskeys.passkeyError(error, "the mail server"));
   }
 
+  // Settings section: set up this mailbox on a phone. A one-time profile link
+  // as a QR code (iPhone, iPad) and the manual settings (Android).
+  function qrImage(svg, label) {
+    const image = node("img", "web-qr");
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    image.alt = label;
+    image.width = 200;
+    image.height = 200;
+    return image;
+  }
+
+  function deviceSetupSection() {
+    const section = node("section", "web-settings__section");
+    section.appendChild(node("h3", "", t("Set up a phone or tablet")));
+    section.appendChild(
+      node("p", "web-setting__hint", t("The profile is not signed, so iOS shows it as \"Unverified\". It contains no password: the device asks for it."))
+    );
+    const kind = node("select", "mt-select");
+    for (const [value, label] of [["imap", "Mail, calendar and contacts (IMAP, CalDAV, CardDAV)"], ["exchange", "Exchange ActiveSync"]]) {
+      const option = node("option", "", t(label));
+      option.value = value;
+      kind.appendChild(option);
+    }
+    kind.setAttribute("aria-label", t("Account type"));
+    const result = node("div", "");
+    const request = () => api("/device-setup", { method: "POST", body: { exchange: kind.value === "exchange" } });
+    // Only the latest request for the current account type is shown.
+    let generation = 0;
+    kind.addEventListener("change", () => {
+      generation += 1;
+      result.textContent = "";
+    });
+    const show = node("button", "mt-btn", t("Show QR code"));
+    show.type = "button";
+    show.addEventListener("click", async () => {
+      const seq = ++generation;
+      try {
+        const data = await request();
+        if (seq !== generation) return;
+        result.textContent = "";
+        result.append(
+          node("h4", "", t("iPhone and iPad")),
+          qrImage(data.qr, t("QR code for the iPhone and iPad profile")),
+          node("p", "web-setting__hint", t("Scan with the camera within {minutes} minutes. The link works once.", { minutes: Math.round(data.expires_in / 60) })),
+          node("h4", "", t("Android and other apps"))
+        );
+        const m = data.manual;
+        const lines = [`${t("Email address")}: ${m.email}`, `${t("Username")}: ${m.username}`];
+        if (m.imap) lines.push(`IMAP: ${m.imap.host}:${m.imap.port} (${m.imap.security})`);
+        if (m.smtp) lines.push(`SMTP: ${m.smtp.host}:${m.smtp.port} (${m.smtp.security})`);
+        if (m.dav) lines.push(`CalDAV/CardDAV: ${m.dav}`);
+        if (m.activesync) lines.push(`${t("ActiveSync server")}: ${m.activesync}`);
+        for (const line of lines) result.appendChild(node("p", "web-setting__hint", line));
+        result.appendChild(qrImage(data.manual_qr, t("QR code with the manual settings")));
+      } catch (error) {
+        toast(error.message, "error");
+      }
+    });
+    const download = node("button", "mt-btn", t("Download profile"));
+    download.type = "button";
+    download.addEventListener("click", async () => {
+      try {
+        // A fresh link, so the QR code shown stays usable.
+        const data = await request();
+        const link = node("a", "");
+        link.href = data.path;
+        link.download = "rmail.mobileconfig";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } catch (error) {
+        toast(error.message, "error");
+      }
+    });
+    const row = node("div", "web-setting__row");
+    row.append(kind, show, download);
+    section.append(row, result);
+    return section;
+  }
+
   // Settings section: list, add, rename and remove the mailbox's passkeys.
   async function passkeySection() {
     const section = node("section", "web-settings__section");
@@ -3675,6 +3755,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     personal.appendChild(changePassword);
     body.appendChild(personal);
     body.appendChild(await passkeySection());
+    body.appendChild(deviceSetupSection());
 
     if (!data) {
       body.appendChild(node("p", "web-setting__hint", t("Automatic replies and filters are not available: {error}", { error: filterError })));

@@ -679,6 +679,23 @@
     "Learned messages": "Gelernte Nachrichten",
     "Users": "Benutzer",
     "rspamd reports no Bayes statistics.": "rspamd meldet keine Bayes-Statistik.",
+    // Device setup (mailbox detail)
+    "Device setup": "Geräteeinrichtung",
+    "Forward-only addresses have no mailbox to set up on a device.": "Reine Weiterleitungsadressen haben kein Postfach, das auf einem Gerät eingerichtet werden kann.",
+    "The profile is not signed, so iOS shows it as \"Unverified\". It contains no password: the device asks for it.": "Das Profil ist nicht signiert, daher zeigt iOS es als „Nicht überprüft“ an. Es enthält kein Kennwort: Das Gerät fragt danach.",
+    "Mail, calendar and contacts (IMAP, CalDAV, CardDAV)": "E-Mail, Kalender und Kontakte (IMAP, CalDAV, CardDAV)",
+    "Exchange ActiveSync": "Exchange ActiveSync",
+    "Account type": "Kontotyp",
+    "Show QR code": "QR-Code anzeigen",
+    "Download profile": "Profil herunterladen",
+    "iPhone and iPad": "iPhone und iPad",
+    "QR code for the iPhone and iPad profile": "QR-Code für das iPhone- und iPad-Profil",
+    "Scan with the camera within {minutes} minutes. The link works once.": "Innerhalb von {minutes} Minuten mit der Kamera scannen. Der Link funktioniert nur einmal.",
+    "Android and other apps": "Android und andere Apps",
+    "Manual settings": "Manuelle Einstellungen",
+    "Username": "Benutzername",
+    "ActiveSync server": "ActiveSync-Server",
+    "QR code with the manual settings": "QR-Code mit den manuellen Einstellungen",
 
     // Alerting, traffic charts and rates
     received: "empfangen",

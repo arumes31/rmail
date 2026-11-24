@@ -31,6 +31,7 @@ pub mod connection_registry;
 pub mod data_layout;
 pub mod dav;
 pub mod dav_server;
+pub mod device_setup;
 pub mod diagnostics_web;
 pub mod dkim;
 pub mod dkim_admin;
