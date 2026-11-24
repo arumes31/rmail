@@ -592,7 +592,7 @@ pub(crate) async fn basic_sign_in(
     throttle
         .reserve_login(&keys, crate::failure_throttle::now_ms())
         .ok()?;
-    let grant = match auth.authenticate_grant(&login, password).await {
+    let grant = match auth.authenticate_mail_client(&login, password).await {
         Ok(Some(grant)) => grant,
         Ok(None)
         | Err(

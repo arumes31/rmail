@@ -155,8 +155,22 @@ because they need DNS and signature downloads.
 - **`ADMIN_REQUIRE_MFA`** (default `true`): an admin who signs in with a
   password and has no TOTP gets a session that can only turn on TOTP or add a
   passkey; after that they sign in again (with the code, or the passkey). Admins
-  with TOTP and passkey sign-ins are unchanged. `false` restores password-only
-  admin sessions.
+  with TOTP and passkey sign-ins are unchanged. Unset, the admin center
+  (permissions > security) can switch it off and on; `true` keeps it on
+  whatever the setting says; `false` makes it off unless the setting turns it
+  on. Only an admin whose own account has TOTP or a passkey can turn it on.
+- **Admin IP allowlist** (permissions > security): addresses or CIDR networks
+  that may use the admin API and sign-in at all (empty: every address). A
+  list without your own address is refused. If you get locked out anyway (your
+  address changed), start rmail with **`ADMIN_IP_ALLOWLIST=off`**, fix the
+  list, and remove the variable again. The same page sets the failed sign-in
+  lockout (attempts, window, block time) and lists security alerts; every
+  admin change is in the audit log (permissions > audit log).
+- **App passwords** (mailbox > App passwords): up to five extra passwords per
+  mailbox for IMAP, POP3, ManageSieve, SMTP submission, CalDAV/CardDAV and
+  ActiveSync, shown once and revocable one by one. They never sign in to the
+  webmail or the admin center. API tokens can be read-only (GET requests only)
+  and show when they were last used.
 - **rspamd is required for inbound authentication.** rmail itself does not
   check SPF, DKIM or DMARC on inbound mail; without `RSPAMD_HOST` (startup
   warning) spoofed sender domains, including your own, are accepted and DMARC

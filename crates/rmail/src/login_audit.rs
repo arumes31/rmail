@@ -97,6 +97,9 @@ pub struct LoginAuditor {
     failures: Mutex<std::collections::HashMap<IpAddr, (u32, u64)>>,
     /// Address -> blocked until (Unix seconds).
     blocked: Mutex<std::collections::HashMap<IpAddr, u64>>,
+    /// (failures, window seconds, block seconds); defaults `BLOCK_*`, set by
+    /// the admin lockout settings.
+    limits: Mutex<(u32, u64, u64)>,
 }
 
 impl Default for LoginAuditor {
@@ -115,6 +118,7 @@ impl LoginAuditor {
             capacity,
             failures: Mutex::default(),
             blocked: Mutex::default(),
+            limits: Mutex::new((BLOCK_AFTER, BLOCK_WINDOW_SECS, BLOCK_SECS)),
         }
     }
 
@@ -131,29 +135,49 @@ impl LoginAuditor {
             }
             LoginOutcome::Unavailable => {}
             LoginOutcome::Failure => {
+                let (block_after, window, block_secs) = self.limits();
                 if failures.len() >= MAX_TRACKED {
-                    failures.retain(|_, (_, start)| now.saturating_sub(*start) < BLOCK_WINDOW_SECS);
+                    failures.retain(|_, (_, start)| now.saturating_sub(*start) < window);
                     if failures.len() >= MAX_TRACKED {
                         failures.clear();
                     }
                 }
                 let entry = failures.entry(peer).or_insert((0, now));
-                if now.saturating_sub(entry.1) >= BLOCK_WINDOW_SECS {
+                if now.saturating_sub(entry.1) >= window {
                     *entry = (0, now);
                 }
                 entry.0 += 1;
-                if entry.0 >= BLOCK_AFTER {
+                if entry.0 >= block_after {
                     failures.remove(&peer);
                     if let Ok(mut blocked) = self.blocked.lock() {
                         if blocked.len() >= MAX_TRACKED {
                             blocked.retain(|_, until| *until > now);
                         }
                         if blocked.len() < MAX_TRACKED {
-                            blocked.insert(peer, now + BLOCK_SECS);
+                            blocked.insert(peer, now + block_secs);
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// The blocking limits in force: (failures, window seconds, block seconds).
+    pub fn limits(&self) -> (u32, u64, u64) {
+        self.limits.lock().map(|limits| *limits).unwrap_or((
+            BLOCK_AFTER,
+            BLOCK_WINDOW_SECS,
+            BLOCK_SECS,
+        ))
+    }
+
+    /// Change the blocking limits (admin lockout settings); zeros are ignored.
+    pub fn set_limits(&self, failures: u32, window_secs: u64, block_secs: u64) {
+        if failures == 0 || window_secs == 0 || block_secs == 0 {
+            return;
+        }
+        if let Ok(mut limits) = self.limits.lock() {
+            *limits = (failures, window_secs, block_secs);
         }
     }
 
@@ -505,6 +529,7 @@ pub fn admin_router(
     })
     .delete(
         move |headers: axum::http::HeaderMap,
+              client: Option<axum::Extension<crate::http_guard::ClientAddr>>,
               axum::extract::Query(query): axum::extract::Query<
             std::collections::HashMap<String, String>,
         >| async move {
@@ -519,6 +544,14 @@ pub fn admin_router(
                     .into_response();
             };
             if blocked_auditor.unblock(ip) {
+                crate::admin_audit::record_global(
+                    &headers,
+                    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip),
+                    "logins.unblock",
+                    &ip.to_string(),
+                    serde_json::json!({}),
+                )
+                .await;
                 axum::http::StatusCode::NO_CONTENT.into_response()
             } else {
                 (
@@ -666,5 +699,82 @@ mod admin_tests {
         assert_eq!(record["user"], "alice@example.test");
         assert_eq!(record["peer"], "192.0.2.1");
         assert_eq!(record["at"], "1700000000");
+    }
+
+    const TOKEN: &str = "rmail-admin-token-0123456789";
+
+    #[tokio::test]
+    async fn sign_in_log_and_unblock_need_an_admin() {
+        use tower::ServiceExt;
+        let auditor = std::sync::Arc::new(LoginAuditor::default());
+        let peer: IpAddr = "192.0.2.77".parse().unwrap();
+        let (attempts, _, _) = auditor.limits();
+        for i in 0..attempts {
+            auditor.record(
+                LoginService::Imap,
+                LoginOutcome::Failure,
+                "x",
+                peer,
+                true,
+                1_000 + u64::from(i),
+            );
+        }
+        let app = admin_router(
+            auditor.clone(),
+            std::sync::Arc::new(crate::admin_auth::StaticToken::new(TOKEN).unwrap()),
+        );
+        let call = |method: &str, uri: &str, token: bool| {
+            let mut builder = axum::http::Request::builder().method(method).uri(uri);
+            if token {
+                builder =
+                    builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+            }
+            app.clone()
+                .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+        };
+        for (method, uri) in [
+            ("GET", "/api/v1/admin/logins"),
+            ("GET", "/api/v1/admin/logins/blocked"),
+            ("DELETE", "/api/v1/admin/logins/blocked?ip=192.0.2.77"),
+        ] {
+            let response = call(method, uri, false).await.unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "{method} {uri}"
+            );
+        }
+        assert!(auditor.is_blocked_at(peer, 1_100));
+        let lifted = call("DELETE", "/api/v1/admin/logins/blocked?ip=192.0.2.77", true)
+            .await
+            .unwrap();
+        assert_eq!(lifted.status(), axum::http::StatusCode::NO_CONTENT);
+        assert!(!auditor.is_blocked_at(peer, 1_100));
+        let again = call("DELETE", "/api/v1/admin/logins/blocked?ip=192.0.2.77", true)
+            .await
+            .unwrap();
+        assert_eq!(again.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn lockout_limits_apply_to_new_failures() {
+        let auditor = LoginAuditor::default();
+        auditor.set_limits(2, 60, 120);
+        assert_eq!(auditor.limits(), (2, 60, 120));
+        auditor.set_limits(0, 60, 120);
+        assert_eq!(auditor.limits(), (2, 60, 120), "zeros are ignored");
+        let peer: IpAddr = "192.0.2.78".parse().unwrap();
+        for at in [10, 11] {
+            auditor.record(
+                LoginService::Pop3,
+                LoginOutcome::Failure,
+                "y",
+                peer,
+                true,
+                at,
+            );
+        }
+        assert!(auditor.is_blocked_at(peer, 12));
+        assert!(!auditor.is_blocked_at(peer, 11 + 120));
     }
 }

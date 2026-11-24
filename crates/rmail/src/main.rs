@@ -777,13 +777,25 @@ async fn serve() -> Result<(), String> {
         // Session login for dedicated admin accounts (`rmail admin add`) is
         // always available; ADMIN_API_TOKEN stays an optional machine credential.
         {
+            // Unset: required unless the admin security settings turn it off;
+            // true: always required; false: off unless the settings turn it on.
+            let mfa_env = match std::env::var("ADMIN_REQUIRE_MFA").as_deref() {
+                Err(_) | Ok("") => None,
+                Ok("true") => Some(true),
+                Ok("false") => Some(false),
+                Ok(_) => return Err("ADMIN_REQUIRE_MFA must be true or false".into()),
+            };
+            // Escape hatch for a locked-out admin: ignore the stored IP allowlist.
+            let allowlist_off = match std::env::var("ADMIN_IP_ALLOWLIST").as_deref() {
+                Err(_) | Ok("") | Ok("on") => false,
+                Ok("off") => true,
+                Ok(_) => return Err("ADMIN_IP_ALLOWLIST must be on or off".into()),
+            };
+            let admin_allowlist = rmail::admin_security::AdminAllowlist::new(allowlist_off);
             let store = std::sync::Arc::new(
                 rmail::admin_session::SessionStore::new(rmail::admin_session::SessionLimits {
-                    require_mfa: match std::env::var("ADMIN_REQUIRE_MFA").as_deref() {
-                        Err(_) | Ok("true") => true,
-                        Ok("false") => false,
-                        Ok(_) => return Err("ADMIN_REQUIRE_MFA must be true or false".into()),
-                    },
+                    require_mfa: mfa_env != Some(false),
+                    mfa_forced: mfa_env == Some(true),
                     ..rmail::admin_session::SessionLimits::default()
                 })
                 .map_err(|_| "invalid admin session configuration")?,
@@ -813,6 +825,8 @@ async fn serve() -> Result<(), String> {
             authorizers.push(api_tokens.clone());
             let admin_sessions = store.clone();
             let scope_sessions = store.clone();
+            let security_sessions = store.clone();
+            let security_lookup = admin_lookup.clone();
             // Audit entries name the signed-in admin; also used by modules without a pool.
             rmail::admin_audit::init(pool.clone(), store.clone());
             let mut session_router = std::sync::Arc::new(
@@ -1151,11 +1165,28 @@ async fn serve() -> Result<(), String> {
                 ))
                 .router(),
             );
+            let security = std::sync::Arc::new(rmail::admin_security::SecurityState::new(
+                pool.clone(),
+                gate_authorizer.clone(),
+                security_sessions,
+                security_lookup,
+                admin_allowlist.clone(),
+                login_audit.clone(),
+                auth_throttle.clone(),
+            ));
+            tokio::spawn({
+                let security = security.clone();
+                async move { security.load().await }
+            });
+            let admin_router = admin_router.merge(security.router());
             let admin_router = rmail::admin_api::with_auth_scoped(
                 admin_router,
                 gate_authorizer,
                 Some(scope_sessions),
             );
+            // The allowlist runs inside the guard (client address resolved)
+            // and before authentication (sign-in included).
+            let admin_router = rmail::admin_security::with_allowlist(admin_router, admin_allowlist);
             router = router.merge(rmail::admin_api::with_guard(admin_router, guard));
         }
         services.spawn(rmail::tls_server::serve_tls_source_published(

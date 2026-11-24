@@ -93,6 +93,8 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
         ["mailboxes", address, "signout"] => one(address) && post,
         ["mailboxes", address, "shares"] => one(address) && (get || post),
         ["mailboxes", address, "shares", member] => one(address) && one(member) && delete,
+        ["mailboxes", address, "app-passwords"] => one(address) && (get || post),
+        ["mailboxes", address, "app-passwords", id] => one(address) && one(id) && delete,
         ["quota"] => get,
         ["quota", "user"] => post,
         ["quota", "user", address] => one(address) && delete,
@@ -145,6 +147,18 @@ mod tests {
             (Method::POST, "/api/v1/admin/quarantine/bulk"),
             (Method::GET, "/api/v1/admin/trace"),
             (Method::GET, "/api/v1/admin/dns-health"),
+            (
+                Method::GET,
+                "/api/v1/admin/mailboxes/a@example.test/app-passwords",
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/mailboxes/a@example.test/app-passwords",
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/admin/mailboxes/a@example.test/app-passwords/1",
+            ),
         ] {
             assert!(route_allowed(&method, path), "{method} {path}");
         }
@@ -172,6 +186,15 @@ mod tests {
             (Method::GET, "/api/v1/admin/quota/notify"),
             (Method::PUT, "/api/v1/admin/quota/notify"),
             (Method::GET, "/api/v1/admin/logins"),
+            (Method::DELETE, "/api/v1/admin/logins/blocked"),
+            (Method::GET, "/api/v1/admin/audit"),
+            (Method::GET, "/api/v1/admin/security"),
+            (Method::PUT, "/api/v1/admin/security"),
+            (Method::GET, "/api/v1/admin/security/alerts"),
+            (
+                Method::PUT,
+                "/api/v1/admin/mailboxes/a@example.test/app-passwords/1",
+            ),
             (Method::GET, "/api/v1/admin/mobile/devices"),
             (Method::POST, "/api/v1/admin/quota/domain"),
             (Method::POST, "/api/v1/admin/quota/warn"),

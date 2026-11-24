@@ -1,7 +1,7 @@
 //! Pre-DATA sending limits for an authenticated submission grant.
 //! An Allowed observation neither reserves counters nor authorizes DATA/queue.
 use super::submission_limits::{Gate, guard_blocks, numeric_gate};
-use super::{CredentialSource, SmtpAuthGrant, SmtpAuthenticator, SubmissionLimitError};
+use super::{SmtpAuthGrant, SmtpAuthenticator, SubmissionLimitError};
 use crate::authority_guard;
 use crate::submission_relay_limits::{
     RelayGate, RelayIdentifier, RelayRule, evaluate_relay, used_from_counter,
@@ -441,10 +441,7 @@ async fn require_current(
     tx: &mut Transaction<'_, Postgres>,
     grant: &SmtpAuthGrant,
 ) -> Result<(), SubmissionLimitError> {
-    let (kind, id) = match grant.origin.source {
-        CredentialSource::Main => ("main", None),
-        CredentialSource::Session(id) => ("session", Some(id)),
-    };
+    let (kind, id) = grant.origin.source.kind_id();
     let current: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM rmail.identity_smtp_credentials_for($1) c
          WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3
