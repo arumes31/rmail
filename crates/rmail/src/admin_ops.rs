@@ -19,7 +19,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -50,6 +50,9 @@ const STARTING_SMTP_TEXT: &str = "Service starting, try again shortly";
 /// Overview file system jobs running at once. A timed-out job keeps running
 /// (blocking work cannot be aborted), so its permit is held until it ends.
 const BLOCKING_JOBS: usize = 4;
+/// A maintenance save whose database write hangs gives up (503) instead of
+/// holding up the next save.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maintenance mode, shared by the admin API and the SMTP listeners.
 /// `Some(message)` is on (the message may be empty).
@@ -61,6 +64,8 @@ pub struct Maintenance {
     /// Orders "write the database, then publish" across admin saves and
     /// loads, so memory never ends up older than the database.
     writes: tokio::sync::Mutex<()>,
+    /// Saves so far: a load that read before a save does not publish.
+    saves: AtomicU64,
 }
 
 impl Maintenance {
@@ -130,11 +135,18 @@ impl MaintenanceSettings {
 
 /// Apply the stored maintenance mode (startup and settings reload).
 pub async fn load(pool: &PgPool, maintenance: &Maintenance) {
+    // The read (bounded retries) runs without the lock; saves stay possible.
+    let seen = maintenance.saves.load(Ordering::SeqCst);
+    let stored = crate::admin_settings::startup_setting_result(pool, KEY).await;
+    publish_load(maintenance, seen, stored).await;
+}
+
+/// Publish a loaded state unless a save happened since the read began.
+async fn publish_load(maintenance: &Maintenance, seen: u64, stored: Result<Option<Value>, ()>) {
     let _writes = maintenance.writes.lock().await;
-    apply(
-        maintenance,
-        crate::admin_settings::startup_setting_result(pool, KEY).await,
-    );
+    if maintenance.saves.load(Ordering::SeqCst) == seen {
+        apply(maintenance, stored);
+    }
 }
 
 /// A database that stays unreadable keeps a known state; at startup it falls
@@ -338,7 +350,8 @@ async fn overview(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Res
         .unwrap_or_else(|| json!({ "error": "unavailable" }));
     let sign_ins = match &state.parts.logins {
         Some(logins) => {
-            let (success, failure) = logins.outcomes_last_day(now);
+            // Read after the tiles above have finished, not before.
+            let (success, failure) = logins.outcomes_last_day(crate::util::unix_now());
             json!({ "success": success, "failure": failure })
         }
         None => json!({ "error": "unavailable" }),
@@ -384,22 +397,30 @@ async fn save_maintenance(
         );
     }
     let stored = json!({ "enabled": request.enabled, "message": request.message.trim() });
-    let _writes = state.parts.maintenance.writes.lock().await;
-    if let Some(pool) = &state.pool {
-        let saved = sqlx::query(
-            "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+    {
+        // Write and publish under the lock; the audit below runs after it.
+        let maintenance = &state.parts.maintenance;
+        let _writes = maintenance.writes.lock().await;
+        if let Some(pool) = &state.pool {
+            let saved = tokio::time::timeout(
+                SAVE_TIMEOUT,
+                sqlx::query(
+                    "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
                 revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
-        )
-        .bind(KEY)
-        .bind(&stored)
-        .execute(pool)
-        .await;
-        if saved.is_err() {
-            return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
+                )
+                .bind(KEY)
+                .bind(&stored)
+                .execute(pool),
+            )
+            .await;
+            if !matches!(saved, Ok(Ok(_))) {
+                return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
+            }
         }
+        maintenance.saves.fetch_add(1, Ordering::SeqCst);
+        maintenance.set(request.state());
     }
-    state.parts.maintenance.set(request.state());
     crate::admin_audit::record_global(&headers, client_ip(client), "maintenance", "", stored).await;
     Json(state.parts.maintenance.json()).into_response()
 }
@@ -523,6 +544,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(blocking(&slots, || Some(json!(3))).await, Some(json!(3)));
+    }
+
+    #[tokio::test]
+    async fn a_load_read_before_a_save_does_not_overwrite_it() {
+        let maintenance = Maintenance::loading();
+        let seen = maintenance.saves.load(Ordering::SeqCst);
+        // A save lands while the load is still reading the old value.
+        maintenance.saves.fetch_add(1, Ordering::SeqCst);
+        maintenance.set(Some("saved".into()));
+        publish_load(&maintenance, seen, Ok(None)).await;
+        assert_eq!(maintenance.get().as_deref(), Some("saved"));
+        // Without a save in between, the load publishes.
+        let seen = maintenance.saves.load(Ordering::SeqCst);
+        publish_load(&maintenance, seen, Ok(None)).await;
+        assert_eq!(maintenance.get(), None);
     }
 
     #[tokio::test]

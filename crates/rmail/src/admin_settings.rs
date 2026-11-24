@@ -388,15 +388,26 @@ pub async fn startup_setting(pool: &PgPool, key: &str) -> Option<Value> {
 /// caller can tell "not stored" from "unknown".
 pub(crate) async fn startup_setting_result(pool: &PgPool, key: &str) -> Result<Option<Value>, ()> {
     const ATTEMPTS: u32 = 10;
+    // A query that hangs (a lock, a stalled connection) counts as a failed
+    // attempt, so the retries and the caller's fallback still run.
+    const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     for attempt in 1..=ATTEMPTS {
-        match sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
-            .bind(key)
-            .fetch_optional(pool)
-            .await
+        match tokio::time::timeout(
+            ATTEMPT_TIMEOUT,
+            sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
+                .bind(key)
+                .fetch_optional(pool),
+        )
+        .await
         {
-            Ok(value) => return Ok(value),
-            Err(error) => {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => {
                 eprintln!("rmail: setting {key} could not be read ({attempt}/{ATTEMPTS}): {error}");
+            }
+            Err(_) => {
+                eprintln!(
+                    "rmail: setting {key} could not be read ({attempt}/{ATTEMPTS}): timed out"
+                );
             }
         }
         if attempt < ATTEMPTS {

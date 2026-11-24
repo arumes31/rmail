@@ -4928,11 +4928,14 @@ ${state.signature}${draft.text}` : draft.text;
 
   // Maintenance banner (set in the admin center; SMTP clients get 421 meanwhile),
   // re-checked every minute and when the tab becomes visible again.
+  // Only the newest check applies; an older answer that arrives late is dropped.
+  let maintenanceCheck = 0;
   function checkMaintenance() {
+    const check = ++maintenanceCheck;
     fetch("/api/v1/maintenance", { cache: "no-store" })
       .then((response) => (response.ok ? response.json() : null))
       .then((maintenance) => {
-        if (!maintenance) return;
+        if (!maintenance || check !== maintenanceCheck) return;
         let banner = el("web-maintenance");
         if (!maintenance.enabled) {
           banner?.remove();
