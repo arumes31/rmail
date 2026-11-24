@@ -2362,6 +2362,7 @@ pub fn describe(ics: &str) -> serde_json::Value {
         "start": shown(ics, "DTSTART"),
         "end": shown(ics, "DTEND"),
         "organizer": organizer(&unfold(ics)).unwrap_or_default(),
+        "uid": shown(ics, "UID"),
     })
 }
 
