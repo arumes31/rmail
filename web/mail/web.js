@@ -35,6 +35,10 @@
   const state = {
     token: null,
     address: "",
+    // A shared mailbox on screen (read-only), or null for the own one.
+    shared: null,
+    // Bumped on every mailbox switch; answers to older mail calls are dropped.
+    mailboxGen: 0,
     folders: [],
     folder: "INBOX",
     messages: [],
@@ -116,10 +120,21 @@
     window.setTimeout(() => item.remove(), undo ? 8000 : 4200);
   }
 
+  // Own-account routes that never carry a shared mailbox's folder or uid.
+  const OWN_ROUTES = ["/mail/prefs", "/mail/identities", "/mail/settings", "/mail/shared"];
+
   async function api(path, options) {
     const opts = options || {};
     const headers = {};
     if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    // In a shared mailbox every mail call names it, so the server reads it or
+    // refuses (writes, sending) instead of acting on the own mailbox.
+    const scoped = path.startsWith("/mail/") && !OWN_ROUTES.includes(path.split("?")[0]);
+    if (state.shared && scoped) headers["X-Rmail-Mailbox"] = state.shared;
+    // An answer about the mailbox shown before a switch never completes, so
+    // no caller renders or acts on another mailbox's folders or uids.
+    const generation = state.mailboxGen;
+    const stale = () => scoped && generation !== state.mailboxGen;
     if (opts.body) headers["Content-Type"] = "application/json";
     const response = await fetch(`/api/v1/user${path}`, {
       method: opts.method || "GET",
@@ -130,12 +145,16 @@
       signOut(false);
       throw new Error("Your session has ended. Sign in again.");
     }
+    if (stale()) return new Promise(() => {});
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
+      if (stale()) return new Promise(() => {});
       throw new Error(data.error || `Request failed (${response.status})`);
     }
     if (opts.raw) return response;
-    return response.status === 204 ? null : response.json();
+    const data = response.status === 204 ? null : await response.json();
+    if (stale()) return new Promise(() => {});
+    return data;
   }
 
   // ---- sign-in -------------------------------------------------------------
@@ -420,11 +439,71 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     el("web-list-empty").hidden = true;
     loadFolders().then(() => openFolder(state.folder));
     streamMail();
+    loadSharedMailboxes();
+  }
+
+  // Mailboxes an admin shared with this user: a switcher beside the brand.
+  async function loadSharedMailboxes() {
+    const data = await api("/mail/shared").catch(() => null);
+    document.getElementById("web-mailbox")?.remove();
+    if (!data || !data.mailboxes.length) return;
+    const select = node("select", "mt-select web-mailbox");
+    select.id = "web-mailbox";
+    select.setAttribute("aria-label", t("Mailbox"));
+    for (const address of [state.address, ...data.mailboxes]) {
+      const option = node("option", "", address === state.address ? t("My mailbox") : address);
+      option.value = address === state.address ? "" : address;
+      select.appendChild(option);
+    }
+    select.addEventListener("change", () => {
+      // An open message would keep folder/uid references of the other mailbox.
+      if (el("web-compose")) {
+        select.value = state.shared || "";
+        return toast(t("Close the message you are writing first."), "error");
+      }
+      switchMailbox(select.value || null);
+    });
+    el("web-delegated").after(select);
+  }
+
+  function switchMailbox(address) {
+    state.mailboxGen += 1;
+    state.shared = address;
+    const badge = el("web-delegated");
+    badge.hidden = !address;
+    badge.title = address ? t("Shared mailbox {address}, read-only", { address }) : "";
+    state.folder = "INBOX";
+    state.search = null;
+    state.selected = null;
+    state.selectedUids = [];
+    state.checked.clear();
+    state.anchor = null;
+    state.rowGroups = [];
+    state.messages = [];
+    state.folders = [];
+    // Nothing of the previous mailbox stays on screen or clickable.
+    el("web-messages").textContent = "";
+    el("web-messages").classList.remove("is-search-all");
+    el("web-nav").textContent = "";
+    el("web-search").value = "";
+    el("web-search-clear").hidden = true;
+    otherLoad++; // drops "Other results" still loading
+    el("web-other").hidden = true;
+    el("web-other").textContent = "";
+    knownSenders = null;
+    lastUnread = null;
+    clearReading();
+    loadFolders()
+      .then(() => openFolder("INBOX"))
+      .catch((error) => toast(error.message, "error"));
   }
 
   async function signOut(revoke) {
     if (revoke && state.token) await api("/session", { method: "DELETE" }).catch(() => {});
     state.token = null;
+    state.shared = null;
+    el("web-delegated").hidden = true;
+    document.getElementById("web-mailbox")?.remove();
     if (streamAbort) streamAbort.abort();
     recentRecipients = null;
     knownSenders = null;
@@ -1368,7 +1447,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       reading.appendChild(notice);
     }
     // First mail from someone unknown: not a contact, not trusted, never written to.
-    if (address && !data.trusted && address !== state.address.toLowerCase() && !/^(sent|drafts)$/i.test(data.folder || "")) {
+    if (!state.shared && address && !data.trusted && address !== state.address.toLowerCase() && !/^(sent|drafts)$/i.test(data.folder || "")) {
       knownSender(address).then((known) => {
         if (known !== false) return;
         const notice = node("div", "web-security");
@@ -1594,6 +1673,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   const TASK_MAIL = /^rmail-message: (\d+) (.+)$/m;
 
   function createTaskFrom(message) {
+    if (state.shared) return;
     const form = node("div");
     const title = node("input", "mt-input");
     title.maxLength = 250;
@@ -1635,6 +1715,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // others, then the message (optionally every one from the sender in this
   // folder) to Junk. Unblocking is removing that rule in Settings.
   async function blockSender(address, uid) {
+    if (state.shared) return;
     // Fixed now: the user may switch folders while this waits.
     const folder = state.folder;
     let settings;
@@ -2016,11 +2097,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         state.folder.toLowerCase() === "junk" ? moveTo("INBOX", t("Moved to Inbox.")) : moveTo("Junk", t("Moved to Junk."))],
     );
     const sender = bulk ? null : (/<([^<>@\s]+@[^<>\s]+)>/.exec(message.from || "") || [])[1] || (/\S+@\S+/.exec(message.from || "") || [])[0];
-    if (sender) {
+    // A shared mailbox is read-only: no rules, blocks or tasks built from it.
+    if (sender && !state.shared) {
       entries.push([t("Create rule…"), () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
       if (sender.toLowerCase() !== state.address.toLowerCase()) entries.push([t("Block sender"), () => blockSender(sender, message.uid)]);
     }
-    if (!bulk) entries.push([t("Create task…"), () => createTaskFrom(message)]);
+    if (!bulk && !state.shared) entries.push([t("Create task…"), () => createTaskFrom(message)]);
     // The message open in the reading pane (a right-clicked row is opened first).
     const open = !bulk && current && current.uid === message.uid ? current : null;
     if (open) {
@@ -2189,7 +2271,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       renderList();
       const stopped = data.truncated ? t(" (search stopped early: too much mail)") : "";
       el("web-folder-count").textContent = t(all ? "{count} found in all folders" : "{count} found", { count: data.total }) + stopped;
-      otherResults(state.search.terms);
+      if (!state.shared) otherResults(state.search.terms);
     } catch (error) {
       toast(error.message, "error");
     }
@@ -2716,6 +2798,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // `preset` fills in fields of a new message ({to, subject, text}). Mode
   // "draft" edits the draft open in the reading pane.
   function openCompose(mode, preset) {
+    // Shared mailboxes are read-only: no sending as them, no replies from them.
+    if (state.shared) return toast(t("Switch to your own mailbox to write mail."), "error");
     closeCompose();
     const original = mode === "new" ? null : current;
     const draft = { to: "", cc: "", subject: "", text: "", inReplyTo: "", references: "", forward: null, ...preset };
@@ -6539,7 +6623,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   // `reload`: the open folder's message count changed (a push event).
   async function pollNewMail(reload) {
-    if (!state.token) return;
+    // The stream and the unread title are about the own mailbox only.
+    if (!state.token || state.shared) return;
     try {
       const data = await api("/mail/folders");
       const inbox = data.folders.find((f) => f.name === "INBOX");
@@ -6610,6 +6695,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   // Folder counts from the stream (all of them first): refresh what changed.
   function mailChanged(folders) {
+    if (state.shared) return;
     const known = new Map(state.folders.map((f) => [f.name, f]));
     const changed = folders.some((f) => !known.has(f.name) || known.get(f.name).total !== f.total || known.get(f.name).unread !== f.unread);
     // Against the list on screen, not the folder pane (another refresh may

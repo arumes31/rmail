@@ -170,7 +170,13 @@ fn limit_notice_message(
     )
 }
 
-fn notice_message(hostname: &str, recipient: &str, subject: &str, body: &str, now: u64) -> Vec<u8> {
+pub(crate) fn notice_message(
+    hostname: &str,
+    recipient: &str,
+    subject: &str,
+    body: &str,
+    now: u64,
+) -> Vec<u8> {
     format!(
         "From: Mail system <postmaster@{hostname}>\r\nTo: <{recipient}>\r\n\
          Subject: {subject}\r\nDate: {}\r\n\
@@ -548,6 +554,7 @@ impl SubmitSink {
         {
             Ok(Some(policy)) if policy.account().disabled() != Some(true) => {
                 let context = policy.account();
+                crate::last_seen::touch(context.address(), "smtp");
                 self.account = Some(Account {
                     address: context.address().to_owned(),
                     any_sender: context.strict_from_disabled() == Some(true),

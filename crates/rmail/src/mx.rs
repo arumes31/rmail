@@ -79,6 +79,8 @@ pub struct UserRow {
     pub discard: bool,
     /// Accepts only mail from this server's own users, not from the internet.
     pub internal_only: bool,
+    /// Its expiry date (`rmail.alias_expiry`) has passed.
+    pub expired: bool,
 }
 
 /// `box+tag@domain` -> `box@domain` (first `+` of the local part).
@@ -97,6 +99,11 @@ pub fn route_from(address: &str, domain: Option<&DomainRow>, user: Option<&UserR
         return Route::Rejected(Failure::permanent("5.1.2", "Domain is disabled"));
     }
     if let Some(user) = user {
+        // An expired alias is gone: refused like an unknown address, never
+        // passed on to the catch-all.
+        if user.expired && user.redirect_only {
+            return Route::Rejected(Failure::permanent("5.1.1", "No such user here"));
+        }
         if user.disabled {
             return Route::Rejected(Failure::permanent("5.2.1", "Mailbox is disabled"));
         }
@@ -215,8 +222,10 @@ impl PgDirectory {
         let lookup = |address: &str| {
             self.block(
                 sqlx::query(
-                    "SELECT address, disabled, redirect_only, redirect_to_legacy, discard, internal_only \
-                     FROM rmail.identity_recipient_users WHERE lower(address) = lower($1) LIMIT 1",
+                    "SELECT u.address, u.disabled, u.redirect_only, u.redirect_to_legacy, u.discard, \
+                     u.internal_only, EXISTS (SELECT 1 FROM rmail.alias_expiry e \
+                     WHERE e.address = lower(u.address) AND e.expires_at <= now()) AS expired \
+                     FROM rmail.identity_recipient_users u WHERE lower(u.address) = lower($1) LIMIT 1",
                 )
                 .bind(address)
                 .fetch_optional(&self.pool),
@@ -236,6 +245,7 @@ impl PgDirectory {
             redirect_to: row.get("redirect_to_legacy"),
             discard: row.get::<Option<bool>, _>("discard").unwrap_or(false),
             internal_only: row.get::<Option<bool>, _>("internal_only").unwrap_or(false),
+            expired: row.get("expired"),
         });
         // A domain alias onto another domain hosted here: refuse unknown
         // local parts at RCPT instead of accepting and bouncing them later.
@@ -277,8 +287,10 @@ impl RecipientDirectory for PgDirectory {
     fn may_send_as(&self, sender: &str, user: &str) -> Result<bool, LookupError> {
         let redirect: Option<Option<String>> = self.block(
             sqlx::query_scalar(
-                "SELECT redirect_to_legacy FROM rmail.identity_sender_aliases \
-                 WHERE lower(address) = lower($1) LIMIT 1",
+                "SELECT s.redirect_to_legacy FROM rmail.identity_sender_aliases s \
+                 WHERE lower(s.address) = lower($1) AND NOT EXISTS (SELECT 1 FROM \
+                 rmail.alias_expiry e WHERE e.address = lower(s.address) AND e.expires_at <= now()) \
+                 LIMIT 1",
             )
             .bind(sender)
             .fetch_optional(&self.pool),
@@ -3885,6 +3897,28 @@ Authentication-Results: other.example; dmarc=pass\r\nSubject: s";
             route_from("x@other.example", None, None),
             Route::Rejected(f) if f.status == "5.7.1"
         ));
+        // An expired alias is refused outright (no catch-all fallback); the
+        // flag means nothing on a mailbox.
+        let expired = UserRow {
+            expired: true,
+            ..user(true, Some("a@x.example"))
+        };
+        let catch_all = DomainRow {
+            catch_all: Some("bin@example.test".into()),
+            ..DomainRow::default()
+        };
+        assert!(matches!(
+            route_from("box@example.test", Some(&catch_all), Some(&expired)),
+            Route::Rejected(f) if f.status == "5.1.1"
+        ));
+        let expired_box = UserRow {
+            expired: true,
+            ..user(false, None)
+        };
+        assert_eq!(
+            route_from("box@example.test", Some(&domain), Some(&expired_box)),
+            Route::Deliver(vec!["box@example.test".into()])
+        );
         let internal = UserRow {
             internal_only: true,
             ..user(false, None)

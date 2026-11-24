@@ -605,6 +605,23 @@ dependency/            Dependency inventory and CVE audit
   center speaks English and German (automatic, or chosen in the settings menu); a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
   "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
   days) without removing the mailbox.
+- **Mailbox administration**: the mailboxes page has checkboxes for bulk
+  enable/disable, quota, add to group and delete (typed confirmation, result
+  per mailbox), a quota column (warning from 80 %, red from 95 %) and the last
+  activity (IMAP/POP3/ManageSieve sign-in, webmail, SMTP submission or
+  ActiveSync; written at most once a minute per mailbox). "Open" shows a
+  detail page with overview, aliases, forwarding, the user's filter script
+  (read-only), ActiveSync devices, sign-ins and shared access. **Sign out
+  everywhere** ends the mailbox's webmail sessions and imported passkey
+  session passwords; IMAP, POP3, SMTP, DAV and ActiveSync apps with a saved
+  password keep working until the password changes. **Shared mailboxes**: an
+  admin lets other mailboxes open one read-only in their webmail (mailbox
+  switcher at the top; no sending as it, no changes to its messages).
+  Aliases and groups can get an **expiry date**: afterwards the address is
+  refused at RCPT like an unknown one and no longer allows sending as it.
+  Optional **quota notice mails** (mailbox usage page) tell a user once when
+  the mailbox crosses 80 % and 95 % of its quota; they need `QUOTA_STORE_DIR`
+  and use the usage of the last recalculation (`QUOTA_STATE_INTERVAL_SECS`).
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
   autodiscover and autoconfig for mail clients.
 - **Meeting invitations (iMIP)**: saving or deleting an event you organise

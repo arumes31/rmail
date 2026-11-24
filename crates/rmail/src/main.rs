@@ -642,6 +642,8 @@ async fn serve() -> Result<(), String> {
             users.clone(),
             layout.root.join("dav"),
         ));
+        // Last activity per mailbox: collected in memory, written once a minute.
+        tokio::spawn(rmail::last_seen::flush_loop(pool.clone(), stop.subscribe()));
         // To Do reminders arrive as mail from todo@<domain>, also with no browser open.
         tokio::spawn(rmail::pim::reminder_loop(
             layout.root.join("dav"),
@@ -961,7 +963,9 @@ async fn serve() -> Result<(), String> {
                         Some(layout.root.join("dav")),
                         std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from),
                         Some(quarantine_store.clone()),
-                    ),
+                    )
+                    // "Sign out everywhere" ends the mailbox's webmail sessions.
+                    .with_sessions(users.clone()),
                 )
                 .router(),
             );
@@ -1329,6 +1333,17 @@ async fn serve() -> Result<(), String> {
                     rmail::alias_forward::QueueForwarder::new(spool, queue.config().queue_policy)
                         .map_err(|_| "invalid SMTP queue policy".to_string())?,
                 );
+            // Quota notice mails at 80 % and 95 % (switched on in the admin center).
+            if let Some(store_dir) = std::env::var_os("QUOTA_STORE_DIR") {
+                tokio::spawn(rmail::quota_cli::quota_notice_loop(
+                    store_dir.into(),
+                    pool.clone(),
+                    forwarder.clone(),
+                    queue.wake(),
+                    config.mail_hostname.clone(),
+                    stop.subscribe(),
+                ));
+            }
             let (smtp_max_connections, smtp_max_connections_per_ip) =
                 rmail::mx::connection_caps(|key| std::env::var(key).ok())?;
             let inflight_data_bytes =
