@@ -1526,7 +1526,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     from.appendChild(badge);
     sender.appendChild(from);
     sender.appendChild(node("div", "web-reading__to", data.cc ? t("To: {to}; Cc: {cc}", { to: data.to, cc: data.cc }) : t("To: {to}", { to: data.to })));
-    sender.appendChild(node("div", "web-reading__date", data.date));
+    // The Date header in the reader's locale; an unparsable one is shown as sent.
+    const sent = new Date(data.date);
+    const dateLine = node("div", "web-reading__date", Number.isNaN(sent.getTime()) ? data.date : sent.toLocaleString(LOCALE, { dateStyle: "medium", timeStyle: "short" }));
+    dateLine.title = data.date || "";
+    sender.appendChild(dateLine);
     senderRow.appendChild(sender);
     header.appendChild(senderRow);
     reading.appendChild(header);
@@ -3550,9 +3554,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
     document.body.appendChild(pane);
     const start = plain ? body : editor;
-    (draft.to || mode === "draft" ? start : to).focus();
-    // Type above the quoted text and signature, not after them.
-    if (plain) {
+    // A new message starts in To; reply, forward and drafts with recipients in the body.
+    const inBody = Boolean(draft.to) || mode === "draft";
+    (inBody ? start : to).focus();
+    // Type above the quoted text and signature, not after them. A selection in
+    // the rich editor would also move focus there, so only when it has focus.
+    if (!inBody) {
+      body.scrollTop = 0;
+      editor.scrollTop = 0;
+    } else if (plain) {
       body.setSelectionRange(0, 0);
       body.scrollTop = 0;
     } else {

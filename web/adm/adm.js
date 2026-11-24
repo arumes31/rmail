@@ -162,7 +162,7 @@
 
   function text(value) {
     if (value === null || value === undefined || value === "") return "-";
-    if (typeof value === "boolean") return value ? "yes" : "no";
+    if (typeof value === "boolean") return t(value ? "yes" : "no");
     return String(value);
   }
 
@@ -371,8 +371,8 @@
 
   function statusClass(value) {
     const word = String(value).toLowerCase();
-    if (/^(delivered|released|healthy|ok|yes|within)$/.test(word)) return "adm-grid__status--ok";
-    if (/^(pending|deferred|warn|warning|active)$/.test(word)) return "adm-grid__status--warn";
+    if (/^(delivered|released|healthy|ok|yes|within|active)$/.test(word)) return "adm-grid__status--ok";
+    if (/^(pending|deferred|warn|warning)$/.test(word)) return "adm-grid__status--warn";
     if (/^(failed|deleted|expired|exceeded|bad|breach)$/.test(word)) return "adm-grid__status--bad";
     // Quota use ("85 %"): warning from 80 %, bad from 95 %.
     const percent = /^(\d+) %$/.exec(word);
@@ -441,9 +441,10 @@
       for (const column of columns) {
         const td = document.createElement("td");
         const value = text(row[column.key]);
-        if (column.status) td.appendChild(node("span", `adm-grid__status ${statusClass(value)}`, value));
+        // Status words are fixed English values: colour by the value, show the translation.
+        if (column.status) td.appendChild(node("span", `adm-grid__status ${statusClass(value)}`, t(value)));
         else td.textContent = value;
-        td.title = value;
+        td.title = column.status ? t(value) : value;
         tr.appendChild(td);
       }
       tbody.appendChild(tr);
@@ -509,7 +510,7 @@
     const titleBox = node("div", "adm-details__title");
     titleBox.appendChild(node("h3", "", title));
     if (subtitle) titleBox.appendChild(node("div", "adm-details__subtitle", subtitle));
-    if (badge) titleBox.appendChild(node("span", "adm-details__badge", badge));
+    if (badge) titleBox.appendChild(node("span", "adm-details__badge", t(badge)));
     head.appendChild(titleBox);
     pane.appendChild(head);
   }
@@ -543,7 +544,7 @@
       const row = node("div", "adm-statusrow");
       row.appendChild(node("span", "", t(label)));
       const box = node("span", "adm-statusrow__value");
-      box.append(node("span", `adm-statusdot${level === "warn" ? " adm-statusdot--warn" : level === "bad" ? " adm-statusdot--bad" : ""}`), node("span", "", text(value)));
+      box.append(node("span", `adm-statusdot${level === "warn" ? " adm-statusdot--warn" : level === "bad" ? " adm-statusdot--bad" : ""}`), node("span", "", t(text(value))));
       row.appendChild(box);
       panel.appendChild(row);
     }
@@ -806,7 +807,7 @@
     stopLive();
     const box = section("live events");
     const bar = node("div", "adm-toolbar");
-    const status = node("span", "adm-hint", "Stopped.");
+    const status = node("span", "adm-hint", t("Stopped."));
     const rows = [];
     const host = node("div");
     const draw = () => {
@@ -822,14 +823,14 @@
               ],
               rows
             )
-          : node("div", "adm-listempty", "No events yet.")
+          : node("div", "adm-listempty", t("No events yet."))
       );
     };
     const start = async () => {
       stopLive();
       const controller = new AbortController();
       liveView.controller = controller;
-      status.textContent = "Listening...";
+      status.textContent = t("Listening...");
       try {
         const response = await fetch(`${API}/trace/live`, {
           headers: { Accept: "text/event-stream", Authorization: `Bearer ${session.token}` },
@@ -871,20 +872,20 @@
             draw();
           }
         }
-        if (liveView.controller === controller) status.textContent = "The stream ended. Start again to continue.";
+        if (liveView.controller === controller) status.textContent = t("The stream ended. Start again to continue.");
       } catch {
-        if (liveView.controller === controller) status.textContent = "The connection was lost.";
+        if (liveView.controller === controller) status.textContent = t("The connection was lost.");
       } finally {
         if (liveView.controller === controller) liveView.controller = null;
       }
     };
     const startButton = button("", "adm-toolbar__action", start);
-    startButton.append(icon("LightningBolt"), node("span", "", "Start"));
+    startButton.append(icon("LightningBolt"), node("span", "", t("Start")));
     const stopButton = button("", "adm-toolbar__action", () => {
       stopLive();
-      status.textContent = "Stopped.";
+      status.textContent = t("Stopped.");
     });
-    stopButton.append(icon("Cancel"), node("span", "", "Stop"));
+    stopButton.append(icon("Cancel"), node("span", "", t("Stop")));
     bar.append(startButton, stopButton, status);
     box.append(bar, host);
     draw();
@@ -1197,7 +1198,7 @@
     pane.textContent = "";
     detailHead(pane, job.sender || "<>", job.id, job.state);
     detailSection(pane, "message", [
-      ["State", job.state],
+      ["State", t(job.state)],
       ["Attempts", job.attempts],
       ["Size", fmtBytes(job.payload_bytes)],
       ["Created", fmtTime(job.created_at)],
@@ -1207,7 +1208,7 @@
     detailSection(
       pane,
       "recipients",
-      (job.recipients || []).map((recipient) => [recipient.address, recipient.status ? `${recipient.outcome}: ${recipient.status}` : recipient.outcome])
+      (job.recipients || []).map((recipient) => [recipient.address, recipient.status ? `${t(recipient.outcome)}: ${recipient.status}` : t(recipient.outcome)])
     );
     detailSection(pane, "delivery attempts", attempts.concat([["Next retry", job.state === "pending" || job.state === "deferred" ? fmtTime(job.next_attempt_at) : "-"]]));
   }
@@ -1239,7 +1240,7 @@
       to: held.recipients.join(", "),
       subject: held.subject || "(no subject)",
       score: held.score == null ? "-" : held.score.toFixed(1),
-      reason: held.reason,
+      reason: t(held.reason),
       held: fmtTime(held.held_at),
       expires: fmtTime(held.expires_at),
       held_message: held,
@@ -1298,7 +1299,7 @@
     }
     if (String(state.selectedId) !== String(row.id)) return;
     pane.textContent = "";
-    detailHead(pane, row.subject, row.from, `score ${row.score}`);
+    detailHead(pane, row.subject, row.from, t("score {score}", { score: row.score }));
     detailSection(pane, "held message", [
       ["From", row.from],
       ["To", row.to],
@@ -1311,7 +1312,7 @@
     const why = held.why || {};
     const recorded = (value) => value || t("not recorded");
     detailSection(pane, "why held", [
-      ["Reason", held.reason],
+      ["Reason", t(held.reason)],
       ["Spam score", recorded(why.spam_score)],
       ["Classifier", recorded(why.antispam && `${why.antispam}${why.antispam_mode ? ` (${why.antispam_mode})` : ""}`)],
       ["Classifier scores", recorded(why.antispam_scores)],
@@ -1341,7 +1342,7 @@
       id: rule.id,
       name: rule.name,
       priority: rule.priority,
-      direction: rule.applies_to,
+      direction: t(rule.applies_to),
       state: rule.enabled ? "enabled" : "disabled",
       hits: (data.hits || {})[rule.id] || 0,
       rule,
@@ -1391,7 +1392,7 @@
           ["Applies to", row.direction],
           ["If all of", describe(row.rule.conditions)],
           ["Then", describe(row.rule.actions)],
-          ["Stop after match", row.rule.stop ? "Yes" : "No"],
+          ["Stop after match", t(row.rule.stop ? "Yes" : "No")],
           ["Hits since start or last change", row.hits],
         ]);
       }
@@ -1444,7 +1445,7 @@
         down.disabled = index === order.length - 1;
         item.append(
           node("span", "adm-order__name", rule.name),
-          node("span", "adm-order__meta", rule.enabled ? rule.applies_to : t("disabled")),
+          node("span", "adm-order__meta", t(rule.enabled ? rule.applies_to : "disabled")),
           up,
           down
         );
@@ -1567,7 +1568,7 @@
     const direction = document.createElement("select");
     direction.className = "mt-select";
     for (const [value, label] of [["inbound", "Inbound (MX)"], ["outbound", "Outbound (submission)"], ["all", "Both"]]) {
-      const option = node("option", "", label);
+      const option = node("option", "", t(label));
       option.value = value;
       option.selected = rule ? rule.applies_to === value : value === "inbound";
       direction.appendChild(option);
@@ -1688,7 +1689,7 @@
     const kind = document.createElement("select");
     kind.className = "mt-select";
     for (const [value, label] of [["block", "Block"], ["allow", "Allow"]]) {
-      const option = node("option", "", label);
+      const option = node("option", "", t(label));
       option.value = value;
       kind.appendChild(option);
     }
@@ -1720,9 +1721,9 @@
     const current = await api("/antispam");
     const form = node("form", "adm-form");
     form.addEventListener("submit", (event) => event.preventDefault());
-    form.appendChild(node("div", "adm-form__notice", "Inbound mail is scored by rspamd. A message at or above a level gets that action; the highest level reached wins. rspamd's own reject and greylist decisions always apply."));
+    form.appendChild(node("div", "adm-form__notice", t("Inbound mail is scored by rspamd. A message at or above a level gets that action; the highest level reached wins. rspamd's own reject and greylist decisions always apply.")));
     const part = node("div", "adm-form__section");
-    part.appendChild(node("h3", "", "actions by score"));
+    part.appendChild(node("h3", "", t("actions by score")));
     const number = (value) => {
       const control = input("number", value);
       control.step = "0.5";
@@ -1771,7 +1772,7 @@
       return panel;
     }
     const form = node("div", "adm-form");
-    form.appendChild(node("div", "adm-form__notice", "The first message from an unknown sending network to a recipient is deferred (451); real mail servers retry and get through, most spam bots do not. Allow-listed senders and private networks are never delayed."));
+    form.appendChild(node("div", "adm-form__notice", t("The first message from an unknown sending network to a recipient is deferred (451); real mail servers retry and get through, most spam bots do not. Allow-listed senders and private networks are never delayed.")));
     const enabled = checkbox(form, "Greylist new senders", data.enabled);
     const delay = field(form, "Delay (seconds)", input("number", String(data.delay_secs)), "30 to 3600; 300 is common.");
     form.appendChild(node("div", "adm-form__notice", `Remembered now: ${data.passed} passed and ${data.pending} waiting sender/recipient pairs, ${data.networks} known networks.`));
@@ -1813,7 +1814,7 @@
       domain,
       levels: `tag ${t.tag_score} · Junk ${t.junk_score} · quarantine ${t.quarantine_score ?? "off"} · reject ${t.reject_score}`,
     }));
-    panel.appendChild(node("div", "adm-form__notice", "A domain listed here uses its own levels instead of the ones above. A message to several domains gets the strictest level of each kind."));
+    panel.appendChild(node("div", "adm-form__notice", t("A domain listed here uses its own levels instead of the ones above. A message to several domains gets the strictest level of each kind.")));
     panel.appendChild(buildTable([{ key: "domain", label: "Domain", width: "30%" }, { key: "levels", label: "Levels" }], rows));
     const edit = () => {
       const wrapper = node("div", "adm-form adm-form--dialog");
@@ -2224,7 +2225,7 @@
       id: box.address,
       name: box.name || box.address.split("@")[0],
       address: box.address,
-      type: box.redirect_only ? "forward only" : box.redirect_to ? "mailbox + forward" : "mailbox",
+      type: t(box.redirect_only ? "forward only" : box.redirect_to ? "mailbox + forward" : "mailbox"),
       quota: quotaPercent(usage.get(box.address)),
       activity: lastActivity(box),
       state: box.disabled ? "disabled" : box.expired ? "expired" : "active",
@@ -2384,8 +2385,8 @@
           ["Forwards to", row.box.redirect_to || "-"],
           ["Quota", used && used.limit_bytes ? `${fmtBytes(used.used_bytes)} / ${fmtBytes(used.limit_bytes)} (${row.quota})` : "-"],
           ["Last activity", row.activity],
-          ["Domain admin", row.box.domain_admin ? "Yes" : "No"],
-          ["Password set", row.box.has_password ? "Yes" : "No"],
+          ["Domain admin", t(row.box.domain_admin ? "Yes" : "No")],
+          ["Password set", t(row.box.has_password ? "Yes" : "No")],
         ]);
         if (used && quotaLevel(used.used_bytes, used.limit_bytes)) pane.appendChild(node("div", "adm-form__notice", t("This mailbox is {percent} full.", { percent: row.quota })));
         const more = node("div", "adm-details__more");
@@ -2421,8 +2422,8 @@
       ["Overview", (pane) => detailSection(pane, "overview", [
         ["Display name", box.name || "-"],
         ["Email address", address],
-        ["State", box.disabled ? "disabled" : box.expired ? "expired" : "active"],
-        ["Type", box.redirect_only ? "forward only" : "mailbox"],
+        ["State", t(box.disabled ? "disabled" : box.expired ? "expired" : "active")],
+        ["Type", t(box.redirect_only ? "forward only" : "mailbox")],
         ["Quota", used && used.limit_bytes ? `${fmtBytes(used.used_bytes)} / ${fmtBytes(used.limit_bytes)} (${quotaPercent(used)})` : used ? fmtBytes(used.used_bytes) : "-"],
         ["Created", detail.created ? fmtTime(detail.created) : t("unknown")],
         ["Last activity", lastActivity(box)],
@@ -2590,7 +2591,9 @@
     const width = 760;
     const height = 220;
     const pad = { left: 44, right: 12, top: 12, bottom: 36 };
-    const max = Math.max(1, ...series.flatMap((s) => s.values));
+    // Four whole-number steps, so no two axis labels repeat.
+    const step = Math.max(1, Math.ceil(Math.max(0, ...series.flatMap((s) => s.values)) / 4));
+    const max = step * 4;
     const groupWidth = (width - pad.left - pad.right) / Math.max(1, days.length);
     const barWidth = Math.max(2, (groupWidth - 6) / series.length);
     const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": t(title), class: "adm-chart" });
@@ -2599,7 +2602,7 @@
       const y = pad.top + ((height - pad.top - pad.bottom) * i) / 4;
       chart.appendChild(svg("line", { x1: pad.left, x2: width - pad.right, y1: y, y2: y, class: "adm-chart__grid" }));
       const label = svg("text", { x: pad.left - 6, y: y + 4, "text-anchor": "end", "font-size": 10, class: "adm-chart__axis" });
-      label.textContent = String(Math.round((max * (4 - i)) / 4));
+      label.textContent = String(step * (4 - i));
       chart.appendChild(label);
     }
     days.forEach((day, d) => {
@@ -2609,7 +2612,7 @@
         const h = ((height - pad.top - pad.bottom) * value) / max;
         const bar = svg("rect", { x: x0 + k * barWidth, y: height - pad.bottom - h, width: barWidth - 1, height: h, fill: CHART_COLORS[k % CHART_COLORS.length] });
         const tip = svg("title");
-        tip.textContent = `${day} ${s.label}: ${value}`;
+        tip.textContent = `${day} ${t(s.label)}: ${value}`;
         bar.appendChild(tip);
         chart.appendChild(bar);
       });
@@ -2624,7 +2627,7 @@
       const item = node("span", "adm-chart__key");
       const swatch = svg("svg", { width: 10, height: 10, "aria-hidden": "true" });
       swatch.appendChild(svg("rect", { width: 10, height: 10, fill: CHART_COLORS[k % CHART_COLORS.length] }));
-      item.append(swatch, document.createTextNode(` ${s.label} (${s.values.reduce((a, b) => a + b, 0)})`));
+      item.append(swatch, document.createTextNode(` ${t(s.label)} (${s.values.reduce((a, b) => a + b, 0)})`));
       legend.appendChild(item);
     });
     box.appendChild(legend);
@@ -2643,7 +2646,7 @@
     const support = field(form, "Help contact", input("text", org.support || ""), "An address or link users can contact for help.");
     const language = field(form, "Default language", input("text", org.language || ""), "For example de-AT or en-GB.");
     const timezone = field(form, "Time zone", input("text", org.timezone || ""), "For example Europe/Vienna.");
-    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    const save = node("button", "mt-btn mt-btn--primary", t("Save"));
     save.type = "button";
     save.addEventListener("click", async () => {
       try {
@@ -2683,7 +2686,7 @@
       days.appendChild(option);
     }
     field(form, "Period", days);
-    const search = node("button", "mt-btn mt-btn--primary", "Search");
+    const search = node("button", "mt-btn mt-btn--primary", t("Search"));
     search.type = "submit";
     form.appendChild(search);
     form.addEventListener("submit", (event) => {
@@ -2702,7 +2705,7 @@
     let events = [];
     if (mode === "mailbox") {
       if (!traceFilter.mailbox) {
-        main.appendChild(node("div", "adm-listempty", "Enter a mailbox to see its delivery reports."));
+        main.appendChild(node("div", "adm-listempty", t("Enter a mailbox to see its delivery reports.")));
         return;
       }
       const [sent, received] = await Promise.all([query({ sender: traceFilter.mailbox }), query({ recipient: traceFilter.mailbox })]);
@@ -2748,7 +2751,7 @@
           ["Details", row.event.detail || "-"],
         ]);
         if (row.event.message_id) {
-          const follow = node("button", "mt-btn", "Show every event of this message");
+          const follow = node("button", "mt-btn", t("Show every event of this message"));
           follow.type = "button";
           follow.addEventListener("click", () => {
             traceFilter.sender = "";
@@ -2943,7 +2946,7 @@
       rules = (await api("/rules")).rules || [];
     } catch (error) {
       if (!error.notConfigured) throw error;
-      panel.appendChild(node("div", "adm-listempty", "Mail flow rules are not available on this server."));
+      panel.appendChild(node("div", "adm-listempty", t("Mail flow rules are not available on this server.")));
       return panel;
     }
     const existing = rules.find((rule) => rule.name === ATTACHMENT_RULE);
@@ -2955,7 +2958,7 @@
     list.rows = 3;
     list.value = (current.length ? current : RISKY_EXTENSIONS.split(",")).join(", ");
     field(form, "File extensions", list, "Comma-separated, without dots. Up to 50 extensions.");
-    const save = node("button", "mt-btn mt-btn--primary", "Save");
+    const save = node("button", "mt-btn mt-btn--primary", t("Save"));
     save.type = "button";
     save.addEventListener("click", async () => {
       const extensions = list.value.split(/[\s,;]+/).map((e) => e.replace(/^\./, "").trim().toLowerCase()).filter(Boolean).slice(0, 50);
@@ -3018,7 +3021,7 @@
     for (const entry of list) {
       const line = node("div", "adm-blocked");
       line.append(document.createTextNode(`${entry.ip} until ${new Date(entry.until * 1000).toLocaleString()} `));
-      const unblock = node("button", "mt-btn", "Unblock");
+      const unblock = node("button", "mt-btn", t("Unblock"));
       unblock.type = "button";
       unblock.addEventListener("click", async () => {
         try {
@@ -3239,7 +3242,7 @@
       rows,
       (row, pane) => {
         pane.textContent = "";
-        detailHead(pane, row.ip, `score ${row.score}`, row.state);
+        detailHead(pane, row.ip, t("score {score}", { score: row.score }), row.state);
         detailSection(pane, "karma", [["Score", row.score], ["Defer threshold", data.defer_at]]);
       }
     );
@@ -3264,7 +3267,7 @@
       const value = target.value.trim();
       if (!value) return toast("Enter a domain or an IP address.", "warning");
       submit.disabled = true;
-      results.replaceChildren(node("div", "adm-listempty", "Looking up..."));
+      results.replaceChildren(node("div", "adm-listempty", t("Looking up...")));
       try {
         const data = await api(`/dns-lookup?target=${encodeURIComponent(value)}`);
         const rows = (data.records || []).flatMap((record) => {
@@ -3532,7 +3535,7 @@
     field(wrapper, "Secret key", secret, "Add this key to your authenticator app (time-based, 6 digits, 30 seconds), or open the link below on your phone.");
     const link = document.createElement("a");
     link.href = fresh.uri;
-    link.textContent = "otpauth link";
+    link.textContent = t("otpauth link");
     wrapper.appendChild(link);
     field(wrapper, "Code from the app", code);
     const onPassword = field(wrapper, "Password", input("password", ""), "Your admin password, to confirm the change.");
@@ -3825,7 +3828,7 @@
     const role = document.createElement("select");
     role.className = "mt-select";
     for (const [value, label] of [["admin", "Admin: can change everything"], ["viewer", "Viewer: read-only"], ["domain", "Domain admin: mailboxes and aliases of chosen domains"]]) {
-      const option = node("option", "", label);
+      const option = node("option", "", t(label));
       option.value = value;
       option.selected = value === (current?.role || "admin");
       role.appendChild(option);
@@ -4355,7 +4358,7 @@
       form.appendChild(notifySection);
     }
     const warnSection = node("div", "adm-form__section");
-    warnSection.appendChild(node("h3", "", "warning threshold"));
+    warnSection.appendChild(node("h3", "", t("warning threshold")));
     const warn = field(warnSection, "Warn at (% of limit)", input("number", data.warn_percent), "Mailboxes above this share of their limit are reported as warning.");
     warn.min = "1";
     warn.max = "100";
@@ -4466,7 +4469,7 @@
     const file = document.createElement("input");
     file.type = "file";
     file.accept = ".xml,.gz,application/xml,application/gzip";
-    file.setAttribute("aria-label", "DMARC report file");
+    file.setAttribute("aria-label", t("DMARC report file"));
     file.addEventListener("change", async () => {
       const chosen = file.files[0];
       if (!chosen) return;
@@ -4638,8 +4641,8 @@
 
   async function loadLogs(main) {
     const search = input("search", state.logQuery || "");
-    search.placeholder = "Filter, e.g. failure, queue, imap";
-    search.setAttribute("aria-label", "Filter log lines");
+    search.placeholder = t("Filter, e.g. failure, queue, imap");
+    search.setAttribute("aria-label", t("Filter log lines"));
     const box = node("pre", "adm-log");
     const show = async () => {
       state.logQuery = search.value;
@@ -4697,7 +4700,7 @@
     const list = section("backups");
     const rows = (data.backups || []).map((b) => ({ name: b.name, size: `${(b.bytes / 1048576).toFixed(1)} MB` }));
     list.appendChild(buildTable([{ key: "name", label: "Name", width: "60%" }, { key: "size", label: "Size" }], rows));
-    if (!rows.length) list.appendChild(node("div", "adm-listempty", "No backups yet."));
+    if (!rows.length) list.appendChild(node("div", "adm-listempty", t("No backups yet.")));
     main.appendChild(list);
   }
 
@@ -4818,7 +4821,7 @@
       const kind = document.createElement("select");
       kind.className = "mt-select";
       for (const [value, label] of [["calendar", "Calendar"], ["contacts", "Address book"]]) {
-        const option = node("option", "", label);
+        const option = node("option", "", t(label));
         option.value = value;
         option.selected = value === current.kind;
         kind.appendChild(option);
@@ -4913,7 +4916,7 @@
       const security = document.createElement("select");
       security.className = "mt-select";
       for (const [value, label] of [["tls", "TLS (port 993)"], ["starttls", "STARTTLS (port 143)"], ["none", "None (port 143, unencrypted)"]]) {
-        const option = node("option", "", label);
+        const option = node("option", "", t(label));
         option.value = value;
         security.appendChild(option);
       }
@@ -5120,7 +5123,7 @@
       state.breaches = thresholds.breaches || [];
       updateBadge();
       main.appendChild(thresholdPanel(thresholds));
-      const change = node("button", "mt-btn", "Edit thresholds");
+      const change = node("button", "mt-btn", t("Edit thresholds"));
       change.type = "button";
       change.addEventListener("click", () => thresholdDialog(thresholds.thresholds || {}));
       main.appendChild(change);
@@ -5131,7 +5134,7 @@
     }
     const dailySection = section("daily counters");
     dailySection.appendChild(buildTable([{ key: "day", label: "Day", width: "20%" }, { key: "counter", label: "Counter" }, { key: "value", label: "Value", width: "15%" }], daily));
-    if (!daily.length) dailySection.appendChild(node("div", "adm-listempty", "No counters recorded yet."));
+    if (!daily.length) dailySection.appendChild(node("div", "adm-listempty", t("No counters recorded yet.")));
     main.appendChild(dailySection);
 
     const services = Object.entries(status.dovecot || {}).map(([service, data]) => ({
@@ -5142,7 +5145,7 @@
     }));
     const serviceSection = section("services");
     serviceSection.appendChild(buildTable([{ key: "service", label: "Service", width: "15%" }, { key: "open", label: "Open", width: "10%" }, { key: "peak", label: "Peak", width: "10%" }, { key: "counters", label: "Counters" }], services));
-    if (!services.length) serviceSection.appendChild(node("div", "adm-listempty", "No service counters available."));
+    if (!services.length) serviceSection.appendChild(node("div", "adm-listempty", t("No service counters available.")));
     main.appendChild(serviceSection);
   }
 
@@ -5200,17 +5203,17 @@
   async function loadCertificates(main) {
     const form = node("form", "adm-form");
     form.addEventListener("submit", (event) => event.preventDefault());
-    const intro = node("div", "adm-form__intro", "Paste PEM data. The server validates the key pair, chain and validity before replacing any file; the TLS listeners reload the files without a restart.");
+    const intro = node("div", "adm-form__intro", t("Paste PEM data. The server validates the key pair, chain and validity before replacing any file; the TLS listeners reload the files without a restart."));
     form.appendChild(intro);
     const part = node("div", "adm-form__section");
-    part.appendChild(node("h3", "", "certificate"));
+    part.appendChild(node("h3", "", t("certificate")));
     const cert = field(part, "Certificate", textarea("-----BEGIN CERTIFICATE-----"));
     const key = field(part, "Private key", textarea("-----BEGIN PRIVATE KEY-----"));
     const chain = field(part, "Chain (optional)", textarea("-----BEGIN CERTIFICATE-----"));
     const combinedWrap = node("label", "mt-check");
     const combined = document.createElement("input");
     combined.type = "checkbox";
-    combinedWrap.append(combined, node("span", "", "Write leaf and chain into the certificate file"));
+    combinedWrap.append(combined, node("span", "", t("Write leaf and chain into the certificate file")));
     field(part, "Combined file", combinedWrap, "Only allowed when no separate chain file is configured.");
     form.appendChild(part);
     const actions = node("div", "adm-form__actions");
@@ -5279,7 +5282,7 @@
     }
     const panel = node("div", "adm-form");
     const part = node("div", "adm-form__section");
-    part.appendChild(node("h3", "", "ACME / Let's Encrypt"));
+    part.appendChild(node("h3", "", t("ACME / Let's Encrypt")));
     const row = (labelText, value) => {
       const line = node("div", "adm-field");
       const box = node("div", "adm-field__control");
@@ -5319,13 +5322,13 @@
   async function loadRedis(main) {
     const form = node("form", "adm-form");
     form.addEventListener("submit", (event) => event.preventDefault());
-    form.appendChild(node("div", "adm-form__notice", "Flushing is irreversible. Rate limits, greylisting and statistics stored in Redis start over."));
+    form.appendChild(node("div", "adm-form__notice", t("Flushing is irreversible. Rate limits, greylisting and statistics stored in Redis start over.")));
     const part = node("div", "adm-form__section");
-    part.appendChild(node("h3", "", "flush"));
+    part.appendChild(node("h3", "", t("flush")));
     const scope = document.createElement("select");
     scope.className = "mt-select";
     for (const [value, label] of [["all", "Whole database"], ["prefix", "Keys with prefix"]]) {
-      const option = node("option", "", label);
+      const option = node("option", "", t(label));
       option.value = value;
       scope.appendChild(option);
     }
@@ -5398,13 +5401,23 @@
   function showDialog({ title, body, confirmLabel, danger, onConfirm }) {
     const host = el("adm-dialog-host");
     host.textContent = "";
+    // Focus goes back to the control that opened the dialog.
+    const opener = document.activeElement;
+    const closeDialog = () => {
+      if (!host.contains(dialog)) return;
+      host.textContent = "";
+      if (opener?.isConnected) opener.focus();
+    };
     const backdrop = node("div", "mt-dialog-backdrop");
     const dialog = node("div", "mt-dialog");
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     const head = node("header", "mt-dialog__head");
-    head.appendChild(node("h2", "mt-dialog__title", t(title)));
-    const close = button("", "mt-icon-btn", () => (host.textContent = ""));
+    const heading = node("h2", "mt-dialog__title", t(title));
+    heading.id = "adm-dialog-title";
+    dialog.setAttribute("aria-labelledby", heading.id);
+    head.appendChild(heading);
+    const close = button("", "mt-icon-btn", closeDialog);
     close.setAttribute("aria-label", t("Close dialog"));
     close.title = t("Close dialog");
     close.appendChild(icon("Close"));
@@ -5416,19 +5429,39 @@
     else content.appendChild(body);
     dialog.appendChild(content);
     const foot = node("footer", "mt-dialog__foot");
-    foot.appendChild(button("Cancel", "mt-btn", () => (host.textContent = "")));
+    foot.appendChild(button("Cancel", "mt-btn", closeDialog));
     const confirm = button(confirmLabel || "OK", `mt-btn ${danger ? "mt-btn--danger" : "mt-btn--primary"}`, async () => {
       confirm.disabled = true;
       const result = await onConfirm?.();
       confirm.disabled = false;
       if (result === false) return;
-      host.textContent = "";
+      closeDialog();
     });
     foot.appendChild(confirm);
     dialog.appendChild(foot);
     backdrop.appendChild(dialog);
     backdrop.addEventListener("click", (event) => {
-      if (event.target === backdrop) host.textContent = "";
+      if (event.target === backdrop) closeDialog();
+    });
+    // Escape closes; Tab stays inside the modal dialog.
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        closeDialog();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = [...dialog.querySelectorAll("button, input, select, textarea, a[href], [tabindex]:not([tabindex='-1'])")].filter((item) => !item.disabled && item.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     });
     host.appendChild(backdrop);
     window.setTimeout(() => dialog.querySelector("input:not([readonly]), button.mt-btn--primary, button.mt-btn--danger")?.focus(), 20);
@@ -5620,7 +5653,7 @@
     }
     const wrapper = node("div", "adm-form adm-form--dialog");
     wrapper.appendChild(
-      node("p", "adm-dialog__text", "Passkeys sign you in with your device's screen lock or a security key, without password or authenticator code.")
+      node("p", "adm-dialog__text", t("Passkeys sign you in with your device's screen lock or a security key, without password or authenticator code."))
     );
     const list = node("div", "adm-passkeys");
     for (const passkey of data.passkeys || []) {
@@ -5638,8 +5671,8 @@
           toast(error.message, "error");
         }
       });
-      rename.title = "Rename passkey";
-      rename.setAttribute("aria-label", "Rename passkey");
+      rename.title = t("Rename passkey");
+      rename.setAttribute("aria-label", t("Rename passkey"));
       rename.appendChild(icon("Edit"));
       const remove = button("", "mt-icon-btn", async () => {
         if (!window.confirm(`Remove the passkey "${passkey.name}"?`)) return;
@@ -5651,14 +5684,14 @@
           toast(error.message, "error");
         }
       });
-      remove.title = "Remove passkey";
-      remove.setAttribute("aria-label", "Remove passkey");
+      remove.title = t("Remove passkey");
+      remove.setAttribute("aria-label", t("Remove passkey"));
       remove.appendChild(icon("Delete"));
       actions.append(rename, remove);
       row.appendChild(actions);
       list.appendChild(row);
     }
-    if (!(data.passkeys || []).length) list.appendChild(node("div", "adm-listempty", "No passkeys yet."));
+    if (!(data.passkeys || []).length) list.appendChild(node("div", "adm-listempty", t("No passkeys yet.")));
     wrapper.appendChild(list);
     const name = field(wrapper, "New passkey name", input("text", ""), "For example \"Work laptop\" or \"Security key\".");
     name.maxLength = 100;
