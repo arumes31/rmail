@@ -2171,15 +2171,24 @@
       warning.hidden = !withPassword.checked;
     });
     const result = node("div");
+    // One request at a time, and the account type is fixed while it runs, so no
+    // reply (and no app password in it) is ever discarded.
+    const busy = (on) => {
+      for (const control of [kind, ...actions.querySelectorAll("button")]) control.disabled = on;
+    };
     const request = async () => {
-      const data = await create({ exchange: kind.value === "exchange", app_password: withPassword.checked });
-      // One app password per click: the box clears so a second click does not mint another.
-      if (data.app_password) {
-        withPassword.checked = false;
-        warning.hidden = true;
-        toast(t("App password \"{name}\" created. It is only in this profile.", { name: data.app_password.name }));
+      const body = { exchange: kind.value === "exchange", app_password: withPassword.checked };
+      // Cleared before the request: one app password per click.
+      withPassword.checked = false;
+      warning.hidden = true;
+      busy(true);
+      try {
+        const data = await create(body);
+        if (data.app_password) toast(t("App password \"{name}\" created. It is only in this profile.", { name: data.app_password.name }));
+        return data;
+      } finally {
+        busy(false);
       }
-      return data;
     };
     // Only the latest request for the current account type is shown.
     let generation = 0;

@@ -1075,7 +1075,7 @@ async fn add_app_password(
         Ok(created) => created,
         Err(response) => return response,
     };
-    crate::admin_audit::record(
+    let _ = crate::admin_audit::spawn_record(
         &state.pool,
         &headers,
         client_ip(client),
@@ -1198,7 +1198,7 @@ async fn revoke_app_password(
     if let Err(response) = app_password_revoke(&state.pool, &address, id).await {
         return response;
     }
-    crate::admin_audit::record(
+    let _ = crate::admin_audit::spawn_record(
         &state.pool,
         &headers,
         client_ip(client),
@@ -1291,8 +1291,9 @@ async fn device_setup(
     match created {
         Ok(value) => {
             let app_password = value.get("app_password").cloned();
-            if let Some(added) = &app_password {
-                crate::admin_audit::record(
+            // Both entries are started before awaiting either (see spawn_record).
+            let added = app_password.as_ref().map(|added| {
+                crate::admin_audit::spawn_record(
                     &state.pool,
                     &headers,
                     ip,
@@ -1300,17 +1301,19 @@ async fn device_setup(
                     &address,
                     json!({ "id": added["id"], "name": added["name"], "device_setup": true }),
                 )
-                .await;
-            }
-            crate::admin_audit::record(
+            });
+            let setup = crate::admin_audit::spawn_record(
                 &state.pool,
                 &headers,
                 ip,
                 "mailbox.device_setup",
                 &address,
                 json!({ "exchange": request.exchange, "app_password": app_password.map(|added| added["id"].clone()) }),
-            )
-            .await;
+            );
+            if let Some(added) = added {
+                let _ = added.await;
+            }
+            let _ = setup.await;
             let mut response = Json(value).into_response();
             response.headers_mut().insert(
                 axum::http::header::CACHE_CONTROL,

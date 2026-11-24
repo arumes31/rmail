@@ -327,7 +327,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return image;
   }
 
-  function deviceSetupSection() {
+  function deviceSetupSection(onAppPassword) {
     const section = node("section", "web-settings__section");
     section.appendChild(node("h3", "", t("Set up a phone or tablet")));
     section.appendChild(
@@ -356,22 +356,33 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       warning.hidden = !withPassword.checked;
     });
     const result = node("div", "");
+    // One request at a time, and the account type is fixed while it runs, so no
+    // reply (and no app password in it) is ever discarded.
+    const busy = (on) => {
+      for (const control of [kind, show, download]) control.disabled = on;
+    };
     const request = async () => {
       const body = { exchange: kind.value === "exchange" };
       if (withPassword.checked) {
         if (!current.value) throw new Error(t("Enter your current password to create an app password."));
         Object.assign(body, { app_password: true, current: current.value });
-      }
-      const data = await api("/device-setup", { method: "POST", body });
-      // One app password per click: the box clears so a second click does not mint another.
-      if (data.app_password) {
+        // Cleared before the request: one app password per click.
         withPassword.checked = false;
         current.value = "";
         currentRow.hidden = true;
         warning.hidden = true;
-        toast(t("App password \"{name}\" created. It is only in this profile.", { name: data.app_password.name }));
       }
-      return data;
+      busy(true);
+      try {
+        const data = await api("/device-setup", { method: "POST", body });
+        if (data.app_password) {
+          toast(t("App password \"{name}\" created. It is only in this profile.", { name: data.app_password.name }));
+          if (onAppPassword) onAppPassword();
+        }
+        return data;
+      } finally {
+        busy(false);
+      }
     };
     // Only the latest request for the current account type is shown.
     let generation = 0;
@@ -497,11 +508,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         password.value = "";
         shown.textContent = "";
         const secret = node("code", "", created.password);
+        // Not left on screen: gone after two minutes (and with the panel when Settings closes).
+        window.setTimeout(() => {
+          if (shown.contains(secret)) shown.textContent = "";
+        }, 120000);
         const copy = node("button", "mt-btn", t("Copy"));
         copy.type = "button";
         copy.addEventListener("click", async () => {
           try {
-            await navigator.clipboard.writeText(created.password);
+            await navigator.clipboard.writeText(secret.textContent);
             toast(t("Copied."));
           } catch (_error) {
             toast(t("Copying failed. Select the password and copy it."), "error");
@@ -522,7 +537,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     });
     section.appendChild(add);
     await render();
-    return section;
+    return { section, render };
   }
 
   // Settings section: list, add, rename and remove the mailbox's passkeys.
@@ -3884,8 +3899,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     personal.appendChild(changePassword);
     body.appendChild(personal);
     body.appendChild(await passkeySection());
-    body.appendChild(await appPasswordSection());
-    body.appendChild(deviceSetupSection());
+    const appPasswords = await appPasswordSection();
+    body.appendChild(appPasswords.section);
+    body.appendChild(deviceSetupSection(appPasswords.render));
 
     if (!data) {
       body.appendChild(node("p", "web-setting__hint", t("Automatic replies and filters are not available: {error}", { error: filterError })));

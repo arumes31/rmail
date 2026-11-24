@@ -132,6 +132,34 @@ pub async fn record_as_global(
     }
 }
 
+/// [`record_as`] in its own task, for an entry written after the change has
+/// committed: a client that disconnects (cancelling the handler) cannot skip it.
+pub fn spawn_record_as(
+    pool: &PgPool,
+    actor: String,
+    client_ip: Option<IpAddr>,
+    action: &'static str,
+    target: &str,
+    detail: serde_json::Value,
+) -> tokio::task::JoinHandle<()> {
+    let (pool, target) = (pool.clone(), target.to_owned());
+    tokio::spawn(async move {
+        record_as(&pool, &actor, client_ip, action, &target, detail).await;
+    })
+}
+
+/// [`record`] in its own task (see [`spawn_record_as`]).
+pub fn spawn_record(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    client_ip: Option<IpAddr>,
+    action: &'static str,
+    target: &str,
+    detail: serde_json::Value,
+) -> tokio::task::JoinHandle<()> {
+    spawn_record_as(pool, actor(headers), client_ip, action, target, detail)
+}
+
 /// [`record`] with an explicit actor, e.g. `user:<address>` for a mailbox
 /// user's own security changes made in the webmail.
 pub async fn record_as(

@@ -4095,9 +4095,9 @@ async fn add_app_password(
             Ok(created) => created,
             Err(response) => return response,
         };
-    crate::admin_audit::record_as(
+    let _ = crate::admin_audit::spawn_record_as(
         &pool,
-        &format!("user:{address}"),
+        format!("user:{address}"),
         crate::admin_audit::client_ip(client),
         "mailbox.app_password.add",
         &address,
@@ -4128,9 +4128,9 @@ async fn revoke_app_password(
     if let Err(response) = crate::mailbox_admin::app_password_revoke(&pool, &address, id).await {
         return response;
     }
-    crate::admin_audit::record_as(
+    let _ = crate::admin_audit::spawn_record_as(
         &pool,
-        &format!("user:{address}"),
+        format!("user:{address}"),
         crate::admin_audit::client_ip(client),
         "mailbox.app_password.revoke",
         &address,

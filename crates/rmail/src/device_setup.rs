@@ -209,6 +209,8 @@ impl DeviceSetup {
     /// The stored profile for `token`, removed so it works once.
     fn take(&self, token: &str, now: Instant) -> Option<Arc<str>> {
         let mut pending = self.pending.lock().ok()?;
+        // Expired profiles (some with an app password) go on every download too.
+        pending.retain(|_, entry| entry.expires > now);
         let entry = pending.remove(&token_key(token))?;
         (entry.expires > now).then_some(entry.profile)
     }
@@ -633,9 +635,9 @@ async fn user_setup(
             .await;
         if let Ok(value) = &created {
             let added = &value["app_password"];
-            crate::admin_audit::record_as(
+            let _ = crate::admin_audit::spawn_record_as(
                 pool,
-                &format!("user:{address}"),
+                format!("user:{address}"),
                 crate::admin_audit::client_ip(client),
                 "mailbox.app_password.add",
                 &address,
@@ -942,6 +944,12 @@ mod tests {
             call(&app, Method::GET, path, None).await.status(),
             StatusCode::NOT_FOUND
         );
+        // Any download attempt also drops other expired profiles.
+        setup
+            .create_at("ann@example.test", None, false, Some("secret"), past)
+            .unwrap();
+        call(&app, Method::GET, &unknown, None).await;
+        assert!(setup.pending.lock().unwrap().is_empty());
 
         // A user cannot pick another mailbox: the session decides.
         let other = users.session_for_test("bob@example.test");
