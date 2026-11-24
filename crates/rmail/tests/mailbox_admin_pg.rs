@@ -294,6 +294,218 @@ async fn user_call(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
+/// Migration 50 app passwords: shown once, accepted by mail-client sign-ins
+/// (SMTP/DAV/ActiveSync grants, IMAP/POP3 passdb), never by the default
+/// (webmail) sign-in, at most five, gone at once when revoked.
+/// Expects `ann@native.test` with password `correct horse battery`.
+async fn app_passwords_contract(
+    router: &axum::Router,
+    app: &sqlx::PgPool,
+    auth: &rmail::smtp_auth::SmtpAuthenticator,
+) {
+    let uri = "/api/v1/admin/mailboxes/ann@native.test/app-passwords";
+    let (status, created) = call(router, "POST", uri, Some(r#"{"name":"phone"}"#)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let password = created["password"].as_str().unwrap().to_owned();
+    let id = created["id"].as_i64().unwrap();
+    assert_eq!(password.len(), 24);
+    let (status, _) = call(
+        router,
+        "POST",
+        "/api/v1/admin/mailboxes/nobody@native.test/app-passwords",
+        Some(r#"{"name":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, list) = call(router, "GET", uri, None).await;
+    assert_eq!(list["app_passwords"][0]["name"], "phone");
+    assert!(list["app_passwords"][0]["last_used"].is_null());
+    assert!(!list.to_string().contains("$6$"), "never the hash");
+    // The app role cannot read the hashes.
+    assert!(
+        sqlx::query("SELECT password FROM rmail.mailbox_app_passwords")
+            .fetch_all(app)
+            .await
+            .is_err()
+    );
+
+    let webmail = auth
+        .authenticate_grant("ann@native.test", password.as_bytes())
+        .await
+        .unwrap();
+    assert!(webmail.is_none(), "webmail sign-in refuses app passwords");
+    let client = auth
+        .authenticate_mail_client("ann@native.test", password.as_bytes())
+        .await
+        .unwrap()
+        .expect("mail clients accept app passwords");
+    assert!(auth.revalidate(&client).await.unwrap());
+    assert!(
+        auth.authenticate_mail_client("ann@native.test", b"correct horse battery")
+            .await
+            .unwrap()
+            .is_some(),
+        "the main password still works"
+    );
+    let passdb = std::env::var("RMAIL_TEST_DOVECOT_URL").ok().map(|url| {
+        rmail::login_passdb::PassdbAuth::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(&url)
+                .unwrap(),
+            rmail::login_passdb::PassdbPolicy::default(),
+        )
+        .unwrap()
+    });
+    if let Some(passdb) = &passdb {
+        assert!(matches!(
+            passdb
+                .authenticate("Ann@native.test", password.as_bytes(), true)
+                .await
+                .unwrap(),
+            rmail::login_passdb::LoginCheck::Verified { .. }
+        ));
+    }
+    // Last use is written in the background.
+    let mut used = false;
+    for _ in 0..50 {
+        let (_, list) = call(router, "GET", uri, None).await;
+        if list["app_passwords"][0]["last_used"].is_i64() {
+            used = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(used, "last use recorded");
+
+    for n in 2..=5 {
+        let body = format!(r#"{{"name":"client {n}"}}"#);
+        let (status, _) = call(router, "POST", uri, Some(&body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, _) = call(router, "POST", uri, Some(r#"{"name":"six"}"#)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The id must belong to the address in the path.
+    let foreign = format!("/api/v1/admin/mailboxes/other@native.test/app-passwords/{id}");
+    let (status, _) = call(router, "DELETE", &foreign, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(router, "DELETE", &format!("{uri}/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(router, "DELETE", &format!("{uri}/{id}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        !auth.revalidate(&client).await.unwrap(),
+        "revoked proof ends"
+    );
+    assert!(
+        auth.authenticate_mail_client("ann@native.test", password.as_bytes())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    if let Some(passdb) = &passdb {
+        assert_eq!(
+            passdb
+                .authenticate("ann@native.test", password.as_bytes(), true)
+                .await
+                .unwrap(),
+            rmail::login_passdb::LoginCheck::Rejected
+        );
+    }
+    // Leave none behind for the rest of the contract.
+    sqlx::query("DELETE FROM rmail.mailbox_app_passwords")
+        .execute(app)
+        .await
+        .unwrap();
+}
+
+/// Migration 50 audit search, security alerts and token scope/last use as
+/// the app role sees them.
+async fn security_functions_contract(app: &sqlx::PgPool) {
+    for (actor, action, ip) in [
+        ("admin:ops", "session.login", "192.0.2.1"),
+        ("admin:ops", "session.login", "192.0.2.1"),
+        ("admin:ops", "session.login", "192.0.2.2"),
+        ("admin:ops", "token.create", "192.0.2.2"),
+        ("admin:ops", "security.mfa", "192.0.2.2"),
+    ] {
+        sqlx::query("SELECT rmail.admin_audit_record($1,$2,'50%_off',$3::inet,'{}')")
+            .bind(actor)
+            .bind(action)
+            .bind(ip)
+            .execute(app)
+            .await
+            .unwrap();
+    }
+    let search = |actor: Option<&'static str>,
+                  action: Option<&'static str>,
+                  text: Option<&'static str>,
+                  before: Option<i64>| async move {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT id, action FROM rmail.admin_audit_search($1,$2,NULL,NULL,$3,$4,100)",
+        )
+        .bind(actor)
+        .bind(action)
+        .bind(text)
+        .bind(before)
+        .fetch_all(app)
+        .await
+        .unwrap()
+    };
+    assert_eq!(search(None, Some("token."), None, None).await.len(), 1);
+    assert_eq!(search(Some("OPS"), None, None, None).await.len(), 5);
+    assert_eq!(search(None, None, Some("%_o"), None).await.len(), 5);
+    assert_eq!(search(None, None, Some("x%"), None).await.len(), 0);
+    assert_eq!(search(None, None, Some("192.0.2.2"), None).await.len(), 3);
+    let all = search(None, None, None, None).await;
+    let page = search(None, None, None, Some(all[1].0)).await;
+    assert_eq!(page.len(), all.len() - 2);
+    let alerts: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT action, client_ip FROM rmail.admin_security_alerts(clock_timestamp() - interval '1 hour', 100)",
+    )
+    .fetch_all(app)
+    .await
+    .unwrap();
+    // First sign-in from each address, plus the setting change.
+    assert_eq!(
+        alerts,
+        vec![
+            ("security.mfa".to_owned(), Some("192.0.2.2".to_owned())),
+            ("session.login".to_owned(), Some("192.0.2.2".to_owned())),
+            ("session.login".to_owned(), Some("192.0.2.1".to_owned())),
+        ]
+    );
+
+    sqlx::query(
+        "INSERT INTO rmail.admin_api_tokens(name, token_hash, scope) VALUES('ro', repeat('a', 64), 'read')",
+    )
+    .execute(app)
+    .await
+    .unwrap();
+    let valid: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT token_hash, expires_unix, scope FROM rmail.admin_api_tokens_valid()",
+    )
+    .fetch_all(app)
+    .await
+    .unwrap();
+    assert_eq!(valid[0].2, "read");
+    sqlx::query("UPDATE rmail.admin_api_tokens SET last_used_at = clock_timestamp()")
+        .execute(app)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("UPDATE rmail.admin_api_tokens SET scope = 'full'")
+            .execute(app)
+            .await
+            .is_err(),
+        "only last_used_at is writable"
+    );
+    sqlx::query("DELETE FROM rmail.admin_api_tokens")
+        .execute(app)
+        .await
+        .unwrap();
+}
+
 /// Migration 49 through the real handlers: alias expiry at RCPT and for
 /// send-as, shared mailboxes (admin grants and the webmail read path), the
 /// detail page, sign out everywhere, last activity and quota notices.
@@ -789,6 +1001,8 @@ async fn mailbox_admin_postgres_contract() {
             .unwrap()
             .is_none()
     );
+    app_passwords_contract(&router, &app, &auth).await;
+    security_functions_contract(&app).await;
 
     // ActiveSync over HTTP with the real mailbox sign-in.
     {
@@ -845,6 +1059,32 @@ async fn mailbox_admin_postgres_contract() {
             .await
             .unwrap();
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        // ActiveSync accepts an app password until it is revoked.
+        let apps = "/api/v1/admin/mailboxes/ann@native.test/app-passwords";
+        let (status, created) = call(&router, "POST", apps, Some(r#"{"name":"eas"}"#)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let app_password = created["password"].as_str().unwrap().to_owned();
+        let eas_options = |password: String| {
+            let eas = eas.clone();
+            async move {
+                eas.oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/Microsoft-Server-ActiveSync")
+                        .header(header::AUTHORIZATION, basic(&password))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(eas_options(app_password.clone()).await, StatusCode::OK);
+        let uri = format!("{apps}/{}", created["id"]);
+        let (status, _) = call(&router, "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(eas_options(app_password).await, StatusCode::UNAUTHORIZED);
         let folder_sync = encode(
             &Element::new("FolderHierarchy:FolderSync")
                 .with(Element::text("FolderHierarchy:SyncKey", "0")),

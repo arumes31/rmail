@@ -192,7 +192,7 @@
     },
     {
       id: "permissions", label: "permissions", icon: "Permissions",
-      children: [["permissions/adminroles", "admin accounts"], ["permissions/apitokens", "API tokens"]],
+      children: [["permissions/adminroles", "admin accounts"], ["permissions/apitokens", "API tokens"], ["permissions/security", "security"], ["permissions/audit", "audit log"]],
     },
     {
       id: "organization", label: "organization", icon: "Org",
@@ -212,7 +212,7 @@
     },
     {
       id: "reporting", label: "reporting", icon: "BarChartVertical",
-      children: [["reporting/traffic", "mail traffic"], ["reporting/logins", "sign-in log"], ["reporting/mailboxusage", "mailbox usage"], ["reporting/status", "server status"]],
+      children: [["reporting/traffic", "mail traffic"], ["reporting/logins", "sign-in log"], ["reporting/mailboxusage", "mailbox usage"], ["reporting/status", "server status"], ["reporting/alerts", "alerting"]],
     },
     {
       id: "servers", label: "servers", icon: "Server",
@@ -241,12 +241,15 @@
     "protection/malware": { title: "malware filter", description: "Virus and spam scanners checking inbound mail. Infected mail is rejected; a configured scanner that does not answer defers mail (451) instead of letting it through.", load: (main) => loadScanners("malware", main) },
     "protection/llmantispam": { title: "LLM antispam", description: "The optional local classifier and LLM second opinion (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). It can only make handling stricter.", load: (main) => loadScanners("classifier", main) },
     "reporting/logins": { title: "sign-in log", description: "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
-    "reporting/traffic": { title: "mail traffic", description: "Messages, spam and delivery results per day.", load: loadTraffic },
+    "reporting/traffic": { title: "mail traffic", description: "Messages in and out per hour and day, reject and virus rates, and the busiest senders and recipients (from the message trace, last 30 days).", load: loadTraffic },
+    "reporting/alerts": { title: "alerting", description: "Notices by webhook and mail when the queue backs up, disk space runs low, the certificate is about to expire or a scanner stops answering.", load: loadAlerts },
     "servers/dns": { title: "DNS health", description: "The DNS records each accepted domain needs, compared with what other mail servers see, a health score, and the blocklist status of the server IPs.", load: loadDnsHealth },
     "mailflow/remotedomains": { title: "remote domains", description: "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.", load: loadRemoteDomains },
     "mailflow/sendconnectors": { title: "send connectors", description: "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.", load: loadRelays },
     "servers/databases": { title: "databases", description: "Version of this server and the state of its PostgreSQL database.", load: loadDatabases },
-    "permissions/apitokens": { title: "API tokens", description: "Bearer tokens for scripts and automation. They have full admin rights; a token is shown only once.", load: loadTokens },
+    "permissions/apitokens": { title: "API tokens", description: "Bearer tokens for scripts and automation, with full or read-only admin rights; a token is shown only once.", load: loadTokens },
+    "permissions/security": { title: "security", description: "Two-factor enforcement, the admin IP allowlist, sign-in lockout and security alerts.", load: loadSecurity },
+    "permissions/audit": { title: "audit log", description: "Every admin change: who, what, when and from where.", load: loadAudit },
     "permissions/adminroles": { title: "admin accounts", description: "Accounts that can sign in to this admin center. They are separate from mailboxes.", load: loadAdmins },
     "recipients/migration": { title: "migration", description: "Copy mail from another IMAP server into a mailbox, folder by folder with flags. Running a job again copies only new mail.", load: loadMigration },
     "recipients/groups": { title: "aliases & groups", description: "Addresses without a mailbox that forward to one address (alias) or many (distribution group).", load: loadGroups },
@@ -772,17 +775,17 @@
         return;
       }
       host.textContent = "";
-      for (const [key, label] of [["senders", "Sender"], ["recipients", "Recipient"], ["clients", "Client IP"]]) {
+      for (const [key, label] of [["senders", "Sender"], ["recipients", "Recipient"], ["clients", "Client IP"], ["sender_domains", "Sender domain"], ["recipient_domains", "Recipient domain"]]) {
         const rows = data[key] || [];
         const column = node("div", "adm-toplist");
         column.appendChild(buildTable([{ key: "address", label }, { key: "messages", label: "Messages", width: "28%" }], rows));
-        if (!rows.length) column.appendChild(node("div", "adm-listempty", "No messages recorded."));
+        if (!rows.length) column.appendChild(node("div", "adm-listempty", t("No messages recorded.")));
         host.appendChild(column);
       }
     };
     for (const [hours, label] of [[24, "Last 24 hours"], [168, "Last 7 days"]]) {
       const control = button("", "adm-toolbar__action", () => show(hours, control));
-      control.append(icon("Clock"), node("span", "", label));
+      control.append(icon("Clock"), node("span", "", t(label)));
       bar.appendChild(control);
     }
     box.append(bar, host);
@@ -2499,6 +2502,47 @@
         pane.appendChild(form);
         if (detail.can_open.length) detailSection(pane, "this mailbox can open", detail.can_open.map((name) => ["", name]));
       }],
+      ["App passwords", async (pane) => {
+        note(pane, "Extra passwords for mail apps (IMAP, POP3, SMTP, calendars and contacts, ActiveSync). They never open the webmail. Revoking one stops only the app that uses it.");
+        if (box.redirect_only) return note(pane, "Forward-only addresses have no mailbox to sign in to.");
+        const data = await api(`${path}/app-passwords`);
+        const list = data.app_passwords || [];
+        if (list.length) {
+          for (const entry of list) {
+            const row = node("div", "adm-details__field");
+            const info = t("{name} - created {created}, last used {used}", { name: entry.name, created: fmtTime(entry.created), used: entry.last_used ? fmtTime(entry.last_used) : t("never") });
+            row.append(node("div", "adm-details__value", info), button("Revoke", "mt-btn", () => {
+              showConfirm("Revoke app password?", t("The app using \"{name}\" stops signing in.", { name: entry.name }), "Revoke", async () => {
+                try {
+                  await api(`${path}/app-passwords/${entry.id}`, "DELETE");
+                  toast("App password revoked.");
+                  render();
+                } catch (error) {
+                  handleError(error);
+                  return false;
+                }
+              });
+            }));
+            pane.appendChild(row);
+          }
+        } else {
+          note(pane, "No app passwords.");
+        }
+        const form = node("div", "adm-form");
+        const name = field(form, "Name", input("text", ""), "Which app or device it is for, for example \"phone\".");
+        const actions = node("div", "adm-form__actions");
+        actions.appendChild(button("Create app password", "mt-btn mt-btn--primary", async () => {
+          try {
+            const result = await api(`${path}/app-passwords`, "POST", { name: name.value.trim() });
+            showConfirm("Copy the app password now", t("{password}\n\nEnter it in the app instead of the mailbox password. It will not be shown again.", { password: result.password }), "Done", () => true, false);
+            render();
+          } catch (error) {
+            handleError(error);
+          }
+        }));
+        form.appendChild(actions);
+        pane.appendChild(form);
+      }],
     ];
     const bar = node("div", "adm-secnav");
     bar.setAttribute("role", "tablist");
@@ -2539,8 +2583,9 @@
     return element;
   }
 
-  // Grouped bars, one group per day; values from the daily counters.
-  function barChart(title, days, series) {
+  // Grouped bars, one group per x value (a day by default); a table of the
+  // same values follows for screen readers and copying.
+  function barChart(title, days, series, format = (day) => day.slice(5)) {
     const box = section(title);
     const width = 760;
     const height = 220;
@@ -2548,11 +2593,12 @@
     const max = Math.max(1, ...series.flatMap((s) => s.values));
     const groupWidth = (width - pad.left - pad.right) / Math.max(1, days.length);
     const barWidth = Math.max(2, (groupWidth - 6) / series.length);
-    const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": title, class: "adm-chart" });
+    const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": t(title), class: "adm-chart" });
+    const every = Math.ceil(days.length / 12);
     for (let i = 0; i <= 4; i += 1) {
       const y = pad.top + ((height - pad.top - pad.bottom) * i) / 4;
-      chart.appendChild(svg("line", { x1: pad.left, x2: width - pad.right, y1: y, y2: y, stroke: "#edebe9" }));
-      const label = svg("text", { x: pad.left - 6, y: y + 4, "text-anchor": "end", "font-size": 10, fill: "#605e5c" });
+      chart.appendChild(svg("line", { x1: pad.left, x2: width - pad.right, y1: y, y2: y, class: "adm-chart__grid" }));
+      const label = svg("text", { x: pad.left - 6, y: y + 4, "text-anchor": "end", "font-size": 10, class: "adm-chart__axis" });
       label.textContent = String(Math.round((max * (4 - i)) / 4));
       chart.appendChild(label);
     }
@@ -2567,8 +2613,9 @@
         bar.appendChild(tip);
         chart.appendChild(bar);
       });
-      const label = svg("text", { x: x0 + groupWidth / 2 - 3, y: height - pad.bottom + 14, "text-anchor": "middle", "font-size": 10, fill: "#605e5c" });
-      label.textContent = day.slice(5);
+      if (d % every) return;
+      const label = svg("text", { x: x0 + groupWidth / 2 - 3, y: height - pad.bottom + 14, "text-anchor": "middle", "font-size": 10, class: "adm-chart__axis" });
+      label.textContent = format(day);
       chart.appendChild(label);
     });
     box.appendChild(chart);
@@ -2581,6 +2628,11 @@
       legend.appendChild(item);
     });
     box.appendChild(legend);
+    const details = node("details", "adm-chart__table");
+    details.appendChild(node("summary", "", t("Show as table")));
+    const columns = [{ key: "x", label: "Time" }, ...series.map((s, k) => ({ key: `s${k}`, label: s.label }))];
+    details.appendChild(buildTable(columns, days.map((day, d) => Object.fromEntries([["x", day], ...series.map((s, k) => [`s${k}`, s.values[d] || 0])]))));
+    box.appendChild(details);
     return box;
   }
 
@@ -2958,11 +3010,11 @@
       }
     );
     main.appendChild(view.element);
-    // Addresses blocked after repeated failures (IMAP/POP3, 10 in 10 minutes, for 1 hour).
+    // Addresses blocked after repeated failures (limits: permissions > security).
     const blocked = await api("/logins/blocked").catch(() => ({ blocked: [] }));
     const panel = section("blocked addresses");
     const list = blocked.blocked || [];
-    if (!list.length) panel.appendChild(node("div", "adm-listempty", "No address is blocked. 10 failed IMAP or POP3 sign-ins within 10 minutes block an address for an hour."));
+    if (!list.length) panel.appendChild(node("div", "adm-listempty", t("No address is blocked. Repeated failed IMAP, POP3 or ManageSieve sign-ins block an address; the limits are under permissions > security.")));
     for (const entry of list) {
       const line = node("div", "adm-blocked");
       line.append(document.createTextNode(`${entry.ip} until ${new Date(entry.until * 1000).toLocaleString()} `));
@@ -2984,27 +3036,136 @@
   }
 
   async function loadTraffic(main) {
-    const status = await api("/status");
-    const buckets = (status.daily || []).slice().sort((a, b) => String(a.day).localeCompare(String(b.day)));
     main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }]));
+    const [traffic, status] = await Promise.all([
+      api("/trace/traffic").catch((error) => (error.status === 401 ? Promise.reject(error) : null)),
+      api("/status"),
+    ]);
+    if (traffic) {
+      const hours = traffic.hourly || [];
+      const days = traffic.daily || [];
+      const pick = (rows, key) => rows.map((row) => Number(row[key] || 0));
+      main.appendChild(barChart("messages per hour (24 hours, UTC)", hours.map((h) => h.at), [{ label: t("in"), values: pick(hours, "in") }, { label: t("out"), values: pick(hours, "out") }], (at) => at.slice(11, 13)));
+      main.appendChild(barChart("messages per day (30 days)", days.map((d) => d.day), [{ label: t("in"), values: pick(days, "in") }, { label: t("out"), values: pick(days, "out") }]));
+      main.appendChild(ratesPanel(days));
+    } else {
+      main.appendChild(node("div", "adm-listempty", t("Message trace is not available.")));
+    }
+    main.appendChild(topPanel());
+    const buckets = (status.daily || []).slice().sort((a, b) => String(a.day).localeCompare(String(b.day)));
+    main.appendChild(node("p", "adm-hint", t("The charts below count since the last restart (kept in memory).")));
     if (!buckets.length) {
-      main.appendChild(node("div", "adm-listempty", "No traffic recorded yet."));
+      main.appendChild(node("div", "adm-listempty", t("No traffic recorded yet.")));
       return;
     }
-    const days = buckets.map((b) => String(b.day));
-    const series = (pairs) => pairs.map(([key, label]) => ({ label, values: buckets.map((b) => Number((b.values || {})[key] || 0)) }));
-    main.appendChild(barChart("mail traffic", days, series([["smtp_messages", "received"], ["delivered", "delivered"], ["deferred", "deferred"], ["bounced", "bounced"]])));
-    main.appendChild(barChart("spam and rejections", days, series([["smtp_spam", "spam"], ["quarantined", "quarantined"], ["smtp_rejected", "rejected"]])));
-    main.appendChild(barChart("sign-ins", days, series([["auth_success", "successful"], ["auth_failure", "failed"]])));
-    const top = await api("/trace/top?days=7").catch(() => null);
-    if (top) {
-      for (const [key, title] of [["senders", "top senders (7 days)"], ["recipients", "top recipients (7 days)"]]) {
-        const box = section(title);
-        box.appendChild(buildTable([{ key: "address", label: "Address" }, { key: "messages", label: "Messages", width: "20%" }], top[key]));
-        if (!top[key].length) box.appendChild(node("div", "adm-listempty", "No messages recorded yet."));
-        main.appendChild(box);
+    const dayKeys = buckets.map((b) => String(b.day));
+    const series = (pairs) => pairs.map(([key, label]) => ({ label: t(label), values: buckets.map((b) => Number((b.values || {})[key] || 0)) }));
+    main.appendChild(barChart("mail traffic", dayKeys, series([["smtp_messages", "received"], ["delivered", "delivered"], ["deferred", "deferred"], ["bounced", "bounced"]])));
+    main.appendChild(barChart("spam and rejections", dayKeys, series([["smtp_spam", "spam"], ["quarantined", "quarantined"], ["smtp_rejected", "rejected"]])));
+    main.appendChild(barChart("sign-ins", dayKeys, series([["auth_success", "successful"], ["auth_failure", "failed"]])));
+  }
+
+  // Share of inbound attempts rejected, quarantined and refused as a virus,
+  // per day; junk is not part of the message trace.
+  function ratesPanel(days) {
+    const box = section("spam and virus rates (30 days)");
+    const share = (part, whole) => (whole ? `${((part * 100) / whole).toFixed(1)} % (${part})` : "-");
+    const rows = days.filter((d) => d.inbound).reverse().map((d) => ({
+      day: d.day,
+      inbound: d.inbound,
+      rejected: share(d.rejected, d.inbound),
+      quarantined: share(d.quarantined, d.inbound),
+      virus: share(d.virus, d.inbound),
+      junk: t("not recorded"),
+    }));
+    box.appendChild(node("p", "adm-hint", t("Of all inbound attempts. Rejected counts every reason (block lists, unknown recipients, spam score, virus), also refusals at MAIL FROM. Junk deliveries are not recorded in the message trace; the in-memory spam counter below has them since the last restart.")));
+    box.appendChild(buildTable([
+      { key: "day", label: "Day" },
+      { key: "inbound", label: "Inbound attempts" },
+      { key: "rejected", label: "Rejected" },
+      { key: "quarantined", label: "Quarantined" },
+      { key: "virus", label: "Virus" },
+      { key: "junk", label: "Junk" },
+    ], rows));
+    if (!rows.length) box.appendChild(node("div", "adm-listempty", t("No messages recorded.")));
+    return box;
+  }
+
+  const ALERT_RULES = { queue_jobs: "Queue backlog", queue_age: "Oldest queued message", disk: "Free disk space", certificate: "TLS certificate", sidecar_rspamd: "rspamd", sidecar_clamav: "ClamAV" };
+
+  async function loadAlerts(main) {
+    const data = await api("/alerts");
+    const current = data.settings || {};
+    const active = data.active || [];
+    main.appendChild(statusPanel("active alerts", active.length ? active.map((item) => [ALERT_RULES[item.rule] || item.rule, item.message, "bad"]) : [["Status", t(current.enabled ? "no condition is breached" : "alerting is off"), ""]]));
+    const form = node("form", "adm-form");
+    form.addEventListener("submit", (event) => event.preventDefault());
+    form.appendChild(node("div", "adm-form__intro", t("Checked every minute. One notice when a condition starts and one when it clears; a condition that starts again within the cooldown is announced only after it.")));
+    const rules = node("div", "adm-form__section");
+    rules.appendChild(node("h3", "", t("rules")));
+    const enabled = checkbox(rules, "Alerting on", current.enabled);
+    const number = (label, value, help) => {
+      const control = field(rules, label, input("number", value ?? 0), help);
+      control.min = "0";
+      return control;
+    };
+    const jobs = number("Queue: more than this many messages", current.queue_max_jobs, "0 turns the rule off.");
+    const age = number("Queue: oldest message older than (minutes)", current.queue_max_age_minutes, "0 turns the rule off.");
+    const disk = number("Free disk space below (%)", current.disk_min_free_percent, "The data volume, 0 to 50. 0 turns the rule off.");
+    const cert = number("Certificate expires in fewer than (days)", current.cert_min_days, "0 to 90. 0 turns the rule off.");
+    const sidecars = checkbox(rules, "rspamd or ClamAV does not answer", current.sidecars);
+    rules.appendChild(node("p", "adm-hint", t("The classifier and LLM sidecar has no health check, so it is not monitored.")));
+    const cooldown = number("Cooldown (minutes)", current.cooldown_minutes, "1 to 10080.");
+    form.appendChild(rules);
+    const channels = node("div", "adm-form__section");
+    channels.appendChild(node("h3", "", t("channels")));
+    const emails = field(channels, "Alert addresses", input("text", (current.emails || []).join(", ")), "Up to 10 addresses, separated by commas. Sent through the mail queue.");
+    const webhook = field(channels, "Webhook URL", input("url", ""), current.webhook ? t("Saved for {host}. Leave empty to keep it, or enter a new URL to replace it.", { host: current.webhook }) : t("An https:// address that receives a JSON POST. It must resolve to a public IP address; redirects are not followed."));
+    webhook.placeholder = "https://";
+    const removeHook = current.webhook ? checkbox(channels, "Remove the saved webhook", false) : null;
+    form.appendChild(channels);
+    const result = node("div", "adm-hint");
+    result.setAttribute("aria-live", "polite");
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save", "mt-btn mt-btn--primary", async () => {
+        const body = {
+          enabled: enabled.checked,
+          queue_max_jobs: Number(jobs.value),
+          queue_max_age_minutes: Number(age.value),
+          disk_min_free_percent: Number(disk.value),
+          cert_min_days: Number(cert.value),
+          sidecars: sidecars.checked,
+          cooldown_minutes: Number(cooldown.value),
+          emails: emails.value.split(/[\s,;]+/).filter(Boolean),
+        };
+        if (webhook.value.trim()) body.webhook_url = webhook.value.trim();
+        else if (removeHook?.checked) body.webhook_url = "";
+        try {
+          await api("/alerts", "PUT", body);
+          toast("Alert settings saved.");
+          render();
+        } catch (error) {
+          if (error.status === 400) toast(error.message, "error");
+          else handleError(error);
+        }
+      })
+    );
+    const test = button("Send test alert", "mt-btn", async () => {
+      test.disabled = true;
+      try {
+        const done = await api("/alerts/test", "POST");
+        result.replaceChildren(...(done.results || []).map((item) => node("div", "", `${item.channel}: ${item.ok ? t("sent") : t(item.error || "failed")}`)));
+      } catch (error) {
+        if (error.status === 400) toast(error.message, "error");
+        else handleError(error);
+      } finally {
+        test.disabled = false;
       }
-    }
+    });
+    actions.append(test, result);
+    form.appendChild(actions);
+    main.appendChild(form);
   }
 
   // Read-only view of the running configuration; changes go through the
@@ -3396,7 +3557,16 @@
 
   async function loadTokens(main) {
     const data = await api("/tokens");
-    const rows = (data.tokens || []).map((token) => ({ id: token.id, name: token.name, created: token.created_at }));
+    const when = (value) => (value ? new Date(value).toLocaleString() : t("never"));
+    const rows = (data.tokens || []).map((token) => ({
+      id: token.id,
+      name: token.name,
+      created: when(token.created_at),
+      expires: when(token.expires_at),
+      lastUsed: when(token.last_used_at),
+      owner: token.owner || "-",
+      scope: token.scope === "read" ? t("read-only") : t("full access"),
+    }));
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
     main.appendChild(
       toolbar(
@@ -3409,13 +3579,21 @@
               const wrapper = node("div", "adm-form adm-form--dialog");
               const name = field(wrapper, "Name", input("text", ""), "What the token is for, for example \"backup script\".");
               const days = field(wrapper, "Valid for (days)", input("number", "90"), "1 to 366 days. The token stops working when it expires or when you are disabled.");
+              const scope = document.createElement("select");
+              scope.className = "mt-select";
+              for (const [value, label] of [["full", "full access"], ["read", "read-only"]]) {
+                const option = node("option", "", t(label));
+                option.value = value;
+                scope.appendChild(option);
+              }
+              field(wrapper, "Access", scope, "A read-only token can only read (GET requests).");
               showDialog({
                 title: "New API token",
                 body: wrapper,
                 confirmLabel: "Create",
                 onConfirm: async () => {
                   try {
-                    const result = await api("/tokens", "POST", { name: name.value.trim(), days: Number(days.value) || 90 });
+                    const result = await api("/tokens", "POST", { name: name.value.trim(), days: Number(days.value) || 90, scope: scope.value });
                     showConfirm("Copy the token now", `${result.token}\n\nIt will not be shown again. Send it as: Authorization: Bearer <token>`, "Done", () => true);
                     render();
                     return true;
@@ -3453,17 +3631,187 @@
     );
     const view = listView(
       [
-        { key: "name", label: "Name", width: "60%" },
+        { key: "name", label: "Name", width: "34%" },
+        { key: "scope", label: "Access", width: "16%" },
+        { key: "lastUsed", label: "Last used", width: "25%" },
         { key: "created", label: "Created" },
       ],
       rows,
       (row, pane) => {
         pane.textContent = "";
         detailHead(pane, row.name, "API token", "active");
-        detailSection(pane, "token", [["Created", row.created]]);
+        detailSection(pane, "token", [["Access", row.scope], ["Owner", row.owner], ["Created", row.created], ["Expires", row.expires], ["Last used", row.lastUsed]]);
       }
     );
     main.appendChild(view.element);
+  }
+
+  async function loadSecurity(main) {
+    const [settings, alerts] = await Promise.all([api("/security"), api("/security/alerts").catch(() => null)]);
+    main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }]));
+    const save = async (body, done) => {
+      try {
+        await api("/security", "PUT", body);
+        toast(done);
+        render();
+      } catch (error) {
+        handleError(error);
+      }
+    };
+
+    const mfa = section("two-factor sign-in");
+    const mfaForm = node("div", "adm-form");
+    const required = checkbox(mfaForm, "Require two-factor sign-in for admin accounts", settings.require_mfa);
+    required.disabled = settings.require_mfa_forced;
+    mfaForm.appendChild(node("div", "adm-field__help", t(settings.require_mfa_forced
+      ? "ADMIN_REQUIRE_MFA=true in the server environment keeps this on."
+      : "Accounts without an authenticator app or passkey can then only set one up after signing in. You need one on your own account to turn this on.")));
+    const mfaActions = node("div", "adm-form__actions");
+    mfaActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({ require_mfa: required.checked }, "Two-factor setting saved.")));
+    mfaForm.appendChild(mfaActions);
+    mfa.appendChild(mfaForm);
+    main.appendChild(mfa);
+
+    const allow = section("admin IP allowlist");
+    const allowForm = node("div", "adm-form");
+    const list = textarea("192.0.2.0/24");
+    list.value = (settings.allowlist || []).join("\n");
+    field(allowForm, "Allowed addresses", list, "One address or network (CIDR) per line. Empty allows every address. The list must include your own address.");
+    allowForm.appendChild(node("div", "adm-field__help", t("Your address: {ip}", { ip: settings.client_ip || t("unknown") })));
+    if (settings.allowlist_disabled) allowForm.appendChild(node("div", "adm-form__notice", t("ADMIN_IP_ALLOWLIST=off in the server environment: the list is ignored.")));
+    const allowActions = node("div", "adm-form__actions");
+    allowActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({ allowlist: list.value.split(/[\s,]+/).filter(Boolean) }, "Allowlist saved.")));
+    allowForm.appendChild(allowActions);
+    allow.appendChild(allowForm);
+    main.appendChild(allow);
+
+    const lock = section("sign-in lockout");
+    const lockForm = node("div", "adm-form");
+    const attempts = field(lockForm, "Failed attempts", input("number", settings.lockout.attempts), "3 to 100, counted per client address.");
+    const windowSecs = field(lockForm, "Within (seconds)", input("number", settings.lockout.window_secs), "60 to 86400.");
+    const banSecs = field(lockForm, "Block for (seconds)", input("number", settings.lockout.ban_secs), "60 to 604800. Applies to IMAP, POP3 and ManageSieve.");
+    lockForm.appendChild(node("div", "adm-field__help", t("SMTP, webmail, calendar and ActiveSync sign-ins pause for the window after the same number of failures (now {attempts} in {window} s). Admin sign-ins have their own fixed limit.", { attempts: settings.throttle.attempts, window: settings.throttle.window_secs })));
+    const lockActions = node("div", "adm-form__actions");
+    lockActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({
+      lockout: { attempts: Number(attempts.value), window_secs: Number(windowSecs.value), ban_secs: Number(banSecs.value) },
+    }, "Lockout settings saved.")));
+    lockForm.appendChild(lockActions);
+    lock.appendChild(lockForm);
+    main.appendChild(lock);
+
+    const feed = section("security alerts (7 days)");
+    if (!alerts) {
+      feed.appendChild(node("div", "adm-listempty", t("Alerts are unavailable right now.")));
+    } else {
+      const kinds = {
+        new_sign_in_address: "Admin sign-in from a new address",
+        second_factor_removed: "Second factor removed",
+        security_setting_changed: "Security setting changed",
+        ban_lifted: "Blocked address released",
+      };
+      const rows = alerts.alerts.map((alert) => ({
+        at: new Date(alert.at).toLocaleString(),
+        kind: t(kinds[alert.kind] || alert.kind),
+        actor: alert.actor,
+        detail: [alert.action, alert.target, alert.client_ip].filter(Boolean).join(" · "),
+      }));
+      for (const ban of alerts.bans) rows.unshift({ at: "-", kind: t("Address blocked after failed sign-ins"), actor: "-", detail: t("{ip} until {time}", { ip: ban.ip, time: fmtTime(ban.until) }) });
+      if (alerts.many_failures) rows.unshift({ at: "-", kind: t("Many failed sign-ins"), actor: "-", detail: t("{count} failed mailbox sign-ins in the last 24 hours", { count: alerts.failed_last_day }) });
+      if (!rows.length) feed.appendChild(node("div", "adm-listempty", t("No security alerts.")));
+      else feed.appendChild(buildTable(
+        [{ key: "at", label: "Time", width: "20%" }, { key: "kind", label: "Alert", width: "28%" }, { key: "actor", label: "Who", width: "18%" }, { key: "detail", label: "Details" }],
+        rows.map((row, id) => ({ id, ...row }))
+      ));
+    }
+    main.appendChild(feed);
+  }
+
+  async function loadAudit(main) {
+    const filters = state.auditFilters || (state.auditFilters = { actor: "", action: "", from: "", to: "", q: "" });
+    const pages = [];
+    const form = node("div", "adm-form");
+    const actor = field(form, "Who", input("text", filters.actor), "Part of the actor, for example admin:ops.");
+    const action = field(form, "Action", input("text", filters.action), "Start of the action, for example token. or mailbox.");
+    const from = field(form, "Since", input("date", filters.from));
+    const to = field(form, "Until", input("date", filters.to));
+    const q = field(form, "Text", input("text", filters.q), "Searches the target, details and client address.");
+    const host = node("div");
+    const more = button("Load more", "mt-btn", () => fetchPage());
+    more.hidden = true;
+    const query = (before) => {
+      const params = new URLSearchParams();
+      if (filters.actor) params.set("actor", filters.actor);
+      if (filters.action) params.set("action", filters.action);
+      // Dates are local days; the end day is included.
+      if (filters.from) params.set("from", new Date(`${filters.from}T00:00:00`).toISOString());
+      if (filters.to) {
+        // Next local midnight (calendar day, so DST days stay whole).
+        const end = new Date(`${filters.to}T00:00:00`);
+        end.setDate(end.getDate() + 1);
+        params.set("to", end.toISOString());
+      }
+      if (filters.q) params.set("q", filters.q);
+      if (before) params.set("before", before);
+      return `/audit?${params}`;
+    };
+    const draw = () => {
+      const rows = pages.flat().map((entry) => ({
+        id: entry.id,
+        at: new Date(entry.at).toLocaleString(),
+        actor: entry.actor,
+        action: entry.action,
+        target: entry.target || "-",
+        ip: entry.client_ip || "-",
+        detail: JSON.stringify(entry.detail || {}),
+      }));
+      host.replaceChildren(rows.length
+        ? buildTable([{ key: "at", label: "Time", width: "18%" }, { key: "actor", label: "Who", width: "16%" }, { key: "action", label: "Action", width: "16%" }, { key: "target", label: "Target", width: "18%" }, { key: "ip", label: "Client IP", width: "12%" }, { key: "detail", label: "Details" }], rows)
+        : node("div", "adm-listempty", t("No audit entries match.")));
+    };
+    let next = null;
+    // A new search bumps the generation: older answers are dropped. One page
+    // load at a time, so "Load more" cannot fetch the same page twice.
+    let generation = 0;
+    let loading = false;
+    async function fetchPage(fresh = false) {
+      if (fresh) {
+        generation += 1;
+        pages.length = 0;
+        next = null;
+      } else if (loading) {
+        return;
+      }
+      const mine = generation;
+      loading = true;
+      more.disabled = true;
+      try {
+        const data = await api(query(next));
+        if (mine !== generation) return;
+        pages.push(data.entries || []);
+        next = data.next;
+        more.hidden = !next;
+        draw();
+      } catch (error) {
+        if (mine === generation) handleError(error);
+      } finally {
+        if (mine === generation) {
+          loading = false;
+          more.disabled = false;
+        }
+      }
+    }
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(button("Search", "mt-btn mt-btn--primary", () => {
+      Object.assign(filters, { actor: actor.value.trim(), action: action.value.trim(), from: from.value, to: to.value, q: q.value.trim() });
+      fetchPage(true);
+    }));
+    actions.appendChild(button("Clear", "mt-btn", () => {
+      state.auditFilters = null;
+      render();
+    }));
+    form.appendChild(actions);
+    main.append(form, host, more);
+    await fetchPage();
   }
 
   function roleText(role, domains) {

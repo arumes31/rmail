@@ -19,6 +19,7 @@
 
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -40,8 +41,8 @@ pub enum ThrottleError {
 
 pub struct FailureThrottle {
     key: [u8; 32],
-    max_failures: u32,
-    window_ms: u64,
+    max_failures: AtomicU32,
+    window_ms: AtomicU64,
     slots: Mutex<Vec<(u32, u64)>>,
     /// (fingerprint of the client-login key, last success ms); 0 = empty.
     known: Mutex<Vec<(u64, u64)>>,
@@ -63,11 +64,35 @@ impl FailureThrottle {
             .map_err(|_| ThrottleError::Unavailable)?;
         Ok(Self {
             key,
-            max_failures,
-            window_ms: window.as_millis() as u64,
+            max_failures: AtomicU32::new(max_failures),
+            window_ms: AtomicU64::new(window.as_millis() as u64),
             slots: Mutex::new(vec![(0, 0); SLOTS]),
             known: Mutex::new(vec![(0, 0); KNOWN_SLOTS]),
         })
+    }
+
+    fn max_failures(&self) -> u32 {
+        self.max_failures.load(Ordering::Relaxed)
+    }
+
+    /// The limits in force: (failures, window).
+    pub fn limits(&self) -> (u32, Duration) {
+        (
+            self.max_failures(),
+            Duration::from_millis(self.window_ms.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Change the limits at runtime (admin lockout settings); the same bounds
+    /// as [`Self::new`]. Counters already running keep their counts.
+    pub fn set_limits(&self, max_failures: u32, window: Duration) -> Result<(), ThrottleError> {
+        if !(1..=1_000).contains(&max_failures) || window.is_zero() {
+            return Err(ThrottleError::Unavailable);
+        }
+        self.max_failures.store(max_failures, Ordering::Relaxed);
+        self.window_ms
+            .store(window.as_millis() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     fn slot(&self, key: &str) -> usize {
@@ -102,7 +127,7 @@ impl FailureThrottle {
     /// Check and count happen under one lock, so concurrent guesses cannot
     /// all pass.
     pub fn reserve(&self, key: &str, now_ms: u64) -> Result<(), ThrottleError> {
-        self.reserve_all(&[(key, self.max_failures)], now_ms)
+        self.reserve_all(&[(key, self.max_failures())], now_ms)
     }
 
     /// [`Self::reserve`] for several keys with their own limits, all or
@@ -112,10 +137,11 @@ impl FailureThrottle {
             .iter()
             .map(|(key, limit)| (self.slot(key), *limit))
             .collect();
+        let window_ms = self.window_ms.load(Ordering::Relaxed);
         let mut slots = self.slots.lock().map_err(|_| ThrottleError::Unavailable)?;
         for &(slot, limit) in &wanted {
             let entry = &mut slots[slot];
-            if entry.0 == 0 || now_ms.saturating_sub(entry.1) >= self.window_ms {
+            if entry.0 == 0 || now_ms.saturating_sub(entry.1) >= window_ms {
                 *entry = (0, now_ms);
             }
             if entry.0 >= limit {
@@ -139,11 +165,11 @@ impl FailureThrottle {
         let cap = if self.known_client(keys, now_ms) {
             u32::MAX
         } else {
-            self.max_failures.saturating_mul(ACCOUNT_CAP_FACTOR)
+            self.max_failures().saturating_mul(ACCOUNT_CAP_FACTOR)
         };
-        let mut all = vec![(keys.client_login.as_str(), self.max_failures)];
+        let mut all = vec![(keys.client_login.as_str(), self.max_failures())];
         if let Some(client) = &keys.client {
-            all.push((client.as_str(), self.max_failures));
+            all.push((client.as_str(), self.max_failures()));
         }
         all.push((keys.account.as_str(), cap));
         self.reserve_all(&all, now_ms)
