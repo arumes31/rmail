@@ -429,6 +429,13 @@ impl ContentFilter {
         self.antispam.is_some()
     }
 
+    /// The local classifier's thresholds and whether it runs in observe mode.
+    pub fn classifier_thresholds(&self) -> Option<(crate::antispam::Thresholds, bool)> {
+        self.antispam
+            .as_ref()
+            .map(|config| (config.thresholds(), config.observe()))
+    }
+
     /// Live state of each configured scanner, for the admin center.
     pub async fn status(&self) -> serde_json::Value {
         let rspamd = match &self.rspamd {
@@ -511,7 +518,16 @@ impl ContentFilter {
             parts.auth_results_trusted = !parts.auth_results.is_empty();
             // No verdict: the sink holds the message and the scan is retried.
             match crate::antispam::evaluate_parts(config, parts).await {
-                Ok(outcome) if config.observe() => observe_classifier(&mut verdict, &outcome),
+                Ok(outcome) if config.observe() => {
+                    observe_classifier(&mut verdict, &outcome);
+                    crate::spam_admin::record_observed(
+                        classifier_label(outcome.verdict),
+                        &outcome,
+                        sender,
+                        recipients,
+                        message,
+                    );
+                }
                 Ok(outcome) => match outcome.verdict {
                     // A retry can never scan this message: Junk it now
                     // instead of holding it for 24 hours.
@@ -1467,20 +1483,21 @@ impl MxSink {
         let mut ruled;
         if let Some(rules) = &self.rules {
             // Never loaded (database down since start): defer, do not skip the policy.
-            let Some(rules) = rules.for_direction(true) else {
+            let Some(active) = rules.for_direction(true) else {
                 return DeliveryResult::Failed(Failure::temporary(
                     "4.3.0",
                     "Mail rules unavailable",
                 ));
             };
             let outcome = crate::mail_rules::evaluate(
-                &rules,
+                &active,
                 &crate::mail_rules::MessageFacts {
                     sender: self.sender.as_deref(),
                     recipients,
                     message,
                 },
             );
+            rules.record_hits(&outcome);
             if let Some(failure) = outcome.reject {
                 return DeliveryResult::Failed(failure);
             }
@@ -1713,6 +1730,14 @@ async fn scan_retry_one(
                 scan_pending: false,
             };
             observe_classifier(&mut verdict, &outcome);
+            let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
+            crate::spam_admin::record_observed(
+                classifier_label(outcome.verdict),
+                &outcome,
+                sender.as_deref(),
+                &rcpts,
+                &payload,
+            );
             scan.release_prefixed(&item.id, verdict.headers.as_bytes())?;
             return Ok(true);
         }

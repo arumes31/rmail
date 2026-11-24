@@ -999,20 +999,21 @@ impl SubmitSink {
         let mut message = message;
         if let Some(rules) = &self.services.rules {
             // Never loaded (database down since start): defer like inbound.
-            let Some(rules) = rules.for_direction(false) else {
+            let Some(active) = rules.for_direction(false) else {
                 return DeliveryResult::Failed(Failure::temporary(
                     "4.3.0",
                     "Mail rules unavailable",
                 ));
             };
             let outcome = crate::mail_rules::evaluate(
-                &rules,
+                &active,
                 &crate::mail_rules::MessageFacts {
                     sender: self.sender.as_deref(),
                     recipients,
                     message,
                 },
             );
+            rules.record_hits(&outcome);
             if let Some(failure) = outcome.reject {
                 return DeliveryResult::Failed(failure);
             }

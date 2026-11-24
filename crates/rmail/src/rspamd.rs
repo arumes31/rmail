@@ -589,6 +589,21 @@ impl RspamdClient {
         self.send(&payload).await.map(drop)
     }
 
+    /// `GET /stat` on the controller: statistics (Bayes statfiles, learn
+    /// counts) as raw JSON.
+    pub async fn stat(&self, password: Option<&str>) -> Result<Vec<u8>, RspamdError> {
+        let mut head = format!(
+            "GET /stat HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.config.authority()
+        );
+        if let Some(password) = password {
+            validate_context_value("Password", password)?;
+            push_context(&mut head, "Password", password);
+        }
+        head.push_str("\r\n");
+        self.send(head.as_bytes()).await
+    }
+
     /// `GET /ping` on this endpoint answers 2xx.
     pub async fn ping(&self) -> bool {
         let request = format!(

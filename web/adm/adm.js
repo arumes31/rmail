@@ -1340,6 +1340,7 @@
       priority: rule.priority,
       direction: rule.applies_to,
       state: rule.enabled ? "enabled" : "disabled",
+      hits: (data.hits || {})[rule.id] || 0,
       rule,
     }));
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
@@ -1363,6 +1364,7 @@
         [
           { label: "Refresh", icon: "Refresh", run: render },
           { label: "New", icon: "Add", run: () => ruleDialog() },
+          { label: "From template", icon: "Copy", run: () => templateDialog(data.templates || []) },
           { label: "Edit", icon: "Edit", run: () => (selected() ? ruleDialog(selected().rule) : toast("Select a rule first.", "warning")) },
           { label: "Delete", icon: "Delete", run: remove },
         ],
@@ -1373,8 +1375,9 @@
     const view = listView(
       [
         { key: "priority", label: "Priority", width: "10%" },
-        { key: "name", label: "Name", width: "45%" },
-        { key: "direction", label: "Applies to", width: "20%" },
+        { key: "name", label: "Name", width: "40%" },
+        { key: "direction", label: "Applies to", width: "18%" },
+        { key: "hits", label: "Hits", width: "10%" },
         { key: "state", label: "State", status: true },
       ],
       rows,
@@ -1386,10 +1389,172 @@
           ["If all of", describe(row.rule.conditions)],
           ["Then", describe(row.rule.actions)],
           ["Stop after match", row.rule.stop ? "Yes" : "No"],
+          ["Hits since start or last change", row.hits],
         ]);
       }
     );
     main.appendChild(view.element);
+    main.appendChild(ruleOrderPanel(data.rules || []));
+    main.appendChild(ruleTesterPanel());
+  }
+
+  // Drag (or move with the arrow buttons), then save: priorities become
+  // 10, 20, 30 ... and only the rules whose priority changed are saved.
+  function ruleOrderPanel(rules) {
+    const panel = section("order");
+    panel.appendChild(node("div", "adm-form__notice", t("Rules run from top to bottom. Drag a rule or use the arrow buttons, then save the order.")));
+    const order = rules.slice();
+    const list = node("ol", "adm-order");
+    let dragged = null;
+    const arrow = (iconName, label, run) => {
+      const control = button("", "mt-icon-btn", run);
+      control.title = t(label);
+      control.setAttribute("aria-label", t(label));
+      control.appendChild(icon(iconName));
+      return control;
+    };
+    const move = (from, to, focusLabel) => {
+      if (to < 0 || to >= order.length || from === to) return;
+      order.splice(to, 0, order.splice(from, 1)[0]);
+      draw();
+      if (focusLabel) list.children[to]?.querySelector(`[aria-label="${t(focusLabel)}"]:not(:disabled)`)?.focus();
+    };
+    function draw() {
+      list.textContent = "";
+      order.forEach((rule, index) => {
+        const item = node("li", "adm-order__item");
+        item.draggable = true;
+        item.addEventListener("dragstart", (event) => {
+          dragged = index;
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", String(index));
+        });
+        item.addEventListener("dragover", (event) => event.preventDefault());
+        item.addEventListener("drop", (event) => {
+          event.preventDefault();
+          if (dragged !== null) move(dragged, index);
+          dragged = null;
+        });
+        const up = arrow("ChevronUp", "Move up", () => move(index, index - 1, "Move up"));
+        const down = arrow("ChevronDown", "Move down", () => move(index, index + 1, "Move down"));
+        up.disabled = index === 0;
+        down.disabled = index === order.length - 1;
+        item.append(
+          node("span", "adm-order__name", rule.name),
+          node("span", "adm-order__meta", rule.enabled ? rule.applies_to : t("disabled")),
+          up,
+          down
+        );
+        list.appendChild(item);
+      });
+    }
+    draw();
+    panel.appendChild(list);
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save order", "mt-btn mt-btn--primary", async () => {
+        // Priorities only, all or none: other edits to a rule stay untouched.
+        const changed = order
+          .map((rule, index) => ({ id: rule.id, priority: (index + 1) * 10 }))
+          .filter((placed) => placed.priority !== rules.find((r) => r.id === placed.id).priority);
+        if (!changed.length) return toast("Rule order saved.");
+        try {
+          await api("/rules/order", "POST", changed);
+          toast("Rule order saved.");
+          render();
+        } catch (error) {
+          handleError(error);
+        }
+      })
+    );
+    panel.appendChild(actions);
+    return panel;
+  }
+
+  // Runs a sample message through the saved rules; nothing is delivered.
+  function ruleTesterPanel() {
+    const panel = section("test a message");
+    const form = node("div", "adm-form");
+    form.appendChild(node("div", "adm-form__notice", t("Checks a sample message against the saved rules and shows which match and what would happen. Nothing is delivered and hit counters do not change.")));
+    const direction = document.createElement("select");
+    direction.className = "mt-select";
+    for (const [value, label] of [["inbound", "Inbound (MX)"], ["outbound", "Outbound (submission)"]]) {
+      const option = node("option", "", t(label));
+      option.value = value;
+      direction.appendChild(option);
+    }
+    field(form, "Direction", direction);
+    const sender = field(form, "Sender", input("text", ""));
+    const recipients = field(form, "Recipients", input("text", ""), "Comma-separated addresses.");
+    const subject = field(form, "Subject", input("text", ""));
+    const message = field(
+      form,
+      "Message (optional)",
+      textarea("From: sender@example.com\nSubject: Hello\n\nBody"),
+      "Paste a full message with headers to test header and attachment conditions. When given, it is used instead of the subject field."
+    );
+    const result = node("div", "adm-form__notice");
+    result.hidden = true;
+    result.setAttribute("aria-live", "polite");
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Test", "mt-btn mt-btn--primary", async () => {
+        try {
+          const report = await api("/rules/test", "POST", {
+            direction: direction.value,
+            sender: sender.value.trim(),
+            recipients: recipients.value.split(/[\s,;]+/).filter(Boolean),
+            subject: subject.value,
+            message: message.value,
+          });
+          const outcome = [];
+          if (report.reject) outcome.push(t("Rejected: {text}", { text: report.reject }));
+          if (report.quarantine) outcome.push(t("Quarantined"));
+          if (report.junk) outcome.push(t("Delivered to Junk"));
+          if (report.headers) outcome.push(t("Adds headers: {headers}", { headers: report.headers.trim().replace(/\r\n/g, "; ") }));
+          if (!report.reject && report.recipients.length) outcome.push(t("Recipients: {list}", { list: report.recipients.join(", ") }));
+          result.textContent = report.matched.length
+            ? `${t("Matching rules: {names}.", { names: report.matched.map((m) => m.name).join(", ") })} ${outcome.join(" · ") || t("No change.")}`
+            : t("No rule matches this message.");
+          result.hidden = false;
+        } catch (error) {
+          if (error.status === 400) toast(error.message, "error");
+          else handleError(error);
+        }
+      })
+    );
+    form.append(actions, result);
+    panel.appendChild(form);
+    return panel;
+  }
+
+  function templateDialog(templates) {
+    if (!templates.length) return toast("No templates are available.", "warning");
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const pick = document.createElement("select");
+    pick.className = "mt-select";
+    templates.forEach((template, index) => {
+      const option = node("option", "", t(template.title));
+      option.value = String(index);
+      pick.appendChild(option);
+    });
+    field(wrapper, "Template", pick);
+    const about = node("div", "adm-form__notice");
+    const describe = () => (about.textContent = t(templates[Number(pick.value)].description));
+    pick.addEventListener("change", describe);
+    describe();
+    wrapper.appendChild(about);
+    showDialog({
+      title: "New rule from template",
+      body: wrapper,
+      confirmLabel: "Continue",
+      onConfirm: () => {
+        const template = templates[Number(pick.value)];
+        // No id: the editor saves it as a new rule (POST).
+        window.setTimeout(() => ruleDialog({ ...template.rule, name: t(template.rule.name) }), 0);
+        return true;
+      },
+    });
   }
 
   function ruleDialog(rule) {
@@ -1422,7 +1587,7 @@
     const enabled = checkbox(wrapper, "Enabled", rule ? rule.enabled : true);
     const stop = checkbox(wrapper, "Stop processing more rules after this one", rule ? rule.stop : false);
     showDialog({
-      title: rule ? `Edit ${rule.name}` : "New rule",
+      title: rule && rule.id ? `Edit ${rule.name}` : "New rule",
       body: wrapper,
       confirmLabel: "Save",
       onConfirm: async () => {
@@ -1442,7 +1607,7 @@
           return false;
         }
         try {
-          await api(rule ? `/rules/${rule.id}` : "/rules", rule ? "PUT" : "POST", body);
+          await api(rule && rule.id ? `/rules/${rule.id}` : "/rules", rule && rule.id ? "PUT" : "POST", body);
           toast("Rule saved.");
           render();
           return true;
@@ -1590,6 +1755,7 @@
     main.appendChild(form);
     main.appendChild(await spamDomainPanel(current));
     main.appendChild(await greylistPanel());
+    main.appendChild(await bayesPanel());
   }
 
   async function greylistPanel() {
@@ -2495,6 +2661,142 @@
     );
     host.appendChild(view.element);
     if (which === "malware") host.appendChild(await attachmentFilterPanel());
+    if (which === "classifier") host.appendChild(await observedPanel());
+  }
+
+  const VERDICT_LABELS = ["clean", "suspect", "spam", "phishing", "unavailable"];
+
+  async function observedPanel() {
+    const panel = section("observe-mode verdicts");
+    let data;
+    try {
+      data = await api("/antispam/observed");
+    } catch (error) {
+      if (!error.notConfigured) throw error;
+      return panel;
+    }
+    const entries = data.entries || [];
+    panel.appendChild(node("div", "adm-form__notice", t("The last {limit} verdicts of the classifier in observe mode (ANTISPAM_MODE=observe), kept in memory since the last restart. Only sender, recipient, subject, label and scores are kept, never the message body.", { limit: data.limit })));
+    const form = node("div", "adm-form");
+    const filter = document.createElement("select");
+    filter.className = "mt-select";
+    for (const value of ["", ...VERDICT_LABELS]) {
+      const option = node("option", "", value || t("All labels"));
+      option.value = value;
+      filter.appendChild(option);
+    }
+    field(form, "Label", filter);
+    panel.appendChild(form);
+    const score = (value) => (value === null || value === undefined ? "-" : Number(value).toFixed(3));
+    const rows = entries.map((entry, index) => ({
+      id: `observed-${index}`,
+      at: new Date(Number(entry.at_ms)).toLocaleString(),
+      sender: entry.sender || "-",
+      recipient: entry.recipients > 1 ? `${entry.recipient} (+${entry.recipients - 1})` : entry.recipient || "-",
+      subject: entry.subject || "-",
+      label: entry.label,
+      scores: `spam ${score(entry.spam)} · phishing ${score(entry.phishing)}${entry.llm_risk === null || entry.llm_risk === undefined ? "" : ` · LLM ${entry.llm_risk}`}`,
+      latency: `${entry.elapsed_ms} ms`,
+    }));
+    const columns = [
+      { key: "at", label: "Time", width: "15%" },
+      { key: "sender", label: "Sender", width: "17%" },
+      { key: "recipient", label: "Recipient", width: "17%" },
+      { key: "subject", label: "Subject", width: "19%" },
+      { key: "label", label: "Label", width: "9%", status: true },
+      { key: "scores", label: "Scores", width: "16%" },
+      { key: "latency", label: "Time taken" },
+    ];
+    const tableHost = node("div");
+    const draw = () => {
+      tableHost.textContent = "";
+      const visible = rows.filter((row) => !filter.value || row.label === filter.value);
+      tableHost.appendChild(visible.length ? buildTable(columns, visible) : node("div", "adm-listempty", t("There are no items to show.")));
+    };
+    filter.addEventListener("change", draw);
+    draw();
+    panel.appendChild(tableHost);
+    panel.appendChild(simulationPanel(entries, data.thresholds));
+    return panel;
+  }
+
+  // Mirrors the classifier policy on the raw scores: phishing at or above its
+  // threshold is quarantined, otherwise max(spam, phishing) at or above the
+  // spam threshold goes to Junk.
+  function simulationPanel(entries, live) {
+    const panel = section("threshold simulation");
+    const form = node("div", "adm-form");
+    form.appendChild(node("div", "adm-form__notice", t("How many of the verdicts above would go to Junk or quarantine at other classifier thresholds. An estimate from the raw classifier scores: the heuristic adjustment and the LLM opinion are not included.")));
+    const number = (label, value) => {
+      const control = input("number", value);
+      control.step = "0.01";
+      control.min = "0";
+      control.max = "1";
+      return field(form, label, control, "0 to 1.");
+    };
+    const junkAt = number("Junk from spam score", live ? live.spam : 0.65);
+    const quarantineAt = number("Quarantine from phishing score", live ? live.phishing : 0.9);
+    const result = node("div", "adm-form__notice");
+    result.setAttribute("aria-live", "polite");
+    const scored = entries.filter((entry) => typeof entry.spam === "number" && typeof entry.phishing === "number");
+    const update = () => {
+      const junkScore = Number(junkAt.value);
+      const quarantineScore = Number(quarantineAt.value);
+      let junk = 0;
+      let quarantine = 0;
+      for (const entry of scored) {
+        if (entry.phishing >= quarantineScore) quarantine += 1;
+        else if (Math.max(entry.spam, entry.phishing) >= junkScore) junk += 1;
+      }
+      result.textContent = t("Of {total} scored messages, {junk} would go to Junk, {quarantine} to quarantine and {inbox} to the inbox. {unscored} had no classifier score.", {
+        total: scored.length,
+        junk,
+        quarantine,
+        inbox: scored.length - junk - quarantine,
+        unscored: entries.length - scored.length,
+      });
+    };
+    junkAt.addEventListener("input", update);
+    quarantineAt.addEventListener("input", update);
+    update();
+    form.appendChild(result);
+    panel.appendChild(form);
+    return panel;
+  }
+
+  async function bayesPanel() {
+    const panel = section("Bayes statistics (rspamd)");
+    let data;
+    try {
+      data = await api("/antispam/bayes");
+    } catch (error) {
+      // Only a signed-out session leaves the page; other errors stay in this panel.
+      if (error.status === 401) throw error;
+      data = { available: false, reason: error.notConfigured ? "not configured" : error.message };
+    }
+    if (!data.available) {
+      panel.appendChild(node("div", "adm-listempty", t("Not available: {reason}.", { reason: t(data.reason || "not configured") })));
+      return panel;
+    }
+    panel.appendChild(node("div", "adm-form__notice", t("Scanned: {scanned} · learned: {learned}. Users train the filter by moving mail into or out of Junk.", { scanned: text(data.scanned), learned: text(data.learned) })));
+    const rows = (data.statfiles || []).map((file, index) => ({
+      id: index,
+      symbol: file.symbol || "-",
+      type: file.type || "-",
+      revision: text(file.revision),
+      users: text(file.users),
+    }));
+    panel.appendChild(
+      rows.length
+        ? buildTable([
+            { key: "symbol", label: "Class", width: "35%" },
+            { key: "type", label: "Backend", width: "20%" },
+            { key: "revision", label: "Learned messages", width: "25%" },
+            { key: "users", label: "Users" },
+          ], rows)
+        : node("div", "adm-listempty", t("rspamd reports no Bayes statistics."))
+    );
+    return panel;
   }
 
   // The common attachment filter is a mail flow rule with a fixed name, so
