@@ -1244,14 +1244,49 @@ Content-Type: application/octet-stream;\r\n name=\"x.exe\"\r\n\r\nMZ\r\n";
         ))
         .router();
         for (uri, body, token, expected) in [
-            ("/api/v1/admin/rules/test", r#"{"subject":"hi"}"#, false, StatusCode::UNAUTHORIZED),
+            (
+                "/api/v1/admin/rules/test",
+                r#"{"subject":"hi"}"#,
+                false,
+                StatusCode::UNAUTHORIZED,
+            ),
             // Authorized, but the database is down.
-            ("/api/v1/admin/rules/test", r#"{"subject":"hi"}"#, true, StatusCode::SERVICE_UNAVAILABLE),
-            ("/api/v1/admin/rules/order", r#"[{"id":1,"priority":10}]"#, false, StatusCode::UNAUTHORIZED),
-            ("/api/v1/admin/rules/order", r#"[{"id":1,"priority":10},{"id":1,"priority":20}]"#, true, StatusCode::BAD_REQUEST),
-            ("/api/v1/admin/rules/order", r#"[{"id":1,"priority":-1}]"#, true, StatusCode::BAD_REQUEST),
-            ("/api/v1/admin/rules/order", "[]", true, StatusCode::BAD_REQUEST),
-            ("/api/v1/admin/rules/order", r#"[{"id":1,"priority":10},{"id":2,"priority":20}]"#, true, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                "/api/v1/admin/rules/test",
+                r#"{"subject":"hi"}"#,
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                "/api/v1/admin/rules/order",
+                r#"[{"id":1,"priority":10}]"#,
+                false,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "/api/v1/admin/rules/order",
+                r#"[{"id":1,"priority":10},{"id":1,"priority":20}]"#,
+                true,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/v1/admin/rules/order",
+                r#"[{"id":1,"priority":-1}]"#,
+                true,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/v1/admin/rules/order",
+                "[]",
+                true,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/v1/admin/rules/order",
+                r#"[{"id":1,"priority":10},{"id":2,"priority":20}]"#,
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
         ] {
             let mut request = axum::http::Request::builder()
                 .method("POST")
