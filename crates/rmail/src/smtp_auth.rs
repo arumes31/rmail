@@ -162,6 +162,20 @@ struct GrantIdentity {
 enum CredentialSource {
     Main,
     Session(i64),
+    /// A mailbox app password (migration 50); only mail-client protocols
+    /// accept it ([`SmtpAuthenticator::authenticate_mail_client`]).
+    App(i64),
+}
+
+impl CredentialSource {
+    /// `credential_kind` and `credential_id` in `identity_smtp_credentials`.
+    fn kind_id(self) -> (&'static str, Option<i64>) {
+        match self {
+            Self::Main => ("main", None),
+            Self::Session(id) => ("session", Some(id)),
+            Self::App(id) => ("app", Some(id)),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -258,12 +272,50 @@ impl SmtpAuthenticator {
         result
     }
 
-    // The private future also provides an exact post-hash barrier to unit tests.
-    // It has no public hook, feature flag or ability to construct a proof.
+    /// [`Self::authenticate_grant`] that also accepts the mailbox's app
+    /// passwords. Only for mail clients (SMTP submission, CalDAV/CardDAV,
+    /// ActiveSync), never for the webmail or any password confirmation.
+    pub async fn authenticate_mail_client(
+        &self,
+        login: &str,
+        password: &[u8],
+    ) -> Result<Option<SmtpAuthGrant>, SmtpAuthError> {
+        let started = std::time::Instant::now();
+        let result = self.grant_inner(login, password, true, async {}).await;
+        crate::admin_session::pad_verification(started).await;
+        if let Ok(Some(grant)) = &result
+            && let CredentialSource::App(id) = grant.origin.source
+        {
+            // Last use for the admin list; throttled in SQL, off the reply path.
+            let options = self.options.clone();
+            tokio::spawn(async move {
+                if let Ok(mut connection) = PgConnection::connect_with(&options).await {
+                    let _ = sqlx::query("SELECT rmail.mailbox_app_password_used($1)")
+                        .bind(id)
+                        .execute(&mut connection)
+                        .await;
+                }
+            });
+        }
+        result
+    }
+
     async fn authenticate_grant_inner<F: Future<Output = ()> + Send>(
         &self,
         login: &str,
         password: &[u8],
+        after_hash: F,
+    ) -> Result<Option<SmtpAuthGrant>, SmtpAuthError> {
+        self.grant_inner(login, password, false, after_hash).await
+    }
+
+    // The private future also provides an exact post-hash barrier to unit tests.
+    // It has no public hook, feature flag or ability to construct a proof.
+    async fn grant_inner<F: Future<Output = ()> + Send>(
+        &self,
+        login: &str,
+        password: &[u8],
+        app_passwords: bool,
         after_hash: F,
     ) -> Result<Option<SmtpAuthGrant>, SmtpAuthError> {
         let deadline = Instant::now() + self.policy.total_timeout;
@@ -289,9 +341,12 @@ impl SmtpAuthenticator {
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
-        let candidates = timeout_at(deadline, self.lookup_grant_candidates(&address))
-            .await
-            .map_err(|_| SmtpAuthError::Timeout)??;
+        let candidates = timeout_at(
+            deadline,
+            self.lookup_grant_candidates(&address, app_passwords),
+        )
+        .await
+        .map_err(|_| SmtpAuthError::Timeout)??;
         if Instant::now() >= deadline {
             return Err(SmtpAuthError::Timeout);
         }
@@ -442,7 +497,7 @@ impl SmtpAuthenticator {
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
-        let candidates = timeout_at(deadline, self.lookup_grant_candidates(address))
+        let candidates = timeout_at(deadline, self.lookup_grant_candidates(address, false))
             .await
             .map_err(|_| SmtpAuthError::Timeout)??;
         let Some(main) = candidates
@@ -485,10 +540,7 @@ impl SmtpAuthenticator {
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
-        let (kind, id) = match grant.origin.source {
-            CredentialSource::Main => ("main", None),
-            CredentialSource::Session(id) => ("session", Some(id)),
-        };
+        let (kind, id) = grant.origin.source.kind_id();
         let result = timeout_at(deadline, async {
             let mut connection = PgConnection::connect_with(&self.options)
                 .await
@@ -568,10 +620,7 @@ impl SmtpAuthenticator {
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
-        let (kind, id) = match grant.origin.source {
-            CredentialSource::Main => ("main", None),
-            CredentialSource::Session(id) => ("session", Some(id)),
-        };
+        let (kind, id) = grant.origin.source.kind_id();
         let result = timeout_at(deadline, async {
             let mut connection = PgConnection::connect_with(&self.options)
                 .await
@@ -677,15 +726,17 @@ impl SmtpAuthenticator {
         Ok(result)
     }
 
+    /// Credential rows of `address`; app passwords only with `app_passwords`.
     async fn lookup_grant_candidates(
         &self,
         address: &str,
+        app_passwords: bool,
     ) -> Result<Vec<GrantCandidate>, SmtpAuthError> {
         let mut connection = PgConnection::connect_with(&self.options)
             .await
             .map_err(|_| SmtpAuthError::Unavailable)?;
-        let rows = sqlx::query("SELECT generation_id,account_auth_version,generation_auth_version,activation_auth_version,credential_kind,credential_id,credential_auth_version,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM rmail.identity_smtp_credentials_for($1) WHERE address=$1 LIMIT $2")
-            .bind(address).bind((self.policy.max_candidates + 1) as i64)
+        let rows = sqlx::query("SELECT generation_id,account_auth_version,generation_auth_version,activation_auth_version,credential_kind,credential_id,credential_auth_version,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM rmail.identity_smtp_credentials_for($1) WHERE address=$1 AND (credential_kind<>'app' OR $3) LIMIT $2")
+            .bind(address).bind((self.policy.max_candidates + 1) as i64).bind(app_passwords)
             .fetch_all(&mut connection).await.map_err(|_| SmtpAuthError::Unavailable)?;
         if rows.len() > self.policy.max_candidates {
             return Err(SmtpAuthError::LimitExceeded);
@@ -742,17 +793,11 @@ impl SmtpAuthenticator {
     ) -> Result<Option<CredentialOrigin>, SmtpAuthError> {
         let kinds: Vec<&str> = origins
             .iter()
-            .map(|origin| match origin.source {
-                CredentialSource::Main => "main",
-                CredentialSource::Session(_) => "session",
-            })
+            .map(|origin| origin.source.kind_id().0)
             .collect();
         let ids: Vec<Option<i64>> = origins
             .iter()
-            .map(|origin| match origin.source {
-                CredentialSource::Main => None,
-                CredentialSource::Session(id) => Some(id),
-            })
+            .map(|origin| origin.source.kind_id().1)
             .collect();
         let versions: Vec<i64> = origins.iter().map(|origin| origin.version).collect();
         let mut connection = PgConnection::connect_with(&self.options)
@@ -777,6 +822,7 @@ fn origin_from_row(row: &sqlx::postgres::PgRow) -> Result<CredentialOrigin, Smtp
     let source = match (kind.as_str(), id) {
         ("main", None) => CredentialSource::Main,
         ("session", Some(id)) => CredentialSource::Session(id),
+        ("app", Some(id)) => CredentialSource::App(id),
         _ => return Err(SmtpAuthError::Unavailable),
     };
     let version = row

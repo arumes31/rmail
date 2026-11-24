@@ -826,7 +826,7 @@ impl RecipientSink for SubmitSink {
         let auth = &self.services.auth;
         let grant = match self
             .runtime
-            .block_on(auth.authenticate_grant(login, password))
+            .block_on(auth.authenticate_mail_client(login, password))
         {
             Ok(Some(grant)) => grant,
             Ok(None)

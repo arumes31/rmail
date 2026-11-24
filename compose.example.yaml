@@ -140,7 +140,10 @@ services:
       # login throttling see real client IPs instead of one proxy IP.
       HTTP_TRUSTED_PROXIES: "${HTTP_TRUSTED_PROXIES:?}"
       # Admins without TOTP or a passkey may only enrol one until they do.
-      ADMIN_REQUIRE_MFA: "${ADMIN_REQUIRE_MFA:-true}"
+      # Empty: on, switchable in the admin center; true: always on.
+      ADMIN_REQUIRE_MFA: "${ADMIN_REQUIRE_MFA:-}"
+      # off ignores the admin IP allowlist (escape hatch after a lockout).
+      ADMIN_IP_ALLOWLIST: "${ADMIN_IP_ALLOWLIST:-}"
       RMAIL_SECRET_KEY_FILE: /run/secrets/rmail-secret-key
       # Message trace keeps sender/recipient/status for 30 days; subjects too
       # only when this is true.

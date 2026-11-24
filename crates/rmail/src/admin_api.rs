@@ -196,8 +196,18 @@ pub fn with_auth_scoped(
             // or as domain-scoped (domain admins).
             let marker = crate::admin_session::READ_ONLY_MARKER;
             let scope_marker = crate::admin_scope::DOMAIN_MARKER;
+            let safe_marker = crate::admin_session::SAFE_METHOD_MARKER;
             request.headers_mut().remove(marker);
             request.headers_mut().remove(scope_marker);
+            request.headers_mut().remove(safe_marker);
+            if matches!(
+                *request.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD
+            ) {
+                request
+                    .headers_mut()
+                    .insert(safe_marker, HeaderValue::from_static("1"));
+            }
             // Viewers also manage their own passkeys (those handlers act only
             // on the session's account).
             let own_passkeys = request

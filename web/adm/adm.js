@@ -192,7 +192,7 @@
     },
     {
       id: "permissions", label: "permissions", icon: "Permissions",
-      children: [["permissions/adminroles", "admin accounts"], ["permissions/apitokens", "API tokens"]],
+      children: [["permissions/adminroles", "admin accounts"], ["permissions/apitokens", "API tokens"], ["permissions/security", "security"], ["permissions/audit", "audit log"]],
     },
     {
       id: "organization", label: "organization", icon: "Org",
@@ -246,7 +246,9 @@
     "mailflow/remotedomains": { title: "remote domains", description: "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.", load: loadRemoteDomains },
     "mailflow/sendconnectors": { title: "send connectors", description: "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.", load: loadRelays },
     "servers/databases": { title: "databases", description: "Version of this server and the state of its PostgreSQL database.", load: loadDatabases },
-    "permissions/apitokens": { title: "API tokens", description: "Bearer tokens for scripts and automation. They have full admin rights; a token is shown only once.", load: loadTokens },
+    "permissions/apitokens": { title: "API tokens", description: "Bearer tokens for scripts and automation, with full or read-only admin rights; a token is shown only once.", load: loadTokens },
+    "permissions/security": { title: "security", description: "Two-factor enforcement, the admin IP allowlist, sign-in lockout and security alerts.", load: loadSecurity },
+    "permissions/audit": { title: "audit log", description: "Every admin change: who, what, when and from where.", load: loadAudit },
     "permissions/adminroles": { title: "admin accounts", description: "Accounts that can sign in to this admin center. They are separate from mailboxes.", load: loadAdmins },
     "recipients/migration": { title: "migration", description: "Copy mail from another IMAP server into a mailbox, folder by folder with flags. Running a job again copies only new mail.", load: loadMigration },
     "recipients/groups": { title: "aliases & groups", description: "Addresses without a mailbox that forward to one address (alias) or many (distribution group).", load: loadGroups },
@@ -2419,6 +2421,47 @@
         pane.appendChild(form);
         if (detail.can_open.length) detailSection(pane, "this mailbox can open", detail.can_open.map((name) => ["", name]));
       }],
+      ["App passwords", async (pane) => {
+        note(pane, "Extra passwords for mail apps (IMAP, POP3, SMTP, calendars and contacts, ActiveSync). They never open the webmail. Revoking one stops only the app that uses it.");
+        if (box.redirect_only) return note(pane, "Forward-only addresses have no mailbox to sign in to.");
+        const data = await api(`${path}/app-passwords`);
+        const list = data.app_passwords || [];
+        if (list.length) {
+          for (const entry of list) {
+            const row = node("div", "adm-details__field");
+            const info = t("{name} - created {created}, last used {used}", { name: entry.name, created: fmtTime(entry.created), used: entry.last_used ? fmtTime(entry.last_used) : t("never") });
+            row.append(node("div", "adm-details__value", info), button("Revoke", "mt-btn", () => {
+              showConfirm("Revoke app password?", t("The app using \"{name}\" stops signing in.", { name: entry.name }), "Revoke", async () => {
+                try {
+                  await api(`${path}/app-passwords/${entry.id}`, "DELETE");
+                  toast("App password revoked.");
+                  render();
+                } catch (error) {
+                  handleError(error);
+                  return false;
+                }
+              });
+            }));
+            pane.appendChild(row);
+          }
+        } else {
+          note(pane, "No app passwords.");
+        }
+        const form = node("div", "adm-form");
+        const name = field(form, "Name", input("text", ""), "Which app or device it is for, for example \"phone\".");
+        const actions = node("div", "adm-form__actions");
+        actions.appendChild(button("Create app password", "mt-btn mt-btn--primary", async () => {
+          try {
+            const result = await api(`${path}/app-passwords`, "POST", { name: name.value.trim() });
+            showConfirm("Copy the app password now", t("{password}\n\nEnter it in the app instead of the mailbox password. It will not be shown again.", { password: result.password }), "Done", () => true, false);
+            render();
+          } catch (error) {
+            handleError(error);
+          }
+        }));
+        form.appendChild(actions);
+        pane.appendChild(form);
+      }],
     ];
     const bar = node("div", "adm-secnav");
     bar.setAttribute("role", "tablist");
@@ -2878,11 +2921,11 @@
       }
     );
     main.appendChild(view.element);
-    // Addresses blocked after repeated failures (IMAP/POP3, 10 in 10 minutes, for 1 hour).
+    // Addresses blocked after repeated failures (limits: permissions > security).
     const blocked = await api("/logins/blocked").catch(() => ({ blocked: [] }));
     const panel = section("blocked addresses");
     const list = blocked.blocked || [];
-    if (!list.length) panel.appendChild(node("div", "adm-listempty", "No address is blocked. 10 failed IMAP or POP3 sign-ins within 10 minutes block an address for an hour."));
+    if (!list.length) panel.appendChild(node("div", "adm-listempty", t("No address is blocked. Repeated failed IMAP, POP3 or ManageSieve sign-ins block an address; the limits are under permissions > security.")));
     for (const entry of list) {
       const line = node("div", "adm-blocked");
       line.append(document.createTextNode(`${entry.ip} until ${new Date(entry.until * 1000).toLocaleString()} `));
@@ -3316,7 +3359,16 @@
 
   async function loadTokens(main) {
     const data = await api("/tokens");
-    const rows = (data.tokens || []).map((token) => ({ id: token.id, name: token.name, created: token.created_at }));
+    const when = (value) => (value ? new Date(value).toLocaleString() : t("never"));
+    const rows = (data.tokens || []).map((token) => ({
+      id: token.id,
+      name: token.name,
+      created: when(token.created_at),
+      expires: when(token.expires_at),
+      lastUsed: when(token.last_used_at),
+      owner: token.owner || "-",
+      scope: token.scope === "read" ? t("read-only") : t("full access"),
+    }));
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
     main.appendChild(
       toolbar(
@@ -3329,13 +3381,21 @@
               const wrapper = node("div", "adm-form adm-form--dialog");
               const name = field(wrapper, "Name", input("text", ""), "What the token is for, for example \"backup script\".");
               const days = field(wrapper, "Valid for (days)", input("number", "90"), "1 to 366 days. The token stops working when it expires or when you are disabled.");
+              const scope = document.createElement("select");
+              scope.className = "mt-select";
+              for (const [value, label] of [["full", "full access"], ["read", "read-only"]]) {
+                const option = node("option", "", t(label));
+                option.value = value;
+                scope.appendChild(option);
+              }
+              field(wrapper, "Access", scope, "A read-only token can only read (GET requests).");
               showDialog({
                 title: "New API token",
                 body: wrapper,
                 confirmLabel: "Create",
                 onConfirm: async () => {
                   try {
-                    const result = await api("/tokens", "POST", { name: name.value.trim(), days: Number(days.value) || 90 });
+                    const result = await api("/tokens", "POST", { name: name.value.trim(), days: Number(days.value) || 90, scope: scope.value });
                     showConfirm("Copy the token now", `${result.token}\n\nIt will not be shown again. Send it as: Authorization: Bearer <token>`, "Done", () => true);
                     render();
                     return true;
@@ -3373,17 +3433,187 @@
     );
     const view = listView(
       [
-        { key: "name", label: "Name", width: "60%" },
+        { key: "name", label: "Name", width: "34%" },
+        { key: "scope", label: "Access", width: "16%" },
+        { key: "lastUsed", label: "Last used", width: "25%" },
         { key: "created", label: "Created" },
       ],
       rows,
       (row, pane) => {
         pane.textContent = "";
         detailHead(pane, row.name, "API token", "active");
-        detailSection(pane, "token", [["Created", row.created]]);
+        detailSection(pane, "token", [["Access", row.scope], ["Owner", row.owner], ["Created", row.created], ["Expires", row.expires], ["Last used", row.lastUsed]]);
       }
     );
     main.appendChild(view.element);
+  }
+
+  async function loadSecurity(main) {
+    const [settings, alerts] = await Promise.all([api("/security"), api("/security/alerts").catch(() => null)]);
+    main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }]));
+    const save = async (body, done) => {
+      try {
+        await api("/security", "PUT", body);
+        toast(done);
+        render();
+      } catch (error) {
+        handleError(error);
+      }
+    };
+
+    const mfa = section("two-factor sign-in");
+    const mfaForm = node("div", "adm-form");
+    const required = checkbox(mfaForm, "Require two-factor sign-in for admin accounts", settings.require_mfa);
+    required.disabled = settings.require_mfa_forced;
+    mfaForm.appendChild(node("div", "adm-field__help", t(settings.require_mfa_forced
+      ? "ADMIN_REQUIRE_MFA=true in the server environment keeps this on."
+      : "Accounts without an authenticator app or passkey can then only set one up after signing in. You need one on your own account to turn this on.")));
+    const mfaActions = node("div", "adm-form__actions");
+    mfaActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({ require_mfa: required.checked }, "Two-factor setting saved.")));
+    mfaForm.appendChild(mfaActions);
+    mfa.appendChild(mfaForm);
+    main.appendChild(mfa);
+
+    const allow = section("admin IP allowlist");
+    const allowForm = node("div", "adm-form");
+    const list = textarea("192.0.2.0/24");
+    list.value = (settings.allowlist || []).join("\n");
+    field(allowForm, "Allowed addresses", list, "One address or network (CIDR) per line. Empty allows every address. The list must include your own address.");
+    allowForm.appendChild(node("div", "adm-field__help", t("Your address: {ip}", { ip: settings.client_ip || t("unknown") })));
+    if (settings.allowlist_disabled) allowForm.appendChild(node("div", "adm-form__notice", t("ADMIN_IP_ALLOWLIST=off in the server environment: the list is ignored.")));
+    const allowActions = node("div", "adm-form__actions");
+    allowActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({ allowlist: list.value.split(/[\s,]+/).filter(Boolean) }, "Allowlist saved.")));
+    allowForm.appendChild(allowActions);
+    allow.appendChild(allowForm);
+    main.appendChild(allow);
+
+    const lock = section("sign-in lockout");
+    const lockForm = node("div", "adm-form");
+    const attempts = field(lockForm, "Failed attempts", input("number", settings.lockout.attempts), "3 to 100, counted per client address.");
+    const windowSecs = field(lockForm, "Within (seconds)", input("number", settings.lockout.window_secs), "60 to 86400.");
+    const banSecs = field(lockForm, "Block for (seconds)", input("number", settings.lockout.ban_secs), "60 to 604800. Applies to IMAP, POP3 and ManageSieve.");
+    lockForm.appendChild(node("div", "adm-field__help", t("SMTP, webmail, calendar and ActiveSync sign-ins pause for the window after the same number of failures (now {attempts} in {window} s). Admin sign-ins have their own fixed limit.", { attempts: settings.throttle.attempts, window: settings.throttle.window_secs })));
+    const lockActions = node("div", "adm-form__actions");
+    lockActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({
+      lockout: { attempts: Number(attempts.value), window_secs: Number(windowSecs.value), ban_secs: Number(banSecs.value) },
+    }, "Lockout settings saved.")));
+    lockForm.appendChild(lockActions);
+    lock.appendChild(lockForm);
+    main.appendChild(lock);
+
+    const feed = section("security alerts (7 days)");
+    if (!alerts) {
+      feed.appendChild(node("div", "adm-listempty", t("Alerts are unavailable right now.")));
+    } else {
+      const kinds = {
+        new_sign_in_address: "Admin sign-in from a new address",
+        second_factor_removed: "Second factor removed",
+        security_setting_changed: "Security setting changed",
+        ban_lifted: "Blocked address released",
+      };
+      const rows = alerts.alerts.map((alert) => ({
+        at: new Date(alert.at).toLocaleString(),
+        kind: t(kinds[alert.kind] || alert.kind),
+        actor: alert.actor,
+        detail: [alert.action, alert.target, alert.client_ip].filter(Boolean).join(" · "),
+      }));
+      for (const ban of alerts.bans) rows.unshift({ at: "-", kind: t("Address blocked after failed sign-ins"), actor: "-", detail: t("{ip} until {time}", { ip: ban.ip, time: fmtTime(ban.until) }) });
+      if (alerts.many_failures) rows.unshift({ at: "-", kind: t("Many failed sign-ins"), actor: "-", detail: t("{count} failed mailbox sign-ins in the last 24 hours", { count: alerts.failed_last_day }) });
+      if (!rows.length) feed.appendChild(node("div", "adm-listempty", t("No security alerts.")));
+      else feed.appendChild(buildTable(
+        [{ key: "at", label: "Time", width: "20%" }, { key: "kind", label: "Alert", width: "28%" }, { key: "actor", label: "Who", width: "18%" }, { key: "detail", label: "Details" }],
+        rows.map((row, id) => ({ id, ...row }))
+      ));
+    }
+    main.appendChild(feed);
+  }
+
+  async function loadAudit(main) {
+    const filters = state.auditFilters || (state.auditFilters = { actor: "", action: "", from: "", to: "", q: "" });
+    const pages = [];
+    const form = node("div", "adm-form");
+    const actor = field(form, "Who", input("text", filters.actor), "Part of the actor, for example admin:ops.");
+    const action = field(form, "Action", input("text", filters.action), "Start of the action, for example token. or mailbox.");
+    const from = field(form, "Since", input("date", filters.from));
+    const to = field(form, "Until", input("date", filters.to));
+    const q = field(form, "Text", input("text", filters.q), "Searches the target, details and client address.");
+    const host = node("div");
+    const more = button("Load more", "mt-btn", () => fetchPage());
+    more.hidden = true;
+    const query = (before) => {
+      const params = new URLSearchParams();
+      if (filters.actor) params.set("actor", filters.actor);
+      if (filters.action) params.set("action", filters.action);
+      // Dates are local days; the end day is included.
+      if (filters.from) params.set("from", new Date(`${filters.from}T00:00:00`).toISOString());
+      if (filters.to) {
+        // Next local midnight (calendar day, so DST days stay whole).
+        const end = new Date(`${filters.to}T00:00:00`);
+        end.setDate(end.getDate() + 1);
+        params.set("to", end.toISOString());
+      }
+      if (filters.q) params.set("q", filters.q);
+      if (before) params.set("before", before);
+      return `/audit?${params}`;
+    };
+    const draw = () => {
+      const rows = pages.flat().map((entry) => ({
+        id: entry.id,
+        at: new Date(entry.at).toLocaleString(),
+        actor: entry.actor,
+        action: entry.action,
+        target: entry.target || "-",
+        ip: entry.client_ip || "-",
+        detail: JSON.stringify(entry.detail || {}),
+      }));
+      host.replaceChildren(rows.length
+        ? buildTable([{ key: "at", label: "Time", width: "18%" }, { key: "actor", label: "Who", width: "16%" }, { key: "action", label: "Action", width: "16%" }, { key: "target", label: "Target", width: "18%" }, { key: "ip", label: "Client IP", width: "12%" }, { key: "detail", label: "Details" }], rows)
+        : node("div", "adm-listempty", t("No audit entries match.")));
+    };
+    let next = null;
+    // A new search bumps the generation: older answers are dropped. One page
+    // load at a time, so "Load more" cannot fetch the same page twice.
+    let generation = 0;
+    let loading = false;
+    async function fetchPage(fresh = false) {
+      if (fresh) {
+        generation += 1;
+        pages.length = 0;
+        next = null;
+      } else if (loading) {
+        return;
+      }
+      const mine = generation;
+      loading = true;
+      more.disabled = true;
+      try {
+        const data = await api(query(next));
+        if (mine !== generation) return;
+        pages.push(data.entries || []);
+        next = data.next;
+        more.hidden = !next;
+        draw();
+      } catch (error) {
+        if (mine === generation) handleError(error);
+      } finally {
+        if (mine === generation) {
+          loading = false;
+          more.disabled = false;
+        }
+      }
+    }
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(button("Search", "mt-btn mt-btn--primary", () => {
+      Object.assign(filters, { actor: actor.value.trim(), action: action.value.trim(), from: from.value, to: to.value, q: q.value.trim() });
+      fetchPage(true);
+    }));
+    actions.appendChild(button("Clear", "mt-btn", () => {
+      state.auditFilters = null;
+      render();
+    }));
+    form.appendChild(actions);
+    main.append(form, host, more);
+    await fetchPage();
   }
 
   function roleText(role, domains) {
