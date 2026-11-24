@@ -212,7 +212,7 @@
     },
     {
       id: "reporting", label: "reporting", icon: "BarChartVertical",
-      children: [["reporting/traffic", "mail traffic"], ["reporting/logins", "sign-in log"], ["reporting/mailboxusage", "mailbox usage"], ["reporting/status", "server status"]],
+      children: [["reporting/traffic", "mail traffic"], ["reporting/logins", "sign-in log"], ["reporting/mailboxusage", "mailbox usage"], ["reporting/status", "server status"], ["reporting/alerts", "alerting"]],
     },
     {
       id: "servers", label: "servers", icon: "Server",
@@ -241,7 +241,8 @@
     "protection/malware": { title: "malware filter", description: "Virus and spam scanners checking inbound mail. Infected mail is rejected; a configured scanner that does not answer defers mail (451) instead of letting it through.", load: (main) => loadScanners("malware", main) },
     "protection/llmantispam": { title: "LLM antispam", description: "The optional local classifier and LLM second opinion (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). It can only make handling stricter.", load: (main) => loadScanners("classifier", main) },
     "reporting/logins": { title: "sign-in log", description: "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
-    "reporting/traffic": { title: "mail traffic", description: "Messages, spam and delivery results per day.", load: loadTraffic },
+    "reporting/traffic": { title: "mail traffic", description: "Messages in and out per hour and day, reject and virus rates, and the busiest senders and recipients (from the message trace, last 30 days).", load: loadTraffic },
+    "reporting/alerts": { title: "alerting", description: "Notices by webhook and mail when the queue backs up, disk space runs low, the certificate is about to expire or a scanner stops answering.", load: loadAlerts },
     "servers/dns": { title: "DNS health", description: "The DNS records each accepted domain needs, compared with what other mail servers see, a health score, and the blocklist status of the server IPs.", load: loadDnsHealth },
     "mailflow/remotedomains": { title: "remote domains", description: "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.", load: loadRemoteDomains },
     "mailflow/sendconnectors": { title: "send connectors", description: "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.", load: loadRelays },
@@ -775,7 +776,7 @@
         return;
       }
       host.textContent = "";
-      for (const [key, label] of [["senders", "Sender"], ["recipients", "Recipient"], ["clients", "Client IP"]]) {
+      for (const [key, label] of [["senders", "Sender"], ["recipients", "Recipient"], ["clients", "Client IP"], ["sender_domains", "Sender domain"], ["recipient_domains", "Recipient domain"]]) {
         const rows = data[key] || [];
         const column = node("div", "adm-toplist");
         column.appendChild(buildTable([{ key: "address", label }, { key: "messages", label: "Messages", width: "28%" }], rows));
@@ -2503,8 +2504,9 @@
     return element;
   }
 
-  // Grouped bars, one group per day; values from the daily counters.
-  function barChart(title, days, series) {
+  // Grouped bars, one group per x value (a day by default); a table of the
+  // same values follows for screen readers and copying.
+  function barChart(title, days, series, format = (day) => day.slice(5)) {
     const box = section(title);
     const width = 760;
     const height = 220;
@@ -2515,6 +2517,7 @@
     const groupWidth = (width - pad.left - pad.right) / Math.max(1, days.length);
     const barWidth = Math.max(2, (groupWidth - 6) / series.length);
     const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": t(title), class: "adm-chart" });
+    const every = Math.ceil(days.length / 12);
     for (let i = 0; i <= 4; i += 1) {
       const y = pad.top + ((height - pad.top - pad.bottom) * i) / 4;
       chart.appendChild(svg("line", { x1: pad.left, x2: width - pad.right, y1: y, y2: y, class: "adm-chart__grid" }));
@@ -2533,8 +2536,9 @@
         bar.appendChild(tip);
         chart.appendChild(bar);
       });
+      if (d % every) return;
       const label = svg("text", { x: x0 + groupWidth / 2 - 3, y: height - pad.bottom + 14, "text-anchor": "middle", "font-size": 10, class: "adm-chart__axis" });
-      label.textContent = day.slice(5);
+      label.textContent = format(day);
       chart.appendChild(label);
     });
     box.appendChild(chart);
@@ -2547,6 +2551,11 @@
       legend.appendChild(item);
     });
     box.appendChild(legend);
+    const details = node("details", "adm-chart__table");
+    details.appendChild(node("summary", "", t("Show as table")));
+    const columns = [{ key: "x", label: "Time" }, ...series.map((s, k) => ({ key: `s${k}`, label: s.label }))];
+    details.appendChild(buildTable(columns, days.map((day, d) => Object.fromEntries([["x", day], ...series.map((s, k) => [`s${k}`, s.values[d] || 0])]))));
+    box.appendChild(details);
     return box;
   }
 
@@ -2950,27 +2959,136 @@
   }
 
   async function loadTraffic(main) {
-    const status = await api("/status");
-    const buckets = (status.daily || []).slice().sort((a, b) => String(a.day).localeCompare(String(b.day)));
     main.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }]));
+    const [traffic, status] = await Promise.all([
+      api("/trace/traffic").catch((error) => (error.status === 401 ? Promise.reject(error) : null)),
+      api("/status"),
+    ]);
+    if (traffic) {
+      const hours = traffic.hourly || [];
+      const days = traffic.daily || [];
+      const pick = (rows, key) => rows.map((row) => Number(row[key] || 0));
+      main.appendChild(barChart("messages per hour (24 hours, UTC)", hours.map((h) => h.at), [{ label: t("in"), values: pick(hours, "in") }, { label: t("out"), values: pick(hours, "out") }], (at) => at.slice(11, 13)));
+      main.appendChild(barChart("messages per day (30 days)", days.map((d) => d.day), [{ label: t("in"), values: pick(days, "in") }, { label: t("out"), values: pick(days, "out") }]));
+      main.appendChild(ratesPanel(days));
+    } else {
+      main.appendChild(node("div", "adm-listempty", t("Message trace is not available.")));
+    }
+    main.appendChild(topPanel());
+    const buckets = (status.daily || []).slice().sort((a, b) => String(a.day).localeCompare(String(b.day)));
+    main.appendChild(node("p", "adm-hint", t("The charts below count since the last restart (kept in memory).")));
     if (!buckets.length) {
       main.appendChild(node("div", "adm-listempty", t("No traffic recorded yet.")));
       return;
     }
-    const days = buckets.map((b) => String(b.day));
-    const series = (pairs) => pairs.map(([key, label]) => ({ label, values: buckets.map((b) => Number((b.values || {})[key] || 0)) }));
-    main.appendChild(barChart("mail traffic", days, series([["smtp_messages", "received"], ["delivered", "delivered"], ["deferred", "deferred"], ["bounced", "bounced"]])));
-    main.appendChild(barChart("spam and rejections", days, series([["smtp_spam", "spam"], ["quarantined", "quarantined"], ["smtp_rejected", "rejected"]])));
-    main.appendChild(barChart("sign-ins", days, series([["auth_success", "successful"], ["auth_failure", "failed"]])));
-    const top = await api("/trace/top?days=7").catch(() => null);
-    if (top) {
-      for (const [key, title] of [["senders", "top senders (7 days)"], ["recipients", "top recipients (7 days)"]]) {
-        const box = section(title);
-        box.appendChild(buildTable([{ key: "address", label: "Address" }, { key: "messages", label: "Messages", width: "20%" }], top[key]));
-        if (!top[key].length) box.appendChild(node("div", "adm-listempty", t("No messages recorded yet.")));
-        main.appendChild(box);
+    const dayKeys = buckets.map((b) => String(b.day));
+    const series = (pairs) => pairs.map(([key, label]) => ({ label: t(label), values: buckets.map((b) => Number((b.values || {})[key] || 0)) }));
+    main.appendChild(barChart("mail traffic", dayKeys, series([["smtp_messages", "received"], ["delivered", "delivered"], ["deferred", "deferred"], ["bounced", "bounced"]])));
+    main.appendChild(barChart("spam and rejections", dayKeys, series([["smtp_spam", "spam"], ["quarantined", "quarantined"], ["smtp_rejected", "rejected"]])));
+    main.appendChild(barChart("sign-ins", dayKeys, series([["auth_success", "successful"], ["auth_failure", "failed"]])));
+  }
+
+  // Share of inbound attempts rejected, quarantined and refused as a virus,
+  // per day; junk is not part of the message trace.
+  function ratesPanel(days) {
+    const box = section("spam and virus rates (30 days)");
+    const share = (part, whole) => (whole ? `${((part * 100) / whole).toFixed(1)} % (${part})` : "-");
+    const rows = days.filter((d) => d.inbound).reverse().map((d) => ({
+      day: d.day,
+      inbound: d.inbound,
+      rejected: share(d.rejected, d.inbound),
+      quarantined: share(d.quarantined, d.inbound),
+      virus: share(d.virus, d.inbound),
+      junk: t("not recorded"),
+    }));
+    box.appendChild(node("p", "adm-hint", t("Of all inbound attempts. Rejected counts every reason (block lists, unknown recipients, spam score, virus), also refusals at MAIL FROM. Junk deliveries are not recorded in the message trace; the in-memory spam counter below has them since the last restart.")));
+    box.appendChild(buildTable([
+      { key: "day", label: "Day" },
+      { key: "inbound", label: "Inbound attempts" },
+      { key: "rejected", label: "Rejected" },
+      { key: "quarantined", label: "Quarantined" },
+      { key: "virus", label: "Virus" },
+      { key: "junk", label: "Junk" },
+    ], rows));
+    if (!rows.length) box.appendChild(node("div", "adm-listempty", t("No messages recorded.")));
+    return box;
+  }
+
+  const ALERT_RULES = { queue_jobs: "Queue backlog", queue_age: "Oldest queued message", disk: "Free disk space", certificate: "TLS certificate", sidecar_rspamd: "rspamd", sidecar_clamav: "ClamAV" };
+
+  async function loadAlerts(main) {
+    const data = await api("/alerts");
+    const current = data.settings || {};
+    const active = data.active || [];
+    main.appendChild(statusPanel("active alerts", active.length ? active.map((item) => [ALERT_RULES[item.rule] || item.rule, item.message, "bad"]) : [["Status", t(current.enabled ? "no condition is breached" : "alerting is off"), ""]]));
+    const form = node("form", "adm-form");
+    form.addEventListener("submit", (event) => event.preventDefault());
+    form.appendChild(node("div", "adm-form__intro", t("Checked every minute. One notice when a condition starts and one when it clears; a condition that starts again within the cooldown is announced only after it.")));
+    const rules = node("div", "adm-form__section");
+    rules.appendChild(node("h3", "", t("rules")));
+    const enabled = checkbox(rules, "Alerting on", current.enabled);
+    const number = (label, value, help) => {
+      const control = field(rules, label, input("number", value ?? 0), help);
+      control.min = "0";
+      return control;
+    };
+    const jobs = number("Queue: more than this many messages", current.queue_max_jobs, "0 turns the rule off.");
+    const age = number("Queue: oldest message older than (minutes)", current.queue_max_age_minutes, "0 turns the rule off.");
+    const disk = number("Free disk space below (%)", current.disk_min_free_percent, "The data volume, 0 to 50. 0 turns the rule off.");
+    const cert = number("Certificate expires in fewer than (days)", current.cert_min_days, "0 to 90. 0 turns the rule off.");
+    const sidecars = checkbox(rules, "rspamd or ClamAV does not answer", current.sidecars);
+    rules.appendChild(node("p", "adm-hint", t("The classifier and LLM sidecar has no health check, so it is not monitored.")));
+    const cooldown = number("Cooldown (minutes)", current.cooldown_minutes, "1 to 10080.");
+    form.appendChild(rules);
+    const channels = node("div", "adm-form__section");
+    channels.appendChild(node("h3", "", t("channels")));
+    const emails = field(channels, "Alert addresses", input("text", (current.emails || []).join(", ")), "Up to 10 addresses, separated by commas. Sent through the mail queue.");
+    const webhook = field(channels, "Webhook URL", input("url", ""), current.webhook ? t("Saved for {host}. Leave empty to keep it, or enter a new URL to replace it.", { host: current.webhook }) : t("An https:// address that receives a JSON POST. It must resolve to a public IP address; redirects are not followed."));
+    webhook.placeholder = "https://";
+    const removeHook = current.webhook ? checkbox(channels, "Remove the saved webhook", false) : null;
+    form.appendChild(channels);
+    const result = node("div", "adm-hint");
+    result.setAttribute("aria-live", "polite");
+    const actions = node("div", "adm-form__actions");
+    actions.appendChild(
+      button("Save", "mt-btn mt-btn--primary", async () => {
+        const body = {
+          enabled: enabled.checked,
+          queue_max_jobs: Number(jobs.value),
+          queue_max_age_minutes: Number(age.value),
+          disk_min_free_percent: Number(disk.value),
+          cert_min_days: Number(cert.value),
+          sidecars: sidecars.checked,
+          cooldown_minutes: Number(cooldown.value),
+          emails: emails.value.split(/[\s,;]+/).filter(Boolean),
+        };
+        if (webhook.value.trim()) body.webhook_url = webhook.value.trim();
+        else if (removeHook?.checked) body.webhook_url = "";
+        try {
+          await api("/alerts", "PUT", body);
+          toast("Alert settings saved.");
+          render();
+        } catch (error) {
+          if (error.status === 400) toast(error.message, "error");
+          else handleError(error);
+        }
+      })
+    );
+    const test = button("Send test alert", "mt-btn", async () => {
+      test.disabled = true;
+      try {
+        const done = await api("/alerts/test", "POST");
+        result.replaceChildren(...(done.results || []).map((item) => node("div", "", `${item.channel}: ${item.ok ? t("sent") : t(item.error || "failed")}`)));
+      } catch (error) {
+        if (error.status === 400) toast(error.message, "error");
+        else handleError(error);
+      } finally {
+        test.disabled = false;
       }
-    }
+    });
+    actions.append(test, result);
+    form.appendChild(actions);
+    main.appendChild(form);
   }
 
   // Read-only view of the running configuration; changes go through the

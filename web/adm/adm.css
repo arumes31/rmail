@@ -1109,14 +1109,6 @@ body.adm {
   display: block;
 }
 
-.adm-chart__grid {
-  stroke: var(--mt-border);
-}
-
-.adm-chart__axis {
-  fill: var(--mt-text-secondary);
-}
-
 .adm-chart__legend {
   display: flex;
   flex-wrap: wrap;
@@ -1130,6 +1122,25 @@ body.adm {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Theme colours (light and dark) for the SVG grid and axis labels. */
+.adm-chart__grid {
+  stroke: var(--mt-border-light);
+}
+
+.adm-chart__axis {
+  fill: var(--mt-text-secondary);
+}
+
+.adm-chart__table {
+  margin: 6px 0 0 44px;
+  font-size: 12px;
+  color: var(--mt-text-secondary);
+}
+
+.adm-chart__table summary {
+  cursor: pointer;
 }
 
 /* Message trace search bar. */
