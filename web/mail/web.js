@@ -997,6 +997,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     menu.querySelector('[aria-checked="true"]').focus();
   }
 
+  // Message `uid` of the open folder: "All folders" results repeat UIDs across folders.
+  function isListed(m, uid) {
+    return m.uid === uid && (!m.folder || m.folder === state.folder);
+  }
+
   function visibleMessages() {
     const typed = el("web-search").value.trim().toLowerCase();
     // Operators and "phrases" are for the server search (Enter), not this filter.
@@ -1040,8 +1045,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       row.tabIndex = -1;
       row.draggable = true;
       row.dataset.uid = String(message.uid);
+      // "All folders" results: UIDs repeat across folders, so rows also carry their folder.
+      if (message.folder) row.dataset.folder = message.folder;
       if (group.some((m) => !m.seen)) row.classList.add("is-unread");
-      if (message.uid === state.selected && (!message.folder || message.folder === state.folder)) {
+      if (isListed(message, state.selected)) {
         row.classList.add("is-selected");
         row.setAttribute("aria-selected", "true");
       }
@@ -1218,7 +1225,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const row = event.target.closest?.(".web-row[data-uid]");
     if (!row) return;
     const uid = Number(row.dataset.uid);
-    const group = state.rowGroups.find((g) => g[0].uid === uid);
+    const group = state.rowGroups.find((g) => g[0].uid === uid && (g[0].folder || "") === (row.dataset.folder || ""));
     if (!group) return;
     const uids = state.checked.has(uid) ? selection() : group.map((m) => m.uid);
     mailDrag = { uids, from: group[0].folder || state.folder };
@@ -1364,7 +1371,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (state.selected !== uid || state.checked.size) return;
     let changed = false;
     for (const one of uids) {
-      const listed = state.messages.find((m) => m.uid === one);
+      const listed = state.messages.find((m) => isListed(m, one));
       if (listed && !listed.seen) {
         listed.seen = true;
         changed = true;
@@ -2000,9 +2007,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const folders = state.folders.filter((f) => f.name !== state.folder);
     const parts = [];
     const list = node("div", "web-submenu__list");
+    list.setAttribute("role", "none"); // a scroll box only: the choices belong to the menu
     const buttons = folders.map((folder) => {
       const choice = node("button", "mt-flyout__item", folderLabel(folder.name));
       choice.type = "button";
+      choice.setAttribute("role", "menuitem");
       choice.dataset.name = folderLabel(folder.name).toLowerCase();
       choice.prepend(folderIcon(folder.name));
       choice.addEventListener("click", () => {
@@ -2048,6 +2057,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const sub = node("div", "mt-flyout mt-flyout--context web-submenu");
       sub.setAttribute("role", "menu");
       sub.append(...choices(run));
+      // ArrowLeft (outside the filter box) closes the side menu, back to its entry.
+      sub.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowLeft" || event.target.matches("input")) return;
+        sub.remove();
+        item.setAttribute("aria-expanded", "false");
+        item.focus();
+      });
       menu.appendChild(sub);
       // Beside the entry; to the left or higher up when it would leave the window.
       const menuBox = menu.getBoundingClientRect();
@@ -2077,6 +2093,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     menu.dataset.owner = "move-to";
     menu.setAttribute("role", "menu");
     menu.append(...folderChoices((to) => moveTo(to, t("Moved to {folder}.", { folder: folderLabel(to) }))));
+    // Esc closes it (the page's handler); keep focus on the button, not the page.
+    menu.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") anchor.focus();
+    });
     placeMenu(menu, anchor, null, 240);
     menu.querySelector("input, button")?.focus({ preventScroll: true });
   }
@@ -2179,7 +2199,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   function moreMenu(anchor, at) {
     closeMenus();
     const bulk = state.checked.size > 0;
-    const message = bulk ? null : state.messages.find((m) => m.uid === state.selected);
+    const message = bulk ? null : state.messages.find((m) => isListed(m, state.selected));
     if (!bulk && !message) return;
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
@@ -2364,6 +2384,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       }
     });
     observer.observe(document.body, { childList: true });
+    // Esc closes it (the page's handler); keep focus on the scope button, not the page.
+    menu.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") anchor.focus();
+    });
     placeMenu(menu, anchor, null, 160);
     menu.querySelector('[aria-checked="true"]').focus();
   }
@@ -6930,9 +6954,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   function moveSelection(step) {
     const shown = conversations(visibleMessages());
     if (!shown.length) return;
-    const index = shown.findIndex((group) => group[0].uid === state.selected);
+    const index = shown.findIndex((group) => isListed(group[0], state.selected));
     const next = shown[Math.min(shown.length - 1, Math.max(0, index + step))];
-    if (next) openMessage(next[0].uid, next.map((m) => m.uid));
+    if (!next) return;
+    if (next[0].folder) state.folder = next[0].folder; // an "All folders" result opens in its own folder
+    openMessage(next[0].uid, next.map((m) => m.uid));
   }
 
   document.addEventListener("keydown", (event) => {

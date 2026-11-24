@@ -1244,11 +1244,14 @@ fn search_all(
             hit["folder"] = Value::from(entry.name.clone());
             hit
         }));
-        if cut || found.len() >= SEARCH_RESULTS {
-            truncated = cut;
+        // Every folder is searched (each yields at most SEARCH_RESULTS) so the
+        // newest hits win whatever the folder order; only the budget stops early.
+        if cut {
+            truncated = true;
             break;
         }
     }
+    truncated |= found.len() >= SEARCH_RESULTS;
     found.sort_by_key(|hit| {
         std::cmp::Reverse(arrival_secs(hit["internal_date"].as_str().unwrap_or("")))
     });
@@ -5743,6 +5746,16 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         folders.sort_unstable();
         assert_eq!(folders, ["INBOX", "Junk"]);
         assert_eq!(all["truncated"], false);
+        // A full page of hits stops before the other folders: that is truncated too.
+        let inbox_dir = Maildir::open(maildir_path.clone()).unwrap();
+        for _ in 0..SEARCH_RESULTS {
+            inbox_dir
+                .deliver(b"Subject: hello\r\n\r\nx\r\n", MaildirLimits::default())
+                .unwrap();
+        }
+        let all = search("/api/v1/user/mail/search?all=true&q=hello").await;
+        assert_eq!(all["total"], SEARCH_RESULTS, "{all}");
+        assert_eq!(all["truncated"], true);
     }
 
     #[test]
