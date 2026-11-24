@@ -127,7 +127,9 @@ where
         tokio::task::spawn_blocking(move || {
             spool.list_filtered(limits.max_jobs_per_cycle, |job| {
                 match job.state(now, policy) {
-                    QueueState::Pending | QueueState::Deferred => job.next_attempt_at <= now,
+                    QueueState::Pending | QueueState::Deferred => {
+                        job.next_attempt_at <= now && !job.held(now)
+                    }
                     QueueState::Delivered => true,
                     QueueState::Failed => with_dsn || failed_retention_over(job, now),
                 }
@@ -144,7 +146,9 @@ where
     let mut due = Vec::new();
     for (_, job) in listing.jobs {
         let state = job.state(now, policy);
-        if !matches!(state, QueueState::Pending | QueueState::Deferred) || job.next_attempt_at > now
+        if !matches!(state, QueueState::Pending | QueueState::Deferred)
+            || job.next_attempt_at > now
+            || job.held(now)
         {
             summary.skipped += 1;
             if state == QueueState::Delivered {
@@ -464,6 +468,35 @@ mod tests {
             .filter(|(_, job)| job.id.starts_with("delay-"))
             .collect();
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduled_jobs_wait_for_their_time_even_when_retried() {
+        let (_root, spool) = make_spool();
+        let mut later = QueueJob::new(
+            "later",
+            "sender@example.org",
+            vec![RecipientState::new("alice@example.test").unwrap()],
+            b"Subject: later\r\n\r\nbody\r\n".to_vec(),
+            1_000,
+            policy(),
+        )
+        .unwrap();
+        later.owner = Some("sender@example.org".into());
+        // As an admin "retry now" would leave it: due, but not yet sent.
+        later.next_attempt_at = 0;
+        spool.publish(&later).unwrap();
+        let attempted = Rc::new(RefCell::new(Vec::new()));
+        for now in [0, 999, 1_000] {
+            let seen = attempted.clone();
+            run_cycle(&spool, policy(), limits(), now, None, move |job| {
+                seen.borrow_mut().push((now, job.id.clone()));
+                async { Err(()) }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(*attempted.borrow(), vec![(1_000, "later".to_owned())]);
     }
 
     #[tokio::test]

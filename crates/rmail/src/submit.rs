@@ -283,12 +283,27 @@ impl SubmitServices {
         recipients: &[String],
         message: &[u8],
     ) -> Result<(), Failure> {
+        self.submit_scheduled(runtime, grant, sender, recipients, message, None)
+    }
+
+    /// [`Self::submit_as`], with the queued job held until `send_at` (unix
+    /// seconds) when given: every check and the limit charge happen now, only
+    /// delivery waits. The job is owned by the grant's mailbox.
+    pub fn submit_scheduled(
+        &self,
+        runtime: tokio::runtime::Handle,
+        grant: Arc<SmtpAuthGrant>,
+        sender: &str,
+        recipients: &[String],
+        message: &[u8],
+        send_at: Option<u64>,
+    ) -> Result<(), Failure> {
         let prepared = line_ending_failure(message).map_or_else(
             || self.prepared_sink(runtime, grant, sender, recipients, message.len()),
             Err,
         );
         let mut sink = match prepared {
-            Ok(sink) => sink,
+            Ok(sink) => SubmitSink { send_at, ..sink },
             Err(failure) => {
                 crate::message_trace::record(self.trace.as_ref(), || {
                     crate::message_trace::Event::about(
@@ -330,6 +345,7 @@ impl SubmitServices {
             // Webmail and ActiveSync file their own Sent copy.
             caller_files_sent: true,
             scan_note: None,
+            send_at: None,
         };
         match sink.bind(grant) {
             AuthResult::Accepted => {}
@@ -368,6 +384,7 @@ impl SubmitServices {
             peer: None,
             caller_files_sent: false,
             scan_note: None,
+            send_at: None,
         }
     }
 }
@@ -496,6 +513,8 @@ pub struct SubmitSink {
     caller_files_sent: bool,
     /// Outbound scan remark for the trace of the message being accepted.
     scan_note: Option<String>,
+    /// Scheduled send: the queued job waits until then.
+    send_at: Option<u64>,
 }
 
 impl SubmitSink {
@@ -1056,10 +1075,20 @@ impl SubmitSink {
             &LIMIT_LOCK,
             || self.limit_failure(recipients),
             || {
-                self.services
-                    .queue
-                    .publish(self.sender.as_deref(), &targets, message)
-                    .map_err(|_| Failure::temporary("4.3.0", "Queue unavailable"))
+                match self.send_at {
+                    Some(at) => self.services.queue.publish_scheduled(
+                        self.sender.as_deref(),
+                        &targets,
+                        message,
+                        at,
+                        self.account.as_ref().map_or("", |a| a.address.as_str()),
+                    ),
+                    None => self
+                        .services
+                        .queue
+                        .publish(self.sender.as_deref(), &targets, message),
+                }
+                .map_err(|_| Failure::temporary("4.3.0", "Queue unavailable"))
             },
             || self.charge(recipients),
         );

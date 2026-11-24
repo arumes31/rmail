@@ -1588,11 +1588,12 @@ body.web.is-dark {
 
 .web-compose__foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  flex: 0 0 52px;
-  height: 52px;
-  padding: 0 14px;
+  flex: 0 0 auto;
+  min-height: 52px;
+  padding: 8px 14px;
   border-top: 1px solid var(--mt-rule);
 }
 
@@ -1620,6 +1621,126 @@ body.web.is-dark {
 
 .web-compose__footspacer {
   flex: 1 1 auto;
+}
+
+.web-compose__saved {
+  color: var(--mt-text-secondary);
+  font-size: 12px;
+}
+
+.web-formatbtn--bold {
+  font-weight: 700;
+}
+
+.web-formatbtn--italic {
+  font-style: italic;
+}
+
+.web-formatbtn--underline {
+  text-decoration: underline;
+}
+
+.web-compose__editor blockquote {
+  margin: 0.5em 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--mt-border-strong);
+  color: var(--mt-text-secondary);
+}
+
+.web-compose__editor ul,
+.web-compose__editor ol {
+  padding-left: 1.6em;
+}
+
+.web-compose__editor img {
+  max-width: 100%;
+}
+
+.web-compose .web-attachments {
+  padding: 6px 16px;
+}
+
+.web-compose .web-attachments:empty {
+  display: none;
+}
+
+.web-attachment__remove {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+/* Drop zone over the compose pane while files are dragged in */
+.web-compose__drop {
+  position: absolute;
+  inset: 44px 8px 8px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--mt-accent);
+  background: color-mix(in srgb, var(--mt-surface) 88%, transparent);
+  color: var(--mt-accent-text);
+  font-size: 15px;
+  pointer-events: none;
+}
+
+/* Recipient suggestions (combobox listbox) */
+.web-compose__field {
+  position: relative;
+}
+
+.web-suggest {
+  position: absolute;
+  top: 100%;
+  left: 54px;
+  right: 0;
+  z-index: 3;
+  max-height: 260px;
+  margin: 0;
+  padding: 4px 0;
+  overflow: auto;
+  list-style: none;
+  border: 1px solid var(--mt-border-strong);
+  background: var(--mt-surface);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+}
+
+.web-suggest__item {
+  padding: 6px 12px;
+  overflow: hidden;
+  color: var(--mt-text);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.web-suggest__item[aria-selected="true"],
+.web-suggest__item:hover {
+  background: var(--mt-hover);
+}
+
+/* Settings: scheduled messages */
+.web-scheduled {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.web-scheduled__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.web-scheduled__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Launcher */

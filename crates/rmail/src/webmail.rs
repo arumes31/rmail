@@ -24,10 +24,15 @@
 //! POST /api/v1/user/mail/copy    {"folder","uids":[..],"to":"Archive"}
 //! POST /api/v1/user/mail/delete  {"folder","uids":[..]}   to Trash; in Trash: gone
 //!                                 -> {"deleted"} plus "to","uids" when moved to Trash
-//! POST /api/v1/user/mail/send    {"to":[..],"cc","bcc","subject","text",
-//!                                 "in_reply_to","references","attachments":[{name,type,data}],
+//! POST /api/v1/user/mail/send    {"to":[..],"cc","bcc","subject","text","html",
+//!                                 "in_reply_to","references","attachments":[{name,type,data,cid}],
 //!                                 "forward":{"folder","uid"}}  adds the original's attachments
-//! POST /api/v1/user/mail/draft   same body; saved to Drafts
+//!                                 "send_at": unix time (send later, up to 30 days),
+//!                                 "draft_uid": the draft deleted once sent
+//! POST /api/v1/user/mail/draft   same body; saved to Drafts -> {"uid"}; "replace_uid"
+//!                                 removes the previous autosave
+//! GET  /api/v1/user/mail/scheduled          the user's scheduled sends
+//! POST /api/v1/user/mail/scheduled/cancel {"id"}  back to Drafts
 //! GET  /api/v1/user/mail/settings  {"vacation":{..},"rules":[..],"spam_to_junk",
 //!                                   "custom_script":false,"script":".."}
 //! PUT  /api/v1/user/mail/settings  out-of-office + inbox rules -> the user's Sieve script
@@ -44,6 +49,9 @@
 //! Sending goes through [`crate::submit::SubmitServices::submit_as`] with the
 //! session's authentication grant: the same sender rules, sending limits,
 //! outbound mail flow rules and DKIM as SMTP submission. A copy goes to Sent.
+//! `html` from the rich editor is reduced to an allowlist ([`sanitize_html`])
+//! before it is sent or saved. A scheduled send is submitted (checked,
+//! counted, signed) at once and held in the queue until its time.
 //! shortcut: per-login home overrides (`identity_userdb.home`) are not applied
 //! here; webmail reads `<mail-root>/<domain>/<user>/Maildir` like delivery
 //! does without overrides. Wire HomeLookup in when overrides are in use.
@@ -91,6 +99,8 @@ pub struct WebmailState {
     /// authserv-id of the MX's own `Authentication-Results`; only those are
     /// shown as the sender check.
     authserv: Option<String>,
+    /// The outbound queue, for the user's scheduled sends (list and cancel).
+    queue: std::sync::OnceLock<crate::queue_spool::QueueSpool>,
 }
 
 impl WebmailState {
@@ -108,6 +118,7 @@ impl WebmailState {
             pool: None,
             dav_root: None,
             authserv: None,
+            queue: std::sync::OnceLock::new(),
         }
     }
 
@@ -142,6 +153,11 @@ impl WebmailState {
         let _ = self
             .submit
             .set((services, tokio::runtime::Handle::current()));
+    }
+
+    /// List and cancel scheduled sends in the outbound queue `spool`.
+    pub fn enable_scheduled(&self, spool: crate::queue_spool::QueueSpool) {
+        let _ = self.queue.set(spool);
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -187,6 +203,8 @@ impl WebmailState {
             .route("/api/v1/user/mail/trusted", post(set_trusted))
             .route("/api/v1/user/mail/styles", post(set_styles))
             .route("/api/v1/user/mail/identities", get(identities))
+            .route("/api/v1/user/mail/scheduled", get(scheduled))
+            .route("/api/v1/user/mail/scheduled/cancel", post(cancel_scheduled))
             .route("/api/v1/user/password", post(change_password))
             .route("/api/v1/user/mail/invite", get(invite).post(answer_invite))
             // Only send and draft carry attachments (see `large_body`).
@@ -980,6 +998,11 @@ async fn message(
             "subject": field("subject"),
             "date": field("date"),
             "message_id": field("message-id"),
+            "in_reply_to": field("in-reply-to"),
+            "references": field("references"),
+            // A mailing list: replying to all of it deserves a second thought.
+            "list": crate::mime::header(&fields, "list-id").is_some()
+                || crate::mime::header(&fields, "list-post").is_some(),
             "flagged": has(&message.flags, "\\Flagged"),
             "keywords": keywords(&message.flags),
             "text": body("text/plain"),
@@ -1949,6 +1972,8 @@ struct Upload {
     content_type: Option<String>,
     /// Base64 file content.
     data: String,
+    /// An image the HTML shows inline (`<img src="cid:...">`), not an attachment.
+    cid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1963,6 +1988,8 @@ struct SendRequest {
     subject: String,
     #[serde(default)]
     text: String,
+    /// The formatted version from the rich editor; sanitised by `compose`.
+    html: Option<String>,
     in_reply_to: Option<String>,
     references: Option<String>,
     #[serde(default)]
@@ -1974,6 +2001,12 @@ struct SendRequest {
     /// Set by `add_forwarded`: the formatted version of a forwarded HTML mail.
     #[serde(skip)]
     forwarded_html: Option<ForwardedHtml>,
+    /// Send later (unix seconds); see [`schedule_time`].
+    send_at: Option<u64>,
+    /// Draft: the previous autosave of this message, replaced by the new one.
+    /// Send: the draft to delete once the message is sent.
+    #[serde(alias = "replace_uid")]
+    draft_uid: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -2055,6 +2088,7 @@ async fn add_forwarded(
                             .unwrap_or_else(|| format!("attachment-{index}")),
                         content_type: Some(part.media_type),
                         data: base64::engine::general_purpose::STANDARD.encode(&part.body),
+                        cid: None,
                     });
                 }
             } else if part.content_id.is_some() && part.media_type.starts_with("image/") {
@@ -2071,7 +2105,9 @@ async fn add_forwarded(
     .await
     .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"))??;
     request.attachments.extend(uploads);
+    // The rich editor already carries the original in its own HTML.
     request.forwarded_html = html
+        .filter(|_| request.html.is_none())
         .and_then(|original| forward_html(&request.text, &original))
         .map(|html| ForwardedHtml {
             // Only the images the HTML still refers to.
@@ -2256,17 +2292,71 @@ fn compose(
         }
     }
     head.push_str("MIME-Version: 1.0\r\nUser-Agent: Rmail Web\r\n");
+    let html = request.html.as_deref().map(sanitize_html);
+    // Inline images (with `html`) and attachments share the 35 MB limit.
+    let mut inline = Vec::new();
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    for upload in &request.attachments {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(upload.data.as_bytes())
+            .map_err(|_| "an attachment could not be read")?;
+        total = total.saturating_add(bytes.len());
+        if total > MAX_ATTACHMENT_BYTES {
+            return Err("attachments are larger than 35 MB");
+        }
+        let media_type = upload
+            .content_type
+            .as_deref()
+            .filter(|t| {
+                t.len() <= 100
+                    && t.contains('/')
+                    && t.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "/.+-".contains(c))
+            })
+            .unwrap_or("application/octet-stream");
+        let Some(cid) = upload.cid.as_deref().filter(|_| html.is_some()) else {
+            files.push((upload, media_type, bytes));
+            continue;
+        };
+        if cid.is_empty()
+            || cid.len() > 100
+            || !cid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".@_-".contains(&b))
+            || !media_type.starts_with("image/")
+        {
+            return Err("an inline image could not be read");
+        }
+        inline.push(crate::mime::Part {
+            media_type: media_type.to_owned(),
+            charset: None,
+            filename: None,
+            attachment: false,
+            content_id: Some(cid.to_owned()),
+            body: bytes,
+        });
+    }
     let text = request.text.replace("\r\n", "\n").replace('\n', "\r\n");
     let text_part = format!(
         "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
         base64_lines(text.as_bytes())
     );
-    let text_part = match &request.forwarded_html {
-        Some(forwarded) => alternative_body(&text_part, forwarded)?,
-        None => text_part,
+    let text_part = match (html, &request.forwarded_html) {
+        (Some(html), _) => alternative_body(
+            &text_part,
+            &ForwardedHtml {
+                html: format!(
+                    "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>{html}</body></html>"
+                ),
+                inline,
+            },
+        )?,
+        (None, Some(forwarded)) => alternative_body(&text_part, forwarded)?,
+        (None, None) => text_part,
     };
     let mut message = head.into_bytes();
-    if request.attachments.is_empty() {
+    if files.is_empty() {
         message.extend_from_slice(text_part.as_bytes());
         return Ok((message, recipients));
     }
@@ -2278,29 +2368,11 @@ fn compose(
         format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{text_part}")
             .as_bytes(),
     );
-    let mut total = 0usize;
-    for upload in &request.attachments {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(upload.data.as_bytes())
-            .map_err(|_| "an attachment could not be read")?;
-        total = total.saturating_add(bytes.len());
-        if total > MAX_ATTACHMENT_BYTES {
-            return Err("attachments are larger than 35 MB");
-        }
+    for (upload, media_type, bytes) in files {
         let name: String = clean_header(&upload.name)
             .chars()
             .filter(|c| !matches!(c, '"' | '\\' | '/'))
             .collect();
-        let media_type = upload
-            .content_type
-            .as_deref()
-            .filter(|t| {
-                t.len() <= 100
-                    && t.contains('/')
-                    && t.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "/.+-".contains(c))
-            })
-            .unwrap_or("application/octet-stream");
         // RFC 2047 forbids encoded words in quoted parameters (section 5), so
         // a non-ASCII file name goes out as RFC 2231 `filename*=`; the
         // encoded-word `name=` stays on Content-Type for older readers
@@ -2335,6 +2407,17 @@ pub(crate) fn file_copy(
     message: &[u8],
     flags: &[char],
 ) -> Result<(), MailboxError> {
+    file_copy_named(mail_root, address, folder, message, flags).map(|_| ())
+}
+
+/// [`file_copy`], returning the Maildir unique name of the new message.
+fn file_copy_named(
+    mail_root: &std::path::Path,
+    address: &str,
+    folder: &str,
+    message: &[u8],
+    flags: &[char],
+) -> Result<String, MailboxError> {
     let (user, domain) = address.split_once('@').ok_or(MailboxError::Unavailable)?;
     let mailbox_root = crate::user_mailbox::user_maildir_path(
         mail_root,
@@ -2365,7 +2448,54 @@ pub(crate) fn file_copy(
     maildir
         .set_flags(&entry, flags, limits)
         .map_err(|_| MailboxError::Unavailable)?;
-    Ok(())
+    Ok(entry.unique)
+}
+
+/// The UID of the message with Maildir unique name `unique` in `folder`.
+fn uid_of(mailbox: &UserMailbox, folder: &str, unique: &str) -> Option<u32> {
+    // Just filed, so it is near the end.
+    mailbox
+        .snapshot(folder)
+        .ok()??
+        .messages
+        .iter()
+        .rev()
+        .find_map(|m| {
+            (m.source.as_deref().and_then(maildir_unique).as_deref() == Some(unique))
+                .then_some(m.uid)
+        })
+}
+
+/// Remove draft `uid` for good (an autosave it replaced, or a sent draft).
+/// Best effort: a draft already gone is fine.
+fn drop_draft(mailbox: &mut UserMailbox, uid: u32) {
+    let marked = mailbox.store_flags(
+        "Drafts",
+        uid,
+        &FlagUpdate {
+            mode: StoreMode::Add,
+            flags: vec!["\\Deleted".into()],
+        },
+    );
+    if marked.is_ok() {
+        let _ = mailbox.expunge("Drafts", &[uid]);
+    }
+}
+
+/// How far ahead "Send later" may go (the queue's expiry then starts).
+const MAX_SCHEDULE_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// A requested send time: `None` sends now; past times and times more than
+/// [`MAX_SCHEDULE_SECS`] ahead are refused.
+fn schedule_time(send_at: Option<u64>, now: u64) -> Result<Option<u64>, &'static str> {
+    match send_at {
+        None => Ok(None),
+        Some(at) if at <= now => Err("choose a time in the future"),
+        Some(at) if at > now.saturating_add(MAX_SCHEDULE_SECS) => {
+            Err("messages can be scheduled up to 30 days ahead")
+        }
+        Some(at) => Ok(Some(at)),
+    }
 }
 
 async fn send(
@@ -2373,6 +2503,11 @@ async fn send(
     headers: HeaderMap,
     Json(mut request): Json<SendRequest>,
 ) -> Response {
+    let now = crate::util::unix_now();
+    let send_at = match schedule_time(request.send_at, now) {
+        Ok(at) => at,
+        Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
+    };
     let Some((address, grant)) = state.users.session_grant(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
@@ -2403,7 +2538,8 @@ async fn send(
     } else {
         format!("{} <{sender}>", display_name(prefs.display_name.trim()))
     };
-    let (message, recipients) = match compose(&from, &request, crate::util::unix_now()) {
+    // A scheduled message is dated when it goes out (and so is its Sent copy).
+    let (message, recipients) = match compose(&from, &request, send_at.unwrap_or(now)) {
         Ok((message, recipients)) => match autocrypt_header(&sender, &prefs.pgp_public_key) {
             // Only the mailbox's own key: never advertise it for an alias.
             Some(header) if sender == address => {
@@ -2416,9 +2552,11 @@ async fn send(
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
     let mail_root = state.mail_root.clone();
+    let mailbox = state.open_address(&address);
+    let draft_uid = request.draft_uid;
     blocking(move || {
         services
-            .submit_as(runtime, grant, &sender, &recipients, &message)
+            .submit_scheduled(runtime, grant, &sender, &recipients, &message, send_at)
             .map_err(|failure| {
                 let status = if failure.code >= 500 {
                     StatusCode::UNPROCESSABLE_ENTITY
@@ -2431,7 +2569,10 @@ async fn send(
         if file_copy(&mail_root, &address, "Sent", &message, &['S']).is_err() {
             eprintln!("webmail: could not file the Sent copy");
         }
-        Ok(Json(json!({ "sent": true })).into_response())
+        if let (Some(uid), Ok(mut mailbox)) = (draft_uid, mailbox) {
+            drop_draft(&mut mailbox, uid);
+        }
+        Ok(Json(json!({ "sent": true, "send_at": send_at })).into_response())
     })
     .await
 }
@@ -2452,11 +2593,136 @@ async fn draft(
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
     let mail_root = state.mail_root.clone();
+    let mut mailbox = match state.open_address(&address) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
     blocking(move || {
-        file_copy(&mail_root, &address, "Drafts", &message, &['D', 'S']).map_err(mailbox_error)?;
-        Ok(Json(json!({ "saved": true })).into_response())
+        let unique = file_copy_named(&mail_root, &address, "Drafts", &message, &['D', 'S'])
+            .map_err(mailbox_error)?;
+        let uid = uid_of(&mailbox, "Drafts", &unique);
+        // Autosave: the new copy is filed first, so a failure never loses the draft.
+        if let Some(previous) = request.draft_uid.filter(|p| Some(*p) != uid) {
+            drop_draft(&mut mailbox, previous);
+        }
+        Ok(Json(json!({ "saved": true, "uid": uid })).into_response())
     })
     .await
+}
+
+/// A scheduled send of the signed-in user still waiting in the queue.
+fn own_scheduled(job: &crate::queue_spool::QueueJob, address: &str, now: u64) -> bool {
+    job.held(now)
+        && job
+            .owner
+            .as_deref()
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(address))
+}
+
+/// The user's scheduled messages, soonest first.
+async fn scheduled(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(spool) = state.queue.get().cloned() else {
+        return Json(json!({ "scheduled": [] })).into_response();
+    };
+    blocking(move || {
+        let now = crate::util::unix_now();
+        // shortcut: reads every job header in the spool; index scheduled jobs per owner if queues get large.
+        let listing = spool
+            .list_heads(100, |job| own_scheduled(job, &address, now))
+            .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "queue unavailable"))?;
+        let mut jobs: Vec<Value> = listing
+            .jobs
+            .iter()
+            .map(|(_, job)| {
+                let fields = crate::mime::header_fields(crate::mime::split(&job.payload).0);
+                let field = |name: &str| {
+                    crate::mime::header(&fields, name)
+                        .map(crate::mime::decode_words)
+                        .unwrap_or_default()
+                };
+                json!({
+                    "id": job.id,
+                    "send_at": job.created_at,
+                    "to": field("to"),
+                    "subject": field("subject"),
+                })
+            })
+            .collect();
+        jobs.sort_by_key(|job| job["send_at"].as_u64());
+        Ok(Json(json!({ "scheduled": jobs })).into_response())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct CancelRequest {
+    id: String,
+}
+
+/// Cancel one of the user's scheduled messages: it goes back to Drafts and
+/// its Sent copy (filed when it was scheduled) is removed. Another user's job,
+/// or one already due, is "not found".
+async fn cancel_scheduled(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<CancelRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(spool) = state.queue.get().cloned() else {
+        return reply(StatusCode::NOT_FOUND, "no such scheduled message");
+    };
+    let mut mailbox = match state.open_address(&address) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let mail_root = state.mail_root.clone();
+    blocking(move || {
+        let gone = || reply(StatusCode::NOT_FOUND, "no such scheduled message");
+        let job = spool.load(&request.id).map_err(|_| gone())?;
+        if !own_scheduled(&job, &address, crate::util::unix_now()) {
+            return Err(gone());
+        }
+        spool.remove(&job.id).map_err(|_| gone())?;
+        if file_copy(&mail_root, &address, "Drafts", &job.payload, &['D', 'S']).is_err() {
+            eprintln!("webmail: could not file a cancelled message in Drafts");
+        }
+        let fields = crate::mime::header_fields(crate::mime::split(&job.payload).0);
+        if let Some(id) = crate::mime::header(&fields, "message-id") {
+            remove_sent_copy(&mut mailbox, id);
+        }
+        Ok(Json(json!({ "cancelled": true })).into_response())
+    })
+    .await
+}
+
+/// Delete the Sent copy with Message-ID `id` among the newest Sent mail.
+fn remove_sent_copy(mailbox: &mut UserMailbox, id: &str) {
+    let Ok(Some(snapshot)) = mailbox.snapshot("Sent") else {
+        return;
+    };
+    let found = snapshot.messages.iter().rev().take(500).find(|m| {
+        let head = head_of(m);
+        crate::mime::header(&crate::mime::header_fields(&head), "message-id")
+            .is_some_and(|value| value.trim() == id.trim())
+    });
+    if let Some(uid) = found.map(|m| m.uid) {
+        let marked = mailbox.store_flags(
+            "Sent",
+            uid,
+            &FlagUpdate {
+                mode: StoreMode::Add,
+                flags: vec!["\\Deleted".into()],
+            },
+        );
+        if marked.is_ok() {
+            let _ = mailbox.expunge("Sent", &[uid]);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -2615,6 +2881,233 @@ fn strip_navigation_tags(html: &str) -> String {
         at = end;
     }
     out.push_str(&html[rest..]);
+    out
+}
+
+/// Tags the compose editor may send; everything else is dropped (its text
+/// kept). The web client's `sanitizeHtml` uses the same list.
+const HTML_TAGS: &[&str] = &[
+    "a",
+    "b",
+    "strong",
+    "i",
+    "em",
+    "u",
+    "s",
+    "strike",
+    "br",
+    "p",
+    "div",
+    "span",
+    "blockquote",
+    "ul",
+    "ol",
+    "li",
+    "pre",
+    "code",
+    "hr",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "img",
+    "table",
+    "thead",
+    "tbody",
+    "tr",
+    "td",
+    "th",
+    "sub",
+    "sup",
+];
+const HTML_VOID: &[&str] = &["br", "hr", "img"];
+/// Dropped together with their content.
+const HTML_DROP: &[&str] = &[
+    "script",
+    "style",
+    "head",
+    "title",
+    "iframe",
+    "object",
+    "embed",
+    "noscript",
+    "template",
+    "textarea",
+    "select",
+    "svg",
+    "math",
+    "xmp",
+    "noembed",
+    "noframes",
+    "plaintext",
+];
+/// Inline images: Content-ID parts, or images inside the HTML itself.
+const IMAGE_SOURCES: &[&str] = &[
+    "cid:",
+    "data:image/png;base64,",
+    "data:image/jpeg;base64,",
+    "data:image/gif;base64,",
+    "data:image/webp;base64,",
+];
+
+/// The kept attribute, re-quoted, or `None`. URLs must start with an allowed
+/// scheme as written (entities are not decoded first, so `&#106;avascript:`
+/// fails the prefix test); numbers must be digits.
+fn html_attribute(tag: &str, name: &str, value: &str) -> Option<String> {
+    let value = value.trim();
+    let starts = |prefixes: &[&str]| {
+        prefixes.iter().any(|p| {
+            value
+                .get(..p.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        })
+    };
+    let ok = match (tag, name) {
+        ("a", "href") => starts(&["http://", "https://", "mailto:"]),
+        ("img", "src") => starts(IMAGE_SOURCES),
+        ("img", "alt") => true,
+        ("img", "width" | "height") | ("td" | "th", "colspan" | "rowspan") => {
+            !value.is_empty() && value.len() <= 4 && value.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    };
+    ok.then(|| {
+        format!(
+            " {name}=\"{}\"",
+            value
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        )
+    })
+}
+
+/// Allowlist HTML sanitiser for composed mail and drafts: only [`HTML_TAGS`]
+/// with the attributes [`html_attribute`] keeps; no scripts, styles, event
+/// handlers or `javascript:` links; links get `rel="noopener noreferrer"`.
+/// The output is rebuilt from the table, so a malformed tag cannot slip
+/// through: unknown markup becomes text or is dropped, and every open tag is
+/// closed at the end.
+fn sanitize_html(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut open: Vec<&'static str> = Vec::new();
+    let mut at = 0;
+    while at < html.len() {
+        let Some(lt) = html[at..].find('<').map(|i| at + i) else {
+            out.push_str(&html[at..].replace('>', "&gt;"));
+            break;
+        };
+        out.push_str(&html[at..lt].replace('>', "&gt;"));
+        let rest = &lower[lt..];
+        if rest.starts_with("<!--") {
+            at = rest.find("-->").map_or(html.len(), |i| lt + i + 3);
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            at = rest.find('>').map_or(html.len(), |i| lt + i + 1);
+            continue;
+        }
+        let closing = rest.starts_with("</");
+        let name_start = lt + if closing { 2 } else { 1 };
+        let name_len = lower[name_start..]
+            .bytes()
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
+        if name_len == 0 || !bytes[name_start].is_ascii_alphabetic() {
+            out.push_str("&lt;");
+            at = lt + 1;
+            continue;
+        }
+        let name = &lower[name_start..name_start + name_len];
+        let tag = HTML_TAGS.iter().copied().find(|t| *t == name);
+        // Attributes up to the closing `>`, honouring quotes.
+        let mut i = name_start + name_len;
+        let mut attributes = String::new();
+        let mut ended = false;
+        while i < html.len() {
+            match bytes[i] {
+                b'>' => {
+                    ended = true;
+                    i += 1;
+                    break;
+                }
+                b if b.is_ascii_whitespace() || b == b'/' => i += 1,
+                _ => {
+                    let start = i;
+                    while i < html.len() && !b" \t\r\n\x0c=>/".contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    let attribute = &lower[start..i];
+                    while i < html.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let mut value = "";
+                    if i < html.len() && bytes[i] == b'=' {
+                        i += 1;
+                        while i < html.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i < html.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                            let quote = bytes[i] as char;
+                            let end = html[i + 1..].find(quote).map_or(html.len(), |e| i + 1 + e);
+                            value = &html[i + 1..end];
+                            i = (end + 1).min(html.len());
+                        } else {
+                            let start = i;
+                            while i < html.len()
+                                && !bytes[i].is_ascii_whitespace()
+                                && bytes[i] != b'>'
+                            {
+                                i += 1;
+                            }
+                            value = &html[start..i];
+                        }
+                    }
+                    if let Some(tag) = tag
+                        && let Some(kept) = html_attribute(tag, attribute, value)
+                    {
+                        attributes.push_str(&kept);
+                    }
+                }
+            }
+        }
+        if !ended {
+            break; // a tag cut off at the end: drop it
+        }
+        at = i;
+        if !closing && HTML_DROP.contains(&name) {
+            let end_tag = format!("</{name}");
+            at = lower[at..]
+                .find(&end_tag)
+                .and_then(|e| lower[at + e..].find('>').map(|g| at + e + g + 1))
+                .unwrap_or(html.len());
+            continue;
+        }
+        let Some(tag) = tag else { continue };
+        if closing {
+            if let Some(depth) = open.iter().rposition(|t| *t == tag) {
+                for t in open.drain(depth..).rev() {
+                    out.push_str(&format!("</{t}>"));
+                }
+            }
+            continue;
+        }
+        if tag == "img" && !attributes.contains(" src=") {
+            continue; // a remote or unsafe image: nothing to show
+        }
+        if tag == "a" {
+            attributes.push_str(" rel=\"noopener noreferrer\"");
+        }
+        out.push_str(&format!("<{tag}{attributes}>"));
+        if !HTML_VOID.contains(&tag) {
+            open.push(tag);
+        }
+    }
+    for t in open.into_iter().rev() {
+        out.push_str(&format!("</{t}>"));
+    }
     out
 }
 
@@ -3663,11 +4156,13 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             crate::submit::default_throttle(),
         ));
         let token = users.session_for_test("alice@example.test");
-        let router = Arc::new(
+        let state = Arc::new(
             WebmailState::new(users, mail_root, None).with_authserv(Some("mx.example.test".into())),
-        )
-        .router();
-        (dir, router, token, maildir_path)
+        );
+        state.enable_scheduled(
+            crate::queue_spool::QueueSpool::open(dir.path().join("queue")).unwrap(),
+        );
+        (dir, state.router(), token, maildir_path)
     }
 
     async fn call(
@@ -4064,6 +4559,60 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[test]
+    fn html_is_reduced_to_the_allowlist() {
+        let cases = [
+            (
+                "<b>bold</b> <i>it</i> <u>u</u>",
+                "<b>bold</b> <i>it</i> <u>u</u>",
+            ),
+            ("<script>alert(1)</script>ok", "ok"),
+            ("<SCRIPT >x</ScRiPt >ok", "ok"),
+            (
+                "<style>p{}</style><p onclick=\"x()\" style=\"color:red\">p</p>",
+                "<p>p</p>",
+            ),
+            (
+                "<a href=\"javascript:alert(1)\">x</a>",
+                "<a rel=\"noopener noreferrer\">x</a>",
+            ),
+            (
+                "<a href=\" &#106;avascript:x\">x</a>",
+                "<a rel=\"noopener noreferrer\">x</a>",
+            ),
+            (
+                "<a href='https://e.org/?a=1&amp;b=\"2\"' target=_top>x</a>",
+                "<a href=\"https://e.org/?a=1&amp;b=&quot;2&quot;\" rel=\"noopener noreferrer\">x</a>",
+            ),
+            (
+                "<img src=\"http://track.example/x.gif\" onerror=alert(1)>",
+                "",
+            ),
+            (
+                "<img src=cid:img1 alt=\"a<b\">",
+                "<img src=\"cid:img1\" alt=\"a&lt;b\">",
+            ),
+            ("<img src=\"data:text/html;base64,PHM+\">", ""),
+            (
+                "<iframe src=x></iframe><svg><script>x</script></svg>end",
+                "end",
+            ),
+            ("1 < 2 > 0 <3", "1 &lt; 2 &gt; 0 &lt;3"),
+            ("<!-- <script> -->ok<!doctype html>", "ok"),
+            (
+                "<blockquote><div>q",
+                "<blockquote><div>q</div></blockquote>",
+            ),
+            ("<ul><li>a</ul></b>", "<ul><li>a</li></ul>"),
+            ("<custom-tag>t</custom-tag><br/>", "t<br>"),
+            ("<b title=\"x>y\">t</b>", "<b>t</b>"),
+            ("<b", ""),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitize_html(input), expected, "{input}");
+        }
+    }
+
+    #[test]
     fn compose_builds_safe_mime() {
         let request: SendRequest = serde_json::from_str(
             r#"{"to":["Bob@Example.org"],"bcc":["hidden@example.net"],"subject":"Grüße\r\nBcc: evil@x.test",
@@ -4187,6 +4736,173 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         let (status, _, _) =
             call(&router, "POST", "/api/v1/user/mail/send", token, Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn autosave_replaces_the_previous_draft_and_html_is_sanitised() {
+        let (_dir, router, token, maildir_path) = setup();
+        let token = Some(token.as_str());
+        let drafts = || {
+            std::fs::read_dir(maildir_path.join(".Drafts").join("cur"))
+                .unwrap()
+                .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let save = |body: String| {
+            let router = router.clone();
+            async move {
+                let (status, body, _) = call(
+                    &router,
+                    "POST",
+                    "/api/v1/user/mail/draft",
+                    token,
+                    Some(&body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                json_of(&body)["uid"].as_u64().unwrap()
+            }
+        };
+        let first = save(r#"{"subject":"Plan","text":"v1"}"#.to_owned()).await;
+        let html =
+            "<p onclick=\"x()\">Hi <b>Bob</b><img src=\"cid:img1\"></p><script>alert(1)</script>";
+        let second = save(
+            json!({
+                "subject": "Plan", "text": "Hi Bob", "html": html, "replace_uid": first,
+                "attachments": [{"name": "p.png", "type": "image/png", "data": "iVBORw==", "cid": "img1"}],
+            })
+            .to_string(),
+        )
+        .await;
+        assert_ne!(first, second);
+        let saved = drafts();
+        assert_eq!(saved.len(), 1, "the autosave replaced the first draft");
+        let raw = String::from_utf8(saved[0].clone()).unwrap();
+        assert!(raw.contains("multipart/alternative") && raw.contains("multipart/related"));
+        assert!(raw.contains("Content-ID: <img1>"));
+        assert!(
+            !raw.contains("Content-Disposition: attachment"),
+            "inline, not attached"
+        );
+        let parts = crate::mime::parts(raw.as_bytes());
+        let html_part = parts.iter().find(|p| p.media_type == "text/html").unwrap();
+        assert!(
+            html_part
+                .text()
+                .contains("<body><p>Hi <b>Bob</b><img src=\"cid:img1\"></p></body>"),
+            "{}",
+            html_part.text()
+        );
+        assert!(!html_part.text().contains("script") && !html_part.text().contains("onclick"));
+        assert_eq!(
+            parts
+                .iter()
+                .find(|p| p.media_type == "text/plain")
+                .unwrap()
+                .text(),
+            "Hi Bob"
+        );
+
+        // Send later: past and too distant times are refused before anything else.
+        let now = crate::util::unix_now();
+        for at in [now - 60, now + MAX_SCHEDULE_SECS + 3600] {
+            let body = json!({"to": ["bob@example.org"], "text": "x", "send_at": at}).to_string();
+            let (status, _, _) = call(
+                &router,
+                "POST",
+                "/api/v1/user/mail/send",
+                token,
+                Some(&body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "send_at {at}");
+        }
+        assert_eq!(schedule_time(Some(now + 3600), now), Ok(Some(now + 3600)));
+        assert_eq!(schedule_time(None, now), Ok(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scheduled_sends_are_listed_and_cancelled_only_by_their_owner() {
+        let (dir, router, token, maildir_path) = setup();
+        let token = Some(token.as_str());
+        let forwarder = crate::alias_forward::QueueForwarder::new(
+            crate::queue_spool::QueueSpool::open(dir.path().join("queue")).unwrap(),
+            crate::queue_spool::QueuePolicy::default(),
+        )
+        .unwrap();
+        let later = crate::util::unix_now() + 3600;
+        let message = |subject: &str| {
+            format!(
+                "From: alice@example.test\r\nTo: bob@example.org\r\nSubject: {subject}\r\nMessage-ID: <{subject}@example.test>\r\n\r\nhi\r\n"
+            )
+        };
+        use crate::alias_forward::AliasForwarder as _;
+        // Alice's job (sent through a shared alias), Bob's job, and one of
+        // Alice's that is already due (no longer cancellable).
+        for (owner, subject, at) in [
+            ("alice@example.test", "mine", later),
+            ("bob@example.test", "his", later),
+            ("alice@example.test", "due", later - 7200),
+        ] {
+            forwarder
+                .publish_scheduled(
+                    Some("team@example.test"),
+                    &["bob@example.org".to_owned()],
+                    message(subject).as_bytes(),
+                    at,
+                    owner,
+                )
+                .unwrap();
+        }
+        crate::maildir::Maildir::create(maildir_path.join(".Sent"))
+            .unwrap()
+            .deliver(message("mine").as_bytes(), MaildirLimits::default())
+            .unwrap();
+        let (status, body, _) =
+            call(&router, "GET", "/api/v1/user/mail/scheduled", token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = json_of(&body)["scheduled"].as_array().unwrap().clone();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["subject"], "mine");
+        assert_eq!(listed[0]["send_at"], later);
+        let spool = crate::queue_spool::QueueSpool::open(dir.path().join("queue")).unwrap();
+        let jobs = spool.list(10).unwrap().jobs;
+        let id_of = |subject: &str| {
+            jobs.iter()
+                .find(|(_, j)| j.payload == message(subject).as_bytes())
+                .unwrap()
+                .1
+                .id
+                .clone()
+        };
+        let cancel = |id: String| {
+            let router = router.clone();
+            async move {
+                let body = json!({ "id": id }).to_string();
+                call(
+                    &router,
+                    "POST",
+                    "/api/v1/user/mail/scheduled/cancel",
+                    token,
+                    Some(&body),
+                )
+                .await
+                .0
+            }
+        };
+        assert_eq!(cancel(id_of("his")).await, StatusCode::NOT_FOUND);
+        assert_eq!(cancel(id_of("due")).await, StatusCode::NOT_FOUND);
+        assert_eq!(cancel("../../etc".into()).await, StatusCode::NOT_FOUND);
+        assert!(spool.contains(&id_of("his")) && spool.contains(&id_of("due")));
+        assert_eq!(cancel(id_of("mine")).await, StatusCode::OK);
+        assert!(!spool.contains(&id_of("mine")));
+        // Back in Drafts, and the Sent copy filed when it was scheduled is gone.
+        let count = |folder: &str| {
+            std::fs::read_dir(maildir_path.join(folder).join("cur")).map_or(0, |d| d.count())
+                + std::fs::read_dir(maildir_path.join(folder).join("new")).map_or(0, |d| d.count())
+        };
+        assert_eq!(count(".Drafts"), 1);
+        assert_eq!(count(".Sent"), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5007,6 +5723,20 @@ From: Eve <eve@example.org>\r\nSubject: Forged\r\n\r\nhi\r\n",
         let data = open(uid).await;
         assert!(data["auth"].is_null(), "{data}");
         assert!(data["unsubscribe"].is_null(), "{data}");
+        assert_eq!(data["list"], json!(false));
+
+        let uid = deliver_one(
+            &router,
+            &token,
+            &maildir_path,
+            b"List-Id: Team <team.example.org>\r\nFrom: List <team@example.org>\r\n\
+In-Reply-To: <a@x>\r\nSubject: Listed\r\n\r\nhi\r\n",
+            "Listed",
+        )
+        .await;
+        let data = open(uid).await;
+        assert_eq!(data["list"], json!(true));
+        assert_eq!(data["in_reply_to"], json!("<a@x>"));
     }
 
     #[tokio::test]

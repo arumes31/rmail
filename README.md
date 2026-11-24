@@ -67,7 +67,11 @@ All base images are pinned by digest.
   ActiveSync (`/Microsoft-Server-ActiveSync`) and autodiscover/autoconfig.
   A reverse proxy is expected in front of it. The webmail list has quick
   filters, jump to date, Undo for move and delete, resizable panes, and on
-  phones one pane at a time with swipe to delete or archive.
+  phones one pane at a time with swipe to delete or archive. Compose has a
+  rich-text editor (HTML sanitised on the server) or plain text, autosaved
+  drafts, send later (held in the queue, up to 30 days, cancellable), drag
+  and drop attachments, pasted inline images, recipient suggestions and a
+  reply-all warning for mailing lists.
 - **PostgreSQL roles** are separated: `rmail_bootstrap` creates the database,
   `rmail_migrator` owns the schema and runs `rmail migrate`, `rmail_app` is the
   serving role, `rmail_dovecot` may read only the login views, and
