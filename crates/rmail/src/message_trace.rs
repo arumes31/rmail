@@ -527,8 +527,8 @@ const TOP_QUERIES: [&str; 5] = [
 const TRAFFIC_HOURLY: &str = "SELECT to_char(g.h, 'YYYY-MM-DD\"T\"HH24\":00Z\"'),
         count(t.id) FILTER (WHERE t.direction = 'inbound' AND t.event <> 'rejected'),
         count(t.id) FILTER (WHERE t.direction = 'outbound' AND t.event = 'sent')
-     FROM generate_series(date_trunc('hour', clock_timestamp() AT TIME ZONE 'UTC') - interval '23 hours',
-                          date_trunc('hour', clock_timestamp() AT TIME ZONE 'UTC'), interval '1 hour') AS g(h)
+     FROM generate_series(date_trunc('hour', to_timestamp($1) AT TIME ZONE 'UTC') - interval '23 hours',
+                          date_trunc('hour', to_timestamp($1) AT TIME ZONE 'UTC'), interval '1 hour') AS g(h)
      LEFT JOIN rmail.message_trace t
        ON t.at >= g.h AT TIME ZONE 'UTC' AND t.at < (g.h + interval '1 hour') AT TIME ZONE 'UTC'
      GROUP BY g.h ORDER BY g.h";
@@ -544,8 +544,8 @@ const TRAFFIC_DAILY: &str = "SELECT to_char(g.d, 'YYYY-MM-DD'),
         count(t.id) FILTER (WHERE t.direction = 'inbound' AND t.event = 'rejected'
                             AND t.detail LIKE '%virus found%'),
         count(t.id) FILTER (WHERE t.direction = 'inbound' AND t.event = 'quarantined')
-     FROM generate_series(date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') - interval '29 days',
-                          date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC'), interval '1 day') AS g(d)
+     FROM generate_series(date_trunc('day', to_timestamp($1) AT TIME ZONE 'UTC') - interval '29 days',
+                          date_trunc('day', to_timestamp($1) AT TIME ZONE 'UTC'), interval '1 day') AS g(d)
      LEFT JOIN rmail.message_trace t
        ON t.at >= g.d AT TIME ZONE 'UTC' AND t.at < (g.d + interval '1 day') AT TIME ZONE 'UTC'
      GROUP BY g.d ORDER BY g.d";
@@ -558,13 +558,26 @@ async fn traffic(State(state): State<Arc<TraceAdminState>>, headers: HeaderMap) 
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let hourly = sqlx::query_as::<_, (String, i64, i64)>(TRAFFIC_HOURLY)
-        .fetch_all(&state.pool)
-        .await;
-    let daily = sqlx::query_as::<_, DailyRow>(TRAFFIC_DAILY)
-        .fetch_all(&state.pool)
-        .await;
-    let (Ok(hourly), Ok(daily)) = (hourly, daily) else {
+    // One reference time for both series and one snapshot for both counts.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let counts = async {
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let hourly = sqlx::query_as::<_, (String, i64, i64)>(TRAFFIC_HOURLY)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+        let daily = sqlx::query_as::<_, DailyRow>(TRAFFIC_DAILY)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+        Ok::<_, sqlx::Error>((hourly, daily))
+    };
+    let Ok((hourly, daily)) = counts.await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "message trace unavailable" })),
@@ -745,6 +758,11 @@ mod tests {
     #[test]
     fn traffic_queries_fill_every_bucket_and_match_the_virus_reply() {
         assert!(TRAFFIC_HOURLY.contains("interval '23 hours'"));
+        for sql in [TRAFFIC_HOURLY, TRAFFIC_DAILY] {
+            // Both bounds of each series come from the one bound reference time.
+            assert_eq!(sql.matches("to_timestamp($1)").count(), 2, "{sql}");
+            assert!(!sql.contains("clock_timestamp"), "{sql}");
+        }
         assert!(TRAFFIC_DAILY.contains(&format!("interval '{} days'", RETENTION_DAYS - 1)));
         for sql in [TRAFFIC_HOURLY, TRAFFIC_DAILY] {
             assert!(

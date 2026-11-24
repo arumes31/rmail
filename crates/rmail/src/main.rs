@@ -772,6 +772,8 @@ async fn serve() -> Result<(), String> {
                 }
             }
         });
+        // Alerting, told below whether a queue worker delivers its mail.
+        let mut alerting_state: Option<std::sync::Arc<rmail::alerting::AlertState>> = None;
         // Session login for dedicated admin accounts (`rmail admin add`) is
         // always available; ADMIN_API_TOKEN stays an optional machine credential.
         {
@@ -1061,6 +1063,7 @@ async fn serve() -> Result<(), String> {
                 gate_authorizer.clone(),
             ));
             services.spawn(alerting.clone().run(stop.subscribe()));
+            alerting_state = Some(alerting.clone());
             let admin_router = admin_router.merge(alerting.router());
             let admin_router = admin_router.merge(
                 std::sync::Arc::new(
@@ -1603,6 +1606,9 @@ async fn serve() -> Result<(), String> {
             }
         }
         if let Some(service) = queue {
+            if let Some(alerting) = &alerting_state {
+                alerting.queue_running();
+            }
             services.spawn(
                 service
                     .with_stats(stats_recorder.clone())

@@ -18,9 +18,9 @@
 //! through the queue spool with a null sender, like the quota notices.
 //! The classifier / LLM sidecar has no health probe, so it is not checked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +43,10 @@ const SECRET_CONTEXT: &str = "alert-webhook";
 const INTERVAL: Duration = Duration::from_secs(60);
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The rspamd / ClamAV status probe; a hung scanner must not stall the pass.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bytes of webhook answer read while looking for the final status line.
+const MAX_ANSWER_HEAD: usize = 16 * 1024;
 const MAX_EMAILS: usize = 10;
 const MAX_URL: usize = 2000;
 
@@ -123,6 +127,7 @@ fn valid_address(address: &str) -> bool {
     address.len() <= 254
         && address.rsplit_once('@').is_some_and(|(local, domain)| {
             !local.is_empty()
+                && local.split('.').all(|atom| !atom.is_empty())
                 && local
                     .bytes()
                     .all(|b| b.is_ascii_graphic() && !b"<>()[]\\,;:\"@".contains(&b))
@@ -153,15 +158,6 @@ pub enum Check {
     Unknown,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct RuleState {
-    /// A start notice went out and no clear notice yet.
-    notified: bool,
-    last_fired: Option<u64>,
-    /// Breaching now (for the admin page).
-    active: Option<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alert {
     pub rule: String,
@@ -169,16 +165,44 @@ pub struct Alert {
     pub message: String,
 }
 
-/// Apply one pass: the notices due. Rules missing from `checks` (turned off)
-/// are forgotten without a notice.
+/// A notice one destination has not accepted yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Owed {
+    alert: Alert,
+    failures: u32,
+    next_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RuleState {
+    /// A start was announced and no clear yet.
+    announced: bool,
+    last_fired: Option<u64>,
+    /// Breaching now (for the admin page).
+    active: Option<String>,
+    /// Destinations that accepted the current start notice; only they get
+    /// the clear notice.
+    accepted: BTreeSet<String>,
+    /// Notices still to deliver, per destination.
+    owed: BTreeMap<String, Owed>,
+}
+
+/// Retry delay after `failures` failed attempts: 2, 4, 8 ... minutes, at most an hour.
+fn backoff(failures: u32) -> u64 {
+    (60u64 << failures.min(6)).min(3600)
+}
+
+/// Apply one pass to the rule states: a start owes a notice to every
+/// destination, a clear owes one to each destination that accepted the
+/// start. Rules missing from `checks` (turned off) are forgotten silently.
 fn step(
     states: &mut BTreeMap<String, RuleState>,
     checks: &[(String, Check)],
+    destinations: &[String],
     now: u64,
     cooldown: u64,
-) -> Vec<Alert> {
+) {
     states.retain(|rule, _| checks.iter().any(|(id, _)| id == rule));
-    let mut alerts = Vec::new();
     for (rule, check) in checks {
         let state = states.entry(rule.clone()).or_default();
         match check {
@@ -187,31 +211,113 @@ fn step(
                 let cooled = state
                     .last_fired
                     .is_none_or(|at| now.saturating_sub(at) >= cooldown);
-                if !state.notified && cooled {
-                    state.notified = true;
+                if !state.announced && cooled {
+                    state.announced = true;
                     state.last_fired = Some(now);
-                    alerts.push(Alert {
+                    state.accepted.clear();
+                    let alert = Alert {
                         rule: rule.clone(),
                         state: "firing",
                         message: message.clone(),
-                    });
+                    };
+                    state.owed = owe(destinations.iter(), &alert, now);
                 }
             }
             Check::Clear => {
                 state.active = None;
-                if state.notified {
-                    state.notified = false;
-                    alerts.push(Alert {
+                if state.announced {
+                    state.announced = false;
+                    let alert = Alert {
                         rule: rule.clone(),
                         state: "resolved",
                         message: format!("{rule} is back to normal"),
-                    });
+                    };
+                    let accepted = std::mem::take(&mut state.accepted);
+                    state.owed = owe(
+                        accepted.iter().filter(|d| destinations.contains(d)),
+                        &alert,
+                        now,
+                    );
                 }
             }
             Check::Unknown => {}
         }
     }
-    alerts
+}
+
+fn owe<'a>(
+    destinations: impl Iterator<Item = &'a String>,
+    alert: &Alert,
+    now: u64,
+) -> BTreeMap<String, Owed> {
+    destinations
+        .map(|d| {
+            let owed = Owed {
+                alert: alert.clone(),
+                failures: 0,
+                next_at: now,
+            };
+            (d.clone(), owed)
+        })
+        .collect()
+}
+
+/// The notices due now, grouped by destination. Notices for destinations
+/// that are no longer configured are dropped.
+fn due(
+    states: &mut BTreeMap<String, RuleState>,
+    destinations: &[String],
+    now: u64,
+) -> BTreeMap<String, Vec<Alert>> {
+    let mut due: BTreeMap<String, Vec<Alert>> = BTreeMap::new();
+    for state in states.values_mut() {
+        state.owed.retain(|d, _| destinations.contains(d));
+        for (destination, owed) in &state.owed {
+            if owed.next_at <= now {
+                due.entry(destination.clone())
+                    .or_default()
+                    .push(owed.alert.clone());
+            }
+        }
+    }
+    due
+}
+
+/// Record one destination's answer for `alerts`: accepted notices are not
+/// sent again, failed ones are retried with [`backoff`].
+fn settle(
+    states: &mut BTreeMap<String, RuleState>,
+    destination: &str,
+    alerts: &[Alert],
+    accepted: bool,
+    now: u64,
+) {
+    for alert in alerts {
+        let Some(state) = states.get_mut(&alert.rule) else {
+            continue;
+        };
+        let Some(owed) = state.owed.get_mut(destination).filter(|o| o.alert == *alert) else {
+            continue;
+        };
+        if accepted {
+            state.owed.remove(destination);
+            if alert.state == "firing" {
+                state.accepted.insert(destination.to_owned());
+            }
+        } else {
+            owed.failures = owed.failures.saturating_add(1);
+            owed.next_at = now.saturating_add(backoff(owed.failures));
+        }
+    }
+}
+
+/// Destination names: `webhook` and `mail <address>`.
+fn destinations(settings: &Settings) -> Vec<String> {
+    let webhook = (!settings.webhook.is_empty()).then(|| "webhook".to_owned());
+    webhook
+        .into_iter()
+        .chain(settings.emails.iter().map(|a| format!("mail {a}")))
+        .collect()
 }
 
 /// What the checks read; each `None` is a source that is not configured.
@@ -229,11 +335,17 @@ pub struct AlertState {
     rules: Mutex<BTreeMap<String, RuleState>>,
     /// Queue for alert mail (picked up on the next queue poll).
     mailer: Option<Arc<dyn AliasForwarder + Send + Sync>>,
+    /// A queue worker delivers the spool; without one alert mail would sit there.
+    queue_running: AtomicBool,
     hostname: String,
     pool: Option<PgPool>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     /// A save happened: the startup load must not overwrite it.
     saved: AtomicBool,
+    /// Serializes the startup load and saves through publication.
+    writes: tokio::sync::Mutex<()>,
+    /// Bumped by every save: a pass started under older settings stops.
+    generation: AtomicU64,
 }
 
 fn reply(status: StatusCode, message: &str) -> Response {
@@ -264,11 +376,19 @@ impl AlertState {
             settings: Mutex::new(Settings::default()),
             rules: Mutex::new(BTreeMap::new()),
             mailer,
+            queue_running: AtomicBool::new(false),
             hostname,
             pool,
             authorizer,
             saved: AtomicBool::new(false),
+            writes: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// A queue worker runs and delivers what alert mail puts in the spool.
+    pub fn queue_running(&self) {
+        self.queue_running.store(true, Ordering::SeqCst);
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -292,11 +412,16 @@ impl AlertState {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         let load = async {
-            if let Some(pool) = &self.pool
-                && let Some(stored) = crate::admin_settings::startup_setting(pool, SETTINGS_KEY)
-                    .await
-                    .and_then(|value| serde_json::from_value::<Settings>(value).ok())
-                    .filter(|settings| settings.validate().is_ok())
+            let Some(pool) = &self.pool else {
+                return;
+            };
+            let stored = crate::admin_settings::startup_setting(pool, SETTINGS_KEY)
+                .await
+                .and_then(|value| serde_json::from_value::<Settings>(value).ok())
+                .filter(|settings| settings.validate().is_ok());
+            // Checked under the save lock: a save that published first wins.
+            let _writes = self.writes.lock().await;
+            if let Some(stored) = stored
                 && !self.saved.load(Ordering::SeqCst)
             {
                 *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = stored;
@@ -327,27 +452,43 @@ impl AlertState {
     }
 
     async fn pass(&self) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let changed = || self.generation.load(Ordering::SeqCst) != generation;
         let settings = self.current();
         if !settings.enabled {
             self.rules.lock().unwrap_or_else(|p| p.into_inner()).clear();
             return;
         }
         let checks = self.checks(&settings).await;
-        let alerts = {
+        // Settings saved meanwhile (alerting turned off, other channels): the
+        // next pass works with them instead.
+        if changed() {
+            return;
+        }
+        let destinations = destinations(&settings);
+        let due = {
             let mut rules = self.rules.lock().unwrap_or_else(|p| p.into_inner());
-            step(
-                &mut rules,
-                &checks,
-                crate::util::unix_now(),
-                settings.cooldown_minutes.saturating_mul(60),
-            )
+            let now = crate::util::unix_now();
+            let cooldown = settings.cooldown_minutes.saturating_mul(60);
+            step(&mut rules, &checks, &destinations, now, cooldown);
+            due(&mut rules, &destinations, now)
         };
-        if !alerts.is_empty() {
-            for (channel, result) in self.deliver(&settings, &alerts).await {
-                if let Err(error) = result {
-                    eprintln!("alert via {channel} failed: {error}");
-                }
+        for (destination, alerts) in due {
+            if changed() {
+                return;
             }
+            let result = self.send(&settings, &destination, &alerts).await;
+            if let Err(error) = &result {
+                eprintln!("alert via {destination} failed: {error}");
+            }
+            let mut rules = self.rules.lock().unwrap_or_else(|p| p.into_inner());
+            settle(
+                &mut rules,
+                &destination,
+                &alerts,
+                result.is_ok(),
+                crate::util::unix_now(),
+            );
         }
     }
 
@@ -385,10 +526,13 @@ impl AlertState {
             "queue_age",
             minutes > 0,
             queue.as_ref().map(|q| {
-                let age = q.oldest_age_seconds.unwrap_or(0) / 60;
+                let age = q.oldest_age_seconds.unwrap_or(0);
                 (
-                    age > minutes,
-                    format!("the oldest queued message waits {age} minutes (limit {minutes})"),
+                    age > minutes.saturating_mul(60),
+                    format!(
+                        "the oldest queued message waits {} minutes (limit {minutes})",
+                        age / 60
+                    ),
                 )
             }),
         ));
@@ -435,33 +579,44 @@ impl AlertState {
                 }),
             ));
         }
-        if let Some(filter) = &sources.filter {
-            let status = filter.status().await;
-            for name in ["rspamd", "clamav"] {
-                let scanner = &status[name];
-                if scanner["configured"] == true {
-                    checks.extend(breach_if(
-                        &format!("sidecar_{name}"),
-                        settings.sidecars,
-                        scanner["reachable"]
-                            .as_bool()
-                            .map(|up| (!up, format!("{name} does not answer"))),
-                    ));
+        // Probed only when the rule is on, and never longer than PROBE_TIMEOUT.
+        if settings.sidecars
+            && let Some(filter) = &sources.filter
+        {
+            match tokio::time::timeout(PROBE_TIMEOUT, filter.status()).await {
+                Ok(status) => {
+                    for name in ["rspamd", "clamav"] {
+                        let scanner = &status[name];
+                        if scanner["configured"] == true {
+                            checks.extend(breach_if(
+                                &format!("sidecar_{name}"),
+                                true,
+                                scanner["reachable"]
+                                    .as_bool()
+                                    .map(|up| (!up, format!("{name} does not answer"))),
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    for name in ["rspamd", "clamav"] {
+                        checks.push((format!("sidecar_{name}"), Check::Unknown));
+                    }
                 }
             }
         }
         checks
     }
 
-    /// Send `alerts` to every configured channel; one result per channel.
-    async fn deliver(
+    /// Send `alerts` to one destination (`webhook` or `mail <address>`).
+    async fn send(
         &self,
         settings: &Settings,
+        destination: &str,
         alerts: &[Alert],
-    ) -> Vec<(String, Result<(), String>)> {
-        let mut results = Vec::new();
+    ) -> Result<(), String> {
         let now = crate::util::unix_now();
-        if !settings.webhook.is_empty() {
+        if destination == "webhook" {
             let body = json!({
                 "host": self.hostname,
                 "at": now,
@@ -469,42 +624,78 @@ impl AlertState {
                     "rule": a.rule, "state": a.state, "message": a.message,
                 })).collect::<Vec<_>>(),
             });
-            let result = match crate::secret_box::open(SECRET_CONTEXT, &settings.webhook) {
+            return match crate::secret_box::open(SECRET_CONTEXT, &settings.webhook) {
                 Ok(url) => post_json(&url, body.to_string().as_bytes()).await,
                 Err(_) => Err("the stored webhook URL cannot be decrypted".to_owned()),
             };
-            results.push(("webhook".to_owned(), result));
         }
-        if !settings.emails.is_empty() {
-            let subject = format!("[rmail] {} alert(s) on {}", alerts.len(), self.hostname);
-            let mut body = String::new();
-            for alert in alerts {
-                body.push_str(&format!(
-                    "{}: {} ({})\r\n",
-                    alert.state, alert.message, alert.rule
-                ));
-            }
-            body.push_str("\r\nSent by the alerting of the rmail admin center.\r\n");
-            for address in &settings.emails {
-                let message =
-                    crate::submit::notice_message(&self.hostname, address, &subject, &body, now);
-                let result = match &self.mailer {
-                    // Null sender: an alert never bounces back into a loop.
-                    Some(queue) => queue
-                        .publish(None, std::slice::from_ref(address), &message)
-                        .map_err(|_| "the alert mail could not be queued".to_owned()),
-                    None => Err("no mail queue".to_owned()),
-                };
-                results.push((format!("mail {address}"), result));
-            }
+        let Some(address) = destination.strip_prefix("mail ") else {
+            return Err("unknown destination".to_owned());
+        };
+        let (Some(queue), true) = (&self.mailer, self.queue_running.load(Ordering::SeqCst)) else {
+            return Err("no queue worker delivers mail on this server".to_owned());
+        };
+        let subject = format!("[rmail] {} alert(s) on {}", alerts.len(), self.hostname);
+        let mut body = String::new();
+        for alert in alerts {
+            body.push_str(&format!(
+                "{}: {} ({})\r\n",
+                alert.state, alert.message, alert.rule
+            ));
+        }
+        body.push_str("\r\nSent by the alerting of the rmail admin center.\r\n");
+        let message = crate::submit::notice_message(&self.hostname, address, &subject, &body, now);
+        // Null sender: an alert never bounces back into a loop.
+        queue
+            .publish(None, &[address.to_owned()], &message)
+            .map_err(|_| "the alert mail could not be queued".to_owned())
+    }
+
+    /// Send `alerts` to every configured destination; one result each.
+    async fn deliver(
+        &self,
+        settings: &Settings,
+        alerts: &[Alert],
+    ) -> Vec<(String, Result<(), String>)> {
+        let mut results = Vec::new();
+        for destination in destinations(settings) {
+            let result = self.send(settings, &destination, alerts).await;
+            results.push((destination, result));
         }
         results
     }
 }
 
+/// The final status code once a whole status line is buffered, skipping
+/// complete 1xx informational responses; `None` while more bytes are needed.
+fn final_status(mut buffer: &[u8]) -> Result<Option<u16>, &'static str> {
+    const NOT_HTTP: &str = "the webhook answer is not HTTP";
+    loop {
+        let Some(end) = memchr::memmem::find(buffer, b"\r\n") else {
+            return Ok(None);
+        };
+        let line = &buffer[..end];
+        if line.len() < 12 || !line.starts_with(b"HTTP/1.") || line[8] != b' ' {
+            return Err(NOT_HTTP);
+        }
+        let code: u16 = std::str::from_utf8(&line[9..12])
+            .ok()
+            .and_then(|code| code.parse().ok())
+            .filter(|code| (100..600).contains(code))
+            .ok_or(NOT_HTTP)?;
+        if code >= 200 {
+            return Ok(Some(code));
+        }
+        let Some(head) = memchr::memmem::find(buffer, b"\r\n\r\n") else {
+            return Ok(None);
+        };
+        buffer = &buffer[head + 4..];
+    }
+}
+
 /// POST `body` as JSON to `url` over HTTPS, to a public address only (the
 /// address is resolved and vetted once, then connected to directly). Only the
-/// status line is read; any non-2xx answer, redirects included, is an error.
+/// status is read; any final non-2xx answer, redirects included, is an error.
 async fn post_json(url: &str, body: &[u8]) -> Result<(), String> {
     let url = webhook_url(url).map_err(str::to_owned)?;
     let host = match url.host() {
@@ -539,20 +730,32 @@ async fn post_json(url: &str, body: &[u8]) -> Result<(), String> {
             .and(tls.write_all(body).await)
             .and(tls.flush().await)
             .map_err(|_| "the webhook request could not be sent".to_owned())?;
-        let mut status = [0u8; 12];
-        tls.read_exact(&mut status)
-            .await
-            .map_err(|_| "the webhook sent no answer".to_owned())?;
-        Ok::<_, String>(status)
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            if let Some(code) = final_status(&buffer).map_err(str::to_owned)? {
+                return Ok::<_, String>(code);
+            }
+            if buffer.len() > MAX_ANSWER_HEAD {
+                return Err("the webhook answer is too long".to_owned());
+            }
+            let read = tls
+                .read(&mut chunk)
+                .await
+                .map_err(|_| "the webhook sent no answer".to_owned())?;
+            if read == 0 {
+                return Err("the webhook sent no answer".to_owned());
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
     };
-    let status = tokio::time::timeout(WEBHOOK_TIMEOUT, exchange)
+    let code = tokio::time::timeout(WEBHOOK_TIMEOUT, exchange)
         .await
         .map_err(|_| "the webhook timed out".to_owned())??;
-    // "HTTP/1.1 204"
-    match std::str::from_utf8(&status[9..12]).ok() {
-        Some(code) if status.starts_with(b"HTTP/1.") && code.starts_with('2') => Ok(()),
-        Some(code) if status.starts_with(b"HTTP/1.") => Err(format!("the webhook answered {code}")),
-        _ => Err("the webhook answer is not HTTP".into()),
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        Err(format!("the webhook answered {code}"))
     }
 }
 
@@ -597,20 +800,25 @@ async fn save(
     else {
         return reply(StatusCode::BAD_REQUEST, "invalid alert settings");
     };
+    // Domains are case-insensitive, local parts may not be: keep their case.
     settings.emails = settings
         .emails
         .iter()
-        .map(|a| a.trim().to_ascii_lowercase())
+        .map(|a| match a.trim().rsplit_once('@') {
+            Some((local, domain)) => format!("{local}@{}", domain.to_ascii_lowercase()),
+            None => a.trim().to_owned(),
+        })
         .filter(|a| !a.is_empty())
         .collect();
     if let Err(message) = settings.validate() {
         return reply(StatusCode::BAD_REQUEST, message);
     }
-    // The browser never sees the sealed value, so it cannot send it back.
-    settings.webhook = match new_url.as_deref().map(str::trim) {
-        None => state.current().webhook,
-        Some("") => String::new(),
-        Some(value) => {
+    let keep_webhook = new_url.is_none();
+    if let Some(value) = new_url.as_deref().map(str::trim) {
+        // The browser never sees the sealed value, so it cannot send it back.
+        settings.webhook = if value.is_empty() {
+            String::new()
+        } else {
             if let Err(message) = webhook_url(value) {
                 return reply(StatusCode::BAD_REQUEST, message);
             }
@@ -618,28 +826,46 @@ async fn save(
                 Ok(sealed) => sealed,
                 Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "secret key unavailable"),
             }
-        }
-    };
+        };
+    }
+    // One save at a time from the write through publication, so memory ends
+    // in commit order and the startup load cannot overwrite a newer save.
+    let writes = state.writes.lock().await;
+    if keep_webhook {
+        settings.webhook = state.current().webhook;
+    }
     if let Some(pool) = &state.pool {
+        // An omitted webhook keeps the stored one in the same statement, even
+        // before the startup load has filled memory.
         let saved = tokio::time::timeout(
             SAVE_TIMEOUT,
-            sqlx::query(
+            sqlx::query_scalar::<_, Value>(
                 "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
-                revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+             ON CONFLICT (key) DO UPDATE SET value = CASE WHEN $3
+                    THEN jsonb_set(EXCLUDED.value, '{webhook}',
+                                   COALESCE(rmail.server_settings.value -> 'webhook', '\"\"'::jsonb))
+                    ELSE EXCLUDED.value END,
+                revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP
+             RETURNING value",
             )
             .bind(SETTINGS_KEY)
             .bind(json!(settings))
-            .execute(pool),
+            .bind(keep_webhook)
+            .fetch_one(pool),
         )
         .await;
-        if !matches!(saved, Ok(Ok(_))) {
+        let Ok(Ok(stored)) = saved else {
             return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
+        };
+        if let Some(webhook) = stored["webhook"].as_str() {
+            settings.webhook = webhook.to_owned();
         }
     }
-    state.saved.store(true, Ordering::SeqCst);
     let public = settings.public();
     *state.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings;
+    state.saved.store(true, Ordering::SeqCst);
+    state.generation.fetch_add(1, Ordering::SeqCst);
+    drop(writes);
     // The public form: the webhook's host only, never its token.
     crate::admin_audit::record_global(
         &headers,
@@ -696,38 +922,89 @@ mod tests {
             .collect()
     }
 
+    /// One pass with every destination answering `accepted`; the notices sent.
+    fn pass(
+        states: &mut BTreeMap<String, RuleState>,
+        list: &[(&str, Check)],
+        destinations: &[String],
+        now: u64,
+        accepted: &dyn Fn(&str) -> bool,
+    ) -> Vec<(String, &'static str)> {
+        step(states, &checks(list), destinations, now, 600);
+        let mut sent = Vec::new();
+        for (destination, alerts) in due(states, destinations, now) {
+            let ok = accepted(&destination);
+            for alert in &alerts {
+                sent.push((destination.clone(), alert.state));
+            }
+            settle(states, &destination, &alerts, ok, now);
+        }
+        sent
+    }
+
     #[test]
     fn alerts_fire_once_clear_once_and_respect_the_cooldown() {
         let mut states = BTreeMap::new();
-        let breach = || checks(&[("disk", Check::Breach("low".into()))]);
-        let clear = || checks(&[("disk", Check::Clear)]);
-        let unknown = || checks(&[("disk", Check::Unknown)]);
-        let fired = step(&mut states, &breach(), 1_000, 600);
-        assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].state, "firing");
-        assert!(
-            step(&mut states, &breach(), 1_060, 600).is_empty(),
-            "no repeat"
-        );
-        assert!(
-            step(&mut states, &unknown(), 1_120, 600).is_empty(),
-            "unknown keeps state"
-        );
-        let resolved = step(&mut states, &clear(), 1_180, 600);
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].state, "resolved");
-        assert!(step(&mut states, &clear(), 1_240, 600).is_empty());
+        let to = ["webhook".to_owned()];
+        let ok = |_: &str| true;
+        let breach = [("disk", Check::Breach("low".into()))];
+        let clear = [("disk", Check::Clear)];
+        let unknown = [("disk", Check::Unknown)];
+        let fired = pass(&mut states, &breach, &to, 1_000, &ok);
+        assert_eq!(fired, [("webhook".to_owned(), "firing")]);
+        assert!(pass(&mut states, &breach, &to, 1_060, &ok).is_empty(), "no repeat");
+        assert!(pass(&mut states, &unknown, &to, 1_120, &ok).is_empty(), "unknown keeps state");
+        let resolved = pass(&mut states, &clear, &to, 1_180, &ok);
+        assert_eq!(resolved, [("webhook".to_owned(), "resolved")]);
+        assert!(pass(&mut states, &clear, &to, 1_240, &ok).is_empty());
         // Starts again inside the cooldown: silent, then announced once it is over.
-        assert!(step(&mut states, &breach(), 1_300, 600).is_empty());
-        assert!(
-            step(&mut states, &clear(), 1_360, 600).is_empty(),
-            "no clear without a start"
-        );
-        assert!(step(&mut states, &breach(), 1_500, 600).is_empty());
-        assert_eq!(step(&mut states, &breach(), 1_600, 600).len(), 1);
+        assert!(pass(&mut states, &breach, &to, 1_300, &ok).is_empty());
+        assert!(pass(&mut states, &clear, &to, 1_360, &ok).is_empty(), "no clear without a start");
+        assert!(pass(&mut states, &breach, &to, 1_500, &ok).is_empty());
+        assert_eq!(pass(&mut states, &breach, &to, 1_600, &ok).len(), 1);
         // A rule turned off is forgotten without a notice.
-        assert!(step(&mut states, &[], 1_700, 600).is_empty());
+        assert!(pass(&mut states, &[], &to, 1_700, &ok).is_empty());
         assert!(states.is_empty());
+    }
+
+    #[test]
+    fn a_failed_destination_is_retried_alone_and_gets_no_clear_without_a_start() {
+        let mut states = BTreeMap::new();
+        let to = ["webhook".to_owned(), "mail ops@example.test".to_owned()];
+        let mail_only = |d: &str| d != "webhook";
+        let breach = [("disk", Check::Breach("low".into()))];
+        let clear = [("disk", Check::Clear)];
+        let sent = pass(&mut states, &breach, &to, 1_000, &mail_only);
+        assert_eq!(sent.len(), 2);
+        // The webhook failed: retried after the backoff (2 minutes), mail is not resent.
+        assert!(pass(&mut states, &breach, &to, 1_060, &mail_only).is_empty());
+        let retry = pass(&mut states, &breach, &to, 1_120, &mail_only);
+        assert_eq!(retry, [("webhook".to_owned(), "firing")]);
+        // It clears while the webhook never accepted the start: only mail hears of it.
+        let resolved = pass(&mut states, &clear, &to, 1_130, &mail_only);
+        assert_eq!(resolved, [("mail ops@example.test".to_owned(), "resolved")]);
+        // A failed clear is retried too, and stops once accepted.
+        let mut states = BTreeMap::new();
+        let all = |_: &str| true;
+        let none = |_: &str| false;
+        pass(&mut states, &breach, &to[..1], 2_000, &all);
+        assert_eq!(pass(&mut states, &clear, &to[..1], 2_060, &none).len(), 1);
+        assert!(pass(&mut states, &clear, &to[..1], 2_100, &none).is_empty());
+        assert_eq!(pass(&mut states, &clear, &to[..1], 2_180, &all).len(), 1);
+        assert!(pass(&mut states, &clear, &to[..1], 9_000, &all).is_empty());
+        assert_eq!(backoff(1), 120);
+        assert_eq!(backoff(30), 3600);
+    }
+
+    #[test]
+    fn the_final_status_skips_informational_answers() {
+        assert_eq!(final_status(b"HTTP/1.1 204 No Content\r\n"), Ok(Some(204)));
+        assert_eq!(final_status(b"HTTP/1.1 20"), Ok(None));
+        let early = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\n";
+        assert_eq!(final_status(early), Ok(Some(200)));
+        assert_eq!(final_status(b"HTTP/1.1 100 Continue\r\n"), Ok(None));
+        assert_eq!(final_status(b"HTTP/1.1 302 Found\r\n"), Ok(Some(302)));
+        assert!(final_status(b"SSH-2.0-OpenSSH\r\n").is_err());
     }
 
     #[test]
@@ -744,6 +1021,9 @@ mod tests {
             "a b@example.test",
             "a@example.test\r\nBcc: x@y.test",
             "<a@example.test>",
+            "ops..oncall@example.test",
+            ".ops@example.test",
+            "ops.@example.test",
         ] {
             assert!(!valid_address(address), "{address}");
         }
@@ -860,7 +1140,7 @@ mod tests {
         let (status, value) = call(&router, "PUT", "/api/v1/admin/alerts", token, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["settings"]["webhook"], "hooks.example.test");
-        assert_eq!(value["settings"]["emails"][0], "ops@example.test");
+        assert_eq!(value["settings"]["emails"][0], "Ops@example.test");
         assert!(!value.to_string().contains("secret-token"));
 
         // Absent webhook_url keeps it; a bad one is refused and changes nothing.
@@ -902,6 +1182,39 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["results"][0]["channel"], "mail ops@example.test");
         assert_eq!(value["results"][0]["ok"], false);
+        assert!(value["results"][0]["error"].as_str().unwrap().contains("queue worker"));
+    }
+
+    #[tokio::test]
+    async fn alert_mail_needs_a_running_queue_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(directory.path().join("queue")).unwrap();
+        let mailer: Arc<dyn AliasForwarder + Send + Sync> = Arc::new(
+            crate::alias_forward::QueueForwarder::new(spool.clone(), QueuePolicy::default()).unwrap(),
+        );
+        let state = AlertState::new(
+            AlertSources {
+                spool,
+                policy: QueuePolicy::default(),
+                data_root: None,
+                certificate_file: None,
+                filter: None,
+            },
+            Some(mailer),
+            "mail.example.test".into(),
+            None,
+            Arc::new(crate::admin_auth::StaticToken::new("rmail-admin-token-0123456789").unwrap()),
+        );
+        let settings = Settings {
+            emails: vec!["ops@example.test".into()],
+            ..Settings::default()
+        };
+        let alert = Alert { rule: "test".into(), state: "test", message: "x".into() };
+        let refused = state.deliver(&settings, std::slice::from_ref(&alert)).await;
+        assert!(refused[0].1.as_ref().unwrap_err().contains("queue worker"));
+        state.queue_running();
+        let queued = state.deliver(&settings, std::slice::from_ref(&alert)).await;
+        assert_eq!(queued[0].1, Ok(()));
     }
 
     #[tokio::test]
