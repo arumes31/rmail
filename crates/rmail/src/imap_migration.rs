@@ -389,7 +389,7 @@ fn forbidden_ip(ip: std::net::IpAddr) -> bool {
 
 /// Resolve once and keep only permitted addresses; the caller connects to
 /// these exact addresses, so a second lookup cannot swap in another target.
-async fn vetted_addresses(
+pub(crate) async fn vetted_addresses(
     host: &str,
     port: u16,
     allow_private: bool,

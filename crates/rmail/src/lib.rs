@@ -12,6 +12,7 @@ pub mod admin_security;
 pub mod admin_session;
 pub mod admin_settings;
 pub mod admin_users;
+pub mod alerting;
 pub mod alias_delivery;
 pub mod alias_forward;
 pub mod alias_resolver;
