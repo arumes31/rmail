@@ -756,8 +756,11 @@ async fn delete_admin(
 pub struct ApiTokens {
     pool: PgPool,
     sessions: std::sync::Arc<crate::admin_session::SessionStore>,
-    /// Token hash -> expiry (Unix seconds).
-    hashes: std::sync::RwLock<std::collections::HashMap<String, i64>>,
+    /// Token hash -> (expiry in Unix seconds, read-only scope).
+    hashes: std::sync::RwLock<std::collections::HashMap<String, (i64, bool)>>,
+    /// Hashes used since the last `last_used_at` write (flushed by the
+    /// refresh loop, so a request never waits on the database).
+    used: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 pub const TOKEN_DEFAULT_DAYS: i32 = 90;
@@ -783,12 +786,33 @@ impl ApiTokens {
             pool,
             sessions,
             hashes: Default::default(),
+            used: Default::default(),
         })
     }
 
+    /// Write the last use of the tokens used since the previous call; at
+    /// most one row update per token every five minutes.
+    async fn flush_used(&self) {
+        let used: Vec<String> = match self.used.lock() {
+            Ok(mut used) => used.drain().collect(),
+            Err(_) => return,
+        };
+        if used.is_empty() {
+            return;
+        }
+        let _ = sqlx::query(
+            "UPDATE rmail.admin_api_tokens SET last_used_at = clock_timestamp()
+             WHERE token_hash = ANY($1)
+               AND (last_used_at IS NULL OR last_used_at < clock_timestamp() - interval '5 minutes')",
+        )
+        .bind(used)
+        .execute(&self.pool)
+        .await;
+    }
+
     pub async fn reload(&self) {
-        let rows = match sqlx::query_as::<_, (String, i64)>(
-            "SELECT token_hash, expires_unix FROM rmail.admin_api_tokens_valid()",
+        let rows = match sqlx::query_as::<_, (String, i64, String)>(
+            "SELECT token_hash, expires_unix, scope FROM rmail.admin_api_tokens_valid()",
         )
         .fetch_all(&self.pool)
         .await
@@ -802,7 +826,10 @@ impl ApiTokens {
             }
         };
         if let Ok(mut set) = self.hashes.write() {
-            *set = rows.into_iter().collect();
+            *set = rows
+                .into_iter()
+                .map(|(hash, expires, scope)| (hash, (expires, scope != "full")))
+                .collect();
         }
     }
 
@@ -822,11 +849,25 @@ impl ApiTokens {
         else {
             return false;
         };
-        self.hashes
+        let hash = token_hash(token);
+        let Some((expires, read_only)) = self
+            .hashes
             .read()
             .ok()
-            .and_then(|set| set.get(&token_hash(token)).copied())
-            .is_some_and(|expires| expires > now_unix)
+            .and_then(|set| set.get(&hash).copied())
+        else {
+            return false;
+        };
+        // A read-only token passes only where the admin layer marked the
+        // request as a GET/HEAD.
+        if expires <= now_unix || (read_only && !crate::admin_session::safe_method_request(headers))
+        {
+            return false;
+        }
+        if let Ok(mut used) = self.used.lock() {
+            used.insert(hash);
+        }
+        true
     }
 
     /// Keep the token set fresh until `stop`.
@@ -836,6 +877,7 @@ impl ApiTokens {
     ) -> Result<(), &'static str> {
         loop {
             self.reload().await;
+            self.flush_used().await;
             tokio::select! {
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {
@@ -884,10 +926,19 @@ async fn list_tokens(
     if !authorizer.authorize(&headers) {
         return web_reply(axum::http::StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    type TokenRow = (i64, String, String, Option<String>, String);
+    type TokenRow = (
+        i64,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    );
     let rows: Result<Vec<TokenRow>, _> = sqlx::query_as(
         "SELECT id, name, to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
-            owner, to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+            owner, to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+            scope, to_char(last_used_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
          FROM rmail.admin_api_tokens ORDER BY id",
     )
     .fetch_all(&tokens.pool)
@@ -896,13 +947,15 @@ async fn list_tokens(
         Ok(rows) => {
             let list: Vec<serde_json::Value> = rows
                 .into_iter()
-                .map(|(id, name, created, owner, expires)| {
+                .map(|(id, name, created, owner, expires, scope, last_used)| {
                     serde_json::json!({
                         "id": id,
                         "name": name,
                         "created_at": created,
                         "owner": owner,
                         "expires_at": expires,
+                        "scope": scope,
+                        "last_used_at": last_used,
                     })
                 })
                 .collect();
@@ -918,6 +971,15 @@ struct NewToken {
     /// Lifetime in days (1 to [`TOKEN_MAX_DAYS`], default [`TOKEN_DEFAULT_DAYS`]).
     #[serde(default)]
     days: Option<i32>,
+    /// `full` (default) or `read` (GET requests only).
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+type ClientExt = Option<axum::Extension<crate::http_guard::ClientAddr>>;
+
+fn client_addr(client: ClientExt) -> Option<std::net::IpAddr> {
+    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
 }
 
 /// The signed-in admin session's username, or the response refusing the call.
@@ -943,6 +1005,7 @@ fn require_session(
 async fn create_token(
     axum::extract::State((tokens, authorizer)): axum::extract::State<TokenState>,
     headers: axum::http::HeaderMap,
+    client: ClientExt,
     axum::Json(request): axum::Json<NewToken>,
 ) -> Web {
     use axum::response::IntoResponse;
@@ -950,6 +1013,13 @@ async fn create_token(
         Ok(owner) => owner,
         Err(refused) => return refused,
     };
+    let scope = request.scope.as_deref().unwrap_or("full");
+    if !matches!(scope, "full" | "read") {
+        return web_reply(
+            axum::http::StatusCode::BAD_REQUEST,
+            "the scope is full or read",
+        );
+    }
     let name = request.name.trim();
     if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
         return web_reply(axum::http::StatusCode::BAD_REQUEST, "give the token a name");
@@ -969,13 +1039,14 @@ async fn create_token(
     };
     let token = format!("{TOKEN_PREFIX}{raw}");
     match sqlx::query(
-        "INSERT INTO rmail.admin_api_tokens(name, token_hash, owner, expires_at)
-         VALUES($1, $2, $3, clock_timestamp() + make_interval(days => $4))",
+        "INSERT INTO rmail.admin_api_tokens(name, token_hash, owner, expires_at, scope)
+         VALUES($1, $2, $3, clock_timestamp() + make_interval(days => $4), $5)",
     )
     .bind(name)
     .bind(token_hash(&token))
     .bind(&owner)
     .bind(days)
+    .bind(scope)
     .execute(&tokens.pool)
     .await
     {
@@ -983,10 +1054,10 @@ async fn create_token(
             tokens.reload().await;
             crate::admin_audit::record_global(
                 &headers,
-                None,
+                client_addr(client),
                 "token.create",
                 name,
-                serde_json::json!({ "owner": owner, "days": days }),
+                serde_json::json!({ "owner": owner, "days": days, "scope": scope }),
             )
             .await;
             (
@@ -1003,6 +1074,7 @@ async fn delete_token(
     axum::extract::State((tokens, authorizer)): axum::extract::State<TokenState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
     headers: axum::http::HeaderMap,
+    client: ClientExt,
 ) -> Web {
     use axum::response::IntoResponse;
     if let Err(refused) = require_session(&tokens, authorizer.as_ref(), &headers) {
@@ -1021,7 +1093,7 @@ async fn delete_token(
             tokens.reload().await;
             crate::admin_audit::record_global(
                 &headers,
-                None,
+                client_addr(client),
                 "token.delete",
                 &id.to_string(),
                 serde_json::json!({}),
@@ -1053,7 +1125,7 @@ mod tests {
             .hashes
             .write()
             .unwrap()
-            .insert(token_hash(good), i64::MAX);
+            .insert(token_hash(good), (i64::MAX, false));
         let bearer = |value: &str| {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(
@@ -1073,11 +1145,64 @@ mod tests {
             .hashes
             .write()
             .unwrap()
-            .insert(token_hash(old), 1_000);
+            .insert(token_hash(old), (1_000, false));
         assert!(tokens.authorize_at(&bearer(old), 999));
         assert!(!tokens.authorize_at(&bearer(old), 1_000));
         tokens.forget(&token_hash(good));
         assert!(!tokens.authorize(&bearer(good)));
+        assert!(tokens.used.lock().unwrap().contains(&token_hash(old)));
+
+        // A read-only token passes only on requests the admin layer marked
+        // as GET/HEAD, never on writes (own-passkey writes included).
+        let reader = "rmail_aaaabbbbccccddddeeeeffff00001111222233334444";
+        tokens
+            .hashes
+            .write()
+            .unwrap()
+            .insert(token_hash(reader), (i64::MAX, true));
+        assert!(!tokens.authorize(&bearer(reader)));
+        let layered = crate::admin_api::with_auth_scoped(
+            axum::Router::new().route(
+                "/api/v1/admin/{*rest}",
+                axum::routing::any(|| async { "ok" }),
+            ),
+            tokens.clone(),
+            None,
+        );
+        for (method, uri, expected) in [
+            ("GET", "/api/v1/admin/queue", axum::http::StatusCode::OK),
+            ("HEAD", "/api/v1/admin/queue", axum::http::StatusCode::OK),
+            (
+                "POST",
+                "/api/v1/admin/queue/flush",
+                axum::http::StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/v1/admin/session/passkeys",
+                axum::http::StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "DELETE",
+                "/api/v1/admin/session/passkeys/1",
+                axum::http::StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            use tower::ServiceExt;
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {reader}"),
+                )
+                // A client cannot forge the marker.
+                .header(crate::admin_session::SAFE_METHOD_MARKER, "1")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = layered.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {uri}");
+        }
     }
 
     #[tokio::test]
@@ -1096,7 +1221,7 @@ mod tests {
             .hashes
             .write()
             .unwrap()
-            .insert(token_hash(machine), i64::MAX);
+            .insert(token_hash(machine), (i64::MAX, false));
         // The authorizer accepts the machine token, like the live gate does.
         let gate: std::sync::Arc<dyn crate::admin_auth::AdminAuthorizer + Send + Sync> =
             tokens.clone();

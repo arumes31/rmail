@@ -22,6 +22,9 @@
 //! POST   /api/v1/admin/mailboxes/{address}/shares  {"member":"bob@example.com"}
 //! DELETE /api/v1/admin/mailboxes/{address}/shares/{member}
 //! GET/PUT /api/v1/admin/quota/notify              {"enabled":true}  80/95 % notice mails
+//! GET    /api/v1/admin/mailboxes/{address}/app-passwords        name, created, last used
+//! POST   /api/v1/admin/mailboxes/{address}/app-passwords        {"name"} -> {"password"} once
+//! DELETE /api/v1/admin/mailboxes/{address}/app-passwords/{id}
 //! ```
 //!
 //! `POST /mailboxes` also takes `"expires_at"` (unix seconds, 0 clears): an
@@ -250,6 +253,14 @@ impl MailboxAdminState {
             .route(
                 "/api/v1/admin/mailboxes/{address}/shares/{member}",
                 axum::routing::delete(remove_share),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/app-passwords",
+                get(list_app_passwords).post(add_app_password),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/app-passwords/{id}",
+                axum::routing::delete(revoke_app_password),
             )
             .route(
                 "/api/v1/admin/quota/notify",
@@ -733,6 +744,7 @@ async fn delete_mailbox(
                 "DELETE FROM rmail.alias_expiry WHERE address = $1",
                 "DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 OR member = $1",
                 "DELETE FROM rmail.mailbox_last_seen WHERE address = $1",
+                "DELETE FROM rmail.mailbox_app_passwords WHERE address = $1",
             ] {
                 sqlx::query(sql).bind(&address).execute(&mut *tx).await?;
             }
@@ -992,6 +1004,181 @@ async fn sign_out(
         Ok(passwords) => {
             Json(json!({ "sessions": sessions, "session_passwords": passwords })).into_response()
         }
+        Err(error) => db_error(error),
+    }
+}
+
+/// SHA512-crypt rounds of app passwords: they are long random secrets, so
+/// a low cost suffices, and every mail-client sign-in checks all of them.
+const APP_PASSWORD_ROUNDS: u32 = 5_000;
+
+/// App passwords of a mailbox: name, created and last used; never the hash.
+async fn list_app_passwords(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    let rows = sqlx::query_as::<_, (i64, String, i64, Option<i64>)>(
+        "SELECT id, name, extract(epoch FROM created_at)::bigint,
+            extract(epoch FROM last_used_at)::bigint
+         FROM rmail.mailbox_app_passwords WHERE address = $1 ORDER BY id",
+    )
+    .bind(&address)
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let list: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|(id, name, created, last_used)| {
+                    json!({ "id": id, "name": name, "created": created, "last_used": last_used })
+                })
+                .collect();
+            Json(json!({ "app_passwords": list })).into_response()
+        }
+        Err(error) => db_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct AppPasswordRequest {
+    name: String,
+}
+
+/// Create an app password; the plaintext is in this reply only.
+async fn add_app_password(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+    client: Client,
+    Json(request): Json<AppPasswordRequest>,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    let name = request.name.trim().to_owned();
+    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+        return reply(StatusCode::BAD_REQUEST, "give the app password a name");
+    }
+    let domain = address
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_owned());
+    // 80 random bits, grouped for typing on a phone.
+    let Some(raw) = crate::util::random_hex(10) else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "password generation failed",
+        );
+    };
+    let password = raw
+        .as_bytes()
+        .chunks(4)
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect::<Vec<_>>()
+        .join("-");
+    let secret = Zeroizing::new(password.clone().into_bytes());
+    let hash = match tokio::task::spawn_blocking(move || {
+        crate::admin_users::hash_with_rounds(&secret, APP_PASSWORD_ROUNDS)
+    })
+    .await
+    {
+        Ok(Ok(hash)) => hash,
+        _ => return reply(StatusCode::SERVICE_UNAVAILABLE, "password hashing failed"),
+    };
+    // Under the mailbox delete's address lock: the mailbox exists when the
+    // row is added, and a delete committing meanwhile removes it with the rest.
+    let added = async {
+        let mut tx = state.pool.begin().await?;
+        lock_address(&mut tx, &address).await?;
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM rmail.admin_mailbox_list($1)
+                WHERE lower(address) = $2 AND NOT redirect_only)",
+        )
+        .bind(&domain)
+        .bind(&address)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Ok(None);
+        }
+        let id = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT rmail.mailbox_app_password_add($1, $2, $3)",
+        )
+        .bind(&address)
+        .bind(&name)
+        .bind(&hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(Some(id))
+    }
+    .await;
+    let id = match added {
+        Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+        Ok(Some(Some(id))) => id,
+        Ok(Some(None)) => {
+            return reply(
+                StatusCode::CONFLICT,
+                "this mailbox already has the most app passwords; revoke one first",
+            );
+        }
+        Err(error) => return db_error(error),
+    };
+    crate::admin_audit::record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "mailbox.app_password.add",
+        &address,
+        json!({ "id": id, "name": name }),
+    )
+    .await;
+    (
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "name": name, "password": password })),
+    )
+        .into_response()
+}
+
+/// Revoke an app password: clients using it are refused from their next
+/// sign-in (SMTP and DAV proofs bound to it end as well).
+async fn revoke_app_password(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path((address, id)): Path<(String, i64)>,
+    headers: HeaderMap,
+    client: Client,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    match sqlx::query("DELETE FROM rmail.mailbox_app_passwords WHERE address = $1 AND id = $2")
+        .bind(&address)
+        .bind(id)
+        .execute(&state.pool)
+        .await
+    {
+        Ok(done) if done.rows_affected() == 1 => {
+            crate::admin_audit::record(
+                &state.pool,
+                &headers,
+                client_ip(client),
+                "mailbox.app_password.revoke",
+                &address,
+                json!({ "id": id }),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(_) => reply(StatusCode::NOT_FOUND, "no such app password"),
         Err(error) => db_error(error),
     }
 }
@@ -1669,7 +1856,22 @@ mod tests {
             app.clone().oneshot(request).await.unwrap().status()
         }
 
-        const ROUTES: [(&str, &str, &str); 8] = [
+        const ROUTES: [(&str, &str, &str); 11] = [
+            (
+                "GET",
+                "/api/v1/admin/mailboxes/zed@other.test/app-passwords",
+                "",
+            ),
+            (
+                "POST",
+                "/api/v1/admin/mailboxes/zed@other.test/app-passwords",
+                r#"{"name":"phone"}"#,
+            ),
+            (
+                "DELETE",
+                "/api/v1/admin/mailboxes/zed@other.test/app-passwords/1",
+                "",
+            ),
             ("GET", "/api/v1/admin/mailboxes/zed@other.test/detail", ""),
             ("POST", "/api/v1/admin/mailboxes/zed@other.test/signout", ""),
             (
@@ -1765,6 +1967,20 @@ mod tests {
                 .await,
                 StatusCode::BAD_REQUEST
             );
+            for name in [r#"{"name":"  "}"#, r#"{"name":"a\nb"}"#] {
+                assert_eq!(
+                    status(
+                        &app,
+                        "POST",
+                        "/api/v1/admin/mailboxes/ann@own.test/app-passwords",
+                        Some(TOKEN),
+                        name
+                    )
+                    .await,
+                    StatusCode::BAD_REQUEST,
+                    "{name}"
+                );
+            }
             // An out-of-range expiry is refused before anything is written.
             assert_eq!(
                 status(
@@ -1869,6 +2085,11 @@ mod tests {
                 ("POST", "/api/v1/admin/mailboxes/ann@own.test/signout"),
                 ("POST", "/api/v1/admin/mailboxes/ann@own.test/device-setup"),
                 ("GET", share),
+                ("GET", "/api/v1/admin/mailboxes/ann@own.test/app-passwords"),
+                (
+                    "DELETE",
+                    "/api/v1/admin/mailboxes/ann@own.test/app-passwords/1",
+                ),
             ] {
                 assert_eq!(
                     status(&app, method, uri, Some(&token), "").await,

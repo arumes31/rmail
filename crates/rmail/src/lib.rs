@@ -8,6 +8,7 @@ pub mod admin_audit;
 pub mod admin_auth;
 pub mod admin_ops;
 pub mod admin_scope;
+pub mod admin_security;
 pub mod admin_session;
 pub mod admin_settings;
 pub mod admin_users;
