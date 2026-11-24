@@ -954,6 +954,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       row.tabIndex = -1;
       row.draggable = true;
       row.dataset.uid = String(message.uid);
+      // "All folders" results: UIDs repeat across folders, so rows also carry their folder.
+      if (message.folder) row.dataset.folder = message.folder;
       if (group.some((m) => !m.seen)) row.classList.add("is-unread");
       if (message.uid === state.selected && (!message.folder || message.folder === state.folder)) {
         row.classList.add("is-selected");
@@ -1130,7 +1132,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const row = event.target.closest?.(".web-row[data-uid]");
     if (!row) return;
     const uid = Number(row.dataset.uid);
-    const group = state.rowGroups.find((g) => g[0].uid === uid);
+    const group = state.rowGroups.find((g) => g[0].uid === uid && (g[0].folder || "") === (row.dataset.folder || ""));
     if (!group) return;
     const uids = state.checked.has(uid) ? selection() : group.map((m) => m.uid);
     mailDrag = { uids, from: group[0].folder || state.folder };
@@ -1888,6 +1890,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const buttons = folders.map((folder) => {
       const choice = node("button", "mt-flyout__item", folderLabel(folder.name));
       choice.type = "button";
+      choice.setAttribute("role", "menuitem");
       choice.dataset.name = folderLabel(folder.name).toLowerCase();
       choice.prepend(folderIcon(folder.name));
       choice.addEventListener("click", () => {
@@ -1933,6 +1936,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const sub = node("div", "mt-flyout mt-flyout--context web-submenu");
       sub.setAttribute("role", "menu");
       sub.append(...choices(run));
+      // ArrowLeft (outside the filter box) closes the side menu, back to its entry.
+      sub.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowLeft" || event.target.matches("input")) return;
+        sub.remove();
+        item.setAttribute("aria-expanded", "false");
+        item.focus();
+      });
       menu.appendChild(sub);
       // Beside the entry; to the left or higher up when it would leave the window.
       const menuBox = menu.getBoundingClientRect();
@@ -2247,6 +2257,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       }
     });
     observer.observe(document.body, { childList: true });
+    // Esc closes it (the page's handler); keep focus on the scope button, not the page.
+    menu.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") anchor.focus();
+    });
     placeMenu(menu, anchor, null, 160);
     menu.querySelector('[aria-checked="true"]').focus();
   }

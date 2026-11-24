@@ -1244,8 +1244,9 @@ fn search_all(
             hit["folder"] = Value::from(entry.name.clone());
             hit
         }));
+        // Out of budget or full: later folders go unsearched, so say so.
         if cut || found.len() >= SEARCH_RESULTS {
-            truncated = cut;
+            truncated = true;
             break;
         }
     }
@@ -5739,6 +5740,16 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         folders.sort_unstable();
         assert_eq!(folders, ["INBOX", "Junk"]);
         assert_eq!(all["truncated"], false);
+        // A full page of hits stops before the other folders: that is truncated too.
+        let inbox_dir = Maildir::open(maildir_path.clone()).unwrap();
+        for _ in 0..SEARCH_RESULTS {
+            inbox_dir
+                .deliver(b"Subject: hello\r\n\r\nx\r\n", MaildirLimits::default())
+                .unwrap();
+        }
+        let all = search("/api/v1/user/mail/search?all=true&q=hello").await;
+        assert_eq!(all["total"], SEARCH_RESULTS, "{all}");
+        assert_eq!(all["truncated"], true);
     }
 
     #[test]
