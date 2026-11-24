@@ -5849,7 +5849,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     dialog(i18n.t("New list"), field, i18n.t("Create"), () => {
       const name = field.value.trim().replace(/,/g, " ");
       if (!name) return false;
-      if (["tasks", ...TD_SMART.map(([, n]) => n.toLowerCase())].includes(name.toLowerCase())) { toast(i18n.t("That name is taken by a built-in list."), "error"); return false; }
+      if (["tasks", ...TD_SMART.flatMap(([id, n]) => [id, n.toLowerCase()])].includes(name.toLowerCase())) { toast(i18n.t("That name is taken by a built-in list."), "error"); return false; }
       if (!tdLists().some((l) => l.toLowerCase() === name.toLowerCase())) localSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists(), name]));
       tdState.list = tdLists().find((l) => l.toLowerCase() === name.toLowerCase()) || name;
       tdRender();
@@ -6333,8 +6333,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       return card;
     };
     const contactRows = [
-      ...(c.emails || []).map((m) => [t("{type} email", { type: t(m.type) }), m.value, "#mail"]),
-      ...(c.phones || []).map((p) => [t(p.type), p.value, `tel:${p.value.replace(/[^\d+]/g, "")}`]),
+      ...(c.emails || []).map((m) => [m.type ? t("{type} email", { type: t(m.type) }) : t("Email"), m.value, "#mail"]),
+      ...(c.phones || []).map((p) => [t(p.type || "Phone"), p.value, `tel:${p.value.replace(/[^\d+]/g, "")}`]),
     ];
     cards.appendChild(section(t("Contact"), contactRows.length ? contactRows : [[t("Email"), ""]]));
     cards.appendChild(section(t("Work"), [[t("Company"), c.org], [t("Job title"), c.title]]));
