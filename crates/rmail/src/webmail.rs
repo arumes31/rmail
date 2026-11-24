@@ -2463,9 +2463,13 @@ async fn apply_rule(
         }
         let mut moved = 0;
         for (to, uids) in &moves {
-            moved += move_and_learn(&mut mailbox, learner.as_ref(), "INBOX", uids, to)
-                .map_err(mailbox_error)?
-                .0;
+            // Request-sized batches: a move into or out of Junk holds each
+            // batch's bodies in memory for spam learning.
+            for batch in uids.chunks(MAX_UIDS) {
+                moved += move_and_learn(&mut mailbox, learner.as_ref(), "INBOX", batch, to)
+                    .map_err(mailbox_error)?
+                    .0;
+            }
         }
         let deleted = if deletes.is_empty() {
             0
@@ -5980,6 +5984,38 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
             (Some(0), Some(1))
         );
         assert_eq!(result["truncated"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn applied_rules_move_more_than_one_request_of_mail() {
+        let (_dir, router, token, maildir_path) = setup();
+        let inbox = Maildir::open(&maildir_path).unwrap();
+        for _ in 0..=MAX_UIDS {
+            inbox
+                .deliver(
+                    b"From: list@example.org\r\nSubject: digest\r\n\r\nhi\r\n",
+                    MaildirLimits::default(),
+                )
+                .unwrap();
+        }
+        let rule =
+            json!({"rule": {"field":"from","contains":"list@","action":"move","target":"Junk"}});
+        let (status, body, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/rules/apply",
+            Some(token.as_str()),
+            Some(rule.to_string().as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let result = json_of(&body);
+        assert_eq!(result["matched"].as_u64(), Some(MAX_UIDS as u64 + 1));
+        assert_eq!(
+            result["moved"].as_u64(),
+            Some(MAX_UIDS as u64 + 1),
+            "{result}"
+        );
     }
 
     #[test]

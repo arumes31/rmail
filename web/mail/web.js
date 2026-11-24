@@ -1277,6 +1277,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       toast(error.message, "error");
       return;
     }
+    // Superseded while loading: another row was opened, or rows were ticked.
+    if (state.selected !== uid || state.checked.size) return;
     let changed = false;
     for (const one of uids) {
       const listed = state.messages.find((m) => m.uid === one);
