@@ -1028,6 +1028,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     el("web-folder-count").textContent = state.total ? String(state.total) : "";
     const shown = visibleMessages();
     state.rowGroups = conversations(shown);
+    // Ticks only for rows still listed: a filter or refresh must not leave hidden mail in a bulk action.
+    const listed = new Set(state.rowGroups.map((group) => group[0].uid));
+    const unlisted = [...state.checked.keys()].filter((uid) => !listed.has(uid));
+    for (const uid of unlisted) state.checked.delete(uid);
     for (const group of state.rowGroups) {
       const message = group[0];
       const uids = group.map((m) => m.uid);
@@ -1109,7 +1113,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         const at = { x: event.clientX, y: event.clientY };
         if (state.checked.size && state.checked.has(message.uid)) return moreMenu(null, at);
         if (state.checked.size) clearChecked();
-        if (state.selected !== message.uid || (message.folder && message.folder !== state.folder)) await open();
+        if (state.selected !== message.uid || !current || (message.folder && message.folder !== state.folder)) await open();
         moreMenu(null, at);
       });
       swipeRow(row, message.folder || state.folder, uids);
@@ -1158,6 +1162,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       empty.appendChild(node("div", "mt-empty__title", t("Nothing in this folder")));
     }
     list.classList.toggle("has-checks", state.checked.size > 0);
+    if (unlisted.length) showChecked();
     setCommandsEnabled(state.selected !== null);
   }
 
@@ -1355,6 +1360,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       toast(error.message, "error");
       return;
     }
+    // Superseded while loading: another row was opened, or rows were ticked.
+    if (state.selected !== uid || state.checked.size) return;
     let changed = false;
     for (const one of uids) {
       const listed = state.messages.find((m) => m.uid === one);
@@ -2207,7 +2214,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       [t(state.folder.toLowerCase() === "junk" ? "Not junk" : "Move to Junk"), () =>
         state.folder.toLowerCase() === "junk" ? moveTo("INBOX", t("Moved to Inbox.")) : moveTo("Junk", t("Moved to Junk."))],
     );
-    const sender = bulk ? null : (/<([^<>@\s]+@[^<>\s]+)>/.exec(message.from || "") || [])[1] || (/\S+@\S+/.exec(message.from || "") || [])[0];
+    // The server parses From (quoted names, comments); a regex here could pick a decoy address.
+    const parsed = !bulk && current && current.uid === message.uid ? current.from_address || "" : "";
+    const sender = parsed.includes("@") ? parsed : "";
     // A shared mailbox is read-only: no rules, blocks or tasks built from it.
     if (sender && !state.shared) {
       entries.push([t("Create rule…"), () => openSettings({ conditions: [{ field: "from", contains: sender }], action: "move" })]);
@@ -2540,7 +2549,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeMenus();
     if (event.target.closest("input, textarea, [contenteditable]") || el("web-view")) return;
-    if (event.key === "Delete" && selection().length && !el("web-settings") && !document.querySelector(".mt-dialog-backdrop")) {
+    if (event.key === "Delete" && selection().length && !el("web-settings") && !el("web-compose") && !document.querySelector(".mt-dialog-backdrop")) {
       act("/mail/delete", { folder: state.folder, uids: selection() }, t("Deleted."));
     }
   });
@@ -3954,6 +3963,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         commit();
         editing = null;
         renderRules();
+        focusRule(rules.indexOf(rule), (row) => row.querySelector(".web-rule-row__text"));
       });
       // Run the rule as edited (saved or not) over the mail already in the Inbox.
       const run = node("button", "mt-btn", t("Run on Inbox now"));
@@ -4006,7 +4016,17 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const [rule] = rules.splice(index, 1);
       rules.splice(index + step, 0, rule);
       renderRules();
-      list.querySelectorAll(`[data-index="${index + step}"] .mt-icon-btn`)[step < 0 ? 0 : 1]?.focus();
+      // The arrow just used, or the other one when the rule reached an end.
+      focusRule(index + step, (row) => {
+        const [up, down] = row.querySelectorAll(".mt-icon-btn");
+        const used = step < 0 ? up : down;
+        return used.disabled ? (step < 0 ? down : up) : used;
+      });
+    };
+    // Rebuilding the list drops focus: put it back on the rule's row, or on Add rule.
+    const focusRule = (index, pick) => {
+      const row = list.querySelector(`.web-rule-row[data-index="${index}"]`);
+      ((row && pick(row)) || add).focus();
     };
     const renderRules = () => {
       list.textContent = "";
@@ -4030,6 +4050,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         on.addEventListener("change", () => {
           rule.enabled = on.checked;
           renderRules();
+          focusRule(index, (row) => row.querySelector("input"));
         });
         const label = node("button", "web-rule-row__text", text);
         label.type = "button";
@@ -4042,6 +4063,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         const remove = iconButton("Delete", t("Remove rule"), () => {
           rules.splice(index, 1);
           renderRules();
+          focusRule(Math.min(index, rules.length - 1), (row) => row.querySelector(".web-rule-row__text"));
         });
         row.append(on, label, up, down, remove);
         list.appendChild(row);
