@@ -158,6 +158,15 @@ impl Tracer {
     }
 }
 
+/// `MESSAGE_TRACE_SUBJECTS`: whether subjects may be recorded (default yes).
+pub fn subjects_setting(value: Option<&str>) -> Result<bool, &'static str> {
+    match value {
+        None | Some("true") | Some("1") => Ok(true),
+        Some("false") | Some("0") => Ok(false),
+        Some(_) => Err("MESSAGE_TRACE_SUBJECTS must be true or false"),
+    }
+}
+
 /// Record when tracing is configured.
 pub fn record(tracer: Option<&Tracer>, event: impl FnOnce() -> Event) {
     if let Some(tracer) = tracer {
@@ -565,6 +574,16 @@ mod tests {
         let reply = "550 5.1.1 <x@other.test>: no such user".to_owned();
         assert_eq!(scoped_detail(reply.clone(), false), reply);
         assert!(!scoped_detail(reply, true).contains("other.test"));
+    }
+
+    #[test]
+    fn the_subjects_setting_accepts_true_false_one_and_zero() {
+        assert_eq!(subjects_setting(None), Ok(true));
+        assert_eq!(subjects_setting(Some("1")), Ok(true));
+        assert_eq!(subjects_setting(Some("true")), Ok(true));
+        assert_eq!(subjects_setting(Some("0")), Ok(false));
+        assert_eq!(subjects_setting(Some("false")), Ok(false));
+        assert!(subjects_setting(Some("maybe")).is_err());
     }
 
     #[test]
