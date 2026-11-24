@@ -600,6 +600,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     el("web-other").hidden = true;
     el("web-other").textContent = "";
     clearReading();
+    // Open dialogs (message source, previews) must not outlive the session.
+    el("web-dialog-host").textContent = "";
     showSignIn();
   }
 
@@ -1197,7 +1199,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       reset();
       row.swipedAt = Date.now();
       const archive = findFolder("Archive");
-      if (dx <= -SWIPE_DISTANCE) act("/mail/delete", { folder, uids }, t("Deleted."));
+      // Delete in Trash is for good, with no Undo: too much for a stray swipe.
+      if (dx <= -SWIPE_DISTANCE && !/^trash$/i.test(folder)) act("/mail/delete", { folder, uids }, t("Deleted."));
       else if (dx >= SWIPE_DISTANCE && archive && archive.name !== folder) moveTo("Archive", t("Archived."), uids, folder);
     });
   }
@@ -1626,6 +1629,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         frame.title = t("Message content");
         frame.src = data.html_view + (remote ? "&remote=1" : "");
         content.appendChild(frame);
+        // A frame prints only its visible box: print the whole plain text in its place.
+        if (data.text) {
+          frame.classList.add("web-print-hide");
+          content.appendChild(node("div", "web-reading__text web-print-only", data.text));
+        }
         content.classList.add("has-frame");
       } else {
         content.classList.remove("has-frame");
@@ -1719,10 +1727,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   async function preview(folder, uid, attachment) {
     const type = PREVIEW_TYPES[String(attachment.type).toLowerCase()];
     if (!type) return;
+    const token = state.token;
     let url;
     try {
       const response = await api(`/mail/attachment?folder=${encodeURIComponent(folder)}&uid=${uid}&index=${attachment.index}`, { raw: true });
-      url = URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
+      const bytes = await response.arrayBuffer();
+      if (state.token !== token) return; // signed out meanwhile
+      url = URL.createObjectURL(new Blob([bytes], { type }));
     } catch (error) {
       toast(error.message, "error");
       return;
@@ -1736,10 +1747,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   }
 
   async function viewSource(message) {
+    const token = state.token;
     try {
       const response = await api(`/mail/source?folder=${encodeURIComponent(message.folder)}&uid=${message.uid}`, { raw: true });
       const pre = node("pre", "web-viewer__source");
       pre.textContent = await response.text();
+      if (state.token !== token) return; // signed out meanwhile
       viewer(t("Message source"), pre);
     } catch (error) {
       toast(error.message, "error");
@@ -1859,11 +1872,13 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     if (links.mailto) {
       try {
         const url = new URL(links.mailto);
-        const to = decodeURIComponent(url.pathname);
+        // RFC 6068 also allows the recipients in a "to" field: mailto:?to=a@b.
+        const to = [decodeURIComponent(url.pathname), url.searchParams.get("to")].filter(Boolean).join(", ");
+        if (!to) throw new Error("no recipient");
         openCompose("new", { to, subject: url.searchParams.get("subject") || "unsubscribe", text: url.searchParams.get("body") || "" });
         return;
       } catch (_) {
-        // A broken mailto link: try the web link.
+        // A broken or empty mailto link: try the web link.
       }
     }
     let url = null;
@@ -1872,23 +1887,34 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     } catch (_) {
       url = null;
     }
-    if (url && url.protocol === "https:") window.open(url.href, "_blank", "noopener");
-    else toast(t("This message has no usable unsubscribe link."), "error");
+    if (url && url.protocol === "https:") {
+      // The sender picked the link: show where it goes and open it only when confirmed.
+      const ask = node("p", "", t("Open the sender's unsubscribe page? {url}", { url: url.href }));
+      ask.style.overflowWrap = "anywhere";
+      dialog(t("Unsubscribe"), ask, t("Open page"), () => {
+        window.open(url.href, "_blank", "noopener");
+      });
+    } else toast(t("This message has no usable unsubscribe link."), "error");
   }
 
   // Mark each occurrence of the search terms (the server's plain words and
   // phrases, matched case-insensitively) by splitting text nodes; no HTML is parsed.
+  // At most this many marks: a one-letter term in a huge body would freeze the tab.
+  const MAX_MARKS = 1000;
   function highlight(root, terms) {
-    for (const term of terms || []) highlightOne(root, term);
+    let left = MAX_MARKS;
+    for (const term of terms || []) left = highlightOne(root, term, left);
   }
 
-  function highlightOne(root, term) {
+  // Returns how many marks are still allowed.
+  function highlightOne(root, term, left) {
     const needle = (term || "").trim().toLowerCase();
-    if (!needle) return;
+    if (!needle || left <= 0) return left;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const texts = [];
     for (let item = walker.nextNode(); item; item = walker.nextNode()) texts.push(item);
     for (const item of texts) {
+      if (left <= 0) break;
       if (item.parentNode.nodeName === "MARK") continue; // marked by an earlier term
       const value = item.nodeValue;
       const lower = value.toLowerCase();
@@ -1898,14 +1924,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       if (at < 0) continue;
       const parts = document.createDocumentFragment();
       let from = 0;
-      while (at >= 0) {
+      while (at >= 0 && left > 0) {
         parts.append(value.slice(from, at), node("mark", "", value.slice(at, at + needle.length)));
+        left--;
         from = at + needle.length;
         at = lower.indexOf(needle, from);
       }
       parts.append(value.slice(from));
       item.replaceWith(parts);
     }
+    return left;
   }
 
   // ---- commands ------------------------------------------------------------
@@ -4241,9 +4269,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     field.type = "date";
     dialog(t("Jump to date"), field, t("Go"), async (value) => {
       const end = new Date(`${value}T23:59:59`).getTime();
-      if (Number.isNaN(end)) return false;
+      if (Number.isNaN(end) || state.jumping) return false; // a second Go while pages load
       const folder = state.folder;
-      const found = () => state.messages.findIndex((m) => !hasKeyword(m, PINNED) && new Date(m.date || m.internal_date).getTime() <= end);
+      // Arrival time, the list's order; the sender's Date header only when that does not parse.
+      const time = (m) => {
+        const arrived = new Date(m.internal_date).getTime();
+        return Number.isNaN(arrived) ? new Date(m.date).getTime() : arrived;
+      };
+      const found = () => state.messages.findIndex((m) => !hasKeyword(m, PINNED) && time(m) <= end);
       let at = found();
       state.jumping = true;
       // Where "Load more" would go on (a reload keeps only the page at state.offset).

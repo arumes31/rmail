@@ -4546,7 +4546,16 @@ iframe.web-viewer__content {
 }
 
 /* Print only the open message */
+.web-reading__text.web-print-only {
+  display: none;
+}
+
 @media print {
+  .web-reading__text.web-print-only {
+    display: block;
+  }
+
+  .web-print-hide,
   .web-topbar,
   .web-commandbar,
   .web-nav,

@@ -116,6 +116,8 @@
     "View source": "Quelltext anzeigen",
     "Download (.eml)": "Herunterladen (.eml)",
     "This message has no usable unsubscribe link.": "Diese Nachricht hat keinen verwendbaren Abbestell-Link.",
+    "Open the sender's unsubscribe page? {url}": "Abbestell-Seite des Absenders öffnen? {url}",
+    "Open page": "Seite öffnen",
     // Settings: language
     Appearance: "Darstellung",
     Language: "Sprache",
