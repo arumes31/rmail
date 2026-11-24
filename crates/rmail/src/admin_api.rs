@@ -536,7 +536,8 @@ mod tests {
             .route("/api/v1/admin/tokens", axum::routing::get(seen))
             .route("/api/v1/admin/dkim", axum::routing::get(seen))
             .route("/api/v1/admin/queue", axum::routing::get(seen))
-            .route("/api/v1/admin/trace/top", axum::routing::get(seen));
+            .route("/api/v1/admin/trace/top", axum::routing::get(seen))
+            .route("/api/v1/admin/trace/traffic", axum::routing::get(seen));
         let app = with_auth_scoped(
             inner,
             Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin)),
@@ -582,6 +583,7 @@ mod tests {
             ("GET", "/api/v1/admin/dkim"),
             ("GET", "/api/v1/admin/queue"),
             ("GET", "/api/v1/admin/trace/top"),
+            ("GET", "/api/v1/admin/trace/traffic"),
         ] {
             for forged in [None, Some("own.test")] {
                 let (status, _) = call(method, uri, &domain, forged).await;
@@ -807,8 +809,25 @@ mod tests {
             .unwrap()
             .with_dnsbl(None),
         );
+        // Alerting; no request below sends an alert.
+        let alerts = Arc::new(crate::alerting::AlertState::new(
+            crate::alerting::AlertSources {
+                spool: QueueSpool::create(root.path().join("alert-queue")).unwrap(),
+                policy: QueuePolicy::default(),
+                data_root: None,
+                certificate_file: None,
+                filter: None,
+            },
+            None,
+            "mail.own.test".into(),
+            None,
+            authorizer.clone(),
+        ));
         let app = with_auth_scoped(
-            router(parts).unwrap().merge(dns.router()),
+            router(parts)
+                .unwrap()
+                .merge(dns.router())
+                .merge(alerts.router()),
             authorizer,
             Some(sessions),
         );
@@ -924,6 +943,51 @@ mod tests {
                 "/api/v1/admin/dns-lookup?target=other.test",
                 "",
                 StatusCode::FORBIDDEN,
+            ),
+            (viewer, "GET", "/api/v1/admin/alerts", "", StatusCode::OK),
+            (
+                viewer,
+                "PUT",
+                "/api/v1/admin/alerts",
+                "{}",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                viewer,
+                "POST",
+                "/api/v1/admin/alerts/test",
+                "",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                domain,
+                "GET",
+                "/api/v1/admin/alerts",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                domain,
+                "PUT",
+                "/api/v1/admin/alerts",
+                "{}",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                domain,
+                "POST",
+                "/api/v1/admin/alerts/test",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (admin, "PUT", "/api/v1/admin/alerts", "{}", StatusCode::OK),
+            // Nothing saved to send to: the handler answers, not the auth layer.
+            (
+                admin,
+                "POST",
+                "/api/v1/admin/alerts/test",
+                "",
+                StatusCode::BAD_REQUEST,
             ),
         ] {
             let (status, _) = call(&app, method, uri, Some(token), body).await;

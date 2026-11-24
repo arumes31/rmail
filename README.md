@@ -254,6 +254,19 @@ because they need DNS and signature downloads.
   thresholds (defaults: 1000 active, oldest 24 h, 100 failed, 500 deferred,
   0 skipped, 1000 SMTP rejections today). Also watch certificate expiry and
   RBL listings (`rmail healthcheck dnsbl`).
+- **Alerting** (admin center, Reporting > alerting; off by default): every
+  minute rmail checks the queue backlog (messages, oldest age), free space on
+  the data volume, certificate expiry and whether rspamd and ClamAV answer.
+  It notifies once when a condition starts and once when it clears, with a
+  cooldown against flapping, by mail (through the queue, null sender) and/or
+  an `https://` webhook (JSON POST to a public address only, 10 s timeout, no
+  redirects; the URL is sealed with `RMAIL_SECRET_KEY_FILE` when set). The
+  classifier/LLM sidecar has no health probe and is not checked.
+- **Traffic reports** (Reporting > mail traffic) read the message trace:
+  messages in/out per hour (24 h) and per day (30 days), daily reject /
+  quarantine / virus shares of inbound attempts, and the top senders,
+  recipients, client IPs and domains for 24 h or 7 days (full admins and
+  viewers only; junk deliveries are not in the trace).
 
 ### Run migrations
 
