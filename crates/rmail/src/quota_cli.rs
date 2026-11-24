@@ -328,6 +328,139 @@ pub async fn refresh_loop(
     Ok(())
 }
 
+/// `rmail.server_settings` key of the quota notice switch: `{"enabled":bool}`.
+pub const NOTIFY_KEY: &str = "quota-notify";
+/// `rmail.server_settings` key of the levels already mailed: `{address: 80|95}`.
+const NOTIFIED_KEY: &str = "quota-notified";
+const NOTICE_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Whether quota notice mails are on (off by default).
+pub async fn notices_enabled(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
+    let value: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
+            .bind(NOTIFY_KEY)
+            .fetch_optional(pool)
+            .await?;
+    Ok(value.is_some_and(|value| value["enabled"] == true))
+}
+
+/// One pass: compare the saved usage state with the levels already mailed
+/// and, when notices are on, mail each user whose level rose (80 %, 95 %).
+/// Levels are tracked while notices are off too, so turning them on does not
+/// mail every mailbox that is already above a threshold.
+pub async fn quota_notice_pass(
+    store: &QuotaStore,
+    pool: &sqlx::PgPool,
+    queue: &(dyn crate::alias_forward::AliasForwarder + Send + Sync),
+    hostname: &str,
+) -> Result<usize, &'static str> {
+    let state = match store.load_state() {
+        Ok(state) => state,
+        Err(QuotaStoreError::Missing) => return Ok(0),
+        Err(_) => return Err("quota state unreadable"),
+    };
+    let current: Vec<(String, u8)> = state
+        .users
+        .iter()
+        .map(|user| {
+            (
+                user.address.clone(),
+                crate::quota_report::warning_level(user.used_bytes, user.limit_bytes),
+            )
+        })
+        .collect();
+    let stored: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
+            .bind(NOTIFIED_KEY)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| "settings unavailable")?;
+    let notified: std::collections::BTreeMap<String, u8> = stored
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    let (mut keep, due) = crate::quota_report::quota_notices(&current, &notified);
+    let enabled = notices_enabled(pool)
+        .await
+        .map_err(|_| "settings unavailable")?;
+    let mut sent = 0;
+    if enabled {
+        let now = crate::util::unix_now();
+        for (address, level) in &due {
+            let message = crate::submit::notice_message(
+                hostname,
+                address,
+                &format!("Your mailbox is {level} % full"),
+                &format!(
+                    "The mailbox {address} uses {level} % or more of its storage quota.\r\n\
+                     When it is full, new mail cannot be delivered. Delete or archive\r\n\
+                     old messages, or ask your administrator for more space.\r\n\
+                     \r\n\
+                     This notice is sent once each time the mailbox crosses 80 % or 95 %.\r\n"
+                ),
+                now,
+            );
+            // Null sender: a notice never bounces back into a loop.
+            if queue
+                .publish(None, std::slice::from_ref(address), &message)
+                .is_ok()
+            {
+                sent += 1;
+            } else {
+                eprintln!("quota notice to {address} could not be queued");
+                // Not mailed: keep the previous level so the next pass retries.
+                match notified.get(address) {
+                    Some(previous) => keep.insert(address.clone(), *previous),
+                    None => keep.remove(address),
+                };
+            }
+        }
+    }
+    if keep != notified {
+        let value = serde_json::to_value(&keep).map_err(|_| "settings unavailable")?;
+        sqlx::query(
+            "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
+                revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(NOTIFIED_KEY)
+        .bind(value)
+        .execute(pool)
+        .await
+        .map_err(|_| "settings unavailable")?;
+    }
+    Ok(sent)
+}
+
+/// [`quota_notice_pass`] every ten minutes until `stop`.
+pub async fn quota_notice_loop(
+    store_dir: PathBuf,
+    pool: sqlx::PgPool,
+    queue: std::sync::Arc<dyn crate::alias_forward::AliasForwarder + Send + Sync>,
+    wake: std::sync::Arc<tokio::sync::Notify>,
+    hostname: String,
+    mut stop: watch::Receiver<bool>,
+) {
+    let Ok(store) = QuotaStore::open(&store_dir) else {
+        eprintln!("quota notices off: QUOTA_STORE_DIR cannot be opened");
+        return;
+    };
+    loop {
+        match quota_notice_pass(&store, &pool, queue.as_ref(), &hostname).await {
+            Ok(0) => {}
+            Ok(_) => wake.notify_one(),
+            Err(error) => eprintln!("quota notices skipped: {error}"),
+        }
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(NOTICE_INTERVAL) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

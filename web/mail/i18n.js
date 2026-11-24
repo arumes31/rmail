@@ -224,6 +224,12 @@
     "Undone.": "Rückgängig gemacht.",
     "Resize folder pane": "Ordnerbereich anpassen",
     "Resize message list": "Nachrichtenliste anpassen",
+    // Shared mailboxes
+    Mailbox: "Postfach",
+    "My mailbox": "Mein Postfach",
+    "Shared mailbox {address}, read-only": "Freigegebenes Postfach {address}, nur lesbar",
+    "Close the message you are writing first.": "Schließen Sie zuerst die Nachricht, die Sie schreiben.",
+    "Switch to your own mailbox to write mail.": "Wechseln Sie zum eigenen Postfach, um Mail zu schreiben.",
     // Message to task, block sender, new senders, invitation conflicts
     "Create task…": "Aufgabe erstellen…",
     "Create task": "Aufgabe erstellen",
