@@ -4577,3 +4577,11 @@ iframe.web-viewer__content {
     position: static !important;
   }
 }
+
+/* Device setup QR codes: black on white so they scan in the dark theme too. */
+.web-qr {
+  display: block;
+  margin: 8px 0;
+  background: #fff;
+  border-radius: 4px;
+}

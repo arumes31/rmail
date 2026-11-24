@@ -2138,6 +2138,74 @@
     );
   }
 
+  // Phone setup: a one-time configuration profile link as a QR code (iPhone,
+  // iPad) and the manual settings with their own QR code (Android).
+  function qrImage(svg, label) {
+    const image = node("img", "adm-qr");
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    image.alt = t(label);
+    image.width = 240;
+    image.height = 240;
+    return image;
+  }
+
+  function deviceSetup(pane, create) {
+    pane.appendChild(node("div", "adm-form__notice", t("The profile is not signed, so iOS shows it as \"Unverified\". It contains no password: the device asks for it.")));
+    const form = node("div", "adm-form");
+    const kind = document.createElement("select");
+    kind.className = "mt-select";
+    for (const [value, label] of [["imap", "Mail, calendar and contacts (IMAP, CalDAV, CardDAV)"], ["exchange", "Exchange ActiveSync"]]) {
+      const option = node("option", "", t(label));
+      option.value = value;
+      kind.appendChild(option);
+    }
+    field(form, "Account type", kind);
+    const result = node("div");
+    const request = () => create({ exchange: kind.value === "exchange" });
+    const actions = node("div", "adm-form__actions");
+    actions.append(
+      button("Show QR code", "mt-btn mt-btn--primary", async () => {
+        try {
+          const data = await request();
+          result.replaceChildren();
+          const apple = section("iPhone and iPad");
+          apple.append(
+            qrImage(data.qr, "QR code for the iPhone and iPad profile"),
+            node("p", "adm-field__help", t("Scan with the camera within {minutes} minutes. The link works once.", { minutes: Math.round(data.expires_in / 60) }))
+          );
+          const android = section("Android and other apps");
+          const m = data.manual;
+          const rows = [["Email address", m.email], ["Username", m.username]];
+          if (m.imap) rows.push(["IMAP", `${m.imap.host}:${m.imap.port} (${m.imap.security})`]);
+          if (m.smtp) rows.push(["SMTP", `${m.smtp.host}:${m.smtp.port} (${m.smtp.security})`]);
+          if (m.dav) rows.push(["CalDAV/CardDAV", m.dav]);
+          if (m.activesync) rows.push(["ActiveSync server", m.activesync]);
+          detailSection(android, "Manual settings", rows);
+          android.append(qrImage(data.manual_qr, "QR code with the manual settings"));
+          result.append(apple, android);
+        } catch (error) {
+          handleError(error);
+        }
+      }),
+      button("Download profile", "mt-btn", async () => {
+        try {
+          // A fresh link, so the QR code shown stays usable.
+          const data = await request();
+          const link = node("a");
+          link.href = data.path;
+          link.download = "rmail.mobileconfig";
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+        } catch (error) {
+          handleError(error);
+        }
+      })
+    );
+    form.appendChild(actions);
+    pane.append(form, result);
+  }
+
   async function loadMailboxes(main) {
     if (state.mailbox) return loadMailboxDetail(main, state.mailbox);
     const [data, usage] = await Promise.all([api("/mailboxes"), quotaUsage()]);
@@ -2375,6 +2443,10 @@
           [{ key: "device", label: "Device" }, { key: "type", label: "Type" }, { key: "lastSeen", label: "Last sync" }, { key: "state", label: "State", status: true }],
           devices.map((d) => ({ device: d.device, type: d.device_type || "-", lastSeen: d.last_seen, state: d.blocked ? "blocked" : "allowed" }))
         ));
+      }],
+      ["Device setup", (pane) => {
+        if (box.redirect_only) return note(pane, "Forward-only addresses have no mailbox to set up on a device.");
+        deviceSetup(pane, (body) => api(`${path}/device-setup`, "POST", body));
       }],
       ["Sign-ins", async (pane) => {
         if (domainSession()) return adminOnly(pane);

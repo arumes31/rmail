@@ -741,6 +741,22 @@
     "Reminder: {text}": "Erinnerung: {text}",
     "{task} - due {date}": "{task} - fällig {date}",
     "To Do: {text}": "To Do: {text}",
+    // Settings: set up a phone or tablet
+    "Set up a phone or tablet": "Telefon oder Tablet einrichten",
+    "The profile is not signed, so iOS shows it as \"Unverified\". It contains no password: the device asks for it.": "Das Profil ist nicht signiert, daher zeigt iOS es als „Nicht überprüft“ an. Es enthält kein Kennwort: Das Gerät fragt danach.",
+    "Mail, calendar and contacts (IMAP, CalDAV, CardDAV)": "E-Mail, Kalender und Kontakte (IMAP, CalDAV, CardDAV)",
+    "Exchange ActiveSync": "Exchange ActiveSync",
+    "Account type": "Kontotyp",
+    "Show QR code": "QR-Code anzeigen",
+    "Download profile": "Profil herunterladen",
+    "iPhone and iPad": "iPhone und iPad",
+    "QR code for the iPhone and iPad profile": "QR-Code für das iPhone- und iPad-Profil",
+    "Scan with the camera within {minutes} minutes. The link works once.": "Innerhalb von {minutes} Minuten mit der Kamera scannen. Der Link funktioniert nur einmal.",
+    "Android and other apps": "Android und andere Apps",
+    "Email address": "E-Mail-Adresse",
+    "Username": "Benutzername",
+    "ActiveSync server": "ActiveSync-Server",
+    "QR code with the manual settings": "QR-Code mit den manuellen Einstellungen",
   };
 
   // Names of the standard top-level folders (the folder "Archive" is a noun,

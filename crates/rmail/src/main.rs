@@ -154,7 +154,8 @@ async fn serve() -> Result<(), String> {
         sieve_enabled: config.sieve_bind.is_some(),
         disable_clamav: config.rmail.disable_clamav,
         disable_rspamd: config.rmail.disable_rspamd,
-        dav_enabled: false,
+        // The HTTP server always serves CalDAV/CardDAV under /dav (dav_server).
+        dav_enabled: true,
         activesync_enabled: true,
         started_at: std::time::Instant::now(),
     };
@@ -664,11 +665,21 @@ async fn serve() -> Result<(), String> {
                 None
             }
         };
+        // Phone setup: one-time .mobileconfig links at the web origin passkeys use.
+        let device_origin = std::env::var("WEBAUTHN_ORIGIN")
+            .ok()
+            .filter(|origin| !origin.trim().is_empty())
+            .unwrap_or_else(|| format!("https://{}", config.mail_hostname));
+        let device_setup = std::sync::Arc::new(
+            rmail::device_setup::DeviceSetup::new(http_settings.clone(), &device_origin)
+                .with_sessions(users.clone()),
+        );
         let mut user_router = users
             .clone()
             .router()
             .merge(webmail.clone().router())
-            .merge(pim.router());
+            .merge(pim.router())
+            .merge(device_setup.clone().router());
         if let Some(service) = &passkeys {
             user_router = user_router.merge(
                 std::sync::Arc::new(rmail::passkeys::MailPasskeys::new(
@@ -983,7 +994,8 @@ async fn serve() -> Result<(), String> {
                         Some(quarantine_store.clone()),
                     )
                     // "Sign out everywhere" ends the mailbox's webmail sessions.
-                    .with_sessions(users.clone()),
+                    .with_sessions(users.clone())
+                    .with_device_setup(device_setup.clone()),
                 )
                 .router(),
             );

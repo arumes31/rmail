@@ -95,6 +95,40 @@ impl Default for HttpSettings {
     }
 }
 
+impl HttpSettings {
+    /// IMAP endpoints for client setup as (port, implicit TLS), TLS first.
+    pub(crate) fn imap_endpoints(&self) -> Vec<(u16, bool)> {
+        let mut imap = discovery_endpoints(self.imaps_bind, self.imap_bind);
+        if imap.is_empty() && self.imap_enabled {
+            imap.push((993, true));
+        }
+        imap
+    }
+
+    /// POP3 endpoints for client setup as (port, implicit TLS), TLS first.
+    pub(crate) fn pop3_endpoints(&self) -> Vec<(u16, bool)> {
+        let mut pop3 = discovery_endpoints(self.pop3s_bind, self.pop3_bind);
+        if pop3.is_empty() && self.pop3_enabled {
+            pop3.push((995, true));
+        }
+        pop3
+    }
+
+    /// SMTP submission endpoints as (port, implicit TLS), TLS (465) first.
+    pub(crate) fn submission_endpoints(&self) -> Vec<(u16, bool)> {
+        let mut smtp = discovery_endpoints(self.smtps_bind, self.submission_bind);
+        if smtp.is_empty() && (self.smtps_enabled || self.submission_enabled) {
+            if self.smtps_enabled {
+                smtp.push((465, true));
+            }
+            if self.submission_enabled {
+                smtp.push((587, false));
+            }
+        }
+        smtp
+    }
+}
+
 /// Build the complete development HTTP router. `status_router` delegates here
 /// with monitoring disabled so its historical contract stays unchanged.
 pub fn http_router(pool: PgPool, settings: HttpSettings) -> Router {
@@ -271,10 +305,7 @@ async fn autodiscover(State(state): State<AppState>, request: Request) -> Respon
     }
 
     let mut protocols = String::new();
-    let mut imap = discovery_endpoints(state.settings.imaps_bind, state.settings.imap_bind);
-    if imap.is_empty() && state.settings.imap_enabled {
-        imap.push((993, true));
-    }
+    let imap = state.settings.imap_endpoints();
     for (port, secure) in imap {
         protocols.push_str(&protocol_xml(
             "IMAP",
@@ -284,10 +315,7 @@ async fn autodiscover(State(state): State<AppState>, request: Request) -> Respon
             email,
         ));
     }
-    let mut pop3 = discovery_endpoints(state.settings.pop3s_bind, state.settings.pop3_bind);
-    if pop3.is_empty() && state.settings.pop3_enabled {
-        pop3.push((995, true));
-    }
+    let pop3 = state.settings.pop3_endpoints();
     for (port, secure) in pop3 {
         protocols.push_str(&protocol_xml(
             "POP3",
@@ -297,15 +325,7 @@ async fn autodiscover(State(state): State<AppState>, request: Request) -> Respon
             email,
         ));
     }
-    let mut smtp = discovery_endpoints(state.settings.smtps_bind, state.settings.submission_bind);
-    if smtp.is_empty() && (state.settings.smtps_enabled || state.settings.submission_enabled) {
-        if state.settings.smtps_enabled {
-            smtp.push((465, true));
-        }
-        if state.settings.submission_enabled {
-            smtp.push((587, false));
-        }
-    }
+    let smtp = state.settings.submission_endpoints();
     for (port, secure) in smtp {
         protocols.push_str(&protocol_xml(
             "SMTP",
@@ -356,10 +376,7 @@ async fn autoconfig(State(state): State<AppState>, request: Request) -> Response
         .unwrap_or(&state.settings.hostname);
 
     let mut incoming = String::new();
-    let mut imap = discovery_endpoints(state.settings.imaps_bind, state.settings.imap_bind);
-    if imap.is_empty() && state.settings.imap_enabled {
-        imap.push((993, true));
-    }
+    let imap = state.settings.imap_endpoints();
     for (port, secure) in imap {
         incoming.push_str(&incoming_server_xml(
             "imap",
@@ -369,10 +386,7 @@ async fn autoconfig(State(state): State<AppState>, request: Request) -> Response
             &email,
         ));
     }
-    let mut pop3 = discovery_endpoints(state.settings.pop3s_bind, state.settings.pop3_bind);
-    if pop3.is_empty() && state.settings.pop3_enabled {
-        pop3.push((995, true));
-    }
+    let pop3 = state.settings.pop3_endpoints();
     for (port, secure) in pop3 {
         incoming.push_str(&incoming_server_xml(
             "pop3",
@@ -383,15 +397,7 @@ async fn autoconfig(State(state): State<AppState>, request: Request) -> Response
         ));
     }
     let mut outgoing = String::new();
-    let mut smtp = discovery_endpoints(state.settings.smtps_bind, state.settings.submission_bind);
-    if smtp.is_empty() && (state.settings.smtps_enabled || state.settings.submission_enabled) {
-        if state.settings.smtps_enabled {
-            smtp.push((465, true));
-        }
-        if state.settings.submission_enabled {
-            smtp.push((587, false));
-        }
-    }
+    let smtp = state.settings.submission_endpoints();
     for (port, secure) in smtp {
         outgoing.push_str(&outgoing_server_xml(
             &state.settings.hostname,

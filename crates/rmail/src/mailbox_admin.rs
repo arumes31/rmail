@@ -16,6 +16,8 @@
 //! POST   /api/v1/admin/mailboxes/{address}/empty   {"confirm":true}
 //! GET    /api/v1/admin/mailboxes/{address}/detail  aliases, Sieve, created, last activity
 //! POST   /api/v1/admin/mailboxes/{address}/signout ends webmail sessions
+//! POST   /api/v1/admin/mailboxes/{address}/device-setup  {"exchange":false}
+//!        one-time .mobileconfig link + QR codes (see crate::device_setup)
 //! GET    /api/v1/admin/mailboxes/{address}/shares  members who may open it (webmail)
 //! POST   /api/v1/admin/mailboxes/{address}/shares  {"member":"bob@example.com"}
 //! DELETE /api/v1/admin/mailboxes/{address}/shares/{member}
@@ -135,6 +137,8 @@ pub struct MailboxAdminState {
     cleanup: Cleanup,
     /// Mailbox sessions (webmail, quarantine, PIM) for "sign out everywhere".
     users: Option<Arc<crate::user_quarantine::UserQuarantineState>>,
+    /// Phone setup links; `None` answers 404 on the device-setup route.
+    device_setup: Option<Arc<crate::device_setup::DeviceSetup>>,
 }
 
 /// Per-address data outside the Maildir that a mailbox delete removes.
@@ -165,6 +169,7 @@ impl MailboxAdminState {
             home_roots,
             cleanup: Cleanup::default(),
             users: None,
+            device_setup: None,
         }
     }
 
@@ -174,6 +179,12 @@ impl MailboxAdminState {
         users: Arc<crate::user_quarantine::UserQuarantineState>,
     ) -> Self {
         self.users = Some(users);
+        self
+    }
+
+    /// Phone setup links (`POST /mailboxes/{address}/device-setup`).
+    pub fn with_device_setup(mut self, setup: Arc<crate::device_setup::DeviceSetup>) -> Self {
+        self.device_setup = Some(setup);
         self
     }
 
@@ -227,6 +238,10 @@ impl MailboxAdminState {
             .route(
                 "/api/v1/admin/mailboxes/{address}/signout",
                 axum::routing::post(sign_out),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/device-setup",
+                axum::routing::post(device_setup),
             )
             .route(
                 "/api/v1/admin/mailboxes/{address}/shares",
@@ -981,6 +996,73 @@ async fn sign_out(
     }
 }
 
+/// A one-time configuration profile link (and QR codes) for a phone. The
+/// profile carries no password; creating one is audited (without the link).
+async fn device_setup(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+    client: Client,
+    body: axum::body::Bytes,
+) -> Response {
+    authorize!(state, headers);
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    let request = match crate::device_setup::SetupRequest::parse(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let Some(setup) = state.device_setup.as_ref() else {
+        return reply(StatusCode::NOT_FOUND, "device setup is not available");
+    };
+    let domain = address
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_owned());
+    let rows = match sqlx::query(MAILBOX_COLUMNS)
+        .bind(domain)
+        .fetch_all(&state.pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return db_error(error),
+    };
+    let Some(mailbox) = rows
+        .iter()
+        .map(mailbox_row)
+        .find(|mailbox| mailbox.address == address)
+    else {
+        return reply(StatusCode::NOT_FOUND, "no such mailbox");
+    };
+    if mailbox.redirect_only {
+        return reply(
+            StatusCode::CONFLICT,
+            "forward-only addresses have no mailbox",
+        );
+    }
+    match setup.create(&address, mailbox.name.as_deref(), request.exchange) {
+        Ok(value) => {
+            crate::admin_audit::record(
+                &state.pool,
+                &headers,
+                client_ip(client),
+                "mailbox.device_setup",
+                &address,
+                json!({ "exchange": request.exchange }),
+            )
+            .await;
+            let mut response = Json(value).into_response();
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+        Err(response) => response,
+    }
+}
+
 #[derive(Deserialize)]
 struct ShareRequest {
     member: String,
@@ -1534,6 +1616,13 @@ mod tests {
             }
         }
 
+        fn device_setup() -> Arc<crate::device_setup::DeviceSetup> {
+            Arc::new(crate::device_setup::DeviceSetup::new(
+                crate::HttpSettings::default(),
+                "https://mail.own.test",
+            ))
+        }
+
         fn unreachable_pool() -> sqlx::PgPool {
             sqlx::postgres::PgPoolOptions::new()
                 .acquire_timeout(std::time::Duration::from_millis(500))
@@ -1580,9 +1669,14 @@ mod tests {
             app.clone().oneshot(request).await.unwrap().status()
         }
 
-        const ROUTES: [(&str, &str, &str); 7] = [
+        const ROUTES: [(&str, &str, &str); 8] = [
             ("GET", "/api/v1/admin/mailboxes/zed@other.test/detail", ""),
             ("POST", "/api/v1/admin/mailboxes/zed@other.test/signout", ""),
+            (
+                "POST",
+                "/api/v1/admin/mailboxes/zed@other.test/device-setup",
+                r#"{"exchange":false}"#,
+            ),
             ("GET", "/api/v1/admin/mailboxes/zed@other.test/shares", ""),
             (
                 "POST",
@@ -1609,7 +1703,8 @@ mod tests {
                     dir.path().join("mail"),
                     Vec::new(),
                 )
-                .with_sessions(users.clone()),
+                .with_sessions(users.clone())
+                .with_device_setup(device_setup()),
             )
             .router();
             for (method, uri, body) in ROUTES {
@@ -1633,6 +1728,29 @@ mod tests {
                     status(&app, method, uri, Some(TOKEN), "").await,
                     StatusCode::BAD_REQUEST,
                     "{uri}"
+                );
+            }
+            // Device setup: bad address or body 400; a valid one reaches the
+            // mailbox lookup (the test database is down).
+            let setup = "/api/v1/admin/mailboxes/ann@own.test/device-setup";
+            for (uri, body, expected) in [
+                (
+                    "/api/v1/admin/mailboxes/ann@nodot/device-setup",
+                    "",
+                    StatusCode::BAD_REQUEST,
+                ),
+                (setup, "not json", StatusCode::BAD_REQUEST),
+                (setup, "", StatusCode::SERVICE_UNAVAILABLE),
+                (
+                    setup,
+                    r#"{"exchange":true}"#,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ),
+            ] {
+                assert_eq!(
+                    status(&app, "POST", uri, Some(TOKEN), body).await,
+                    expected,
+                    "{uri} {body}"
                 );
             }
             let share = "/api/v1/admin/mailboxes/ann@own.test/shares";
@@ -1718,7 +1836,8 @@ mod tests {
                         dir.path().join("mail"),
                         Vec::new(),
                     )
-                    .with_sessions(users(dir.path())),
+                    .with_sessions(users(dir.path()))
+                    .with_device_setup(device_setup()),
                 )
                 .router(),
                 gate,
@@ -1748,6 +1867,7 @@ mod tests {
             for (method, uri) in [
                 ("GET", "/api/v1/admin/mailboxes/ann@own.test/detail"),
                 ("POST", "/api/v1/admin/mailboxes/ann@own.test/signout"),
+                ("POST", "/api/v1/admin/mailboxes/ann@own.test/device-setup"),
                 ("GET", share),
             ] {
                 assert_eq!(

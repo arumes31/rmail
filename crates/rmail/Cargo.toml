@@ -40,6 +40,8 @@ time = { version = "0.3.55", default-features = false, features = ["std"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 # Passkey (WebAuthn) sign-in; pure Rust crypto since 0.6 (no OpenSSL). No danger-* features.
 webauthn-rs = { version = "=0.6.2", default-features = false, features = ["conditional-ui"] }
+# QR codes for phone setup links, rendered as SVG on the server (no image crates).
+qrcode = { version = "=0.15.0", default-features = false, features = ["std", "svg"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -91,6 +91,7 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
         // The handlers check the address (and a share's member) against the scope.
         ["mailboxes", address, "detail"] => one(address) && get,
         ["mailboxes", address, "signout"] => one(address) && post,
+        ["mailboxes", address, "device-setup"] => one(address) && post,
         ["mailboxes", address, "shares"] => one(address) && (get || post),
         ["mailboxes", address, "shares", member] => one(address) && one(member) && delete,
         ["quota"] => get,
@@ -130,6 +131,10 @@ mod tests {
                 Method::POST,
                 "/api/v1/admin/mailboxes/a@example.test/signout",
             ),
+            (
+                Method::POST,
+                "/api/v1/admin/mailboxes/a@example.test/device-setup",
+            ),
             (Method::GET, "/api/v1/admin/mailboxes/a@example.test/shares"),
             (
                 Method::POST,
@@ -160,6 +165,10 @@ mod tests {
             (
                 Method::GET,
                 "/api/v1/admin/mailboxes/a@example.test/signout",
+            ),
+            (
+                Method::GET,
+                "/api/v1/admin/mailboxes/a@example.test/device-setup",
             ),
             (
                 Method::DELETE,
