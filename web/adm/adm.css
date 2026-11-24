@@ -332,6 +332,7 @@ body.adm {
 /* List surface */
 .adm-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   min-height: 44px;
@@ -429,6 +430,7 @@ body.adm {
   flex: 1 1 auto;
   flex-direction: column;
   min-width: 0;
+  overflow-x: auto;
 }
 
 .adm-grid {
@@ -447,6 +449,8 @@ body.adm {
   font-size: 12px;
   font-weight: 600;
   text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -852,6 +856,17 @@ body.adm {
   line-height: 15px;
 }
 
+/* Fields placed straight in a form (no section) get the section's inset. */
+.adm-form:not(.adm-tracebar) > .adm-field,
+.adm-form:not(.adm-tracebar) > .adm-field__help {
+  margin-right: 16px;
+  margin-left: 16px;
+}
+
+.adm-form:not(.adm-tracebar) > .adm-field:first-child {
+  margin-top: 14px;
+}
+
 .adm-form__actions {
   display: flex;
   gap: 8px;
@@ -950,9 +965,9 @@ body.adm {
     gap: 3px;
   }
 
-  /* Every toolbar action and the search stay reachable on phones. */
-  .adm-toolbar {
-    flex-wrap: wrap;
+  /* Narrow tables scroll sideways instead of squeezing their columns together. */
+  .adm-listwrap .adm-grid {
+    min-width: 600px;
   }
 
   .adm-search {
@@ -1094,6 +1109,14 @@ body.adm {
   display: block;
 }
 
+.adm-chart__grid {
+  stroke: var(--mt-border);
+}
+
+.adm-chart__axis {
+  fill: var(--mt-text-secondary);
+}
+
 .adm-chart__legend {
   display: flex;
   flex-wrap: wrap;
@@ -1116,10 +1139,15 @@ body.adm {
   align-items: flex-end;
   gap: 8px 16px;
   margin-bottom: 12px;
+  padding: 10px 12px;
 }
 
+/* Filter fields sit side by side, each with its label above the control. */
 .adm-tracebar .adm-field {
-  min-width: 180px;
+  grid-template-columns: minmax(160px, 220px);
+  gap: 3px;
+  min-width: 160px;
+  margin-bottom: 0;
 }
 
 .adm-log {

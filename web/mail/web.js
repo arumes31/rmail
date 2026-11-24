@@ -1429,7 +1429,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     from.appendChild(badge);
     sender.appendChild(from);
     sender.appendChild(node("div", "web-reading__to", data.cc ? t("To: {to}; Cc: {cc}", { to: data.to, cc: data.cc }) : t("To: {to}", { to: data.to })));
-    sender.appendChild(node("div", "web-reading__date", data.date));
+    // The Date header in the reader's locale; an unparsable one is shown as sent.
+    const sent = new Date(data.date);
+    const dateLine = node("div", "web-reading__date", Number.isNaN(sent.getTime()) ? data.date : sent.toLocaleString(LOCALE, { dateStyle: "medium", timeStyle: "short" }));
+    dateLine.title = data.date || "";
+    sender.appendChild(dateLine);
     senderRow.appendChild(sender);
     header.appendChild(senderRow);
     reading.appendChild(header);
