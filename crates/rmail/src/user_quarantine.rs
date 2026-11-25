@@ -7,6 +7,10 @@
 //! ```text
 //! POST   /api/v1/user/session                {"login","password"} -> {"token","address"}
 //! DELETE /api/v1/user/session
+//! GET    /api/v1/user/sessions               own webmail sessions: id, created, last_seen,
+//!                                            ip, agent, method, current
+//! DELETE /api/v1/user/sessions/{id}          end one of them
+//! POST   /api/v1/user/sessions/revoke-others end all but the current one
 //! GET    /api/v1/user/quarantine
 //! POST   /api/v1/user/quarantine/{id}/release
 //! DELETE /api/v1/user/quarantine/{id}
@@ -42,6 +46,43 @@ struct UserSession {
     grant: Option<Arc<SmtpAuthGrant>>,
     expiry: Instant,
     checked: Instant,
+    /// Shown to the user (never the token or its hash).
+    id: String,
+    meta: SessionMeta,
+    created: u64,
+    last_seen: u64,
+}
+
+/// Where a session was signed in from, for the user's session list.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionMeta {
+    pub ip: Option<std::net::IpAddr>,
+    /// The browser's User-Agent, cut to [`MAX_AGENT_CHARS`].
+    pub agent: String,
+    /// "password" or "passkey".
+    pub method: &'static str,
+}
+
+const MAX_AGENT_CHARS: usize = 200;
+
+impl SessionMeta {
+    fn new(ip: Option<std::net::IpAddr>, headers: &HeaderMap, method: &'static str) -> Self {
+        let agent = headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_AGENT_CHARS)
+            .collect();
+        Self { ip, agent, method }
+    }
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 impl UserSession {
@@ -58,8 +99,15 @@ struct Sessions {
 }
 
 impl Sessions {
-    fn issue(&self, address: &str, grant: Option<Arc<SmtpAuthGrant>>) -> Option<String> {
+    fn issue(
+        &self,
+        address: &str,
+        grant: Option<Arc<SmtpAuthGrant>>,
+        meta: SessionMeta,
+    ) -> Option<String> {
         let token = crate::util::random_hex(32)?;
+        let id = crate::util::random_hex(8)?;
+        let created = unix_secs();
         let mut map = self.map.lock().ok()?;
         let now = Instant::now();
         map.retain(|_, session| session.expiry > now);
@@ -73,15 +121,59 @@ impl Sessions {
                 grant,
                 expiry: now + SESSION_TTL,
                 checked: now,
+                id,
+                meta,
+                created,
+                last_seen: created,
             },
         );
         Some(token)
     }
 
     fn get(&self, token: &str) -> Option<(String, Option<Arc<SmtpAuthGrant>>)> {
-        let map = self.map.lock().ok()?;
-        let session = map.get(&hash(token))?;
-        (session.expiry > Instant::now()).then(|| (session.address.clone(), session.grant.clone()))
+        let mut map = self.map.lock().ok()?;
+        let session = map.get_mut(&hash(token))?;
+        if session.expiry <= Instant::now() {
+            return None;
+        }
+        session.last_seen = unix_secs();
+        Some((session.address.clone(), session.grant.clone()))
+    }
+
+    /// The live sessions of `address`, newest use first; `current` marks `token`'s.
+    fn list(&self, address: &str, token: &str) -> Vec<serde_json::Value> {
+        let Ok(map) = self.map.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let current = hash(token);
+        let mut sessions: Vec<_> = map
+            .iter()
+            .filter(|(_, session)| session.address == address && session.expiry > now)
+            .map(|(key, session)| {
+                json!({
+                    "id": session.id,
+                    "created": session.created,
+                    "last_seen": session.last_seen,
+                    "ip": session.meta.ip.map(|ip| ip.to_string()),
+                    "agent": session.meta.agent,
+                    "method": session.meta.method,
+                    "current": *key == current,
+                })
+            })
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session["last_seen"].as_u64()));
+        sessions
+    }
+
+    /// End `address`'s session with this id; false when there is none.
+    fn revoke_id(&self, address: &str, id: &str) -> bool {
+        let Ok(mut map) = self.map.lock() else {
+            return false;
+        };
+        let before = map.len();
+        map.retain(|_, session| !(session.address == address && session.id == id));
+        map.len() < before
     }
 
     /// The grant of a live session whose last check is older than
@@ -168,6 +260,12 @@ impl UserQuarantineState {
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/user/session", post(login).delete(logout))
+            .route("/api/v1/user/sessions", get(sessions))
+            .route("/api/v1/user/sessions/{id}", delete(revoke_session))
+            .route(
+                "/api/v1/user/sessions/revoke-others",
+                post(revoke_other_sessions),
+            )
             .route("/api/v1/user/quarantine", get(list))
             .route("/api/v1/user/quarantine/{id}/release", post(release))
             .route("/api/v1/user/quarantine/{id}", delete(remove))
@@ -178,7 +276,9 @@ impl UserQuarantineState {
     /// A session for `address` without a password check (tests only).
     #[cfg(test)]
     pub(crate) fn session_for_test(&self, address: &str) -> String {
-        self.sessions.issue(address, None).expect("session")
+        self.sessions
+            .issue(address, None, SessionMeta::default())
+            .expect("session")
     }
 
     pub(crate) fn signed_in(&self, headers: &HeaderMap) -> Option<String> {
@@ -217,9 +317,13 @@ impl UserQuarantineState {
             _ => return Ok(None),
         };
         // A full session store: same refusal as a busy authenticator.
+        let meta = SessionMeta {
+            method: "passkey",
+            ..SessionMeta::default()
+        };
         let token = self
             .sessions
-            .issue(&address, Some(Arc::new(grant)))
+            .issue(&address, Some(Arc::new(grant)), meta)
             .ok_or(crate::smtp_auth::SmtpAuthError::Busy)?;
         Ok(Some((token, address)))
     }
@@ -334,8 +438,14 @@ struct Login {
 async fn login(
     State(state): State<Arc<UserQuarantineState>>,
     client: Option<Extension<crate::http_guard::ClientAddr>>,
+    headers: HeaderMap,
     Json(body): Json<Login>,
 ) -> Response {
+    let meta = SessionMeta::new(
+        client.as_ref().map(|Extension(addr)| addr.0),
+        &headers,
+        "password",
+    );
     // Same keys as SMTP AUTH: per client and login, per client, per account.
     let keys =
         crate::failure_throttle::LoginKeys::new(client.map(|Extension(addr)| addr.0), &body.login);
@@ -381,10 +491,49 @@ async fn login(
         }
     };
     state.throttle.succeed_login(&keys);
-    match state.sessions.issue(&address, Some(Arc::new(grant))) {
+    match state.sessions.issue(&address, Some(Arc::new(grant)), meta) {
         Some(token) => Json(json!({ "token": token, "address": address })).into_response(),
         None => reply(StatusCode::SERVICE_UNAVAILABLE, "too many sessions"),
     }
+}
+
+async fn sessions(State(state): State<Arc<UserQuarantineState>>, headers: HeaderMap) -> Response {
+    let (Some(token), Some(address)) = (bearer(&headers), state.signed_in(&headers)) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let mut response =
+        Json(json!({ "sessions": state.sessions.list(&address, token) })).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn revoke_session(
+    State(state): State<Arc<UserQuarantineState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(address) = state.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    if state.sessions.revoke_id(&address, &id) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        reply(StatusCode::NOT_FOUND, "no such session")
+    }
+}
+
+async fn revoke_other_sessions(
+    State(state): State<Arc<UserQuarantineState>>,
+    headers: HeaderMap,
+) -> Response {
+    let (Some(token), Some(address)) = (bearer(&headers), state.signed_in(&headers)) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    state.sessions.revoke_others(&address, Some(token));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn logout(State(state): State<Arc<UserQuarantineState>>, headers: HeaderMap) -> Response {
@@ -658,7 +807,9 @@ mod tests {
     #[test]
     fn sessions_expire_and_revoke() {
         let sessions = Sessions::default();
-        let token = sessions.issue("ann@example.test", None).unwrap();
+        let token = sessions
+            .issue("ann@example.test", None, SessionMeta::default())
+            .unwrap();
         assert_eq!(
             sessions.get(&token).map(|(address, _)| address).as_deref(),
             Some("ann@example.test")
@@ -676,9 +827,15 @@ mod tests {
     #[test]
     fn a_password_change_ends_the_other_sessions_of_the_address() {
         let sessions = Sessions::default();
-        let current = sessions.issue("ann@example.test", None).unwrap();
-        let other = sessions.issue("ann@example.test", None).unwrap();
-        let bob = sessions.issue("bob@example.test", None).unwrap();
+        let current = sessions
+            .issue("ann@example.test", None, SessionMeta::default())
+            .unwrap();
+        let other = sessions
+            .issue("ann@example.test", None, SessionMeta::default())
+            .unwrap();
+        let bob = sessions
+            .issue("bob@example.test", None, SessionMeta::default())
+            .unwrap();
         sessions.revoke_others("ann@example.test", Some(&current));
         assert!(sessions.get(&current).is_some());
         assert!(sessions.get(&other).is_none());
@@ -736,5 +893,44 @@ mod tests {
             .checked = past;
         assert_eq!(list(router.clone()).await, StatusCode::UNAUTHORIZED);
         assert!(state.sessions.get(&token).is_none());
+    }
+
+    #[test]
+    fn users_list_and_end_their_own_sessions() {
+        let sessions = Sessions::default();
+        let meta = |agent: &str| SessionMeta {
+            ip: Some("192.0.2.7".parse().unwrap()),
+            agent: agent.into(),
+            method: "password",
+        };
+        let current = sessions
+            .issue("ann@example.test", None, meta("Firefox"))
+            .unwrap();
+        let phone = sessions
+            .issue("ann@example.test", None, meta("Safari"))
+            .unwrap();
+        let bob = sessions
+            .issue("bob@example.test", None, meta("Chrome"))
+            .unwrap();
+        let list = sessions.list("ann@example.test", &current);
+        assert_eq!(list.len(), 2);
+        let mine = list.iter().find(|s| s["current"] == true).unwrap();
+        assert_eq!(mine["agent"], "Firefox");
+        assert_eq!(mine["ip"], "192.0.2.7");
+        let other = list.iter().find(|s| s["current"] == false).unwrap();
+        let other_id = other["id"].as_str().unwrap().to_owned();
+        // Bob cannot end Ann's session by its id.
+        assert!(!sessions.revoke_id("bob@example.test", &other_id));
+        assert!(sessions.get(&phone).is_some());
+        assert!(sessions.revoke_id("ann@example.test", &other_id));
+        assert!(sessions.get(&phone).is_none());
+        assert!(sessions.get(&current).is_some() && sessions.get(&bob).is_some());
+        // The User-Agent is cut and loses control characters.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::USER_AGENT, "x".repeat(500).parse().unwrap());
+        assert_eq!(
+            SessionMeta::new(None, &headers, "password").agent.len(),
+            MAX_AGENT_CHARS
+        );
     }
 }

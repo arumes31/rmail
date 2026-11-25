@@ -286,6 +286,62 @@ export function deviceSetupSection(onAppPassword) {
 
 // Settings section: the mailbox's app passwords for mail apps (IMAP, SMTP,
 // calendar, contacts, ActiveSync). Shown once when created; never for the webmail.
+// Signed-in webmail sessions: where, since when, last use; end one or all others.
+export function sessionSection() {
+  const section = node("section", "web-settings__section");
+  section.appendChild(node("h3", "", t("Signed-in sessions")));
+  section.appendChild(node("p", "web-setting__hint", t("Browsers signed in to this webmail. Mail apps with a saved password are not listed.")));
+  const list = node("div", "");
+  section.appendChild(list);
+  const others = node("button", "mt-btn", t("Sign out everywhere else"));
+  others.type = "button";
+  others.addEventListener("click", async () => {
+    try {
+      await api("/sessions/revoke-others", { method: "POST" });
+      toast(t("Signed out everywhere else."));
+      render();
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  });
+  section.appendChild(others);
+  const render = async () => {
+    list.textContent = "";
+    let data;
+    try {
+      data = await api("/sessions");
+    } catch (error) {
+      list.appendChild(node("p", "web-setting__hint", error.message));
+      return;
+    }
+    others.disabled = data.sessions.length < 2;
+    for (const entry of data.sessions) {
+      const row = node("div", "web-setting__row");
+      const when = new Date(entry.last_seen * 1000).toLocaleString(LOCALE);
+      const how = entry.method === "passkey" ? t("passkey") : t("password");
+      const where = [entry.agent || t("Unknown browser"), entry.ip].filter(Boolean).join(" · ");
+      const text = `${where} (${how}, ${t("last active {when}", { when })})`;
+      row.appendChild(node("span", "", entry.current ? `${text} · ${t("This session")}` : text));
+      if (!entry.current) {
+        const end = node("button", "mt-btn", t("Sign out"));
+        end.type = "button";
+        end.addEventListener("click", async () => {
+          try {
+            await api(`/sessions/${encodeURIComponent(entry.id)}`, { method: "DELETE" });
+            render();
+          } catch (error) {
+            toast(error.message, "error");
+          }
+        });
+        row.appendChild(end);
+      }
+      list.appendChild(row);
+    }
+  };
+  render();
+  return section;
+}
+
 export async function appPasswordSection() {
   const section = node("section", "web-settings__section");
   section.appendChild(node("h3", "", t("App passwords")));

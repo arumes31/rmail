@@ -7,6 +7,16 @@
   const LANG_KEY = "rmail.web.lang";
 
   const DE = {
+    // Signed-in sessions (settings)
+    "Signed-in sessions": "Angemeldete Sitzungen",
+    "Browsers signed in to this webmail. Mail apps with a saved password are not listed.": "Browser, die in diesem Webmail angemeldet sind. Mail-Apps mit gespeichertem Passwort werden nicht aufgeführt.",
+    "Sign out everywhere else": "Überall sonst abmelden",
+    "Signed out everywhere else.": "Überall sonst abgemeldet.",
+    "passkey": "Passkey",
+    "password": "Passwort",
+    "Unknown browser": "Unbekannter Browser",
+    "last active {when}": "zuletzt aktiv {when}",
+    "This session": "Diese Sitzung",
     // Page frame (index.html)
     "Account manager": "Konto",
     Admin: "Verwaltung",
