@@ -672,7 +672,8 @@ async fn serve() -> Result<(), String> {
             .unwrap_or_else(|| format!("https://{}", config.mail_hostname));
         let device_setup = std::sync::Arc::new(
             rmail::device_setup::DeviceSetup::new(http_settings.clone(), &device_origin)
-                .with_sessions(users.clone()),
+                .with_sessions(users.clone())
+                .with_pool(pool.clone()),
         );
         let mut user_router = users
             .clone()

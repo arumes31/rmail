@@ -327,11 +327,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return image;
   }
 
-  function deviceSetupSection() {
+  function deviceSetupSection(onAppPassword) {
     const section = node("section", "web-settings__section");
     section.appendChild(node("h3", "", t("Set up a phone or tablet")));
     section.appendChild(
-      node("p", "web-setting__hint", t("The profile is not signed, so iOS shows it as \"Unverified\". It contains no password: the device asks for it."))
+      node("p", "web-setting__hint", t("The profile is not signed, so iOS shows it as \"Unverified\". Without an app password it contains no password: the device asks for it."))
     );
     const kind = node("select", "mt-select");
     for (const [value, label] of [["imap", "Mail, calendar and contacts (IMAP, CalDAV, CardDAV)"], ["exchange", "Exchange ActiveSync"]]) {
@@ -340,8 +340,50 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       kind.appendChild(option);
     }
     kind.setAttribute("aria-label", t("Account type"));
+    const withPassword = node("input", "");
+    withPassword.type = "checkbox";
+    const withLabel = node("label", "web-setting");
+    withLabel.append(withPassword, node("span", "", t("Create an app password for this device")));
+    const current = node("input", "mt-input");
+    current.type = "password";
+    current.autocomplete = "current-password";
+    const currentRow = labelled(t("Current password") + " ", current);
+    const warning = node("p", "web-setting__hint", t("The profile then contains a new app password: install it only on your own device."));
+    currentRow.hidden = true;
+    warning.hidden = true;
+    withPassword.addEventListener("change", () => {
+      currentRow.hidden = !withPassword.checked;
+      warning.hidden = !withPassword.checked;
+    });
     const result = node("div", "");
-    const request = () => api("/device-setup", { method: "POST", body: { exchange: kind.value === "exchange" } });
+    // One request at a time, and the account type is fixed while it runs, so no
+    // reply (and no app password in it) is ever discarded.
+    const busy = (on) => {
+      for (const control of [kind, show, download]) control.disabled = on;
+    };
+    const request = async () => {
+      const body = { exchange: kind.value === "exchange" };
+      if (withPassword.checked) {
+        if (!current.value) throw new Error(t("Enter your current password to create an app password."));
+        Object.assign(body, { app_password: true, current: current.value });
+        // Cleared before the request: one app password per click.
+        withPassword.checked = false;
+        current.value = "";
+        currentRow.hidden = true;
+        warning.hidden = true;
+      }
+      busy(true);
+      try {
+        const data = await api("/device-setup", { method: "POST", body });
+        if (data.app_password) {
+          toast(t("App password \"{name}\" created. It is only in this profile.", { name: data.app_password.name }));
+          if (onAppPassword) onAppPassword();
+        }
+        return data;
+      } finally {
+        busy(false);
+      }
+    };
     // Only the latest request for the current account type is shown.
     let generation = 0;
     kind.addEventListener("change", () => {
@@ -392,8 +434,110 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     });
     const row = node("div", "web-setting__row");
     row.append(kind, show, download);
-    section.append(row, result);
+    section.append(withLabel, currentRow, warning, row, result);
     return section;
+  }
+
+  // Settings section: the mailbox's app passwords for mail apps (IMAP, SMTP,
+  // calendar, contacts, ActiveSync). Shown once when created; never for the webmail.
+  async function appPasswordSection() {
+    const section = node("section", "web-settings__section");
+    section.appendChild(node("h3", "", t("App passwords")));
+    section.appendChild(
+      node("p", "web-setting__hint", t("A separate password for each mail app, which you can revoke on its own. App passwords do not sign in to this webmail."))
+    );
+    const list = node("div", "");
+    const shown = node("div", "");
+    section.append(list, shown);
+    const render = async () => {
+      list.textContent = "";
+      let data;
+      try {
+        data = await api("/app-passwords");
+      } catch (error) {
+        list.appendChild(node("p", "web-setting__hint", error.message));
+        return;
+      }
+      if (!data.app_passwords.length) list.appendChild(node("p", "web-setting__hint", t("No app passwords yet.")));
+      for (const entry of data.app_passwords) {
+        const row = node("div", "web-setting__row");
+        const created = new Date(entry.created * 1000).toLocaleString(LOCALE);
+        const used = entry.last_used ? t("last used {when}", { when: new Date(entry.last_used * 1000).toLocaleString(LOCALE) }) : t("never used");
+        row.appendChild(node("span", "", `${entry.name} (${t("created {when}", { when: created })}, ${used})`));
+        const remove = node("button", "mt-icon-btn");
+        remove.type = "button";
+        remove.title = t("Revoke app password");
+        remove.setAttribute("aria-label", t("Revoke app password"));
+        remove.appendChild(icon("Delete"));
+        remove.addEventListener("click", async () => {
+          if (!window.confirm(t("Revoke the app password \"{name}\"? Apps using it are signed out.", { name: entry.name }))) return;
+          try {
+            await api(`/app-passwords/${entry.id}`, { method: "DELETE" });
+            render();
+          } catch (error) {
+            toast(error.message, "error");
+          }
+        });
+        row.appendChild(remove);
+        list.appendChild(row);
+      }
+    };
+    const name = node("input", "mt-input");
+    name.maxLength = 100;
+    name.placeholder = t("For example: Phone mail app");
+    section.appendChild(labelled(t("New app password name") + " ", name));
+    const password = node("input", "mt-input");
+    password.type = "password";
+    password.autocomplete = "current-password";
+    section.appendChild(labelled(t("Current password") + " ", password));
+    const add = node("button", "mt-btn", t("Create app password"));
+    add.type = "button";
+    add.addEventListener("click", async () => {
+      if (!name.value.trim()) {
+        toast(t("Give the new app password a name."), "error");
+        return;
+      }
+      if (!password.value) {
+        toast(t("Enter your current password to create an app password."), "error");
+        return;
+      }
+      add.disabled = true;
+      try {
+        const created = await api("/app-passwords", { method: "POST", body: { name: name.value.trim(), current: password.value } });
+        name.value = "";
+        password.value = "";
+        shown.textContent = "";
+        const secret = node("code", "", created.password);
+        // Not left on screen: gone after two minutes (and with the panel when Settings closes).
+        window.setTimeout(() => {
+          if (shown.contains(secret)) shown.textContent = "";
+        }, 120000);
+        const copy = node("button", "mt-btn", t("Copy"));
+        copy.type = "button";
+        copy.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(secret.textContent);
+            toast(t("Copied."));
+          } catch (_error) {
+            toast(t("Copying failed. Select the password and copy it."), "error");
+          }
+        });
+        const row = node("div", "web-setting__row");
+        row.append(secret, copy);
+        shown.append(
+          node("p", "web-setting__hint", t("App password for \"{name}\". Enter it in the app now: it is not shown again.", { name: created.name })),
+          row
+        );
+        render();
+      } catch (error) {
+        toast(error.message, "error");
+      } finally {
+        add.disabled = false;
+      }
+    });
+    section.appendChild(add);
+    await render();
+    return { section, render };
   }
 
   // Settings section: list, add, rename and remove the mailbox's passkeys.
@@ -3826,7 +3970,9 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     personal.appendChild(changePassword);
     body.appendChild(personal);
     body.appendChild(await passkeySection());
-    body.appendChild(deviceSetupSection());
+    const appPasswords = await appPasswordSection();
+    body.appendChild(appPasswords.section);
+    body.appendChild(deviceSetupSection(appPasswords.render));
 
     if (!data) {
       body.appendChild(node("p", "web-setting__hint", t("Automatic replies and filters are not available: {error}", { error: filterError })));

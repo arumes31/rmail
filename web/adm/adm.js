@@ -2154,7 +2154,7 @@
   }
 
   function deviceSetup(pane, create) {
-    pane.appendChild(node("div", "adm-form__notice", t("The profile is not signed, so iOS shows it as \"Unverified\". It contains no password: the device asks for it.")));
+    pane.appendChild(node("div", "adm-form__notice", t("The profile is not signed, so iOS shows it as \"Unverified\". Without an app password it contains no password: the device asks for it.")));
     const form = node("div", "adm-form");
     const kind = document.createElement("select");
     kind.className = "mt-select";
@@ -2164,8 +2164,33 @@
       kind.appendChild(option);
     }
     field(form, "Account type", kind);
+    const withPassword = checkbox(form, "Create an app password for this device", false);
+    const warning = node("div", "adm-form__notice", t("The profile then contains a new app password: hand it only to the mailbox owner's device."));
+    warning.hidden = true;
+    form.appendChild(warning);
+    withPassword.addEventListener("change", () => {
+      warning.hidden = !withPassword.checked;
+    });
     const result = node("div");
-    const request = () => create({ exchange: kind.value === "exchange" });
+    // One request at a time, and the account type is fixed while it runs, so no
+    // reply (and no app password in it) is ever discarded.
+    const busy = (on) => {
+      for (const control of [kind, ...actions.querySelectorAll("button")]) control.disabled = on;
+    };
+    const request = async () => {
+      const body = { exchange: kind.value === "exchange", app_password: withPassword.checked };
+      // Cleared before the request: one app password per click.
+      withPassword.checked = false;
+      warning.hidden = true;
+      busy(true);
+      try {
+        const data = await create(body);
+        if (data.app_password) toast(t("App password \"{name}\" created. It is only in this profile.", { name: data.app_password.name }));
+        return data;
+      } finally {
+        busy(false);
+      }
+    };
     // Only the latest request for the current account type is shown.
     let generation = 0;
     kind.addEventListener("change", () => {
