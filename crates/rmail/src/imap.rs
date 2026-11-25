@@ -8302,4 +8302,88 @@ mod tests {
             matches!(&parsed.command, Command::Select { mailbox, .. } if mailbox == "&ANw-n&AO8-code")
         );
     }
+
+    #[tokio::test]
+    async fn compress_deflate_wraps_the_live_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = tempfile::tempdir().unwrap();
+        let mailbox = crate::user_mailbox::UserMailbox::new(
+            root.path(),
+            crate::maildir_mailbox::MaildirMailboxLimits::default(),
+        )
+        .unwrap();
+        let mut session =
+            ImapSession::new(mailbox, InMemoryAuthenticator::new(), ImapLimits::default())
+                .unwrap()
+                .with_deferred_auth(true);
+        // Signed in before the listener takes over (no passdb here).
+        session.receive(b"a LOGIN ann secret\r\n");
+        let login = session.take_deferred_login().unwrap();
+        let user = AuthenticatedUser {
+            username: "ann".into(),
+            domain: Some("example.test".into()),
+        };
+        let done = session.complete_deferred_login(login, DeferredLoginResult::Approved(user));
+        assert!(done.concat().starts_with(b"a OK"));
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let slots = std::sync::Arc::new(ConnectionSlots::default());
+        let ip: std::net::IpAddr = "192.0.2.9".parse().unwrap();
+        let task = tokio::spawn(async move {
+            let mut slot = LoginSlot::acquire(&slots, ip).unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            run_imap_session(
+                server, session, deadline, false, None, ip, None, None, None, None, None, &mut slot,
+            )
+            .await
+            .map(|_| ())
+        });
+        async fn read_until(
+            client: &mut tokio::io::DuplexStream,
+            layer: Option<&mut DeflateLayer>,
+            wanted: &str,
+        ) -> String {
+            let mut seen = Vec::new();
+            let mut layer = layer;
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&seen).contains(wanted) {
+                let n = client.read(&mut buf).await.unwrap();
+                assert!(
+                    n > 0,
+                    "closed before {wanted}: {}",
+                    String::from_utf8_lossy(&seen)
+                );
+                match layer.as_deref_mut() {
+                    Some(layer) => {
+                        let mut input = &buf[..n];
+                        while !input.is_empty() {
+                            seen.extend(layer.inflate(&mut input).unwrap().0);
+                        }
+                    }
+                    None => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&seen).into_owned()
+        }
+        client.write_all(b"b COMPRESS DEFLATE\r\n").await.unwrap();
+        assert!(
+            read_until(&mut client, None, "b OK")
+                .await
+                .contains("b OK DEFLATE active")
+        );
+        // From here on both directions are raw deflate.
+        let (mut up, mut down) = (DeflateLayer::new(), DeflateLayer::new());
+        let packed = up.deflate(b"c NOOP\r\nd CAPABILITY\r\n").unwrap();
+        client.write_all(&packed).await.unwrap();
+        let replies = read_until(&mut client, Some(&mut down), "d OK").await;
+        assert!(replies.contains("c OK NOOP completed"), "{replies}");
+        assert!(!replies.contains("COMPRESS=DEFLATE"), "{replies}");
+        let packed = up.deflate(b"e LOGOUT\r\n").unwrap();
+        client.write_all(&packed).await.unwrap();
+        assert!(
+            read_until(&mut client, Some(&mut down), "e OK")
+                .await
+                .contains("BYE")
+        );
+        task.await.unwrap().unwrap();
+    }
 }
