@@ -711,7 +711,26 @@ fn shared_mailboxes_are_listed_read_only_with_acl_rights() {
         MaildirLimits::default(),
     )
     .unwrap();
+    // ann's own folders named like the old namespace stay hers.
+    Maildir::create(root.path().join("example.test/ann/Maildir/.Shared")).unwrap();
+    Maildir::create(
+        root.path()
+            .join("example.test/ann/Maildir/.Shared.Projects"),
+    )
+    .unwrap();
     let mut session = shared_session(root.path(), vec!["boss@example.test".into()]);
+    let own = reply(&mut session, "o1 SELECT Shared\r\n");
+    assert!(own.contains("o1 OK [READ-WRITE]"), "{own}");
+    let own = reply(&mut session, "o2 RENAME Shared.Projects Shared.Old\r\n");
+    assert!(own.contains("o2 OK"), "{own}");
+    let listed = reply(&mut session, "o3 LIST \"\" \"Shared*\"\r\n");
+    assert_eq!(listed.matches("\"Shared\"\r\n").count(), 1, "{listed}");
+    assert!(listed.contains("\"Shared.Old\""), "{listed}");
+    let reserved = reply(&mut session, "o4 RENAME Shared.Old #shared.x\r\n");
+    assert!(reserved.contains("o4 NO"), "{reserved}");
+    // An unknown name inside the namespace is not a share.
+    let unknown = reply(&mut session, "o5 SELECT #shared.nobody@x.INBOX\r\n");
+    assert!(unknown.contains("o5 NO [NONEXISTENT]"), "{unknown}");
     let caps = reply(&mut session, "c1 CAPABILITY\r\n");
     assert!(
         caps.contains(" ACL RIGHTS=texk") && caps.contains("LIST-EXTENDED"),
@@ -719,20 +738,23 @@ fn shared_mailboxes_are_listed_read_only_with_acl_rights() {
     );
     let namespace = reply(&mut session, "n1 NAMESPACE\r\n");
     assert!(
-        namespace.contains("* NAMESPACE ((\"\" \".\")) ((\"Shared.\" \".\")) NIL"),
+        namespace.contains("* NAMESPACE ((\"\" \".\")) ((\"#shared.\" \".\")) NIL"),
         "{namespace}"
     );
-    let list = reply(&mut session, "l1 LIST \"\" \"Shared*\"\r\n");
+    let list = reply(&mut session, "l1 LIST \"\" \"#shared*\"\r\n");
     assert!(
-        list.contains("(\\Noselect \\HasChildren) \".\" \"Shared\""),
+        list.contains("(\\Noselect \\HasChildren) \".\" \"#shared\""),
         "{list}"
     );
     assert!(
-        list.contains("\"Shared.boss@example_test.INBOX\""),
+        list.contains("\"#shared.boss@example_test.INBOX\""),
         "{list}"
     );
-    assert!(list.contains("\"Shared.boss@example_test.Sent\""), "{list}");
-    let inbox = "Shared.boss@example_test.INBOX";
+    assert!(
+        list.contains("\"#shared.boss@example_test.Sent\""),
+        "{list}"
+    );
+    let inbox = "#shared.boss@example_test.INBOX";
     let selected = reply(&mut session, &format!("s1 SELECT {inbox}\r\n"));
     assert!(
         selected.contains("* 1 EXISTS") && selected.contains("s1 OK [READ-ONLY]"),
@@ -749,20 +771,20 @@ fn shared_mailboxes_are_listed_read_only_with_acl_rights() {
         ("t1 STORE 1 +FLAGS (\\Flagged)\r\n", "t1 NO"),
         ("m1 MOVE 1 INBOX\r\n", "m1 NO"),
         ("x1 EXPUNGE\r\n", "x1 NO"),
-        ("c2 CREATE Shared.mine\r\n", "c2 NO"),
-        ("d1 DELETE Shared.boss@example_test.Sent\r\n", "d1 NO"),
-        ("r1 RENAME Shared.boss@example_test.Sent Mine\r\n", "r1 NO"),
+        ("c2 CREATE #shared.mine\r\n", "c2 NO"),
+        ("d1 DELETE #shared.boss@example_test.Sent\r\n", "d1 NO"),
+        ("r1 RENAME #shared.boss@example_test.Sent Mine\r\n", "r1 NO"),
         (
-            "p1 APPEND Shared.boss@example_test.Sent {3+}\r\nx\r\n\r\n",
+            "p1 APPEND #shared.boss@example_test.Sent {3+}\r\nx\r\n\r\n",
             "p1 NO",
         ),
         (
-            "m2 SETMETADATA Shared.boss@example_test.Sent (/private/x \"1\")\r\n",
+            "m2 SETMETADATA #shared.boss@example_test.Sent (/private/x \"1\")\r\n",
             "m2 NO",
         ),
         ("a2 SETACL INBOX bob lr\r\n", "a2 NO [NOPERM]"),
         (
-            "a3 GETACL Shared.boss@example_test.Sent\r\n",
+            "a3 GETACL #shared.boss@example_test.Sent\r\n",
             "a3 NO [NOPERM]",
         ),
     ] {

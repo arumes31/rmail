@@ -120,7 +120,7 @@ impl UserMailbox {
         }
     }
 
-    /// The shared mailbox and its folder for `Shared.<label>.<folder>`.
+    /// The shared mailbox and its folder for `#shared.<label>.<folder>`.
     /// `<label>` is the address with `.` as `_` (`.` is the delimiter).
     fn shared_target(&self, name: &str) -> Option<(&MaildirMailbox, String)> {
         let rest = name.strip_prefix(SHARED_PREFIX)?.strip_prefix('.')?;
@@ -130,10 +130,25 @@ impl UserMailbox {
         })
     }
 
-    /// Whether `name` is inside the shared namespace (never writable).
+    /// Whether `name` is a shared mailbox, its container or the namespace
+    /// root (never writable). Any other name, even one in the namespace,
+    /// stays the user's own folder.
     fn is_shared(&self, name: &str) -> bool {
         !self.shared.is_empty()
-            && (name == SHARED_PREFIX || name.starts_with(&format!("{SHARED_PREFIX}.")))
+            && (name == SHARED_PREFIX
+                || self
+                    .shared
+                    .iter()
+                    .any(|(label, _)| name == format!("{SHARED_PREFIX}.{label}"))
+                || self.shared_target(name).is_some())
+    }
+
+    /// Own folders are not created or renamed into the shared namespace.
+    fn reserved(name: &str) -> bool {
+        name.eq_ignore_ascii_case(SHARED_PREFIX)
+            || name
+                .get(..SHARED_PREFIX.len() + 1)
+                .is_some_and(|head| head.eq_ignore_ascii_case(&format!("{SHARED_PREFIX}.")))
     }
 
     /// The Maildir and folder name that serve reads of `name`.
@@ -187,7 +202,8 @@ impl UserMailbox {
 }
 
 /// IMAP namespace of mailboxes shared with the user (RFC 2342 "other users").
-pub const SHARED_PREFIX: &str = "Shared";
+/// The `#` keeps it apart from ordinary folder names.
+pub const SHARED_PREFIX: &str = "#shared";
 /// Shared mailboxes opened per session.
 const MAX_SHARED: usize = 16;
 
@@ -231,9 +247,18 @@ impl Mailbox for UserMailbox {
                     domain: Some(domain.to_owned()),
                 };
                 let label = address.to_ascii_lowercase().replace('.', "_");
-                if let Ok(other_path) = user_maildir_path(root, &other)
-                    && other_path != path
-                    && !self.shared.iter().any(|(known, _)| *known == label)
+                if self.shared.iter().any(|(known, _)| *known == label) {
+                    // a.b@x and a_b@x show under the same name: keep the first.
+                    eprintln!("imap: shared mailbox {address} hidden, its name {label} is taken");
+                    continue;
+                }
+                // Resolved like the owner's own login (identity_userdb.home).
+                if let Ok(other_path) = crate::mail_home::resolve_user_maildir(
+                    root,
+                    &other,
+                    self.overrides.get_for(&other),
+                    &self.allowed_home_roots,
+                ) && other_path != path
                     && let Ok(shared) = MaildirMailbox::open(&other_path, self.limits)
                 {
                     self.shared.push((label, shared));
@@ -444,6 +469,9 @@ impl Mailbox for UserMailbox {
     }
 
     fn create_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
+        if Self::reserved(name) {
+            return Err(MailboxError::ReadOnly);
+        }
         self.writer(name)?.create_mailbox(name)
     }
 
@@ -452,7 +480,9 @@ impl Mailbox for UserMailbox {
     }
 
     fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<(), MailboxError> {
-        self.writer(to)?;
+        if Self::reserved(to) {
+            return Err(MailboxError::ReadOnly);
+        }
         self.writer(from)?.rename_mailbox(from, to)
     }
 

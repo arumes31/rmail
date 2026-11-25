@@ -588,7 +588,7 @@ dependency/            Dependency inventory and CVE audit
   stored in the folder), ACL read side (MYRIGHTS/GETACL/LISTRIGHTS),
   LIST-EXTENDED, LIST-STATUS, STATUS=SIZE, LITERAL+, plus MOVE, IDLE,
   UIDPLUS, NAMESPACE, ID, ENABLE, SPECIAL-USE and CHILDREN. Mailboxes an
-  admin shared with a user appear read-only under `Shared.<address>` (dots
+  admin shared with a user appear read-only under `#shared.<address>` (dots
   in the address shown as `_`). Not offered: IMAP4rev2, COMPRESS=DEFLATE,
   UTF8=ACCEPT, NOTIFY.
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with

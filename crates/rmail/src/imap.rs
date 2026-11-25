@@ -6772,7 +6772,23 @@ where
                 if let (Some(pool), Some(domain)) = (shares, user.domain.as_deref()) {
                     let member = format!("{}@{domain}", user.username).to_ascii_lowercase();
                     match crate::webmail::shared_with(pool, &member).await {
-                        Ok(found) => shared = found,
+                        Ok(found) => {
+                            // Owners' home overrides, as their own logins use.
+                            for address in found.iter().take(16) {
+                                if let (Some(lookup), Some((name, domain))) =
+                                    (home_lookup, address.rsplit_once('@'))
+                                {
+                                    let owner = AuthenticatedUser {
+                                        username: name.to_owned(),
+                                        domain: Some(domain.to_owned()),
+                                    };
+                                    if let Ok(home) = lookup.lookup(&owner).await {
+                                        let _ = session.set_home_override(&owner, home.as_deref());
+                                    }
+                                }
+                            }
+                            shared = found;
+                        }
                         // The login still works, only without shared mailboxes.
                         Err(error) => eprintln!("imap: cannot read mailbox shares: {error}"),
                     }
