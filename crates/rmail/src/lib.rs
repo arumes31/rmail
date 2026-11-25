@@ -72,6 +72,7 @@ pub mod managesieve;
 pub mod message_trace;
 pub mod migration;
 pub mod mime;
+pub mod modseq;
 pub mod monitoring_snapshot;
 pub mod monitoring_thresholds;
 pub mod mta_sts;

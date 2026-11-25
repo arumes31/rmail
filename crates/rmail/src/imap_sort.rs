@@ -50,7 +50,9 @@ impl SortItem {
         let value = |name: &str| crate::mime::header(&fields, name);
         let arrival = crate::imap::parse_internal_date(internal_date)
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
         let (subject, reply) = base_subject(value("subject").unwrap_or(""));
         let mut references: Vec<String> = value("references").map(message_ids).unwrap_or_default();
         if references.is_empty() {
@@ -120,7 +122,10 @@ pub(crate) fn base_subject(raw: &str) -> (String, bool) {
     // (1) decoded words; tabs, folds and runs of spaces become one space.
     let decoded = crate::mime::decode_words(raw);
     let mut text = String::with_capacity(decoded.len());
-    for word in decoded.split([' ', '\t', '\r', '\n']).filter(|w| !w.is_empty()) {
+    for word in decoded
+        .split([' ', '\t', '\r', '\n'])
+        .filter(|w| !w.is_empty())
+    {
         if !text.is_empty() {
             text.push(' ');
         }
@@ -615,12 +620,10 @@ fn sort_item(nodes: &[Node], node: usize) -> Option<usize> {
 }
 
 fn sort_list(nodes: &[Node], items: &[SortItem], list: &mut [usize]) {
-    list.sort_by(
-        |&a, &b| match (sort_item(nodes, a), sort_item(nodes, b)) {
-            (Some(a), Some(b)) => items[a].by_date(&items[b]),
-            (a, b) => a.is_some().cmp(&b.is_some()),
-        },
-    );
+    list.sort_by(|&a, &b| match (sort_item(nodes, a), sort_item(nodes, b)) {
+        (Some(a), Some(b)) => items[a].by_date(&items[b]),
+        (a, b) => a.is_some().cmp(&b.is_some()),
+    });
 }
 
 /// Sort the children of every node under `root`, deepest sets first.
@@ -694,12 +697,21 @@ mod tests {
     #[test]
     fn base_subject_strips_reply_markers_blobs_and_forward_wrappers() {
         assert_eq!(base_subject("Re: Hello"), ("hello".into(), true));
-        assert_eq!(base_subject("RE: [list] Re: Hello (fwd)"), ("hello".into(), true));
+        assert_eq!(
+            base_subject("RE: [list] Re: Hello (fwd)"),
+            ("hello".into(), true)
+        );
         assert_eq!(base_subject("[fwd: Re: Lunch]"), ("lunch".into(), true));
-        assert_eq!(base_subject("Fwd:  Plans   for\tnow"), ("plans for now".into(), true));
+        assert_eq!(
+            base_subject("Fwd:  Plans   for\tnow"),
+            ("plans for now".into(), true)
+        );
         assert_eq!(base_subject("[only blob]"), ("[only blob]".into(), false));
         assert_eq!(base_subject("Plain"), ("plain".into(), false));
-        assert_eq!(base_subject("=?UTF-8?Q?Re=3A_Gr=C3=BC=C3=9Fe?="), ("grüße".into(), true));
+        assert_eq!(
+            base_subject("=?UTF-8?Q?Re=3A_Gr=C3=BC=C3=9Fe?="),
+            ("grüße".into(), true)
+        );
         assert_eq!(base_subject(""), (String::new(), false));
     }
 
@@ -717,18 +729,42 @@ mod tests {
     #[test]
     fn sort_orders_by_keys_with_reverse_and_sequence_tie_break() {
         let mut items = vec![
-            item(1, "Subject: b\r\nFrom: Zed <z@x>\r\n", "01-Jan-2020 00:00:00 +0000"),
-            item(2, "Subject: Re: a\r\nFrom: amy@x\r\n", "02-Jan-2020 00:00:00 +0000"),
-            item(3, "Subject: a\r\nFrom: \"Bob\" <bob@x>\r\n", "03-Jan-2020 00:00:00 +0000"),
+            item(
+                1,
+                "Subject: b\r\nFrom: Zed <z@x>\r\n",
+                "01-Jan-2020 00:00:00 +0000",
+            ),
+            item(
+                2,
+                "Subject: Re: a\r\nFrom: amy@x\r\n",
+                "02-Jan-2020 00:00:00 +0000",
+            ),
+            item(
+                3,
+                "Subject: a\r\nFrom: \"Bob\" <bob@x>\r\n",
+                "03-Jan-2020 00:00:00 +0000",
+            ),
         ];
         sort(&mut items, &[(SortKey::Subject, false)]);
-        assert_eq!(items.iter().map(|i| i.number).collect::<Vec<_>>(), [2, 3, 1]);
+        assert_eq!(
+            items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [2, 3, 1]
+        );
         sort(&mut items, &[(SortKey::From, true)]);
-        assert_eq!(items.iter().map(|i| i.number).collect::<Vec<_>>(), [1, 3, 2]);
+        assert_eq!(
+            items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [1, 3, 2]
+        );
         sort(&mut items, &[(SortKey::Arrival, true)]);
-        assert_eq!(items.iter().map(|i| i.number).collect::<Vec<_>>(), [3, 2, 1]);
+        assert_eq!(
+            items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
         sort(&mut items, &[(SortKey::Size, false)]);
-        assert_eq!(items.iter().map(|i| i.number).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(
+            items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
     }
 
     #[test]
@@ -749,20 +785,37 @@ mod tests {
         let d = |day: u32| format!("0{day}-Jan-2020 00:00:00 +0000");
         let items = vec![
             item(1, "Message-ID: <a@x>\r\nSubject: hi\r\n", &d(1)),
-            item(2, "Message-ID: <b@x>\r\nReferences: <a@x>\r\nSubject: Re: hi\r\n", &d(2)),
-            item(3, "Message-ID: <c@x>\r\nIn-Reply-To: <\"b\"@x>\r\nSubject: Re: hi\r\n", &d(3)),
-            item(4, "Message-ID: <d@x>\r\nReferences: <a@x> <b@x>\r\nSubject: Re: hi\r\n", &d(4)),
+            item(
+                2,
+                "Message-ID: <b@x>\r\nReferences: <a@x>\r\nSubject: Re: hi\r\n",
+                &d(2),
+            ),
+            item(
+                3,
+                "Message-ID: <c@x>\r\nIn-Reply-To: <\"b\"@x>\r\nSubject: Re: hi\r\n",
+                &d(3),
+            ),
+            item(
+                4,
+                "Message-ID: <d@x>\r\nReferences: <a@x> <b@x>\r\nSubject: Re: hi\r\n",
+                &d(4),
+            ),
             // Two replies to a message not in the result: a dummy root.
-            item(5, "Message-ID: <e@x>\r\nReferences: <gone@x>\r\nSubject: Re: q\r\n", &d(5)),
-            item(6, "Message-ID: <f@x>\r\nReferences: <gone@x>\r\nSubject: Re: q\r\n", &d(6)),
+            item(
+                5,
+                "Message-ID: <e@x>\r\nReferences: <gone@x>\r\nSubject: Re: q\r\n",
+                &d(5),
+            ),
+            item(
+                6,
+                "Message-ID: <f@x>\r\nReferences: <gone@x>\r\nSubject: Re: q\r\n",
+                &d(6),
+            ),
             // Same subject, no references: merged under the original.
             item(7, "Message-ID: <g@x>\r\nSubject: Re: other\r\n", &d(7)),
             item(8, "Message-ID: <h@x>\r\nSubject: other\r\n", &d(8)),
         ];
-        assert_eq!(
-            thread_references(&items),
-            "(1 2 (3)(4))((5)(6))(8 7)"
-        );
+        assert_eq!(thread_references(&items), "(1 2 (3)(4))((5)(6))(8 7)");
     }
 
     #[test]

@@ -176,6 +176,7 @@ impl Mailbox for UserMailbox {
         BackendExtensions {
             // The same limits APPEND/COPY and delivery enforce.
             quota: self.mail_root.is_some() && self.owner.is_some(),
+            condstore: self.active.is_some(),
         }
     }
 

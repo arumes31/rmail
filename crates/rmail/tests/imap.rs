@@ -1483,7 +1483,10 @@ fn sort_and_thread_follow_rfc_5256() {
     let response = reply(&mut session, "t2 UID THREAD ORDEREDSUBJECT UTF-8 ALL\r\n");
     assert!(response.contains("* THREAD (1)(2)(3)(4)\r\n"), "{response}");
     assert!(response.contains("t2 OK THREAD completed"), "{response}");
-    let response = reply(&mut session, "t3 THREAD REFERENCES UTF-8 SUBJECT nothing\r\n");
+    let response = reply(
+        &mut session,
+        "t3 THREAD REFERENCES UTF-8 SUBJECT nothing\r\n",
+    );
     assert!(response.contains("* THREAD\r\n"), "{response}");
 }
 

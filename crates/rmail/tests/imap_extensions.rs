@@ -3,7 +3,8 @@
 //! NAMESPACE/ID and SPECIAL-USE folder attributes.
 
 use rmail::imap::{
-    AuthenticatedUser, DeferredLoginResult, ImapLimits, ImapSession, InMemoryAuthenticator,
+    AuthenticatedUser, DeferredLoginResult, FlagUpdate, ImapLimits, ImapSession,
+    InMemoryAuthenticator, Mailbox, StoreMode,
 };
 use rmail::maildir::{Maildir, MaildirLimits};
 use rmail::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
@@ -440,6 +441,146 @@ fn sort_and_thread_read_headers_from_the_maildir() {
     assert!(threads.contains("* THREAD (3)(1 2)\r\n"), "{threads}");
 }
 
+/// The number after `key` in `text` (e.g. `HIGHESTMODSEQ `).
+fn number_after(text: &str, key: &str) -> u64 {
+    let at = text.find(key).unwrap_or_else(|| panic!("{key} in {text}")) + key.len();
+    text[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn condstore_and_qresync_see_changes_made_by_any_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for subject in ["one", "two", "three"] {
+        maildir
+            .deliver(
+                format!("Subject: {subject}\r\n\r\n{subject}\r\n").as_bytes(),
+                MaildirLimits::default(),
+            )
+            .unwrap();
+    }
+    let mut session = maildir_session(&path);
+    let caps = reply_to(&mut session, "c1 CAPABILITY\r\n");
+    assert!(caps.contains(" CONDSTORE QRESYNC"), "{caps}");
+    let selected = reply_to(&mut session, "s1 SELECT INBOX (CONDSTORE)\r\n");
+    let start = number_after(&selected, "HIGHESTMODSEQ ");
+    let validity = number_after(&selected, "UIDVALIDITY ");
+
+    // Another writer (webmail, ActiveSync) flags message 2 by renaming it.
+    let mut other = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+    let flag = |flag: &str| FlagUpdate {
+        mode: StoreMode::Add,
+        flags: vec![flag.to_owned()],
+    };
+    other.store_flags("INBOX", 2, &flag("\\Flagged")).unwrap();
+    let changed = reply_to(
+        &mut session,
+        &format!("f1 UID FETCH 1:* (FLAGS) (CHANGEDSINCE {start})\r\n"),
+    );
+    assert!(
+        changed.contains("UID 2") && changed.contains("\\Flagged"),
+        "{changed}"
+    );
+    assert!(
+        !changed.contains("UID 1 ") && !changed.contains("UID 3 "),
+        "{changed}"
+    );
+    let flagged_at = number_after(&changed, "MODSEQ (");
+    assert!(flagged_at > start, "{changed}");
+    // NOOP reports the external change with its MODSEQ only once.
+    other.store_flags("INBOX", 3, &flag("$Work")).unwrap();
+    let noop = reply_to(&mut session, "n1 NOOP\r\n");
+    assert!(noop.contains("UID 3 MODSEQ ("), "{noop}");
+
+    // Conditional STORE: message 1 is unchanged since `start`, 2 is not.
+    let stored = reply_to(
+        &mut session,
+        &format!("t1 UID STORE 1:2 (UNCHANGEDSINCE {start}) +FLAGS.SILENT (\\Seen)\r\n"),
+    );
+    assert!(
+        stored.contains("FETCH (UID 1 FLAGS (\\Seen) MODSEQ ("),
+        "{stored}"
+    );
+    assert!(stored.contains("t1 OK [MODIFIED 2]"), "{stored}");
+    let search = reply_to(
+        &mut session,
+        &format!("q1 UID SEARCH MODSEQ {flagged_at}\r\n"),
+    );
+    assert!(search.contains("* SEARCH 1 2 3 (MODSEQ "), "{search}");
+    let status = reply_to(&mut session, "q2 STATUS INBOX (HIGHESTMODSEQ)\r\n");
+    let highest = number_after(&status, "HIGHESTMODSEQ ");
+    assert!(highest > flagged_at, "{status}");
+
+    // Another writer expunges message 3.
+    other.store_flags("INBOX", 3, &flag("\\Deleted")).unwrap();
+    other.expunge("INBOX", &[3]).unwrap();
+
+    // A phone reconnects with QRESYNC and its cached state.
+    let mut phone = maildir_session(&path);
+    assert!(reply_to(&mut phone, "e1 ENABLE QRESYNC\r\n").contains("* ENABLED QRESYNC"));
+    let resync = reply_to(
+        &mut phone,
+        &format!("s2 SELECT INBOX (QRESYNC ({validity} {start} 1:3))\r\n"),
+    );
+    assert!(resync.contains("* VANISHED (EARLIER) 3\r\n"), "{resync}");
+    assert!(
+        resync.contains("FETCH (UID 1 FLAGS (\\Seen) MODSEQ"),
+        "{resync}"
+    );
+    assert!(
+        resync.contains("FETCH (UID 2 FLAGS (\\Flagged) MODSEQ"),
+        "{resync}"
+    );
+    let now = number_after(&resync, "HIGHESTMODSEQ ");
+    assert!(now > highest, "{resync}");
+    // Up to date: nothing to report.
+    let quiet = reply_to(
+        &mut phone,
+        &format!("s3 SELECT INBOX (QRESYNC ({validity} {now} 1:3))\r\n"),
+    );
+    assert!(quiet.contains("* OK [CLOSED]"), "{quiet}");
+    assert!(
+        !quiet.contains("VANISHED") && !quiet.contains("FETCH"),
+        "{quiet}"
+    );
+    let vanished = reply_to(
+        &mut phone,
+        &format!("f2 UID FETCH 1:3 (FLAGS) (CHANGEDSINCE {start} VANISHED)\r\n"),
+    );
+    assert!(
+        vanished.contains("* VANISHED (EARLIER) 3\r\n"),
+        "{vanished}"
+    );
+    // VANISHED replaces EXPUNGE once QRESYNC is on.
+    reply_to(&mut phone, "t2 UID STORE 2 +FLAGS.SILENT (\\Deleted)\r\n");
+    let expunged = reply_to(&mut phone, "x1 EXPUNGE\r\n");
+    assert!(expunged.contains("* VANISHED 2\r\n"), "{expunged}");
+    assert!(expunged.contains("x1 OK [HIGHESTMODSEQ "), "{expunged}");
+    assert!(!expunged.contains(" EXPUNGE\r\n"), "{expunged}");
+    // Malformed or out-of-order use is BAD.
+    for bad in [
+        "b1 FETCH 1 (FLAGS) (CHANGEDSINCE 1 VANISHED)\r\n",
+        "b2 UID FETCH 1 (FLAGS) (VANISHED)\r\n",
+        "b3 STORE 1 (UNCHANGEDSINCE x) +FLAGS (\\Seen)\r\n",
+        "b4 SELECT INBOX (QRESYNC (0 1))\r\n",
+        "b5 FETCH 1 (FLAGS) (CHANGEDSINCE 0)\r\n",
+    ] {
+        assert!(reply_to(&mut phone, bad).contains(" BAD "), "{bad}");
+    }
+    let mut plain = maildir_session(&path);
+    let refused = reply_to(
+        &mut plain,
+        &format!("s4 SELECT INBOX (QRESYNC ({validity} 1))\r\n"),
+    );
+    assert!(refused.contains("s4 BAD"), "{refused}");
+}
+
 /// A signed-in `UserMailbox` session for `ann@example.test` below `root`.
 fn user_session(root: &std::path::Path) -> ImapSession<UserMailbox, InMemoryAuthenticator> {
     let mailbox = UserMailbox::new(root, MaildirMailboxLimits::default()).unwrap();
@@ -484,7 +625,10 @@ fn quota_reports_the_operator_limits_and_status_sizes() {
     let message = format!("Subject: big\r\n\r\n{}\r\n", "x".repeat(4000));
     let appended = reply(
         &mut session,
-        &format!("p1 APPEND INBOX (\\Deleted) {{{}+}}\r\n{message}\r\n", message.len()),
+        &format!(
+            "p1 APPEND INBOX (\\Deleted) {{{}+}}\r\n{message}\r\n",
+            message.len()
+        ),
     );
     assert!(appended.contains("p1 OK"), "{appended}");
     let roots = reply(&mut session, "q1 GETQUOTAROOT INBOX\r\n");

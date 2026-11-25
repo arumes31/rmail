@@ -279,6 +279,7 @@ fn summary(uid: u32, entry: &MaildirEntry, keywords: &Keywords) -> Message {
         // files that are already CRLF.
         size: virtual_size(&entry.unique).unwrap_or(entry.bytes),
         source: Some(entry.path.clone()),
+        modseq: 0,
     }
 }
 
@@ -370,11 +371,35 @@ impl Mailbox for MaildirMailbox {
             .map(|(uid, entry)| summary(*uid, entry, &folder.keywords))
             .collect();
         messages.sort_by_key(|message| message.uid);
+        // Every listing records the flags it sees, so a change made by any
+        // writer gets a new mod-sequence here (see crate::modseq).
+        let current: Vec<(u32, &[String])> = messages
+            .iter()
+            .map(|message| (message.uid, message.flags.as_slice()))
+            .collect();
+        let modseqs = crate::modseq::sync(folder.maildir.root(), folder.validity, &current)
+            .map_err(uidlist_error)?;
+        for message in &mut messages {
+            message.modseq = modseqs
+                .modseq
+                .get(&message.uid)
+                .copied()
+                .unwrap_or(modseqs.highest);
+        }
         Ok(Some(MailboxSnapshot {
             uid_validity: folder.validity,
             uid_next: folder.next,
             messages,
+            highest_modseq: modseqs.highest,
+            last_expunge_modseq: modseqs.last_expunge,
         }))
+    }
+
+    fn extensions(&self) -> crate::imap::BackendExtensions {
+        crate::imap::BackendExtensions {
+            condstore: true,
+            ..Default::default()
+        }
     }
 
     /// Only the `dovecot-uidlist` header matters: no folder listing or stat.

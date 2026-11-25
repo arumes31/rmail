@@ -304,6 +304,15 @@ pub fn restore(
                 if bytes != entry.bytes || hash != entry.hash {
                     return Err(BackupError::HashMismatch);
                 }
+                // An old mod-sequence index would roll HIGHESTMODSEQ back
+                // under clients' feet; without it the next listing restarts
+                // from the clock, above every value handed out (crate::modseq).
+                if target
+                    .file_name()
+                    .is_some_and(|name| name == "rmail-modseq")
+                {
+                    fs::remove_file(&target).map_err(|_| BackupError::Io)?;
+                }
                 summary.files += 1;
                 summary.bytes = summary.bytes.saturating_add(bytes);
             }
