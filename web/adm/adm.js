@@ -3548,10 +3548,14 @@
           results.replaceChildren(node("div", "adm-listempty", error.message));
         }
       };
-      choice.addEventListener("change", show);
-      const actions = [{ label: "Check again", icon: "Refresh", run: show }];
       // Full admins only: the route is closed to domain admins and a viewer's POST ends its session view.
       const setupBox = node("div");
+      // Another domain drops the old test results (and stops their polling).
+      choice.addEventListener("change", () => {
+        setupBox.replaceChildren();
+        show();
+      });
+      const actions = [{ label: "Check again", icon: "Refresh", run: show }];
       if (session.role !== "viewer" && !domainSession()) actions.push({ label: "Test setup", icon: "CheckMark", run: () => setupTestDialog(choice.value, setupBox) });
       main.append(toolbar(actions), form, setupBox, results);
       show();

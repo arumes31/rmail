@@ -504,6 +504,8 @@
     "Optional: an existing mailbox of the domain. Default: its postmaster address.":
       "Optional: ein vorhandenes Postfach der Domäne. Standard: ihre Postmaster-Adresse.",
     "Run test": "Test starten",
+    "The check could not run or decide; read the finding and check again later.":
+      "Die Prüfung konnte nicht laufen oder nicht entscheiden; den Befund lesen und später erneut prüfen.",
     "Testing...": "Wird getestet...",
     "setup test": "Einrichtungstest",
     "DKIM signature": "DKIM-Signatur",

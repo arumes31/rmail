@@ -64,6 +64,8 @@ fn item(
 const DKIM_HINT: &str = "Publish the DKIM TXT record exactly as shown on the DKIM page, or activate the key whose record is published.";
 const TLS_HINT: &str = "Get or renew a certificate that covers the mail hostname (ACME, or upload on the certificates page).";
 const SEND_HINT: &str = "Check the sender mailbox, sending limits and outbound rules, then the message trace for the delivery attempt.";
+const UNKNOWN_HINT: &str =
+    "The check could not run or decide; read the finding and check again later.";
 
 /// The DNS health checks of [`crate::dns_health`]: ok/warning/error, and a
 /// check that could not run as a warning.
@@ -77,16 +79,18 @@ pub fn dns_items(health: &serde_json::Value) -> Vec<Item> {
         .iter()
         .filter_map(|check| {
             let id = IDS.into_iter().find(|id| check["name"] == *id)?;
-            let status = match check["status"].as_str() {
-                Some("ok") => "pass",
-                Some("error") => "fail",
-                _ => "warn",
+            // The admin center has the record fixes; a check that could not run needs none.
+            let (status, hint) = match check["status"].as_str() {
+                Some("ok") => ("pass", ""),
+                Some("error") => ("fail", ""),
+                Some("warning") => ("warn", ""),
+                _ => ("warn", UNKNOWN_HINT),
             };
             Some(item(
                 id,
                 status,
                 check["detail"].as_str().unwrap_or_default(),
-                "",
+                hint,
             ))
         })
         .collect()
@@ -391,18 +395,32 @@ impl SetupTestState {
         };
         let grant =
             tokio::time::timeout(SUBMIT_TIMEOUT, services.auth.grant_for_passkey(&from)).await;
-        let Ok(Ok(Some(grant))) = grant else {
-            return (
-                item(
-                    id,
-                    "fail",
-                    format!(
-                        "{from} is not an enabled mailbox; enter an existing mailbox of the domain as sender."
+        let grant = match grant {
+            Ok(Ok(Some(grant))) => grant,
+            Ok(Ok(None)) | Ok(Err(crate::smtp_auth::SmtpAuthError::InvalidInput)) => {
+                return (
+                    item(
+                        id,
+                        "fail",
+                        format!(
+                            "{from} is not an enabled mailbox (an alias cannot send); enter an existing mailbox of the domain as sender."
+                        ),
+                        SEND_HINT,
                     ),
-                    SEND_HINT,
-                ),
-                None,
-            );
+                    None,
+                );
+            }
+            _ => {
+                return (
+                    item(
+                        id,
+                        "fail",
+                        "The account service is busy or unavailable; try again later.",
+                        SEND_HINT,
+                    ),
+                    None,
+                );
+            }
         };
         let mut random = [0u8; 16];
         if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random).is_err() {
@@ -513,8 +531,9 @@ async fn run(
                 .filter(|v| !v.is_empty())
             {
                 None => format!("postmaster@{domain}"),
+                // The grant needs the stored spelling: checked lower-case, kept as typed.
                 Some(from) => match valid_recipient(from) {
-                    Some(from) if from.ends_with(&format!("@{domain}")) => from,
+                    Some(lower) if lower.ends_with(&format!("@{domain}")) => from.to_owned(),
                     _ => {
                         return error(
                             StatusCode::BAD_REQUEST,
@@ -550,15 +569,34 @@ async fn run(
     checks.extend([dkim, tls]);
     let mut message = None;
     if let Some((from, to)) = send {
-        let (sent, id) = state.send(from.clone(), to.clone()).await;
-        crate::admin_audit::record_global(
-            &headers,
-            crate::admin_audit::client_ip(client),
-            "setup_test.send",
-            &to,
-            json!({ "from": from, "queued": id.is_some(), "detail": sent.detail }),
-        )
-        .await;
+        // Own task: a client that disconnects cannot skip the audit of a sent mail.
+        let task = tokio::spawn({
+            let state = state.clone();
+            let client = crate::admin_audit::client_ip(client);
+            async move {
+                let (sent, id) = state.send(from.clone(), to.clone()).await;
+                crate::admin_audit::record_global(
+                    &headers,
+                    client,
+                    "setup_test.send",
+                    &to,
+                    json!({ "from": from, "queued": id.is_some(), "detail": sent.detail }),
+                )
+                .await;
+                (sent, id)
+            }
+        });
+        let (sent, id) = task.await.unwrap_or_else(|_| {
+            (
+                item(
+                    "Test message",
+                    "fail",
+                    "The test message task failed.",
+                    SEND_HINT,
+                ),
+                None,
+            )
+        });
         checks.push(sent);
         message = id.map(|id| json!({ "id": id }));
     }
@@ -629,6 +667,7 @@ mod tests {
             ]
         );
         assert_eq!(items[0].detail, "fine");
+        assert_eq!((items[1].hint, items[3].hint), ("", UNKNOWN_HINT));
         assert_eq!(dns_items(&json!({})), []);
     }
 
