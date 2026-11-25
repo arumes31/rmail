@@ -143,6 +143,7 @@
           }
         },
         onClose: () => resolve(false),
+        stack: true,
       });
       password.focus();
     });
@@ -5462,15 +5463,27 @@
     }
   }
 
-  function showDialog({ title, body, confirmLabel, danger, onConfirm, onClose }) {
+  // onClose hooks of open dialogs: a dialog that replaces them still settles them.
+  const dialogCloseHooks = [];
+
+  // `stack` opens on top of the current dialog (password step-up) instead of replacing it.
+  function showDialog({ title, body, confirmLabel, danger, onConfirm, onClose, stack }) {
     const host = el("adm-dialog-host");
-    host.textContent = "";
+    if (!stack) {
+      for (const hook of dialogCloseHooks.splice(0)) hook();
+      host.textContent = "";
+    }
+    if (onClose) dialogCloseHooks.push(onClose);
     // Focus goes back to the control that opened the dialog.
     const opener = document.activeElement;
     const closeDialog = () => {
       if (!host.contains(dialog)) return;
-      onClose?.();
-      host.textContent = "";
+      if (onClose) {
+        dialogCloseHooks.splice(dialogCloseHooks.indexOf(onClose), 1);
+        onClose();
+      }
+      if (stack) backdrop.remove();
+      else host.textContent = "";
       if (opener?.isConnected) opener.focus();
     };
     const backdrop = node("div", "mt-dialog-backdrop");

@@ -93,7 +93,10 @@ pub fn cms_sign_der(
         algorithm(signature_oid, signature_null),
         octets(&signature),
     ]);
-    let certificates: Vec<u8> = chain.iter().flat_map(|c| c.as_ref().to_vec()).collect();
+    // SET OF in DER order.
+    let mut sorted: Vec<&[u8]> = chain.iter().map(|c| c.as_ref()).collect();
+    sorted.sort();
+    let certificates = sorted.concat();
     let signed_data = seq(&[
         integer(&[1]),
         set(&[algorithm(digest_oid, true)]),

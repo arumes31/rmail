@@ -1103,13 +1103,23 @@ const APP_PASSWORD_WINDOW: std::time::Duration = std::time::Duration::from_secs(
 
 /// Record one creation for `address`; false when the window is full.
 /// shortcut: per process; several web instances each allow the full rate.
+static APP_PASSWORDS_RECENT: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Undo the last [`app_password_rate_ok`] of `address` (creation failed).
+fn app_password_rate_release(address: &str) {
+    if let Ok(mut recent) = APP_PASSWORDS_RECENT.lock()
+        && let Some(times) = recent.get_mut(address)
+    {
+        times.pop_back();
+    }
+}
+
 fn app_password_rate_ok(address: &str, now: std::time::Instant) -> bool {
-    static RECENT: std::sync::LazyLock<
-        std::sync::Mutex<
-            std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
-        >,
-    > = std::sync::LazyLock::new(Default::default);
-    let Ok(mut recent) = RECENT.lock() else {
+    let Ok(mut recent) = APP_PASSWORDS_RECENT.lock() else {
         return false;
     };
     recent.retain(|_, times| {
@@ -1140,12 +1150,27 @@ pub(crate) async fn app_password_add(
             "give the app password a name",
         ));
     }
-    if !app_password_rate_ok(&address.to_ascii_lowercase(), std::time::Instant::now()) {
+    let key = address.to_ascii_lowercase();
+    if !app_password_rate_ok(&key, std::time::Instant::now()) {
         return Err(reply(
             StatusCode::TOO_MANY_REQUESTS,
             "too many app passwords created for this mailbox; try again in an hour",
         ));
     }
+    let created = app_password_create(pool, address, name).await;
+    if created.is_err() {
+        // Only created passwords count against the rate.
+        app_password_rate_release(&key);
+    }
+    created
+}
+
+#[allow(clippy::result_large_err)] // the error is the finished HTTP refusal
+async fn app_password_create(
+    pool: &PgPool,
+    address: &str,
+    name: String,
+) -> Result<(i64, String, Zeroizing<String>), Response> {
     let domain = address
         .rsplit_once('@')
         .map(|(_, domain)| domain.to_owned());
@@ -2416,6 +2441,9 @@ mod tests {
             assert!(super::app_password_rate_ok(address, start));
         }
         assert!(!super::app_password_rate_ok(address, start));
+        // A failed creation gives its slot back.
+        super::app_password_rate_release(address);
+        assert!(super::app_password_rate_ok(address, start));
         // Other mailboxes are not affected, and the window frees up.
         assert!(super::app_password_rate_ok(
             "other-rate-test@example.test",
