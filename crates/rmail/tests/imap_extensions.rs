@@ -415,3 +415,27 @@ fn list_reports_children_and_rename_moves_subfolders() {
     assert!(reply_to(&mut session, "r2 RENAME Old New\r\n").contains("r2 NO"));
     assert!(path.join(".Old").is_dir() && path.join(".Old.2025").is_dir());
 }
+
+#[test]
+fn sort_and_thread_read_headers_from_the_maildir() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for message in [
+        "Message-ID: <a@x>\r\nSubject: Lunch\r\nDate: Mon, 3 Feb 2025 10:00:00 +0000\r\nFrom: zoe@x\r\n\r\nhi\r\n",
+        "Message-ID: <b@x>\r\nReferences: <a@x>\r\nSubject: Re: Lunch\r\nDate: Mon, 3 Feb 2025 11:00:00 +0000\r\nFrom: adam@x\r\n\r\nok\r\n",
+        "Message-ID: <c@x>\r\nSubject: Agenda\r\nDate: Sun, 2 Feb 2025 09:00:00 +0000\r\nFrom: mia@x\r\n\r\nlist\r\n",
+    ] {
+        maildir
+            .deliver(message.as_bytes(), MaildirLimits::default())
+            .unwrap();
+    }
+    let mut session = maildir_session(&path);
+    assert!(reply_to(&mut session, "s1 SELECT INBOX\r\n").contains("* 3 EXISTS"));
+    let sorted = reply_to(&mut session, "o1 SORT (DATE) UTF-8 ALL\r\n");
+    assert!(sorted.contains("* SORT 3 1 2\r\n"), "{sorted}");
+    let sorted = reply_to(&mut session, "o2 UID SORT (FROM) UTF-8 ALL\r\n");
+    assert!(sorted.contains("* SORT 2 3 1\r\n"), "{sorted}");
+    let threads = reply_to(&mut session, "t1 THREAD REFERENCES UTF-8 ALL\r\n");
+    assert!(threads.contains("* THREAD (3)(1 2)\r\n"), "{threads}");
+}

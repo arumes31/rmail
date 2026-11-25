@@ -12,7 +12,8 @@
 //! CREATE, DELETE, RENAME, SUBSCRIBE/UNSUBSCRIBE, STARTTLS, IDLE, NAMESPACE,
 //! ID, ENABLE, and the ENVELOPE/BODYSTRUCTURE/RFC822 fetch items with
 //! numbered body parts (`BODY[1.2.MIME]`). NOOP, CHECK and IDLE report new,
-//! removed and re-flagged messages. SORT/THREAD are answered with BAD.
+//! removed and re-flagged messages. SORT and THREAD (RFC 5256) live in
+//! [`crate::imap_sort`]; LITERAL+ literals are accepted.
 //!
 //! Resource policy is explicit in [`ImapLimits`]. Command lines, literals,
 //! sequences, fetch item lists, LIST results, messages and response bytes are
@@ -150,8 +151,8 @@ impl ImapLimits {
 const MAX_SEARCH_STRING_BYTES: usize = 1024;
 
 /// Extensions offered after sign-in.
-const AUTHENTICATED_CAPABILITIES: &str =
-    "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE CHILDREN";
+const AUTHENTICATED_CAPABILITIES: &str = "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE \
+     CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+";
 
 fn in_range(value: usize, min: usize, max: usize) -> bool {
     (min..=max).contains(&value)
@@ -1533,6 +1534,17 @@ enum Command {
         uid: bool,
         criteria: SearchKey,
     },
+    /// SORT (`true` in a key = REVERSE) or THREAD (RFC 5256).
+    Sort {
+        uid: bool,
+        keys: Vec<(crate::imap_sort::SortKey, bool)>,
+        criteria: SearchKey,
+    },
+    Thread {
+        uid: bool,
+        references: bool,
+        criteria: SearchKey,
+    },
     Copy {
         uid: bool,
         set: SequenceSet,
@@ -1764,6 +1776,8 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
                     mailbox: cursor.mailbox_name()?,
                     remove: sub == "MOVE",
                 },
+                "SORT" => cursor.sort(true)?,
+                "THREAD" => cursor.thread(true)?,
                 _ => return Err(ParseError::invalid("Unsupported UID command")),
             }
         }
@@ -1814,9 +1828,8 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
                 Command::Enable
             }
         }
-        "SORT" | "THREAD" => {
-            return Err(ParseError::invalid("Unsupported command"));
-        }
+        "SORT" => cursor.sort(false)?,
+        "THREAD" => cursor.thread(false)?,
         _ => return Err(ParseError::invalid("Unknown command")),
     };
     cursor.expect_end()?;
@@ -1989,16 +2002,78 @@ impl<'a> Cursor<'a> {
             |token| matches!(token, Token::Atom(atom) if atom.eq_ignore_ascii_case("CHARSET")),
         ) {
             self.next();
-            let value = self.astring()?;
-            let value =
-                String::from_utf8(value).map_err(|_| ParseError::invalid("Invalid charset"))?;
-            if !value.eq_ignore_ascii_case("US-ASCII") && !value.eq_ignore_ascii_case("UTF-8") {
-                return Err(ParseError {
-                    message: "Unsupported charset",
-                    bad_charset: true,
-                });
+            self.charset()?;
+        }
+        self.search_rest()
+    }
+
+    /// A search charset: US-ASCII or UTF-8, anything else `[BADCHARSET]`.
+    fn charset(&mut self) -> Result<(), ParseError> {
+        let value = self.astring()?;
+        let value = String::from_utf8(value).map_err(|_| ParseError::invalid("Invalid charset"))?;
+        if !value.eq_ignore_ascii_case("US-ASCII") && !value.eq_ignore_ascii_case("UTF-8") {
+            return Err(ParseError {
+                message: "Unsupported charset",
+                bad_charset: true,
+            });
+        }
+        Ok(())
+    }
+
+    /// `SORT (keys) charset criteria` (RFC 5256; the charset is mandatory).
+    fn sort(&mut self, uid: bool) -> Result<Command, ParseError> {
+        use crate::imap_sort::SortKey;
+        self.expect_lparen()?;
+        let mut keys = Vec::new();
+        while !self.peek_rparen() {
+            let mut word = self.atom()?.to_ascii_uppercase();
+            let reverse = word == "REVERSE";
+            if reverse {
+                word = self.atom()?.to_ascii_uppercase();
+            }
+            let key = match word.as_str() {
+                "ARRIVAL" => SortKey::Arrival,
+                "CC" => SortKey::Cc,
+                "DATE" => SortKey::Date,
+                "FROM" => SortKey::From,
+                "SIZE" => SortKey::Size,
+                "SUBJECT" => SortKey::Subject,
+                "TO" => SortKey::To,
+                _ => return Err(ParseError::invalid("Unsupported sort key")),
+            };
+            keys.push((key, reverse));
+            if keys.len() > self.limits.max_fetch_items {
+                return Err(ParseError::invalid("Too many sort keys"));
             }
         }
+        self.next();
+        if keys.is_empty() {
+            return Err(ParseError::invalid("Missing sort keys"));
+        }
+        self.charset()?;
+        Ok(Command::Sort {
+            uid,
+            keys,
+            criteria: self.search_rest()?,
+        })
+    }
+
+    /// `THREAD algorithm charset criteria`.
+    fn thread(&mut self, uid: bool) -> Result<Command, ParseError> {
+        let references = match self.atom()?.to_ascii_uppercase().as_str() {
+            "REFERENCES" => true,
+            "ORDEREDSUBJECT" => false,
+            _ => return Err(ParseError::invalid("Unsupported threading algorithm")),
+        };
+        self.charset()?;
+        Ok(Command::Thread {
+            uid,
+            references,
+            criteria: self.search_rest()?,
+        })
+    }
+
+    fn search_rest(&mut self) -> Result<SearchKey, ParseError> {
         let mut terms = 0usize;
         let key = self.search_list(0, &mut terms)?;
         if key.is_none() {
@@ -2156,7 +2231,7 @@ impl<'a> Cursor<'a> {
 /// Day number of an IMAP search date (`1-Feb-1994`), an INTERNALDATE date
 /// part (`07-Feb-2024`) or an RFC 5322 Date (`Wed, 7 Feb 2024 12:00 +0000`);
 /// time and zone are ignored, as RFC 3501 asks.
-fn search_day(value: &str) -> Option<i64> {
+pub(crate) fn search_day(value: &str) -> Option<i64> {
     const MONTHS: [&str; 12] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
@@ -2848,18 +2923,31 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     /// Initial server greeting. A listener should write this before feeding
     /// client bytes into [`Self::receive`].
     pub fn greeting(&self) -> Vec<u8> {
-        let auth = if self.cleartext_auth_refused() {
-            ""
-        } else {
-            " AUTH=PLAIN"
-        };
-        let starttls = if self.starttls_available && !self.secure {
-            " STARTTLS"
-        } else {
-            ""
-        };
-        format!("* OK [CAPABILITY IMAP4rev1{starttls}{auth}] rmail IMAP4rev1 ready\r\n")
-            .into_bytes()
+        format!(
+            "* OK [CAPABILITY {}] rmail IMAP4rev1 ready\r\n",
+            self.capabilities()
+        )
+        .into_bytes()
+    }
+
+    /// The CAPABILITY list for the current state. Storage extensions are
+    /// offered only when the backend implements them.
+    fn capabilities(&self) -> String {
+        let mut out = String::from("IMAP4rev1");
+        if self.starttls_available && !self.secure {
+            out.push_str(" STARTTLS");
+        }
+        if self.state == SessionState::NotAuthenticated {
+            if !self.cleartext_auth_refused() {
+                out.push_str(" AUTH=PLAIN");
+            }
+            // Pre-login literals stay bounded (PRE_AUTH_LITERAL_BYTES).
+            out.push_str(" LITERAL+");
+            return out;
+        }
+        out.push(' ');
+        out.push_str(AUTHENTICATED_CAPABILITIES);
+        out
     }
 
     /// Feed arbitrary chunks of client bytes and receive complete response
@@ -2999,26 +3087,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     fn execute(&mut self, request: CommandRequest) -> Vec<Vec<u8>> {
         let tag = request.tag;
         match request.command {
-            Command::Capability => {
-                let starttls = if self.starttls_available && !self.secure {
-                    " STARTTLS"
-                } else {
-                    ""
-                };
-                let capabilities = if self.state == SessionState::NotAuthenticated {
-                    if self.cleartext_auth_refused() {
-                        format!("IMAP4rev1{starttls}")
-                    } else {
-                        format!("IMAP4rev1{starttls} AUTH=PLAIN")
-                    }
-                } else {
-                    format!("IMAP4rev1{starttls} {AUTHENTICATED_CAPABILITIES}")
-                };
-                vec![
-                    untagged(&format!("CAPABILITY {capabilities}")),
-                    tagged_ok(&tag, "CAPABILITY completed"),
-                ]
-            }
+            Command::Capability => vec![
+                untagged(&format!("CAPABILITY {}", self.capabilities())),
+                tagged_ok(&tag, "CAPABILITY completed"),
+            ],
             Command::StartTls => {
                 if self.secure
                     || self.state != SessionState::NotAuthenticated
@@ -3183,6 +3255,26 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     return vec![bad_state(&tag)];
                 }
                 self.handle_search(tag, uid, &criteria)
+            }
+            Command::Sort {
+                uid,
+                keys,
+                criteria,
+            } => {
+                if self.state != SessionState::Selected {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_sort(tag, uid, &criteria, SortOrder::Keys(keys))
+            }
+            Command::Thread {
+                uid,
+                references,
+                criteria,
+            } => {
+                if self.state != SessionState::Selected {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_sort(tag, uid, &criteria, SortOrder::Thread { references })
             }
             Command::Copy {
                 uid,
@@ -4211,19 +4303,100 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     fn handle_search(&mut self, tag: String, uid: bool, criteria: &SearchKey) -> Vec<Vec<u8>> {
+        let mut numbers = Vec::new();
+        let mut out = match self.search_hits(&tag, criteria, SearchLoad::Nothing, |seq, m| {
+            numbers.push(if uid { m.uid } else { seq });
+        }) {
+            Ok(out) => out,
+            Err(out) => return out,
+        };
+        let mut line = String::from("* SEARCH");
+        for number in numbers {
+            let _ = write!(line, " {number}");
+        }
+        line.push_str("\r\n");
+        if line.len() > self.limits.max_response_bytes {
+            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+        }
+        out.push(line.into_bytes());
+        out.push(tagged_ok(&tag, "SEARCH completed"));
+        out
+    }
+
+    /// SORT and THREAD: SEARCH, then order the hits (RFC 5256).
+    fn handle_sort(
+        &mut self,
+        tag: String,
+        uid: bool,
+        criteria: &SearchKey,
+        order: SortOrder,
+    ) -> Vec<Vec<u8>> {
+        use crate::imap_sort::{SortItem, needs_header};
+        let load = match &order {
+            SortOrder::Keys(keys) if !keys.iter().any(|(key, _)| needs_header(*key)) => {
+                SearchLoad::Nothing
+            }
+            _ => SearchLoad::Header,
+        };
+        let mut items = Vec::new();
+        let mut out = match self.search_hits(&tag, criteria, load, |seq, m| {
+            let (header, _) = crate::mime::split(&m.raw);
+            let number = if uid { m.uid } else { seq };
+            items.push(SortItem::new(number, seq, header, &m.internal_date, m.size));
+        }) {
+            Ok(out) => out,
+            Err(out) => return out,
+        };
+        let (line, done) = match order {
+            SortOrder::Keys(keys) => {
+                crate::imap_sort::sort(&mut items, &keys);
+                let mut line = String::from("* SORT");
+                for item in &items {
+                    let _ = write!(line, " {}", item.number);
+                }
+                (line, "SORT completed")
+            }
+            SortOrder::Thread { references } => {
+                let threads = if references {
+                    crate::imap_sort::thread_references(&items)
+                } else {
+                    crate::imap_sort::thread_ordered_subject(&items)
+                };
+                let mut line = String::from("* THREAD");
+                if !threads.is_empty() {
+                    line.push(' ');
+                    line.push_str(&threads);
+                }
+                (line, "THREAD completed")
+            }
+        };
+        if line.len() + 2 > self.limits.max_response_bytes {
+            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+        }
+        out.push(format!("{line}\r\n").into_bytes());
+        out.push(tagged_ok(&tag, done));
+        out
+    }
+
+    /// Run `criteria` over the selected mailbox and call `hit` with each
+    /// matching message (content loaded to at least `extra`). Returns the
+    /// untagged responses (new EXISTS) to send before the result.
+    fn search_hits(
+        &mut self,
+        tag: &str,
+        criteria: &SearchKey,
+        extra: SearchLoad,
+        mut hit: impl FnMut(u32, &Message),
+    ) -> Result<Vec<Vec<u8>>, Vec<Vec<u8>>> {
         let Some(selected) = self.selected.clone() else {
-            return vec![bad_state(&tag)];
+            return Err(vec![bad_state(tag)]);
         };
-        let snapshot = match self.snapshot_for(&selected, &tag) {
-            Ok(snapshot) => snapshot,
-            Err(responses) => return responses,
-        };
+        let snapshot = self.snapshot_for(&selected, tag)?;
         let mut out = Vec::new();
         let view = self.addressable(&snapshot, &mut out);
         let count = self.star(false, &view);
         let max_uid = self.star(true, &view);
-        let mut numbers = Vec::new();
-        let load = search_load(criteria);
+        let load = search_load(criteria).max(extra);
         // Bounds the disk reads of one SEARCH (it also runs on after a disconnect).
         let mut budget = self.limits.max_search_bytes;
         for (sequence, message) in view {
@@ -4242,29 +4415,25 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     continue;
                 }
                 let Some(left) = budget.checked_sub(copy.raw.len()) else {
-                    out.push(tagged_no(&tag, "[LIMIT] Search reads too much mail"));
-                    return out;
+                    out.push(tagged_no(tag, "[LIMIT] Search reads too much mail"));
+                    return Err(out);
                 };
                 budget = left;
                 loaded = copy;
                 &loaded
             };
             if search_matches(criteria, message, sequence, count, max_uid) {
-                numbers.push(if uid { message.uid } else { sequence });
+                hit(sequence, message);
             }
         }
-        let mut line = String::from("* SEARCH");
-        for number in numbers {
-            let _ = write!(line, " {number}");
-        }
-        line.push_str("\r\n");
-        if line.len() > self.limits.max_response_bytes {
-            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
-        }
-        out.push(line.into_bytes());
-        out.push(tagged_ok(&tag, "SEARCH completed"));
-        out
+        Ok(out)
     }
+}
+
+/// What a SORT or THREAD command orders by.
+enum SortOrder {
+    Keys(Vec<(crate::imap_sort::SortKey, bool)>),
+    Thread { references: bool },
 }
 
 /// How much of each message a SEARCH must read.

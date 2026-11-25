@@ -52,6 +52,7 @@ pub mod ical_tz;
 pub mod imap;
 pub mod imap_migration;
 pub mod imap_mime;
+pub mod imap_sort;
 pub mod itip;
 pub mod last_seen;
 pub mod lmtp;

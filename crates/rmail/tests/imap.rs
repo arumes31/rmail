@@ -127,13 +127,13 @@ fn normal_flow_capability_login_list_status_select_logout() {
     let mut session = session();
     let greeting = String::from_utf8(session.greeting()).expect("greeting is ASCII");
     assert!(
-        greeting.starts_with("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN]"),
+        greeting.starts_with("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN LITERAL+]"),
         "{greeting}"
     );
     assert_eq!(session.state(), SessionState::NotAuthenticated);
 
     let response = reply(&mut session, "a1 CAPABILITY\r\n");
-    assert!(response.contains("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n"));
+    assert!(response.contains("* CAPABILITY IMAP4rev1 AUTH=PLAIN LITERAL+\r\n"));
     assert!(response.contains("a1 OK CAPABILITY completed\r\n"));
     assert_eq!(session.state(), SessionState::NotAuthenticated);
 
@@ -1447,4 +1447,53 @@ fn overlapping_reversed_and_star_ranges_still_match_exactly() {
             "{set}: {response}"
         );
     }
+}
+
+#[test]
+fn sort_and_thread_follow_rfc_5256() {
+    let mut session = session();
+    login(&mut session);
+    select_inbox(&mut session);
+    // Subjects: 1 "Welcome to rmail", 2 "Quarterly report", 3 "Welcome
+    // again", 4 "Archived note"; every message has the same date.
+    let response = reply(&mut session, "o1 SORT (SUBJECT) UTF-8 ALL\r\n");
+    assert!(response.contains("* SORT 4 2 3 1\r\n"), "{response}");
+    let response = reply(&mut session, "o2 SORT (REVERSE SUBJECT) US-ASCII ALL\r\n");
+    assert!(response.contains("* SORT 1 3 2 4\r\n"), "{response}");
+    let response = reply(&mut session, "o3 UID SORT (DATE ARRIVAL) UTF-8 SEEN\r\n");
+    assert!(response.contains("* SORT 1 3 4\r\n"), "{response}");
+    assert!(response.contains("o3 OK SORT completed"), "{response}");
+    let response = reply(&mut session, "o4 SORT (SUBJECT) UTF-8 SUBJECT nothing\r\n");
+    assert!(response.contains("* SORT\r\n"), "{response}");
+    let response = reply(&mut session, "o5 SORT (SUBJECT) KOI8-R ALL\r\n");
+    assert!(response.contains("o5 NO [BADCHARSET"), "{response}");
+    for bad in [
+        "o6 SORT SUBJECT UTF-8 ALL\r\n",
+        "o7 SORT () UTF-8 ALL\r\n",
+        "o8 SORT (REVERSE) UTF-8 ALL\r\n",
+        "o10 SORT (NAME) UTF-8 ALL\r\n",
+        "o11 THREAD FANCY UTF-8 ALL\r\n",
+    ] {
+        let response = reply(&mut session, bad);
+        assert!(response.contains(" BAD "), "{bad}: {response}");
+    }
+    // All share one Message-ID: duplicates thread on their own.
+    let response = reply(&mut session, "t1 THREAD REFERENCES UTF-8 ALL\r\n");
+    assert!(response.contains("* THREAD (1)(2)(3)(4)\r\n"), "{response}");
+    let response = reply(&mut session, "t2 UID THREAD ORDEREDSUBJECT UTF-8 ALL\r\n");
+    assert!(response.contains("* THREAD (1)(2)(3)(4)\r\n"), "{response}");
+    assert!(response.contains("t2 OK THREAD completed"), "{response}");
+    let response = reply(&mut session, "t3 THREAD REFERENCES UTF-8 SUBJECT nothing\r\n");
+    assert!(response.contains("* THREAD\r\n"), "{response}");
+}
+
+#[test]
+fn literal_plus_is_advertised_and_non_sync_append_needs_no_continuation() {
+    let mut session = session();
+    let response = reply(&mut session, "l1 LOGIN {5+}\r\nalice {6+}\r\nsecret\r\n");
+    assert!(!response.contains("+ Ready"), "{response}");
+    assert!(response.contains("l1 OK LOGIN completed"), "{response}");
+    let caps = reply(&mut session, "c1 CAPABILITY\r\n");
+    assert!(caps.contains(" LITERAL+"), "{caps}");
+    assert!(!caps.contains("LITERAL-"), "{caps}");
 }
