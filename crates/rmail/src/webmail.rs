@@ -3828,16 +3828,23 @@ fn prefs_key(address: &str) -> String {
 }
 
 async fn load_prefs(pool: &sqlx::PgPool, address: &str) -> Prefs {
-    sqlx::query_scalar::<_, serde_json::Value>(
+    try_load_prefs(pool, address).await.unwrap_or_default()
+}
+
+/// The stored preferences (defaults when there are none), or `Err` when they
+/// cannot be read: an editor must not start from defaults then.
+async fn try_load_prefs(pool: &sqlx::PgPool, address: &str) -> Result<Prefs, ()> {
+    let stored = sqlx::query_scalar::<_, serde_json::Value>(
         "SELECT value FROM rmail.server_settings WHERE key = $1",
     )
     .bind(prefs_key(address))
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten()
-    .and_then(|v| serde_json::from_value(v).ok())
-    .unwrap_or_default()
+    .map_err(|_| ())?;
+    match stored {
+        Some(value) => serde_json::from_value(value).map_err(|_| ()),
+        None => Ok(Prefs::default()),
+    }
 }
 
 async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -> Response {
@@ -3847,7 +3854,10 @@ async fn get_prefs(State(state): State<Arc<WebmailState>>, headers: HeaderMap) -
     let Some(pool) = &state.pool else {
         return Json(Prefs::default()).into_response();
     };
-    let mut value = serde_json::to_value(load_prefs(pool, &address).await).unwrap_or_default();
+    let Ok(prefs) = try_load_prefs(pool, &address).await else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    let mut value = serde_json::to_value(prefs).unwrap_or_default();
     // The top bar shows who is signed in: the display name, else the
     // mailbox name an admin set (imported from the old server), else the
     // address. A restored session knows only its token, so send both.
@@ -4008,6 +4018,8 @@ async fn set_folder_policy(
         return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
     };
     let PolicyRequest { name, mut policy } = request;
+    // INBOX matches in any case; the job looks it up as `INBOX`.
+    let name = crate::folder_policy::canonical(&name);
     // Binds the policy to this folder: a later folder of the same name
     // (recreated, or renamed over IMAP) gets a new UIDVALIDITY and no policy.
     policy.uid_validity = validity;
@@ -4040,6 +4052,14 @@ async fn update_policies(
     change: impl FnOnce(&mut BTreeMap<String, crate::folder_policy::FolderPolicy>) -> bool,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // A row to lock even on the first write, so two first writes serialize.
+    sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, '{}'::jsonb)
+         ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(prefs_key(address))
+    .execute(&mut *tx)
+    .await?;
     let stored: Option<Value> =
         sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1 FOR UPDATE")
             .bind(prefs_key(address))

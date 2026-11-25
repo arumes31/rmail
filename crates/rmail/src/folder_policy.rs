@@ -14,8 +14,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::imap::{AuthenticatedUser, FlagUpdate, Mailbox, MailboxError, StoreMode};
-use crate::maildir_mailbox::MaildirMailboxLimits;
-use crate::user_mailbox::UserMailbox;
+use crate::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
 
 /// Longest custom period: 100 years.
 pub const MAX_DAYS: u32 = 36_500;
@@ -90,15 +89,24 @@ fn effective(
     }
 }
 
+/// The folder name with INBOX (which matches in any case) spelled `INBOX`.
+pub fn canonical(name: &str) -> String {
+    match name.split_once('.') {
+        _ if name.eq_ignore_ascii_case("INBOX") => "INBOX".to_owned(),
+        Some((top, rest)) if top.eq_ignore_ascii_case("INBOX") => format!("INBOX.{rest}"),
+        _ => name.to_owned(),
+    }
+}
+
 /// `name` is `folder` or one of its subfolders (INBOX matches in any case).
 pub fn within(name: &str, folder: &str) -> bool {
-    let norm = |n: &str| match n.split_once('.') {
-        _ if n.eq_ignore_ascii_case("INBOX") => "INBOX".to_owned(),
-        Some((top, rest)) if top.eq_ignore_ascii_case("INBOX") => format!("INBOX.{rest}"),
-        _ => n.to_owned(),
-    };
-    let (name, folder) = (norm(name), norm(folder));
+    let (name, folder) = (canonical(name), canonical(folder));
     name == folder || name.starts_with(&format!("{folder}."))
+}
+
+/// Trash or Junk itself: the only folders mail is deleted from for good.
+fn last_stop(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Trash") || name.eq_ignore_ascii_case("Junk")
 }
 
 fn top_is(name: &str, wanted: &str) -> bool {
@@ -112,6 +120,8 @@ pub struct Summary {
     pub archived: usize,
     pub trashed: usize,
     pub expunged: usize,
+    /// Folders skipped after an error (the others still ran).
+    pub failed: usize,
 }
 
 /// When the message file last changed place: a Maildir move is a rename,
@@ -136,7 +146,7 @@ fn entered(message: &crate::imap::Message) -> Option<SystemTime> {
 /// entered the folder, if later: deleted old mail keeps its grace period.
 /// A date that cannot be read never counts as old.
 fn older_than(
-    mailbox: &UserMailbox,
+    mailbox: &impl Mailbox,
     folder: &str,
     days: u32,
     since_entry: bool,
@@ -167,11 +177,13 @@ fn older_than(
 }
 
 /// Apply `policies` to every folder of `mailbox`: retention first (expired
-/// mail must not escape into Archive), then archive.
+/// mail must not escape into Archive), then archive. A folder that fails is
+/// counted and skipped; `stopping` ends the run between folders.
 pub fn apply(
-    mailbox: &mut UserMailbox,
+    mailbox: &mut impl Mailbox,
     policies: &BTreeMap<String, FolderPolicy>,
     now: SystemTime,
+    stopping: &dyn Fn() -> bool,
 ) -> Result<Summary, MailboxError> {
     let mut summary = Summary::default();
     let mut budget = MAX_ACTIONS;
@@ -181,77 +193,131 @@ pub fn apply(
             validity.insert(name.clone(), v);
         }
     }
-    let last_stop = |f: &str| top_is(f, "Trash") || top_is(f, "Junk");
     let mut folders: Vec<String> = mailbox.entries()?.into_iter().map(|e| e.name).collect();
     // Trash and Junk first: nothing this run moves into Trash is expunged by it.
     folders.sort_by_key(|f| !last_stop(f));
     for folder in folders {
-        if let Some(days) = effective(policies, &validity, &folder, Kind::Retention) {
-            let uids = older_than(mailbox, &folder, days, last_stop(&folder), now, budget)?;
-            if !uids.is_empty() {
-                budget -= uids.len();
-                if last_stop(&folder) {
-                    for uid in &uids {
-                        mailbox.store_flags(
-                            &folder,
-                            *uid,
-                            &FlagUpdate {
-                                mode: StoreMode::Add,
-                                flags: vec!["\\Deleted".into()],
-                            },
-                        )?;
-                    }
-                    summary.expunged += mailbox.expunge(&folder, &uids)?.len();
-                } else {
-                    // Elsewhere mail only ever moves to Trash, created when missing.
-                    if mailbox.uid_validity("Trash")?.is_none() {
-                        mailbox.create_mailbox("Trash")?;
-                    }
-                    summary.trashed += mailbox.copy(&folder, &uids, "Trash", true)?.len();
-                }
-            }
-        }
-        // Archiving deleted or junk mail makes no sense; Archive is the target.
-        if ["Archive", "Trash", "Junk"]
-            .iter()
-            .any(|skip| top_is(&folder, skip))
-        {
-            continue;
-        }
-        if let Some(days) = effective(policies, &validity, &folder, Kind::Archive) {
-            let uids = older_than(mailbox, &folder, days, false, now, budget)?;
-            if !uids.is_empty() {
-                budget -= uids.len();
-                if mailbox.uid_validity("Archive")?.is_none() {
-                    mailbox.create_mailbox("Archive")?;
-                }
-                summary.archived += mailbox.copy(&folder, &uids, "Archive", true)?.len();
-            }
-        }
-        if budget == 0 {
+        if budget == 0 || stopping() {
             break;
+        }
+        let done = apply_folder(
+            mailbox,
+            policies,
+            &validity,
+            &folder,
+            now,
+            &mut budget,
+            &mut summary,
+        );
+        if done.is_err() {
+            summary.failed += 1;
         }
     }
     Ok(summary)
+}
+
+fn apply_folder(
+    mailbox: &mut impl Mailbox,
+    policies: &BTreeMap<String, FolderPolicy>,
+    validity: &BTreeMap<String, u32>,
+    folder: &str,
+    now: SystemTime,
+    budget: &mut usize,
+    summary: &mut Summary,
+) -> Result<(), MailboxError> {
+    if let Some(days) = effective(policies, validity, folder, Kind::Retention) {
+        let uids = older_than(mailbox, folder, days, last_stop(folder), now, *budget)?;
+        if !uids.is_empty() {
+            *budget -= uids.len();
+            if last_stop(folder) {
+                // Expunge whatever got marked, also when a later mark fails.
+                let mut marked = Vec::with_capacity(uids.len());
+                let mut failure = None;
+                for uid in &uids {
+                    let flagged = mailbox.store_flags(
+                        folder,
+                        *uid,
+                        &FlagUpdate {
+                            mode: StoreMode::Add,
+                            flags: vec!["\\Deleted".into()],
+                        },
+                    );
+                    match flagged {
+                        Ok(_) => marked.push(*uid),
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                summary.expunged += mailbox.expunge(folder, &marked)?.len();
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+            } else {
+                // Elsewhere (Trash and Junk subfolders too) mail only moves
+                // to Trash, created when missing.
+                if mailbox.uid_validity("Trash")?.is_none() {
+                    mailbox.create_mailbox("Trash")?;
+                }
+                summary.trashed += mailbox.copy(folder, &uids, "Trash", true)?.len();
+            }
+        }
+    }
+    // Archiving deleted or junk mail makes no sense; Archive is the target.
+    if ["Archive", "Trash", "Junk"]
+        .iter()
+        .any(|skip| top_is(folder, skip))
+    {
+        return Ok(());
+    }
+    if let Some(days) = effective(policies, validity, folder, Kind::Archive) {
+        let uids = older_than(mailbox, folder, days, false, now, *budget)?;
+        if !uids.is_empty() {
+            *budget -= uids.len();
+            if mailbox.uid_validity("Archive")?.is_none() {
+                mailbox.create_mailbox("Archive")?;
+            }
+            summary.archived += mailbox.copy(folder, &uids, "Archive", true)?.len();
+        }
+    }
+    Ok(())
 }
 
 fn apply_for(
     mail_root: &std::path::Path,
     address: &str,
     policies: &BTreeMap<String, FolderPolicy>,
+    stopping: &dyn Fn() -> bool,
 ) -> Result<Summary, MailboxError> {
     let (username, domain) = address.split_once('@').ok_or(MailboxError::NotFound)?;
     let user = AuthenticatedUser {
         username: username.to_owned(),
         domain: Some(domain.to_owned()),
     };
-    // activate() creates a missing Maildir: never bring back a removed mailbox.
-    if !crate::user_mailbox::user_maildir_path(mail_root, &user)?.is_dir() {
+    // Opens an existing Maildir only: a removed mailbox is never brought back.
+    let path = crate::user_mailbox::user_maildir_path(mail_root, &user)?;
+    if !path.is_dir() {
         return Err(MailboxError::NotFound);
     }
-    let mut mailbox = UserMailbox::new(mail_root, MaildirMailboxLimits::default())?;
-    mailbox.activate(&user)?;
-    apply(&mut mailbox, policies, SystemTime::now())
+    let mut mailbox = MaildirMailbox::open(path, MaildirMailboxLimits::default())?;
+    apply(&mut mailbox, policies, SystemTime::now(), stopping)
+}
+
+/// The account's policies as stored now (`None`: none, or unreadable).
+async fn current_policies(
+    pool: &sqlx::PgPool,
+    key: &str,
+) -> Option<BTreeMap<String, FolderPolicy>> {
+    let value: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT value->'folder_policies' FROM rmail.server_settings WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    serde_json::from_value(value?).ok()
 }
 
 /// Apply every user's folder policies once an hour until `stop` fires.
@@ -261,34 +327,38 @@ pub async fn run(
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     loop {
-        let rows: Result<Vec<(String, serde_json::Value)>, _> = sqlx::query_as(
-            "SELECT key, value->'folder_policies' FROM rmail.server_settings \
+        let keys: Result<Vec<String>, _> = sqlx::query_scalar(
+            "SELECT key FROM rmail.server_settings \
              WHERE key LIKE 'user-prefs:%' \
                AND jsonb_typeof(value->'folder_policies') = 'object' \
                AND value->'folder_policies' <> '{}'::jsonb",
         )
         .fetch_all(&pool)
         .await;
-        match rows {
-            Ok(rows) => {
-                for (key, value) in rows {
+        match keys {
+            Ok(keys) => {
+                for key in keys {
+                    if *stop.borrow() {
+                        return Ok(());
+                    }
                     let Some(address) = key.strip_prefix("user-prefs:").map(str::to_owned) else {
                         continue;
                     };
-                    let Ok(policies) =
-                        serde_json::from_value::<BTreeMap<String, FolderPolicy>>(value)
-                    else {
+                    // Read when its turn comes: a policy changed meanwhile wins.
+                    let Some(policies) = current_policies(&pool, &key).await else {
                         continue;
                     };
                     let root = mail_root.clone();
                     let who = address.clone();
-                    let done =
-                        tokio::task::spawn_blocking(move || apply_for(&root, &who, &policies))
-                            .await;
+                    let watch = stop.clone();
+                    let done = tokio::task::spawn_blocking(move || {
+                        apply_for(&root, &who, &policies, &|| *watch.borrow())
+                    })
+                    .await;
                     match done {
                         Ok(Ok(s)) if s != Summary::default() => eprintln!(
-                            "rmail: folder policies for {address}: archived={} trashed={} deleted={}",
-                            s.archived, s.trashed, s.expunged
+                            "rmail: folder policies for {address}: archived={} trashed={} deleted={} failed folders={}",
+                            s.archived, s.trashed, s.expunged, s.failed
                         ),
                         Ok(Ok(_)) | Ok(Err(MailboxError::NotFound)) => {}
                         _ => eprintln!("rmail: folder policies for {address} failed"),
@@ -311,6 +381,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::user_mailbox::UserMailbox;
 
     fn policy(
         archive: &str,
@@ -389,7 +460,13 @@ mod tests {
         let inbox = Maildir::create(&root).unwrap();
         let message = b"Subject: m\r\n\r\nm\r\n";
         inbox.deliver(message, MaildirLimits::default()).unwrap();
-        for (name, count) in [(".Work", 2), (".Old", 1), (".Junk", 1), (".Trash", 1)] {
+        for (name, count) in [
+            (".Work", 2),
+            (".Old", 1),
+            (".Junk", 1),
+            (".Trash", 1),
+            (".Trash.Sub", 1),
+        ] {
             let maildir = Maildir::create(root.join(name)).unwrap();
             for _ in 0..count {
                 maildir.deliver(message, MaildirLimits::default()).unwrap();
@@ -413,6 +490,7 @@ mod tests {
             ("Old".to_owned(), policy("", 0, "days", 30)),
             ("Junk".to_owned(), policy("", 0, "days", 30)),
             ("Trash".to_owned(), policy("", 0, "days", 30)),
+            ("Trash.Sub".to_owned(), policy("", 0, "days", 30)),
         ]);
         let policies: BTreeMap<String, FolderPolicy> = policies
             .into_iter()
@@ -421,13 +499,14 @@ mod tests {
                 (name, policy)
             })
             .collect();
-        let summary = apply(&mut mailbox, &policies, later).unwrap();
+        let summary = apply(&mut mailbox, &policies, later, &|| false).unwrap();
         assert_eq!(
             summary,
             Summary {
                 archived: 1,
-                trashed: 1,
-                expunged: 2
+                trashed: 2,
+                expunged: 2,
+                failed: 0
             }
         );
         let count = |mailbox: &UserMailbox, folder: &str| {
@@ -438,8 +517,10 @@ mod tests {
         assert_eq!(count(&mailbox, "Archive"), Some(1));
         assert_eq!(count(&mailbox, "Old"), Some(0));
         assert_eq!(count(&mailbox, "Junk"), Some(0));
-        // Trash lost its own old message; the one moved in by this run stays.
-        assert_eq!(count(&mailbox, "Trash"), Some(1));
+        // Trash lost its own old message; the ones moved in by this run stay.
+        // A Trash subfolder is not Trash: its mail moved there, not expunged.
+        assert_eq!(count(&mailbox, "Trash.Sub"), Some(0));
+        assert_eq!(count(&mailbox, "Trash"), Some(2));
         // No policy: untouched.
         assert_eq!(count(&mailbox, "INBOX"), Some(1));
 
@@ -450,8 +531,8 @@ mod tests {
         mailbox
             .set_internal_date("Trash", moved, two_years_ago)
             .unwrap();
-        let summary = apply(&mut mailbox, &policies, real_now).unwrap();
+        let summary = apply(&mut mailbox, &policies, real_now, &|| false).unwrap();
         assert_eq!(summary, Summary::default());
-        assert_eq!(count(&mailbox, "Trash"), Some(1));
+        assert_eq!(count(&mailbox, "Trash"), Some(2));
     }
 }

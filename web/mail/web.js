@@ -4552,14 +4552,20 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // Merge `patches` (folder -> fields) into the folder styles and save them;
   // empty fields are dropped, and a folder with none left loses its entry.
   // One save at a time: each builds on the one before, so two quick changes both stay.
-  let styleSaves = Promise.resolve();
+  // The queue belongs to one session and mailbox: after a sign-out or switch a
+  // new one starts (an answer for the old one may never come), and old jobs drop.
+  let styleSaves = { session: null, last: Promise.resolve() };
   function setFolderStyles(patches) {
-    const run = styleSaves.then(() => saveFolderStyles(patches));
-    styleSaves = run.catch(() => {});
+    const session = `${state.token}|${state.mailboxGen}`;
+    if (styleSaves.session !== session) styleSaves = { session, last: Promise.resolve() };
+    const queue = styleSaves;
+    const current = () => `${state.token}|${state.mailboxGen}` === session;
+    const run = queue.last.then(() => (current() ? saveFolderStyles(patches, current) : false));
+    queue.last = run.catch(() => {});
     return run;
   }
 
-  async function saveFolderStyles(patches) {
+  async function saveFolderStyles(patches, current) {
     const styles = { ...state.folderStyles };
     for (const [name, patch] of Object.entries(patches)) {
       const next = { ...styles[name], ...patch };
@@ -4567,7 +4573,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       if (Object.keys(next).length) styles[name] = next;
       else delete styles[name];
     }
-    if (!(await saveStyles({ folder_styles: styles }))) return false;
+    if (!(await saveStyles({ folder_styles: styles })) || !current()) return false;
     state.folderStyles = styles;
     renderFolders();
     return true;
@@ -4740,7 +4746,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     closeMenus();
     const menu = node("div", "mt-flyout mt-flyout--context");
     menu.id = "web-more-menu";
-    const folder = findFolder(name) || { name, subscribed: true };
+    // Folder names are case-sensitive; only INBOX matches in any case.
+    const folder = state.folders.find((f) => f.name === name || (f.name.toUpperCase() === "INBOX" && name.toUpperCase() === "INBOX")) || { name, subscribed: true };
     const entries = [[t("New subfolder"), () => newFolder(folder.name)], [t("Colour and icon…"), () => folderStyle(folder.name)]];
     // From the list's options button: the open folder's list.
     if (anchor && !state.search) entries.unshift([t("Jump to date…"), jumpToDate]);
