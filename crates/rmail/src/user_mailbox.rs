@@ -30,6 +30,10 @@ pub struct UserMailbox {
     owner: Option<(String, PathBuf)>,
     overrides: HomeOverrides,
     allowed_home_roots: Vec<PathBuf>,
+    /// Addresses an admin shared with this user (`rmail.mailbox_shares`),
+    /// opened read-only at activation under [`SHARED_PREFIX`].
+    shared_addresses: Vec<String>,
+    shared: Vec<(String, MaildirMailbox)>,
 }
 
 impl UserMailbox {
@@ -50,6 +54,8 @@ impl UserMailbox {
             owner: None,
             overrides: HomeOverrides::new(),
             allowed_home_roots: vec![mail_root],
+            shared_addresses: Vec::new(),
+            shared: Vec::new(),
         })
     }
 
@@ -62,6 +68,8 @@ impl UserMailbox {
             owner: None,
             overrides: HomeOverrides::new(),
             allowed_home_roots: Vec::new(),
+            shared_addresses: Vec::new(),
+            shared: Vec::new(),
         }
     }
 
@@ -112,12 +120,76 @@ impl UserMailbox {
         }
     }
 
+    /// The shared mailbox and its folder for `Shared.<label>.<folder>`.
+    /// `<label>` is the address with `.` as `_` (`.` is the delimiter).
+    fn shared_target(&self, name: &str) -> Option<(&MaildirMailbox, String)> {
+        let rest = name.strip_prefix(SHARED_PREFIX)?.strip_prefix('.')?;
+        self.shared.iter().find_map(|(label, maildir)| {
+            let folder = rest.strip_prefix(label.as_str())?.strip_prefix('.')?;
+            Some((maildir, folder.to_owned()))
+        })
+    }
+
+    /// Whether `name` is inside the shared namespace (never writable).
+    fn is_shared(&self, name: &str) -> bool {
+        !self.shared.is_empty()
+            && (name == SHARED_PREFIX || name.starts_with(&format!("{SHARED_PREFIX}.")))
+    }
+
+    /// The Maildir and folder name that serve reads of `name`.
+    fn reader(&self, name: &str) -> Option<(&MaildirMailbox, String)> {
+        if self.is_shared(name) {
+            return self.shared_target(name);
+        }
+        Some((self.active.as_ref()?, name.to_owned()))
+    }
+
+    /// The user's own Maildir for a write to `name`; shared ones are read-only.
+    fn writer(&mut self, name: &str) -> Result<&mut MaildirMailbox, MailboxError> {
+        if self.is_shared(name) {
+            return Err(MailboxError::ReadOnly);
+        }
+        self.active.as_mut().ok_or(MailboxError::NotFound)
+    }
+
+    /// COPY out of a shared mailbox: read each message there, append it here.
+    fn copy_from_shared(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+    ) -> Result<Vec<u32>, MailboxError> {
+        let (source, folder) = self.shared_target(from).ok_or(MailboxError::NotFound)?;
+        let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
+        let mut messages: Vec<Message> = source
+            .snapshot(&folder)?
+            .ok_or(MailboxError::NotFound)?
+            .messages
+            .into_iter()
+            .filter(|message| wanted.contains(&message.uid))
+            .collect();
+        for message in &mut messages {
+            source.load_body(&folder, message)?;
+        }
+        let mut copied = Vec::with_capacity(messages.len());
+        for message in messages {
+            self.append(to, &message.raw, &message.flags)?;
+            copied.push(message.uid);
+        }
+        Ok(copied)
+    }
+
     fn charge_quota(&self, bytes: u64) {
         if let (Some(root), Some((address, maildir))) = (&self.mail_root, &self.owner) {
             crate::maildir_sink::charge_store_quota(root, address, maildir, bytes);
         }
     }
 }
+
+/// IMAP namespace of mailboxes shared with the user (RFC 2342 "other users").
+pub const SHARED_PREFIX: &str = "Shared";
+/// Shared mailboxes opened per session.
+const MAX_SHARED: usize = 64;
 
 /// Validate a verified identity and return the legacy Maildir path below `root`.
 pub(crate) fn user_maildir_path(
@@ -146,6 +218,28 @@ impl Mailbox for UserMailbox {
         crate::maildir::Maildir::create(&path).map_err(|_| MailboxError::Unavailable)?;
         let maildir = MaildirMailbox::open(&path, self.limits)?;
         self.active = Some(maildir);
+        // Shared mailboxes are opened, never created; one that cannot be
+        // opened (no mail yet, bad address) is left out.
+        self.shared.clear();
+        if let Some(root) = &self.mail_root {
+            for address in self.shared_addresses.iter().take(MAX_SHARED) {
+                let Some((username, domain)) = address.rsplit_once('@') else {
+                    continue;
+                };
+                let other = AuthenticatedUser {
+                    username: username.to_owned(),
+                    domain: Some(domain.to_owned()),
+                };
+                let label = address.to_ascii_lowercase().replace('.', "_");
+                if let Ok(other_path) = user_maildir_path(root, &other)
+                    && other_path != path
+                    && !self.shared.iter().any(|(known, _)| *known == label)
+                    && let Ok(shared) = MaildirMailbox::open(&other_path, self.limits)
+                {
+                    self.shared.push((label, shared));
+                }
+            }
+        }
         self.owner = user
             .domain
             .as_deref()
@@ -178,16 +272,36 @@ impl Mailbox for UserMailbox {
             quota: self.mail_root.is_some() && self.owner.is_some(),
             condstore: self.active.is_some(),
             metadata: self.active.is_some(),
+            acl: self.active.is_some(),
         }
+    }
+
+    fn set_shared(&mut self, addresses: Vec<String>) {
+        self.shared_addresses = addresses;
+    }
+
+    fn read_only(&self, mailbox: &str) -> bool {
+        self.is_shared(mailbox)
+    }
+
+    fn shared_namespace(&self) -> Option<&str> {
+        (!self.shared.is_empty()).then_some(SHARED_PREFIX)
     }
 
     fn metadata(
         &self,
         mailbox: Option<&str>,
     ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, MailboxError> {
-        match &self.active {
-            Some(maildir) => maildir.metadata(mailbox),
-            None => Err(MailboxError::NotFound),
+        match mailbox {
+            Some(name) => {
+                let (maildir, folder) = self.reader(name).ok_or(MailboxError::NotFound)?;
+                maildir.metadata(Some(&folder))
+            }
+            None => self
+                .active
+                .as_ref()
+                .ok_or(MailboxError::NotFound)?
+                .metadata(None),
         }
     }
 
@@ -196,10 +310,8 @@ impl Mailbox for UserMailbox {
         mailbox: Option<&str>,
         changes: &[(String, Option<Vec<u8>>)],
     ) -> Result<(), MailboxError> {
-        match &mut self.active {
-            Some(maildir) => maildir.set_metadata(mailbox, changes),
-            None => Err(MailboxError::NotFound),
-        }
+        self.writer(mailbox.unwrap_or(""))?
+            .set_metadata(mailbox, changes)
     }
 
     fn quota_roots(&self) -> Result<Vec<QuotaRoot>, MailboxError> {
@@ -219,10 +331,28 @@ impl Mailbox for UserMailbox {
     }
 
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError> {
-        match &self.active {
-            Some(maildir) => maildir.entries(),
-            None => Ok(Vec::new()),
+        let mut entries = match &self.active {
+            Some(maildir) => maildir.entries()?,
+            None => return Ok(Vec::new()),
+        };
+        let container = |name: String| MailboxEntry {
+            name,
+            attributes: vec!["\\Noselect".to_owned()],
+        };
+        if !self.shared.is_empty() {
+            entries.push(container(SHARED_PREFIX.to_owned()));
         }
+        for (label, maildir) in &self.shared {
+            entries.push(container(format!("{SHARED_PREFIX}.{label}")));
+            // An unreadable shared mailbox is left out, not an error.
+            for entry in maildir.entries().unwrap_or_default() {
+                entries.push(MailboxEntry {
+                    name: format!("{SHARED_PREFIX}.{label}.{}", entry.name),
+                    attributes: entry.attributes,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     fn subscriptions(&self) -> Result<Vec<String>, MailboxError> {
@@ -233,36 +363,36 @@ impl Mailbox for UserMailbox {
     }
 
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError> {
-        match &self.active {
-            Some(maildir) => maildir.snapshot(mailbox),
+        match self.reader(mailbox) {
+            Some((maildir, folder)) => maildir.snapshot(&folder),
             None => Ok(None),
         }
     }
 
     fn uid_validity(&self, mailbox: &str) -> Result<Option<u32>, MailboxError> {
-        match &self.active {
-            Some(maildir) => maildir.uid_validity(mailbox),
+        match self.reader(mailbox) {
+            Some((maildir, folder)) => maildir.uid_validity(&folder),
             None => Ok(None),
         }
     }
 
     fn counts(&self, mailbox: &str) -> Result<Option<(usize, usize)>, MailboxError> {
-        match &self.active {
-            Some(maildir) => maildir.counts(mailbox),
+        match self.reader(mailbox) {
+            Some((maildir, folder)) => maildir.counts(&folder),
             None => Ok(None),
         }
     }
 
     fn load_body(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
-        match &self.active {
-            Some(maildir) => maildir.load_body(mailbox, message),
+        match self.reader(mailbox) {
+            Some((maildir, folder)) => maildir.load_body(&folder, message),
             None => Err(MailboxError::Unavailable),
         }
     }
 
     fn load_header(&self, mailbox: &str, message: &mut Message) -> Result<(), MailboxError> {
-        match &self.active {
-            Some(maildir) => maildir.load_header(mailbox, message),
+        match self.reader(mailbox) {
+            Some((maildir, folder)) => maildir.load_header(&folder, message),
             None => Err(MailboxError::Unavailable),
         }
     }
@@ -273,10 +403,10 @@ impl Mailbox for UserMailbox {
         uid: u32,
         update: &FlagUpdate,
     ) -> Result<Option<Vec<String>>, MailboxError> {
-        match &mut self.active {
-            Some(maildir) => maildir.store_flags(mailbox, uid, update),
-            None => Ok(None),
+        if self.active.is_none() {
+            return Ok(None);
         }
+        self.writer(mailbox)?.store_flags(mailbox, uid, update)
     }
 
     fn store_flags_at(
@@ -285,49 +415,40 @@ impl Mailbox for UserMailbox {
         message: &Message,
         update: &FlagUpdate,
     ) -> Result<Option<Vec<String>>, MailboxError> {
-        match &mut self.active {
-            Some(maildir) => maildir.store_flags_at(mailbox, message, update),
-            None => Ok(None),
-        }
+        self.writer(mailbox)?
+            .store_flags_at(mailbox, message, update)
     }
 
     fn change_token(&self, mailbox: &str) -> Option<Vec<std::time::SystemTime>> {
-        self.active.as_ref()?.change_token(mailbox)
+        let (maildir, folder) = self.reader(mailbox)?;
+        maildir.change_token(&folder)
     }
 
     fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
-        match &self.active {
-            Some(maildir) => maildir.message_by_uid(mailbox, uid),
+        match self.reader(mailbox) {
+            Some((maildir, folder)) => maildir.message_by_uid(&folder, uid),
             None => Ok(None),
         }
     }
 
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
-        match &mut self.active {
-            Some(maildir) => maildir.expunge(mailbox, uids),
-            None => Ok(Vec::new()),
+        if self.active.is_none() {
+            return Ok(Vec::new());
         }
+        self.writer(mailbox)?.expunge(mailbox, uids)
     }
 
     fn create_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
-        self.active
-            .as_mut()
-            .ok_or(MailboxError::Unavailable)?
-            .create_mailbox(name)
+        self.writer(name)?.create_mailbox(name)
     }
 
     fn delete_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
-        self.active
-            .as_mut()
-            .ok_or(MailboxError::Unavailable)?
-            .delete_mailbox(name)
+        self.writer(name)?.delete_mailbox(name)
     }
 
     fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<(), MailboxError> {
-        self.active
-            .as_mut()
-            .ok_or(MailboxError::Unavailable)?
-            .rename_mailbox(from, to)
+        self.writer(to)?;
+        self.writer(from)?.rename_mailbox(from, to)
     }
 
     fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
@@ -344,6 +465,14 @@ impl Mailbox for UserMailbox {
         to: &str,
         remove: bool,
     ) -> Result<Vec<u32>, MailboxError> {
+        // Nothing goes into or leaves a shared mailbox; reading out is fine.
+        self.writer(to)?;
+        if self.is_shared(from) {
+            if remove {
+                return Err(MailboxError::ReadOnly);
+            }
+            return self.copy_from_shared(from, uids, to);
+        }
         // A move stays in the same Maildir and adds nothing to the usage.
         // Copies into Trash stay free so an over-quota user can still delete
         // with COPY + EXPUNGE (Dovecot's usual `Trash:ignore`).
@@ -382,11 +511,9 @@ impl Mailbox for UserMailbox {
         message: &[u8],
         flags: &[String],
     ) -> Result<u32, MailboxError> {
+        self.writer(mailbox)?;
         self.check_quota(|| Ok(message.len() as u64))?;
-        let uid = match &mut self.active {
-            Some(maildir) => maildir.append(mailbox, message, flags)?,
-            None => return Err(MailboxError::NotFound),
-        };
+        let uid = self.writer(mailbox)?.append(mailbox, message, flags)?;
         self.charge_quota(message.len() as u64);
         Ok(uid)
     }
@@ -397,10 +524,7 @@ impl Mailbox for UserMailbox {
         uid: u32,
         date: std::time::SystemTime,
     ) -> Result<(), MailboxError> {
-        match &mut self.active {
-            Some(maildir) => maildir.set_internal_date(mailbox, uid, date),
-            None => Err(MailboxError::NotFound),
-        }
+        self.writer(mailbox)?.set_internal_date(mailbox, uid, date)
     }
 }
 

@@ -152,7 +152,8 @@ const MAX_SEARCH_STRING_BYTES: usize = 1024;
 
 /// Extensions offered after sign-in.
 const AUTHENTICATED_CAPABILITIES: &str = "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE \
-     CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+ STATUS=SIZE";
+     CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+ STATUS=SIZE \
+     LIST-EXTENDED LIST-STATUS";
 
 fn in_range(value: usize, min: usize, max: usize) -> bool {
     (min..=max).contains(&value)
@@ -276,6 +277,9 @@ pub struct BackendExtensions {
     pub condstore: bool,
     /// [`Mailbox::metadata`] stores annotations durably (RFC 5464).
     pub metadata: bool,
+    /// [`Mailbox::read_only`] tells shared (read-only) mailboxes apart, so
+    /// the ACL read side (RFC 4314) reports true rights.
+    pub acl: bool,
 }
 
 /// One RFC 9208 quota root with its STORAGE usage and limit.
@@ -416,6 +420,17 @@ pub trait Mailbox {
     /// The quota roots governing every mailbox of the signed-in user.
     fn quota_roots(&self) -> Result<Vec<QuotaRoot>, MailboxError> {
         Ok(Vec::new())
+    }
+    /// Mailboxes an administrator shared with the user (read-only access).
+    fn set_shared(&mut self, _addresses: Vec<String>) {}
+    /// Whether `mailbox` may only be read (a shared mailbox): SELECT then
+    /// opens it read-only and every write fails with `ReadOnly`.
+    fn read_only(&self, _mailbox: &str) -> bool {
+        false
+    }
+    /// Prefix (without delimiter) of the shared mailboxes, if any.
+    fn shared_namespace(&self) -> Option<&str> {
+        None
     }
     /// RFC 5464 annotations of `mailbox` (`None`: server annotations),
     /// entry names lowercased.
@@ -1596,8 +1611,9 @@ enum Command {
     },
     List {
         reference: String,
-        pattern: String,
+        patterns: Vec<String>,
         subscribed: bool,
+        options: ListOptions,
     },
     Select {
         mailbox: String,
@@ -1651,6 +1667,14 @@ enum Command {
         root: String,
     },
     SetQuota,
+    /// ACL read side (RFC 4314): MYRIGHTS, GETACL, LISTRIGHTS; SETACL and
+    /// DELETEACL (`change`) are refused.
+    Acl {
+        verb: &'static str,
+        mailbox: String,
+        identifier: Option<String>,
+        change: bool,
+    },
     /// GETMETADATA (RFC 5464); `mailbox` "" is the server. `depth` 2 is
     /// infinity.
     GetMetadata {
@@ -1688,6 +1712,16 @@ enum Command {
 struct CommandRequest {
     tag: String,
     command: Command,
+}
+
+/// LIST-EXTENDED (RFC 5258) selection and return options.
+#[derive(Debug, Default)]
+struct ListOptions {
+    select_subscribed: bool,
+    recursive: bool,
+    return_subscribed: bool,
+    /// RETURN (STATUS (...)), RFC 5819.
+    status: Option<Vec<StatusItem>>,
 }
 
 /// `SELECT mailbox (QRESYNC (uidvalidity modseq [known-uids]))`; the
@@ -1771,15 +1805,61 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
         }
         "LIST" | "LSUB" => {
             let subscribed = verb == "LSUB";
+            let mut options = ListOptions::default();
+            // RFC 5258 selection options.
+            if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
+                cursor.next();
+                while !cursor.peek_rparen() {
+                    match cursor.atom()?.to_ascii_uppercase().as_str() {
+                        "SUBSCRIBED" => options.select_subscribed = true,
+                        "RECURSIVEMATCH" => options.recursive = true,
+                        "REMOTE" => {}
+                        _ => return Err(ParseError::invalid("Invalid LIST selection option")),
+                    }
+                }
+                cursor.next();
+                if options.recursive && !options.select_subscribed {
+                    return Err(ParseError::invalid("RECURSIVEMATCH needs SUBSCRIBED"));
+                }
+            }
             let reference = cursor.mailbox_name()?;
-            let pattern = cursor.mailbox_name()?;
-            if pattern.is_empty() {
+            let mut patterns = Vec::new();
+            if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
+                cursor.next();
+                while !cursor.peek_rparen() {
+                    patterns.push(cursor.mailbox_name()?);
+                    if patterns.len() > limits.max_status_items {
+                        return Err(ParseError::invalid("Too many patterns"));
+                    }
+                }
+                cursor.next();
+            } else {
+                patterns.push(cursor.mailbox_name()?);
+            }
+            if patterns.is_empty() || patterns.iter().any(String::is_empty) {
                 return Err(ParseError::invalid("Invalid mailbox pattern"));
+            }
+            if !subscribed
+                && matches!(cursor.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("RETURN"))
+            {
+                cursor.next();
+                cursor.expect_lparen()?;
+                while !cursor.peek_rparen() {
+                    match cursor.atom()?.to_ascii_uppercase().as_str() {
+                        "SUBSCRIBED" => options.return_subscribed = true,
+                        "CHILDREN" => {}
+                        // RFC 5819 LIST-STATUS.
+                        "STATUS" => options.status = Some(cursor.status_items()?),
+                        _ => return Err(ParseError::invalid("Invalid LIST return option")),
+                    }
+                }
+                cursor.next();
             }
             Command::List {
                 reference,
-                pattern,
+                patterns,
                 subscribed,
+                options,
             }
         }
         "SELECT" | "EXAMINE" => {
@@ -1795,36 +1875,7 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
         }
         "STATUS" => {
             let mailbox = cursor.mailbox_name()?;
-            cursor.expect_lparen()?;
-            let mut items = Vec::new();
-            while !cursor.peek_rparen() {
-                let item = match cursor.atom()?.to_ascii_uppercase().as_str() {
-                    "MESSAGES" => StatusItem::Messages,
-                    "RECENT" => StatusItem::Recent,
-                    "UIDNEXT" => StatusItem::UidNext,
-                    "UIDVALIDITY" => StatusItem::UidValidity,
-                    "UNSEEN" => StatusItem::Unseen,
-                    "SIZE" => StatusItem::Size,
-                    "DELETED" => StatusItem::Deleted,
-                    "DELETED-STORAGE" => StatusItem::DeletedStorage,
-                    "HIGHESTMODSEQ" => StatusItem::HighestModseq,
-                    _ => return Err(ParseError::invalid("Unsupported status item")),
-                };
-                if items.contains(&item) {
-                    return Err(ParseError::invalid("Duplicate status item"));
-                }
-                items.push(item);
-                if items.len() > limits.max_status_items {
-                    return Err(ParseError::invalid("Too many status items"));
-                }
-                if cursor.peek().is_none() {
-                    return Err(ParseError::invalid("Invalid arguments"));
-                }
-            }
-            cursor.next();
-            if items.is_empty() {
-                return Err(ParseError::invalid("Invalid arguments"));
-            }
+            let items = cursor.status_items()?;
             Command::Status { mailbox, items }
         }
         "FETCH" => cursor.fetch(false)?,
@@ -1958,6 +2009,32 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
             }
             cursor.next();
             Command::SetQuota
+        }
+        "MYRIGHTS" | "GETACL" | "LISTRIGHTS" | "SETACL" | "DELETEACL" => {
+            let mailbox = cursor.mailbox_name()?;
+            let identifier = match verb.as_str() {
+                "MYRIGHTS" | "GETACL" => None,
+                _ => Some(
+                    String::from_utf8(cursor.astring()?)
+                        .map_err(|_| ParseError::invalid("Invalid identifier"))?,
+                ),
+            };
+            if verb == "SETACL" {
+                cursor.astring()?;
+            }
+            let (verb, change) = match verb.as_str() {
+                "MYRIGHTS" => ("MYRIGHTS", false),
+                "GETACL" => ("GETACL", false),
+                "LISTRIGHTS" => ("LISTRIGHTS", false),
+                "SETACL" => ("SETACL", true),
+                _ => ("DELETEACL", true),
+            };
+            Command::Acl {
+                verb,
+                mailbox,
+                identifier,
+                change,
+            }
         }
         "GETMETADATA" => cursor.get_metadata()?,
         "SETMETADATA" => cursor.set_metadata()?,
@@ -2268,6 +2345,41 @@ impl<'a> Cursor<'a> {
         }
         self.next();
         Ok((condstore, qresync))
+    }
+
+    /// `(MESSAGES UNSEEN ...)` STATUS items.
+    fn status_items(&mut self) -> Result<Vec<StatusItem>, ParseError> {
+        self.expect_lparen()?;
+        let mut items = Vec::new();
+        while !self.peek_rparen() {
+            let item = match self.atom()?.to_ascii_uppercase().as_str() {
+                "MESSAGES" => StatusItem::Messages,
+                "RECENT" => StatusItem::Recent,
+                "UIDNEXT" => StatusItem::UidNext,
+                "UIDVALIDITY" => StatusItem::UidValidity,
+                "UNSEEN" => StatusItem::Unseen,
+                "SIZE" => StatusItem::Size,
+                "DELETED" => StatusItem::Deleted,
+                "DELETED-STORAGE" => StatusItem::DeletedStorage,
+                "HIGHESTMODSEQ" => StatusItem::HighestModseq,
+                _ => return Err(ParseError::invalid("Unsupported status item")),
+            };
+            if items.contains(&item) {
+                return Err(ParseError::invalid("Duplicate status item"));
+            }
+            items.push(item);
+            if items.len() > self.limits.max_status_items {
+                return Err(ParseError::invalid("Too many status items"));
+            }
+            if self.peek().is_none() {
+                return Err(ParseError::invalid("Invalid arguments"));
+            }
+        }
+        self.next();
+        if items.is_empty() {
+            return Err(ParseError::invalid("Invalid arguments"));
+        }
+        Ok(items)
     }
 
     /// A METADATA entry name (RFC 5464 3.2).
@@ -3199,6 +3311,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         self.mailbox.set_home_override(user, home)
     }
 
+    /// Mailboxes shared with the user, before the mailbox is activated.
+    pub fn set_shared_mailboxes(&mut self, addresses: Vec<String>) {
+        self.mailbox.set_shared(addresses);
+    }
+
     /// Apply the listener's passdb decision to the taken pending login, then
     /// resume commands pipelined behind it. The resumed input may surface the
     /// next deferred login.
@@ -3310,6 +3427,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         if extensions.metadata {
             out.push_str(" METADATA");
+        }
+        if extensions.acl {
+            out.push_str(" ACL RIGHTS=texk");
         }
         out
     }
@@ -3495,9 +3615,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if self.state == SessionState::NotAuthenticated {
                     return vec![bad_state(&tag)];
                 }
-                let delimiter = quote_string(&self.mailbox.delimiter().to_string());
+                let separator = self.mailbox.delimiter();
+                let delimiter = quote_string(&separator.to_string());
+                // Mailboxes shared with the user are "other users" (RFC 2342).
+                let other = match self.mailbox.shared_namespace() {
+                    Some(prefix) => format!(
+                        "(({} {delimiter}))",
+                        quote_string(&format!("{prefix}{separator}"))
+                    ),
+                    None => "NIL".to_owned(),
+                };
                 vec![
-                    untagged(&format!("NAMESPACE ((\"\" {delimiter})) NIL NIL")),
+                    untagged(&format!("NAMESPACE ((\"\" {delimiter})) {other} NIL")),
                     tagged_ok(&tag, "NAMESPACE completed"),
                 ]
             }
@@ -3577,8 +3706,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             Command::List {
                 reference,
-                pattern,
+                patterns,
                 subscribed,
+                options,
             } => {
                 if !matches!(
                     self.state,
@@ -3586,7 +3716,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 ) {
                     return vec![bad_state(&tag)];
                 }
-                self.handle_list(tag, reference, pattern, subscribed)
+                self.handle_list(tag, reference, patterns, subscribed, options)
             }
             Command::Select {
                 mailbox,
@@ -3611,6 +3741,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     // The SELECT response carries HIGHESTMODSEQ itself.
                     self.condstore = true;
                 }
+                // A shared mailbox opens read-only, as with EXAMINE.
+                let read_only = read_only || self.mailbox.read_only(&mailbox);
                 self.handle_select(tag, mailbox, read_only, qresync)
             }
             Command::Status { mailbox, items } => {
@@ -3725,6 +3857,20 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     &tag,
                     "[NOPERM] Quotas are set by the administrator",
                 )]
+            }
+            Command::Acl {
+                verb,
+                mailbox,
+                identifier,
+                change,
+            } => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_acl(&tag, verb, &mailbox, identifier, change)
             }
             Command::GetMetadata {
                 mailbox,
@@ -3925,7 +4071,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         match change(&mut self.mailbox) {
             Ok(()) => vec![tagged_ok(tag, &format!("{verb} completed"))],
-            Err(MailboxError::ReadOnly) => vec![tagged_no(tag, "[CANNOT] INBOX cannot be changed")],
+            Err(MailboxError::ReadOnly) => {
+                vec![tagged_no(tag, "[CANNOT] This mailbox cannot be changed")]
+            }
             Err(error) => vec![tagged_no(tag, mailbox_error_text(error))],
         }
     }
@@ -3991,40 +4139,90 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         &mut self,
         tag: String,
         reference: String,
-        pattern: String,
+        patterns: Vec<String>,
         subscribed: bool,
+        options: ListOptions,
     ) -> Vec<Vec<u8>> {
-        let names = if subscribed {
+        let wants_subscriptions =
+            subscribed || options.select_subscribed || options.return_subscribed;
+        let subscriptions = if wants_subscriptions {
             match self.mailbox.subscriptions() {
-                Ok(names) => names
-                    .into_iter()
-                    .map(|name| MailboxEntry {
-                        name,
-                        attributes: Vec::new(),
-                    })
-                    .collect::<Vec<_>>(),
+                Ok(names) => names,
                 Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
             }
+        } else {
+            Vec::new()
+        };
+        let existing = if subscribed {
+            Vec::new()
         } else {
             match self.mailbox.entries() {
                 Ok(entries) => entries,
                 Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
             }
         };
+        let delimiter = self.mailbox.delimiter();
+        let is_subscribed = |name: &str| subscriptions.iter().any(|s| s == name);
+        // Parents shown only for a subscribed child (RFC 5258 CHILDINFO).
+        let mut childinfo = HashSet::new();
+        let names: Vec<MailboxEntry> = if subscribed || options.select_subscribed {
+            let mut names: Vec<MailboxEntry> = subscriptions
+                .iter()
+                .map(|name| {
+                    let found = existing.iter().find(|e| e.name == *name);
+                    let mut attributes = found.map(|e| e.attributes.clone()).unwrap_or_default();
+                    if !subscribed && found.is_none() {
+                        attributes.push("\\NonExistent".to_owned());
+                    }
+                    MailboxEntry {
+                        name: name.clone(),
+                        attributes,
+                    }
+                })
+                .collect();
+            if options.recursive {
+                for entry in &existing {
+                    let prefix = format!("{}{delimiter}", entry.name);
+                    if !is_subscribed(&entry.name)
+                        && subscriptions.iter().any(|s| s.starts_with(&prefix))
+                    {
+                        childinfo.insert(entry.name.clone());
+                        names.push(entry.clone());
+                    }
+                }
+            }
+            names
+        } else {
+            existing.clone()
+        };
         if names.len() > self.limits.max_mailboxes {
             return vec![tagged_no(&tag, "[LIMIT] Too many mailboxes")];
         }
-        let delimiter = self.mailbox.delimiter();
-        let pattern = resolve_list_pattern(&reference, &pattern, delimiter);
-        let all_names: Vec<String> = names.iter().map(|e| e.name.clone()).collect();
+        let resolved: Vec<String> = patterns
+            .iter()
+            .map(|pattern| resolve_list_pattern(&reference, pattern, delimiter))
+            .collect();
+        let all_names: Vec<String> = if subscribed {
+            names.iter().map(|e| e.name.clone()).collect()
+        } else {
+            existing.iter().map(|e| e.name.clone()).collect()
+        };
         let mut entries: Vec<MailboxEntry> = names
             .into_iter()
-            .filter(|entry| glob_matches(&pattern, &entry.name, delimiter))
+            .filter(|entry| {
+                resolved
+                    .iter()
+                    .any(|pattern| glob_matches(pattern, &entry.name, delimiter))
+            })
             .collect();
         entries.sort_by(|left, right| left.name.cmp(&right.name));
+        let mark_subscribed = !subscribed && wants_subscriptions;
         let mut out = Vec::new();
         let mut used = 0usize;
         for mut entry in entries {
+            if mark_subscribed && is_subscribed(&entry.name) {
+                entry.attributes.push("\\Subscribed".to_owned());
+            }
             // RFC 6154 roles by conventional folder name, and RFC 3348 children.
             let role = match entry.name.to_ascii_lowercase().as_str() {
                 "sent" | "sent items" | "sent messages" => Some("\\Sent"),
@@ -4048,6 +4246,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 && !entry.attributes.iter().any(|a| {
                     a.eq_ignore_ascii_case("\\HasChildren")
                         || a.eq_ignore_ascii_case("\\HasNoChildren")
+                        || a.eq_ignore_ascii_case("\\NonExistent")
                 })
             {
                 entry.attributes.push(
@@ -4060,8 +4259,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 );
             }
             let verb = if subscribed { "LSUB" } else { "LIST" };
+            let extra = if childinfo.contains(&entry.name) {
+                " (\"CHILDINFO\" (\"SUBSCRIBED\"))"
+            } else {
+                ""
+            };
             let line = format!(
-                "* {verb} ({}) {} {}\r\n",
+                "* {verb} ({}) {} {}{extra}\r\n",
                 render_attributes(&entry.attributes),
                 quote_string(&delimiter.to_string()),
                 quote_string(&entry.name)
@@ -4074,6 +4278,27 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             ) {
                 out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
                 return out;
+            }
+            // RFC 5819: STATUS right after the LIST of a selectable mailbox.
+            let selectable = !entry.attributes.iter().any(|a| {
+                a.eq_ignore_ascii_case("\\Noselect") || a.eq_ignore_ascii_case("\\NonExistent")
+            });
+            if let Some(items) = options.status.as_ref().filter(|_| selectable) {
+                let mut status = self.handle_status(tag.clone(), entry.name.clone(), items.clone());
+                // Only the untagged data; a failed STATUS is left out.
+                if status
+                    .last()
+                    .is_some_and(|last| last.starts_with(format!("{tag} OK").as_bytes()))
+                {
+                    status.pop();
+                    for line in status {
+                        if !push_bounded(&mut out, &mut used, self.limits.max_response_bytes, line)
+                        {
+                            out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+                            return out;
+                        }
+                    }
+                }
             }
         }
         out.push(tagged_ok(
@@ -5086,6 +5311,61 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             },
         }
         out
+    }
+
+    /// RFC 4314 read side. The user has every right on their own mailboxes
+    /// and `lr` on shared ones; ACLs are managed by the administrator, so
+    /// SETACL/DELETEACL are refused.
+    fn handle_acl(
+        &mut self,
+        tag: &str,
+        verb: &str,
+        mailbox: &str,
+        identifier: Option<String>,
+        change: bool,
+    ) -> Vec<Vec<u8>> {
+        const OWNER_RIGHTS: &str = "lrswipkxtecda";
+        if !self.mailbox.extensions().acl {
+            return vec![tagged_bad(tag, "Unknown command")];
+        }
+        match self.mailbox.uid_validity(mailbox) {
+            Ok(Some(_)) => {}
+            Ok(None) => return vec![tagged_no(tag, "[NONEXISTENT] Mailbox does not exist")],
+            Err(error) => return vec![tagged_no(tag, mailbox_error_text(error))],
+        }
+        let shared = self.mailbox.read_only(mailbox);
+        let name = quote_string(mailbox);
+        let done = format!("{verb} completed");
+        if change {
+            return vec![tagged_no(
+                tag,
+                "[NOPERM] Sharing is managed by the administrator",
+            )];
+        }
+        if verb == "MYRIGHTS" {
+            let rights = if shared { "lr" } else { OWNER_RIGHTS };
+            return vec![
+                untagged(&format!("MYRIGHTS {name} {rights}")),
+                tagged_ok(tag, &done),
+            ];
+        }
+        // GETACL and LISTRIGHTS need the `a` right.
+        if shared {
+            return vec![tagged_no(
+                tag,
+                "[NOPERM] No administer right on this mailbox",
+            )];
+        }
+        let user = quote_string(self.user.as_deref().unwrap_or(""));
+        let line = match identifier {
+            None => format!("ACL {name} {user} {OWNER_RIGHTS}"),
+            Some(identifier) => {
+                let owner = self.user.as_deref() == Some(identifier.as_str());
+                let required = if owner { OWNER_RIGHTS } else { "\"\"" };
+                format!("LISTRIGHTS {name} {} {required}", quote_string(&identifier))
+            }
+        };
+        vec![untagged(&line), tagged_ok(tag, &done)]
     }
 
     /// GETMETADATA (RFC 5464 4.2): the requested entries that exist, with
@@ -6461,6 +6741,16 @@ where
                 },
             )
             .await;
+            // shortcut: shares are read at login; a revoked share stays visible
+            // until the client reconnects (sessions end after 24 h at most).
+            if let (DeferredLoginResult::Approved(user), Some(passdb)) = (&result, passdb)
+                && let Some(domain) = user.domain.as_deref()
+            {
+                let member = format!("{}@{domain}", user.username).to_ascii_lowercase();
+                if let Ok(shared) = crate::webmail::shared_with(passdb.pool(), &member).await {
+                    session.set_shared_mailboxes(shared);
+                }
+            }
             let (result, reserved) = match result {
                 DeferredLoginResult::Approved(user) => match slot.reserve(&user) {
                     Some(reserved) => (DeferredLoginResult::Approved(user), Some(reserved)),

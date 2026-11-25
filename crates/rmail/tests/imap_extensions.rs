@@ -670,6 +670,14 @@ fn metadata_is_stored_in_the_folder_and_follows_a_rename() {
 
 /// A signed-in `UserMailbox` session for `ann@example.test` below `root`.
 fn user_session(root: &std::path::Path) -> ImapSession<UserMailbox, InMemoryAuthenticator> {
+    shared_session(root, Vec::new())
+}
+
+/// [`user_session`] with mailboxes an admin shared with ann.
+fn shared_session(
+    root: &std::path::Path,
+    shared: Vec<String>,
+) -> ImapSession<UserMailbox, InMemoryAuthenticator> {
     let mailbox = UserMailbox::new(root, MaildirMailboxLimits::default()).unwrap();
     let mut session =
         ImapSession::new(mailbox, InMemoryAuthenticator::new(), ImapLimits::default())
@@ -677,6 +685,7 @@ fn user_session(root: &std::path::Path) -> ImapSession<UserMailbox, InMemoryAuth
             .with_deferred_auth(true);
     reply(&mut session, "a1 LOGIN ann secret\r\n");
     let login = session.take_deferred_login().expect("deferred login");
+    session.set_shared_mailboxes(shared);
     let done: String = session
         .complete_deferred_login(
             login,
@@ -690,6 +699,141 @@ fn user_session(root: &std::path::Path) -> ImapSession<UserMailbox, InMemoryAuth
         .collect();
     assert!(done.contains("a1 OK"), "{done}");
     session
+}
+
+#[test]
+fn shared_mailboxes_are_listed_read_only_with_acl_rights() {
+    let root = tempfile::tempdir().unwrap();
+    let boss = Maildir::create(root.path().join("example.test/boss/Maildir")).unwrap();
+    Maildir::create(root.path().join("example.test/boss/Maildir/.Sent")).unwrap();
+    boss.deliver(
+        b"Subject: memo\r\n\r\nsecret plan\r\n",
+        MaildirLimits::default(),
+    )
+    .unwrap();
+    let mut session = shared_session(root.path(), vec!["boss@example.test".into()]);
+    let caps = reply(&mut session, "c1 CAPABILITY\r\n");
+    assert!(
+        caps.contains(" ACL RIGHTS=texk") && caps.contains("LIST-EXTENDED"),
+        "{caps}"
+    );
+    let namespace = reply(&mut session, "n1 NAMESPACE\r\n");
+    assert!(
+        namespace.contains("* NAMESPACE ((\"\" \".\")) ((\"Shared.\" \".\")) NIL"),
+        "{namespace}"
+    );
+    let list = reply(&mut session, "l1 LIST \"\" \"Shared*\"\r\n");
+    assert!(
+        list.contains("(\\Noselect \\HasChildren) \".\" \"Shared\""),
+        "{list}"
+    );
+    assert!(
+        list.contains("\"Shared.boss@example_test.INBOX\""),
+        "{list}"
+    );
+    assert!(list.contains("\"Shared.boss@example_test.Sent\""), "{list}");
+    let inbox = "Shared.boss@example_test.INBOX";
+    let selected = reply(&mut session, &format!("s1 SELECT {inbox}\r\n"));
+    assert!(
+        selected.contains("* 1 EXISTS") && selected.contains("s1 OK [READ-ONLY]"),
+        "{selected}"
+    );
+    // Reading does not mark the boss's mail \Seen.
+    let body = reply(&mut session, "f1 FETCH 1 (BODY[] FLAGS)\r\n");
+    assert!(
+        body.contains("secret plan") && !body.contains("\\Seen"),
+        "{body}"
+    );
+    assert!(reply(&mut session, "f2 FETCH 1 (FLAGS)\r\n").contains("FLAGS ()"));
+    for (command, refused) in [
+        ("t1 STORE 1 +FLAGS (\\Flagged)\r\n", "t1 NO"),
+        ("m1 MOVE 1 INBOX\r\n", "m1 NO"),
+        ("x1 EXPUNGE\r\n", "x1 NO"),
+        ("c2 CREATE Shared.mine\r\n", "c2 NO"),
+        ("d1 DELETE Shared.boss@example_test.Sent\r\n", "d1 NO"),
+        ("r1 RENAME Shared.boss@example_test.Sent Mine\r\n", "r1 NO"),
+        (
+            "p1 APPEND Shared.boss@example_test.Sent {3+}\r\nx\r\n\r\n",
+            "p1 NO",
+        ),
+        (
+            "m2 SETMETADATA Shared.boss@example_test.Sent (/private/x \"1\")\r\n",
+            "m2 NO",
+        ),
+        ("a2 SETACL INBOX bob lr\r\n", "a2 NO [NOPERM]"),
+        (
+            "a3 GETACL Shared.boss@example_test.Sent\r\n",
+            "a3 NO [NOPERM]",
+        ),
+    ] {
+        let response = reply(&mut session, command);
+        assert!(response.contains(refused), "{command}: {response}");
+    }
+    // Copying out is reading: the copy lands in ann's own INBOX.
+    assert!(reply(&mut session, "y1 COPY 1 INBOX\r\n").contains("y1 OK"));
+    let own = reply(&mut session, "y2 STATUS INBOX (MESSAGES)\r\n");
+    assert!(own.contains("MESSAGES 1"), "{own}");
+    let boss_files: Vec<_> = std::fs::read_dir(root.path().join("example.test/boss/Maildir/new"))
+        .unwrap()
+        .chain(std::fs::read_dir(root.path().join("example.test/boss/Maildir/cur")).unwrap())
+        .collect();
+    assert_eq!(boss_files.len(), 1);
+
+    let rights = reply(&mut session, &format!("a4 MYRIGHTS {inbox}\r\n"));
+    assert!(
+        rights.contains(&format!("* MYRIGHTS \"{inbox}\" lr\r\n")),
+        "{rights}"
+    );
+    let rights = reply(&mut session, "a5 MYRIGHTS INBOX\r\n");
+    assert!(
+        rights.contains("* MYRIGHTS \"INBOX\" lrswipkxtecda"),
+        "{rights}"
+    );
+    let acl = reply(&mut session, "a6 GETACL INBOX\r\n");
+    assert!(
+        acl.contains("* ACL \"INBOX\" \"ann\" lrswipkxtecda"),
+        "{acl}"
+    );
+    let list_rights = reply(&mut session, "a7 LISTRIGHTS INBOX bob\r\n");
+    assert!(
+        list_rights.contains("* LISTRIGHTS \"INBOX\" \"bob\" \"\""),
+        "{list_rights}"
+    );
+    assert!(reply(&mut session, "a8 MYRIGHTS Nope\r\n").contains("a8 NO [NONEXISTENT]"));
+
+    // LIST-EXTENDED with LIST-STATUS.
+    reply(&mut session, "w0 CREATE Work\r\n");
+    reply(&mut session, "w1 CREATE Work.Sub\r\n");
+    reply(&mut session, "w1b UNSUBSCRIBE Work\r\n");
+    reply(&mut session, "w2 SUBSCRIBE Work.Sub\r\n");
+    reply(&mut session, "w3 SUBSCRIBE Gone\r\n");
+    let extended = reply(
+        &mut session,
+        "w4 LIST (SUBSCRIBED RECURSIVEMATCH) \"\" (\"*\") RETURN (STATUS (MESSAGES))\r\n",
+    );
+    assert!(
+        extended.contains("(\\NonExistent \\Subscribed) \".\" \"Gone\""),
+        "{extended}"
+    );
+    assert!(
+        extended.contains("\"Work\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"),
+        "{extended}"
+    );
+    assert!(
+        extended.contains("\\Subscribed \\HasNoChildren) \".\" \"Work.Sub\""),
+        "{extended}"
+    );
+    assert!(
+        extended.contains("* STATUS \"Work.Sub\" (MESSAGES 0)"),
+        "{extended}"
+    );
+    assert!(!extended.contains("STATUS \"Gone\""), "{extended}");
+    let marked = reply(
+        &mut session,
+        "w5 LIST \"\" \"Work*\" RETURN (SUBSCRIBED)\r\n",
+    );
+    assert!(marked.contains("\\Subscribed"), "{marked}");
+    assert!(reply(&mut session, "w6 LIST (RECURSIVEMATCH) \"\" \"*\"\r\n").contains("w6 BAD"));
 }
 
 #[test]
