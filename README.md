@@ -194,7 +194,9 @@ because they need DNS and signature downloads.
   endpoint (see Key features) on the web port, under the same per-IP rate
   limit as the webmail API. The Session's URLs use `WEBAUTHN_ORIGIN`
   (default `https://<MAIL_HOSTNAME>`); the reverse proxy must pass
-  `/.well-known/jmap` and `/jmap/` to rmail.
+  `/.well-known/jmap` and `/jmap/` to rmail, allow 35 MiB request bodies on
+  `/jmap/upload/` and not buffer `/jmap/eventsource/` (rmail sends
+  `X-Accel-Buffering: no`).
 - **ClamAV** reports files over its scan limits and password-protected
   archives; rmail rejects those with 554. Encrypted PDFs still pass.
 - **`LMTP_BIND`** must be a loopback or private address; set
@@ -737,38 +739,72 @@ dependency/            Dependency inventory and CVE audit
   (Email2:LastVerbExecuted for 16.x).
 - **JMAP (minimal, off by default)**: with `JMAP_ENABLED=true`, a JMAP
   Core (RFC 8620) + Mail (RFC 8621) endpoint for the signed-in mailbox only:
-  `GET /.well-known/jmap` (Session), `POST /jmap/api` and
-  `GET /jmap/download/{accountId}/{blobId}/{name}`. Sign-in is HTTP Basic
-  with the mailbox address and password or an app password (same login
-  throttle as DAV/ActiveSync), or `Bearer` with a webmail session token.
-  Supported: Core/echo, Mailbox/get, Email/query (filter `inMailbox`, `text`,
-  `from`, `to`, `subject`, combined with AND/OR/NOT; sort by `receivedAt`;
-  `position`, not `anchor`), Email/get (header, keyword, mailbox, body part
-  and body value properties), Email/set (`keywords` = flags and `mailboxIds`
-  = move, with spam learning into and out of Junk like the webmail;
-  `destroy` expunges for good), Thread/get (one email per thread),
-  Identity/get (own address and aliases delivering to it; the submission
-  capability is not advertised), result references (`#`/`resultOf`), and
-  Mailbox/changes, Email/changes, Thread/changes (only "no changes" for the
-  current state, otherwise `cannotCalculateChanges`). An email is in exactly
-  one mailbox; its id survives moves (a copy is a new email). Not supported:
-  upload and creating or importing emails, sending (EmailSubmission), push
-  (EventSource), Mailbox/set, Mailbox/query, SearchSnippet, `bodyStructure`,
-  `headers` and `header:*`, shared mailboxes. Limits: 1 MiB requests, 16
-  calls, 256 objects per get, 128 per set, 256 query results, 1 MiB body
-  values, 16 MiB responses, 4 concurrent requests or downloads per account.
-  `text` searches headers and text parts of messages up to 256 KiB (larger
-  ones by header only); one request reads at most 256 MiB of mail for
-  filters and Email/get bodies together, and answers `serverFail` (search)
-  or `requestTooLarge` (get) past that rather than a partial result. An
-  Email/set update that fails part-way puts the keywords back. The Session
-  has no `uploadUrl` or `eventSourceUrl` (RFC 8620 lists both), so strict
-  clients may refuse it. Downloads ignore `?accept=`: they are always
+  `GET /.well-known/jmap` (Session), `POST /jmap/api`,
+  `GET /jmap/download/{accountId}/{blobId}/{name}`,
+  `POST /jmap/upload/{accountId}/` and `GET /jmap/eventsource/`. Sign-in is
+  HTTP Basic with the mailbox address and password or an app password (same
+  login throttle as DAV/ActiveSync), or `Bearer` with a webmail session
+  token. Supported: Core/echo, Mailbox/get, Mailbox/set (create, rename or
+  move, (un)subscribe, destroy; `mailboxHasChild`/`mailboxHasEmail` unless
+  `onDestroyRemoveEmails`; the Inbox stays; names cannot contain `.`, the
+  folder delimiter; a rename changes the Mailbox id, which derives from the
+  name), Email/query (filter `inMailbox`, `text`, `from`, `to`, `subject`,
+  combined with AND/OR/NOT; sort by `receivedAt`; `position`, not
+  `anchor`), Email/get (header, keyword, mailbox, body part and body value
+  properties), Email/set (`create` builds a draft with the webmail's
+  composer from `from` (one of the user's identities), `to`/`cc`/`bcc`
+  (addresses only; display names of recipients are dropped), `subject`,
+  `inReplyTo`, `references`, one text/plain and one text/html body value,
+  and attachments or inline images from uploaded blobs or parts of existing
+  mail, given as `textBody`/`htmlBody`/`attachments` or a `bodyStructure`
+  that is flattened to that shape; HTML is sanitised like the webmail's;
+  `keywords` = flags and `mailboxIds` = move, with spam learning into and
+  out of Junk like the webmail; `destroy` expunges for good), Email/import
+  (an uploaded message into one mailbox; `receivedAt` is ignored),
+  Thread/get (one email per thread), Identity/get (own address and aliases
+  delivering to it), EmailSubmission/set (see below), EmailSubmission/get
+  and /query (the last 100 submissions per account, in memory; no filter or
+  sort), result references (`#`/`resultOf`), creation ids (`#id`,
+  `createdIds`), and Mailbox/changes, Email/changes, Thread/changes (only
+  "no changes" for the current state, otherwise `cannotCalculateChanges`).
+  An email is in exactly one mailbox; its id survives moves (a copy is a
+  new email). **Sending**: the `urn:ietf:params:jmap:submission` capability
+  is advertised only when sending is configured. EmailSubmission/set
+  `create` sends a stored email through the same submission path as the
+  webmail and ActiveSync (identity and From checks, sending limits,
+  outbound spam scan, DKIM, queue): the identity must be one of the user's,
+  the message's From must be the identity's address, an `envelope` must use
+  it as `mailFrom` and carry no SMTP parameters (no delayed send), and
+  without an envelope the recipients are To/Cc/Bcc; Bcc is removed from the
+  sent copy. Submissions are final (`cannotUnsend`); no Sent copy is filed,
+  clients move the draft with `onSuccessUpdateEmail`/`onSuccessDestroyEmail`
+  (answered as an extra Email/set response). Sending needs a sign-in with a
+  submission grant (Basic, or a webmail password/passkey session).
+  **Upload**: up to 35 MiB per blob, 2 concurrent uploads per account,
+  70 MiB or 64 blobs per account and 256 MiB server-wide; blobs are held in
+  memory for an hour (lost on restart) and can be downloaded, imported or
+  attached until then. **Push**: EventSource with `types`, `closeafter`
+  (`state` or `no`) and `ping` (clamped to 30-300 s); it sends the current
+  Mailbox/Email/Thread states, then a `StateChange` when a folder's change
+  token moves and the states the methods report differ (checked every 5 s),
+  shares the webmail's limit of 3 change streams per account, and ends after
+  10 minutes (clients reconnect). Not supported: PushSubscription,
+  Mailbox/query, Email/copy, Email/parse, SearchSnippet, `bodyStructure`
+  on get, `headers` and `header:*`, shared mailboxes. Limits: 1 MiB
+  requests, 16 calls, 256 objects per get, 128 per set, 256 query results,
+  1 MiB body values, 16 MiB responses, 4 concurrent requests or downloads
+  per account. `text` searches headers and text parts of messages up to
+  256 KiB (larger ones by header only); one request reads at most 256 MiB
+  of mail for filters and Email/get bodies together, and answers
+  `serverFail` (search) or `requestTooLarge` (get) past that rather than a
+  partial result. An Email/set update that fails part-way puts the keywords
+  back. Downloads ignore `?accept=`: they are always
   `application/octet-stream` attachments, so mail content never renders on
   the web origin. `POST /jmap/api` needs `Content-Type: application/json`,
   and cross-site browser requests (`Origin` other than the web origin, or
-  `Sec-Fetch-Site: cross-site`) are refused. Each request that needs email
-  ids lists every folder, so very large mailboxes answer slowly.
+  `Sec-Fetch-Site: cross-site`) are refused on every endpoint, uploads
+  included. Each request that needs email ids lists every folder, so very
+  large mailboxes answer slowly.
 - **Device setup with QR codes**: the mailbox detail page (admins, and domain
   admins for their domains) and the webmail settings (own mailbox) show a QR
   code for an iPhone/iPad configuration profile (.mobileconfig) with IMAP +

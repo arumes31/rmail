@@ -2263,7 +2263,7 @@ fn iso_time(secs: u64) -> String {
 
 /// Phones often send LF-only MIME: lone LF becomes CRLF and lone CR is
 /// dropped, so submission (which refuses bare CR/LF) accepts it.
-fn crlf_lines(mime: &[u8]) -> Vec<u8> {
+pub(crate) fn crlf_lines(mime: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(mime.len() + mime.len() / 32);
     for (i, &byte) in mime.iter().enumerate() {
         match byte {
@@ -2308,7 +2308,7 @@ fn restamp(raw: &[u8], address: &str) -> Option<Vec<u8>> {
 }
 
 /// Recipients from To/Cc/Bcc, and the message without its Bcc header.
-fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
+pub(crate) fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
     let (head, body) = crate::mime::split(mime);
     let fields = crate::mime::header_fields(head);
     let mut recipients = Vec::new();

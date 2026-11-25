@@ -3,66 +3,66 @@
 use super::*;
 
 #[derive(Deserialize)]
-pub(super) struct Upload {
-    pub(super) name: String,
+pub(crate) struct Upload {
+    pub(crate) name: String,
     #[serde(rename = "type")]
-    pub(super) content_type: Option<String>,
+    pub(crate) content_type: Option<String>,
     /// Base64 file content.
-    pub(super) data: String,
+    pub(crate) data: String,
     /// An image the HTML shows inline (`<img src="cid:...">`), not an attachment.
-    pub(super) cid: Option<String>,
+    pub(crate) cid: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
-pub(super) struct SendRequest {
+pub(crate) struct SendRequest {
     #[serde(default)]
-    pub(super) to: Vec<String>,
+    pub(crate) to: Vec<String>,
     #[serde(default)]
-    pub(super) cc: Vec<String>,
+    pub(crate) cc: Vec<String>,
     #[serde(default)]
-    pub(super) bcc: Vec<String>,
+    pub(crate) bcc: Vec<String>,
     #[serde(default)]
-    pub(super) subject: String,
+    pub(crate) subject: String,
     #[serde(default)]
-    pub(super) text: String,
+    pub(crate) text: String,
     /// The formatted version from the rich editor; sanitised by `compose`.
-    pub(super) html: Option<String>,
-    pub(super) in_reply_to: Option<String>,
-    pub(super) references: Option<String>,
+    pub(crate) html: Option<String>,
+    pub(crate) in_reply_to: Option<String>,
+    pub(crate) references: Option<String>,
     #[serde(default)]
-    pub(super) attachments: Vec<Upload>,
+    pub(crate) attachments: Vec<Upload>,
     /// Send as one of the user's identities (default: the mailbox address).
-    pub(super) from: Option<String>,
+    pub(crate) from: Option<String>,
     /// Forwarding: the original message, whose attachments are added.
-    pub(super) forward: Option<MessageRef>,
+    pub(crate) forward: Option<MessageRef>,
     /// Set by `add_forwarded`: the formatted version of a forwarded HTML mail.
     #[serde(skip)]
-    pub(super) forwarded_html: Option<ForwardedHtml>,
+    pub(crate) forwarded_html: Option<ForwardedHtml>,
     /// Send later (unix seconds); see [`schedule_time`].
-    pub(super) send_at: Option<u64>,
+    pub(crate) send_at: Option<u64>,
     /// Draft: the previous autosave of this message, replaced by the new one.
     /// Send: the draft to delete once the message is sent.
     #[serde(alias = "replace_uid")]
-    pub(super) draft_uid: Option<u32>,
+    pub(crate) draft_uid: Option<u32>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct MessageRef {
-    pub(super) folder: String,
-    pub(super) uid: u32,
+pub(crate) struct MessageRef {
+    pub(crate) folder: String,
+    pub(crate) uid: u32,
     /// Whether the original's attachments go along (the compose checkbox).
     #[serde(default = "default_true")]
-    pub(super) attachments: bool,
+    pub(crate) attachments: bool,
 }
 
-pub(super) fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
 /// The HTML body of a forward and the inline images it references.
-pub(super) struct ForwardedHtml {
-    pub(super) html: String,
-    pub(super) inline: Vec<crate::mime::Part>,
+pub(crate) struct ForwardedHtml {
+    pub(crate) html: String,
+    pub(crate) inline: Vec<crate::mime::Part>,
 }
 
 /// The line the compose window puts above the quoted original.
@@ -213,7 +213,7 @@ Content-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
 
 pub(super) const MAX_RECIPIENTS: usize = 100;
 // Base64 grows attachments by ~37 %, so 35 MiB stays inside the 50 MiB message limit.
-pub(super) const MAX_ATTACHMENT_BYTES: usize = 35 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 35 * 1024 * 1024;
 
 pub(super) fn valid_address(address: &str) -> bool {
     let address = address.trim();
@@ -237,7 +237,7 @@ pub(super) fn clean_header(value: &str) -> String {
 
 /// A display name for an address header: a quoted string, so `Doe, Jane`
 /// stays one mailbox, or RFC 2047 words when it is not ASCII.
-pub(super) fn display_name(value: &str) -> String {
+pub(crate) fn display_name(value: &str) -> String {
     let value = clean_header(value);
     if !value.is_ascii() {
         return encode_header(&value);
@@ -286,7 +286,7 @@ pub(crate) fn base64_lines(bytes: &[u8]) -> String {
 }
 
 /// Build the RFC 5322 message; returns it with its envelope recipients.
-pub(super) fn compose(
+pub(crate) fn compose(
     from: &str,
     request: &SendRequest,
     now: u64,
@@ -451,7 +451,7 @@ pub(crate) fn file_copy(
 }
 
 /// [`file_copy`], returning the Maildir unique name of the new message.
-pub(super) fn file_copy_named(
+pub(crate) fn file_copy_named(
     mail_root: &std::path::Path,
     address: &str,
     folder: &str,
@@ -492,7 +492,7 @@ pub(super) fn file_copy_named(
 }
 
 /// The UID of the message with Maildir unique name `unique` in `folder`.
-pub(super) fn uid_of(mailbox: &UserMailbox, folder: &str, unique: &str) -> Option<u32> {
+pub(crate) fn uid_of(mailbox: &UserMailbox, folder: &str, unique: &str) -> Option<u32> {
     // Just filed, so it is near the end.
     mailbox
         .snapshot(folder)
