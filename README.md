@@ -157,7 +157,7 @@ because they need DNS and signature downloads.
   mailbox, wiping a mobile device or flushing Redis needs the admin's password
   (and TOTP code) proven in the last 5 minutes (`POST
   /api/v1/admin/session/reauth`); the admin center asks for it and retries.
-  API tokens are not asked. App passwords: at most 10 created per mailbox per
+  API tokens are not asked. App passwords: at most 20 created per mailbox per
   hour (webmail, device setup and admin center together).
 - **`ADMIN_REQUIRE_MFA`** (default `true`): an admin who signs in with a
   password and has no TOTP gets a session that can only turn on TOTP or add a

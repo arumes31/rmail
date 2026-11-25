@@ -1098,7 +1098,7 @@ async fn add_app_password(
 
 /// App passwords one mailbox may create per [`APP_PASSWORD_WINDOW`]: the
 /// stored count is capped, but create-and-revoke churn is not.
-const APP_PASSWORDS_PER_WINDOW: usize = 10;
+const APP_PASSWORDS_PER_WINDOW: usize = 20;
 const APP_PASSWORD_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Record one creation for `address`; false when the window is full.
