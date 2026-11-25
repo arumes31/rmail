@@ -2786,6 +2786,46 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   // ---- compose -------------------------------------------------------------
 
+  // The compose pane docks right: its left edge drags (or arrow keys) to resize.
+  function composeResizer(pane) {
+    const key = "rmail.web.pane.compose";
+    const handle = node("div", "web-compose__resize");
+    handle.tabIndex = 0;
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-label", t("Resize compose pane"));
+    const width = () => Math.round(pane.getBoundingClientRect().width);
+    const set = (value, save) => {
+      const px = Math.round(Math.max(420, Math.min(window.innerWidth - 120, value)));
+      pane.style.setProperty("--compose-width", `${px}px`);
+      handle.setAttribute("aria-valuenow", String(px));
+      if (save) localSetting(key, String(px));
+    };
+    const saved = Number(localSetting(key));
+    if (saved) set(saved);
+    handle.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      const move = (e) => set(window.innerWidth - e.clientX);
+      const end = () => {
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", end);
+        handle.removeEventListener("pointercancel", end);
+        set(width(), true);
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", end);
+      handle.addEventListener("pointercancel", end);
+    });
+    handle.addEventListener("keydown", (event) => {
+      const step = { ArrowLeft: 16, ArrowRight: -16 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      set(width() + step, true);
+    });
+    return handle;
+  }
+
   let current = null; // the message open in the reading pane
 
   // Display names may be quoted and hold commas ("Doe, Jane" <j@x>).
@@ -3139,6 +3179,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const pane = node("section", "web-compose");
     pane.id = "web-compose";
     pane.setAttribute("aria-label", t("New message"));
+    pane.appendChild(composeResizer(pane));
     const head = node("header", "web-compose__head");
     head.appendChild(node("h2", "", mode === "new" ? t("New message") : draft.subject));
     const headActions = node("div", "web-compose__headactions");
@@ -4526,6 +4567,12 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const entries = [[t("New subfolder"), () => newFolder(folder.name)], [t("Colour and icon…"), () => folderStyle(folder.name)]];
     // From the list's options button: the open folder's list.
     if (anchor && !state.search) entries.unshift([t("Jump to date…"), jumpToDate]);
+    if (folder.unread > 0) entries.unshift([t("Mark all as read"), async () => {
+      if (!(await folderAction("/mail/folders/read", { name: folder.name }, t("All messages marked as read.")))) return;
+      // In place: keeps loaded pages and search results on screen.
+      for (const m of state.messages) if ((m.folder || state.folder) === folder.name) m.seen = true;
+      renderList();
+    }]);
     if (folder.name.toUpperCase() !== "INBOX") entries.push(
       [folder.subscribed ? t("Unsubscribe") : t("Subscribe"), async () => {
         if (await folderAction("/mail/folders/subscribe", { name: folder.name, subscribed: !folder.subscribed },
