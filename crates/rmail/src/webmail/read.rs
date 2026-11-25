@@ -291,7 +291,7 @@ pub(super) async fn view(
 }
 
 /// Parts shown as attachments: inline images referenced by Content-ID are not.
-pub(super) fn listed_attachment(part: &crate::mime::Part) -> bool {
+pub(crate) fn listed_attachment(part: &crate::mime::Part) -> bool {
     part.attachment || (part.filename.is_some() && part.content_id.is_none())
 }
 
@@ -683,7 +683,7 @@ pub(super) fn rfc2231_parameter(key: &str, value: &str) -> String {
         .join(";")
 }
 
-pub(super) fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {

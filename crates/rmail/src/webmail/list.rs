@@ -10,7 +10,7 @@ pub(super) struct ListQuery {
 }
 
 /// Header block of a message without reading all of it.
-pub(super) fn head_of(message: &Message) -> Vec<u8> {
+pub(crate) fn head_of(message: &Message) -> Vec<u8> {
     if !message.raw.is_empty() {
         return crate::mime::split(&message.raw).0.to_vec();
     }
@@ -42,7 +42,7 @@ pub(super) struct ThreadHeaders {
 }
 
 /// The `<...>` message IDs in a header value (bounded).
-pub(super) fn message_ids(value: &str) -> Vec<String> {
+pub(crate) fn message_ids(value: &str) -> Vec<String> {
     value
         .split('<')
         .skip(1)
@@ -236,11 +236,11 @@ pub(super) struct SearchQuery {
 }
 
 /// Bodies above this size are matched on their headers only.
-pub(super) const SEARCH_BODY_BYTES: u64 = 256 * 1024;
+pub(crate) const SEARCH_BODY_BYTES: u64 = 256 * 1024;
 pub(super) const SEARCH_RESULTS: usize = 200;
 /// Message bytes one search may read; past it the hits so far come back
 /// with `truncated: true`.
-pub(super) const SEARCH_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const SEARCH_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Longest query and most terms (words, phrases, operators) one search takes.
 pub(super) const SEARCH_QUERY_BYTES: usize = 500;
@@ -533,7 +533,7 @@ pub(super) fn search_budgeted(
 /// Lowercase text of a message's text parts, and of its text attachments
 /// (HTML as visible text; a forwarded message's headers and text).
 /// shortcut: PDFs and office files are not read (no parser in the tree).
-pub(super) fn searchable_text(parts: &[crate::mime::Part]) -> (String, String) {
+pub(crate) fn searchable_text(parts: &[crate::mime::Part]) -> (String, String) {
     fn attachment_text(part: &crate::mime::Part) -> String {
         if part.media_type == "text/html" {
             crate::sieve_exec::html_text(&part.text())

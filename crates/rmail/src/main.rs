@@ -690,6 +690,18 @@ async fn serve() -> Result<(), String> {
                 .router(),
             );
         }
+        // JMAP (RFC 8620/8621) for the own mailbox: Basic or the webmail session.
+        let jmap_enabled = match std::env::var("JMAP_ENABLED").as_deref() {
+            Err(_) | Ok("") | Ok("false") => false,
+            Ok("true") => true,
+            Ok(_) => return Err("JMAP_ENABLED must be true or false".into()),
+        };
+        if jmap_enabled {
+            user_router = user_router.merge(
+                std::sync::Arc::new(rmail::jmap::JmapState::new(webmail.clone(), &device_origin))
+                    .router(),
+            );
+        }
         // Sessions of disabled, deleted or re-keyed mailboxes end within a minute.
         let user_router = users.clone().with_session_check(user_router);
         router = router.merge(rmail::admin_api::with_guard(user_router, user_guard));

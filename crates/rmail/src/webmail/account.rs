@@ -3,7 +3,7 @@
 use super::*;
 
 /// The mailbox address plus forward-only aliases (groups) that deliver to it.
-pub(super) async fn identity_list(pool: &sqlx::PgPool, address: &str) -> Vec<String> {
+pub(crate) async fn identity_list(pool: &sqlx::PgPool, address: &str) -> Vec<String> {
     let mut list = vec![address.to_owned()];
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT m.address, m.redirect_to FROM rmail.admin_mailbox_list(NULL) m \

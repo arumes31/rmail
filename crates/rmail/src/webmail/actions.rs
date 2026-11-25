@@ -74,7 +74,7 @@ pub(super) struct MoveRequest {
 }
 
 /// The Maildir unique name of a message file (its name without `:2,flags`).
-pub(super) fn maildir_unique(path: &std::path::Path) -> Option<String> {
+pub(crate) fn maildir_unique(path: &std::path::Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     Some(
         name.rsplit_once(":2,")
@@ -85,7 +85,7 @@ pub(super) fn maildir_unique(path: &std::path::Path) -> Option<String> {
 
 /// Move with auto-learn, like IMAP MOVE: into Junk trains spam, out of Junk ham.
 /// Returns how many moved and their UIDs in `to` (for Undo).
-pub(super) fn move_and_learn(
+pub(crate) fn move_and_learn(
     mailbox: &mut UserMailbox,
     learner: Option<&crate::spam_learn::Learner>,
     from: &str,

@@ -109,6 +109,10 @@ use account::*;
 use actions::*;
 use compose::*;
 pub(crate) use compose::{base64_lines, encode_header, file_copy};
+pub(crate) use account::{identity_list};
+pub(crate) use actions::{maildir_unique, move_and_learn};
+pub(crate) use list::{SEARCH_BODY_BYTES, SEARCH_TOTAL_BYTES, head_of, message_ids, searchable_text};
+pub(crate) use read::{listed_attachment, percent_encode};
 use folders::*;
 use invites::*;
 use list::*;
@@ -124,15 +128,15 @@ const HEADER_PREFIX_BYTES: u64 = 64 * 1024;
 const MAX_BODY_CHARS: usize = 2 * 1024 * 1024;
 
 pub struct WebmailState {
-    users: Arc<UserQuarantineState>,
+    pub(crate) users: Arc<UserQuarantineState>,
     mail_root: PathBuf,
-    learner: Option<crate::spam_learn::Learner>,
+    pub(crate) learner: Option<crate::spam_learn::Learner>,
     /// Set once submission is configured; sending is refused until then.
     submit: std::sync::OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
     /// The users' Sieve scripts (`SIEVE_STORE_DIR`); settings need it.
     sieve: Option<Arc<crate::sieve_store::SieveLibrary>>,
     /// Preferences and password changes.
-    pool: Option<sqlx::PgPool>,
+    pub(crate) pool: Option<sqlx::PgPool>,
     /// CalDAV data root: answered invitations go to the default calendar.
     dav_root: Option<PathBuf>,
     /// authserv-id of the MX's own `Authentication-Results`; only those are
@@ -300,7 +304,7 @@ impl WebmailState {
         )
     }
 
-    fn open_address(&self, address: &str) -> Result<UserMailbox, Response> {
+    pub(crate) fn open_address(&self, address: &str) -> Result<UserMailbox, Response> {
         let (username, domain) = address
             .split_once('@')
             .ok_or_else(|| reply(StatusCode::UNAUTHORIZED, "sign in first"))?;
@@ -543,7 +547,7 @@ where
     }
 }
 
-fn has(flags: &[String], flag: &str) -> bool {
+pub(crate) fn has(flags: &[String], flag: &str) -> bool {
     flags.iter().any(|f| f.eq_ignore_ascii_case(flag))
 }
 
