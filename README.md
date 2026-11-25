@@ -705,13 +705,28 @@ dependency/            Dependency inventory and CVE audit
   the mailbox crosses 80 % and 95 % of its quota; they need `QUOTA_STORE_DIR`
   and use the usage of the last recalculation (`QUOTA_STATE_INTERVAL_SECS`).
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
-  autodiscover and autoconfig for mail clients. ActiveSync (protocol 14.1)
-  sets the out-of-office reply from the phone (the same vacation setting as
-  webmail; refused while a hand-written Sieve script is active, no scheduled
-  replies, one reply for internal and external senders) and searches the address book of the user's own domain (up to 100
-  results). Drafts written on the phone (Sync Add/Change in Drafts, without
-  attachments) are filed like webmail drafts, but clients only send these
-  with protocol 16, which is not advertised yet.
+  autodiscover and autoconfig for mail clients. ActiveSync speaks protocol
+  2.5 to 16.1; each request is answered in the version its
+  `MS-ASProtocolVersion` header (or base64 request line) names, and clients
+  that name none or an unknown one get the 14.1 behaviour. It sets the
+  out-of-office reply from the phone: the same vacation setting as webmail
+  (refused while a hand-written Sieve script is active), optionally for a
+  time window (OofState 2, run by Sieve `currentdate`) and with a separate
+  reply for senders outside the user's domain (both external audiences
+  share it; webmail keeps both when it saves). Search covers the address
+  book of the user's own domain (up to 100 results). Drafts written on the
+  phone (Sync Add/Change in Drafts, with attachments added or deleted from
+  16.0) are filed like webmail drafts; an edit gets a new ServerId. 16.x
+  clients send mail from Drafts (Email2:Send): it goes through the same
+  submission as SendMail (sender, limits, outbound spam scan, queue), always
+  with a Sent copy, and the draft is then removed from Drafts (the phone is
+  told with the next Sync); when sending fails the draft stays. These
+  draft-handling choices are rmail's, the specification leaves them open.
+  For 16.x calendars, single occurrences are changed or deleted by
+  InstanceId (an edited copy or an EXDATE), elements a phone leaves out of a
+  change stay as stored, and the server returns the UID of new events.
+  SmartReply/SmartForward mark the original answered or forwarded
+  (Email2:LastVerbExecuted for 16.x).
 - **JMAP (minimal, off by default)**: with `JMAP_ENABLED=true`, a JMAP
   Core (RFC 8620) + Mail (RFC 8621) endpoint for the signed-in mailbox only:
   `GET /.well-known/jmap` (Session), `POST /jmap/api` and

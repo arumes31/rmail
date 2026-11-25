@@ -508,7 +508,7 @@ pub(super) fn uid_of(mailbox: &UserMailbox, folder: &str, unique: &str) -> Optio
 
 /// Remove draft `uid` for good (an autosave it replaced, or a sent draft).
 /// Best effort: a draft already gone is fine.
-pub(super) fn drop_draft(mailbox: &mut UserMailbox, uid: u32) {
+pub(crate) fn drop_draft(mailbox: &mut UserMailbox, uid: u32) {
     let marked = mailbox.store_flags(
         "Drafts",
         uid,
@@ -671,26 +671,55 @@ pub(crate) fn file_draft(
     Ok(uid)
 }
 
+/// A file of a phone draft: an attachment, or an inline image when `cid`
+/// is set and the draft has an HTML body.
+pub(crate) struct DraftFile {
+    pub(crate) name: String,
+    pub(crate) content_type: Option<String>,
+    pub(crate) data: Vec<u8>,
+    pub(crate) cid: Option<String>,
+}
+
+/// The fields of a draft written on a phone (ActiveSync).
+#[derive(Default)]
+pub(crate) struct PhoneDraft {
+    pub(crate) to: Vec<String>,
+    pub(crate) cc: Vec<String>,
+    pub(crate) bcc: Vec<String>,
+    pub(crate) subject: String,
+    pub(crate) text: String,
+    pub(crate) html: Option<String>,
+    pub(crate) in_reply_to: Option<String>,
+    pub(crate) references: Option<String>,
+    pub(crate) files: Vec<DraftFile>,
+}
+
 /// A draft written on a phone (ActiveSync), built and checked like webmail's.
 /// Bcc is kept as a header: drafts are never submitted as stored.
-pub(crate) fn compose_draft(
-    from: &str,
-    to: Vec<String>,
-    cc: Vec<String>,
-    bcc: Vec<String>,
-    subject: String,
-    text: String,
-    html: Option<String>,
-) -> Result<Vec<u8>, &'static str> {
-    let bcc_header =
-        (!bcc.is_empty()).then(|| format!("Bcc: {}\r\n", clean_header(&bcc.join(", "))));
+pub(crate) fn compose_draft(from: &str, draft: PhoneDraft) -> Result<Vec<u8>, &'static str> {
+    use base64::Engine as _;
+    let bcc_header = (!draft.bcc.is_empty())
+        .then(|| format!("Bcc: {}\r\n", clean_header(&draft.bcc.join(", "))));
+    let attachments = draft
+        .files
+        .into_iter()
+        .map(|file| Upload {
+            name: file.name,
+            content_type: file.content_type,
+            data: base64::engine::general_purpose::STANDARD.encode(&file.data),
+            cid: file.cid,
+        })
+        .collect();
     let request = SendRequest {
-        to,
-        cc,
-        bcc,
-        subject,
-        text,
-        html,
+        to: draft.to,
+        cc: draft.cc,
+        bcc: draft.bcc,
+        subject: draft.subject,
+        text: draft.text,
+        html: draft.html,
+        in_reply_to: draft.in_reply_to,
+        references: draft.references,
+        attachments,
         ..SendRequest::default()
     };
     let (message, _) = compose(from, &request, crate::util::unix_now())?;

@@ -110,7 +110,10 @@ use account::*;
 use actions::*;
 pub(crate) use actions::{maildir_unique, move_and_learn};
 use compose::*;
-pub(crate) use compose::{base64_lines, compose_draft, encode_header, file_copy, file_draft};
+pub(crate) use compose::{
+    DraftFile, PhoneDraft, base64_lines, compose_draft, drop_draft, encode_header, file_copy,
+    file_draft,
+};
 use folders::*;
 use invites::*;
 use list::*;
@@ -121,7 +124,7 @@ use prefs::*;
 use read::*;
 pub(crate) use read::{listed_attachment, percent_encode};
 use settings::*;
-pub(crate) use settings::{settings_script, stored_settings};
+pub(crate) use settings::{ExternalReply, settings_script, stored_settings};
 
 const MAX_PAGE: usize = 200;
 const MAX_UIDS: usize = 1000;

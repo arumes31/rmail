@@ -122,13 +122,17 @@ pub fn sync(directory: &Path, files: &[&str]) -> Result<UidMap, UidListError> {
     }
     let lock = Lock::acquire(directory, FILE)?;
     // Re-read under the lock: another session may have added entries.
-    let mut parsed = read(directory)?.unwrap_or_else(|| Parsed {
+    let stored = read(directory)?;
+    // A new list is written even for an empty folder: its UIDVALIDITY must
+    // stay the same until the first message arrives.
+    let new = stored.is_none();
+    let mut parsed = stored.unwrap_or_else(|| Parsed {
         validity: fresh_validity(),
         next: 1,
         extra_header: Vec::new(),
         entries: HashMap::new(),
     });
-    if all_listed(&parsed) {
+    if all_listed(&parsed) && !new {
         return Ok(map(&parsed, files));
     }
     for file in files {
@@ -287,6 +291,15 @@ impl Drop for Lock<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_folder_keeps_its_uidvalidity() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = sync(dir.path(), &[]).unwrap().validity;
+        assert!(dir.path().join(FILE).exists(), "written at once");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(sync(dir.path(), &[]).unwrap().validity, first);
+    }
 
     #[test]
     fn keeps_dovecot_uids_and_only_grows() {

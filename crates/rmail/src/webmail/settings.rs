@@ -15,6 +15,23 @@ pub(crate) struct Vacation {
     pub(crate) message: String,
     #[serde(default = "default_days")]
     pub(super) days: u64,
+    /// Reply only from `start` until before `end` (Unix seconds, UTC); set
+    /// by ActiveSync (OofState 2), kept by webmail saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) end: Option<u64>,
+    /// Senders outside `domain` get this reply instead of `message` (none
+    /// when it is empty); set by ActiveSync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) external: Option<ExternalReply>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub(crate) struct ExternalReply {
+    pub(crate) domain: String,
+    #[serde(default)]
+    pub(crate) message: String,
 }
 
 pub(super) fn default_days() -> u64 {
@@ -29,8 +46,23 @@ impl Default for Vacation {
             subject: String::new(),
             message: String::new(),
             days: default_days(),
+            start: None,
+            end: None,
+            external: None,
         }
     }
+}
+
+/// RFC 5260 `iso8601` text of Unix seconds in UTC, as `currentdate :zone "+0000"` gives it.
+fn iso8601_utc(secs: u64) -> String {
+    let (y, m, d) = crate::util::civil_from_days((secs / 86_400) as i64);
+    let s = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00",
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -120,6 +152,7 @@ pub(crate) fn settings_script(settings: &MailSettings) -> Result<String, &'stati
     let mut fileinto = false;
     let mut copy = false;
     let mut body_test = false;
+    let mut window = false;
     // First, so later rules and automatic replies never see spam.
     if settings.spam_to_junk {
         fileinto = true;
@@ -215,11 +248,45 @@ pub(crate) fn settings_script(settings: &MailSettings) -> Result<String, &'stati
         } else {
             format!(":subject {} ", sieve_string(subject))
         };
-        body.push_str(&format!(
-            "vacation :days {} {subject}{};\n",
-            vacation.days.clamp(1, 30),
-            sieve_string(message)
-        ));
+        let reply = |text: &str| {
+            format!(
+                "vacation :days {} {subject}{};",
+                vacation.days.clamp(1, 30),
+                sieve_string(text)
+            )
+        };
+        let mut action = reply(message);
+        if let Some(external) = &vacation.external {
+            let domain = external.domain.trim();
+            let outside = external.message.trim();
+            if domain.is_empty() || domain.len() > 253 || outside.len() > 8000 {
+                return Err("check the out-of-office message for outside senders");
+            }
+            let other = if outside.is_empty() {
+                String::new()
+            } else {
+                format!(" else {{ {} }}", reply(outside))
+            };
+            action = format!(
+                "if address :domain :is \"from\" {} {{ {action} }}{other}",
+                sieve_string(domain)
+            );
+        }
+        match (vacation.start, vacation.end) {
+            (None, None) => {}
+            (Some(start), Some(end)) if start < end => {
+                window = true;
+                action = format!(
+                    "if allof (currentdate :zone \"+0000\" :value \"ge\" \"iso8601\" {}, \
+currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" {}) {{ {action} }}",
+                    sieve_string(&iso8601_utc(start)),
+                    sieve_string(&iso8601_utc(end))
+                );
+            }
+            _ => return Err("the out-of-office end must be after its start"),
+        }
+        body.push_str(&action);
+        body.push('\n');
     }
     // Always a script: with none, delivery files MX-marked spam in Junk.
     if body.is_empty() {
@@ -237,6 +304,10 @@ pub(crate) fn settings_script(settings: &MailSettings) -> Result<String, &'stati
     }
     if vacation.enabled {
         extensions.push("\"vacation\"");
+    }
+    if window {
+        extensions.push("\"date\"");
+        extensions.push("\"relational\"");
     }
     let json = serde_json::to_string(settings).map_err(|_| "settings cannot be stored")?;
     let mut script = format!("{SETTINGS_MARKER}{json}\n");

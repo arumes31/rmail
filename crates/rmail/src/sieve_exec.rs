@@ -8,7 +8,9 @@
 //! Supported actions: `if`/`elsif`/`else`, `stop`, `keep`, `discard`,
 //! `fileinto`, `redirect` and `reject`. Supported tests: `true`, `false`,
 //! `allof`, `anyof`, `not`, `exists`, `header`, `address`, `envelope`,
-//! `size` and `body` (`:raw` and `:text`, over the first 512 KiB of text). Everything else (including `:regex`, `:count`/`:value` relations,
+//! `size`, `body` (`:raw` and `:text`, over the first 512 KiB of text) and
+//! `currentdate` (with `:value` relations, for timed out-of-office replies).
+//! Everything else (including `:regex`, other `:count`/`:value` relations,
 //! `i;ascii-numeric` and the extension actions) is reported as
 //! [`EvalError::Unsupported`] so a caller can refuse the script instead of
 //! silently dropping its effect.
@@ -323,7 +325,83 @@ fn check_test(test: &Test) -> Result<(), EvalError> {
             crate::sieve::BodyTransform::Content(_) => Err(EvalError::Unsupported),
             _ => check_options(options),
         },
+        Test::CurrentDate {
+            options,
+            part,
+            zone,
+            ..
+        } => {
+            check_date_options(options)?;
+            current_part(*part, *zone, 0).map(|_| ())
+        }
         _ => Err(EvalError::Unsupported),
+    }
+}
+
+/// `currentdate` takes `:value` relations (out-of-office windows) besides
+/// the plain match types; `:count` and numeric comparison stay unsupported.
+fn check_date_options(options: &MatchOptions) -> Result<(), EvalError> {
+    let value_relation = options
+        .relation
+        .is_none_or(|r| r.kind == crate::sieve::RelationKind::Value);
+    if !value_relation
+        || options.comparator == Comparator::AsciiNumeric
+        || options.match_type == MatchType::Regex
+    {
+        return Err(EvalError::Unsupported);
+    }
+    Ok(())
+}
+
+/// The RFC 5260 date part of `now` (Unix seconds) in `zone`.
+/// shortcut: the server's local zone is taken as UTC; scripts written by
+/// rmail always name `:zone "+0000"`.
+fn current_part(
+    part: crate::sieve::DatePart,
+    zone: crate::sieve::ZoneSpec,
+    now: u64,
+) -> Result<String, EvalError> {
+    use crate::sieve::{DatePart, ZoneSpec};
+    let offset = match zone {
+        ZoneSpec::Fixed { offset_minutes } => i64::from(offset_minutes),
+        ZoneSpec::Local | ZoneSpec::Original => 0,
+    };
+    let secs = now as i64 + offset * 60;
+    let days = secs.div_euclid(86_400);
+    let time = secs.rem_euclid(86_400);
+    let (y, m, d) = crate::util::civil_from_days(days);
+    let (h, min, s) = (time / 3600, time / 60 % 60, time % 60);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let (oh, om) = (offset.abs() / 60, offset.abs() % 60);
+    Ok(match part {
+        DatePart::Year => format!("{y:04}"),
+        DatePart::Month => format!("{m:02}"),
+        DatePart::Day => format!("{d:02}"),
+        DatePart::Date => format!("{y:04}-{m:02}-{d:02}"),
+        DatePart::Hour => format!("{h:02}"),
+        DatePart::Minute => format!("{min:02}"),
+        DatePart::Second => format!("{s:02}"),
+        DatePart::Time => format!("{h:02}:{min:02}:{s:02}"),
+        DatePart::Iso8601 => {
+            format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}{sign}{oh:02}:{om:02}")
+        }
+        DatePart::Zone => format!("{sign}{oh:02}{om:02}"),
+        DatePart::Weekday => (days + 4).rem_euclid(7).to_string(),
+        DatePart::Julian | DatePart::Std11 => return Err(EvalError::Unsupported),
+    })
+}
+
+/// `:value` relation of `value` to `key` (both case-folded as the comparator says).
+fn relation_holds(value: &str, key: &str, op: crate::sieve::RelationOp) -> bool {
+    use crate::sieve::RelationOp;
+    let order = value.cmp(key);
+    match op {
+        RelationOp::Gt => order.is_gt(),
+        RelationOp::Ge => order.is_ge(),
+        RelationOp::Lt => order.is_lt(),
+        RelationOp::Le => order.is_le(),
+        RelationOp::Eq => order.is_eq(),
+        RelationOp::Ne => order.is_ne(),
     }
 }
 
@@ -570,6 +648,25 @@ fn evaluate(
                     any_key(message.body_text(), keys, options, work)
                 }
                 crate::sieve::BodyTransform::Content(_) => Err(EvalError::Unsupported),
+            }
+        }
+        Test::CurrentDate {
+            options,
+            zone,
+            part,
+            keys,
+            ..
+        } => {
+            check_date_options(options)?;
+            let value = current_part(*part, *zone, crate::util::unix_now())?;
+            match options.relation {
+                Some(relation) => {
+                    let value = casefold(&value, options);
+                    Ok(keys
+                        .iter()
+                        .any(|key| relation_holds(&value, &casefold(key, options), relation.op)))
+                }
+                None => any_key(&value, keys, options, work),
             }
         }
         _ => Err(EvalError::Unsupported),
@@ -991,6 +1088,44 @@ mod tests {
         .unwrap();
         assert!(outcome.actions.is_empty());
         assert!(outcome.implicit_keep);
+    }
+
+    #[test]
+    fn currentdate_windows_run_in_utc() {
+        use crate::sieve::{DatePart, ZoneSpec};
+        // 2024-02-29T23:30:05Z, a Thursday.
+        let now = 1_709_249_405;
+        let utc = ZoneSpec::Fixed { offset_minutes: 0 };
+        assert_eq!(
+            current_part(DatePart::Iso8601, utc, now).unwrap(),
+            "2024-02-29T23:30:05+00:00"
+        );
+        assert_eq!(current_part(DatePart::Weekday, utc, now).unwrap(), "4");
+        let ahead = ZoneSpec::Fixed { offset_minutes: 90 };
+        assert_eq!(
+            current_part(DatePart::Date, ahead, now).unwrap(),
+            "2024-03-01"
+        );
+        assert_eq!(current_part(DatePart::Zone, ahead, now).unwrap(), "+0130");
+        let window = |start: &str, end: &str| {
+            format!(
+                "require [\"date\", \"relational\"];\n\
+if allof (currentdate :zone \"+0000\" :value \"ge\" \"iso8601\" \"{start}\", \
+currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" \"{end}\") {{ discard; }}\n"
+            )
+        };
+        let inside = run_script(
+            &window("2000-01-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"),
+            MESSAGE,
+        )
+        .unwrap();
+        assert_eq!(inside.actions, vec![Action::Discard]);
+        let past = run_script(
+            &window("2000-01-01T00:00:00+00:00", "2001-01-01T00:00:00+00:00"),
+            MESSAGE,
+        )
+        .unwrap();
+        assert!(past.actions.is_empty());
     }
 
     #[test]

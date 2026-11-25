@@ -1,11 +1,13 @@
-//! ActiveSync (protocol 14.1, MS-ASCMD) for mail on phones:
+//! ActiveSync (protocols up to 16.1, MS-ASCMD) for mail on phones:
 //! FolderSync, Sync (new mail, read flags, deletes, fetch), Ping (push),
 //! SendMail / SmartReply / SmartForward, MoveItems, GetItemEstimate,
 //! ItemOperations (bodies, attachments), Settings (with Oof: the webmail
-//! vacation reply), Search (GAL of the user's own domain) and Provision.
-//! Drafts saved with Sync Add/Change in Drafts are handled, but 16.x
-//! clients would send them and 16.x is not advertised (calendar and
-//! AirSyncBase changes are not mapped).
+//! vacation reply, timed and with an outside-sender reply), Search (GAL of
+//! the user's own domain) and Provision. Each request is answered in the
+//! version it names (MS-ASProtocolVersion; 14.1 when none). 16.x adds drafts
+//! with attachments sent from Drafts (Email2:Send, through SendMail's path),
+//! the Email2 draft/reply-state elements, InstanceId occurrences and
+//! AirSyncBase:Location in calendars.
 //!
 //! ```text
 //! OPTIONS|POST /Microsoft-Server-ActiveSync?Cmd=…&DeviceId=…&DeviceType=…
@@ -59,7 +61,7 @@ use crate::user_mailbox::UserMailbox;
 use crate::wbxml::{self, Element};
 
 const PATH: &str = "/Microsoft-Server-ActiveSync";
-const VERSIONS: &str = "2.5,12.0,12.1,14.0,14.1";
+const VERSIONS: &str = "2.5,12.0,12.1,14.0,14.1,16.0,16.1";
 const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,MoveItems,GetItemEstimate,Settings,Search,Ping,ItemOperations,Provision,MeetingResponse";
 const WBXML: &str = "application/vnd.ms-sync.wbxml";
 const MAX_REQUEST: usize = 60 * 1024 * 1024; // 50 MiB SendMail plus WBXML framing
@@ -85,6 +87,13 @@ const PING_CHECK: Duration = Duration::from_secs(20);
 /// Partnerships per user; each one is a state directory on disk.
 const MAX_DEVICES: usize = 50;
 
+/// `(ClientId, FileReference)` of an attachment a phone added to a draft.
+type AttachmentRef = (String, String);
+
+/// Tests: one submitted message, `(recipients, message)`.
+#[cfg(test)]
+type Submitted = (Vec<String>, Vec<u8>);
+
 pub struct ActiveSync {
     mail_root: PathBuf,
     state_root: PathBuf,
@@ -100,6 +109,9 @@ pub struct ActiveSync {
     sieve: Option<Arc<crate::sieve_store::SieveLibrary>>,
     /// Directory for the address book (Search in the GAL).
     pool: Option<sqlx::PgPool>,
+    /// Tests: messages "submitted" (recipients, message) instead of the queue.
+    #[cfg(test)]
+    outbox: Option<std::sync::Mutex<Vec<Submitted>>>,
 }
 
 impl ActiveSync {
@@ -121,6 +133,8 @@ impl ActiveSync {
             learner: None,
             sieve: None,
             pool: None,
+            #[cfg(test)]
+            outbox: None,
         }
     }
 
@@ -209,6 +223,24 @@ struct EasQuery {
     device_type: String,
     #[serde(rename = "SaveInSent", default)]
     save_in_sent: String,
+    /// Protocol version byte of a base64 request line (141 = 14.1).
+    #[serde(skip)]
+    version: Option<u8>,
+}
+
+/// Protocol version of a request times ten (141 = 14.1): the
+/// MS-ASProtocolVersion header or the base64 request line's byte; 14.1
+/// when neither names a known version, so older clients behave as before.
+fn protocol_version(header: Option<&str>, encoded: Option<u8>) -> u16 {
+    let known = [25u16, 120, 121, 140, 141, 160, 161];
+    let from_header = header.and_then(|v| {
+        let (major, minor) = v.trim().split_once('.')?;
+        Some(major.parse::<u16>().ok()? * 10 + minor.parse::<u16>().ok()?)
+    });
+    from_header
+        .or(encoded.map(u16::from))
+        .filter(|v| known.contains(v))
+        .unwrap_or(141)
 }
 
 /// MS-ASHTTP 2.2.1.1.1.1: the request line as base64 binary (Windows
@@ -249,7 +281,7 @@ fn base64_query(raw: &str) -> Option<EasQuery> {
         at += n;
         Some(slice)
     };
-    let _version = take(1)?;
+    let version = take(1)?[0];
     let command = *COMMANDS.get(usize::from(take(1)?[0]))?;
     let _locale = take(2)?;
     let id_len = usize::from(take(1)?[0]);
@@ -263,6 +295,7 @@ fn base64_query(raw: &str) -> Option<EasQuery> {
         device_id,
         device_type,
         save_in_sent: String::new(),
+        version: Some(version),
     };
     // Parameters: tag, length, value. Tag 7 = Options (bit 0x01 SaveInSent).
     while let Some(tag) = take(1) {
@@ -306,7 +339,7 @@ fn unauthorized() -> Response {
 
 fn with_eas_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
-    headers.insert("MS-Server-ActiveSync", HeaderValue::from_static("14.1"));
+    headers.insert("MS-Server-ActiveSync", HeaderValue::from_static("16.1"));
     headers.insert("MS-ASProtocolVersions", HeaderValue::from_static(VERSIONS));
     headers.insert("MS-ASProtocolCommands", HeaderValue::from_static(COMMANDS));
     response
@@ -459,10 +492,19 @@ async fn endpoint(
             "SendMail" | "SmartReply" | "SmartForward"
         )
     });
+    let version = protocol_version(
+        headers
+            .get("MS-ASProtocolVersion")
+            .and_then(|v| v.to_str().ok()),
+        query.version,
+    );
+    let grant = Arc::new(grant);
     let session = Session {
         state: state.clone(),
         address,
         device_dir,
+        version,
+        grant: Some(grant.clone()),
     };
     let response = match query.cmd.as_str() {
         "FolderSync" => {
@@ -502,13 +544,7 @@ async fn endpoint(
         "SendMail" | "SmartReply" | "SmartForward" => {
             let save = query.save_in_sent.eq_ignore_ascii_case("T");
             session
-                .send(
-                    &query.cmd,
-                    Arc::new(grant),
-                    request,
-                    is_mime.then_some(body),
-                    save,
-                )
+                .send(&query.cmd, request, is_mime.then_some(body), save)
                 .await
         }
         _ => StatusCode::NOT_IMPLEMENTED.into_response(),
@@ -622,6 +658,10 @@ struct CollectionState {
     /// retried request answers with them instead of filing copies.
     #[serde(default)]
     added: BTreeMap<String, u32>,
+    /// Drafts sent with Email2:Send (`c:<ClientId>` or `s:<UID>` -> draft
+    /// UID), newest last: a retried request never sends them twice.
+    #[serde(default)]
+    sent: Vec<(String, u32)>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -634,6 +674,10 @@ struct Session {
     state: Arc<ActiveSync>,
     address: String,
     device_dir: PathBuf,
+    /// Protocol version times ten (141, 160, 161).
+    version: u16,
+    /// The sign-in, for mail sent from Drafts (EAS 16 Sync with Send).
+    grant: Option<Arc<crate::smtp_auth::SmtpAuthGrant>>,
 }
 
 impl Session {
@@ -818,6 +862,8 @@ impl Session {
             return reply("0", "3"); // folder was recreated: start over
         }
         let mut held = base.items.clone();
+        // Sent drafts: deleted on the phone with the next Sync, not this one.
+        let mut deferred = HashSet::new();
         let mut responses = Element::new("AirSync:Responses");
         // Phone -> server changes.
         if let Some(commands) = request.child("AirSync:Commands") {
@@ -830,31 +876,56 @@ impl Session {
                 if command.name == "AirSync:Add" {
                     let client_id = command.child_text("AirSync:ClientId").unwrap_or("");
                     drafts += 1;
+                    let send = self.version >= 160 && command.child("Email2:Send").is_some();
+                    let sent_key = format!("c:{client_id}");
+                    let sent_before = state
+                        .sent
+                        .iter()
+                        .find(|(key, _)| *key == sent_key)
+                        .map(|(_, uid)| *uid);
                     let retried = state
                         .added
                         .get(client_id)
                         .copied()
                         .filter(|uid| snapshot.messages.iter().any(|m| m.uid == *uid));
+                    let mut references = Vec::new();
                     let saved = if client_id.is_empty() || client_id.len() > 64 {
                         Err("6")
                     } else if drafts > MAX_WINDOW {
                         Err("5")
-                    } else if let Some(uid) = retried {
+                    } else if let Some(uid) = sent_before.or(retried) {
                         Ok(uid)
                     } else {
                         self.save_draft(mailbox, folder, command, None)
+                            .and_then(|(uid, refs)| {
+                                references = refs;
+                                if send {
+                                    self.send_draft(mailbox, folder, uid)?;
+                                    remember_sent(&mut state, sent_key, uid, &path);
+                                }
+                                Ok(uid)
+                            })
                     };
-                    if let Ok(uid) = saved {
+                    let sent = send && saved.is_ok();
+                    if let (Ok(uid), false) = (saved, sent) {
                         added_now.insert(client_id.to_owned(), uid);
                     }
                     let mut added = Element::new("AirSync:Add")
                         .with(Element::text("AirSync:ClientId", client_id));
                     match saved {
                         Ok(uid) => {
-                            // Held already, so it is not sent back as a new item.
+                            // Held already, so it is not sent back as a new item;
+                            // a sent draft is deleted on the phone next Sync,
+                            // once the phone has its ServerId.
                             held.insert(uid, true);
+                            if sent {
+                                deferred.insert(uid);
+                            }
                             added.push(Element::text("AirSync:ServerId", server_id(folder, uid)));
                             added.push(Element::text("AirSync:Status", "1"));
+                            if !references.is_empty() {
+                                added.push(attachment_references(&references));
+                            }
                         }
                         Err(status) => added.push(Element::text("AirSync:Status", status)),
                     }
@@ -903,28 +974,57 @@ impl Session {
                                 flags: vec!["\\Flagged".into()],
                             });
                         }
-                        let edited = command.child("Email2:Send").is_some()
+                        let send = self.version >= 160 && command.child("Email2:Send").is_some();
+                        let edited = (command.child("Email2:Send").is_some() && !send)
                             || data.is_some_and(|d| {
-                                d.children.iter().any(|c| DRAFT_FIELDS.contains(&c.name))
+                                d.children.iter().any(|c| {
+                                    DRAFT_FIELDS.contains(&c.name)
+                                        || c.name == "AirSyncBase:Attachments"
+                                })
                             });
-                        if edited {
+                        let sent_key = format!("s:{uid}");
+                        if send && state.sent.iter().any(|(key, _)| *key == sent_key) {
+                            continue; // a retry: sent already
+                        }
+                        if edited || send {
                             drafts += 1;
+                            let mut references = Vec::new();
                             let saved = if drafts > MAX_WINDOW {
                                 Err("5")
+                            } else if edited {
+                                self.save_draft(mailbox, folder, command, Some(uid)).map(
+                                    |(new, refs)| {
+                                        references = refs;
+                                        new
+                                    },
+                                )
+                            } else if folder == "Drafts" {
+                                Ok(uid) // sent as stored
                             } else {
-                                self.save_draft(mailbox, folder, command, Some(uid))
+                                Err("6")
                             };
+                            let done = saved.and_then(|new| {
+                                if send {
+                                    self.send_draft(mailbox, folder, new)?;
+                                    remember_sent(&mut state, sent_key, new, &path);
+                                }
+                                Ok(())
+                            });
                             // The old UID stays held: this response deletes it
-                            // and adds the new copy.
-                            if let Err(status) = saved {
-                                responses.push(
-                                    Element::new("AirSync:Change")
-                                        .with(Element::text(
-                                            "AirSync:ServerId",
-                                            server_id(folder, uid),
-                                        ))
-                                        .with(Element::text("AirSync:Status", status)),
-                                );
+                            // (and adds the new copy of an edited draft).
+                            let mut response = Element::new("AirSync:Change")
+                                .with(Element::text("AirSync:ServerId", server_id(folder, uid)));
+                            match done {
+                                Err(status) => {
+                                    response.push(Element::text("AirSync:Status", status));
+                                    responses.push(response);
+                                }
+                                Ok(()) if !references.is_empty() && !send => {
+                                    response.push(Element::text("AirSync:Status", "1"));
+                                    response.push(attachment_references(&references));
+                                    responses.push(response);
+                                }
+                                Ok(()) => {}
                             }
                         }
                     }
@@ -933,7 +1033,19 @@ impl Session {
                         let moved = deletes_as_moves
                             && folder != trash
                             && mailbox.copy(folder, &[uid], trash, true).is_ok();
-                        if !moved {
+                        // Expunge only removes messages marked \Deleted.
+                        if !moved
+                            && mailbox
+                                .store_flags(
+                                    folder,
+                                    uid,
+                                    &FlagUpdate {
+                                        mode: StoreMode::Add,
+                                        flags: vec!["\\Deleted".into()],
+                                    },
+                                )
+                                .is_ok()
+                        {
                             let _ = mailbox.expunge(folder, &[uid]);
                         }
                         held.remove(&uid);
@@ -946,7 +1058,12 @@ impl Session {
                                 let mut message = message.clone();
                                 let _ = mailbox.load_body(folder, &mut message);
                                 fetched.push(Element::text("AirSync:Status", "1"));
-                                fetched.push(application_data(&message, &state, folder));
+                                fetched.push(application_data(
+                                    &message,
+                                    &state,
+                                    folder,
+                                    self.version,
+                                ));
                             }
                             None => fetched.push(Element::text("AirSync:Status", "8")),
                         }
@@ -985,7 +1102,7 @@ impl Session {
                 .collect();
             let gone: Vec<u32> = held
                 .keys()
-                .filter(|uid| !present.contains_key(uid))
+                .filter(|uid| !present.contains_key(uid) && !deferred.contains(*uid))
                 .copied()
                 .collect();
             let mut sent = 0;
@@ -1040,7 +1157,7 @@ impl Session {
                             "AirSync:ServerId",
                             server_id(folder, message.uid),
                         ))
-                        .with(application_data(&message, &state, folder)),
+                        .with(application_data(&message, &state, folder, self.version)),
                 );
                 held.insert(
                     message.uid,
@@ -1072,26 +1189,27 @@ impl Session {
     }
 
     /// A draft written on the phone (EAS 16 Sync Add/Change in Drafts), filed
-    /// like webmail drafts; `Err` is the item status.
-    /// shortcut: no attachments or Email2:Send (phones send with SendMail); an
-    /// edit gets a new UID (Delete + Add on the phone) and loses In-Reply-To/
-    /// References, and a retried edit gets status 8 (the old UID is gone).
-    /// Fix these before advertising 16.x.
+    /// like webmail drafts: its UID and, per attachment the request added,
+    /// `(ClientId, FileReference)`. `Err` is the item status.
+    /// shortcut: an edit gets a new UID (Delete + Add on the phone) and a
+    /// retried edit gets status 8 (the old UID is gone); stable ServerIds
+    /// need a per-folder UID map.
     fn save_draft(
         &self,
         mailbox: &mut UserMailbox,
         folder: &str,
         command: &Element,
         replace: Option<u32>,
-    ) -> Result<u32, &'static str> {
-        // Send sits beside ApplicationData (MS-ASEMAIL); only plain and HTML
-        // bodies are mapped. Both refused before anything is touched.
+    ) -> Result<(u32, Vec<AttachmentRef>), &'static str> {
+        // Only plain and HTML bodies are mapped; Send and attachment changes
+        // exist from 16.0 on. All refused before anything is touched.
         let data = command.child("AirSync:ApplicationData").ok_or("6")?;
         let body_type = data
             .child("AirSyncBase:Body")
             .map(|b| b.child_text("AirSyncBase:Type"));
+        let changes = data.child("AirSyncBase:Attachments");
         if folder != "Drafts"
-            || command.child("Email2:Send").is_some()
+            || (self.version < 160 && (command.child("Email2:Send").is_some() || changes.is_some()))
             || body_type.is_some_and(|t| !matches!(t, Some("1" | "2")))
         {
             return Err("6");
@@ -1100,22 +1218,27 @@ impl Session {
             Some(uid) => Some(load_message(mailbox, folder, uid).ok_or("8")?),
             None => None,
         };
-        // Rebuilding would drop attachments and inline images: refuse the edit.
-        if old.as_ref().is_some_and(|m| {
-            crate::mime::parts(&m.raw)
-                .iter()
-                .any(|p| p.attachment || p.content_id.is_some())
-        }) {
-            return Err("6");
-        }
         // Fields the phone left out keep their stored value.
         let raw = old.as_ref().map_or(&[][..], |m| &m.raw[..]);
         let fields = crate::mime::header_fields(crate::mime::split(raw).0);
+        let stored = |header: &str| {
+            crate::mime::header(&fields, header)
+                .map(crate::mime::decode_words)
+                .unwrap_or_default()
+        };
         let pick = |element: &str, header: &str| match data.child(element) {
             Some(value) => value.value().unwrap_or_default(),
-            None => crate::mime::header(&fields, header)
-                .map(crate::mime::decode_words)
-                .unwrap_or_default(),
+            None => stored(header),
+        };
+        let parts = old
+            .as_ref()
+            .map(|m| crate::mime::parts(&m.raw))
+            .unwrap_or_default();
+        let is_body = |p: &crate::mime::Part| {
+            !p.attachment
+                && p.filename.is_none()
+                && p.content_id.is_none()
+                && (p.media_type == "text/plain" || p.media_type == "text/html")
         };
         let (text, html) = match data.child("AirSyncBase:Body") {
             Some(body) => {
@@ -1133,39 +1256,185 @@ impl Session {
                 }
             }
             None => {
-                let parts = old
-                    .as_ref()
-                    .map(|m| crate::mime::parts(&m.raw))
-                    .unwrap_or_default();
                 let text = |media: &str| {
                     parts
                         .iter()
-                        .find(|p| !p.attachment && p.media_type == media)
+                        .find(|p| is_body(p) && p.media_type == media)
                         .map(crate::mime::Part::text)
                 };
                 (text("text/plain").unwrap_or_default(), text("text/html"))
             }
         };
+        // Stored files stay unless the phone deleted them (by FileReference).
+        let deleted: HashSet<usize> = changes
+            .iter()
+            .flat_map(|c| c.children_named("AirSyncBase:Delete"))
+            .filter_map(|d| d.child_text("AirSyncBase:FileReference"))
+            .filter_map(|reference| {
+                let (rest, index) = reference.rsplit_once(':')?;
+                (split_id(rest) == Some((folder, replace?))).then_some(())?;
+                index.parse().ok()
+            })
+            .collect();
+        let mut files = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            if is_body(part) || deleted.contains(&index) {
+                continue;
+            }
+            files.push(crate::webmail::DraftFile {
+                name: part
+                    .filename
+                    .clone()
+                    .unwrap_or_else(|| format!("part-{index}")),
+                content_type: Some(part.media_type.clone()),
+                data: part.body.clone(),
+                cid: part.content_id.clone().filter(|_| !part.attachment),
+            });
+        }
+        let mut added = Vec::new();
+        for add in changes
+            .iter()
+            .flat_map(|c| c.children_named("AirSyncBase:Add"))
+        {
+            let client = add
+                .child_text("AirSyncBase:ClientId")
+                .filter(|c| !c.is_empty() && c.len() <= 64)
+                .ok_or("6")?;
+            let content = add
+                .child("AirSyncBase:Content")
+                .and_then(|c| {
+                    c.opaque
+                        .clone()
+                        .or_else(|| c.text.clone().map(String::into_bytes))
+                })
+                .ok_or("6")?;
+            let name = add
+                .child("AirSyncBase:DisplayName")
+                .and_then(Element::value)
+                .filter(|n| !n.trim().is_empty())
+                .ok_or("6")?;
+            let cid = add
+                .child_text("AirSyncBase:ContentId")
+                .filter(|_| add.child_text("AirSyncBase:IsInline") == Some("1"))
+                .map(|c| c.trim_matches(['<', '>']).to_owned());
+            added.push((client.to_owned(), content.clone()));
+            files.push(crate::webmail::DraftFile {
+                name,
+                content_type: add.child_text("AirSyncBase:ContentType").map(str::to_owned),
+                data: content,
+                cid,
+            });
+        }
+        let reference = |header: &str| Some(stored(header)).filter(|v| !v.trim().is_empty());
         let message = crate::webmail::compose_draft(
             &self.address,
-            addresses(&pick("Email:To", "to")),
-            addresses(&pick("Email:Cc", "cc")),
-            addresses(&pick("Email2:Bcc", "bcc")),
-            pick("Email:Subject", "subject"),
-            text,
-            html,
+            crate::webmail::PhoneDraft {
+                to: addresses(&pick("Email:To", "to")),
+                cc: addresses(&pick("Email:Cc", "cc")),
+                bcc: addresses(&pick("Email2:Bcc", "bcc")),
+                subject: pick("Email:Subject", "subject"),
+                text,
+                html,
+                in_reply_to: reference("in-reply-to"),
+                references: reference("references"),
+                files,
+            },
         )
         .map_err(|_| "6")?;
-        match crate::webmail::file_draft(
+        let uid = match crate::webmail::file_draft(
             &self.state.mail_root,
             &self.address,
             mailbox,
             &message,
             replace,
         ) {
-            Ok(Some(uid)) => Ok(uid),
-            _ => Err("5"),
+            Ok(Some(uid)) => uid,
+            _ => return Err("5"),
+        };
+        // The new parts, matched by content, give the added files' references.
+        let mut references = Vec::new();
+        if !added.is_empty() {
+            let parts = crate::mime::parts(&message);
+            let mut used = HashSet::new();
+            for (client, content) in added {
+                if let Some(index) = (0..parts.len()).find(|i| {
+                    !used.contains(i) && !is_body(&parts[*i]) && parts[*i].body == content
+                }) {
+                    used.insert(index);
+                    references.push((client, format!("{folder}:{uid}:{index}")));
+                }
+            }
         }
+        Ok((uid, references))
+    }
+
+    /// Send draft `uid` through SendMail's path (always with a Sent copy, as
+    /// Exchange does), then remove it from Drafts. The draft stays when the
+    /// submission fails. `Err` is the item status.
+    fn send_draft(
+        &self,
+        mailbox: &mut UserMailbox,
+        folder: &str,
+        uid: u32,
+    ) -> Result<(), &'static str> {
+        let message = load_message(mailbox, folder, uid).ok_or("8")?;
+        self.submit_mime(&message.raw, true)
+            .map_err(|failure| match failure {
+                SendFailure::Temporary | SendFailure::Unavailable => "5",
+                SendFailure::Invalid | SendFailure::Refused => "6",
+            })?;
+        // Only Drafts gets here (save_draft and Change + Send check it).
+        crate::webmail::drop_draft(mailbox, uid);
+        Ok(())
+    }
+
+    /// Submit a phone's message as the signed-in user: line ends fixed, Bcc
+    /// taken out of the header into the recipients, the same checks, limits
+    /// and queue as SMTP submission, and a Sent copy when `save`. Blocks.
+    fn submit_mime(&self, mime: &[u8], save: bool) -> Result<(), SendFailure> {
+        let (message, recipients) = strip_bcc(&crlf_lines(mime));
+        if recipients.is_empty() {
+            return Err(SendFailure::Invalid);
+        }
+        #[cfg(test)]
+        if let Some(outbox) = &self.state.outbox {
+            outbox
+                .lock()
+                .map_err(|_| SendFailure::Unavailable)?
+                .push((recipients, message.clone()));
+            return self.file_sent(&message, save);
+        }
+        let (Some((services, runtime)), Some(grant)) =
+            (self.state.submit.get().cloned(), self.grant.clone())
+        else {
+            return Err(SendFailure::Unavailable);
+        };
+        services
+            .submit_as(runtime, grant, &self.address, &recipients, &message)
+            .map_err(|failure| {
+                if failure.code < 500 {
+                    SendFailure::Temporary
+                } else {
+                    SendFailure::Refused
+                }
+            })?;
+        self.file_sent(&message, save)
+    }
+
+    fn file_sent(&self, message: &[u8], save: bool) -> Result<(), SendFailure> {
+        if save
+            && crate::webmail::file_copy(
+                &self.state.mail_root,
+                &self.address,
+                "Sent",
+                message,
+                &['S'],
+            )
+            .is_err()
+        {
+            eprintln!("activesync: could not file the Sent copy");
+        }
+        Ok(())
     }
 
     // ---- GetItemEstimate ----
@@ -1353,7 +1622,7 @@ impl Session {
         let mut state: CollectionState =
             read_json(&self.collection_path(folder)).unwrap_or_default();
         apply_options(&mut state, fetch.child("ItemOperations:Options"));
-        let mut data = application_data(&message, &state, folder);
+        let mut data = application_data(&message, &state, folder, self.version);
         data.name = "ItemOperations:Properties";
         Element::new("ItemOperations:Fetch")
             .with(Element::text("ItemOperations:Status", "1"))
@@ -1498,7 +1767,6 @@ impl Session {
     async fn send(
         self,
         command: &str,
-        grant: Arc<crate::smtp_auth::SmtpAuthGrant>,
         request: Option<Element>,
         raw: Option<Bytes>,
         save_query: bool,
@@ -1526,32 +1794,84 @@ impl Session {
         let Some(mime) = mime else {
             return status_reply("103"); // invalid request
         };
-        let Some((services, runtime)) = self.state.submit.get().cloned() else {
-            return status_reply("110");
+        let source = request
+            .as_ref()
+            .and_then(|doc| doc.child("ComposeMail:Source"))
+            .and_then(|source| {
+                let folder = source.child_text("ComposeMail:FolderId")?;
+                let uid = uid_of(source.child_text("ComposeMail:ItemId")?, folder)?;
+                Some((folder.to_owned(), uid))
+            });
+        let verb = match command {
+            "SmartReply" => Some("\\Answered"),
+            "SmartForward" => Some("$Forwarded"),
+            _ => None,
         };
-        let (message, recipients) = strip_bcc(&crlf_lines(&mime));
-        drop(mime);
-        if recipients.is_empty() {
-            return status_reply("103");
-        }
-        let sender = self.address.clone();
-        let mail_root = self.state.mail_root.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            services.submit_as(runtime, grant, &sender, &recipients, &message)?;
-            if save
-                && crate::webmail::file_copy(&mail_root, &sender, "Sent", &message, &['S']).is_err()
+            self.submit_mime(&mime, save)?;
+            // The original shows as answered or forwarded (LastVerbExecuted).
+            if let (Some((folder, uid)), Some(flag), Some(mut mailbox)) =
+                (source, verb, self.mailbox())
             {
-                eprintln!("activesync: could not file the Sent copy");
+                let _ = mailbox.store_flags(
+                    &folder,
+                    uid,
+                    &FlagUpdate {
+                        mode: StoreMode::Add,
+                        flags: vec![flag.into()],
+                    },
+                );
             }
-            Ok::<(), crate::lmtp::Failure>(())
+            Ok::<(), SendFailure>(())
         })
         .await;
         match outcome {
             Ok(Ok(())) => StatusCode::OK.into_response(),
-            Ok(Err(failure)) if failure.code < 500 => status_reply("111"),
+            Ok(Err(SendFailure::Invalid)) => status_reply("103"),
+            Ok(Err(SendFailure::Temporary)) => status_reply("111"),
             _ => status_reply("110"),
         }
     }
+}
+
+/// Note a draft sent with Email2:Send and save it at once: the Sync may
+/// still fail later, and its retry must not send the draft again.
+fn remember_sent(state: &mut CollectionState, key: String, uid: u32, path: &Path) {
+    state.sent.push((key, uid));
+    let excess = state.sent.len().saturating_sub(64);
+    state.sent.drain(..excess);
+    if write_json(path, &*state).is_err() {
+        eprintln!("activesync: could not record a sent draft");
+    }
+}
+
+/// `ApplicationData` with the FileReference of each attachment a Sync added.
+fn attachment_references(references: &[(String, String)]) -> Element {
+    let mut attachments = Element::new("AirSyncBase:Attachments");
+    for (client, reference) in references {
+        attachments.push(
+            Element::new("AirSyncBase:Attachment")
+                .with(Element::text("AirSyncBase:ClientId", client.as_str()))
+                .with(Element::text(
+                    "AirSyncBase:FileReference",
+                    reference.as_str(),
+                )),
+        );
+    }
+    Element::new("AirSync:ApplicationData").with(attachments)
+}
+
+/// Why a phone's message was not sent.
+#[derive(Debug)]
+enum SendFailure {
+    /// No recipients.
+    Invalid,
+    /// Submission is not configured.
+    Unavailable,
+    /// Refused for now (4xx, e.g. a sending limit).
+    Temporary,
+    /// Refused (5xx: sender, policy, content).
+    Refused,
 }
 
 fn folder_status(status: u8) -> Response {
@@ -1649,7 +1969,14 @@ fn apply_options(state: &mut CollectionState, options: Option<&Element>) {
 }
 
 /// Email `ApplicationData` for one message (headers, flags and body).
-fn application_data(message: &Message, state: &CollectionState, folder: &str) -> Element {
+/// `version` is the request's protocol version (x10): 16.x gets the
+/// Email2 draft and reply-state elements.
+fn application_data(
+    message: &Message,
+    state: &CollectionState,
+    folder: &str,
+    version: u16,
+) -> Element {
     let (head, _) = crate::mime::split(&message.raw);
     let fields = crate::mime::header_fields(head);
     let field = |name: &str| {
@@ -1753,7 +2080,7 @@ fn application_data(message: &Message, state: &CollectionState, folder: &str) ->
             data.push(attachments);
         }
     }
-    match meeting_request(&parts) {
+    match meeting_request(&parts, version) {
         Some(request) => {
             data.push(request);
             data.push(Element::text(
@@ -1774,7 +2101,51 @@ fn application_data(message: &Message, state: &CollectionState, folder: &str) ->
         "urn:content-classes:message",
     ));
     data.push(Element::text("AirSyncBase:NativeBodyType", native));
+    if version >= 160 {
+        let verb = if message.flags.iter().any(|f| f == "$Forwarded") {
+            Some("3")
+        } else if message.flags.iter().any(|f| f == "\\Answered") {
+            Some("1")
+        } else {
+            None
+        };
+        if let Some(verb) = verb {
+            data.push(Element::text("Email2:LastVerbExecuted", verb));
+        }
+        let draft = folder_type(folder) == 3;
+        data.push(Element::text(
+            "Email2:IsDraft",
+            if draft { "1" } else { "0" },
+        ));
+        let bcc = field("bcc");
+        if draft && !bcc.is_empty() {
+            data.push(Element::text("Email2:Bcc", bcc));
+        }
+    }
     data
+}
+
+/// An event's place: `AirSyncBase:Location` from 16.0 on, else `legacy`
+/// (`Calendar:Location` / `Email:Location`).
+fn location(value: &str, version: u16, legacy: &'static str) -> Element {
+    if version >= 160 {
+        Element::new("AirSyncBase:Location").with(Element::text("AirSyncBase:DisplayName", value))
+    } else {
+        Element::text(legacy, value)
+    }
+}
+
+/// The place an event from a phone names (either form).
+fn location_text(data: &Element) -> Option<String> {
+    match data.child("AirSyncBase:Location") {
+        Some(place) => Some(
+            place
+                .child("AirSyncBase:DisplayName")
+                .and_then(Element::value)
+                .unwrap_or_default(),
+        ),
+        None => data.child("Calendar:Location").and_then(Element::value),
+    }
 }
 
 pub(crate) fn escape_html(text: &str) -> String {
@@ -1960,15 +2331,38 @@ impl Session {
             let saved = sieve.update(&self.address, |script| {
                 // A hand-written script is never overwritten, as in webmail.
                 let mut settings = crate::webmail::stored_settings(script.as_deref()).ok_or("3")?;
-                match set.child_text("Settings:OofState") {
+                let window = (
+                    set.child_text("Settings:StartTime"),
+                    set.child_text("Settings:EndTime"),
+                );
+                if matches!(window, (Some(_), None) | (None, Some(_))) {
+                    return Err("2");
+                }
+                let state = set.child_text("Settings:OofState");
+                match state {
                     Some("0") => settings.vacation.enabled = false,
-                    Some("1") => {
+                    Some("1" | "2") => {
                         settings.vacation.enabled = true;
-                        if let Some(message) = oof_message(set) {
+                        let domain = self.address.rsplit_once('@').map_or("", |(_, d)| d);
+                        let (message, external) = oof_messages(set, domain);
+                        if let Some(message) = message {
                             settings.vacation.message = message;
+                            settings.vacation.external = external;
                         }
+                        // MS-ASCMD: StartTime and EndTime only count with OofState 2.
+                        (settings.vacation.start, settings.vacation.end) = match (state, window) {
+                            (Some("2"), (Some(start), Some(end))) => {
+                                match (parse_eas_time(start), parse_eas_time(end)) {
+                                    (Some(start), Some(end)) if start < end => {
+                                        (Some(start), Some(end))
+                                    }
+                                    _ => return Err("2"),
+                                }
+                            }
+                            (Some("2"), _) => return Err("2"),
+                            _ => (None, None),
+                        };
                     }
-                    // shortcut: no timed replies (OofState 2): delivery's Sieve has no currentdate; add it there first.
                     _ => return Err("5"),
                 }
                 // e.g. no message to reply with
@@ -1989,25 +2383,49 @@ impl Session {
             .child("Settings:Get")
             .and_then(|g| g.child_text("Settings:BodyType"))
             .is_some_and(|t| t.eq_ignore_ascii_case("HTML"));
-        let (body, kind) = if html {
-            (escape_html(&vacation.message).replace('\n', "<br>"), "HTML")
-        } else {
-            (vacation.message.clone(), "Text")
-        };
+        let kind = if html { "HTML" } else { "Text" };
         let enabled = if vacation.enabled { "1" } else { "0" };
-        let mut get =
-            Element::new("Settings:Get").with(Element::text("Settings:OofState", enabled));
-        // One reply for everyone: Sieve's vacation cannot tell senders apart.
-        for audience in [
-            "Settings:AppliesToInternal",
-            "Settings:AppliesToExternalKnown",
-            "Settings:AppliesToExternalUnknown",
+        let timed = vacation
+            .start
+            .zip(vacation.end)
+            .filter(|_| vacation.enabled);
+        let mut get = Element::new("Settings:Get").with(Element::text(
+            "Settings:OofState",
+            if timed.is_some() { "2" } else { enabled },
+        ));
+        if let Some((start, end)) = timed {
+            get.push(Element::text("Settings:StartTime", iso_time(start)));
+            get.push(Element::text("Settings:EndTime", iso_time(end)));
+        }
+        let shown = |text: &str| {
+            if html {
+                escape_html(text).replace('\n', "<br>")
+            } else {
+                text.to_owned()
+            }
+        };
+        // Sieve's vacation tells senders of the own domain from the rest
+        // only: both external audiences share one reply.
+        let outside = vacation.external.as_ref().map(|e| e.message.as_str());
+        for (audience, text) in [
+            (
+                "Settings:AppliesToInternal",
+                Some(vacation.message.as_str()),
+            ),
+            ("Settings:AppliesToExternalKnown", outside),
+            ("Settings:AppliesToExternalUnknown", outside),
         ] {
+            let text = text.unwrap_or(&vacation.message);
+            let on = if vacation.enabled && !text.trim().is_empty() {
+                "1"
+            } else {
+                "0"
+            };
             get.push(
                 Element::new("Settings:OofMessage")
                     .with(Element::new(audience))
-                    .with(Element::text("Settings:Enabled", enabled))
-                    .with(Element::text("Settings:ReplyMessage", body.clone()))
+                    .with(Element::text("Settings:Enabled", on))
+                    .with(Element::text("Settings:ReplyMessage", shown(text)))
                     .with(Element::text("Settings:BodyType", kind)),
             );
         }
@@ -2077,21 +2495,70 @@ impl Session {
     }
 }
 
-/// The reply text of the first enabled OofMessage in a Settings Set.
-fn oof_message(set: &Element) -> Option<String> {
-    set.children_named("Settings:OofMessage")
-        .filter(|m| m.child_text("Settings:Enabled") != Some("0"))
-        .find_map(|m| {
-            let text = m.child("Settings:ReplyMessage")?.value()?;
-            let html = m
-                .child_text("Settings:BodyType")
-                .is_some_and(|t| t.eq_ignore_ascii_case("HTML"));
-            Some(
-                if html { strip_html(&text) } else { text }
-                    .trim()
-                    .to_owned(),
-            )
-        })
+/// The reply text of an OofMessage, `None` when it is turned off or empty.
+fn oof_text(message: &Element) -> Option<String> {
+    if message.child_text("Settings:Enabled") == Some("0") {
+        return None;
+    }
+    let text = message.child("Settings:ReplyMessage")?.value()?;
+    let html = message
+        .child_text("Settings:BodyType")
+        .is_some_and(|t| t.eq_ignore_ascii_case("HTML"));
+    Some(
+        if html { strip_html(&text) } else { text }
+            .trim()
+            .to_owned(),
+    )
+    .filter(|t| !t.is_empty())
+}
+
+/// The reply for everyone (or the own domain) and, when outside senders get
+/// another one (or none), that reply. `None` when the Set has no text.
+fn oof_messages(
+    set: &Element,
+    domain: &str,
+) -> (Option<String>, Option<crate::webmail::ExternalReply>) {
+    let messages: Vec<&Element> = set.children_named("Settings:OofMessage").collect();
+    let audience = |name: &str| messages.iter().copied().find(|m| m.child(name).is_some());
+    let internal = audience("Settings:AppliesToInternal");
+    let external = audience("Settings:AppliesToExternalKnown")
+        .filter(|m| oof_text(m).is_some())
+        .or_else(|| audience("Settings:AppliesToExternalUnknown"))
+        .or_else(|| audience("Settings:AppliesToExternalKnown"));
+    let (Some(internal), Some(external)) = (internal, external) else {
+        // One audience (or none named): its text goes to everyone.
+        return (messages.iter().find_map(|m| oof_text(m)), None);
+    };
+    let (inside, outside) = (oof_text(internal), oof_text(external));
+    match inside {
+        Some(inside) if outside.as_deref() == Some(inside.as_str()) => (Some(inside), None),
+        Some(inside) => (
+            Some(inside),
+            Some(crate::webmail::ExternalReply {
+                domain: domain.to_owned(),
+                message: outside.unwrap_or_default(),
+            }),
+        ),
+        // shortcut: a reply for outside senders only goes to everyone (the
+        // script has no "no reply inside" branch).
+        None => (outside, None),
+    }
+}
+
+/// ActiveSync date-time (`2026-12-01T09:00:00.000Z`) as Unix seconds.
+fn parse_eas_time(value: &str) -> Option<u64> {
+    let value = value.trim().strip_suffix('Z')?;
+    let (date, time) = value.split_once('T')?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let time = time.split('.').next()?;
+    let mut t = time.split(':').map(|p| p.parse::<i64>().ok());
+    let (h, min, s) = (t.next()??, t.next()??, t.next()??);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || h > 23 || min > 59 || s > 60 {
+        return None;
+    }
+    let secs = crate::util::days_from_civil(y, m, day) * 86_400 + h * 3600 + min * 60 + s;
+    u64::try_from(secs).ok()
 }
 
 /// Search Range `first-last` (default 0-99), at most [`MAX_GAL`] long.
@@ -2399,6 +2866,17 @@ impl Session {
                                     server_pim_id(folder, &uid),
                                 ));
                                 added.push(Element::text("AirSync:Status", "1"));
+                                // 16.x: the server makes the UID and returns it.
+                                if calendar && self.version >= 160 {
+                                    let event = props(&text, "VEVENT");
+                                    if let Some((_, _, event_uid)) =
+                                        event.iter().find(|(name, _, _)| name == "UID")
+                                    {
+                                        added.push(Element::new("AirSync:ApplicationData").with(
+                                            Element::text("Calendar:UID", event_uid.as_str()),
+                                        ));
+                                    }
+                                }
                             }
                             _ => added.push(Element::text("AirSync:Status", "6")),
                         }
@@ -2438,9 +2916,17 @@ impl Session {
                             );
                             continue;
                         }
-                        let text = stored.map(|old| match old {
-                            Some(old) => merge_pim(&old, &fresh, calendar),
-                            None => fresh,
+                        // 16.x: one occurrence (InstanceId), and absent elements
+                        // leave their properties alone (MS-ASCMD Change).
+                        let v16 = calendar && self.version >= 160;
+                        let instance = command.child_text("AirSyncBase:InstanceId").filter(|_| v16);
+                        let only = v16.then(|| sent_properties(data));
+                        let text = stored.and_then(|old| match (old, instance) {
+                            (Some(old), Some(instance)) => edit_occurrence(&old, instance, data),
+                            (Some(old), None) => {
+                                Some(merge_pim(&old, &fresh, calendar, only.as_deref()))
+                            }
+                            (None, _) => Some(fresh),
                         });
                         if let Some(text) = text
                             && usage.admit(old_len(&stem), text.len())
@@ -2467,10 +2953,39 @@ impl Session {
                         }
                     }
                     "AirSync:Delete" => {
-                        if let Some(stem) = command.child_text("AirSync:ServerId").and_then(stem_of)
-                        {
-                            let _ = std::fs::remove_file(dir.join(format!("{stem}{extension}")));
+                        let Some(stem) = command.child_text("AirSync:ServerId").and_then(stem_of)
+                        else {
+                            continue;
+                        };
+                        let name = format!("{stem}{extension}");
+                        // 16.x deletes one occurrence of a series by InstanceId.
+                        let instance = command
+                            .child_text("AirSyncBase:InstanceId")
+                            .filter(|_| calendar && self.version >= 160);
+                        let Some(instance) = instance else {
+                            let _ = std::fs::remove_file(dir.join(&name));
                             held.remove(&stem);
+                            continue;
+                        };
+                        let cancelled = std::fs::read_to_string(dir.join(&name))
+                            .ok()
+                            .and_then(|old| cancel_occurrence(&old, instance));
+                        match cancelled {
+                            Some(text)
+                                if usage.admit(old_len(&stem), text.len())
+                                    && crate::dav_server::write_atomic(
+                                        &dir,
+                                        &name,
+                                        text.as_bytes(),
+                                    )
+                                    .is_ok() =>
+                            {
+                                held.insert(stem, content_hash(&text));
+                            }
+                            // The series goes back to the phone with this Sync.
+                            _ => {
+                                held.insert(stem, String::new());
+                            }
                         }
                     }
                     "AirSync:Fetch" => {
@@ -2483,7 +2998,7 @@ impl Session {
                         match item {
                             Some(text) => {
                                 fetched.push(Element::text("AirSync:Status", "1"));
-                                fetched.push(pim_data(&text, calendar));
+                                fetched.push(pim_data(&text, calendar, self.version));
                             }
                             None => fetched.push(Element::text("AirSync:Status", "8")),
                         }
@@ -2533,7 +3048,7 @@ impl Session {
                         "AirSync:ServerId",
                         server_pim_id(folder, stem),
                     ))
-                    .with(pim_data(text, calendar)),
+                    .with(pim_data(text, calendar, self.version)),
             );
             held.insert(stem.clone(), hash.clone());
             sent += 1;
@@ -2607,7 +3122,7 @@ fn global_obj_id(uid: &str) -> String {
 }
 
 /// `Email:MeetingRequest` for an invitation mail, or `None`.
-fn meeting_request(parts: &[crate::mime::Part]) -> Option<Element> {
+fn meeting_request(parts: &[crate::mime::Part], version: u16) -> Option<Element> {
     let text = invitation(parts)?;
     let props = props(&text, "VEVENT");
     let get = |n: &str| props.iter().find(|(name, _, _)| name == n);
@@ -2627,8 +3142,8 @@ fn meeting_request(parts: &[crate::mime::Part]) -> Option<Element> {
         request.push(Element::text("Email:EndTime", eas_time(end)));
     }
     request.push(Element::text("Email:InstanceType", "0"));
-    if let Some((_, _, location)) = get("LOCATION") {
-        request.push(Element::text("Email:Location", location.as_str()));
+    if let Some((_, _, place)) = get("LOCATION") {
+        request.push(location(place, version, "Email:Location"));
     }
     if let Some((_, params, organizer)) = get("ORGANIZER") {
         let email = mailto(organizer);
@@ -2645,8 +3160,13 @@ fn meeting_request(parts: &[crate::mime::Part]) -> Option<Element> {
         "Email:TimeZone",
         base64::engine::general_purpose::STANDARD.encode([0u8; 172]),
     ));
+    // 16.x names the event by its UID instead of GlobalObjId (MS-ASWBXML).
     if let Some((_, _, uid)) = get("UID") {
-        request.push(Element::text("Email:GlobalObjId", global_obj_id(uid)));
+        request.push(if version >= 160 {
+            Element::text("Calendar:UID", uid.as_str())
+        } else {
+            Element::text("Email:GlobalObjId", global_obj_id(uid))
+        });
     }
     Some(request)
 }
@@ -2760,7 +3280,7 @@ fn eas_time(value: &str) -> String {
 }
 
 /// `ApplicationData` for a contact or event file.
-fn pim_data(text: &str, calendar: bool) -> Element {
+fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
     let mut data = Element::new("AirSync:ApplicationData");
     if calendar {
         let events = vevents(text);
@@ -2799,8 +3319,8 @@ fn pim_data(text: &str, calendar: bool) -> Element {
             "Calendar:Subject",
             get("SUMMARY").map_or("", |p| p.2.as_str()),
         ));
-        if let Some((_, _, location)) = get("LOCATION") {
-            data.push(Element::text("Calendar:Location", location.as_str()));
+        if let Some((_, _, place)) = get("LOCATION") {
+            data.push(location(place, version, "Calendar:Location"));
         }
         if let Some((_, _, uid)) = get("UID") {
             data.push(Element::text("Calendar:UID", uid.as_str()));
@@ -2849,11 +3369,18 @@ fn pim_data(text: &str, calendar: bool) -> Element {
                 .collect();
             if !removed.is_empty() || !overrides.is_empty() {
                 let mut exceptions = Element::new("Calendar:Exceptions");
+                // 16.x names an occurrence by InstanceId, older versions by
+                // ExceptionStartTime (both its original start, UTC).
+                let instance = if version >= 160 {
+                    "AirSyncBase:InstanceId"
+                } else {
+                    "Calendar:ExceptionStartTime"
+                };
                 for start in removed {
                     exceptions.push(
                         Element::new("Calendar:Exception")
                             .with(Element::text("Calendar:Deleted", "1"))
-                            .with(Element::text("Calendar:ExceptionStartTime", start)),
+                            .with(Element::text(instance, start)),
                     );
                 }
                 // Edited occurrences: their own times, title and place.
@@ -2872,7 +3399,7 @@ fn pim_data(text: &str, calendar: bool) -> Element {
                     };
                     let mut exception = Element::new("Calendar:Exception")
                         .with(Element::text("Calendar:Deleted", "0"))
-                        .with(Element::text("Calendar:ExceptionStartTime", original));
+                        .with(Element::text(instance, original));
                     if let Some(subject) = field("SUMMARY") {
                         exception.push(Element::text("Calendar:Subject", subject));
                     }
@@ -2882,8 +3409,8 @@ fn pim_data(text: &str, calendar: bool) -> Element {
                     if let Some(end) = field("DTEND") {
                         exception.push(Element::text("Calendar:EndTime", eas_time(end)));
                     }
-                    if let Some(location) = field("LOCATION") {
-                        exception.push(Element::text("Calendar:Location", location));
+                    if let Some(place) = field("LOCATION") {
+                        exception.push(location(place, version, "Calendar:Location"));
                     }
                     exceptions.push(exception);
                 }
@@ -3068,7 +3595,7 @@ fn ics_from(data: &Element, uid: &str) -> String {
     if let Some(end) = time(value("Calendar:EndTime")) {
         ics.push_str(&format!("DTEND{kind}:{end}\r\n"));
     }
-    let location = value("Calendar:Location");
+    let location = location_text(data).unwrap_or_default();
     if !location.trim().is_empty() {
         ics.push_str(&format!("LOCATION:{}\r\n", e(location.trim())));
     }
@@ -3086,10 +3613,7 @@ fn ics_from(data: &Element, uid: &str) -> String {
             if exception.child_text("Calendar:Deleted") != Some("1") {
                 continue; // edited occurrences become their own VEVENT below
             }
-            let start = exception
-                .child("Calendar:ExceptionStartTime")
-                .and_then(Element::value)
-                .unwrap_or_default();
+            let start = exception_start(exception);
             if let Some(start) = time(start) {
                 ics.push_str(&format!("EXDATE{kind}:{start}\r\n"));
             }
@@ -3149,7 +3673,7 @@ fn ics_from(data: &Element, uid: &str) -> String {
                 .and_then(Element::value)
                 .unwrap_or_default()
         };
-        let Some(original) = time(field("Calendar:ExceptionStartTime")) else {
+        let Some(original) = time(exception_start(exception)) else {
             continue;
         };
         let subject = Some(field("Calendar:Subject"))
@@ -3165,7 +3689,7 @@ fn ics_from(data: &Element, uid: &str) -> String {
         if let Some(end) = time(field("Calendar:EndTime")) {
             ics.push_str(&format!("DTEND{kind}:{end}\r\n"));
         }
-        let location = field("Calendar:Location");
+        let location = location_text(exception).unwrap_or_default();
         if !location.trim().is_empty() {
             ics.push_str(&format!("LOCATION:{}\r\n", e(location.trim())));
         }
@@ -3178,7 +3702,10 @@ fn ics_from(data: &Element, uid: &str) -> String {
 /// The stored item with only what `pim_data` showed the phone replaced by
 /// `fresh` (from `vcard_from`/`ics_from`): ADR, PHOTO, VALARM, VTIMEZONE,
 /// ATTENDEE parameters and the like survive a phone edit.
-fn merge_pim(stored: &str, fresh: &str, calendar: bool) -> String {
+/// `only` (16.x calendar changes) limits the replaced properties to those the
+/// phone sent ([`sent_properties`]); the series rule, exclusions and edited
+/// occurrences are then replaced only with a Recurrence.
+fn merge_pim(stored: &str, fresh: &str, calendar: bool, only: Option<&[&str]>) -> String {
     let (old, new) = (logical_lines(stored), logical_lines(fresh));
     let mut dropped = std::collections::BTreeSet::new();
     let mut inserts: Vec<(usize, Vec<&String>)> = Vec::new();
@@ -3194,15 +3721,16 @@ fn merge_pim(stored: &str, fresh: &str, calendar: bool) -> String {
         };
         // A rule the phone cannot show came back without it: keep it, its
         // EXDATEs and its edited occurrences.
-        let series = top_level(&old, master)
-            .into_iter()
-            .find(|&i| prop_name(&old[i]) == "RRULE")
-            .is_none_or(|i| {
-                crate::pim::lines(&old[i])
-                    .first()
-                    .and_then(|(_, _, rule)| recurrence_from(rule))
-                    .is_some()
-            });
+        let series = only.is_none_or(|o| o.contains(&"RRULE"))
+            && top_level(&old, master)
+                .into_iter()
+                .find(|&i| prop_name(&old[i]) == "RRULE")
+                .is_none_or(|i| {
+                    crate::pim::lines(&old[i])
+                        .first()
+                        .and_then(|(_, _, rule)| recurrence_from(rule))
+                        .is_some()
+                });
         let mut mapped = vec![
             "SUMMARY",
             "DTSTART",
@@ -3214,6 +3742,7 @@ fn merge_pim(stored: &str, fresh: &str, calendar: bool) -> String {
         if series {
             mapped.extend(["RRULE", "EXDATE"]);
         }
+        mapped.retain(|name| only.is_none_or(|o| o.contains(name)));
         let mine = |l: &String| mapped.contains(&prop_name(l).as_str());
         dropped.extend(
             top_level(&old, master)
@@ -3288,6 +3817,228 @@ fn merge_pim(stored: &str, fresh: &str, calendar: bool) -> String {
         }
     }
     out
+}
+
+/// The original start of an exception: `ExceptionStartTime` (up to 14.1)
+/// or `AirSyncBase:InstanceId` (16.x).
+fn exception_start(exception: &Element) -> String {
+    exception
+        .child("Calendar:ExceptionStartTime")
+        .or_else(|| exception.child("AirSyncBase:InstanceId"))
+        .and_then(Element::value)
+        .unwrap_or_default()
+}
+
+/// The iCalendar properties a 16.x calendar Change sets: what it leaves
+/// out stays as stored.
+fn sent_properties(data: &Element) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for (element, properties) in [
+        ("Calendar:Subject", &["SUMMARY"][..]),
+        ("Calendar:StartTime", &["DTSTART"]),
+        ("Calendar:EndTime", &["DTEND", "DURATION"]),
+        ("Calendar:Location", &["LOCATION"]),
+        ("AirSyncBase:Location", &["LOCATION"]),
+        ("AirSyncBase:Body", &["DESCRIPTION"]),
+        ("Calendar:Recurrence", &["RRULE", "EXDATE"]),
+    ] {
+        if data.child(element).is_some() {
+            out.extend(properties);
+        }
+    }
+    out
+}
+
+/// Compact or iCalendar time digits as seconds (zone ignored: both sides
+/// of a difference use the same one).
+fn compact_secs(value: &str) -> Option<i64> {
+    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+    let num = |range: std::ops::Range<usize>| digits.get(range)?.parse::<i64>().ok();
+    let days = crate::util::days_from_civil(num(0..4)?, num(4..6)?, num(6..8)?);
+    let time = if digits.len() >= 14 {
+        num(8..10)? * 3600 + num(10..12)? * 60 + num(12..14)?
+    } else {
+        0
+    };
+    Some(days * 86_400 + time)
+}
+
+fn compact_from_secs(secs: i64) -> String {
+    let (y, m, d) = crate::util::civil_from_days(secs.div_euclid(86_400));
+    let t = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+        t / 3600,
+        t / 60 % 60,
+        t % 60
+    )
+}
+
+/// A calendar file split into its series master and edited occurrences.
+struct Series {
+    lines: Vec<String>,
+    master: (usize, usize),
+    all_day: bool,
+}
+
+impl Series {
+    fn parse(text: &str) -> Option<Self> {
+        let lines = logical_lines(text);
+        let ranges = vevent_ranges(&lines);
+        let master = *ranges.iter().find(|&&r| {
+            !top_level(&lines, r)
+                .into_iter()
+                .any(|i| prop_name(&lines[i]) == "RECURRENCE-ID")
+        })?;
+        let mut series = Self {
+            lines,
+            master,
+            all_day: false,
+        };
+        series.all_day = series.line(master, "DTSTART").is_some_and(|l| {
+            let (head, value) = l.split_once(':').unwrap_or_default();
+            head.to_ascii_uppercase().contains("VALUE=DATE") || value.trim().len() == 8
+        });
+        series.line(master, "RRULE").is_some().then_some(series)
+    }
+
+    fn line(&self, range: (usize, usize), name: &str) -> Option<&String> {
+        top_level(&self.lines, range)
+            .into_iter()
+            .map(|i| &self.lines[i])
+            .find(|l| prop_name(l) == name)
+    }
+
+    /// The occurrence's time as written in RECURRENCE-ID / EXDATE.
+    fn instance(&self, instance: &str) -> Option<String> {
+        let compact = eas_time(instance);
+        match (compact.len(), self.all_day) {
+            (0, _) => None,
+            (_, true) => Some(compact[..8].to_owned()),
+            _ => Some(compact),
+        }
+    }
+
+    /// The edited copy of occurrence `when`, if there is one.
+    fn edited(&self, when: &str) -> Option<(usize, usize)> {
+        vevent_ranges(&self.lines).into_iter().find(|&r| {
+            self.line(r, "RECURRENCE-ID").is_some_and(|l| {
+                let id = eas_time(l.rsplit(':').next().unwrap_or(""));
+                if self.all_day {
+                    id.get(..8) == Some(when)
+                } else {
+                    id == when
+                }
+            })
+        })
+    }
+
+    /// The file with `drop` removed and `insert` placed after the master.
+    fn rebuild(&self, drop: Option<(usize, usize)>, extra: &[String], insert: &[String]) -> String {
+        let mut out = String::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            if i == self.master.1 {
+                for line in extra {
+                    out.push_str(line);
+                    out.push_str("\r\n");
+                }
+            }
+            if drop.is_none_or(|(start, end)| !(start..=end).contains(&i)) {
+                out.push_str(line);
+                out.push_str("\r\n");
+            }
+            if i == self.master.1 {
+                for line in insert {
+                    out.push_str(line);
+                    out.push_str("\r\n");
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The series with occurrence `instance` (16.x InstanceId) cancelled: an
+/// EXDATE on the master and no edited copy. `None` without a series.
+fn cancel_occurrence(stored: &str, instance: &str) -> Option<String> {
+    let series = Series::parse(stored)?;
+    let when = series.instance(instance)?;
+    let kind = if series.all_day { ";VALUE=DATE" } else { "" };
+    Some(series.rebuild(series.edited(&when), &[format!("EXDATE{kind}:{when}")], &[]))
+}
+
+/// The series with occurrence `instance` (16.x Change with InstanceId)
+/// edited: its RECURRENCE-ID copy gets the fields the phone sent, the rest
+/// from an earlier edit or the master. `None` without a series.
+fn edit_occurrence(stored: &str, instance: &str, data: &Element) -> Option<String> {
+    let series = Series::parse(stored)?;
+    let when = series.instance(instance)?;
+    let previous = series.edited(&when);
+    let base = previous.unwrap_or(series.master);
+    let kept = |name: &str| {
+        series
+            .line(base, name)
+            .or_else(|| series.line(series.master, name))
+            .cloned()
+    };
+    let e = |v: &str| crate::pim::escape(v);
+    let kind = if series.all_day { ";VALUE=DATE" } else { "" };
+    let time = |element: &str| {
+        let value = data.child(element).and_then(Element::value)?;
+        let compact = eas_time(&value);
+        match (compact.len(), series.all_day) {
+            (0, _) => None,
+            (_, true) => Some(compact[..8].to_owned()),
+            _ => Some(compact),
+        }
+    };
+    let mut event = vec!["BEGIN:VEVENT".to_owned()];
+    event.extend(series.line(series.master, "UID").cloned());
+    event.push(format!("RECURRENCE-ID{kind}:{when}"));
+    match data.child("Calendar:Subject").and_then(Element::value) {
+        Some(subject) => event.push(format!("SUMMARY:{}", e(&subject))),
+        None => event.extend(kept("SUMMARY")),
+    }
+    let start = time("Calendar:StartTime");
+    match &start {
+        Some(start) => event.push(format!("DTSTART{kind}:{start}")),
+        None => event.push(
+            previous
+                .and_then(|r| series.line(r, "DTSTART").cloned())
+                .unwrap_or_else(|| format!("DTSTART{kind}:{when}")),
+        ),
+    }
+    let end = time("Calendar:EndTime").or_else(|| {
+        // Not sent: the master's length from the (new) start.
+        let length = compact_secs(series.line(series.master, "DTEND")?.rsplit(':').next()?)?
+            - compact_secs(series.line(series.master, "DTSTART")?.rsplit(':').next()?)?;
+        let from = compact_secs(start.as_deref().unwrap_or(&when))?;
+        let end = compact_from_secs(from + length);
+        Some(if series.all_day {
+            end[..8].to_owned()
+        } else {
+            end
+        })
+    });
+    match end {
+        Some(end) if start.is_some() || previous.is_none() => {
+            event.push(format!("DTEND{kind}:{end}"));
+        }
+        _ => event.extend(previous.and_then(|r| series.line(r, "DTEND").cloned())),
+    }
+    match location_text(data) {
+        Some(place) if !place.trim().is_empty() => {
+            event.push(format!("LOCATION:{}", e(place.trim())));
+        }
+        Some(_) => {}
+        None => event.extend(kept("LOCATION")),
+    }
+    match data.child("AirSyncBase:Body") {
+        Some(_) => event.extend(body_text(data).map(|notes| format!("DESCRIPTION:{}", e(&notes)))),
+        None => event.extend(kept("DESCRIPTION")),
+    }
+    event.push("END:VEVENT".to_owned());
+    Some(series.rebuild(previous, &[], &event))
 }
 
 /// Content lines, each with its folded continuation lines (CRLF-joined).
@@ -3804,6 +4555,8 @@ mod tests {
             state,
             address: "ann@example.test".into(),
             device_dir: root.path().join("activesync/ann@example.test/dev1"),
+            version: 141,
+            grant: None,
         };
 
         let folders = decoded(
@@ -3974,6 +4727,8 @@ mod tests {
             state,
             address: "ann@example.test".into(),
             device_dir: root.path().join("activesync/ann@example.test/dev1"),
+            version: 141,
+            grant: None,
         };
         let mut mailbox = session.mailbox().unwrap();
         mailbox.create_mailbox("Junk").unwrap();
@@ -4016,6 +4771,8 @@ mod tests {
             state: Arc::new(state),
             address: "ann@example.test".into(),
             device_dir: root.join("activesync/ann@example.test/dev1"),
+            version: 141,
+            grant: None,
         }
     }
 
@@ -4058,7 +4815,8 @@ mod tests {
 
         // Enabling without a message is refused like the webmail form.
         assert_eq!(oof_status(&session, &oof_set("1", " ")).await.0, "5");
-        assert_eq!(oof_status(&session, &oof_set("2", "x")).await.0, "5");
+        assert_eq!(oof_status(&session, &oof_set("2", "x")).await.0, "2");
+        assert_eq!(oof_status(&session, &oof_set("3", "x")).await.0, "5");
         assert_eq!(
             oof_status(&session, &oof_set("1", "<p>Away</p>")).await.0,
             "1"
@@ -4239,7 +4997,7 @@ mod tests {
         let statuses = |doc: &Element| -> Vec<(String, Option<String>)> {
             collection(doc)
                 .child("AirSync:Responses")
-                .unwrap()
+                .unwrap_or_else(|| panic!("{doc:?}"))
                 .children_named("AirSync:Add")
                 .map(|a| {
                     (
@@ -4309,11 +5067,12 @@ mod tests {
         );
         assert!(saved[0].contains("To: bob@example.org\r\n"), "{}", saved[0]);
 
-        // A draft with an attachment is not rebuilt (it would lose the file).
+        // A draft with an attachment is rebuilt with the file kept.
         crate::maildir::Maildir::open(maildir.join(".Drafts"))
             .unwrap()
             .deliver(
-                b"Subject: att\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+                b"Subject: att\r\nIn-Reply-To: <orig@example.org>\r\n\
+Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
 Content-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf\r\n\
 Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
                 crate::maildir::MaildirLimits::default(),
@@ -4346,12 +5105,15 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             .unwrap()
             .to_owned();
         let doc = decoded(session.sync(Some(&drafts(&key, change)))).await;
-        let refused = collection(&doc)
-            .child("AirSync:Responses")
-            .and_then(|r| r.child("AirSync:Change"))
-            .unwrap();
-        assert_eq!(refused.child_text("AirSync:Status"), Some("6"));
-        assert_eq!(files().len(), 2, "both drafts kept");
+        assert!(collection(&doc).child("AirSync:Responses").is_none());
+        let saved = files();
+        assert_eq!(saved.len(), 2, "the edit replaced its draft");
+        let edited = saved.iter().find(|m| m.contains("Subject: x\r\n")).unwrap();
+        assert!(edited.contains("filename=\"a.pdf\""), "{edited}");
+        assert!(
+            edited.contains("In-Reply-To: <orig@example.org>"),
+            "{edited}"
+        );
     }
 
     #[test]
@@ -4386,6 +5148,8 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             ),
             address: "ann@example.test".into(),
             device_dir: root.path().join("activesync/ann@example.test/dev1"),
+            version: 141,
+            grant: None,
         };
         let book = root
             .path()
@@ -4428,14 +5192,14 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         // The second mobile number, never shown to the phone, stays behind it.
         assert!(card.contains("TEL;TYPE=CELL:+43 9"));
         assert_eq!(
-            pim_data(&card, false).child_text("Contacts:MobilePhoneNumber"),
+            pim_data(&card, false, 141).child_text("Contacts:MobilePhoneNumber"),
             Some("+43 2")
         );
 
         // Events keep alarms and attendee answers; only shown fields change.
         let stored = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e1\r\nSUMMARY:Old\r\nDTSTART:20261120T090000Z\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let fresh = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e1\r\nSUMMARY:New\r\nDTSTART:20261121T090000Z\r\nATTENDEE;ROLE=REQ-PARTICIPANT:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let merged = merge_pim(stored, fresh, true);
+        let merged = merge_pim(stored, fresh, true, None);
         assert!(merged.contains("ATTENDEE;PARTSTAT=ACCEPTED") && !merged.contains("ROLE="));
         assert!(merged.contains("BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\n"));
         assert_eq!(merged.matches("SUMMARY:").count(), 1);
@@ -4483,6 +5247,8 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             state,
             address: "ann@example.test".into(),
             device_dir: root.path().join("activesync/ann@example.test/dev1"),
+            version: 141,
+            grant: None,
         };
         let book = root
             .path()
@@ -4619,7 +5385,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             events[0].1.contains("DTSTART:20261120T090000Z")
                 && events[0].1.contains("SUMMARY:Dentist")
         );
-        let data = pim_data(&events[0].1, true);
+        let data = pim_data(&events[0].1, true, 141);
         assert_eq!(
             data.child_text("Calendar:StartTime"),
             Some("20261120T090000Z")
@@ -4629,7 +5395,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
 
         // Recurrence and attendees map both ways.
         let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r1\r\nSUMMARY:Standup\r\nDTSTART:20261116T080000Z\r\nRRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=10\r\nORGANIZER;CN=Ann:mailto:ann@example.test\r\nATTENDEE;CN=\"Bob B\";ROLE=OPT-PARTICIPANT:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let data = pim_data(ics, true);
+        let data = pim_data(ics, true, 141);
         let recurrence = data.child("Calendar:Recurrence").unwrap();
         assert_eq!(recurrence.child_text("Calendar:Type"), Some("1"));
         assert_eq!(recurrence.child_text("Calendar:DayOfWeek"), Some("42"));
@@ -4653,7 +5419,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         assert!(back.contains("ORGANIZER:mailto:ann@example.test"));
         // A deleted occurrence survives the round trip.
         let with_gap = ics.replace("RRULE:", "EXDATE:20261118T080000Z\r\nRRULE:");
-        let data = pim_data(&with_gap, true);
+        let data = pim_data(&with_gap, true, 141);
         let exception = data.child("Calendar:Exceptions").unwrap().children[0].clone();
         assert_eq!(
             exception.child_text("Calendar:ExceptionStartTime"),
@@ -4665,7 +5431,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             "END:VEVENT\r\nEND:VCALENDAR",
             "END:VEVENT\r\nBEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID:20261120T080000Z\r\nSUMMARY:Standup (moved)\r\nDTSTART:20261120T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR",
         );
-        let data = pim_data(&moved, true);
+        let data = pim_data(&moved, true, 141);
         assert_eq!(
             data.child_text("Calendar:Subject"),
             Some("Standup"),
@@ -4780,6 +5546,8 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             ),
             address: "ann@example.test".into(),
             device_dir: root.path().join("activesync/ann@example.test/dev1"),
+            version: 141,
+            grant: None,
         };
         let mailbox = session.mailbox().unwrap();
         let mut message = mailbox
@@ -4796,6 +5564,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
                 ..CollectionState::default()
             },
             "INBOX",
+            141,
         );
         assert_eq!(
             data.child_text("Email:MessageClass"),
@@ -4973,7 +5742,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             truncation: Some(5),
             ..CollectionState::default()
         };
-        let data = application_data(&message(7, raw, true), &state, "INBOX");
+        let data = application_data(&message(7, raw, true), &state, "INBOX", 141);
         assert_eq!(data.child_text("Email:Subject"), Some("Hi"));
         assert_eq!(data.child_text("Email:Read"), Some("1"));
         let body = data.child("AirSyncBase:Body").unwrap();
@@ -5014,5 +5783,671 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         assert_eq!(split_id("Work:Projects:9"), Some(("Work:Projects", 9)));
         assert!(!valid_device("../x") && valid_device("ApplF4KX1234"));
         assert!(!valid_address("../x@y") && valid_address("ann@example.com"));
+    }
+
+    fn session_with(
+        root: &Path,
+        version: u16,
+        sieve: Option<Arc<crate::sieve_store::SieveLibrary>>,
+    ) -> Session {
+        let mut session = test_session(root, sieve);
+        let mut state = ActiveSync::new(
+            root.join("mail"),
+            root.join("activesync"),
+            SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+            crate::submit::default_throttle(),
+            tokio::sync::watch::channel(false).1,
+        )
+        .with_sieve(session.state.sieve.clone())
+        .with_dav_root(root.join("dav"));
+        state.outbox = Some(std::sync::Mutex::new(Vec::new()));
+        session.state = Arc::new(state);
+        session.version = version;
+        session
+    }
+
+    #[test]
+    fn protocol_version_comes_from_the_header_or_the_encoded_line() {
+        assert_eq!(protocol_version(Some("16.1"), None), 161);
+        assert_eq!(protocol_version(Some("16.0"), Some(141)), 160);
+        assert_eq!(protocol_version(None, Some(160)), 160);
+        assert_eq!(protocol_version(Some("12.1"), None), 121);
+        // Unknown or missing: the 14.1 behaviour older clients always had.
+        assert_eq!(protocol_version(None, None), 141);
+        assert_eq!(protocol_version(Some("15.0"), None), 141);
+        assert_eq!(protocol_version(Some("x"), Some(99)), 141);
+        // Version byte 161, Sync, locale, device "d1", no policy key, type "t".
+        let line = base64::engine::general_purpose::STANDARD
+            .encode([161, 0, 9, 4, 2, b'd', b'1', 0, 1, b't']);
+        let query = base64_query(&line).unwrap();
+        assert_eq!((query.cmd.as_str(), query.version), ("Sync", Some(161)));
+        let response = with_eas_headers(StatusCode::OK.into_response());
+        let versions = response.headers()["MS-ASProtocolVersions"]
+            .to_str()
+            .unwrap();
+        assert!(versions.ends_with("14.1,16.0,16.1"), "{versions}");
+    }
+
+    fn drafts_request(key: &str, commands: Element) -> Element {
+        Element::new("AirSync:Sync").with(
+            Element::new("AirSync:Collections").with(
+                Element::new("AirSync:Collection")
+                    .with(Element::text("AirSync:SyncKey", key))
+                    .with(Element::text("AirSync:CollectionId", "Drafts"))
+                    .with(commands),
+            ),
+        )
+    }
+
+    fn folder_files(dir: &Path) -> Vec<String> {
+        ["cur", "new"]
+            .iter()
+            .filter_map(|d| std::fs::read_dir(dir.join(d)).ok())
+            .flatten()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn drafts_sent_with_send_go_through_submission_once() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Drafts")).unwrap();
+        let session = session_with(root.path(), 161, None);
+        let outbox = || {
+            session
+                .state
+                .outbox
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone()
+        };
+        let first =
+            decoded(session.sync(Some(&drafts_request("0", Element::new("AirSync:Commands")))))
+                .await;
+        assert_eq!(collection(&first).child_text("AirSync:Status"), Some("1"));
+        let send = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "s1"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:To", "bob@example.org"))
+                        .with(Element::text("Email2:Bcc", "carol@example.net"))
+                        .with(Element::text("Email:Subject", "Go"))
+                        .with(
+                            Element::new("AirSyncBase:Body")
+                                .with(Element::text("AirSyncBase:Type", "1"))
+                                .with(Element::text("AirSyncBase:Data", "now")),
+                        )
+                        .with(
+                            Element::new("AirSyncBase:Attachments").with(
+                                Element::new("AirSyncBase:Add")
+                                    .with(Element::text("AirSyncBase:ClientId", "f1"))
+                                    .with(Element::text("AirSyncBase:DisplayName", "n.txt"))
+                                    .with(Element::text("AirSyncBase:Method", "1"))
+                                    .with(Element::opaque(
+                                        "AirSyncBase:Content",
+                                        b"notes".to_vec(),
+                                    )),
+                            ),
+                        ),
+                )
+                .with(Element::new("Email2:Send")),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request("1", send.clone())))).await;
+        let added = collection(&doc)
+            .child("AirSync:Responses")
+            .unwrap_or_else(|| panic!("{doc:?}"))
+            .child("AirSync:Add")
+            .unwrap()
+            .clone();
+        assert_eq!(added.child_text("AirSync:Status"), Some("1"));
+        let id = added.child_text("AirSync:ServerId").unwrap().to_owned();
+        let reference = added
+            .child("AirSync:ApplicationData")
+            .and_then(|d| d.child("AirSyncBase:Attachments"))
+            .and_then(|a| a.child("AirSyncBase:Attachment"))
+            .unwrap();
+        assert_eq!(reference.child_text("AirSyncBase:ClientId"), Some("f1"));
+        // Not deleted in the response that gives the phone its ServerId.
+        assert!(collection(&doc).child("AirSync:Commands").is_none());
+        let sent = outbox();
+        assert_eq!(sent.len(), 1);
+        let (recipients, message) = &sent[0];
+        assert_eq!(recipients, &["bob@example.org", "carol@example.net"]);
+        let text = String::from_utf8_lossy(message);
+        assert!(
+            !text.contains("Bcc:") && text.contains("Subject: Go\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("filename=\"n.txt\""), "{text}");
+        assert!(
+            folder_files(&maildir.join(".Drafts")).is_empty(),
+            "draft removed"
+        );
+        assert_eq!(folder_files(&maildir.join(".Sent")).len(), 1, "Sent copy");
+        // A retried request answers the same and sends nothing more.
+        let again = decoded(session.sync(Some(&drafts_request("1", send)))).await;
+        let retried = collection(&again)
+            .child("AirSync:Responses")
+            .unwrap_or_else(|| panic!("{again:?}"));
+        assert_eq!(
+            retried
+                .child("AirSync:Add")
+                .unwrap()
+                .child_text("AirSync:ServerId"),
+            Some(id.as_str())
+        );
+        assert_eq!(outbox().len(), 1, "sent once");
+        // The next Sync removes the sent draft from the phone.
+        let key = collection(&again)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let next = decoded(session.sync(Some(&drafts_request(
+            &key,
+            Element::new("AirSync:Commands"),
+        ))))
+        .await;
+        let deleted = collection(&next)
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Delete"))
+            .and_then(|d| d.child_text("AirSync:ServerId"));
+        assert_eq!(deleted, Some(id.as_str()));
+
+        // A saved draft sent later with Change + Send, as stored.
+        let key = collection(&next)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let save = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "d2"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:To", "dan@example.org"))
+                        .with(Element::text("Email:Subject", "Later")),
+                ),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request(&key, save)))).await;
+        let draft = collection(&doc)
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Add"))
+            .and_then(|a| a.child_text("AirSync:ServerId"))
+            .unwrap()
+            .to_owned();
+        assert_eq!(outbox().len(), 1, "a plain save sends nothing");
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let send = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", draft.as_str()))
+                .with(Element::new("Email2:Send")),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request(&key, send)))).await;
+        assert!(
+            collection(&doc).child("AirSync:Responses").is_none(),
+            "success is silent"
+        );
+        assert_eq!(outbox().len(), 2);
+        assert_eq!(outbox()[1].0, ["dan@example.org"]);
+        assert!(folder_files(&maildir.join(".Drafts")).is_empty());
+        assert_eq!(folder_files(&maildir.join(".Sent")).len(), 2);
+
+        // Without submission the draft stays and the phone gets the status.
+        let bare = test_session(root.path(), None);
+        let bare = Session {
+            version: 161,
+            ..bare
+        };
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let failing = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "f3"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:To", "eve@example.org")),
+                )
+                .with(Element::new("Email2:Send")),
+        );
+        let doc = decoded(bare.sync(Some(&drafts_request(&key, failing)))).await;
+        let status = collection(&doc)
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Add"))
+            .and_then(|a| a.child_text("AirSync:Status"))
+            .map(str::to_owned);
+        assert_eq!(status.as_deref(), Some("5"));
+        assert_eq!(
+            folder_files(&maildir.join(".Drafts")).len(),
+            1,
+            "draft kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_attachments_are_added_and_deleted_by_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Drafts")).unwrap();
+        let session = session_with(root.path(), 160, None);
+        decoded(session.sync(Some(&drafts_request("0", Element::new("AirSync:Commands"))))).await;
+        let file = |client: &str, name: &str, content: &[u8]| {
+            Element::new("AirSyncBase:Add")
+                .with(Element::text("AirSyncBase:ClientId", client))
+                .with(Element::text("AirSyncBase:DisplayName", name))
+                .with(Element::text("AirSyncBase:Method", "1"))
+                .with(Element::text("AirSyncBase:ContentType", "text/plain"))
+                .with(Element::opaque("AirSyncBase:Content", content.to_vec()))
+        };
+        let add = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "c1"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:Subject", "files"))
+                        .with(
+                            Element::new("AirSyncBase:Attachments")
+                                .with(file("a", "a.txt", b"first"))
+                                .with(file("b", "b.txt", b"second")),
+                        ),
+                ),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request("1", add)))).await;
+        let added = collection(&doc)
+            .child("AirSync:Responses")
+            .unwrap_or_else(|| panic!("{doc:?}"))
+            .child("AirSync:Add")
+            .unwrap();
+        let id = added.child_text("AirSync:ServerId").unwrap().to_owned();
+        let references: Vec<(String, String)> = added
+            .child("AirSync:ApplicationData")
+            .unwrap()
+            .child("AirSyncBase:Attachments")
+            .unwrap()
+            .children_named("AirSyncBase:Attachment")
+            .map(|a| {
+                (
+                    a.child_text("AirSyncBase:ClientId").unwrap().to_owned(),
+                    a.child_text("AirSyncBase:FileReference")
+                        .unwrap()
+                        .to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(references.len(), 2);
+        assert!(
+            references[0].1.starts_with(&format!("{id}:")),
+            "{references:?}"
+        );
+        // The stored part behind the reference is the file.
+        let (rest, index) = references[0].1.rsplit_once(':').unwrap();
+        let (_, uid) = split_id(rest).unwrap();
+        let stored = load_message(&session.mailbox().unwrap(), "Drafts", uid).unwrap();
+        assert_eq!(
+            crate::mime::parts(&stored.raw)[index.parse::<usize>().unwrap()].body,
+            b"first"
+        );
+        // Deleting "a" by its reference keeps "b".
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(Element::new("AirSync:ApplicationData").with(
+                    Element::new("AirSyncBase:Attachments").with(
+                        Element::new("AirSyncBase:Delete").with(Element::text(
+                            "AirSyncBase:FileReference",
+                            references[0].1.as_str(),
+                        )),
+                    ),
+                )),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request(&key, change)))).await;
+        let saved = folder_files(&maildir.join(".Drafts"));
+        assert_eq!(saved.len(), 1);
+        assert!(
+            !saved[0].contains("a.txt") && saved[0].contains("b.txt"),
+            "{doc:?} {references:?} {}",
+            saved[0]
+        );
+        assert!(saved[0].contains("Subject: files"), "{}", saved[0]);
+        // 14.1 never adds attachments.
+        let old = test_session(root.path(), None);
+        let item = Element::new("AirSync:Add").with(
+            Element::new("AirSync:ApplicationData")
+                .with(Element::new("AirSyncBase:Attachments").with(file("x", "x.txt", b"x"))),
+        );
+        let mut mailbox = old.mailbox().unwrap();
+        assert_eq!(
+            old.save_draft(&mut mailbox, "Drafts", &item, None)
+                .unwrap_err(),
+            "6"
+        );
+    }
+
+    #[test]
+    fn version_16_mail_carries_draft_and_reply_state() {
+        let raw = "From: a@example.org\r\nBcc: hidden@example.org\r\nSubject: s\r\n\r\nx\r\n";
+        let mut answered = message(3, raw, true);
+        answered.flags.push("\\Answered".into());
+        let state = CollectionState {
+            body_type: 1,
+            ..CollectionState::default()
+        };
+        let old = application_data(&answered, &state, "Drafts", 141);
+        assert!(
+            old.child("Email2:IsDraft").is_none() && old.child("Email2:LastVerbExecuted").is_none()
+        );
+        let new = application_data(&answered, &state, "Drafts", 161);
+        assert_eq!(new.child_text("Email2:IsDraft"), Some("1"));
+        assert_eq!(new.child_text("Email2:Bcc"), Some("hidden@example.org"));
+        assert_eq!(new.child_text("Email2:LastVerbExecuted"), Some("1"));
+        let inbox = application_data(&message(4, raw, false), &state, "INBOX", 160);
+        assert_eq!(inbox.child_text("Email2:IsDraft"), Some("0"));
+        assert!(inbox.child("Email2:Bcc").is_none());
+        assert!(wbxml::decode(&wbxml::encode(&new)).is_ok());
+    }
+
+    const SERIES: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:weekly\r\n\
+SUMMARY:Standup\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T093000Z\r\n\
+LOCATION:Room 1\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:weekly\r\n\
+RECURRENCE-ID:20261109T090000Z\r\nSUMMARY:Moved\r\nDTSTART:20261109T100000Z\r\n\
+DTEND:20261109T103000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn version_16_calendar_uses_instance_ids_and_airsyncbase_location() {
+        let old = pim_data(SERIES, true, 141);
+        assert_eq!(old.child_text("Calendar:Location"), Some("Room 1"));
+        let new = pim_data(SERIES, true, 161);
+        assert!(new.child("Calendar:Location").is_none());
+        assert_eq!(
+            new.child("AirSyncBase:Location")
+                .and_then(|l| l.child_text("AirSyncBase:DisplayName")),
+            Some("Room 1")
+        );
+        let exception = new
+            .child("Calendar:Exceptions")
+            .and_then(|e| e.child("Calendar:Exception"))
+            .unwrap();
+        assert_eq!(
+            exception.child_text("AirSyncBase:InstanceId"),
+            Some("20261109T090000Z")
+        );
+        assert!(exception.child("Calendar:ExceptionStartTime").is_none());
+        assert!(wbxml::decode(&wbxml::encode(&new)).is_ok());
+
+        // Deleting one occurrence excludes it (and drops its edited copy).
+        let cancelled = cancel_occurrence(SERIES, "20261109T090000Z").unwrap();
+        assert!(
+            cancelled.contains("EXDATE:20261109T090000Z\r\nEND:VEVENT"),
+            "{cancelled}"
+        );
+        assert!(!cancelled.contains("Moved"), "{cancelled}");
+        assert!(cancelled.contains("RRULE:FREQ=WEEKLY"));
+        assert!(
+            cancel_occurrence(
+                "BEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\n",
+                "20261109T090000Z"
+            )
+            .is_none()
+        );
+
+        // Editing one occurrence: its own copy, the rest from the series.
+        let data = Element::new("AirSync:ApplicationData")
+            .with(Element::text("Calendar:StartTime", "20261116T110000Z"));
+        let edited = edit_occurrence(SERIES, "20261116T090000Z", &data).unwrap();
+        assert!(edited.contains("RECURRENCE-ID:20261116T090000Z\r\nSUMMARY:Standup\r\nDTSTART:20261116T110000Z\r\nDTEND:20261116T113000Z\r\nLOCATION:Room 1\r\n"), "{edited}");
+        assert!(edited.contains("SUMMARY:Moved"), "other edits stay");
+        // Editing an edited occurrence replaces that copy.
+        let data =
+            Element::new("AirSync:ApplicationData").with(Element::text("Calendar:Subject", "Late"));
+        let edited = edit_occurrence(SERIES, "20261109T090000Z", &data).unwrap();
+        assert!(!edited.contains("Moved"), "{edited}");
+        assert!(
+            edited.contains("SUMMARY:Late\r\nDTSTART:20261109T100000Z\r\nDTEND:20261109T103000Z"),
+            "{edited}"
+        );
+
+        // A partial 16.x change keeps what the phone left out.
+        let fresh = ics_from(
+            &Element::new("AirSync:ApplicationData")
+                .with(Element::text("Calendar:Subject", "Daily")),
+            "weekly",
+        );
+        let only = sent_properties(
+            &Element::new("AirSync:ApplicationData")
+                .with(Element::text("Calendar:Subject", "Daily")),
+        );
+        let merged = merge_pim(SERIES, &fresh, true, Some(&only));
+        assert!(merged.contains("SUMMARY:Daily"), "{merged}");
+        for kept in [
+            "DTSTART:20261102T090000Z",
+            "LOCATION:Room 1",
+            "RRULE:FREQ=WEEKLY",
+            "SUMMARY:Moved",
+        ] {
+            assert!(merged.contains(kept), "{kept}: {merged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn version_16_calendar_sync_edits_single_occurrences() {
+        let root = tempfile::tempdir().unwrap();
+        let session = session_with(root.path(), 161, None);
+        let calendar = root.path().join("dav/ann@example.test/calendars/default");
+        std::fs::create_dir_all(&calendar).unwrap();
+        std::fs::write(calendar.join("weekly.ics"), SERIES).unwrap();
+        let request = |key: &str, commands: Option<Element>| {
+            let mut c = Element::new("AirSync:Collection")
+                .with(Element::text("AirSync:SyncKey", key))
+                .with(Element::text("AirSync:CollectionId", CALENDAR_ID));
+            if let Some(commands) = commands {
+                c.push(commands);
+            }
+            c
+        };
+        session.sync_pim(&request("0", None), None);
+        let first = session.sync_pim(&request("1", None), None);
+        let id = first
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Add"))
+            .and_then(|a| a.child_text("AirSync:ServerId"))
+            .unwrap()
+            .to_owned();
+        let delete = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Delete")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(Element::text("AirSyncBase:InstanceId", "20261123T090000Z")),
+        );
+        let reply = session.sync_pim(&request("2", Some(delete)), None);
+        let stored = std::fs::read_to_string(calendar.join("weekly.ics")).unwrap();
+        assert!(
+            stored.contains("EXDATE:20261123T090000Z"),
+            "series kept: {stored}"
+        );
+        assert!(reply.child("AirSync:Commands").is_none(), "nothing to echo");
+        // A new event gets its UID back.
+        let add = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "e1"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Calendar:Subject", "Lunch"))
+                        .with(Element::text("Calendar:ClientUid", "phone-1"))
+                        .with(Element::text("Calendar:StartTime", "20261201T120000Z"))
+                        .with(Element::text("Calendar:EndTime", "20261201T130000Z"))
+                        .with(
+                            Element::new("AirSyncBase:Location")
+                                .with(Element::text("AirSyncBase:DisplayName", "Cafe")),
+                        ),
+                ),
+        );
+        let key = reply.child_text("AirSync:SyncKey").unwrap().to_owned();
+        let reply = session.sync_pim(&request(&key, Some(add)), None);
+        let added = reply
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Add"))
+            .unwrap();
+        let uid = added
+            .child("AirSync:ApplicationData")
+            .and_then(|d| d.child_text("Calendar:UID"))
+            .unwrap();
+        let (_, stem) = added
+            .child_text("AirSync:ServerId")
+            .unwrap()
+            .split_once(':')
+            .unwrap();
+        let text = std::fs::read_to_string(calendar.join(format!("{stem}.ics"))).unwrap();
+        assert!(
+            text.contains(&format!("UID:{uid}")) && text.contains("LOCATION:Cafe"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_of_office_with_an_outside_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let sieve = crate::sieve_store::SieveLibrary::shared(&root.path().join("sieve")).unwrap();
+        let session = session_with(root.path(), 161, Some(sieve.clone()));
+        let message = |audience: &'static str, enabled: &str, text: &str| {
+            Element::new("Settings:OofMessage")
+                .with(Element::new(audience))
+                .with(Element::text("Settings:Enabled", enabled))
+                .with(Element::text("Settings:ReplyMessage", text))
+                .with(Element::text("Settings:BodyType", "Text"))
+        };
+        let set = |start: Option<&str>, end: Option<&str>| {
+            let mut set =
+                Element::new("Settings:Set").with(Element::text("Settings:OofState", "2"));
+            if let Some(start) = start {
+                set.push(Element::text("Settings:StartTime", start));
+            }
+            if let Some(end) = end {
+                set.push(Element::text("Settings:EndTime", end));
+            }
+            set.push(message("Settings:AppliesToInternal", "1", "Back Monday"));
+            set.push(message(
+                "Settings:AppliesToExternalKnown",
+                "1",
+                "Out of office",
+            ));
+            set.push(message("Settings:AppliesToExternalUnknown", "0", ""));
+            Element::new("Settings:Settings").with(Element::new("Settings:Oof").with(set))
+        };
+        assert_eq!(
+            oof_status(&session, &set(Some("2026-12-01T00:00:00.000Z"), None))
+                .await
+                .0,
+            "2"
+        );
+        assert_eq!(
+            oof_status(
+                &session,
+                &set(
+                    Some("2026-12-02T00:00:00.000Z"),
+                    Some("2026-12-01T00:00:00.000Z")
+                )
+            )
+            .await
+            .0,
+            "2"
+        );
+        assert_eq!(
+            oof_status(
+                &session,
+                &set(
+                    Some("2026-12-01T08:00:00.000Z"),
+                    Some("2026-12-24T17:00:00.000Z")
+                )
+            )
+            .await
+            .0,
+            "1"
+        );
+        let script = sieve.read("ann@example.test").unwrap().unwrap();
+        assert!(
+            script.contains("require [\"fileinto\", \"vacation\", \"date\", \"relational\"];"),
+            "{script}"
+        );
+        assert!(
+            script.contains("currentdate :zone \"+0000\" :value \"ge\" \"iso8601\" \"2026-12-01T08:00:00+00:00\""),
+            "{script}"
+        );
+        assert!(
+            script.contains("if address :domain :is \"from\" \"example.test\""),
+            "{script}"
+        );
+        assert!(
+            script.contains("\"Back Monday\"") && script.contains("\"Out of office\""),
+            "{script}"
+        );
+        // Delivery can run it (an unsupported test would defer all mail).
+        let parsed = crate::sieve::Validator::new(crate::sieve::Limits::default())
+            .unwrap()
+            .validate(script.as_bytes())
+            .unwrap();
+        crate::sieve_exec::check_supported(&parsed).unwrap();
+        let get =
+            Element::new("Settings:Settings").with(Element::new("Settings:Oof").with(
+                Element::new("Settings:Get").with(Element::text("Settings:BodyType", "Text")),
+            ));
+        let (_, oof) = oof_status(&session, &get).await;
+        let got = oof.child("Settings:Get").unwrap();
+        assert_eq!(got.child_text("Settings:OofState"), Some("2"));
+        assert_eq!(
+            got.child_text("Settings:StartTime"),
+            Some("2026-12-01T08:00:00.000Z")
+        );
+        assert_eq!(
+            got.child_text("Settings:EndTime"),
+            Some("2026-12-24T17:00:00.000Z")
+        );
+        let texts: Vec<_> = got
+            .children_named("Settings:OofMessage")
+            .map(|m| {
+                m.child_text("Settings:ReplyMessage")
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(texts, ["Back Monday", "Out of office", "Out of office"]);
+        // OofState 1 makes it permanent again; times without state 2 are ignored.
+        let permanent = Element::new("Settings:Settings").with(
+            Element::new("Settings:Oof").with(
+                Element::new("Settings:Set")
+                    .with(Element::text("Settings:OofState", "1"))
+                    .with(Element::text(
+                        "Settings:StartTime",
+                        "2026-12-01T08:00:00.000Z",
+                    ))
+                    .with(Element::text(
+                        "Settings:EndTime",
+                        "2026-12-24T17:00:00.000Z",
+                    ))
+                    .with(message("Settings:AppliesToInternal", "1", "Away"))
+                    .with(message("Settings:AppliesToExternalKnown", "1", "Away")),
+            ),
+        );
+        assert_eq!(oof_status(&session, &permanent).await.0, "1");
+        let settings =
+            crate::webmail::stored_settings(sieve.read("ann@example.test").unwrap().as_deref())
+                .unwrap();
+        assert_eq!(
+            (settings.vacation.start, settings.vacation.external),
+            (None, None)
+        );
+        assert_eq!(parse_eas_time("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(parse_eas_time("2026-13-01T00:00:00Z"), None);
     }
 }
