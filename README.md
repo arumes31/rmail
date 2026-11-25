@@ -190,6 +190,11 @@ because they need DNS and signature downloads.
   `REDIS_PASSWORD` (hex, `openssl rand -hex 24`: it goes into a quoted string
   in rspamd's config) and uses `noeviction`, so Bayes data is never dropped
   silently: watch its memory.
+- **`JMAP_ENABLED`** (default `false`): `true` serves the minimal JMAP
+  endpoint (see Key features) on the web port, under the same per-IP rate
+  limit as the webmail API. The Session's URLs use `WEBAUTHN_ORIGIN`
+  (default `https://<MAIL_HOSTNAME>`); the reverse proxy must pass
+  `/.well-known/jmap` and `/jmap/` to rmail.
 - **ClamAV** reports files over its scan limits and password-protected
   archives; rmail rejects those with 554. Encrypted PDFs still pass.
 - **`LMTP_BIND`** must be a loopback or private address; set
@@ -683,6 +688,40 @@ dependency/            Dependency inventory and CVE audit
   and use the usage of the last recalculation (`QUOTA_STATE_INTERVAL_SECS`).
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
   autodiscover and autoconfig for mail clients.
+- **JMAP (minimal, off by default)**: with `JMAP_ENABLED=true`, a JMAP
+  Core (RFC 8620) + Mail (RFC 8621) endpoint for the signed-in mailbox only:
+  `GET /.well-known/jmap` (Session), `POST /jmap/api` and
+  `GET /jmap/download/{accountId}/{blobId}/{name}`. Sign-in is HTTP Basic
+  with the mailbox address and password or an app password (same login
+  throttle as DAV/ActiveSync), or `Bearer` with a webmail session token.
+  Supported: Core/echo, Mailbox/get, Email/query (filter `inMailbox`, `text`,
+  `from`, `to`, `subject`, combined with AND/OR/NOT; sort by `receivedAt`;
+  `position`, not `anchor`), Email/get (header, keyword, mailbox, body part
+  and body value properties), Email/set (`keywords` = flags and `mailboxIds`
+  = move, with spam learning into and out of Junk like the webmail;
+  `destroy` expunges for good), Thread/get (one email per thread),
+  Identity/get (own address and aliases delivering to it; the submission
+  capability is not advertised), result references (`#`/`resultOf`), and
+  Mailbox/changes, Email/changes, Thread/changes (only "no changes" for the
+  current state, otherwise `cannotCalculateChanges`). An email is in exactly
+  one mailbox; its id survives moves (a copy is a new email). Not supported:
+  upload and creating or importing emails, sending (EmailSubmission), push
+  (EventSource), Mailbox/set, Mailbox/query, SearchSnippet, `bodyStructure`,
+  `headers` and `header:*`, shared mailboxes. Limits: 1 MiB requests, 16
+  calls, 256 objects per get, 128 per set, 256 query results, 1 MiB body
+  values, 16 MiB responses, 4 concurrent requests or downloads per account.
+  `text` searches headers and text parts of messages up to 256 KiB (larger
+  ones by header only); one request reads at most 256 MiB of mail for
+  filters and Email/get bodies together, and answers `serverFail` (search)
+  or `requestTooLarge` (get) past that rather than a partial result. An
+  Email/set update that fails part-way puts the keywords back. The Session
+  has no `uploadUrl` or `eventSourceUrl` (RFC 8620 lists both), so strict
+  clients may refuse it. Downloads ignore `?accept=`: they are always
+  `application/octet-stream` attachments, so mail content never renders on
+  the web origin. `POST /jmap/api` needs `Content-Type: application/json`,
+  and cross-site browser requests (`Origin` other than the web origin, or
+  `Sec-Fetch-Site: cross-site`) are refused. Each request that needs email
+  ids lists every folder, so very large mailboxes answer slowly.
 - **Device setup with QR codes**: the mailbox detail page (admins, and domain
   admins for their domains) and the webmail settings (own mailbox) show a QR
   code for an iPhone/iPad configuration profile (.mobileconfig) with IMAP +
