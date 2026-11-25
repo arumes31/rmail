@@ -198,7 +198,7 @@ try {
         '--env', 'DATABASE_URL=postgresql://synthetic:synthetic@127.0.0.1:1/synthetic',
         '--env', 'HTTP_BIND=127.0.0.1:8443', '--env', 'HEALTH_BIND=127.0.0.1:8081',
         '--env', 'TLS_CERT_FILE=/tls/cert.pem', '--env', 'TLS_KEY_FILE=/tls/key.pem', '--env', 'TLS_CHAIN_FILE=/tls/chain.pem',
-        '--env', 'NPM_CERT_SYNC_ENABLED=true', '--env', 'NPM_CERT_SOURCE_DIR=/npm-source', '--env', 'NPM_CERT_SYNC_INTERVAL=1',
+        '--env', 'RMAIL_ALLOW_PLAINTEXT_SECRETS=true', '--env', 'NPM_CERT_SYNC_ENABLED=true', '--env', 'NPM_CERT_SOURCE_DIR=/npm-source', '--env', 'NPM_CERT_SYNC_INTERVAL=1',
         '--entrypoint', '/usr/local/bin/rmail', $runtime.Id, 'serve'
     ) | Out-Null
     $initialApp = Assert-AppIsolation

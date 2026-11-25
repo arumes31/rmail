@@ -47,6 +47,8 @@ pub const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
 /// A session unused this long ends, independent of its absolute TTL.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Destructive admin requests need the password (and code) proven this recently.
+pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 /// One admin account as returned by `rmail.admin_user_lookup`.
 #[derive(Clone, PartialEq, Eq)]
@@ -245,6 +247,8 @@ struct Session {
     /// Signed in with a password alone while MFA is required: only
     /// [`SessionStore::recheck`] (whoami, TOTP and passkey enrolment) accepts it.
     enroll_only: bool,
+    /// Last sign-in or re-authentication (see [`STEP_UP_WINDOW`]).
+    verified_at: u64,
 }
 
 impl Session {
@@ -424,6 +428,7 @@ impl SessionStore {
                 checked_at: now_ms,
                 last_seen: now_ms,
                 enroll_only,
+                verified_at: now_ms,
             },
         );
         Ok((encoded, role, expires_at))
@@ -560,6 +565,29 @@ impl SessionStore {
         }
         session.last_seen = session.last_seen.max(now_ms);
         Ok(session.role)
+    }
+
+    /// `Some(true)` when the request's session proved its factors within
+    /// [`STEP_UP_WINDOW`], `Some(false)` when it did not, `None` when the
+    /// bearer is no session (a machine API token: no one to ask).
+    pub fn recently_verified(&self, headers: &HeaderMap, now_ms: u64) -> Option<bool> {
+        let token = bearer(headers)?;
+        let state = self.state.lock().ok()?;
+        let session = state.sessions.get(&hash(token))?;
+        Some(now_ms.saturating_sub(session.verified_at) < STEP_UP_WINDOW.as_millis() as u64)
+    }
+
+    /// Mark the request's session as just re-authenticated.
+    fn mark_verified(&self, headers: &HeaderMap, now_ms: u64) -> Result<(), SessionError> {
+        let token = bearer(headers).ok_or(SessionError::Unauthorized)?;
+        let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
+        let session = state
+            .sessions
+            .get_mut(&hash(token))
+            .filter(|session| session.live(now_ms))
+            .ok_or(SessionError::Unauthorized)?;
+        session.verified_at = now_ms;
+        Ok(())
     }
 
     /// True for a live session restricted to enrolling a second factor.
@@ -880,6 +908,7 @@ impl SessionWebState {
             .route("/api/v1/admin/session", post(login))
             .route("/api/v1/admin/session", get(whoami))
             .route("/api/v1/admin/session", delete(logout))
+            .route("/api/v1/admin/session/reauth", post(reauth))
             .route(
                 "/api/v1/admin/session/totp",
                 get(totp_status).post(totp_enable).delete(totp_disable),
@@ -957,6 +986,58 @@ async fn whoami(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -
         }))
         .into_response(),
         Err(error) => error_response(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReauthRequest {
+    password: String,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Step-up: re-prove password (and code) before destructive requests.
+async fn reauth(
+    State(state): State<Arc<SessionWebState>>,
+    headers: HeaderMap,
+    Json(request): Json<ReauthRequest>,
+) -> Response {
+    let (_, username) = match session_user(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    let password = zeroize::Zeroizing::new(request.password);
+    let now = unix_ms();
+    let confirmed = state
+        .store
+        .confirm_factors(
+            state.lookup.as_ref(),
+            &username,
+            Some(password.as_bytes()),
+            request.code.as_deref(),
+            now,
+        )
+        .await
+        .and_then(|()| state.store.mark_verified(&headers, now));
+    match confirmed {
+        Ok(()) => Json(json!({"verified": true})).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+/// Requests that destroy data or lock users out: DELETE (except signing
+/// out), emptying a mailbox, wiping a device and flushing Redis.
+pub fn needs_step_up(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/admin/") else {
+        return false;
+    };
+    match *method {
+        axum::http::Method::DELETE => rest != "session",
+        axum::http::Method::POST => {
+            rest.ends_with("/empty") || rest == "mobile/devices/wipe" || rest == "redis/flush"
+        }
+        _ => false,
     }
 }
 
@@ -2151,5 +2232,52 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), status, "{body}");
         }
+    }
+
+    #[test]
+    fn destructive_requests_need_a_recent_step_up() {
+        use axum::http::Method;
+        assert!(needs_step_up(
+            &Method::DELETE,
+            "/api/v1/admin/mailboxes/a@b.test"
+        ));
+        assert!(needs_step_up(&Method::DELETE, "/api/v1/admin/session/totp"));
+        assert!(!needs_step_up(&Method::DELETE, "/api/v1/admin/session"));
+        assert!(needs_step_up(
+            &Method::POST,
+            "/api/v1/admin/mailboxes/a@b.test/empty"
+        ));
+        assert!(needs_step_up(
+            &Method::POST,
+            "/api/v1/admin/mobile/devices/wipe"
+        ));
+        assert!(needs_step_up(&Method::POST, "/api/v1/admin/redis/flush"));
+        assert!(!needs_step_up(&Method::POST, "/api/v1/admin/mailboxes"));
+        assert!(!needs_step_up(&Method::GET, "/api/v1/admin/mailboxes"));
+        assert!(!needs_step_up(
+            &Method::DELETE,
+            "/api/v1/user/app-passwords/1"
+        ));
+
+        let store = SessionStore::new(SessionLimits::default()).unwrap();
+        let (token, _, _) = store.grant(Role::Admin, None, 1_000).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        // Signing in counts as a check; it expires after the window.
+        assert_eq!(store.recently_verified(&headers, 61_000), Some(true));
+        let late = 1_000 + STEP_UP_WINDOW.as_millis() as u64;
+        assert_eq!(store.recently_verified(&headers, late), Some(false));
+        store.mark_verified(&headers, late).unwrap();
+        assert_eq!(store.recently_verified(&headers, late + 1), Some(true));
+        // Not a session (machine token): nothing to step up.
+        let other = "0".repeat(64);
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {other}").parse().unwrap(),
+        );
+        assert_eq!(store.recently_verified(&headers, late), None);
     }
 }

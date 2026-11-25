@@ -490,13 +490,24 @@ async fn serve() -> Result<(), String> {
         );
         services.spawn(trace_writer.run(stop.subscribe()));
         // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
+        // Without one they sit in the database and its backups as plaintext,
+        // so starting without it takes an explicit opt-out (labs and tests).
         if !rmail::secret_box::configured()
             .map_err(|error| format!("RMAIL_SECRET_KEY_FILE is unusable: {error}"))?
         {
-            eprintln!(
-                "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
-                 passwords are stored in the database (and its backups) as plaintext"
-            );
+            match std::env::var("RMAIL_ALLOW_PLAINTEXT_SECRETS").as_deref() {
+                Ok("true") => eprintln!(
+                    "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
+                     passwords are stored in the database (and its backups) as plaintext"
+                ),
+                Err(_) | Ok("") | Ok("false") => {
+                    return Err("RMAIL_SECRET_KEY_FILE is required (create the key with \
+                         `openssl rand -base64 32`); RMAIL_ALLOW_PLAINTEXT_SECRETS=true starts \
+                         without it, for labs and tests only"
+                        .into());
+                }
+                Ok(_) => return Err("RMAIL_ALLOW_PLAINTEXT_SECRETS must be true or false".into()),
+            }
         }
         // rspamd is the only SPF/DKIM/DMARC checker on the MX path.
         if std::env::var_os("RSPAMD_HOST").is_none_or(|host| host.is_empty()) {
@@ -673,7 +684,8 @@ async fn serve() -> Result<(), String> {
         let device_setup = std::sync::Arc::new(
             rmail::device_setup::DeviceSetup::new(http_settings.clone(), &device_origin)
                 .with_sessions(users.clone())
-                .with_pool(pool.clone()),
+                .with_pool(pool.clone())
+                .with_signing(config.tls.clone()),
         );
         let mut user_router = users
             .clone()

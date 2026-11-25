@@ -8,8 +8,9 @@
 //! GET  /device-setup/{token}                           the profile, once, within 10 minutes
 //! ```
 //!
-//! The profile has no password (the device asks for it) and is not signed,
-//! so iOS shows it as "unverified". With `"app_password": true` a new app
+//! The profile has no password (the device asks for it). It is signed (CMS)
+//! with the server's TLS certificate when one is configured, so iOS shows it
+//! as "Verified"; if signing fails it is served unsigned ("Unverified"). With `"app_password": true` a new app
 //! password (see `mailbox_admin`) is created and put into the profile's
 //! password fields; it is in no reply, only in the one-time download. The
 //! webmail must confirm that with the account password (`"current"`), like
@@ -19,10 +20,12 @@
 //! CalDAV/CardDAV; `exchange: true` gives one ActiveSync account, which syncs
 //! mail, contacts and calendar itself (both at once would duplicate them).
 //! The token is 32 random bytes, bound to the rendered profile of one
-//! mailbox; unknown, used and expired tokens get the same 404.
-//! shortcut: tokens live in this process's memory, so a restart or a second
-//! instance behind a load balancer drops them; move them to the database if
-//! rmail runs several web instances.
+//! mailbox; unknown, used and expired tokens get the same 404. Links live in
+//! `rmail.device_setup_links` (migration 51), so restarts and other web
+//! instances keep them: only the token's SHA-256 is stored, and the profile
+//! is sealed (ChaCha20-Poly1305) with a key derived from the token itself, so
+//! the database and its backups never hold a readable profile or app password.
+//! Without a database (tests) they are kept in memory, sealed the same way.
 // Errors are finished HTTP responses, as in webmail.rs.
 #![allow(clippy::result_large_err)]
 
@@ -74,7 +77,7 @@ impl SetupRequest {
 }
 
 struct Pending {
-    profile: Arc<str>,
+    sealed: Vec<u8>,
     expires: Instant,
 }
 
@@ -86,6 +89,8 @@ pub struct DeviceSetup {
     users: Option<Arc<UserQuarantineState>>,
     /// App passwords for the webmail's `app_password` requests.
     pool: Option<sqlx::PgPool>,
+    /// The TLS certificate and key that sign downloaded profiles.
+    signing: Option<rmail_config::TlsFiles>,
 }
 
 impl DeviceSetup {
@@ -98,7 +103,14 @@ impl DeviceSetup {
             pending: Mutex::new(HashMap::new()),
             users: None,
             pool: None,
+            signing: None,
         }
+    }
+
+    /// Sign downloaded profiles with this TLS certificate (`TLS_CERT_FILE`).
+    pub fn with_signing(mut self, files: Option<rmail_config::TlsFiles>) -> Self {
+        self.signing = files;
+        self
     }
 
     /// Webmail sessions for `POST /api/v1/user/device-setup`.
@@ -124,13 +136,14 @@ impl DeviceSetup {
 
     /// Render the profile for `address`, store it under a new token and
     /// return the link, its QR code and the manual settings.
-    pub(crate) fn create(
+    pub(crate) async fn create(
         &self,
         address: &str,
         name: Option<&str>,
         exchange: bool,
     ) -> Result<Value, Response> {
         self.create_at(address, name, exchange, None, Instant::now())
+            .await
     }
 
     /// [`Self::create`] with a new app password of `address` in the profile.
@@ -150,7 +163,10 @@ impl DeviceSetup {
         };
         let (id, label, password) =
             crate::mailbox_admin::app_password_add(pool, address, label).await?;
-        match self.create_at(address, name, exchange, Some(&password), Instant::now()) {
+        match self
+            .create_at(address, name, exchange, Some(&password), Instant::now())
+            .await
+        {
             Ok(mut value) => {
                 value["app_password"] = json!({ "id": id, "name": label });
                 Ok(value)
@@ -162,7 +178,7 @@ impl DeviceSetup {
         }
     }
 
-    fn create_at(
+    async fn create_at(
         &self,
         address: &str,
         name: Option<&str>,
@@ -173,25 +189,28 @@ impl DeviceSetup {
         let profile = self.profile(address, name, exchange, password)?;
         let token = crate::util::random_hex(32)
             .ok_or_else(|| reply(StatusCode::SERVICE_UNAVAILABLE, "no randomness"))?;
-        {
-            let mut pending = self
-                .pending
-                .lock()
-                .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))?;
-            pending.retain(|_, entry| entry.expires > now);
-            if pending.len() >= MAX_PENDING {
-                return Err(reply(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "too many open setup links, try again in a few minutes",
-                ));
+        let unavailable = || reply(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+        let sealed = seal(&token, &profile).ok_or_else(unavailable)?;
+        let stored = match &self.pool {
+            Some(pool) => store_link(pool, &token, &sealed)
+                .await
+                .map_err(|_| unavailable())?,
+            None => {
+                let mut pending = self.pending.lock().map_err(|_| unavailable())?;
+                pending.retain(|_, entry| entry.expires > now);
+                let room = pending.len() < MAX_PENDING;
+                if room {
+                    let expires = now + TOKEN_TTL;
+                    pending.insert(token_key(&token), Pending { sealed, expires });
+                }
+                room
             }
-            pending.insert(
-                token_key(&token),
-                Pending {
-                    profile: profile.into(),
-                    expires: now + TOKEN_TTL,
-                },
-            );
+        };
+        if !stored {
+            return Err(reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many open setup links, try again in a few minutes",
+            ));
         }
         let path = format!("/device-setup/{token}");
         let url = format!("{}{path}", self.origin);
@@ -207,12 +226,18 @@ impl DeviceSetup {
     }
 
     /// The stored profile for `token`, removed so it works once.
-    fn take(&self, token: &str, now: Instant) -> Option<Arc<str>> {
-        let mut pending = self.pending.lock().ok()?;
-        // Expired profiles (some with an app password) go on every download too.
-        pending.retain(|_, entry| entry.expires > now);
-        let entry = pending.remove(&token_key(token))?;
-        (entry.expires > now).then_some(entry.profile)
+    async fn take(&self, token: &str, now: Instant) -> Option<String> {
+        let sealed = match &self.pool {
+            Some(pool) => take_link(pool, token).await.ok()??,
+            None => {
+                let mut pending = self.pending.lock().ok()?;
+                // Expired profiles (some with an app password) go on every download too.
+                pending.retain(|_, entry| entry.expires > now);
+                let entry = pending.remove(&token_key(token))?;
+                (entry.expires > now).then_some(entry.sealed)?
+            }
+        };
+        open(token, sealed)
     }
 
     /// Host and port of the web origin, and whether it is HTTPS.
@@ -515,6 +540,72 @@ fn stable_uuid(seed: &str) -> String {
 }
 
 /// Tokens are kept hashed, like the webmail sessions.
+/// Store a sealed link for [`TOKEN_TTL`]; `false` when [`MAX_PENDING`]
+/// unexpired links exist. Expired ones are deleted on the way.
+pub async fn store_link(
+    pool: &sqlx::PgPool,
+    token: &str,
+    sealed: &[u8],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "WITH gone AS (DELETE FROM rmail.device_setup_links WHERE expires_at <= clock_timestamp())
+         INSERT INTO rmail.device_setup_links(token_hash, sealed, expires_at)
+         SELECT $1, $2, clock_timestamp() + make_interval(secs => $3)
+         WHERE (SELECT count(*) FROM rmail.device_setup_links
+                WHERE expires_at > clock_timestamp()) < $4",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(sealed)
+    .bind(TOKEN_TTL.as_secs() as f64)
+    .bind(MAX_PENDING as i64)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected() == 1)
+}
+
+/// The sealed link for `token`, deleted in the same statement: two
+/// downloads (even on two instances) cannot both get it.
+pub async fn take_link(pool: &sqlx::PgPool, token: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "DELETE FROM rmail.device_setup_links
+         WHERE token_hash = $1 AND expires_at > clock_timestamp() RETURNING sealed",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .fetch_optional(pool)
+    .await
+}
+
+/// The profile key, derived from the token, which only the link carries.
+fn profile_key(token: &str) -> Option<ring::aead::LessSafeKey> {
+    let mut hash = Sha256::new();
+    hash.update(b"rmail device-setup profile v1\0");
+    hash.update(token.as_bytes());
+    let key = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, &hash.finalize()).ok()?;
+    Some(ring::aead::LessSafeKey::new(key))
+}
+
+// Every token has its own key and seals exactly one profile: a fixed nonce is safe.
+fn nonce() -> ring::aead::Nonce {
+    ring::aead::Nonce::assume_unique_for_key([0; ring::aead::NONCE_LEN])
+}
+
+/// `profile` sealed under `token`'s key (see [`open`]).
+pub fn seal(token: &str, profile: &str) -> Option<Vec<u8>> {
+    let mut sealed = profile.as_bytes().to_vec();
+    profile_key(token)?
+        .seal_in_place_append_tag(nonce(), ring::aead::Aad::empty(), &mut sealed)
+        .ok()?;
+    Some(sealed)
+}
+
+/// The profile [`seal`]ed under `token`, `None` for any other token.
+pub fn open(token: &str, mut sealed: Vec<u8>) -> Option<String> {
+    let plain = profile_key(token)?
+        .open_in_place(nonce(), ring::aead::Aad::empty(), &mut sealed)
+        .ok()?;
+    String::from_utf8(plain.to_vec()).ok()
+}
+
 fn token_key(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
@@ -561,10 +652,20 @@ async fn download(
     if method != Method::GET {
         return not_found();
     }
-    let Some(profile) = state.take(&token, Instant::now()) else {
+    let Some(profile) = state.take(&token, Instant::now()).await else {
         return not_found();
     };
-    let mut response = Response::new(Body::from(profile.to_string()));
+    let mut body = None;
+    if let Some(files) = state.signing.clone() {
+        // Reads the current (possibly renewed) certificate files.
+        let content = profile.clone().into_bytes();
+        match tokio::task::spawn_blocking(move || rmail_tls::cms_sign(&files, &content)).await {
+            Ok(Ok(der)) => body = Some(Body::from(der)),
+            Ok(Err(error)) => eprintln!("rmail: device setup profile served unsigned: {error}"),
+            Err(_) => eprintln!("rmail: device setup profile served unsigned: signer failed"),
+        }
+    }
+    let mut response = Response::new(body.unwrap_or_else(|| Body::from(profile)));
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -647,7 +748,7 @@ async fn user_setup(
         }
         created
     } else {
-        state.create(&address, None, request.exchange)
+        state.create(&address, None, request.exchange).await
     };
     match created {
         Ok(value) => {
@@ -856,7 +957,11 @@ mod tests {
             post(with, Some("team@example.test")).await,
             StatusCode::FORBIDDEN
         );
-        assert_eq!(post("{}", Some("Ann@example.test")).await, StatusCode::OK);
+        // (The link itself needs the database, unreachable here.)
+        assert_eq!(
+            post("{}", Some("Ann@example.test")).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         // The account password is required before anything is created.
         assert_eq!(
             post(r#"{"app_password":true}"#, None).await,
@@ -938,6 +1043,7 @@ mod tests {
         let past = Instant::now() - TOKEN_TTL - Duration::from_secs(1);
         let value = setup
             .create_at("ann@example.test", None, false, None, past)
+            .await
             .unwrap();
         let path = value["path"].as_str().unwrap();
         assert_eq!(
@@ -947,6 +1053,7 @@ mod tests {
         // Any download attempt also drops other expired profiles.
         setup
             .create_at("ann@example.test", None, false, Some("secret"), past)
+            .await
             .unwrap();
         call(&app, Method::GET, &unknown, None).await;
         assert!(setup.pending.lock().unwrap().is_empty());
@@ -958,5 +1065,17 @@ mod tests {
         let response = call(&app, Method::GET, value["path"].as_str().unwrap(), None).await;
         let profile = body(response).await;
         assert!(profile.contains("bob@example.test") && !profile.contains("ann@example.test"));
+    }
+
+    #[test]
+    fn profiles_are_sealed_to_their_token() {
+        let token = "f".repeat(64);
+        let sealed = seal(&token, "<plist>secret</plist>").unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains("secret"));
+        assert_eq!(open(&"e".repeat(64), sealed.clone()), None);
+        assert_eq!(
+            open(&token, sealed).as_deref(),
+            Some("<plist>secret</plist>")
+        );
     }
 }

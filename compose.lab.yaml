@@ -12,6 +12,8 @@ services:
       # Use a generated hex password: URI reserved characters need percent encoding.
       DATABASE_URL: "postgresql://rmail_app:${RMAIL_LAB_APP_PASSWORD:?Set a new URL-safe lab-only app password}@postgres:5432/rmail"
       HTTP_BIND: "0.0.0.0:8080"
+      # Lab only: synthetic data, no sealing key.
+      RMAIL_ALLOW_PLAINTEXT_SECRETS: "true"
       RSPAMD_HOST: rspamd
       CLAMAV_HOST: clamav
     depends_on:

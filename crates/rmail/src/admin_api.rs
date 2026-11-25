@@ -254,7 +254,22 @@ pub fn with_auth_scoped(
                     && sessions.as_ref().is_some_and(|sessions| {
                         sessions.enroll_only(request.headers(), crate::failure_throttle::now_ms())
                     }));
+            // Step-up: destructive requests from a session need a recent
+            // password (and code) check; the UI asks and retries.
+            let stale = allowed
+                && crate::admin_session::needs_step_up(request.method(), request.uri().path())
+                && sessions.as_ref().is_some_and(|sessions| {
+                    sessions.recently_verified(request.headers(), crate::failure_throttle::now_ms())
+                        == Some(false)
+                });
             async move {
+                if stale {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({ "error": "reauth_required" })),
+                    )
+                        .into_response();
+                }
                 if !allowed {
                     return if forbidden {
                         crate::admin_scope::outside()
