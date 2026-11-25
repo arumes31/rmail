@@ -724,7 +724,10 @@ dependency/            Dependency inventory and CVE audit
   draft-handling choices are rmail's, the specification leaves them open.
   For 16.x calendars, single occurrences are changed or deleted by
   InstanceId (an edited copy or an EXDATE), elements a phone leaves out of a
-  change stay as stored, and the server returns the UID of new events.
+  change stay as stored, the server returns the UID of new events, and
+  all-day events carry no TimeZone. Not mapped yet: SmartForward
+  Forwardees, MIME (type 4) bodies on drafts, and dropping a series'
+  exceptions when a 16.x phone moves its start.
   SmartReply/SmartForward mark the original answered or forwarded
   (Email2:LastVerbExecuted for 16.x).
 - **JMAP (minimal, off by default)**: with `JMAP_ENABLED=true`, a JMAP

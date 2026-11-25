@@ -558,8 +558,13 @@ export async function openSettings(startRule) {
   save.type = "button";
   save.addEventListener("click", async () => {
     const payload = {
-      // Spread first: a reply window or outside-sender text set on a phone (ActiveSync) is kept.
-      vacation: { ...data.vacation, enabled: enabled.checked, subject: subject.value, message: message.value, days: Number(days.value) || 7 },
+      // Spread first: a reply window or outside-sender text set on a phone (ActiveSync) is kept;
+      // a window that is over is dropped, so turning replies on here sends them.
+      vacation: {
+        ...data.vacation,
+        ...(data.vacation.end && data.vacation.end * 1000 < Date.now() ? { start: null, end: null } : {}),
+        enabled: enabled.checked, subject: subject.value, message: message.value, days: Number(days.value) || 7,
+      },
       rules: readRules(),
       spam_to_junk: spamToJunk.checked,
     };
