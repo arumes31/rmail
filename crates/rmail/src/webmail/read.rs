@@ -1,0 +1,696 @@
+//! Reading a message: body, view links, attachments, source and ZIP.
+
+use super::*;
+
+#[derive(Deserialize)]
+pub(super) struct MessageQuery {
+    pub(super) folder: String,
+    pub(super) uid: u32,
+    pub(super) index: Option<usize>,
+}
+
+/// One message with its content loaded, or 404.
+pub(super) fn load(mailbox: &UserMailbox, folder: &str, uid: u32) -> Result<Message, Response> {
+    let snapshot = mailbox
+        .snapshot(folder)
+        .map_err(mailbox_error)?
+        .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
+    let mut message = snapshot
+        .messages
+        .into_iter()
+        .find(|m| m.uid == uid)
+        .ok_or_else(|| reply(StatusCode::NOT_FOUND, "no such message"))?;
+    mailbox
+        .load_body(folder, &mut message)
+        .map_err(mailbox_error)?;
+    Ok(message)
+}
+
+pub(super) async fn message(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<MessageQuery>,
+) -> Response {
+    let (Some(own), Some(address)) = (
+        state.users.signed_in(&headers),
+        state.mailbox_address(&headers),
+    ) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let mut mailbox = match state.open_address(&address) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    // The reader's own trusted senders, also in a shared mailbox.
+    let trusted_senders = match &state.pool {
+        Some(pool) => load_prefs(pool, &own).await.trusted_senders,
+        None => Vec::new(),
+    };
+    // Reading a shared mailbox leaves its owner's unread mail unread.
+    let delegated = own != address;
+    let authserv = state.authserv.clone();
+    blocking(move || {
+        let message = load(&mailbox, &query.folder, query.uid)?;
+        let (head, _) = crate::mime::split(&message.raw);
+        let fields = crate::mime::header_fields(head);
+        // Only our own results count: the MX strips inbound copies of our id.
+        let auth = authserv
+            .as_deref()
+            .and_then(|id| crate::itip::own_auth(&message.raw, id))
+            .map(|[spf, dkim, dmarc]| json!({"spf": spf, "dkim": dkim, "dmarc": dmarc}));
+        let field = |name: &str| {
+            crate::mime::header(&fields, name)
+                .map(crate::mime::decode_words)
+                .unwrap_or_default()
+        };
+        let parts = crate::mime::parts(&message.raw);
+        let body = |media_type: &str| {
+            parts
+                .iter()
+                .find(|p| !p.attachment && p.media_type == media_type)
+                .map(|p| p.text().chars().take(MAX_BODY_CHARS).collect::<String>())
+        };
+        let (html, inline_images) = match body("text/html") {
+            Some(html) => {
+                let (html, count) = inline_cid_images(&html, &parts);
+                (Some(html), count)
+            }
+            None => (None, 0),
+        };
+        let html_view = html
+            .as_ref()
+            .and_then(|_| view_link(&address, &query.folder, message.uid));
+        let remote_images = html.as_deref().is_some_and(has_remote_images);
+        let attachments: Vec<Value> = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| listed_attachment(p))
+            .map(|(index, p)| {
+                json!({
+                    "index": index,
+                    "name": p.filename.clone().unwrap_or_else(|| format!("part-{index}")),
+                    "type": p.media_type,
+                    "size": p.body.len(),
+                })
+            })
+            .collect();
+        if !delegated && !has(&message.flags, "\\Seen") {
+            let _ = mailbox.store_flags(
+                &query.folder,
+                message.uid,
+                &FlagUpdate {
+                    mode: StoreMode::Add,
+                    flags: vec!["\\Seen".into()],
+                },
+            );
+        }
+        Ok(Json(json!({
+            "uid": message.uid,
+            "folder": query.folder,
+            "from": field("from"),
+            "to": field("to"),
+            "cc": field("cc"),
+            "reply_to": field("reply-to"),
+            "subject": field("subject"),
+            "date": field("date"),
+            "message_id": field("message-id"),
+            "in_reply_to": field("in-reply-to"),
+            "references": field("references"),
+            // A mailing list: replying to all of it deserves a second thought.
+            "list": crate::mime::header(&fields, "list-id").is_some()
+                || crate::mime::header(&fields, "list-post").is_some(),
+            "flagged": has(&message.flags, "\\Flagged"),
+            "keywords": keywords(&message.flags),
+            "text": body("text/plain"),
+            "html": html,
+            "html_view": html_view,
+            "remote_images": remote_images,
+            "from_address": sender_address(&field("from")),
+            "trusted": is_trusted(&trusted_senders, &sender_address(&field("from"))),
+            "inline_images": inline_images,
+            "attachments": attachments,
+            "security": security_of(&message.raw),
+            "invite": parts.iter().any(crate::itip::is_invite),
+            "auth": auth,
+            "unsubscribe": crate::mime::header(&fields, "list-unsubscribe").and_then(unsubscribe_links),
+        }))
+        .into_response())
+    })
+    .await
+}
+
+/// How long a formatted-view link works after the message was opened.
+pub(super) const VIEW_LINK_SECS: u64 = 600;
+
+pub(super) fn view_key() -> &'static ring::hmac::Key {
+    static KEY: std::sync::LazyLock<ring::hmac::Key> = std::sync::LazyLock::new(|| {
+        let mut secret = [0u8; 32];
+        crate::util::fill_random(&mut secret).expect("system RNG");
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret)
+    });
+    &KEY
+}
+
+pub(super) fn view_signed(address: &str, folder: &str, uid: u32, expires: u64) -> String {
+    format!("{address}\n{folder}\n{uid}\n{expires}")
+}
+
+/// A link that shows one message's HTML in the reading pane's frame. The
+/// sandboxed frame cannot send the session token, so the link carries an
+/// HMAC (per-process key) over who, which message and until when.
+pub(super) fn view_link(address: &str, folder: &str, uid: u32) -> Option<String> {
+    let expires = crate::util::unix_now().checked_add(VIEW_LINK_SECS)?;
+    let tag = ring::hmac::sign(
+        view_key(),
+        view_signed(address, folder, uid, expires).as_bytes(),
+    );
+    let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "/api/v1/user/mail/view?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("a", address)
+            .append_pair("f", folder)
+            .append_pair("u", &uid.to_string())
+            .append_pair("e", &expires.to_string())
+            .append_pair("s", &hex)
+            .finish()
+    ))
+}
+
+/// `src`/`background`/`url(...)` pointing at http(s): images the formatted
+/// view blocks until the reader asks for them.
+pub(super) fn has_remote_images(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    [
+        "src=\"http",
+        "src='http",
+        "src=http",
+        "background=\"http",
+        "url(http",
+        "url(\"http",
+        "url('http",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ViewQuery {
+    pub(super) a: String,
+    pub(super) f: String,
+    pub(super) u: u32,
+    pub(super) e: u64,
+    pub(super) s: String,
+    pub(super) remote: Option<u8>,
+}
+
+/// The message HTML as its own document, for the reading pane's sandboxed
+/// frame. Its policy allows the inline styles and `data:` images and fonts
+/// email depends on (the page's own policy, which a `srcdoc` frame inherits,
+/// blocks them), never scripts, and remote images only with `remote=1`.
+pub(super) async fn view(
+    State(state): State<Arc<WebmailState>>,
+    Query(query): Query<ViewQuery>,
+) -> Response {
+    let signature = (0..query.s.len())
+        .step_by(2)
+        .map(|i| {
+            query
+                .s
+                .get(i..i + 2)
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>();
+    let valid = query.e >= crate::util::unix_now()
+        && signature.is_some_and(|signature| {
+            ring::hmac::verify(
+                view_key(),
+                view_signed(&query.a, &query.f, query.u, query.e).as_bytes(),
+                &signature,
+            )
+            .is_ok()
+        });
+    if !valid {
+        return reply(
+            StatusCode::FORBIDDEN,
+            "this view link has expired; open the message again",
+        );
+    }
+    let mailbox = match state.open_address(&query.a) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let remote = query.remote == Some(1);
+    blocking(move || {
+        let message = load(&mailbox, &query.f, query.u)?;
+        let parts = crate::mime::parts(&message.raw);
+        let html = parts
+            .iter()
+            .find(|p| !p.attachment && p.media_type == "text/html")
+            .map(|p| p.text().chars().take(MAX_BODY_CHARS).collect::<String>())
+            .ok_or_else(|| reply(StatusCode::NOT_FOUND, "no formatted version"))?;
+        let (html, _) = inline_cid_images(&html, &parts);
+        let html = strip_navigation_tags(&html);
+        // Links open in a new tab (the frame may open popups, nothing else).
+        let document =
+            format!("<!doctype html><meta charset=\"utf-8\"><base target=\"_blank\">{html}");
+        let images = if remote {
+            "data: https: http:"
+        } else {
+            "data:"
+        };
+        let policy = format!(
+            "default-src 'none'; style-src 'unsafe-inline'; img-src {images}; font-src data:; \
+             media-src data:; form-action 'none'; frame-ancestors 'self'; \
+             sandbox allow-popups allow-popups-to-escape-sandbox"
+        );
+        let mut response = document.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
+        if let Ok(policy) = HeaderValue::from_str(&policy) {
+            headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+        }
+        Ok(response)
+    })
+    .await
+}
+
+/// Parts shown as attachments: inline images referenced by Content-ID are not.
+pub(super) fn listed_attachment(part: &crate::mime::Part) -> bool {
+    part.attachment || (part.filename.is_some() && part.content_id.is_none())
+}
+
+/// Inline images in one message may add at most this much to the HTML.
+pub(super) const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Replace `cid:` references with `data:` URIs of the matching image parts.
+/// The sandboxed frame cannot send the session token, so the images travel
+/// inside the HTML; the page's CSP already allows `data:` images and nothing
+/// remote. Returns the HTML and how many images were embedded.
+pub(super) fn inline_cid_images(html: &str, parts: &[crate::mime::Part]) -> (String, usize) {
+    use base64::Engine as _;
+    let mut out = html.to_owned();
+    let mut count = 0;
+    let mut budget = MAX_INLINE_IMAGE_BYTES;
+    for part in parts {
+        let Some(id) = part.content_id.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let safe_type = part.media_type.starts_with("image/")
+            && part.media_type != "image/svg+xml"
+            && part
+                .media_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/.+-".contains(&b));
+        if !safe_type || part.body.len() > budget {
+            continue;
+        }
+        let needle = format!("cid:{id}");
+        let mut replaced = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        let mut data_uri = None;
+        while let Some(at) = rest.find(&needle) {
+            let after = &rest[at + needle.len()..];
+            // Whole references only: `cid:a` must not match `cid:ab`.
+            let whole = after
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '"' | '\'' | ')' | '>') || c.is_whitespace());
+            replaced.push_str(&rest[..at]);
+            // Charge every inserted copy: one image referenced many times must not
+            // multiply past the budget. Once spent, leave the `cid:` reference as-is.
+            if whole && part.body.len() <= budget {
+                budget -= part.body.len();
+                replaced.push_str(data_uri.get_or_insert_with(|| {
+                    format!(
+                        "data:{};base64,{}",
+                        part.media_type,
+                        base64::engine::general_purpose::STANDARD.encode(&part.body)
+                    )
+                }));
+            } else {
+                replaced.push_str(&needle);
+            }
+            rest = after;
+        }
+        replaced.push_str(rest);
+        if data_uri.is_some() {
+            count += 1;
+            out = replaced;
+        }
+    }
+    (out, count)
+}
+
+pub(super) async fn attachment(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<MessageQuery>,
+) -> Response {
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    blocking(move || {
+        let message = load(&mailbox, &query.folder, query.uid)?;
+        let index = query.index.unwrap_or(usize::MAX);
+        let part = crate::mime::parts(&message.raw)
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| reply(StatusCode::NOT_FOUND, "no such attachment"))?;
+        let name: String = part
+            .filename
+            .unwrap_or_else(|| format!("attachment-{index}"))
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+            .collect();
+        // Never let the browser render mail content on our origin.
+        let disposition = format!(
+            "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+            name.replace(|c: char| !c.is_ascii(), "_"),
+            percent_encode(&name)
+        );
+        let mut response = part.body.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        if let Ok(value) = HeaderValue::from_str(&disposition) {
+            headers.insert(header::CONTENT_DISPOSITION, value);
+        }
+        Ok(response)
+    })
+    .await
+}
+
+/// The `mailto:` and `https:` links of a `List-Unsubscribe` header (RFC
+/// 2369: `<uri>, <uri>`); anything else is dropped. The server never fetches
+/// them: the reader's browser opens them.
+pub(super) fn unsubscribe_links(header: &str) -> Option<Value> {
+    const MAX_URI: usize = 2048;
+    let (mut mailto, mut https) = (None, None);
+    for entry in header.split('<').skip(1).take(8) {
+        let Some((uri, _)) = entry.split_once('>') else {
+            continue;
+        };
+        // The URL parser would quietly drop whitespace; refuse it instead.
+        if uri.len() > MAX_URI || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            continue;
+        }
+        let Ok(url) = url::Url::parse(uri) else {
+            continue;
+        };
+        let slot = match url.scheme() {
+            "mailto" => &mut mailto,
+            "https" => &mut https,
+            _ => continue,
+        };
+        slot.get_or_insert_with(|| url.to_string());
+    }
+    (mailto.is_some() || https.is_some()).then(|| json!({"mailto": mailto, "https": https}))
+}
+
+/// "View source" shows at most this much of the raw message.
+pub(super) const MAX_SOURCE_BYTES: usize = 5 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub(super) struct SourceQuery {
+    pub(super) folder: String,
+    pub(super) uid: u32,
+    #[serde(default)]
+    pub(super) download: bool,
+}
+
+/// The first `cap` bytes of `raw` as text, with a note when it was cut.
+pub(super) fn source_text(raw: &[u8], cap: usize) -> String {
+    let text = String::from_utf8_lossy(&raw[..raw.len().min(cap)]);
+    if raw.len() <= cap {
+        return text.into_owned();
+    }
+    format!(
+        "{text}\n\n[Cut after {cap} of {} bytes. Download the .eml file for the whole message.]",
+        raw.len()
+    )
+}
+
+/// `<subject>.eml` without characters that break a file name or the header.
+pub(super) fn eml_name(subject: &str) -> String {
+    let name: String = subject
+        .chars()
+        .filter(|c| !c.is_control() && !"\"\\/:*?<>|".contains(*c))
+        .take(100)
+        .collect();
+    let name = name.trim().trim_matches('.');
+    format!("{}.eml", if name.is_empty() { "message" } else { name })
+}
+
+pub(super) async fn source(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<SourceQuery>,
+) -> Response {
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    blocking(move || {
+        let message = load(&mailbox, &query.folder, query.uid)?;
+        let mut response = if query.download {
+            let (head, _) = crate::mime::split(&message.raw);
+            let fields = crate::mime::header_fields(head);
+            let subject = crate::mime::header(&fields, "subject")
+                .map(crate::mime::decode_words)
+                .unwrap_or_default();
+            let name = eml_name(&subject);
+            let disposition = format!(
+                "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+                name.replace(|c: char| !c.is_ascii(), "_"),
+                percent_encode(&name)
+            );
+            let mut response = message.raw.into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("message/rfc822"),
+            );
+            if let Ok(value) = HeaderValue::from_str(&disposition) {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_DISPOSITION, value);
+            }
+            response
+        } else {
+            let mut response = source_text(&message.raw, MAX_SOURCE_BYTES).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            response
+        };
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        Ok(response)
+    })
+    .await
+}
+
+/// All attachments of a message as one uncompressed ZIP.
+/// `name`, or `{index}-name` (then `{index}-{n}-name`) when an earlier file
+/// already took it: the same name twice would overwrite on extraction.
+pub(super) fn unique_name(
+    used: &mut std::collections::HashSet<String>,
+    index: usize,
+    name: String,
+) -> String {
+    let mut candidate = name.clone();
+    let mut n = 0;
+    while !used.insert(candidate.clone()) {
+        n += 1;
+        candidate = if n == 1 {
+            format!("{index}-{name}")
+        } else {
+            format!("{index}-{n}-{name}")
+        };
+    }
+    candidate
+}
+
+pub(super) async fn attachments_zip(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<MessageQuery>,
+) -> Response {
+    let mailbox = match state.open(&headers) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    blocking(move || {
+        let message = load(&mailbox, &query.folder, query.uid)?;
+        let parts = crate::mime::parts(&message.raw);
+        let mut used = std::collections::HashSet::new();
+        let files: Vec<(String, &[u8])> = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| listed_attachment(p))
+            .map(|(index, p)| {
+                let name: String = p
+                    .filename
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+                    .take(200)
+                    .collect();
+                let name = name.trim_start_matches('.').trim().to_owned();
+                let name = if name.is_empty() {
+                    format!("attachment-{index}")
+                } else {
+                    name
+                };
+                (unique_name(&mut used, index, name), p.body.as_slice())
+            })
+            .collect();
+        if files.is_empty() {
+            return Err(reply(StatusCode::NOT_FOUND, "no attachments"));
+        }
+        let mut response = zip_store(&files).into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/zip"),
+        );
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"attachments.zip\""),
+        );
+        Ok(response)
+    })
+    .await
+}
+
+/// CRC-32 (IEEE), as ZIP needs it.
+pub(super) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A STORE-only (no compression) ZIP archive. Mail attachments are bounded
+/// by the message size limit, far below ZIP's 4 GiB and 65535-entry limits.
+pub(super) fn zip_store(files: &[(String, &[u8])]) -> Vec<u8> {
+    let u32_of = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let u16_of = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in files {
+        let offset = u32_of(out.len());
+        // Shared by the local and central headers: version needed 2.0,
+        // UTF-8 names, stored, 1980-01-01 00:00, CRC, sizes, name length.
+        let mut common = Vec::with_capacity(26);
+        for value in [20u16, 0x0800, 0, 0, 0x21] {
+            common.extend_from_slice(&value.to_le_bytes());
+        }
+        common.extend_from_slice(&crc32(data).to_le_bytes());
+        common.extend_from_slice(&u32_of(data.len()).to_le_bytes());
+        common.extend_from_slice(&u32_of(data.len()).to_le_bytes());
+        common.extend_from_slice(&u16_of(name.len()).to_le_bytes());
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&common);
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&common);
+        // Extra, comment, disk number, internal and external attributes.
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = u32_of(out.len());
+    let central_size = u32_of(central.len());
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]); // this disk, disk with the directory
+    out.extend_from_slice(&u16_of(files.len()).to_le_bytes());
+    out.extend_from_slice(&u16_of(files.len()).to_le_bytes());
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment length
+    out
+}
+
+/// RFC 2231 `key*=UTF-8''…` for a non-ASCII parameter value, split into
+/// folded `key*N*=` continuations so no header line gets long.
+pub(super) fn rfc2231_parameter(key: &str, value: &str) -> String {
+    const CHUNK: usize = 60;
+    let mut chunks: Vec<String> = vec![String::new()];
+    for character in value.chars() {
+        let mut bytes = [0u8; 4];
+        let encoded = percent_encode(character.encode_utf8(&mut bytes));
+        // Never split one character's %XX sequence across two chunks.
+        if chunks
+            .last()
+            .is_some_and(|c| c.len() + encoded.len() > CHUNK)
+        {
+            chunks.push(String::new());
+        }
+        if let Some(last) = chunks.last_mut() {
+            last.push_str(&encoded);
+        }
+    }
+    if chunks.len() == 1 {
+        return format!("{key}*=UTF-8''{}", chunks[0]);
+    }
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| match index {
+            0 => format!("\r\n {key}*0*=UTF-8''{chunk}"),
+            _ => format!("\r\n {key}*{index}*={chunk}"),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+pub(super) fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
