@@ -279,6 +279,7 @@ fn summary(uid: u32, entry: &MaildirEntry, keywords: &Keywords) -> Message {
         // files that are already CRLF.
         size: virtual_size(&entry.unique).unwrap_or(entry.bytes),
         source: Some(entry.path.clone()),
+        modseq: 0,
     }
 }
 
@@ -370,11 +371,72 @@ impl Mailbox for MaildirMailbox {
             .map(|(uid, entry)| summary(*uid, entry, &folder.keywords))
             .collect();
         messages.sort_by_key(|message| message.uid);
+        // Every listing records the flags it sees, so a change made by any
+        // writer gets a new mod-sequence here (see crate::modseq).
+        let current: Vec<(u32, &[String])> = messages
+            .iter()
+            .map(|message| (message.uid, message.flags.as_slice()))
+            .collect();
+        let modseqs = crate::modseq::sync(folder.maildir.root(), folder.validity, &current)
+            .map_err(uidlist_error)?;
+        for message in &mut messages {
+            message.modseq = modseqs
+                .modseq
+                .get(&message.uid)
+                .copied()
+                .unwrap_or(modseqs.highest);
+        }
         Ok(Some(MailboxSnapshot {
             uid_validity: folder.validity,
             uid_next: folder.next,
             messages,
+            highest_modseq: modseqs.highest,
+            last_expunge_modseq: modseqs.last_expunge,
         }))
+    }
+
+    fn extensions(&self) -> crate::imap::BackendExtensions {
+        crate::imap::BackendExtensions {
+            condstore: true,
+            metadata: true,
+            ..Default::default()
+        }
+    }
+
+    fn metadata(
+        &self,
+        mailbox: Option<&str>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, MailboxError> {
+        use crate::imap_metadata::{MAILBOX_FILE, SERVER_FILE, read};
+        match mailbox {
+            None => read(&self.root, SERVER_FILE),
+            Some(name) => {
+                let directory = self
+                    .mailbox_directory(name)?
+                    .ok_or(MailboxError::NotFound)?;
+                read(&directory, MAILBOX_FILE)
+            }
+        }
+    }
+
+    fn set_metadata(
+        &mut self,
+        mailbox: Option<&str>,
+        changes: &[(String, Option<Vec<u8>>)],
+    ) -> Result<(), MailboxError> {
+        use crate::imap_metadata::{MAILBOX_FILE, SERVER_FILE, update};
+        match mailbox {
+            None => update(&self.root, SERVER_FILE, changes),
+            Some(name) => {
+                let directory = self
+                    .mailbox_directory(name)?
+                    .ok_or(MailboxError::NotFound)?;
+                update(&directory, MAILBOX_FILE, changes)?;
+                // RFC 7162 3.2: a mailbox annotation change raises HIGHESTMODSEQ.
+                crate::modseq::bump(&directory).map_err(uidlist_error)?;
+                Ok(())
+            }
+        }
     }
 
     /// Only the `dovecot-uidlist` header matters: no folder listing or stat.

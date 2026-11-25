@@ -3241,6 +3241,7 @@ mod tests {
             raw: raw.as_bytes().to_vec(),
             size: raw.len() as u64,
             source: None,
+            modseq: 0,
         }
     }
 

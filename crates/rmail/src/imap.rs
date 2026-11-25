@@ -12,7 +12,8 @@
 //! CREATE, DELETE, RENAME, SUBSCRIBE/UNSUBSCRIBE, STARTTLS, IDLE, NAMESPACE,
 //! ID, ENABLE, and the ENVELOPE/BODYSTRUCTURE/RFC822 fetch items with
 //! numbered body parts (`BODY[1.2.MIME]`). NOOP, CHECK and IDLE report new,
-//! removed and re-flagged messages. SORT/THREAD are answered with BAD.
+//! removed and re-flagged messages. SORT and THREAD (RFC 5256) live in
+//! [`crate::imap_sort`]; LITERAL+ literals are accepted.
 //!
 //! Resource policy is explicit in [`ImapLimits`]. Command lines, literals,
 //! sequences, fetch item lists, LIST results, messages and response bytes are
@@ -150,8 +151,9 @@ impl ImapLimits {
 const MAX_SEARCH_STRING_BYTES: usize = 1024;
 
 /// Extensions offered after sign-in.
-const AUTHENTICATED_CAPABILITIES: &str =
-    "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE CHILDREN";
+const AUTHENTICATED_CAPABILITIES: &str = "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE \
+     CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+ STATUS=SIZE \
+     LIST-EXTENDED LIST-STATUS";
 
 fn in_range(value: usize, min: usize, max: usize) -> bool {
     (min..=max).contains(&value)
@@ -209,6 +211,8 @@ pub struct Message {
     pub size: u64,
     /// Where the backend reads `raw` from, if not loaded yet.
     pub source: Option<std::path::PathBuf>,
+    /// RFC 7162 mod-sequence (0 when the backend keeps none).
+    pub modseq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +220,10 @@ pub struct MailboxSnapshot {
     pub uid_validity: u32,
     pub uid_next: u32,
     pub messages: Vec<Message>,
+    /// HIGHESTMODSEQ (0: no mod-sequences, NOMODSEQ).
+    pub highest_modseq: u64,
+    /// Mod-sequence of the last expunge (0: unknown, assume any).
+    pub last_expunge_modseq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +264,30 @@ impl std::error::Error for MailboxError {}
 pub struct AuthenticatedUser {
     pub username: String,
     pub domain: Option<String>,
+}
+
+/// Storage extensions a backend really implements. The session advertises
+/// only these, so a client never relies on state the backend does not keep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackendExtensions {
+    /// [`Mailbox::quota_roots`] reports the enforced quotas (RFC 9208).
+    pub quota: bool,
+    /// Snapshots carry durable mod-sequences that change with every flag
+    /// change and expunge by any writer (RFC 7162 CONDSTORE/QRESYNC).
+    pub condstore: bool,
+    /// [`Mailbox::metadata`] stores annotations durably (RFC 5464).
+    pub metadata: bool,
+    /// [`Mailbox::read_only`] tells shared (read-only) mailboxes apart, so
+    /// the ACL read side (RFC 4314) reports true rights.
+    pub acl: bool,
+}
+
+/// One RFC 9208 quota root with its STORAGE usage and limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaRoot {
+    pub name: String,
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
 }
 
 /// Storage boundary for the session. Implementations are synchronous; a future
@@ -381,6 +413,39 @@ pub trait Mailbox {
     fn delimiter(&self) -> char {
         '/'
     }
+    /// The storage extensions this backend implements.
+    fn extensions(&self) -> BackendExtensions {
+        BackendExtensions::default()
+    }
+    /// The quota roots governing every mailbox of the signed-in user.
+    fn quota_roots(&self) -> Result<Vec<QuotaRoot>, MailboxError> {
+        Ok(Vec::new())
+    }
+    /// Mailboxes an administrator shared with the user (read-only access).
+    fn set_shared(&mut self, _addresses: Vec<String>) {}
+    /// Whether `mailbox` may only be read (a shared mailbox): SELECT then
+    /// opens it read-only and every write fails with `ReadOnly`.
+    fn read_only(&self, _mailbox: &str) -> bool {
+        false
+    }
+    /// Prefix (without delimiter) of the shared mailboxes, if any.
+    fn shared_namespace(&self) -> Option<&str> {
+        None
+    }
+    /// RFC 5464 annotations of `mailbox` (`None`: server annotations),
+    /// entry names lowercased.
+    fn metadata(&self, _mailbox: Option<&str>) -> Result<BTreeMap<String, Vec<u8>>, MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Set (`Some`) or remove (`None`) annotations; `Limit` when the
+    /// mailbox would hold too many.
+    fn set_metadata(
+        &mut self,
+        _mailbox: Option<&str>,
+        _changes: &[(String, Option<Vec<u8>>)],
+    ) -> Result<(), MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
     /// One message of the current snapshot by UID (body not loaded), or
     /// `None`; a backend may skip building the whole snapshot.
     fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
@@ -395,6 +460,15 @@ struct InMemoryStoredMailbox {
     uid_validity: u32,
     uid_next: u32,
     messages: Vec<Message>,
+    highest_modseq: u64,
+    last_expunge_modseq: u64,
+}
+
+impl InMemoryStoredMailbox {
+    fn next_modseq(&mut self) -> u64 {
+        self.highest_modseq += 1;
+        self.highest_modseq
+    }
 }
 
 /// Small deterministic backend used by tests and examples.
@@ -453,6 +527,8 @@ impl InMemoryMailbox {
                 uid_validity,
                 uid_next: 1,
                 messages: Vec::new(),
+                highest_modseq: 1,
+                last_expunge_modseq: 0,
             },
         );
         true
@@ -479,6 +555,7 @@ impl InMemoryMailbox {
         let uid = stored.uid_next;
         stored.uid_next = stored.uid_next.checked_add(1)?;
         let raw = raw.into();
+        let modseq = stored.next_modseq();
         stored.messages.push(Message {
             uid,
             flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
@@ -486,6 +563,7 @@ impl InMemoryMailbox {
             size: raw.len() as u64,
             raw,
             source: None,
+            modseq,
         });
         Some(uid)
     }
@@ -522,7 +600,16 @@ impl Mailbox for InMemoryMailbox {
             uid_validity: stored.uid_validity,
             uid_next: stored.uid_next,
             messages: stored.messages.clone(),
+            highest_modseq: stored.highest_modseq,
+            last_expunge_modseq: stored.last_expunge_modseq,
         }))
+    }
+
+    fn extensions(&self) -> BackendExtensions {
+        BackendExtensions {
+            condstore: true,
+            ..BackendExtensions::default()
+        }
     }
 
     fn store_flags(
@@ -537,13 +624,16 @@ impl Mailbox for InMemoryMailbox {
         let Some(stored) = self.mailboxes.get_mut(&mailbox) else {
             return Err(MailboxError::NotFound);
         };
-        let Some(message) = stored
+        let Some(index) = stored
             .messages
-            .iter_mut()
-            .find(|message| message.uid == uid)
+            .iter()
+            .position(|message| message.uid == uid)
         else {
             return Ok(None);
         };
+        let modseq = stored.highest_modseq + 1;
+        let message = &mut stored.messages[index];
+        let before = message.flags.clone();
         match update.mode {
             StoreMode::Replace => message.flags = update.flags.clone(),
             StoreMode::Add => {
@@ -566,7 +656,12 @@ impl Mailbox for InMemoryMailbox {
                 });
             }
         }
-        Ok(Some(message.flags.clone()))
+        let flags = message.flags.clone();
+        if flags != before {
+            message.modseq = modseq;
+            stored.highest_modseq = modseq;
+        }
+        Ok(Some(flags))
     }
 
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
@@ -586,6 +681,9 @@ impl Mailbox for InMemoryMailbox {
                 true
             }
         });
+        if !removed.is_empty() {
+            stored.last_expunge_modseq = stored.next_modseq();
+        }
         Ok(removed)
     }
 
@@ -1303,6 +1401,7 @@ enum Section {
 enum FetchItem {
     Flags,
     Uid,
+    Modseq,
     Rfc822Size,
     InternalDate,
     Envelope,
@@ -1360,6 +1459,13 @@ enum StatusItem {
     UidNext,
     UidValidity,
     Unseen,
+    /// Total octets (RFC 8438).
+    Size,
+    /// Messages marked \Deleted, and their size in KiB (RFC 9208 4.1.4).
+    Deleted,
+    DeletedStorage,
+    /// RFC 7162 (0 for a mailbox without mod-sequences).
+    HighestModseq,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1395,6 +1501,8 @@ enum SearchKey {
     },
     /// Never matches (RECENT/NEW: rmail keeps no \Recent state).
     Nothing,
+    /// MODSEQ: mod-sequence at least this (RFC 7162 3.1.5).
+    Modseq(u64),
     Not(Box<SearchKey>),
     Or(Box<SearchKey>, Box<SearchKey>),
     And(Vec<SearchKey>),
@@ -1491,7 +1599,7 @@ enum Command {
     Idle,
     Namespace,
     Id,
-    Enable,
+    Enable(Vec<String>),
     Logout,
     Login {
         username: String,
@@ -1503,12 +1611,16 @@ enum Command {
     },
     List {
         reference: String,
-        pattern: String,
+        patterns: Vec<String>,
         subscribed: bool,
+        options: ListOptions,
     },
     Select {
         mailbox: String,
         read_only: bool,
+        /// `(CONDSTORE)` parameter (RFC 7162).
+        condstore: bool,
+        qresync: Option<Qresync>,
     },
     Status {
         mailbox: String,
@@ -1518,12 +1630,17 @@ enum Command {
         uid: bool,
         set: SequenceSet,
         items: Vec<FetchItem>,
+        /// `(CHANGEDSINCE n [VANISHED])` modifiers (RFC 7162).
+        changed_since: Option<u64>,
+        vanished: bool,
     },
     Store {
         uid: bool,
         set: SequenceSet,
         update: FlagUpdate,
         silent: bool,
+        /// `(UNCHANGEDSINCE n)` modifier (RFC 7162).
+        unchanged_since: Option<u64>,
     },
     Expunge {
         uid_set: Option<SequenceSet>,
@@ -1532,6 +1649,43 @@ enum Command {
     Search {
         uid: bool,
         criteria: SearchKey,
+    },
+    /// SORT (`true` in a key = REVERSE) or THREAD (RFC 5256).
+    Sort {
+        uid: bool,
+        keys: Vec<(crate::imap_sort::SortKey, bool)>,
+        criteria: SearchKey,
+    },
+    Thread {
+        uid: bool,
+        references: bool,
+        criteria: SearchKey,
+    },
+    /// GETQUOTAROOT (`Some(mailbox)`) or GETQUOTA (`None`, `root`).
+    GetQuota {
+        mailbox: Option<String>,
+        root: String,
+    },
+    SetQuota,
+    /// ACL read side (RFC 4314): MYRIGHTS, GETACL, LISTRIGHTS; SETACL and
+    /// DELETEACL (`change`) are refused.
+    Acl {
+        verb: &'static str,
+        mailbox: String,
+        identifier: Option<String>,
+        change: bool,
+    },
+    /// GETMETADATA (RFC 5464); `mailbox` "" is the server. `depth` 2 is
+    /// infinity.
+    GetMetadata {
+        mailbox: String,
+        entries: Vec<String>,
+        max_size: Option<u64>,
+        depth: u8,
+    },
+    SetMetadata {
+        mailbox: String,
+        changes: Vec<(String, Option<Vec<u8>>)>,
     },
     Copy {
         uid: bool,
@@ -1558,6 +1712,27 @@ enum Command {
 struct CommandRequest {
     tag: String,
     command: Command,
+}
+
+/// LIST-EXTENDED (RFC 5258) selection and return options.
+#[derive(Debug, Default)]
+struct ListOptions {
+    select_subscribed: bool,
+    recursive: bool,
+    select_special: bool,
+    return_subscribed: bool,
+    /// RETURN (STATUS (...)), RFC 5819.
+    status: Option<Vec<StatusItem>>,
+}
+
+/// `SELECT mailbox (QRESYNC (uidvalidity modseq [known-uids]))`; the
+/// optional sequence match data is validated and not needed (VANISHED may
+/// list more UIDs than strictly expunged, RFC 7162 3.2.5.2).
+#[derive(Debug)]
+struct Qresync {
+    uid_validity: u32,
+    modseq: u64,
+    known: Option<SequenceSet>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1631,71 +1806,83 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
         }
         "LIST" | "LSUB" => {
             let subscribed = verb == "LSUB";
+            let mut options = ListOptions::default();
+            // RFC 5258 selection options.
+            if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
+                cursor.next();
+                while !cursor.peek_rparen() {
+                    match cursor.atom()?.to_ascii_uppercase().as_str() {
+                        "SUBSCRIBED" => options.select_subscribed = true,
+                        "RECURSIVEMATCH" => options.recursive = true,
+                        "SPECIAL-USE" => options.select_special = true,
+                        "REMOTE" => {}
+                        _ => return Err(ParseError::invalid("Invalid LIST selection option")),
+                    }
+                }
+                cursor.next();
+                if options.recursive && !options.select_subscribed {
+                    return Err(ParseError::invalid("RECURSIVEMATCH needs SUBSCRIBED"));
+                }
+            }
             let reference = cursor.mailbox_name()?;
-            let pattern = cursor.mailbox_name()?;
-            if pattern.is_empty() {
+            let mut patterns = Vec::new();
+            if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
+                cursor.next();
+                while !cursor.peek_rparen() {
+                    patterns.push(cursor.mailbox_name()?);
+                    if patterns.len() > limits.max_status_items {
+                        return Err(ParseError::invalid("Too many patterns"));
+                    }
+                }
+                cursor.next();
+            } else {
+                patterns.push(cursor.mailbox_name()?);
+            }
+            if patterns.is_empty() || patterns.iter().any(String::is_empty) {
                 return Err(ParseError::invalid("Invalid mailbox pattern"));
+            }
+            if !subscribed
+                && matches!(cursor.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("RETURN"))
+            {
+                cursor.next();
+                cursor.expect_lparen()?;
+                while !cursor.peek_rparen() {
+                    match cursor.atom()?.to_ascii_uppercase().as_str() {
+                        "SUBSCRIBED" => options.return_subscribed = true,
+                        // Roles are always sent (RFC 6154 SPECIAL-USE return).
+                        "CHILDREN" | "SPECIAL-USE" => {}
+                        // RFC 5819 LIST-STATUS.
+                        "STATUS" => options.status = Some(cursor.status_items()?),
+                        _ => return Err(ParseError::invalid("Invalid LIST return option")),
+                    }
+                }
+                cursor.next();
             }
             Command::List {
                 reference,
-                pattern,
+                patterns,
                 subscribed,
+                options,
             }
         }
         "SELECT" | "EXAMINE" => {
             let read_only = verb == "EXAMINE";
             let mailbox = cursor.mailbox_name()?;
-            Command::Select { mailbox, read_only }
+            let (condstore, qresync) = cursor.select_parameters()?;
+            Command::Select {
+                mailbox,
+                read_only,
+                condstore,
+                qresync,
+            }
         }
         "STATUS" => {
             let mailbox = cursor.mailbox_name()?;
-            cursor.expect_lparen()?;
-            let mut items = Vec::new();
-            while !cursor.peek_rparen() {
-                let item = match cursor.atom()?.to_ascii_uppercase().as_str() {
-                    "MESSAGES" => StatusItem::Messages,
-                    "RECENT" => StatusItem::Recent,
-                    "UIDNEXT" => StatusItem::UidNext,
-                    "UIDVALIDITY" => StatusItem::UidValidity,
-                    "UNSEEN" => StatusItem::Unseen,
-                    _ => return Err(ParseError::invalid("Unsupported status item")),
-                };
-                if items.contains(&item) {
-                    return Err(ParseError::invalid("Duplicate status item"));
-                }
-                items.push(item);
-                if items.len() > limits.max_status_items {
-                    return Err(ParseError::invalid("Too many status items"));
-                }
-                if cursor.peek().is_none() {
-                    return Err(ParseError::invalid("Invalid arguments"));
-                }
-            }
-            cursor.next();
-            if items.is_empty() {
-                return Err(ParseError::invalid("Invalid arguments"));
-            }
+            let items = cursor.status_items()?;
             Command::Status { mailbox, items }
         }
-        "FETCH" => {
-            let set = cursor.sequence_set()?;
-            let items = cursor.fetch_items()?;
-            Command::Fetch {
-                uid: false,
-                set,
-                items,
-            }
-        }
-        "STORE" => {
-            let set = cursor.sequence_set()?;
-            let (update, silent) = cursor.store_update()?;
-            Command::Store {
-                uid: false,
-                set,
-                update,
-                silent,
-            }
-        }
+        "FETCH" => cursor.fetch(false)?,
+        "STORE" => cursor.store(false)?,
         "EXPUNGE" => Command::Expunge { uid_set: None },
         "COPY" | "MOVE" => Command::Copy {
             uid: false,
@@ -1728,25 +1915,8 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
         "UID" => {
             let sub = cursor.atom()?.to_ascii_uppercase();
             match sub.as_str() {
-                "FETCH" => {
-                    let set = cursor.sequence_set()?;
-                    let items = cursor.fetch_items()?;
-                    Command::Fetch {
-                        uid: true,
-                        set,
-                        items,
-                    }
-                }
-                "STORE" => {
-                    let set = cursor.sequence_set()?;
-                    let (update, silent) = cursor.store_update()?;
-                    Command::Store {
-                        uid: true,
-                        set,
-                        update,
-                        silent,
-                    }
-                }
+                "FETCH" => cursor.fetch(true)?,
+                "STORE" => cursor.store(true)?,
                 "SEARCH" => {
                     let criteria = cursor.search_criteria()?;
                     Command::Search {
@@ -1764,6 +1934,8 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
                     mailbox: cursor.mailbox_name()?,
                     remove: sub == "MOVE",
                 },
+                "SORT" => cursor.sort(true)?,
+                "THREAD" => cursor.thread(true)?,
                 _ => return Err(ParseError::invalid("Unsupported UID command")),
             }
         }
@@ -1805,18 +1977,72 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
         "CHECK" => Command::Noop,
         "IDLE" => Command::Idle,
         "NAMESPACE" => Command::Namespace,
-        // Client details and extension wishes are accepted and ignored.
-        "ID" | "ENABLE" => {
+        // Client details are accepted and ignored.
+        "ID" => {
             while cursor.next().is_some() {}
-            if verb == "ID" {
-                Command::Id
-            } else {
-                Command::Enable
+            Command::Id
+        }
+        "ENABLE" => {
+            let mut wanted = Vec::new();
+            while cursor.peek().is_some() {
+                wanted.push(cursor.atom()?.to_ascii_uppercase());
+                if wanted.len() > limits.max_status_items {
+                    return Err(ParseError::invalid("Too many extensions"));
+                }
+            }
+            if wanted.is_empty() {
+                return Err(ParseError::invalid("Missing extension"));
+            }
+            Command::Enable(wanted)
+        }
+        "GETQUOTAROOT" => Command::GetQuota {
+            mailbox: Some(cursor.mailbox_name()?),
+            root: String::new(),
+        },
+        "GETQUOTA" => Command::GetQuota {
+            mailbox: None,
+            root: cursor.mailbox_name()?,
+        },
+        "SETQUOTA" => {
+            // Quotas are the operator's; the arguments are only validated.
+            cursor.mailbox_name()?;
+            cursor.expect_lparen()?;
+            while !cursor.peek_rparen() {
+                cursor.atom()?;
+            }
+            cursor.next();
+            Command::SetQuota
+        }
+        "MYRIGHTS" | "GETACL" | "LISTRIGHTS" | "SETACL" | "DELETEACL" => {
+            let mailbox = cursor.mailbox_name()?;
+            let identifier = match verb.as_str() {
+                "MYRIGHTS" | "GETACL" => None,
+                _ => Some(
+                    String::from_utf8(cursor.astring()?)
+                        .map_err(|_| ParseError::invalid("Invalid identifier"))?,
+                ),
+            };
+            if verb == "SETACL" {
+                cursor.astring()?;
+            }
+            let (verb, change) = match verb.as_str() {
+                "MYRIGHTS" => ("MYRIGHTS", false),
+                "GETACL" => ("GETACL", false),
+                "LISTRIGHTS" => ("LISTRIGHTS", false),
+                "SETACL" => ("SETACL", true),
+                _ => ("DELETEACL", true),
+            };
+            Command::Acl {
+                verb,
+                mailbox,
+                identifier,
+                change,
             }
         }
-        "SORT" | "THREAD" => {
-            return Err(ParseError::invalid("Unsupported command"));
-        }
+        "GETMETADATA" => cursor.get_metadata()?,
+        "SETMETADATA" => cursor.set_metadata()?,
+        "SORT" => cursor.sort(false)?,
+        "THREAD" => cursor.thread(false)?,
         _ => return Err(ParseError::invalid("Unknown command")),
     };
     cursor.expect_end()?;
@@ -1936,6 +2162,7 @@ impl<'a> Cursor<'a> {
         match upper.as_str() {
             "FLAGS" => items.push(FetchItem::Flags),
             "UID" => items.push(FetchItem::Uid),
+            "MODSEQ" => items.push(FetchItem::Modseq),
             "RFC822.SIZE" => items.push(FetchItem::Rfc822Size),
             "INTERNALDATE" => items.push(FetchItem::InternalDate),
             "FAST" => {
@@ -1989,16 +2216,315 @@ impl<'a> Cursor<'a> {
             |token| matches!(token, Token::Atom(atom) if atom.eq_ignore_ascii_case("CHARSET")),
         ) {
             self.next();
-            let value = self.astring()?;
-            let value =
-                String::from_utf8(value).map_err(|_| ParseError::invalid("Invalid charset"))?;
-            if !value.eq_ignore_ascii_case("US-ASCII") && !value.eq_ignore_ascii_case("UTF-8") {
-                return Err(ParseError {
-                    message: "Unsupported charset",
-                    bad_charset: true,
-                });
+            self.charset()?;
+        }
+        self.search_rest()
+    }
+
+    /// A search charset: US-ASCII or UTF-8, anything else `[BADCHARSET]`.
+    fn charset(&mut self) -> Result<(), ParseError> {
+        let value = self.astring()?;
+        let value = String::from_utf8(value).map_err(|_| ParseError::invalid("Invalid charset"))?;
+        if !value.eq_ignore_ascii_case("US-ASCII") && !value.eq_ignore_ascii_case("UTF-8") {
+            return Err(ParseError {
+                message: "Unsupported charset",
+                bad_charset: true,
+            });
+        }
+        Ok(())
+    }
+
+    /// A mod-sequence value (63-bit; zero only where `zero` allows it).
+    fn modseq_value(&mut self, zero: bool) -> Result<u64, ParseError> {
+        let atom = self.atom()?;
+        match atom.parse::<u64>() {
+            Ok(value)
+                if atom.bytes().all(|b| b.is_ascii_digit())
+                    && value <= i64::MAX as u64
+                    && (zero || value > 0) =>
+            {
+                Ok(value)
+            }
+            _ => Err(ParseError::invalid("Invalid mod-sequence")),
+        }
+    }
+
+    /// `FETCH set items [(CHANGEDSINCE n [VANISHED])]`.
+    fn fetch(&mut self, uid: bool) -> Result<Command, ParseError> {
+        let set = self.sequence_set()?;
+        let items = self.fetch_items()?;
+        let (mut changed_since, mut vanished) = (None, false);
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            while !self.peek_rparen() {
+                match self.atom()?.to_ascii_uppercase().as_str() {
+                    "CHANGEDSINCE" if changed_since.is_none() => {
+                        changed_since = Some(self.modseq_value(false)?);
+                    }
+                    "VANISHED" if !vanished && uid => vanished = true,
+                    _ => return Err(ParseError::invalid("Invalid FETCH modifier")),
+                }
+            }
+            self.next();
+            if vanished && changed_since.is_none() {
+                return Err(ParseError::invalid("VANISHED needs CHANGEDSINCE"));
             }
         }
+        Ok(Command::Fetch {
+            uid,
+            set,
+            items,
+            changed_since,
+            vanished,
+        })
+    }
+
+    /// `STORE set [(UNCHANGEDSINCE n)] item flags`.
+    fn store(&mut self, uid: bool) -> Result<Command, ParseError> {
+        let set = self.sequence_set()?;
+        let mut unchanged_since = None;
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            if !self.atom()?.eq_ignore_ascii_case("UNCHANGEDSINCE") {
+                return Err(ParseError::invalid("Invalid STORE modifier"));
+            }
+            unchanged_since = Some(self.modseq_value(true)?);
+            if !matches!(self.next(), Some(Token::RParen)) {
+                return Err(ParseError::invalid("Invalid STORE modifier"));
+            }
+        }
+        let (update, silent) = self.store_update()?;
+        Ok(Command::Store {
+            uid,
+            set,
+            update,
+            silent,
+            unchanged_since,
+        })
+    }
+
+    /// SELECT/EXAMINE `(CONDSTORE)` or `(QRESYNC (...))` parameters.
+    fn select_parameters(&mut self) -> Result<(bool, Option<Qresync>), ParseError> {
+        let (mut condstore, mut qresync) = (false, None);
+        if !matches!(self.peek(), Some(Token::LParen)) {
+            return Ok((condstore, qresync));
+        }
+        self.next();
+        while !self.peek_rparen() {
+            match self.atom()?.to_ascii_uppercase().as_str() {
+                "CONDSTORE" if !condstore => condstore = true,
+                "QRESYNC" if qresync.is_none() => {
+                    self.expect_lparen()?;
+                    let uid_validity = self
+                        .atom()?
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| *v > 0)
+                        .ok_or_else(|| ParseError::invalid("Invalid UIDVALIDITY"))?;
+                    let modseq = self.modseq_value(false)?;
+                    let mut known = None;
+                    if let Some(Token::Atom(_)) = self.peek() {
+                        known = Some(self.sequence_set()?);
+                    }
+                    if matches!(self.peek(), Some(Token::LParen)) {
+                        self.next();
+                        self.sequence_set()?;
+                        self.sequence_set()?;
+                        if !matches!(self.next(), Some(Token::RParen)) {
+                            return Err(ParseError::invalid("Invalid sequence match data"));
+                        }
+                    }
+                    if !matches!(self.next(), Some(Token::RParen)) {
+                        return Err(ParseError::invalid("Invalid QRESYNC parameter"));
+                    }
+                    qresync = Some(Qresync {
+                        uid_validity,
+                        modseq,
+                        known,
+                    });
+                }
+                _ => return Err(ParseError::invalid("Invalid SELECT parameter")),
+            }
+        }
+        self.next();
+        Ok((condstore, qresync))
+    }
+
+    /// `(MESSAGES UNSEEN ...)` STATUS items.
+    fn status_items(&mut self) -> Result<Vec<StatusItem>, ParseError> {
+        self.expect_lparen()?;
+        let mut items = Vec::new();
+        while !self.peek_rparen() {
+            let item = match self.atom()?.to_ascii_uppercase().as_str() {
+                "MESSAGES" => StatusItem::Messages,
+                "RECENT" => StatusItem::Recent,
+                "UIDNEXT" => StatusItem::UidNext,
+                "UIDVALIDITY" => StatusItem::UidValidity,
+                "UNSEEN" => StatusItem::Unseen,
+                "SIZE" => StatusItem::Size,
+                "DELETED" => StatusItem::Deleted,
+                "DELETED-STORAGE" => StatusItem::DeletedStorage,
+                "HIGHESTMODSEQ" => StatusItem::HighestModseq,
+                _ => return Err(ParseError::invalid("Unsupported status item")),
+            };
+            if items.contains(&item) {
+                return Err(ParseError::invalid("Duplicate status item"));
+            }
+            items.push(item);
+            if items.len() > self.limits.max_status_items {
+                return Err(ParseError::invalid("Too many status items"));
+            }
+            if self.peek().is_none() {
+                return Err(ParseError::invalid("Invalid arguments"));
+            }
+        }
+        self.next();
+        if items.is_empty() {
+            return Err(ParseError::invalid("Invalid arguments"));
+        }
+        Ok(items)
+    }
+
+    /// A METADATA entry name (RFC 5464 3.2).
+    fn metadata_entry(&mut self) -> Result<String, ParseError> {
+        let name = String::from_utf8(self.astring()?)
+            .map_err(|_| ParseError::invalid("Invalid entry name"))?;
+        if !crate::imap_metadata::valid_entry(&name) {
+            return Err(ParseError::invalid("Invalid entry name"));
+        }
+        Ok(name.to_ascii_lowercase())
+    }
+
+    /// `GETMETADATA [(MAXSIZE n DEPTH d)] mailbox (entries)`.
+    fn get_metadata(&mut self) -> Result<Command, ParseError> {
+        let (mut max_size, mut depth) = (None, 0u8);
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            while !self.peek_rparen() {
+                match self.atom()?.to_ascii_uppercase().as_str() {
+                    "MAXSIZE" => {
+                        max_size = Some(
+                            self.atom()?
+                                .parse()
+                                .map_err(|_| ParseError::invalid("Invalid MAXSIZE"))?,
+                        );
+                    }
+                    "DEPTH" => {
+                        depth = match self.atom()?.to_ascii_lowercase().as_str() {
+                            "0" => 0,
+                            "1" => 1,
+                            "infinity" => 2,
+                            _ => return Err(ParseError::invalid("Invalid DEPTH")),
+                        };
+                    }
+                    _ => return Err(ParseError::invalid("Invalid GETMETADATA option")),
+                }
+            }
+            self.next();
+        }
+        let mailbox = self.mailbox_name()?;
+        let mut entries = Vec::new();
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            while !self.peek_rparen() {
+                entries.push(self.metadata_entry()?);
+                if entries.len() > crate::imap_metadata::MAX_ENTRIES {
+                    return Err(ParseError::invalid("Too many entries"));
+                }
+            }
+            self.next();
+        } else {
+            entries.push(self.metadata_entry()?);
+        }
+        if entries.is_empty() {
+            return Err(ParseError::invalid("Missing entry"));
+        }
+        Ok(Command::GetMetadata {
+            mailbox,
+            entries,
+            max_size,
+            depth,
+        })
+    }
+
+    /// `SETMETADATA mailbox (entry value|NIL ...)`.
+    fn set_metadata(&mut self) -> Result<Command, ParseError> {
+        let mailbox = self.mailbox_name()?;
+        self.expect_lparen()?;
+        let mut changes = Vec::new();
+        while !self.peek_rparen() {
+            let entry = self.metadata_entry()?;
+            let value = match self.next() {
+                Some(Token::Atom(atom)) if atom.eq_ignore_ascii_case("NIL") => None,
+                Some(Token::String(value)) => Some(value.clone()),
+                _ => return Err(ParseError::invalid("Invalid entry value")),
+            };
+            changes.push((entry, value));
+            if changes.len() > crate::imap_metadata::MAX_ENTRIES {
+                return Err(ParseError::invalid("Too many entries"));
+            }
+        }
+        self.next();
+        if changes.is_empty() {
+            return Err(ParseError::invalid("Missing entry"));
+        }
+        Ok(Command::SetMetadata { mailbox, changes })
+    }
+
+    /// `SORT (keys) charset criteria` (RFC 5256; the charset is mandatory).
+    fn sort(&mut self, uid: bool) -> Result<Command, ParseError> {
+        use crate::imap_sort::SortKey;
+        self.expect_lparen()?;
+        let mut keys = Vec::new();
+        while !self.peek_rparen() {
+            let mut word = self.atom()?.to_ascii_uppercase();
+            let reverse = word == "REVERSE";
+            if reverse {
+                word = self.atom()?.to_ascii_uppercase();
+            }
+            let key = match word.as_str() {
+                "ARRIVAL" => SortKey::Arrival,
+                "CC" => SortKey::Cc,
+                "DATE" => SortKey::Date,
+                "FROM" => SortKey::From,
+                "SIZE" => SortKey::Size,
+                "SUBJECT" => SortKey::Subject,
+                "TO" => SortKey::To,
+                _ => return Err(ParseError::invalid("Unsupported sort key")),
+            };
+            keys.push((key, reverse));
+            if keys.len() > self.limits.max_fetch_items {
+                return Err(ParseError::invalid("Too many sort keys"));
+            }
+        }
+        self.next();
+        if keys.is_empty() {
+            return Err(ParseError::invalid("Missing sort keys"));
+        }
+        self.charset()?;
+        Ok(Command::Sort {
+            uid,
+            keys,
+            criteria: self.search_rest()?,
+        })
+    }
+
+    /// `THREAD algorithm charset criteria`.
+    fn thread(&mut self, uid: bool) -> Result<Command, ParseError> {
+        let references = match self.atom()?.to_ascii_uppercase().as_str() {
+            "REFERENCES" => true,
+            "ORDEREDSUBJECT" => false,
+            _ => return Err(ParseError::invalid("Unsupported threading algorithm")),
+        };
+        self.charset()?;
+        Ok(Command::Thread {
+            uid,
+            references,
+            criteria: self.search_rest()?,
+        })
+    }
+
+    fn search_rest(&mut self) -> Result<SearchKey, ParseError> {
         let mut terms = 0usize;
         let key = self.search_list(0, &mut terms)?;
         if key.is_none() {
@@ -2136,6 +2662,18 @@ impl<'a> Cursor<'a> {
                     }
                     "OLD" => Ok(SearchKey::All),
                     "NEW" | "RECENT" => Ok(SearchKey::Nothing),
+                    "MODSEQ" => {
+                        // An entry name and type may precede the value; one
+                        // mod-sequence per message covers every entry.
+                        if let Some(Token::String(_)) = self.peek() {
+                            self.next();
+                            match self.atom()?.to_ascii_lowercase().as_str() {
+                                "priv" | "shared" | "all" => {}
+                                _ => return Err(ParseError::invalid("Invalid entry type")),
+                            }
+                        }
+                        Ok(SearchKey::Modseq(self.modseq_value(true)?))
+                    }
                     _ => {
                         if looks_like_sequence_set(atom) {
                             Ok(SearchKey::Sequence(parse_sequence_set(
@@ -2156,7 +2694,7 @@ impl<'a> Cursor<'a> {
 /// Day number of an IMAP search date (`1-Feb-1994`), an INTERNALDATE date
 /// part (`07-Feb-2024`) or an RFC 5322 Date (`Wed, 7 Feb 2024 12:00 +0000`);
 /// time and zone are ignored, as RFC 3501 asks.
-fn search_day(value: &str) -> Option<i64> {
+pub(crate) fn search_day(value: &str) -> Option<i64> {
     const MONTHS: [&str; 12] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
@@ -2616,6 +3154,10 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     /// The last folder listing, reused while the folder's change token is
     /// unchanged: a 43k-message folder took ~0.5 s to list on every command.
     snapshot_cache: std::sync::Mutex<Option<SnapshotCache>>,
+    /// A CONDSTORE enabling command was issued: FETCH responses carry MODSEQ.
+    condstore: bool,
+    /// ENABLE QRESYNC: VANISHED replaces EXPUNGE.
+    qresync: bool,
 }
 
 struct SnapshotCache {
@@ -2687,6 +3229,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             stats: None,
             learner: None,
             snapshot_cache: std::sync::Mutex::new(None),
+            condstore: false,
+            qresync: false,
         })
     }
 
@@ -2770,6 +3314,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         self.mailbox.set_home_override(user, home)
     }
 
+    /// Mailboxes shared with the user, before the mailbox is activated.
+    pub fn set_shared_mailboxes(&mut self, addresses: Vec<String>) {
+        self.mailbox.set_shared(addresses);
+    }
+
     /// Apply the listener's passdb decision to the taken pending login, then
     /// resume commands pipelined behind it. The resumed input may surface the
     /// next deferred login.
@@ -2848,18 +3397,44 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     /// Initial server greeting. A listener should write this before feeding
     /// client bytes into [`Self::receive`].
     pub fn greeting(&self) -> Vec<u8> {
-        let auth = if self.cleartext_auth_refused() {
-            ""
-        } else {
-            " AUTH=PLAIN"
-        };
-        let starttls = if self.starttls_available && !self.secure {
-            " STARTTLS"
-        } else {
-            ""
-        };
-        format!("* OK [CAPABILITY IMAP4rev1{starttls}{auth}] rmail IMAP4rev1 ready\r\n")
-            .into_bytes()
+        format!(
+            "* OK [CAPABILITY {}] rmail IMAP4rev1 ready\r\n",
+            self.capabilities()
+        )
+        .into_bytes()
+    }
+
+    /// The CAPABILITY list for the current state. Storage extensions are
+    /// offered only when the backend implements them.
+    fn capabilities(&self) -> String {
+        let mut out = String::from("IMAP4rev1");
+        if self.starttls_available && !self.secure {
+            out.push_str(" STARTTLS");
+        }
+        if self.state == SessionState::NotAuthenticated {
+            if !self.cleartext_auth_refused() {
+                out.push_str(" AUTH=PLAIN");
+            }
+            // Pre-login literals stay bounded (PRE_AUTH_LITERAL_BYTES).
+            out.push_str(" LITERAL+");
+            return out;
+        }
+        out.push(' ');
+        out.push_str(AUTHENTICATED_CAPABILITIES);
+        let extensions = self.mailbox.extensions();
+        if extensions.quota {
+            out.push_str(" QUOTA QUOTA=RES-STORAGE");
+        }
+        if extensions.condstore {
+            out.push_str(" CONDSTORE QRESYNC");
+        }
+        if extensions.metadata {
+            out.push_str(" METADATA");
+        }
+        if extensions.acl {
+            out.push_str(" ACL RIGHTS=texk");
+        }
+        out
     }
 
     /// Feed arbitrary chunks of client bytes and receive complete response
@@ -2999,26 +3574,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     fn execute(&mut self, request: CommandRequest) -> Vec<Vec<u8>> {
         let tag = request.tag;
         match request.command {
-            Command::Capability => {
-                let starttls = if self.starttls_available && !self.secure {
-                    " STARTTLS"
-                } else {
-                    ""
-                };
-                let capabilities = if self.state == SessionState::NotAuthenticated {
-                    if self.cleartext_auth_refused() {
-                        format!("IMAP4rev1{starttls}")
-                    } else {
-                        format!("IMAP4rev1{starttls} AUTH=PLAIN")
-                    }
-                } else {
-                    format!("IMAP4rev1{starttls} {AUTHENTICATED_CAPABILITIES}")
-                };
-                vec![
-                    untagged(&format!("CAPABILITY {capabilities}")),
-                    tagged_ok(&tag, "CAPABILITY completed"),
-                ]
-            }
+            Command::Capability => vec![
+                untagged(&format!("CAPABILITY {}", self.capabilities())),
+                tagged_ok(&tag, "CAPABILITY completed"),
+            ],
             Command::StartTls => {
                 if self.secure
                     || self.state != SessionState::NotAuthenticated
@@ -3059,9 +3618,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if self.state == SessionState::NotAuthenticated {
                     return vec![bad_state(&tag)];
                 }
-                let delimiter = quote_string(&self.mailbox.delimiter().to_string());
+                let separator = self.mailbox.delimiter();
+                let delimiter = quote_string(&separator.to_string());
+                // Mailboxes shared with the user are "other users" (RFC 2342).
+                let other = match self.mailbox.shared_namespace() {
+                    Some(prefix) => format!(
+                        "(({} {delimiter}))",
+                        quote_string(&format!("{prefix}{separator}"))
+                    ),
+                    None => "NIL".to_owned(),
+                };
                 vec![
-                    untagged(&format!("NAMESPACE ((\"\" {delimiter})) NIL NIL")),
+                    untagged(&format!("NAMESPACE ((\"\" {delimiter})) {other} NIL")),
                     tagged_ok(&tag, "NAMESPACE completed"),
                 ]
             }
@@ -3069,11 +3637,32 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 untagged("ID (\"name\" \"rmail\")"),
                 tagged_ok(&tag, "ID completed"),
             ],
-            Command::Enable => {
+            Command::Enable(wanted) => {
                 if self.state == SessionState::NotAuthenticated {
                     return vec![bad_state(&tag)];
                 }
-                vec![untagged("ENABLED"), tagged_ok(&tag, "ENABLE completed")]
+                let condstore = self.mailbox.extensions().condstore;
+                let mut enabled = String::from("ENABLED");
+                let mut out = Vec::new();
+                for name in wanted {
+                    match name.as_str() {
+                        "CONDSTORE" | "QRESYNC" if condstore => {
+                            out.extend(self.enable_condstore());
+                            if name == "QRESYNC" {
+                                self.qresync = true;
+                            }
+                        }
+                        // Unknown or unsupported extensions are not enabled.
+                        _ => continue,
+                    }
+                    if !enabled.ends_with(&format!(" {name}")) {
+                        enabled.push(' ');
+                        enabled.push_str(&name);
+                    }
+                }
+                out.push(untagged(&enabled));
+                out.push(tagged_ok(&tag, "ENABLE completed"));
+                out
             }
             Command::Logout => {
                 self.state = SessionState::Logout;
@@ -3120,8 +3709,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             Command::List {
                 reference,
-                pattern,
+                patterns,
                 subscribed,
+                options,
             } => {
                 if !matches!(
                     self.state,
@@ -3129,16 +3719,34 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 ) {
                     return vec![bad_state(&tag)];
                 }
-                self.handle_list(tag, reference, pattern, subscribed)
+                self.handle_list(tag, reference, patterns, subscribed, options)
             }
-            Command::Select { mailbox, read_only } => {
+            Command::Select {
+                mailbox,
+                read_only,
+                condstore,
+                qresync,
+            } => {
                 if !matches!(
                     self.state,
                     SessionState::Authenticated | SessionState::Selected
                 ) {
                     return vec![bad_state(&tag)];
                 }
-                self.handle_select(tag, mailbox, read_only)
+                if (condstore || qresync.is_some()) && !self.mailbox.extensions().condstore {
+                    return vec![tagged_bad(&tag, "CONDSTORE is not supported")];
+                }
+                // RFC 7162 3.2.5: QRESYNC parameters need ENABLE QRESYNC first.
+                if qresync.is_some() && !self.qresync {
+                    return vec![tagged_bad(&tag, "QRESYNC is not enabled")];
+                }
+                if condstore {
+                    // The SELECT response carries HIGHESTMODSEQ itself.
+                    self.condstore = true;
+                }
+                // A shared mailbox opens read-only, as with EXAMINE.
+                let read_only = read_only || self.mailbox.read_only(&mailbox);
+                self.handle_select(tag, mailbox, read_only, qresync)
             }
             Command::Status { mailbox, items } => {
                 if !matches!(
@@ -3149,22 +3757,50 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
                 self.handle_status(tag, mailbox, items)
             }
-            Command::Fetch { uid, set, items } => {
+            Command::Fetch {
+                uid,
+                set,
+                items,
+                changed_since,
+                vanished,
+            } => {
                 if self.state != SessionState::Selected {
                     return vec![bad_state(&tag)];
                 }
-                self.handle_fetch(tag, uid, set, items)
+                let modseq = changed_since.is_some() || items.contains(&FetchItem::Modseq);
+                if modseq && !self.mailbox.extensions().condstore {
+                    return vec![tagged_bad(&tag, "CONDSTORE is not supported")];
+                }
+                if vanished && !self.qresync {
+                    return vec![tagged_bad(&tag, "QRESYNC is not enabled")];
+                }
+                let mut out = if modseq {
+                    self.enable_condstore()
+                } else {
+                    Vec::new()
+                };
+                out.extend(self.handle_fetch(tag, uid, set, items, changed_since, vanished));
+                out
             }
             Command::Store {
                 uid,
                 set,
                 update,
                 silent,
+                unchanged_since,
             } => {
                 if self.state != SessionState::Selected {
                     return vec![bad_state(&tag)];
                 }
-                self.handle_store(tag, uid, set, update, silent)
+                let mut out = Vec::new();
+                if unchanged_since.is_some() {
+                    if !self.mailbox.extensions().condstore {
+                        return vec![tagged_bad(&tag, "CONDSTORE is not supported")];
+                    }
+                    out.extend(self.enable_condstore());
+                }
+                out.extend(self.handle_store(tag, uid, set, update, silent, unchanged_since));
+                out
             }
             Command::Expunge { uid_set } => {
                 if self.state != SessionState::Selected {
@@ -3183,6 +3819,107 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     return vec![bad_state(&tag)];
                 }
                 self.handle_search(tag, uid, &criteria)
+            }
+            Command::Sort {
+                uid,
+                keys,
+                criteria,
+            } => {
+                if self.state != SessionState::Selected {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_sort(tag, uid, &criteria, SortOrder::Keys(keys))
+            }
+            Command::Thread {
+                uid,
+                references,
+                criteria,
+            } => {
+                if self.state != SessionState::Selected {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_sort(tag, uid, &criteria, SortOrder::Thread { references })
+            }
+            Command::GetQuota { mailbox, root } => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_get_quota(tag, mailbox, root)
+            }
+            Command::SetQuota => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                vec![tagged_no(
+                    &tag,
+                    "[NOPERM] Quotas are set by the administrator",
+                )]
+            }
+            Command::Acl {
+                verb,
+                mailbox,
+                identifier,
+                change,
+            } => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_acl(&tag, verb, &mailbox, identifier, change)
+            }
+            Command::GetMetadata {
+                mailbox,
+                entries,
+                max_size,
+                depth,
+            } => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_get_metadata(tag, mailbox, entries, max_size, depth)
+            }
+            Command::SetMetadata { mailbox, changes } => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                if !self.mailbox.extensions().metadata {
+                    return vec![tagged_bad(&tag, "Unknown command")];
+                }
+                if changes.iter().any(|(_, value)| {
+                    value
+                        .as_ref()
+                        .is_some_and(|v| v.len() > crate::imap_metadata::MAX_VALUE_BYTES)
+                }) {
+                    return vec![tagged_no(
+                        &tag,
+                        &format!(
+                            "[METADATA MAXSIZE {}] Value too large",
+                            crate::imap_metadata::MAX_VALUE_BYTES
+                        ),
+                    )];
+                }
+                let target = (!mailbox.is_empty()).then_some(mailbox.as_str());
+                match self.mailbox.set_metadata(target, &changes) {
+                    Ok(()) => vec![tagged_ok(&tag, "SETMETADATA completed")],
+                    Err(MailboxError::Limit) => {
+                        vec![tagged_no(&tag, "[METADATA TOOMANY] Too many entries")]
+                    }
+                    Err(error) => vec![tagged_no(&tag, mailbox_error_text(error))],
+                }
             }
             Command::Copy {
                 uid,
@@ -3337,7 +4074,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         match change(&mut self.mailbox) {
             Ok(()) => vec![tagged_ok(tag, &format!("{verb} completed"))],
-            Err(MailboxError::ReadOnly) => vec![tagged_no(tag, "[CANNOT] INBOX cannot be changed")],
+            Err(MailboxError::ReadOnly) => {
+                vec![tagged_no(tag, "[CANNOT] This mailbox cannot be changed")]
+            }
             Err(error) => vec![tagged_no(tag, mailbox_error_text(error))],
         }
     }
@@ -3403,40 +4142,90 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         &mut self,
         tag: String,
         reference: String,
-        pattern: String,
+        patterns: Vec<String>,
         subscribed: bool,
+        options: ListOptions,
     ) -> Vec<Vec<u8>> {
-        let names = if subscribed {
+        let wants_subscriptions =
+            subscribed || options.select_subscribed || options.return_subscribed;
+        let subscriptions = if wants_subscriptions {
             match self.mailbox.subscriptions() {
-                Ok(names) => names
-                    .into_iter()
-                    .map(|name| MailboxEntry {
-                        name,
-                        attributes: Vec::new(),
-                    })
-                    .collect::<Vec<_>>(),
+                Ok(names) => names,
                 Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
             }
+        } else {
+            Vec::new()
+        };
+        let existing = if subscribed {
+            Vec::new()
         } else {
             match self.mailbox.entries() {
                 Ok(entries) => entries,
                 Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
             }
         };
+        let delimiter = self.mailbox.delimiter();
+        let is_subscribed = |name: &str| subscriptions.iter().any(|s| s == name);
+        // Parents shown only for a subscribed child (RFC 5258 CHILDINFO).
+        let mut childinfo = HashSet::new();
+        let names: Vec<MailboxEntry> = if subscribed || options.select_subscribed {
+            let mut names: Vec<MailboxEntry> = subscriptions
+                .iter()
+                .map(|name| {
+                    let found = existing.iter().find(|e| e.name == *name);
+                    let mut attributes = found.map(|e| e.attributes.clone()).unwrap_or_default();
+                    if !subscribed && found.is_none() {
+                        attributes.push("\\NonExistent".to_owned());
+                    }
+                    MailboxEntry {
+                        name: name.clone(),
+                        attributes,
+                    }
+                })
+                .collect();
+            if options.recursive {
+                for entry in &existing {
+                    let prefix = format!("{}{delimiter}", entry.name);
+                    if !is_subscribed(&entry.name)
+                        && subscriptions.iter().any(|s| s.starts_with(&prefix))
+                    {
+                        childinfo.insert(entry.name.clone());
+                        names.push(entry.clone());
+                    }
+                }
+            }
+            names
+        } else {
+            existing.clone()
+        };
         if names.len() > self.limits.max_mailboxes {
             return vec![tagged_no(&tag, "[LIMIT] Too many mailboxes")];
         }
-        let delimiter = self.mailbox.delimiter();
-        let pattern = resolve_list_pattern(&reference, &pattern, delimiter);
-        let all_names: Vec<String> = names.iter().map(|e| e.name.clone()).collect();
+        let resolved: Vec<String> = patterns
+            .iter()
+            .map(|pattern| resolve_list_pattern(&reference, pattern, delimiter))
+            .collect();
+        let all_names: Vec<String> = if subscribed {
+            names.iter().map(|e| e.name.clone()).collect()
+        } else {
+            existing.iter().map(|e| e.name.clone()).collect()
+        };
         let mut entries: Vec<MailboxEntry> = names
             .into_iter()
-            .filter(|entry| glob_matches(&pattern, &entry.name, delimiter))
+            .filter(|entry| {
+                resolved
+                    .iter()
+                    .any(|pattern| glob_matches(pattern, &entry.name, delimiter))
+            })
             .collect();
         entries.sort_by(|left, right| left.name.cmp(&right.name));
+        let mark_subscribed = !subscribed && wants_subscriptions;
         let mut out = Vec::new();
         let mut used = 0usize;
         for mut entry in entries {
+            if mark_subscribed && is_subscribed(&entry.name) {
+                entry.attributes.push("\\Subscribed".to_owned());
+            }
             // RFC 6154 roles by conventional folder name, and RFC 3348 children.
             let role = match entry.name.to_ascii_lowercase().as_str() {
                 "sent" | "sent items" | "sent messages" => Some("\\Sent"),
@@ -3446,6 +4235,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 "archive" | "archives" => Some("\\Archive"),
                 _ => None,
             };
+            // RFC 6154 5.1: the SPECIAL-USE selection lists role folders only.
+            if options.select_special && role.is_none() {
+                continue;
+            }
             if let Some(role) = role.filter(|_| !subscribed)
                 && !entry
                     .attributes
@@ -3460,6 +4253,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 && !entry.attributes.iter().any(|a| {
                     a.eq_ignore_ascii_case("\\HasChildren")
                         || a.eq_ignore_ascii_case("\\HasNoChildren")
+                        || a.eq_ignore_ascii_case("\\NonExistent")
                 })
             {
                 entry.attributes.push(
@@ -3472,8 +4266,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 );
             }
             let verb = if subscribed { "LSUB" } else { "LIST" };
+            let extra = if childinfo.contains(&entry.name) {
+                " (\"CHILDINFO\" (\"SUBSCRIBED\"))"
+            } else {
+                ""
+            };
             let line = format!(
-                "* {verb} ({}) {} {}\r\n",
+                "* {verb} ({}) {} {}{extra}\r\n",
                 render_attributes(&entry.attributes),
                 quote_string(&delimiter.to_string()),
                 quote_string(&entry.name)
@@ -3486,6 +4285,27 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             ) {
                 out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
                 return out;
+            }
+            // RFC 5819: STATUS right after the LIST of a selectable mailbox.
+            let selectable = !entry.attributes.iter().any(|a| {
+                a.eq_ignore_ascii_case("\\Noselect") || a.eq_ignore_ascii_case("\\NonExistent")
+            });
+            if let Some(items) = options.status.as_ref().filter(|_| selectable) {
+                let mut status = self.handle_status(tag.clone(), entry.name.clone(), items.clone());
+                // Only the untagged data; a failed STATUS is left out.
+                if status
+                    .last()
+                    .is_some_and(|last| last.starts_with(format!("{tag} OK").as_bytes()))
+                {
+                    status.pop();
+                    for line in status {
+                        if !push_bounded(&mut out, &mut used, self.limits.max_response_bytes, line)
+                        {
+                            out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+                            return out;
+                        }
+                    }
+                }
             }
         }
         out.push(tagged_ok(
@@ -3533,30 +4353,50 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let Ok(Some(snapshot)) = self.listing(&selected.name, token.clone()) else {
             return Vec::new();
         };
-        let current: std::collections::HashMap<u32, &Vec<String>> = snapshot
+        let current: std::collections::HashMap<u32, &Message> = snapshot
             .messages
             .iter()
-            .map(|message| (message.uid, &message.flags))
+            .map(|message| (message.uid, message))
             .collect();
+        let (condstore, qresync) = (self.condstore, self.qresync);
         let Some(selected) = self.selected.as_mut() else {
             return Vec::new();
         };
         selected.change_token = token;
         let mut out = Vec::new();
-        // Expunges from the highest number down, so numbers stay valid.
-        for index in (0..selected.known.len()).rev() {
-            if !current.contains_key(&selected.known[index].0) {
-                out.push(untagged(&format!("{} EXPUNGE", index + 1)));
+        if qresync {
+            // RFC 7162 3.2.10: VANISHED (by UID) instead of EXPUNGE.
+            let mut gone: Vec<u32> = selected
+                .known
+                .iter()
+                .map(|(uid, _)| *uid)
+                .filter(|uid| !current.contains_key(uid))
+                .collect();
+            if !gone.is_empty() {
+                gone.sort_unstable();
+                out.push(untagged(&format!("VANISHED {}", uid_set(&gone))));
+            }
+        } else {
+            // Expunges from the highest number down, so numbers stay valid.
+            for index in (0..selected.known.len()).rev() {
+                if !current.contains_key(&selected.known[index].0) {
+                    out.push(untagged(&format!("{} EXPUNGE", index + 1)));
+                }
             }
         }
         selected.known.retain(|(uid, _)| current.contains_key(uid));
         for (index, (uid, flags)) in selected.known.iter_mut().enumerate() {
             if let Some(now) = current.get(uid)
-                && *now != flags
+                && now.flags != *flags
             {
-                *flags = (*now).clone();
+                *flags = now.flags.clone();
+                let modseq = if condstore {
+                    format!(" MODSEQ ({})", now.modseq)
+                } else {
+                    String::new()
+                };
                 out.push(untagged(&format!(
-                    "{} FETCH (FLAGS ({}) UID {uid})",
+                    "{} FETCH (FLAGS ({}) UID {uid}{modseq})",
                     index + 1,
                     render_flags(flags)
                 )));
@@ -3704,7 +4544,30 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
     }
 
-    fn handle_select(&mut self, tag: String, mailbox: String, read_only: bool) -> Vec<Vec<u8>> {
+    /// Mark the session CONDSTORE-aware. The first time, with a mailbox
+    /// selected, report its HIGHESTMODSEQ (RFC 7162 3.1).
+    fn enable_condstore(&mut self) -> Vec<Vec<u8>> {
+        if std::mem::replace(&mut self.condstore, true) {
+            return Vec::new();
+        }
+        let Some(selected) = self.selected.as_ref() else {
+            return Vec::new();
+        };
+        match self.mailbox.snapshot(&selected.name) {
+            Ok(Some(snapshot)) => vec![untagged(&modseq_status(&snapshot))],
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_select(
+        &mut self,
+        tag: String,
+        mailbox: String,
+        read_only: bool,
+        qresync: Option<Qresync>,
+    ) -> Vec<Vec<u8>> {
+        // RFC 7162 3.2.11: the end of the previous mailbox's responses.
+        let closed = self.qresync && self.selected.is_some();
         let snapshot = match self.mailbox.snapshot(&mailbox) {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => {
@@ -3754,6 +4617,46 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 "OK [PERMANENTFLAGS ({permanent})] Permanent flags"
             )),
         ];
+        if closed {
+            lines.insert(0, untagged("OK [CLOSED] Previous mailbox closed"));
+        }
+        if self.condstore {
+            lines.push(untagged(&modseq_status(&snapshot)));
+        }
+        if let Some(qresync) = qresync
+            .filter(|q| q.uid_validity == snapshot.uid_validity && snapshot.highest_modseq > 0)
+        {
+            // Same as UID FETCH known (FLAGS) (CHANGEDSINCE m VANISHED).
+            let known = qresync.known.unwrap_or_else(|| SequenceSet {
+                ranges: vec![SequenceRange {
+                    from: SequenceValue::Number(1),
+                    to: SequenceValue::Star,
+                }],
+                resolved: std::cell::RefCell::new(None),
+            });
+            let max_uid = uid_next.saturating_sub(1);
+            let mut used = lines.iter().map(Vec::len).sum::<usize>();
+            let mut changes = Vec::new();
+            if let Some(vanished) = vanished_since(&snapshot, &known, max_uid, qresync.modseq) {
+                changes.push(untagged(&format!("VANISHED (EARLIER) {vanished}")));
+            }
+            for (index, message) in snapshot.messages.iter().enumerate() {
+                if message.modseq > qresync.modseq && known.includes(message.uid, max_uid) {
+                    changes.push(untagged(&format!(
+                        "{} FETCH (UID {} FLAGS ({}) MODSEQ ({}))",
+                        index + 1,
+                        message.uid,
+                        render_flags(&message.flags),
+                        message.modseq
+                    )));
+                }
+            }
+            for line in changes {
+                if !push_bounded(&mut lines, &mut used, self.limits.max_response_bytes, line) {
+                    return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+                }
+            }
+        }
         lines.push(tagged_ok(&tag, &format!("[{status}] {command} completed")));
         let total: usize = lines.iter().map(Vec::len).sum();
         if total > self.limits.max_response_bytes {
@@ -3779,57 +4682,84 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         mailbox: String,
         items: Vec<StatusItem>,
     ) -> Vec<Vec<u8>> {
-        // Only UIDNEXT/UIDVALIDITY need the uidlist; counts come from names alone.
-        let needs_uids = items
-            .iter()
-            .any(|item| matches!(item, StatusItem::UidNext | StatusItem::UidValidity));
-        let found = if needs_uids {
+        let mut prefix = Vec::new();
+        if items.contains(&StatusItem::HighestModseq) {
+            if !self.mailbox.extensions().condstore {
+                return vec![tagged_bad(&tag, "CONDSTORE is not supported")];
+            }
+            prefix = self.enable_condstore();
+        }
+        // MESSAGES/UNSEEN come from file names alone; the rest need a listing.
+        let needs_listing = items.iter().any(|item| {
+            !matches!(
+                item,
+                StatusItem::Messages | StatusItem::Unseen | StatusItem::Recent
+            )
+        });
+        let found = if needs_listing {
             self.mailbox.snapshot(&mailbox).map(|snapshot| {
                 snapshot.map(|snapshot| {
-                    let uid_next = snapshot
-                        .messages
-                        .iter()
-                        .map(|message| message.uid)
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                        .max(snapshot.uid_next);
-                    let unseen = snapshot
-                        .messages
-                        .iter()
-                        .filter(|message| !has_flag(&message.flags, "\\Seen"))
-                        .count();
-                    (
-                        snapshot.messages.len(),
-                        unseen,
-                        uid_next,
-                        snapshot.uid_validity,
-                    )
+                    let mut status = MailboxStatus {
+                        total: snapshot.messages.len(),
+                        uid_validity: snapshot.uid_validity,
+                        uid_next: snapshot
+                            .messages
+                            .iter()
+                            .map(|message| message.uid)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                            .max(snapshot.uid_next),
+                        highest_modseq: snapshot.highest_modseq,
+                        ..MailboxStatus::default()
+                    };
+                    for message in &snapshot.messages {
+                        status.size = status.size.saturating_add(message.size);
+                        if !has_flag(&message.flags, "\\Seen") {
+                            status.unseen += 1;
+                        }
+                        if has_flag(&message.flags, "\\Deleted") {
+                            status.deleted += 1;
+                            status.deleted_size = status.deleted_size.saturating_add(message.size);
+                        }
+                    }
+                    status
                 })
             })
         } else {
-            self.mailbox
-                .counts(&mailbox)
-                .map(|counts| counts.map(|(total, unseen)| (total, unseen, 0, 0)))
+            self.mailbox.counts(&mailbox).map(|counts| {
+                counts.map(|(total, unseen)| MailboxStatus {
+                    total,
+                    unseen,
+                    ..MailboxStatus::default()
+                })
+            })
         };
-        let (total, unseen, uid_next, uid_validity) = match found {
+        let status = match found {
             Ok(Some(found)) => found,
             Ok(None) => {
                 return vec![tagged_no(&tag, "[NONEXISTENT] Mailbox does not exist")];
             }
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
-        if total > self.limits.max_messages {
+        if status.total > self.limits.max_messages {
             return vec![tagged_no(&tag, "[LIMIT] Mailbox has too many messages")];
         }
         let mut rendered = Vec::with_capacity(items.len());
         for item in items {
             rendered.push(match item {
-                StatusItem::Messages => format!("MESSAGES {total}"),
+                StatusItem::Messages => format!("MESSAGES {}", status.total),
                 StatusItem::Recent => "RECENT 0".to_owned(),
-                StatusItem::UidNext => format!("UIDNEXT {uid_next}"),
-                StatusItem::UidValidity => format!("UIDVALIDITY {uid_validity}"),
-                StatusItem::Unseen => format!("UNSEEN {unseen}"),
+                StatusItem::UidNext => format!("UIDNEXT {}", status.uid_next),
+                StatusItem::UidValidity => format!("UIDVALIDITY {}", status.uid_validity),
+                StatusItem::Unseen => format!("UNSEEN {}", status.unseen),
+                StatusItem::Size => format!("SIZE {}", status.size),
+                StatusItem::Deleted => format!("DELETED {}", status.deleted),
+                // STORAGE units (1024 octets), rounded up.
+                StatusItem::DeletedStorage => {
+                    format!("DELETED-STORAGE {}", status.deleted_size.div_ceil(1024))
+                }
+                StatusItem::HighestModseq => format!("HIGHESTMODSEQ {}", status.highest_modseq),
             });
         }
         let line = format!(
@@ -3840,7 +4770,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if line.len() > self.limits.max_response_bytes {
             return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
         }
-        vec![line.into_bytes(), tagged_ok(&tag, "STATUS completed")]
+        let mut out = prefix;
+        out.push(line.into_bytes());
+        out.push(tagged_ok(&tag, "STATUS completed"));
+        out
     }
 
     fn handle_fetch(
@@ -3849,10 +4782,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         uid: bool,
         set: SequenceSet,
         items: Vec<FetchItem>,
+        changed_since: Option<u64>,
+        vanished: bool,
     ) -> Vec<Vec<u8>> {
         let Some(selected) = self.selected.clone() else {
             return vec![bad_state(&tag)];
         };
+        let mut out = self.qresync_flush(uid);
         let snapshot = match self.snapshot_for(&selected, &tag) {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
@@ -3861,14 +4797,23 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if uid && !effective.iter().any(|item| matches!(item, FetchItem::Uid)) {
             effective.insert(0, FetchItem::Uid);
         }
-        let mut out = Vec::new();
+        if changed_since.is_some() && !effective.contains(&FetchItem::Modseq) {
+            effective.push(FetchItem::Modseq);
+        }
         let view = self.addressable(&snapshot, &mut out);
         let star = self.star(uid, &view);
+        if let Some(since) = changed_since.filter(|_| vanished) {
+            let max_uid = star.max(snapshot.uid_next.saturating_sub(1));
+            if let Some(gone) = vanished_since(&snapshot, &set, max_uid, since) {
+                out.push(untagged(&format!("VANISHED (EARLIER) {gone}")));
+            }
+        }
         let mut used = 0usize;
         let mut limited = false;
+        let mut seen_now = Vec::new();
         for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
-            if !set.includes(key, star) {
+            if !set.includes(key, star) || changed_since.is_some_and(|n| message.modseq <= n) {
                 continue;
             }
             if message.size > self.limits.max_message_bytes as u64 {
@@ -3934,6 +4879,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         .store_flags_at(&selected.name, message, &update)
                 {
                     flags = updated;
+                    seen_now.push((sequence, message.uid));
                 }
             }
             let mut response = prefix.into_bytes();
@@ -3947,10 +4893,52 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             used = used.saturating_add(response.len());
             out.push(response);
         }
+        if self.condstore && !seen_now.is_empty() {
+            // The implicit \Seen gave these a new mod-sequence (RFC 7162 3.2.4).
+            out.extend(self.modseq_updates(&selected.name, &seen_now));
+        }
         if limited {
             out.push(tagged_no(&tag, "[LIMIT] FETCH response exceeds limit"));
         } else {
             out.push(tagged_ok(&tag, "FETCH completed"));
+        }
+        out
+    }
+
+    /// With QRESYNC, a UID command first reports pending expunges: FETCH
+    /// MODSEQ values above an unreported expunge could otherwise let a
+    /// client skip it on its next QRESYNC (RFC 7162 3.2).
+    fn qresync_flush(&mut self, uid: bool) -> Vec<Vec<u8>> {
+        if uid && self.qresync {
+            self.mailbox_updates()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `* n FETCH (UID u FLAGS (...) MODSEQ (m))` for messages this session
+    /// just changed, read back so the new mod-sequences are reported.
+    fn modseq_updates(&mut self, mailbox: &str, changed: &[(u32, u32)]) -> Vec<Vec<u8>> {
+        let Ok(Some(snapshot)) = self.mailbox.snapshot(mailbox) else {
+            return Vec::new();
+        };
+        let by_uid: std::collections::HashMap<u32, &Message> =
+            snapshot.messages.iter().map(|m| (m.uid, m)).collect();
+        let mut out = Vec::new();
+        let mut used = 0usize;
+        for &(sequence, uid) in changed {
+            let Some(message) = by_uid.get(&uid) else {
+                continue;
+            };
+            self.note_flags(sequence, uid, &message.flags);
+            let line = untagged(&format!(
+                "{sequence} FETCH (UID {uid} FLAGS ({}) MODSEQ ({}))",
+                render_flags(&message.flags),
+                message.modseq
+            ));
+            if !push_bounded(&mut out, &mut used, self.limits.max_response_bytes, line) {
+                break;
+            }
         }
         out
     }
@@ -3962,6 +4950,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         set: SequenceSet,
         update: FlagUpdate,
         silent: bool,
+        unchanged_since: Option<u64>,
     ) -> Vec<Vec<u8>> {
         let Some(selected) = self.selected.clone() else {
             return vec![bad_state(&tag)];
@@ -3969,17 +4958,25 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if selected.read_only {
             return vec![tagged_no(&tag, "[READ-ONLY] Mailbox is read-only")];
         }
+        let mut out = self.qresync_flush(uid);
         let snapshot = match self.snapshot_for(&selected, &tag) {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
-        let mut out = Vec::new();
         let view = self.addressable(&snapshot, &mut out);
         let star = self.star(uid, &view);
         let mut used = 0usize;
+        let mut modified = Vec::new();
+        let mut changed = Vec::new();
         for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
             if !set.includes(key, star) {
+                continue;
+            }
+            // shortcut: checked against this command's listing; a writer that
+            // renames the file between the check and the store is not seen.
+            if unchanged_since.is_some_and(|n| message.modseq > n) {
+                modified.push(key);
                 continue;
             }
             match self
@@ -3988,7 +4985,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             {
                 Ok(Some(flags)) => {
                     self.note_flags(sequence, message.uid, &flags);
-                    if !silent {
+                    if self.condstore {
+                        // Reported below with the new mod-sequence.
+                        changed.push((sequence, message.uid));
+                    } else if !silent {
                         let line = if uid {
                             format!(
                                 "* {sequence} FETCH (UID {} FLAGS ({}))\r\n",
@@ -4013,7 +5013,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
             }
         }
-        out.push(tagged_ok(&tag, "STORE completed"));
+        // RFC 7162 3.1.3: UNCHANGEDSINCE reports even with .SILENT.
+        if !changed.is_empty() && (!silent || unchanged_since.is_some()) {
+            out.extend(self.modseq_updates(&selected.name, &changed));
+        }
+        if modified.is_empty() {
+            out.push(tagged_ok(&tag, "STORE completed"));
+        } else {
+            modified.sort_unstable();
+            out.push(tagged_ok(
+                &tag,
+                &format!("[MODIFIED {}] Conditional STORE failed", uid_set(&modified)),
+            ));
+        }
         out
     }
 
@@ -4065,6 +5077,29 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         done: &str,
     ) -> Vec<Vec<u8>> {
         self.forget_known(removed);
+        if self.qresync {
+            let mut gone: Vec<u32> = targets
+                .iter()
+                .map(|(_, uid)| *uid)
+                .filter(|uid| removed.contains(uid))
+                .collect();
+            if !gone.is_empty() {
+                gone.sort_unstable();
+                out.push(untagged(&format!("VANISHED {}", uid_set(&gone))));
+            }
+            // RFC 7162 3.2.7: an expunge reports the new HIGHESTMODSEQ.
+            let highest = self
+                .selected
+                .as_ref()
+                .and_then(|s| self.mailbox.snapshot(&s.name).ok().flatten())
+                .map(|s| s.highest_modseq)
+                .filter(|h| *h > 0 && !gone.is_empty() && done.starts_with("EXPUNGE"));
+            out.push(match highest {
+                Some(highest) => tagged_ok(tag, &format!("[HIGHESTMODSEQ {highest}] {done}")),
+                None => tagged_ok(tag, done),
+            });
+            return out;
+        }
         let mut used = 0usize;
         let mut shifted = 0u32;
         for (sequence, uid) in targets {
@@ -4211,19 +5246,296 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     fn handle_search(&mut self, tag: String, uid: bool, criteria: &SearchKey) -> Vec<Vec<u8>> {
-        let Some(selected) = self.selected.clone() else {
-            return vec![bad_state(&tag)];
+        let mut numbers = Vec::new();
+        let mut highest = 0u64;
+        let flushed = self.qresync_flush(uid);
+        let mut out = match self.search_hits(&tag, criteria, SearchLoad::Nothing, |seq, m| {
+            numbers.push(if uid { m.uid } else { seq });
+            highest = highest.max(m.modseq);
+        }) {
+            Ok(out) => out,
+            Err(out) => return out,
         };
-        let snapshot = match self.snapshot_for(&selected, &tag) {
-            Ok(snapshot) => snapshot,
-            Err(responses) => return responses,
+        out.splice(0..0, flushed);
+        let mut line = String::from("* SEARCH");
+        for number in &numbers {
+            let _ = write!(line, " {number}");
+        }
+        // RFC 7162 3.1.5: a MODSEQ search reports the highest match.
+        if uses_modseq(criteria) && !numbers.is_empty() {
+            let _ = write!(line, " (MODSEQ {highest})");
+        }
+        line.push_str("\r\n");
+        if line.len() > self.limits.max_response_bytes {
+            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+        }
+        out.push(line.into_bytes());
+        out.push(tagged_ok(&tag, "SEARCH completed"));
+        out
+    }
+
+    /// GETQUOTAROOT / GETQUOTA (RFC 9208): every mailbox of the user shares
+    /// the same roots, so the mailbox only has to be a valid name.
+    fn handle_get_quota(
+        &mut self,
+        tag: String,
+        mailbox: Option<String>,
+        root: String,
+    ) -> Vec<Vec<u8>> {
+        if !self.mailbox.extensions().quota {
+            return vec![tagged_bad(&tag, "Unknown command")];
+        }
+        let roots = match self.mailbox.quota_roots() {
+            // A shared mailbox counts against its owner, not this user.
+            Ok(_)
+                if mailbox
+                    .as_deref()
+                    .is_some_and(|m| self.mailbox.read_only(m)) =>
+            {
+                Vec::new()
+            }
+            Ok(roots) => roots,
+            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+        };
+        let quota = |root: &QuotaRoot| {
+            untagged(&format!(
+                "QUOTA {} (STORAGE {} {})",
+                quote_string(&root.name),
+                root.used_bytes.div_ceil(1024),
+                root.limit_bytes / 1024
+            ))
         };
         let mut out = Vec::new();
+        match mailbox {
+            Some(mailbox) => {
+                let mut line = format!("QUOTAROOT {}", quote_string(&mailbox));
+                for root in &roots {
+                    line.push(' ');
+                    line.push_str(&quote_string(&root.name));
+                }
+                out.push(untagged(&line));
+                out.extend(roots.iter().map(quota));
+                out.push(tagged_ok(&tag, "GETQUOTAROOT completed"));
+            }
+            None => match roots.iter().find(|r| r.name == root) {
+                Some(found) => {
+                    out.push(quota(found));
+                    out.push(tagged_ok(&tag, "GETQUOTA completed"));
+                }
+                None => out.push(tagged_no(&tag, "[NONEXISTENT] No such quota root")),
+            },
+        }
+        out
+    }
+
+    /// RFC 4314 read side. The user has every right on their own mailboxes
+    /// and `lr` on shared ones; ACLs are managed by the administrator, so
+    /// SETACL/DELETEACL are refused.
+    fn handle_acl(
+        &mut self,
+        tag: &str,
+        verb: &str,
+        mailbox: &str,
+        identifier: Option<String>,
+        change: bool,
+    ) -> Vec<Vec<u8>> {
+        const OWNER_RIGHTS: &str = "lrswipkxtecda";
+        if !self.mailbox.extensions().acl {
+            return vec![tagged_bad(tag, "Unknown command")];
+        }
+        match self.mailbox.uid_validity(mailbox) {
+            Ok(Some(_)) => {}
+            Ok(None) => return vec![tagged_no(tag, "[NONEXISTENT] Mailbox does not exist")],
+            Err(error) => return vec![tagged_no(tag, mailbox_error_text(error))],
+        }
+        let shared = self.mailbox.read_only(mailbox);
+        let name = quote_string(mailbox);
+        let done = format!("{verb} completed");
+        if change {
+            return vec![tagged_no(
+                tag,
+                "[NOPERM] Sharing is managed by the administrator",
+            )];
+        }
+        if verb == "MYRIGHTS" {
+            let rights = if shared { "lr" } else { OWNER_RIGHTS };
+            return vec![
+                untagged(&format!("MYRIGHTS {name} {rights}")),
+                tagged_ok(tag, &done),
+            ];
+        }
+        // GETACL and LISTRIGHTS need the `a` right.
+        if shared {
+            return vec![tagged_no(
+                tag,
+                "[NOPERM] No administer right on this mailbox",
+            )];
+        }
+        let user = quote_string(self.user.as_deref().unwrap_or(""));
+        let line = match identifier {
+            None => format!("ACL {name} {user} {OWNER_RIGHTS}"),
+            Some(identifier) => {
+                let owner = self.user.as_deref() == Some(identifier.as_str());
+                let required = if owner { OWNER_RIGHTS } else { "\"\"" };
+                format!("LISTRIGHTS {name} {} {required}", quote_string(&identifier))
+            }
+        };
+        vec![untagged(&line), tagged_ok(tag, &done)]
+    }
+
+    /// GETMETADATA (RFC 5464 4.2): the requested entries that exist, with
+    /// their descendants down to `depth`; values over `max_size` are left
+    /// out and reported with `[METADATA LONGENTRIES n]`.
+    fn handle_get_metadata(
+        &mut self,
+        tag: String,
+        mailbox: String,
+        entries: Vec<String>,
+        max_size: Option<u64>,
+        depth: u8,
+    ) -> Vec<Vec<u8>> {
+        if !self.mailbox.extensions().metadata {
+            return vec![tagged_bad(&tag, "Unknown command")];
+        }
+        let target = (!mailbox.is_empty()).then_some(mailbox.as_str());
+        let stored = match self.mailbox.metadata(target) {
+            Ok(stored) => stored,
+            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+        };
+        let mut longest = 0u64;
+        let mut line = format!("* METADATA {} (", quote_string(&mailbox)).into_bytes();
+        let mut found = 0usize;
+        for (name, value) in &stored {
+            let wanted = entries.iter().any(|entry| {
+                name == entry
+                    || name.strip_prefix(entry.as_str()).is_some_and(|rest| {
+                        rest.starts_with('/')
+                            && (depth == 2 || (depth == 1 && !rest[1..].contains('/')))
+                    })
+            });
+            if !wanted {
+                continue;
+            }
+            let size = value.len() as u64;
+            if max_size.is_some_and(|max| size > max) {
+                longest = longest.max(size);
+                continue;
+            }
+            if found > 0 {
+                line.push(b' ');
+            }
+            found += 1;
+            line.extend_from_slice(
+                format!("{} {{{}}}\r\n", quote_string(name), value.len()).as_bytes(),
+            );
+            line.extend_from_slice(value);
+        }
+        line.extend_from_slice(b")\r\n");
+        if line.len() > self.limits.max_response_bytes {
+            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+        }
+        let mut out = Vec::new();
+        if found > 0 {
+            out.push(line);
+        }
+        out.push(if longest > 0 {
+            tagged_ok(
+                &tag,
+                &format!("[METADATA LONGENTRIES {longest}] GETMETADATA completed"),
+            )
+        } else {
+            tagged_ok(&tag, "GETMETADATA completed")
+        });
+        out
+    }
+
+    /// SORT and THREAD: SEARCH, then order the hits (RFC 5256).
+    fn handle_sort(
+        &mut self,
+        tag: String,
+        uid: bool,
+        criteria: &SearchKey,
+        order: SortOrder,
+    ) -> Vec<Vec<u8>> {
+        use crate::imap_sort::{SortItem, needs_header};
+        let load = match &order {
+            SortOrder::Keys(keys) if !keys.iter().any(|(key, _)| needs_header(*key)) => {
+                SearchLoad::Nothing
+            }
+            _ => SearchLoad::Header,
+        };
+        let mut items = Vec::new();
+        let mut highest = 0u64;
+        let flushed = self.qresync_flush(uid);
+        let mut out = match self.search_hits(&tag, criteria, load, |seq, m| {
+            let (header, _) = crate::mime::split(&m.raw);
+            let number = if uid { m.uid } else { seq };
+            items.push(SortItem::new(number, seq, header, &m.internal_date, m.size));
+            highest = highest.max(m.modseq);
+        }) {
+            Ok(out) => out,
+            Err(out) => return out,
+        };
+        out.splice(0..0, flushed);
+        let (line, done) = match order {
+            SortOrder::Keys(keys) => {
+                crate::imap_sort::sort(&mut items, &keys);
+                let mut line = String::from("* SORT");
+                for item in &items {
+                    let _ = write!(line, " {}", item.number);
+                }
+                if uses_modseq(criteria) && !items.is_empty() {
+                    let _ = write!(line, " (MODSEQ {highest})");
+                }
+                (line, "SORT completed")
+            }
+            SortOrder::Thread { references } => {
+                let threads = if references {
+                    crate::imap_sort::thread_references(&items)
+                } else {
+                    crate::imap_sort::thread_ordered_subject(&items)
+                };
+                let mut line = String::from("* THREAD");
+                if !threads.is_empty() {
+                    line.push(' ');
+                    line.push_str(&threads);
+                }
+                (line, "THREAD completed")
+            }
+        };
+        if line.len() + 2 > self.limits.max_response_bytes {
+            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+        }
+        out.push(format!("{line}\r\n").into_bytes());
+        out.push(tagged_ok(&tag, done));
+        out
+    }
+
+    /// Run `criteria` over the selected mailbox and call `hit` with each
+    /// matching message (content loaded to at least `extra`). Returns the
+    /// untagged responses (new EXISTS) to send before the result.
+    fn search_hits(
+        &mut self,
+        tag: &str,
+        criteria: &SearchKey,
+        extra: SearchLoad,
+        mut hit: impl FnMut(u32, &Message),
+    ) -> Result<Vec<Vec<u8>>, Vec<Vec<u8>>> {
+        let Some(selected) = self.selected.clone() else {
+            return Err(vec![bad_state(tag)]);
+        };
+        let mut out = Vec::new();
+        if uses_modseq(criteria) {
+            if !self.mailbox.extensions().condstore {
+                return Err(vec![tagged_bad(tag, "CONDSTORE is not supported")]);
+            }
+            out.extend(self.enable_condstore());
+        }
+        let snapshot = self.snapshot_for(&selected, tag)?;
         let view = self.addressable(&snapshot, &mut out);
         let count = self.star(false, &view);
         let max_uid = self.star(true, &view);
-        let mut numbers = Vec::new();
-        let load = search_load(criteria);
+        let load = search_load(criteria).max(extra);
         // Bounds the disk reads of one SEARCH (it also runs on after a disconnect).
         let mut budget = self.limits.max_search_bytes;
         for (sequence, message) in view {
@@ -4242,29 +5554,65 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     continue;
                 }
                 let Some(left) = budget.checked_sub(copy.raw.len()) else {
-                    out.push(tagged_no(&tag, "[LIMIT] Search reads too much mail"));
-                    return out;
+                    out.push(tagged_no(tag, "[LIMIT] Search reads too much mail"));
+                    return Err(out);
                 };
                 budget = left;
                 loaded = copy;
                 &loaded
             };
             if search_matches(criteria, message, sequence, count, max_uid) {
-                numbers.push(if uid { message.uid } else { sequence });
+                hit(sequence, message);
             }
         }
-        let mut line = String::from("* SEARCH");
-        for number in numbers {
-            let _ = write!(line, " {number}");
-        }
-        line.push_str("\r\n");
-        if line.len() > self.limits.max_response_bytes {
-            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
-        }
-        out.push(line.into_bytes());
-        out.push(tagged_ok(&tag, "SEARCH completed"));
-        out
+        Ok(out)
     }
+}
+
+/// `OK [HIGHESTMODSEQ n]`, or `OK [NOMODSEQ]` for a mailbox without them.
+fn modseq_status(snapshot: &MailboxSnapshot) -> String {
+    if snapshot.highest_modseq == 0 {
+        "OK [NOMODSEQ] No mod-sequences".to_owned()
+    } else {
+        format!("OK [HIGHESTMODSEQ {}] Highest", snapshot.highest_modseq)
+    }
+}
+
+/// The VANISHED (EARLIER) set for `known` since `modseq`, or `None`. With no
+/// expunge recorded since `modseq` nothing vanished; otherwise every UID of
+/// `known` without a message is reported (expunges are not remembered).
+fn vanished_since(
+    snapshot: &MailboxSnapshot,
+    known: &SequenceSet,
+    max_uid: u32,
+    modseq: u64,
+) -> Option<String> {
+    if snapshot.last_expunge_modseq != 0 && modseq >= snapshot.last_expunge_modseq {
+        return None;
+    }
+    let mut present: Vec<u32> = snapshot.messages.iter().map(|m| m.uid).collect();
+    present.sort_unstable();
+    let missing = missing_uids(known, max_uid, &present);
+    (!missing.is_empty()).then_some(missing)
+}
+
+/// STATUS values of one mailbox.
+#[derive(Default)]
+struct MailboxStatus {
+    highest_modseq: u64,
+    total: usize,
+    unseen: usize,
+    uid_next: u32,
+    uid_validity: u32,
+    size: u64,
+    deleted: usize,
+    deleted_size: u64,
+}
+
+/// What a SORT or THREAD command orders by.
+enum SortOrder {
+    Keys(Vec<(crate::imap_sort::SortKey, bool)>),
+    Thread { references: bool },
 }
 
 /// How much of each message a SEARCH must read.
@@ -4292,8 +5640,86 @@ fn search_load(key: &SearchKey) -> SearchLoad {
         | SearchKey::Uid(_)
         | SearchKey::Date { sent: false, .. }
         | SearchKey::Size { .. }
+        | SearchKey::Modseq(_)
         | SearchKey::Nothing => SearchLoad::Nothing,
     }
+}
+
+/// Whether a search uses the MODSEQ key (a CONDSTORE enabling command).
+fn uses_modseq(key: &SearchKey) -> bool {
+    match key {
+        SearchKey::Modseq(_) => true,
+        SearchKey::Not(inner) => uses_modseq(inner),
+        SearchKey::Or(left, right) => uses_modseq(left) || uses_modseq(right),
+        SearchKey::And(keys) => keys.iter().any(uses_modseq),
+        _ => false,
+    }
+}
+
+/// Sorted UIDs as a compact sequence set (`1:3,7`).
+fn uid_set(uids: &[u32]) -> String {
+    let mut out = String::new();
+    let mut index = 0;
+    while index < uids.len() {
+        let start = uids[index];
+        let mut end = start;
+        while index + 1 < uids.len() && uids[index + 1] == end.saturating_add(1) {
+            index += 1;
+            end = uids[index];
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if start == end {
+            let _ = write!(out, "{start}");
+        } else {
+            let _ = write!(out, "{start}:{end}");
+        }
+        index += 1;
+    }
+    out
+}
+
+/// UIDs of `set` (resolved with `*` = `max_uid`) that are not in `present`,
+/// as a sequence set; ranges stay ranges, so a huge known set stays cheap.
+fn missing_uids(set: &SequenceSet, max_uid: u32, present: &[u32]) -> String {
+    // Fill the cache of merged intervals for this `*`.
+    set.includes(0, max_uid);
+    let cache = set.resolved.borrow();
+    let intervals = cache
+        .as_ref()
+        .map(|(_, merged)| merged.as_slice())
+        .unwrap_or(&[]);
+    let mut out = Vec::new();
+    for &(low, high) in intervals {
+        let high = high.min(max_uid);
+        let mut next = low.max(1);
+        if next > high {
+            continue;
+        }
+        let from = present.partition_point(|&uid| uid < next);
+        for &uid in present[from..].iter().take_while(|&&uid| uid <= high) {
+            if uid > next {
+                out.push((next, uid - 1));
+            }
+            next = uid.saturating_add(1);
+        }
+        if next <= high {
+            out.push((next, high));
+        }
+    }
+    let mut text = String::new();
+    for (low, high) in out {
+        if !text.is_empty() {
+            text.push(',');
+        }
+        if low == high {
+            let _ = write!(text, "{low}");
+        } else {
+            let _ = write!(text, "{low}:{high}");
+        }
+    }
+    text
 }
 
 fn search_matches(
@@ -4351,6 +5777,7 @@ fn search_matches(
             }
         }
         SearchKey::Nothing => false,
+        SearchKey::Modseq(at_least) => message.modseq >= *at_least,
         SearchKey::Not(inner) => !search_matches(inner, message, sequence, count, max_uid),
         SearchKey::Or(left, right) => {
             search_matches(left, message, sequence, count, max_uid)
@@ -4366,6 +5793,7 @@ fn fetch_item_bound(item: &FetchItem, message: &Message, flags: &[String]) -> us
     match item {
         FetchItem::Flags => 8 + flags.iter().map(|flag| flag.len() + 1).sum::<usize>(),
         FetchItem::Uid => 16,
+        FetchItem::Modseq => 32,
         FetchItem::Rfc822Size => 24,
         FetchItem::InternalDate => 16 + message.internal_date.len() + 2,
         FetchItem::Body {
@@ -4501,6 +5929,7 @@ fn render_fetch_item(item: &FetchItem, message: &Message, flags: &[String]) -> V
     match item {
         FetchItem::Flags => format!("FLAGS ({})", render_flags(flags)).into_bytes(),
         FetchItem::Uid => format!("UID {}", message.uid).into_bytes(),
+        FetchItem::Modseq => format!("MODSEQ ({})", message.modseq).into_bytes(),
         FetchItem::Rfc822Size => format!("RFC822.SIZE {}", message.size).into_bytes(),
         FetchItem::InternalDate => {
             format!("INTERNALDATE {}", quote_string(&message.internal_date)).into_bytes()
@@ -4941,6 +6370,8 @@ pub async fn serve(
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
+    // Pool for `rmail.mailbox_shares` (the one the webmail reads).
+    shares: Option<sqlx::PgPool>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let busy = (!implicit_tls).then_some(&b"* BYE Too many connections from your address\r\n"[..]);
@@ -4961,6 +6392,7 @@ pub async fn serve(
             let registry = registry.clone();
             let learner = learner.clone();
             let throttle = throttle.clone();
+            let shares = shares.clone();
             async move {
                 // Clients keep IMAP connections open; inactivity ends them.
                 let now = tokio::time::Instant::now();
@@ -4980,6 +6412,7 @@ pub async fn serve(
                     tls,
                     learner,
                     throttle,
+                    shares,
                     slot,
                     deadline,
                 );
@@ -5037,6 +6470,7 @@ async fn handle_imap_session(
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
+    shares: Option<sqlx::PgPool>,
     mut slot: LoginSlot,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
@@ -5099,6 +6533,7 @@ async fn handle_imap_session(
             registry_guard.as_ref(),
             auditor.as_deref(),
             throttle.as_deref(),
+            shares.as_ref(),
             &mut slot,
         )
         .await?;
@@ -5118,6 +6553,7 @@ async fn handle_imap_session(
         registry_guard.as_ref(),
         auditor.as_deref(),
         throttle.as_deref(),
+        shares.as_ref(),
         &mut slot,
     )
     .await?;
@@ -5144,6 +6580,7 @@ async fn handle_imap_session(
         registry_guard.as_ref(),
         auditor.as_deref(),
         throttle.as_deref(),
+        shares.as_ref(),
         &mut slot,
     )
     .await?;
@@ -5162,6 +6599,7 @@ async fn run_imap_session<T>(
     tracked: Option<&crate::connection_registry::TrackedConnection>,
     auditor: Option<&crate::login_audit::LoginAuditor>,
     throttle: Option<&crate::failure_throttle::FailureThrottle>,
+    shares: Option<&sqlx::PgPool>,
     slot: &mut LoginSlot,
 ) -> Result<
     (
@@ -5327,6 +6765,36 @@ where
                 },
             )
             .await;
+            // shortcut: shares are read at login; a revoked share stays visible
+            // until the client reconnects (sessions end after 24 h at most).
+            if let DeferredLoginResult::Approved(user) = &result {
+                let mut shared = Vec::new();
+                if let (Some(pool), Some(domain)) = (shares, user.domain.as_deref()) {
+                    let member = format!("{}@{domain}", user.username).to_ascii_lowercase();
+                    match crate::webmail::shared_with(pool, &member).await {
+                        Ok(found) => {
+                            // Owners' home overrides, as their own logins use.
+                            for address in found.iter().take(16) {
+                                if let (Some(lookup), Some((name, domain))) =
+                                    (home_lookup, address.rsplit_once('@'))
+                                {
+                                    let owner = AuthenticatedUser {
+                                        username: name.to_owned(),
+                                        domain: Some(domain.to_owned()),
+                                    };
+                                    if let Ok(home) = lookup.lookup(&owner).await {
+                                        let _ = session.set_home_override(&owner, home.as_deref());
+                                    }
+                                }
+                            }
+                            shared = found;
+                        }
+                        // The login still works, only without shared mailboxes.
+                        Err(error) => eprintln!("imap: cannot read mailbox shares: {error}"),
+                    }
+                }
+                session.set_shared_mailboxes(shared);
+            }
             let (result, reserved) = match result {
                 DeferredLoginResult::Approved(user) => match slot.reserve(&user) {
                     Some(reserved) => (DeferredLoginResult::Approved(user), Some(reserved)),
@@ -5562,6 +7030,7 @@ mod tests {
             raw: b"Subject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?= aus Wien\r\n\r\nbody".to_vec(),
             size: 0,
             source: None,
+            modseq: 0,
         };
         let search = |needle: &str| {
             search_matches(

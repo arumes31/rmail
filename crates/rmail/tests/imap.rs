@@ -127,13 +127,13 @@ fn normal_flow_capability_login_list_status_select_logout() {
     let mut session = session();
     let greeting = String::from_utf8(session.greeting()).expect("greeting is ASCII");
     assert!(
-        greeting.starts_with("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN]"),
+        greeting.starts_with("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN LITERAL+]"),
         "{greeting}"
     );
     assert_eq!(session.state(), SessionState::NotAuthenticated);
 
     let response = reply(&mut session, "a1 CAPABILITY\r\n");
-    assert!(response.contains("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n"));
+    assert!(response.contains("* CAPABILITY IMAP4rev1 AUTH=PLAIN LITERAL+\r\n"));
     assert!(response.contains("a1 OK CAPABILITY completed\r\n"));
     assert_eq!(session.state(), SessionState::NotAuthenticated);
 
@@ -977,7 +977,8 @@ async fn live_imap_server_greets_and_responds() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(test_tls_config());
 
     let server_handle = tokio::spawn(rmail::imap::serve(
-        listener, false, false, None, None, None, None, None, None, tls_rx, None, None, stop_rx,
+        listener, false, false, None, None, None, None, None, None, tls_rx, None, None, None,
+        stop_rx,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1110,7 +1111,8 @@ async fn live_imap_starttls_upgrades_and_reports_secure_capabilities() {
     let (_tls_tx, tls_rx) = tokio::sync::watch::channel(server_config);
 
     let server_handle = tokio::spawn(rmail::imap::serve(
-        listener, false, true, None, None, None, None, None, None, tls_rx, None, None, stop_rx,
+        listener, false, true, None, None, None, None, None, None, tls_rx, None, None, None,
+        stop_rx,
     ));
 
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1447,4 +1449,88 @@ fn overlapping_reversed_and_star_ranges_still_match_exactly() {
             "{set}: {response}"
         );
     }
+}
+
+#[test]
+fn sort_and_thread_follow_rfc_5256() {
+    let mut session = session();
+    login(&mut session);
+    select_inbox(&mut session);
+    // Subjects: 1 "Welcome to rmail", 2 "Quarterly report", 3 "Welcome
+    // again", 4 "Archived note"; every message has the same date.
+    let response = reply(&mut session, "o1 SORT (SUBJECT) UTF-8 ALL\r\n");
+    assert!(response.contains("* SORT 4 2 3 1\r\n"), "{response}");
+    let response = reply(&mut session, "o2 SORT (REVERSE SUBJECT) US-ASCII ALL\r\n");
+    assert!(response.contains("* SORT 1 3 2 4\r\n"), "{response}");
+    let response = reply(&mut session, "o3 UID SORT (DATE ARRIVAL) UTF-8 SEEN\r\n");
+    assert!(response.contains("* SORT 1 3 4\r\n"), "{response}");
+    assert!(response.contains("o3 OK SORT completed"), "{response}");
+    let response = reply(&mut session, "o4 SORT (SUBJECT) UTF-8 SUBJECT nothing\r\n");
+    assert!(response.contains("* SORT\r\n"), "{response}");
+    let response = reply(&mut session, "o5 SORT (SUBJECT) KOI8-R ALL\r\n");
+    assert!(response.contains("o5 NO [BADCHARSET"), "{response}");
+    for bad in [
+        "o6 SORT SUBJECT UTF-8 ALL\r\n",
+        "o7 SORT () UTF-8 ALL\r\n",
+        "o8 SORT (REVERSE) UTF-8 ALL\r\n",
+        "o10 SORT (NAME) UTF-8 ALL\r\n",
+        "o11 THREAD FANCY UTF-8 ALL\r\n",
+    ] {
+        let response = reply(&mut session, bad);
+        assert!(response.contains(" BAD "), "{bad}: {response}");
+    }
+    // All share one Message-ID: duplicates thread on their own.
+    let response = reply(&mut session, "t1 THREAD REFERENCES UTF-8 ALL\r\n");
+    assert!(response.contains("* THREAD (1)(2)(3)(4)\r\n"), "{response}");
+    let response = reply(&mut session, "t2 UID THREAD ORDEREDSUBJECT UTF-8 ALL\r\n");
+    assert!(response.contains("* THREAD (1)(2)(3)(4)\r\n"), "{response}");
+    assert!(response.contains("t2 OK THREAD completed"), "{response}");
+    let response = reply(
+        &mut session,
+        "t3 THREAD REFERENCES UTF-8 SUBJECT nothing\r\n",
+    );
+    assert!(response.contains("* THREAD\r\n"), "{response}");
+}
+
+#[test]
+fn literal_plus_is_advertised_and_non_sync_append_needs_no_continuation() {
+    let mut session = session();
+    let response = reply(&mut session, "l1 LOGIN {5+}\r\nalice {6+}\r\nsecret\r\n");
+    assert!(!response.contains("+ Ready"), "{response}");
+    assert!(response.contains("l1 OK LOGIN completed"), "{response}");
+    let caps = reply(&mut session, "c1 CAPABILITY\r\n");
+    assert!(caps.contains(" LITERAL+"), "{caps}");
+    assert!(!caps.contains("LITERAL-"), "{caps}");
+}
+
+#[test]
+fn condstore_on_the_in_memory_backend() {
+    let mut session = session();
+    login(&mut session);
+    // INBOX messages 1-4 carry mod-sequences 2-5.
+    let enabled = reply(&mut session, "e1 ENABLE CONDSTORE X-UNKNOWN\r\n");
+    assert!(enabled.contains("* ENABLED CONDSTORE\r\n"), "{enabled}");
+    let selected = reply(&mut session, "s1 SELECT INBOX\r\n");
+    assert!(selected.contains("* OK [HIGHESTMODSEQ 5]"), "{selected}");
+    let fetched = reply(&mut session, "f1 FETCH 1 (MODSEQ)\r\n");
+    assert!(fetched.contains("* 1 FETCH (MODSEQ (2))"), "{fetched}");
+    let stored = reply(
+        &mut session,
+        "t1 STORE 2 (UNCHANGEDSINCE 3) +FLAGS (\\Flagged)\r\n",
+    );
+    assert!(
+        stored.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged) MODSEQ (6))"),
+        "{stored}"
+    );
+    let refused = reply(
+        &mut session,
+        "t2 STORE 2 (UNCHANGEDSINCE 3) -FLAGS (\\Flagged)\r\n",
+    );
+    assert!(refused.contains("t2 OK [MODIFIED 2]"), "{refused}");
+    let search = reply(&mut session, "q1 SEARCH MODSEQ 6\r\n");
+    assert!(search.contains("* SEARCH 2 (MODSEQ 6)\r\n"), "{search}");
+    let status = reply(&mut session, "q2 STATUS INBOX (HIGHESTMODSEQ)\r\n");
+    assert!(status.contains("HIGHESTMODSEQ 6"), "{status}");
+    let changed = reply(&mut session, "f2 FETCH 1:* (FLAGS) (CHANGEDSINCE 5)\r\n");
+    assert_eq!(changed.matches(" FETCH (").count(), 1, "{changed}");
 }

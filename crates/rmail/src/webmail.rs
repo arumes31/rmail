@@ -382,7 +382,10 @@ async fn delegation(
 }
 
 /// Enabled mailboxes (with storage) shared with `member`.
-async fn shared_with(pool: &sqlx::PgPool, member: &str) -> Result<Vec<String>, sqlx::Error> {
+pub(crate) async fn shared_with(
+    pool: &sqlx::PgPool,
+    member: &str,
+) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT s.mailbox FROM rmail.mailbox_shares s \
          JOIN rmail.identity_recipient_users u ON lower(u.address) = s.mailbox \
