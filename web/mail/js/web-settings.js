@@ -295,6 +295,16 @@ export async function openSettings(startRule) {
   daysRow.append(node("span", "web-setting__label", t("Reply to the same sender at most every (days)") + " "), days);
   away.appendChild(daysRow);
   away.appendChild(node("p", "web-setting__hint", t("No reply goes to mailing lists, automatic mail or spam.")));
+  // Set on a phone (ActiveSync): shown so nothing applies unseen.
+  const when = (secs) => new Date(secs * 1000).toLocaleString();
+  if (data.vacation.start && data.vacation.end) {
+    away.appendChild(node("p", "web-setting__hint", t("Set on a phone: replies only from {start} to {end}.", { start: when(data.vacation.start), end: when(data.vacation.end) })));
+  }
+  if (data.vacation.external) {
+    away.appendChild(node("p", "web-setting__hint", data.vacation.external.message
+      ? t("Set on a phone: senders outside your domain get: {text} (changing the message here sends it to everyone).", { text: data.vacation.external.message })
+      : t("Set on a phone: senders outside your domain get no reply (changing the message here replies to everyone).")));
+  }
   body.appendChild(away);
 
   // Inbox rules
@@ -563,6 +573,8 @@ export async function openSettings(startRule) {
       vacation: {
         ...data.vacation,
         ...(data.vacation.end && data.vacation.end * 1000 < Date.now() ? { start: null, end: null } : {}),
+        // A new message here is for everyone: the phone's outside-sender split ends.
+        ...(message.value.trim() !== (data.vacation.message || "").trim() ? { external: null } : {}),
         enabled: enabled.checked, subject: subject.value, message: message.value, days: Number(days.value) || 7,
       },
       rules: readRules(),

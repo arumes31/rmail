@@ -239,7 +239,12 @@ pub(crate) fn settings_script(settings: &MailSettings) -> Result<String, &'stati
     let vacation = &settings.vacation;
     if vacation.enabled {
         let message = vacation.message.trim();
-        if message.is_empty() || message.len() > 8000 {
+        // Empty is fine when only outside senders get a reply.
+        let outside_only = vacation
+            .external
+            .as_ref()
+            .is_some_and(|e| !e.message.trim().is_empty());
+        if (message.is_empty() && !outside_only) || message.len() > 8000 {
             return Err("write an out-of-office message");
         }
         let subject = vacation.subject.trim();
@@ -262,15 +267,16 @@ pub(crate) fn settings_script(settings: &MailSettings) -> Result<String, &'stati
             if domain.is_empty() || domain.len() > 253 || outside.len() > 8000 {
                 return Err("check the out-of-office message for outside senders");
             }
-            let other = if outside.is_empty() {
-                String::new()
-            } else {
-                format!(" else {{ {} }}", reply(outside))
+            // shortcut: "inside" is the From domain, which a sender can
+            // forge; upgrade to envelope or DKIM-aligned checks if it matters.
+            let inside = format!("address :domain :is \"from\" {}", sieve_string(domain));
+            action = match (message.is_empty(), outside.is_empty()) {
+                (false, true) => format!("if {inside} {{ {action} }}"),
+                (false, false) => {
+                    format!("if {inside} {{ {action} }} else {{ {} }}", reply(outside))
+                }
+                (true, _) => format!("if not {inside} {{ {} }}", reply(outside)),
             };
-            action = format!(
-                "if address :domain :is \"from\" {} {{ {action} }}{other}",
-                sieve_string(domain)
-            );
         }
         match (vacation.start, vacation.end) {
             (None, None) => {}

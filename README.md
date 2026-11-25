@@ -712,14 +712,19 @@ dependency/            Dependency inventory and CVE audit
   out-of-office reply from the phone: the same vacation setting as webmail
   (refused while a hand-written Sieve script is active), optionally for a
   time window (OofState 2, run by Sieve `currentdate`) and with a separate
-  reply for senders outside the user's domain (both external audiences
-  share it; webmail keeps both when it saves). Search covers the address
+  reply for senders outside the user's domain. "Outside" is decided by the
+  From header's domain, which a sender can forge. Known and unknown
+  external senders cannot be told apart, so outside senders get a reply
+  only when every external audience the phone sent is on. Webmail shows
+  both settings, keeps them when it saves, drops a window that is over, and
+  ends the outside split when the message is changed there. Search covers the address
   book of the user's own domain (up to 100 results). Drafts written on the
   phone (Sync Add/Change in Drafts, with attachments added or deleted from
   16.0) are filed like webmail drafts; an edit gets a new ServerId. 16.x
   clients send mail from Drafts (Email2:Send): it goes through the same
   submission as SendMail (sender, limits, outbound spam scan, queue), always
-  with a Sent copy, and the draft is then removed from Drafts (the phone is
+  with a Sent copy (which keeps Bcc) and a fresh Date and Message-ID, and
+  the draft is then removed from Drafts (the phone is
   told with the next Sync); when sending fails the draft stays. These
   draft-handling choices are rmail's, the specification leaves them open.
   For 16.x calendars, single occurrences are changed or deleted by

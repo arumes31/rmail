@@ -695,7 +695,8 @@ pub(crate) struct PhoneDraft {
 }
 
 /// A draft written on a phone (ActiveSync), built and checked like webmail's.
-/// Bcc is kept as a header: drafts are never submitted as stored.
+/// Bcc is kept as a header: ActiveSync takes it out (into the envelope)
+/// before a draft is submitted.
 pub(crate) fn compose_draft(from: &str, draft: PhoneDraft) -> Result<Vec<u8>, &'static str> {
     use base64::Engine as _;
     let bcc_header = (!draft.bcc.is_empty())

@@ -353,9 +353,25 @@ fn check_date_options(options: &MatchOptions) -> Result<(), EvalError> {
     Ok(())
 }
 
-/// The RFC 5260 date part of `now` (Unix seconds) in `zone`.
-/// shortcut: the server's local zone is taken as UTC; scripts written by
-/// rmail always name `:zone "+0000"`.
+/// The server's UTC offset at `now` in minutes: the IANA zone in `TZ`
+/// (`Europe/Vienna` or `:Europe/Vienna`), else UTC (containers usually run
+/// in UTC and /etc/localtime is not read).
+fn local_offset_minutes(now: u64) -> i64 {
+    zone_offset_minutes(std::env::var("TZ").ok().as_deref(), now)
+}
+
+fn zone_offset_minutes(name: Option<&str>, now: u64) -> i64 {
+    name.and_then(|name| crate::ical_tz::zone(name.trim().trim_start_matches(':')))
+        .and_then(|tz| {
+            let at = jiff::Timestamp::from_second(i64::try_from(now).ok()?).ok()?;
+            Some(i64::from(tz.to_offset(at).seconds()) / 60)
+        })
+        .unwrap_or(0)
+}
+
+/// The RFC 5260 date part of `now` (Unix seconds) in `zone`; without
+/// `:zone`, in the server's zone ([`local_offset_minutes`]). Scripts written
+/// by rmail always name `:zone "+0000"`.
 fn current_part(
     part: crate::sieve::DatePart,
     zone: crate::sieve::ZoneSpec,
@@ -364,7 +380,7 @@ fn current_part(
     use crate::sieve::{DatePart, ZoneSpec};
     let offset = match zone {
         ZoneSpec::Fixed { offset_minutes } => i64::from(offset_minutes),
-        ZoneSpec::Local | ZoneSpec::Original => 0,
+        ZoneSpec::Local | ZoneSpec::Original => local_offset_minutes(now),
     };
     let secs = now as i64 + offset * 60;
     let days = secs.div_euclid(86_400);
@@ -1107,6 +1123,14 @@ mod tests {
             "2024-03-01"
         );
         assert_eq!(current_part(DatePart::Zone, ahead, now).unwrap(), "+0130");
+        // Without :zone: the zone in TZ, else UTC.
+        assert_eq!(zone_offset_minutes(Some(":Europe/Vienna"), now), 60);
+        assert_eq!(
+            zone_offset_minutes(Some("Europe/Vienna"), 1_720_000_000),
+            120
+        );
+        assert_eq!(zone_offset_minutes(Some("Nowhere/Else"), now), 0);
+        assert_eq!(zone_offset_minutes(None, now), 0);
         let window = |start: &str, end: &str| {
             format!(
                 "require [\"date\", \"relational\"];\n\
