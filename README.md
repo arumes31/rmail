@@ -701,7 +701,7 @@ dependency/            Dependency inventory and CVE audit
   autodiscover and autoconfig for mail clients. ActiveSync (protocol 14.1)
   sets the out-of-office reply from the phone (the same vacation setting as
   webmail; refused while a hand-written Sieve script is active, no scheduled
-  replies) and searches the address book of the user's own domain (up to 100
+  replies, one reply for internal and external senders) and searches the address book of the user's own domain (up to 100
   results). Drafts written on the phone (Sync Add/Change in Drafts, without
   attachments) are filed like webmail drafts, but clients only send these
   with protocol 16, which is not advertised yet.

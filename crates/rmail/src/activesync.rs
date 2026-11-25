@@ -1054,8 +1054,9 @@ impl Session {
 
     /// A draft written on the phone (EAS 16 Sync Add/Change in Drafts), filed
     /// like webmail drafts; `Err` is the item status.
-    /// shortcut: no attachments or Email2:Send (phones send with SendMail), and an
-    /// edit gets a new UID (Delete + Add on the phone); keep the UID if clients mind.
+    /// shortcut: no attachments or Email2:Send (phones send with SendMail); an
+    /// edit gets a new UID (Delete + Add on the phone) and loses In-Reply-To/
+    /// References; a retried Sync files an Add twice. Fix all before advertising 16.x.
     fn save_draft(
         &self,
         mailbox: &mut UserMailbox,
@@ -1071,6 +1072,14 @@ impl Session {
             Some(uid) => Some(load_message(mailbox, folder, uid).ok_or("8")?),
             None => None,
         };
+        // Rebuilding would drop attachments and inline images: refuse the edit.
+        if old.as_ref().is_some_and(|m| {
+            crate::mime::parts(&m.raw)
+                .iter()
+                .any(|p| p.attachment || p.content_id.is_some())
+        }) {
+            return Err("6");
+        }
         // Fields the phone left out keep their stored value.
         let raw = old.as_ref().map_or(&[][..], |m| &m.raw[..]);
         let fields = crate::mime::header_fields(crate::mime::split(raw).0);
@@ -2017,7 +2026,9 @@ impl Session {
         let rows: Result<Vec<(String, Option<String>)>, _> = sqlx::query_as(
             "SELECT m.address, m.name FROM rmail.admin_mailbox_list($1) m \
              WHERE NOT m.disabled \
-             AND (strpos(lower(m.address), $2) > 0 OR strpos(lower(coalesce(m.name, '')), $2) > 0) \
+             AND (strpos(CASE WHEN strpos($2, '@') > 0 THEN lower(m.address) \
+             ELSE split_part(lower(m.address), '@', 1) END, $2) > 0 \
+             OR strpos(lower(coalesce(m.name, '')), $2) > 0) \
              AND NOT EXISTS (SELECT 1 FROM rmail.alias_expiry e \
              WHERE e.address = m.address AND e.expires_at <= now()) \
              ORDER BY m.address LIMIT $3",
@@ -4194,8 +4205,9 @@ mod tests {
         );
         let id = added[0].child_text("AirSync:ServerId").unwrap().to_owned();
         let files = || -> Vec<String> {
-            std::fs::read_dir(maildir.join(".Drafts/cur"))
-                .unwrap()
+            ["cur", "new"]
+                .iter()
+                .flat_map(|d| std::fs::read_dir(maildir.join(".Drafts").join(d)).unwrap())
                 .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
                 .collect()
         };
@@ -4233,6 +4245,50 @@ mod tests {
         assert_eq!(saved.len(), 1, "the old copy is gone");
         assert!(saved[0].contains("Subject: Plan B\r\n"), "{}", saved[0]);
         assert!(saved[0].contains("To: bob@example.org\r\n"), "{}", saved[0]);
+
+        // A draft with an attachment is not rebuilt (it would lose the file).
+        crate::maildir::Maildir::open(maildir.join(".Drafts"))
+            .unwrap()
+            .deliver(
+                b"Subject: att\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let doc =
+            decoded(session.sync(Some(&drafts(&key, Element::new("AirSync:Commands"))))).await;
+        let id = collection(&doc)
+            .child("AirSync:Commands")
+            .unwrap()
+            .children_named("AirSync:Add")
+            .filter_map(|a| a.child_text("AirSync:ServerId"))
+            .max_by_key(|id| split_id(id).map(|(_, uid)| uid))
+            .unwrap()
+            .to_owned();
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:Subject", "x")),
+                ),
+        );
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let doc = decoded(session.sync(Some(&drafts(&key, change)))).await;
+        let refused = collection(&doc)
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Change"))
+            .unwrap();
+        assert_eq!(refused.child_text("AirSync:Status"), Some("6"));
+        assert_eq!(files().len(), 2, "both drafts kept");
     }
 
     #[test]
