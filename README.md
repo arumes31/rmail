@@ -580,6 +580,17 @@ dependency/            Dependency inventory and CVE audit
   `SIEVE_STORE_DIR/managesieve/`); only the active one runs at delivery. A
   stored script that no longer validates is skipped with a log line (that
   mailbox gets plain delivery) instead of stopping the server.
+  IMAP extensions: CONDSTORE/QRESYNC (mod-sequences in `rmail-modseq` per
+  folder, assigned when a listing sees a flag change or expunge by any
+  writer: IMAP, webmail, ActiveSync, POP3, delivery, Sieve, admin tools),
+  SORT, THREAD=ORDEREDSUBJECT/REFERENCES, QUOTA (the operator's user and
+  domain quotas, read-only), METADATA (mailbox and server annotations,
+  stored in the folder), ACL read side (MYRIGHTS/GETACL/LISTRIGHTS),
+  LIST-EXTENDED, LIST-STATUS, STATUS=SIZE, LITERAL+, plus MOVE, IDLE,
+  UIDPLUS, NAMESPACE, ID, ENABLE, SPECIAL-USE and CHILDREN. Mailboxes an
+  admin shared with a user appear read-only under `Shared.<address>` (dots
+  in the address shown as `_`). Not offered: IMAP4rev2, COMPRESS=DEFLATE,
+  UTF8=ACCEPT, NOTIFY.
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
   attachments, all attachments as one ZIP, folder subscriptions shared with
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
