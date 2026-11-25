@@ -11,6 +11,7 @@
 //! POST /api/v1/user/mail/folders/empty  {"name"}             Trash and Junk only
 //! POST /api/v1/user/mail/folders/policy {"name","archive","archive_days","retention","retention_days"}
 //!                                 see crate::folder_policy
+//! POST /api/v1/user/mail/folders/read   {"name"}             marks every message read
 //! GET  /api/v1/user/mail/messages?folder=INBOX&offset=0&limit=50   newest first, with "thread"
 //! GET  /api/v1/user/mail/message?folder=INBOX&uid=7                marks it read;
 //!                                 "auth" (own Authentication-Results), "unsubscribe"
@@ -203,6 +204,7 @@ impl WebmailState {
             )
             .route("/api/v1/user/mail/folders/empty", post(empty_folder))
             .route("/api/v1/user/mail/folders/policy", post(set_folder_policy))
+            .route("/api/v1/user/mail/folders/read", post(read_folder))
             .route("/api/v1/user/mail/messages", get(messages))
             .route("/api/v1/user/mail/message", get(message))
             .route("/api/v1/user/mail/search", get(search))
@@ -870,6 +872,30 @@ async fn empty_folder(
             )?;
         }
         m.expunge(&request.name, &uids).map(|_| ())
+    })
+    .await
+}
+
+async fn read_folder(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<FolderRequest>,
+) -> Response {
+    folder_change(state, headers, move |m| {
+        let snapshot = m.snapshot(&request.name)?.ok_or(MailboxError::NotFound)?;
+        let seen = FlagUpdate {
+            mode: StoreMode::Add,
+            flags: vec!["\\Seen".into()],
+        };
+        // By the snapshot path: no folder listing per message.
+        for message in snapshot
+            .messages
+            .iter()
+            .filter(|message| !has(&message.flags, "\\Seen"))
+        {
+            m.store_flags_at(&request.name, message, &seen)?;
+        }
+        Ok(())
     })
     .await
 }
@@ -6053,6 +6079,36 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(count("Junk").await, 0);
+
+        // Mark a whole folder read.
+        let inbox_unread = || {
+            let router = router.clone();
+            async move {
+                let folders = json_of(
+                    &call(&router, "GET", "/api/v1/user/mail/folders", token, None)
+                        .await
+                        .1,
+                );
+                folders["folders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["name"] == "INBOX")
+                    .unwrap()["unread"]
+                    .clone()
+            }
+        };
+        assert_ne!(inbox_unread().await, 0);
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/folders/read",
+            token,
+            Some(r#"{"name":"INBOX"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(inbox_unread().await, 0);
 
         // Subscriptions land in the IMAP server's file.
         let (status, _, _) = call(

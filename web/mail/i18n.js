@@ -251,6 +251,7 @@
     "Undone.": "Rückgängig gemacht.",
     "Resize folder pane": "Ordnerbereich anpassen",
     "Resize message list": "Nachrichtenliste anpassen",
+    "Resize compose pane": "Verfassen-Bereich anpassen",
     // Shared mailboxes
     Mailbox: "Postfach",
     "My mailbox": "Mein Postfach",
@@ -491,6 +492,8 @@
     "The name does not match.": "Der Name stimmt nicht überein.",
     "Folder deleted.": "Ordner gelöscht.",
     "Empty folder": "Ordner leeren",
+    "Mark all as read": "Alle als gelesen markieren",
+    "All messages marked as read.": "Alle Nachrichten als gelesen markiert.",
     "Empty {folder}": "{folder} leeren",
     "All messages in this folder are deleted for good.": "Alle Nachrichten in diesem Ordner werden endgültig gelöscht.",
     Empty: "Leeren",
