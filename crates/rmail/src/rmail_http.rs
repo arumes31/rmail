@@ -220,6 +220,13 @@ fn security_headers(headers: &mut HeaderMap, tls: bool, sensitive: bool) {
             "permissions-policy",
             "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
         ),
+        // Pages, the message view and the service worker set their own policy;
+        // anything else (API JSON, attachments, DAV) runs nothing if a browser
+        // ever renders it as a document.
+        (
+            "content-security-policy",
+            "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox",
+        ),
     ];
     for (name, value) in defaults {
         headers
@@ -1060,7 +1067,11 @@ mod tests {
         let router = Router::new()
             .route("/", get(|| async { "page" }))
             .route("/api/v1/x", get(|| async { "api" }))
-            .route("/dav/{*path}", get(|| async { "dav" }));
+            .route("/dav/{*path}", get(|| async { "dav" }))
+            .route(
+                "/own",
+                get(|| async { ([("content-security-policy", "default-src 'self'")], "own") }),
+            );
         let response = with_security_headers(router, tls)
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
@@ -1081,9 +1092,14 @@ mod tests {
         );
         assert!(page.get(header::STRICT_TRANSPORT_SECURITY).is_none());
         assert!(page.get(header::CACHE_CONTROL).is_none());
+        let policy = page["content-security-policy"].to_str().unwrap();
+        assert!(policy.starts_with("default-src 'none'") && policy.ends_with("sandbox"));
 
         let page = headers_for(true, "/").await;
         assert_eq!(page[header::STRICT_TRANSPORT_SECURITY], "max-age=31536000");
+        // A handler's own policy wins over the default.
+        let own = headers_for(false, "/own").await;
+        assert_eq!(own["content-security-policy"], "default-src 'self'");
 
         for uri in ["/api/v1/x", "/dav/user/calendar/"] {
             let sensitive = headers_for(true, uri).await;
