@@ -4568,9 +4568,10 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     // From the list's options button: the open folder's list.
     if (anchor && !state.search) entries.unshift([t("Jump to date…"), jumpToDate]);
     if (folder.unread > 0) entries.unshift([t("Mark all as read"), async () => {
-      if (await folderAction("/mail/folders/read", { name: folder.name }, t("All messages marked as read.")) && folder.name === state.folder) {
-        await loadMessages().catch((error) => toast(error.message, "error"));
-      }
+      if (!(await folderAction("/mail/folders/read", { name: folder.name }, t("All messages marked as read.")))) return;
+      // In place: keeps loaded pages and search results on screen.
+      for (const m of state.messages) if ((m.folder || state.folder) === folder.name) m.seen = true;
+      renderList();
     }]);
     if (folder.name.toUpperCase() !== "INBOX") entries.push(
       [folder.subscribed ? t("Unsubscribe") : t("Subscribe"), async () => {

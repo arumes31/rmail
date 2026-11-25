@@ -867,21 +867,17 @@ async fn read_folder(
 ) -> Response {
     folder_change(state, headers, move |m| {
         let snapshot = m.snapshot(&request.name)?.ok_or(MailboxError::NotFound)?;
-        let unread: Vec<u32> = snapshot
+        let seen = FlagUpdate {
+            mode: StoreMode::Add,
+            flags: vec!["\\Seen".into()],
+        };
+        // By the snapshot path: no folder listing per message.
+        for message in snapshot
             .messages
             .iter()
             .filter(|message| !has(&message.flags, "\\Seen"))
-            .map(|message| message.uid)
-            .collect();
-        for uid in unread {
-            m.store_flags(
-                &request.name,
-                uid,
-                &FlagUpdate {
-                    mode: StoreMode::Add,
-                    flags: vec!["\\Seen".into()],
-                },
-            )?;
+        {
+            m.store_flags_at(&request.name, message, &seen)?;
         }
         Ok(())
     })
