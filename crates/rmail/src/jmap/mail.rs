@@ -137,7 +137,11 @@ pub(super) fn build_index(mailbox: &UserMailbox) -> Result<Index, Value> {
         let Some(snapshot) = mailbox.snapshot(&entry.name).map_err(server_fail)? else {
             continue;
         };
-        state.update(format!("{}\0{}\n", entry.name, snapshot.uid_validity));
+        // An empty folder without a uidlist reports a fresh UIDVALIDITY on
+        // every read (nothing is written): it must not move the state.
+        if !snapshot.messages.is_empty() {
+            state.update(format!("{}\0{}\n", entry.name, snapshot.uid_validity));
+        }
         for message in snapshot.messages {
             state.update(format!("{} {}\n", message.uid, message.flags.join(" ")));
             if let Some(hash) = hash_of(&message) {

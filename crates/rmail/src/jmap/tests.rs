@@ -1105,7 +1105,13 @@ async fn event_source_pushes_state_changes() {
         .unwrap()
         .into_body();
     let first = event(&next(&mut body).await.unwrap());
-    assert_eq!(first["changed"][&account]["Email"], states[1][1]["state"]);
+    let before = jmap(
+        &router,
+        &token,
+        json!([["Email/get", {"accountId": account, "ids": []}, "e"]]),
+    )
+    .await;
+    assert_eq!(first["changed"][&account]["Email"], before[0][1]["state"]);
     Maildir::open(&maildir_path)
         .unwrap()
         .deliver(b"Subject: New\r\n\r\nhi\r\n", MaildirLimits::default())
