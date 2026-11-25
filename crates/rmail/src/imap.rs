@@ -274,6 +274,8 @@ pub struct BackendExtensions {
     /// Snapshots carry durable mod-sequences that change with every flag
     /// change and expunge by any writer (RFC 7162 CONDSTORE/QRESYNC).
     pub condstore: bool,
+    /// [`Mailbox::metadata`] stores annotations durably (RFC 5464).
+    pub metadata: bool,
 }
 
 /// One RFC 9208 quota root with its STORAGE usage and limit.
@@ -414,6 +416,20 @@ pub trait Mailbox {
     /// The quota roots governing every mailbox of the signed-in user.
     fn quota_roots(&self) -> Result<Vec<QuotaRoot>, MailboxError> {
         Ok(Vec::new())
+    }
+    /// RFC 5464 annotations of `mailbox` (`None`: server annotations),
+    /// entry names lowercased.
+    fn metadata(&self, _mailbox: Option<&str>) -> Result<BTreeMap<String, Vec<u8>>, MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Set (`Some`) or remove (`None`) annotations; `Limit` when the
+    /// mailbox would hold too many.
+    fn set_metadata(
+        &mut self,
+        _mailbox: Option<&str>,
+        _changes: &[(String, Option<Vec<u8>>)],
+    ) -> Result<(), MailboxError> {
+        Err(MailboxError::Unavailable)
     }
     /// One message of the current snapshot by UID (body not loaded), or
     /// `None`; a backend may skip building the whole snapshot.
@@ -1635,6 +1651,18 @@ enum Command {
         root: String,
     },
     SetQuota,
+    /// GETMETADATA (RFC 5464); `mailbox` "" is the server. `depth` 2 is
+    /// infinity.
+    GetMetadata {
+        mailbox: String,
+        entries: Vec<String>,
+        max_size: Option<u64>,
+        depth: u8,
+    },
+    SetMetadata {
+        mailbox: String,
+        changes: Vec<(String, Option<Vec<u8>>)>,
+    },
     Copy {
         uid: bool,
         set: SequenceSet,
@@ -1931,6 +1959,8 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
             cursor.next();
             Command::SetQuota
         }
+        "GETMETADATA" => cursor.get_metadata()?,
+        "SETMETADATA" => cursor.set_metadata()?,
         "SORT" => cursor.sort(false)?,
         "THREAD" => cursor.thread(false)?,
         _ => return Err(ParseError::invalid("Unknown command")),
@@ -2238,6 +2268,92 @@ impl<'a> Cursor<'a> {
         }
         self.next();
         Ok((condstore, qresync))
+    }
+
+    /// A METADATA entry name (RFC 5464 3.2).
+    fn metadata_entry(&mut self) -> Result<String, ParseError> {
+        let name = String::from_utf8(self.astring()?)
+            .map_err(|_| ParseError::invalid("Invalid entry name"))?;
+        if !crate::imap_metadata::valid_entry(&name) {
+            return Err(ParseError::invalid("Invalid entry name"));
+        }
+        Ok(name.to_ascii_lowercase())
+    }
+
+    /// `GETMETADATA [(MAXSIZE n DEPTH d)] mailbox (entries)`.
+    fn get_metadata(&mut self) -> Result<Command, ParseError> {
+        let (mut max_size, mut depth) = (None, 0u8);
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            while !self.peek_rparen() {
+                match self.atom()?.to_ascii_uppercase().as_str() {
+                    "MAXSIZE" => {
+                        max_size = Some(
+                            self.atom()?
+                                .parse()
+                                .map_err(|_| ParseError::invalid("Invalid MAXSIZE"))?,
+                        );
+                    }
+                    "DEPTH" => {
+                        depth = match self.atom()?.to_ascii_lowercase().as_str() {
+                            "0" => 0,
+                            "1" => 1,
+                            "infinity" => 2,
+                            _ => return Err(ParseError::invalid("Invalid DEPTH")),
+                        };
+                    }
+                    _ => return Err(ParseError::invalid("Invalid GETMETADATA option")),
+                }
+            }
+            self.next();
+        }
+        let mailbox = self.mailbox_name()?;
+        let mut entries = Vec::new();
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            while !self.peek_rparen() {
+                entries.push(self.metadata_entry()?);
+                if entries.len() > crate::imap_metadata::MAX_ENTRIES {
+                    return Err(ParseError::invalid("Too many entries"));
+                }
+            }
+            self.next();
+        } else {
+            entries.push(self.metadata_entry()?);
+        }
+        if entries.is_empty() {
+            return Err(ParseError::invalid("Missing entry"));
+        }
+        Ok(Command::GetMetadata {
+            mailbox,
+            entries,
+            max_size,
+            depth,
+        })
+    }
+
+    /// `SETMETADATA mailbox (entry value|NIL ...)`.
+    fn set_metadata(&mut self) -> Result<Command, ParseError> {
+        let mailbox = self.mailbox_name()?;
+        self.expect_lparen()?;
+        let mut changes = Vec::new();
+        while !self.peek_rparen() {
+            let entry = self.metadata_entry()?;
+            let value = match self.next() {
+                Some(Token::Atom(atom)) if atom.eq_ignore_ascii_case("NIL") => None,
+                Some(Token::String(value)) => Some(value.clone()),
+                _ => return Err(ParseError::invalid("Invalid entry value")),
+            };
+            changes.push((entry, value));
+            if changes.len() > crate::imap_metadata::MAX_ENTRIES {
+                return Err(ParseError::invalid("Too many entries"));
+            }
+        }
+        self.next();
+        if changes.is_empty() {
+            return Err(ParseError::invalid("Missing entry"));
+        }
+        Ok(Command::SetMetadata { mailbox, changes })
     }
 
     /// `SORT (keys) charset criteria` (RFC 5256; the charset is mandatory).
@@ -3192,6 +3308,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if extensions.condstore {
             out.push_str(" CONDSTORE QRESYNC");
         }
+        if extensions.metadata {
+            out.push_str(" METADATA");
+        }
         out
     }
 
@@ -3606,6 +3725,52 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     &tag,
                     "[NOPERM] Quotas are set by the administrator",
                 )]
+            }
+            Command::GetMetadata {
+                mailbox,
+                entries,
+                max_size,
+                depth,
+            } => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_get_metadata(tag, mailbox, entries, max_size, depth)
+            }
+            Command::SetMetadata { mailbox, changes } => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                if !self.mailbox.extensions().metadata {
+                    return vec![tagged_bad(&tag, "Unknown command")];
+                }
+                if changes.iter().any(|(_, value)| {
+                    value
+                        .as_ref()
+                        .is_some_and(|v| v.len() > crate::imap_metadata::MAX_VALUE_BYTES)
+                }) {
+                    return vec![tagged_no(
+                        &tag,
+                        &format!(
+                            "[METADATA MAXSIZE {}] Value too large",
+                            crate::imap_metadata::MAX_VALUE_BYTES
+                        ),
+                    )];
+                }
+                let target = (!mailbox.is_empty()).then_some(mailbox.as_str());
+                match self.mailbox.set_metadata(target, &changes) {
+                    Ok(()) => vec![tagged_ok(&tag, "SETMETADATA completed")],
+                    Err(MailboxError::Limit) => {
+                        vec![tagged_no(&tag, "[METADATA TOOMANY] Too many entries")]
+                    }
+                    Err(error) => vec![tagged_no(&tag, mailbox_error_text(error))],
+                }
             }
             Command::Copy {
                 uid,
@@ -4920,6 +5085,72 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 None => out.push(tagged_no(&tag, "[NONEXISTENT] No such quota root")),
             },
         }
+        out
+    }
+
+    /// GETMETADATA (RFC 5464 4.2): the requested entries that exist, with
+    /// their descendants down to `depth`; values over `max_size` are left
+    /// out and reported with `[METADATA LONGENTRIES n]`.
+    fn handle_get_metadata(
+        &mut self,
+        tag: String,
+        mailbox: String,
+        entries: Vec<String>,
+        max_size: Option<u64>,
+        depth: u8,
+    ) -> Vec<Vec<u8>> {
+        if !self.mailbox.extensions().metadata {
+            return vec![tagged_bad(&tag, "Unknown command")];
+        }
+        let target = (!mailbox.is_empty()).then_some(mailbox.as_str());
+        let stored = match self.mailbox.metadata(target) {
+            Ok(stored) => stored,
+            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+        };
+        let mut longest = 0u64;
+        let mut line = format!("* METADATA {} (", quote_string(&mailbox)).into_bytes();
+        let mut found = 0usize;
+        for (name, value) in &stored {
+            let wanted = entries.iter().any(|entry| {
+                name == entry
+                    || name.strip_prefix(entry.as_str()).is_some_and(|rest| {
+                        rest.starts_with('/')
+                            && (depth == 2 || (depth == 1 && !rest[1..].contains('/')))
+                    })
+            });
+            if !wanted {
+                continue;
+            }
+            let size = value.len() as u64;
+            if max_size.is_some_and(|max| size > max) {
+                longest = longest.max(size);
+                continue;
+            }
+            if found > 0 {
+                line.push(b' ');
+            }
+            found += 1;
+            line.extend_from_slice(
+                format!("{} {{{}}}\r\n", quote_string(name), value.len()).as_bytes(),
+            );
+            line.extend_from_slice(value);
+        }
+        line.extend_from_slice(b")\r\n");
+        if line.len() > self.limits.max_response_bytes {
+            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+        }
+        let mut out = Vec::new();
+        if found > 0 {
+            out.push(line);
+        }
+        out.push(if longest > 0 {
+            tagged_ok(
+                &tag,
+                &format!("[METADATA LONGENTRIES {longest}] GETMETADATA completed"),
+            )
+        } else {
+            tagged_ok(&tag, "GETMETADATA completed")
+        });
         out
     }
 

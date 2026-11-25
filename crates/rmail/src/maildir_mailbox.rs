@@ -398,7 +398,44 @@ impl Mailbox for MaildirMailbox {
     fn extensions(&self) -> crate::imap::BackendExtensions {
         crate::imap::BackendExtensions {
             condstore: true,
+            metadata: true,
             ..Default::default()
+        }
+    }
+
+    fn metadata(
+        &self,
+        mailbox: Option<&str>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, MailboxError> {
+        use crate::imap_metadata::{MAILBOX_FILE, SERVER_FILE, read};
+        match mailbox {
+            None => read(&self.root, SERVER_FILE),
+            Some(name) => {
+                let directory = self
+                    .mailbox_directory(name)?
+                    .ok_or(MailboxError::NotFound)?;
+                read(&directory, MAILBOX_FILE)
+            }
+        }
+    }
+
+    fn set_metadata(
+        &mut self,
+        mailbox: Option<&str>,
+        changes: &[(String, Option<Vec<u8>>)],
+    ) -> Result<(), MailboxError> {
+        use crate::imap_metadata::{MAILBOX_FILE, SERVER_FILE, update};
+        match mailbox {
+            None => update(&self.root, SERVER_FILE, changes),
+            Some(name) => {
+                let directory = self
+                    .mailbox_directory(name)?
+                    .ok_or(MailboxError::NotFound)?;
+                update(&directory, MAILBOX_FILE, changes)?;
+                // RFC 7162 3.2: a mailbox annotation change raises HIGHESTMODSEQ.
+                crate::modseq::bump(&directory).map_err(uidlist_error)?;
+                Ok(())
+            }
         }
     }
 

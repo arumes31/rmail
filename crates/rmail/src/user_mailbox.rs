@@ -177,6 +177,28 @@ impl Mailbox for UserMailbox {
             // The same limits APPEND/COPY and delivery enforce.
             quota: self.mail_root.is_some() && self.owner.is_some(),
             condstore: self.active.is_some(),
+            metadata: self.active.is_some(),
+        }
+    }
+
+    fn metadata(
+        &self,
+        mailbox: Option<&str>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, MailboxError> {
+        match &self.active {
+            Some(maildir) => maildir.metadata(mailbox),
+            None => Err(MailboxError::NotFound),
+        }
+    }
+
+    fn set_metadata(
+        &mut self,
+        mailbox: Option<&str>,
+        changes: &[(String, Option<Vec<u8>>)],
+    ) -> Result<(), MailboxError> {
+        match &mut self.active {
+            Some(maildir) => maildir.set_metadata(mailbox, changes),
+            None => Err(MailboxError::NotFound),
         }
     }
 

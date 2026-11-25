@@ -581,6 +581,93 @@ fn condstore_and_qresync_see_changes_made_by_any_writer() {
     assert!(refused.contains("s4 BAD"), "{refused}");
 }
 
+#[test]
+fn metadata_is_stored_in_the_folder_and_follows_a_rename() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    Maildir::create(&path).unwrap();
+    let mut session = maildir_session(&path);
+    let caps = reply_to(&mut session, "c1 CAPABILITY\r\n");
+    assert!(caps.contains(" METADATA"), "{caps}");
+    assert!(reply_to(&mut session, "c2 CREATE Work\r\n").contains("c2 OK"));
+    let status = reply_to(&mut session, "h1 STATUS Work (HIGHESTMODSEQ)\r\n");
+    let before = number_after(&status, "HIGHESTMODSEQ ");
+    let set = reply_to(
+        &mut session,
+        "m1 SETMETADATA Work (/private/comment {5+}\r\nhello /shared/vendor/x/a \"1\" /shared/vendor/x/a/b \"2\")\r\n",
+    );
+    assert!(set.contains("m1 OK"), "{set}");
+    let after = number_after(
+        &reply_to(&mut session, "h2 STATUS Work (HIGHESTMODSEQ)\r\n"),
+        "HIGHESTMODSEQ ",
+    );
+    assert!(after > before);
+    assert!(
+        reply_to(
+            &mut session,
+            "m2 SETMETADATA \"\" (/private/vendor/s \"srv\")\r\n"
+        )
+        .contains("m2 OK")
+    );
+    assert!(reply_to(&mut session, "r1 RENAME Work Projects\r\n").contains("r1 OK"));
+    // A fresh session (a restart) still finds them under the new name.
+    let mut later = maildir_session(&path);
+    let got = reply_to(&mut later, "g1 GETMETADATA Projects /private/comment\r\n");
+    assert!(
+        got.contains("* METADATA \"Projects\" (\"/private/comment\" {5}\r\nhello)\r\n"),
+        "{got}"
+    );
+    let depth = reply_to(
+        &mut later,
+        "g2 GETMETADATA (DEPTH 1) Projects (/shared/vendor/x)\r\n",
+    );
+    assert!(
+        depth.contains("/shared/vendor/x/a\"") && !depth.contains("x/a/b"),
+        "{depth}"
+    );
+    let all = reply_to(
+        &mut later,
+        "g3 GETMETADATA (DEPTH infinity MAXSIZE 1) Projects (/shared/vendor /private/comment)\r\n",
+    );
+    assert!(all.contains("x/a/b") && !all.contains("hello"), "{all}");
+    assert!(all.contains("g3 OK [METADATA LONGENTRIES 5]"), "{all}");
+    let server = reply_to(&mut later, "g4 GETMETADATA \"\" /private/vendor/s\r\n");
+    assert!(server.contains("srv"), "{server}");
+    // NIL removes; a missing entry is simply not returned.
+    assert!(
+        reply_to(
+            &mut later,
+            "m3 SETMETADATA Projects (/private/comment NIL)\r\n"
+        )
+        .contains("m3 OK")
+    );
+    let gone = reply_to(&mut later, "g5 GETMETADATA Projects /private/comment\r\n");
+    assert!(
+        !gone.contains("* METADATA") && gone.contains("g5 OK"),
+        "{gone}"
+    );
+    let big = "x".repeat(70_000);
+    let refused = reply_to(
+        &mut later,
+        &format!(
+            "m4 SETMETADATA Projects (/private/big {{{}+}}\r\n{big})\r\n",
+            big.len()
+        ),
+    );
+    assert!(
+        refused.contains("m4 NO [METADATA MAXSIZE 65536]"),
+        "{refused}"
+    );
+    for bad in [
+        "b1 SETMETADATA Projects (/other/x \"1\")\r\n",
+        "b2 GETMETADATA Projects (/private/a*)\r\n",
+        "b3 SETMETADATA Projects ()\r\n",
+    ] {
+        assert!(reply_to(&mut later, bad).contains(" BAD "), "{bad}");
+    }
+    assert!(reply_to(&mut later, "b4 GETMETADATA Nope /private/x\r\n").contains("b4 NO"));
+}
+
 /// A signed-in `UserMailbox` session for `ann@example.test` below `root`.
 fn user_session(root: &std::path::Path) -> ImapSession<UserMailbox, InMemoryAuthenticator> {
     let mailbox = UserMailbox::new(root, MaildirMailboxLimits::default()).unwrap();
