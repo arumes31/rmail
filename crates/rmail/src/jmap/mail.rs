@@ -137,11 +137,7 @@ pub(super) fn build_index(mailbox: &UserMailbox) -> Result<Index, Value> {
         let Some(snapshot) = mailbox.snapshot(&entry.name).map_err(server_fail)? else {
             continue;
         };
-        // An empty folder without a uidlist reports a fresh UIDVALIDITY on
-        // every read (nothing is written): it must not move the state.
-        if !snapshot.messages.is_empty() {
-            state.update(format!("{}\0{}\n", entry.name, snapshot.uid_validity));
-        }
+        state.update(format!("{}\0{}\n", entry.name, snapshot.uid_validity));
         for message in snapshot.messages {
             state.update(format!("{} {}\n", message.uid, message.flags.join(" ")));
             if let Some(hash) = hash_of(&message) {
@@ -359,7 +355,7 @@ pub(super) fn mailboxes(
                 "maySetSeen": true,
                 "maySetKeywords": true,
                 "mayCreateChild": true,
-                "mayRename": !entry.name.eq_ignore_ascii_case("INBOX"),
+                "mayRename": false,
                 "mayDelete": !entry.name.eq_ignore_ascii_case("INBOX"),
                 "maySubmit": true,
             },
@@ -481,7 +477,7 @@ struct Candidate<'a> {
 }
 
 /// Take `bytes` from the budget, or mark it spent.
-fn charge(budget: &mut u64, spent: &mut bool, bytes: u64) -> bool {
+pub(super) fn charge(budget: &mut u64, spent: &mut bool, bytes: u64) -> bool {
     match budget.checked_sub(bytes) {
         Some(left) => {
             *budget = left;
@@ -1334,14 +1330,29 @@ pub(super) fn email_set(context: &mut Context, args: &Args) -> MethodResult {
 /// Bytes of a blob: `B<hash>` the raw message, `B<hash>-<n>` its n-th MIME
 /// part (decoded). None when there is no such blob.
 pub(super) fn blob(mailbox: &UserMailbox, blob: &str) -> Option<Vec<u8>> {
+    let index = build_index(mailbox).ok()?;
+    let (folder, message, part) = blob_source(&index, blob)?;
+    read_blob(mailbox, &folder, message, part)
+}
+
+/// The folder, message and part number blob id `blob` names in `index`.
+pub(super) fn blob_source(index: &Index, blob: &str) -> Option<(String, Message, Option<usize>)> {
     let rest = blob.strip_prefix('B')?;
     let (hash, part) = match rest.split_once('-') {
         Some((hash, part)) => (hash, Some(part.parse::<usize>().ok()?)),
         None => (rest, None),
     };
-    let index = build_index(mailbox).ok()?;
     let (folder, message) = index.emails.get(&format!("M{hash}"))?;
-    let mut message = message.clone();
+    Some((folder.clone(), message.clone(), part))
+}
+
+/// The bytes of a [`blob_source`].
+pub(super) fn read_blob(
+    mailbox: &UserMailbox,
+    folder: &str,
+    mut message: Message,
+    part: Option<usize>,
+) -> Option<Vec<u8>> {
     mailbox.load_body(folder, &mut message).ok()?;
     match part {
         None => Some(message.raw),

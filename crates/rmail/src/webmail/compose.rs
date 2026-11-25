@@ -215,7 +215,7 @@ pub(super) const MAX_RECIPIENTS: usize = 100;
 // Base64 grows attachments by ~37 %, so 35 MiB stays inside the 50 MiB message limit.
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = 35 * 1024 * 1024;
 
-pub(super) fn valid_address(address: &str) -> bool {
+pub(crate) fn valid_address(address: &str) -> bool {
     let address = address.trim();
     address.len() <= 320
         && address.split_once('@').is_some_and(|(local, domain)| {

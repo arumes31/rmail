@@ -1,8 +1,9 @@
 //! Push over EventSource (RFC 8620 section 7.3):
 //! `GET /jmap/eventsource/?types=&closeafter=&ping=`. Like the webmail's
-//! `mail/events` stream it polls the folders' change tokens and shares that
-//! stream's per-account limit; when a token moves it computes the Mailbox and
-//! Email states the methods return and sends a StateChange if one differs.
+//! `mail/events` stream it polls the folders' change tokens (with its own
+//! stream slots, so JMAP clients never crowd out the webmail's); when a token
+//! moves it computes the Mailbox and Email states the methods return and
+//! sends a StateChange if one of the requested types differs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -49,7 +50,7 @@ fn states(mailbox: &UserMailbox) -> Option<(String, String)> {
 
 struct Stream {
     state: Arc<JmapState>,
-    _slot: crate::webmail::EventSlot,
+    _slot: crate::webmail::BodySlot<'static>,
     address: String,
     account: String,
     /// Bearer sign-in: re-checked before every event, like the webmail's.
@@ -57,7 +58,8 @@ struct Stream {
     mailbox: Option<UserMailbox>,
     tokens: Option<Tokens>,
     computed: Option<tokio::time::Instant>,
-    sent: Option<(String, String)>,
+    /// The last `changed` map (only the requested types) sent or seeded.
+    sent: Option<Map<String, Value>>,
     /// `None`: every type.
     types: Option<Vec<String>>,
     close_after_state: bool,
@@ -76,20 +78,22 @@ impl Stream {
     }
 
     /// The `changed` map for new states, filtered by `types`.
-    fn state_change(&self, (mailbox, email): &(String, String)) -> Option<String> {
+    fn changed(&self, (mailbox, email): &(String, String)) -> Map<String, Value> {
         let mut changed = Map::new();
         for (kind, value) in [("Mailbox", mailbox), ("Email", email), ("Thread", email)] {
             if self.wants(kind) {
                 changed.insert(kind.to_owned(), Value::from(value.clone()));
             }
         }
-        (!changed.is_empty()).then(|| {
-            let event = json!({
-                "@type": "StateChange",
-                "changed": { self.account.clone(): changed },
-            });
-            format!("event: state\ndata: {event}\n\n")
-        })
+        changed
+    }
+
+    fn state_change(&self, changed: Map<String, Value>) -> String {
+        let event = json!({
+            "@type": "StateChange",
+            "changed": { self.account.clone(): changed },
+        });
+        format!("event: state\ndata: {event}\n\n")
     }
 
     async fn next(&mut self) -> Option<String> {
@@ -130,13 +134,16 @@ impl Stream {
             self.tokens = tokens;
             if let Some(states) = states {
                 self.computed = Some(tokio::time::Instant::now());
-                if self.sent.as_ref() != Some(&states) {
-                    let event = self.state_change(&states);
-                    self.sent = Some(states);
-                    if let Some(event) = event {
+                let changed = self.changed(&states);
+                let first = self.sent.is_none();
+                if self.sent.as_ref() != Some(&changed) {
+                    self.sent = Some(changed.clone());
+                    // closeafter=state waits for a real change: the states
+                    // on connect only seed the comparison.
+                    if !changed.is_empty() && !(first && self.close_after_state) {
                         self.done = self.close_after_state;
                         self.last_sent = tokio::time::Instant::now();
-                        return Some(event);
+                        return Some(self.state_change(changed));
                     }
                 }
             }
@@ -191,7 +198,7 @@ pub(super) async fn event_source(
         Ok(mailbox) => mailbox,
         Err(response) => return response,
     };
-    let Some(slot) = crate::webmail::EventSlot::acquire(&state.webmail, &address) else {
+    let Some(slot) = state.streams.try_acquire(&address) else {
         return (StatusCode::TOO_MANY_REQUESTS, "too many open event streams").into_response();
     };
     let bearer = state.webmail.users.signed_in(&headers).is_some();

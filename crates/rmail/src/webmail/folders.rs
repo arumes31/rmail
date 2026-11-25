@@ -50,13 +50,13 @@ pub(crate) const EVENT_MAX_AGE: std::time::Duration = std::time::Duration::from_
 pub(super) const EVENT_FOLDERS: usize = 100;
 
 /// One open change stream; dropping it frees the account's share.
-pub(crate) struct EventSlot {
+pub(super) struct EventSlot {
     pub(super) state: Arc<WebmailState>,
     pub(super) user: String,
 }
 
 impl EventSlot {
-    pub(crate) fn acquire(state: &Arc<WebmailState>, user: &str) -> Option<Self> {
+    pub(super) fn acquire(state: &Arc<WebmailState>, user: &str) -> Option<Self> {
         let user = user.to_ascii_lowercase();
         let mut open = state
             .event_streams

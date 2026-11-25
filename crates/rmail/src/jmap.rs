@@ -79,6 +79,8 @@ pub struct JmapState {
     requests: &'static crate::webmail::BodySlots,
     /// Upload slots, server-wide and per account (a test seam).
     uploads: &'static crate::webmail::BodySlots,
+    /// EventSource streams, server-wide and per account (a test seam).
+    streams: &'static crate::webmail::BodySlots,
     blobs: upload::Blobs,
     submissions: submission::Submissions,
 }
@@ -86,6 +88,8 @@ pub struct JmapState {
 /// Uploads buffered at once, server-wide and per account.
 static UPLOADS: crate::webmail::BodySlots =
     crate::webmail::BodySlots::new(8, upload::MAX_CONCURRENT_UPLOAD);
+/// EventSource streams open at once, server-wide and per account.
+static STREAMS: crate::webmail::BodySlots = crate::webmail::BodySlots::new(200, 3);
 
 type Grant = Arc<crate::smtp_auth::SmtpAuthGrant>;
 
@@ -96,6 +100,7 @@ impl JmapState {
             origin: origin.trim_end_matches('/').to_owned(),
             requests: &REQUESTS,
             uploads: &UPLOADS,
+            streams: &STREAMS,
             blobs: upload::Blobs::default(),
             submissions: submission::Submissions::default(),
         }
@@ -558,7 +563,9 @@ async fn api(
     // The webmail's identity list, read only for calls that use it.
     let needs_identities = request.calls.iter().any(|(name, args, _)| {
         matches!(name.as_str(), "Identity/get" | "EmailSubmission/set")
-            || (name == "Email/set" && args.get("create").is_some_and(|c| !c.is_null()))
+            || (name == "Email/set"
+                && (args.get("create").is_some_and(|c| !c.is_null())
+                    || args.contains_key("#create")))
     });
     let identities = match &state.webmail.pool {
         Some(pool) if needs_identities => crate::webmail::identity_list(pool, &address).await,
@@ -616,7 +623,10 @@ async fn download(
         Ok(mailbox) => mailbox,
         Err(response) => return response,
     };
-    let uploaded = state.blobs.get(&account, &blob).map(|(_, bytes)| bytes);
+    let uploaded = state
+        .blobs
+        .get(&account, &blob)
+        .map(|(_, bytes)| bytes.to_vec());
     let work = move || {
         let _slot = slot;
         uploaded.or_else(|| mail::blob(&mailbox, &blob))

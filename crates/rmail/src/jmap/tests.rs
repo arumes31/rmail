@@ -228,14 +228,23 @@ fn keywords_dates_and_ids() {
     );
 }
 
-fn setup() -> (
+type Fixture<T> = (
     tempfile::TempDir,
-    Router,
+    T,
     String,
     PathBuf,
     String,
     &'static crate::webmail::BodySlots,
-) {
+);
+
+fn setup() -> Fixture<Router> {
+    let (dir, state, token, maildir_path, other, slots) = setup_state();
+    (dir, state.router(), token, maildir_path, other, slots)
+}
+
+/// Alice's Maildir with two messages, sessions for alice and carol, and the
+/// JMAP state with its own request slots.
+fn setup_state() -> Fixture<Arc<JmapState>> {
     let dir = tempfile::tempdir().unwrap();
     let mail_root = dir.path().join("mail");
     let maildir_path = mail_root.join("example.test").join("alice").join("Maildir");
@@ -286,8 +295,24 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         Box::leak(Box::new(crate::webmail::BodySlots::new(64, MAX_CONCURRENT)));
     let mut state = JmapState::new(webmail, "https://mail.example.test/");
     state.requests = slots;
-    let router = Arc::new(state).router();
-    (dir, router, token, maildir_path, other, slots)
+    (dir, Arc::new(state), token, maildir_path, other, slots)
+}
+
+/// A method context for alice, as `api` builds it.
+fn context_for(state: &Arc<JmapState>) -> Context {
+    Context {
+        state: state.clone(),
+        mailbox: state.webmail.open_address("alice@example.test").unwrap(),
+        learner: None,
+        account: account_id("alice@example.test"),
+        address: "alice@example.test".into(),
+        grant: None,
+        identities: vec!["alice@example.test".into()],
+        index: None,
+        read_budget: crate::webmail::SEARCH_TOTAL_BYTES,
+        created: Map::new(),
+        extra: Vec::new(),
+    }
 }
 
 async fn call(
@@ -725,14 +750,76 @@ async fn uploads_are_private_bounded_and_downloadable() {
 #[test]
 fn blob_store_enforces_account_limits() {
     let blobs = upload::Blobs::default();
-    let big = vec![0u8; upload::MAX_SIZE_UPLOAD];
-    assert!(blobs.put("A1", "text/plain", big.clone()).is_ok());
-    assert!(blobs.put("A1", "text/plain", big.clone()).is_ok());
-    // A third full-size upload is past the account's share.
+    let big = axum::body::Bytes::from(vec![0u8; upload::MAX_SIZE_UPLOAD]);
+    let first = blobs.put("A1", "text/plain", big.clone()).unwrap();
+    // A second full-size upload is past the account's share, also when
+    // only declared.
     assert!(blobs.put("A1", "text/plain", big.clone()).is_err());
-    let other = blobs.put("A2", "text/plain", b"hi".to_vec()).unwrap();
+    assert!(blobs.room("A1", upload::MAX_SIZE_UPLOAD).is_err());
+    assert!(blobs.room("A1", 1024).is_ok());
+    // The server holds a full upload for each of ten accounts.
+    for account in ["A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10"] {
+        assert!(blobs.room(account, upload::MAX_SIZE_UPLOAD).is_ok());
+        blobs.put(account, "text/plain", big.clone()).unwrap();
+    }
+    let other = blobs
+        .put("B1", "text/plain", axum::body::Bytes::from_static(b"hi"))
+        .unwrap();
     assert!(blobs.get("A1", &other).is_none());
-    assert_eq!(blobs.get("A2", &other).unwrap().1, b"hi");
+    assert_eq!(&blobs.get("B1", &other).unwrap().1[..], b"hi");
+    blobs.remove("A1", &first);
+    assert!(blobs.get("A1", &first).is_none());
+    assert!(blobs.room("A1", upload::MAX_SIZE_UPLOAD).is_ok());
+}
+
+#[tokio::test]
+async fn declared_uploads_that_cannot_fit_are_refused_before_reading() {
+    let (_dir, state, token, _, _, _) = setup_state();
+    let router = state.clone().router();
+    let account = account_id("alice@example.test");
+    let big = axum::body::Bytes::from(vec![0u8; upload::MAX_SIZE_UPLOAD]);
+    state.blobs.put(&account, "text/plain", big).unwrap();
+    let declared = (upload::ACCOUNT_BYTES - upload::MAX_SIZE_UPLOAD + 1).to_string();
+    let (status, _) = upload_blob(
+        &router,
+        &token,
+        &account,
+        b"x",
+        &[("content-length", declared.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn blobs_from_mail_use_the_cached_index_and_the_read_budget() {
+    let (_dir, state, _, _, _, _) = setup_state();
+    let mut context = context_for(&state);
+    let index = mail::build_index(&context.mailbox).unwrap();
+    let id = index.emails.keys().next().unwrap().clone();
+    let blob = format!("B{}", &id[1..]);
+    let item = |parts: Vec<Value>| {
+        json!({"mailboxIds": {mail::mailbox_id("Trash"): true}, "attachments": parts})
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    // One part too many is refused before any blob is read.
+    let many: Vec<Value> = (0..=write::MAX_PARTS)
+        .map(|_| json!({"blobId": blob}))
+        .collect();
+    let refused = write::create_email(&mut context, &item(many)).unwrap_err();
+    assert_eq!(refused["type"], "invalidProperties");
+    assert!(context.index.is_none());
+    // Reading mail for attachments is charged like search reads.
+    context.read_budget = 3;
+    let refused =
+        write::create_email(&mut context, &item(vec![json!({"blobId": blob})])).unwrap_err();
+    assert_eq!(refused["type"], "tooLarge");
+    assert!(context.index.is_some(), "the request's index is reused");
+    context.read_budget = 1 << 20;
+    write::create_email(&mut context, &item(vec![json!({"blobId": blob})])).unwrap();
+    assert!(context.read_budget < 1 << 20);
 }
 
 #[tokio::test]
@@ -774,6 +861,8 @@ async fn import_and_create_emails_from_uploads() {
                     "to": [{"name": "Bob", "email": "bob@example.org"}],
                     "bcc": [{"email": "secret@example.org"}],
                     "subject": "Report",
+                    // Accepted and ignored: the composer dates the message.
+                    "sentAt": "2026-01-01T00:00:00Z",
                     "inReplyTo": ["one@example.org"],
                     "htmlBody": [{"partId": "h", "type": "text/html"}],
                     "bodyValues": {"h": {"value": "<p>See <b>this</b></p><script>x()</script>"}},
@@ -803,6 +892,15 @@ async fn import_and_create_emails_from_uploads() {
     assert_eq!(import["notCreated"]["i2"]["type"], "blobNotFound");
     assert_eq!(import["notCreated"]["i3"]["type"], "invalidEmail");
     assert_ne!(import["oldState"], import["newState"]);
+    // The imported upload is dropped; the one that failed to import stays.
+    for (blob, status) in [
+        (&raw["blobId"], StatusCode::NOT_FOUND),
+        (&not_mail["blobId"], StatusCode::OK),
+    ] {
+        let uri = format!("/jmap/download/{account}/{}/x", blob.as_str().unwrap());
+        let (got, _, _) = call(&router, "GET", &uri, Some(&format!("Bearer {token}")), None).await;
+        assert_eq!(got, status);
+    }
     let drafts = responses[1][1]["created"]["d"]["id"].as_str().unwrap();
     assert_eq!(drafts, mail::mailbox_id("Drafts"));
     let set = &responses[2][1];
@@ -878,9 +976,13 @@ async fn created_ids_come_back_with_the_response() {
 }
 
 #[tokio::test]
-async fn mailbox_set_creates_renames_and_destroys_folders() {
+async fn mailbox_set_creates_subscribes_and_destroys_folders() {
     let (_dir, router, token, maildir_path, _, _) = setup();
     let account = account_id("alice@example.test");
+    let (projects, child) = (
+        mail::mailbox_id("Projects"),
+        mail::mailbox_id("Projects.Rmail"),
+    );
     let responses = jmap(
         &router,
         &token,
@@ -892,13 +994,16 @@ async fn mailbox_set_creates_renames_and_destroys_folders() {
                 "role": {"name": "Odd", "role": "inbox"},
                 "dup": {"name": "Junk"},
             }}, "c"],
-            ["Mailbox/get", {"accountId": account, "ids": [mail::mailbox_id("Projects.Rmail"), mail::mailbox_id("Projects")]}, "g"],
-            ["Mailbox/set", {"accountId": account,
-                "update": {mail::mailbox_id("Projects.Rmail"): {"name": "Mail", "parentId": null}},
-                "destroy": [mail::mailbox_id("Projects"), mail::mailbox_id("INBOX")],
-            }, "u"],
-            ["Mailbox/set", {"accountId": account, "update": {mail::mailbox_id("Projects"): {"parentId": mail::mailbox_id("Mail")}}}, "move"],
-            ["Mailbox/set", {"accountId": account, "destroy": [mail::mailbox_id("Mail"), mail::mailbox_id("Projects")]}, "d"],
+            ["Mailbox/get", {"accountId": account, "ids": [child.clone(), projects.clone()]}, "g"],
+            // Ids derive from names: renames and moves are refused, an
+            // unchanged name or parent with a subscription change is not.
+            ["Mailbox/set", {"accountId": account, "update": {
+                child.clone(): {"name": "Mail", "parentId": null},
+                projects.clone(): {"name": "Projects", "parentId": null, "isSubscribed": true},
+            }}, "u"],
+            ["Mailbox/get", {"accountId": account, "ids": [projects.clone()]}, "g2"],
+            ["Mailbox/set", {"accountId": account, "destroy": [projects.clone(), mail::mailbox_id("INBOX")]}, "d0"],
+            ["Mailbox/set", {"accountId": account, "destroy": [child.clone(), projects.clone()]}, "d"],
         ]),
     )
     .await;
@@ -914,32 +1019,22 @@ async fn mailbox_set_creates_renames_and_destroys_folders() {
         );
     }
     let list = responses[1][1]["list"].as_array().unwrap();
-    let child = list.iter().find(|m| m["name"] == "Rmail").unwrap();
-    assert_eq!(child["parentId"], mail::mailbox_id("Projects"));
+    let rmail = list.iter().find(|m| m["name"] == "Rmail").unwrap();
+    assert_eq!(rmail["parentId"], projects);
     let parent = list.iter().find(|m| m["name"] == "Projects").unwrap();
     assert_eq!(parent["isSubscribed"], false);
     assert_eq!(parent["myRights"]["mayDelete"], true);
+    assert_eq!(parent["myRights"]["mayRename"], false);
     let update = &responses[2][1];
-    assert_eq!(
-        update["updated"],
-        json!({ mail::mailbox_id("Projects.Rmail"): null })
-    );
-    assert!(!maildir_path.join(".Projects.Rmail").exists());
-    // Projects had a child when the update ran first; now it can go only
-    // once empty, and the Inbox never.
-    assert_eq!(update["destroyed"], json!([mail::mailbox_id("Projects")]));
-    assert_eq!(
-        update["notDestroyed"][mail::mailbox_id("INBOX")]["type"],
-        "forbidden"
-    );
-    assert_eq!(
-        responses[3][1]["notUpdated"][mail::mailbox_id("Projects")]["type"],
-        "notFound"
-    );
-    assert_eq!(
-        responses[4][1]["destroyed"],
-        json!([mail::mailbox_id("Mail")])
-    );
+    assert_eq!(update["notUpdated"][&child]["type"], "forbidden");
+    assert_eq!(update["updated"], json!({ projects.clone(): null }));
+    assert_eq!(responses[3][1]["list"][0]["isSubscribed"], true);
+    // A parent with a child stays, and the Inbox always does.
+    let refused = &responses[4][1]["notDestroyed"];
+    assert_eq!(refused[&projects]["type"], "mailboxHasChild");
+    assert_eq!(refused[mail::mailbox_id("INBOX")]["type"], "forbidden");
+    // Child first, then its parent, in one call.
+    assert_eq!(responses[5][1]["destroyed"], json!([child, projects]));
 
     // A folder with mail or children is kept unless asked.
     let responses = jmap(
@@ -992,6 +1087,40 @@ async fn mailbox_set_creates_renames_and_destroys_folders() {
         json!([mail::mailbox_id("Trash")])
     );
     assert!(!maildir_path.join(".Trash").exists());
+}
+
+#[tokio::test]
+async fn an_unreadable_mailbox_is_never_destroyed_as_empty() {
+    let (_dir, state, _, maildir_path, _, _) = setup_state();
+    let junk = Maildir::open(maildir_path.join(".Junk")).unwrap();
+    for _ in 0..2 {
+        junk.deliver(b"Subject: keep\r\n\r\nx\r\n", MaildirLimits::default())
+            .unwrap();
+    }
+    // A folder past the message limit cannot be counted (Err, not empty).
+    use crate::imap::Mailbox as _;
+    let mut context = context_for(&state);
+    let limits = crate::maildir_mailbox::MaildirMailboxLimits {
+        max_messages: 1,
+        ..Default::default()
+    };
+    context.mailbox = UserMailbox::new(&state.webmail.mail_root, limits).unwrap();
+    context
+        .mailbox
+        .activate(&crate::imap::AuthenticatedUser {
+            username: "alice".into(),
+            domain: Some("example.test".into()),
+        })
+        .unwrap();
+    let refused =
+        write::destroy_mailbox(&mut context, &mail::mailbox_id("Junk"), true).unwrap_err();
+    assert_eq!(refused["type"], "forbidden");
+    assert_eq!(
+        std::fs::read_dir(maildir_path.join(".Junk/new"))
+            .unwrap()
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -1079,7 +1208,8 @@ async fn event_source_pushes_state_changes() {
     )
     .await;
 
-    // closeafter=state: the current state once, then the stream ends.
+    // closeafter=state: nothing on connect, one event on the first change of
+    // a requested type, then the stream ends.
     let response = open("types=Mailbox&closeafter=state&ping=0", None)
         .await
         .unwrap();
@@ -1089,15 +1219,50 @@ async fn event_source_pushes_state_changes() {
         "text/event-stream"
     );
     let mut body = response.into_body();
-    let first = next(&mut body).await.unwrap();
+    let reader = tokio::spawn(async move {
+        let first = next(&mut body).await;
+        (first, next(&mut body).await)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // An Email-only change (a keyword) is not a Mailbox change.
+    let id = jmap(
+        &router,
+        &token,
+        json!([["Email/query", {"accountId": account}, "q"]]),
+    )
+    .await[0][1]["ids"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    jmap(
+        &router,
+        &token,
+        json!([["Email/set", {"accountId": account, "update": {id: {"keywords/work": true}}}, "s"]]),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(!reader.is_finished(), "no event for an unrequested type");
+    Maildir::open(&maildir_path)
+        .unwrap()
+        .deliver(b"Subject: Two\r\n\r\nhi\r\n", MaildirLimits::default())
+        .unwrap();
+    let (first, end) = reader.await.unwrap();
+    let first = first.unwrap();
     assert!(first.starts_with("event: state\n"), "{first}");
     let change = event(&first);
     assert_eq!(change["@type"], "StateChange");
+    let mailbox_now = jmap(
+        &router,
+        &token,
+        json!([["Mailbox/get", {"accountId": account, "ids": []}, "m"]]),
+    )
+    .await;
+    assert_ne!(mailbox_now[0][1]["state"], states[0][1]["state"]);
     assert_eq!(
         change["changed"][&account],
-        json!({"Mailbox": states[0][1]["state"]})
+        json!({"Mailbox": mailbox_now[0][1]["state"]})
     );
-    assert!(next(&mut body).await.is_none());
+    assert!(end.is_none());
 
     // A new message changes the Email state the methods report.
     let mut body = open("types=*&closeafter=no&ping=0", None)

@@ -333,6 +333,10 @@ async fn jmap_submission_postgres_contract() {
         ["EmailSubmission/set", {"accountId": account, "create": {
             "spoof": {"identityId": identity, "emailId": "#m"},
             "nobody": {"identityId": "Inope", "emailId": "#m"},
+            "badrcpt": {"identityId": identity, "emailId": "#m", "envelope": {
+                "mailFrom": {"email": "alice@example.test"},
+                "rcptTo": [{"email": "bob@remote.example"}, {"email": "not an address"}],
+            }},
             "relay": {"identityId": identity, "emailId": "#m", "envelope": {
                 "mailFrom": {"email": "mallory@example.test"},
                 "rcptTo": [{"email": "bob@remote.example"}],
@@ -347,5 +351,10 @@ async fn jmap_submission_postgres_contract() {
     );
     assert_eq!(not_created["nobody"]["type"], "invalidProperties");
     assert_eq!(not_created["relay"]["type"], "forbiddenMailFrom");
+    assert_eq!(not_created["badrcpt"]["type"], "invalidRecipients");
+    assert_eq!(
+        not_created["badrcpt"]["invalidRecipients"],
+        json!(["not an address"])
+    );
     assert_eq!(queue.0.lock().unwrap().len(), 1);
 }

@@ -744,11 +744,12 @@ dependency/            Dependency inventory and CVE audit
   `POST /jmap/upload/{accountId}/` and `GET /jmap/eventsource/`. Sign-in is
   HTTP Basic with the mailbox address and password or an app password (same
   login throttle as DAV/ActiveSync), or `Bearer` with a webmail session
-  token. Supported: Core/echo, Mailbox/get, Mailbox/set (create, rename or
-  move, (un)subscribe, destroy; `mailboxHasChild`/`mailboxHasEmail` unless
-  `onDestroyRemoveEmails`; the Inbox stays; names cannot contain `.`, the
-  folder delimiter; a rename changes the Mailbox id, which derives from the
-  name), Email/query (filter `inMailbox`, `text`, `from`, `to`, `subject`,
+  token. Supported: Core/echo, Mailbox/get, Mailbox/set (create,
+  (un)subscribe, destroy; `mailboxHasChild`/`mailboxHasEmail` unless
+  `onDestroyRemoveEmails`; a folder that cannot be read is never destroyed;
+  the Inbox stays; names cannot contain `.`, the folder delimiter; no rename
+  or move (`mayRename: false`, `forbidden`): Mailbox ids derive from names
+  and must not change, so rename in the webmail), Email/query (filter `inMailbox`, `text`, `from`, `to`, `subject`,
   combined with AND/OR/NOT; sort by `receivedAt`; `position`, not
   `anchor`), Email/get (header, keyword, mailbox, body part and body value
   properties), Email/set (`create` builds a draft with the webmail's
@@ -757,10 +758,13 @@ dependency/            Dependency inventory and CVE audit
   `inReplyTo`, `references`, one text/plain and one text/html body value,
   and attachments or inline images from uploaded blobs or parts of existing
   mail, given as `textBody`/`htmlBody`/`attachments` or a `bodyStructure`
-  that is flattened to that shape; HTML is sanitised like the webmail's;
+  that is flattened to that shape, at most 100 parts, mail read for them
+  counting against the request's 256 MiB read budget; `sentAt` and
+  `receivedAt` are ignored; HTML is sanitised like the webmail's;
   `keywords` = flags and `mailboxIds` = move, with spam learning into and
   out of Junk like the webmail; `destroy` expunges for good), Email/import
-  (an uploaded message into one mailbox; `receivedAt` is ignored),
+  (an uploaded message into one mailbox; `receivedAt` is ignored; the
+  upload is dropped once imported),
   Thread/get (one email per thread), Identity/get (own address and aliases
   delivering to it), EmailSubmission/set (see below), EmailSubmission/get
   and /query (the last 100 submissions per account, in memory; no filter or
@@ -776,19 +780,24 @@ dependency/            Dependency inventory and CVE audit
   the message's From must be the identity's address, an `envelope` must use
   it as `mailFrom` and carry no SMTP parameters (no delayed send), and
   without an envelope the recipients are To/Cc/Bcc; Bcc is removed from the
-  sent copy. Submissions are final (`cannotUnsend`); no Sent copy is filed,
+  sent copy; recipients must be plain addresses (`invalidRecipients`), and
+  a refusal or outage of submission is `forbiddenToSend` with its reason.
+  Submissions are final (`cannotUnsend`); no Sent copy is filed,
   clients move the draft with `onSuccessUpdateEmail`/`onSuccessDestroyEmail`
   (answered as an extra Email/set response). Sending needs a sign-in with a
   submission grant (Basic, or a webmail password/passkey session).
   **Upload**: up to 35 MiB per blob, 2 concurrent uploads per account,
-  70 MiB or 64 blobs per account and 256 MiB server-wide; blobs are held in
+  40 MiB or 64 blobs per account and 400 MiB server-wide (a declared size
+  that does not fit is refused before the body is read); blobs are held in
   memory for an hour (lost on restart) and can be downloaded, imported or
   attached until then. **Push**: EventSource with `types`, `closeafter`
-  (`state` or `no`) and `ping` (clamped to 30-300 s); it sends the current
-  Mailbox/Email/Thread states, then a `StateChange` when a folder's change
-  token moves and the states the methods report differ (checked every 5 s),
-  shares the webmail's limit of 3 change streams per account, and ends after
-  10 minutes (clients reconnect). Not supported: PushSubscription,
+  (`state` or `no`) and `ping` (clamped to 30-300 s). With `closeafter=no`
+  it sends the current states of the requested types (Mailbox, Email,
+  Thread), then a `StateChange` whenever one of them differs; with
+  `closeafter=state` it sends only the first change and closes. Changes are
+  noticed through the folders' change tokens (checked every 5 s); at most 3
+  streams per account (separate from the webmail's), each ending after 10
+  minutes (clients reconnect). Not supported: PushSubscription,
   Mailbox/query, Email/copy, Email/parse, SearchSnippet, `bodyStructure`
   on get, `headers` and `header:*`, shared mailboxes. Limits: 1 MiB
   requests, 16 calls, 256 objects per get, 128 per set, 256 query results,

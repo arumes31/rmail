@@ -6,7 +6,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use super::mail::{
-    flag_arg, flag_of, index, mailbox_id, mailbox_name, mailboxes, object_arg, set_error,
+    charge, flag_arg, flag_of, index, mailbox_id, mailbox_name, mailboxes, object_arg, set_error,
     string_list,
 };
 use super::{Context, MAX_OBJECTS_IN_SET, error, invalid, resolve_id, short_hash};
@@ -30,9 +30,14 @@ const CREATE_PROPERTIES: &[&str] = &[
     "textBody",
     "htmlBody",
     "attachments",
+    // Accepted and ignored: the composer dates the message itself.
+    "sentAt",
+    "receivedAt",
 ];
 /// Nesting of a created `bodyStructure`.
 const MAX_BODY_DEPTH: usize = 8;
+/// Text parts plus attachments of one created Email.
+pub(super) const MAX_PARTS: usize = 100;
 
 fn or_null(map: Map<String, Value>) -> Value {
     if map.is_empty() {
@@ -42,12 +47,25 @@ fn or_null(map: Map<String, Value>) -> Value {
     }
 }
 
-/// Bytes of an uploaded blob or of a message (part) in the mailbox.
-pub(super) fn blob_bytes(context: &Context, id: &str) -> Option<Vec<u8>> {
-    match context.state.blobs.get(&context.account, id) {
-        Some((_, bytes)) => Some(bytes),
-        None => super::mail::blob(&context.mailbox, id),
+/// Bytes of an uploaded blob or of a message (part) in the mailbox. Mail is
+/// found through the request's cached index and charged to its read budget.
+fn blob_bytes(context: &mut Context, id: &str) -> Result<Vec<u8>, Value> {
+    if let Some((_, bytes)) = context.state.blobs.get(&context.account, id) {
+        return Ok(bytes.to_vec());
     }
+    let index = index(&context.mailbox, &mut context.index)
+        .map_err(|_| set_error("forbidden", "mailbox unavailable", &[]))?;
+    let (folder, message, part) =
+        super::mail::blob_source(index, id).ok_or_else(|| blob_not_found(id))?;
+    if !charge(&mut context.read_budget, &mut false, message.size) {
+        return Err(set_error(
+            "tooLarge",
+            "too much mail to read in one request",
+            &[],
+        ));
+    }
+    super::mail::read_blob(&context.mailbox, &folder, message, part)
+        .ok_or_else(|| blob_not_found(id))
 }
 
 fn blob_not_found(id: &str) -> Value {
@@ -336,6 +354,13 @@ pub(super) fn create_email(context: &mut Context, item: &Args) -> Result<Value, 
             }
         }
     }
+    if body.files.len() + body.parts.len() > MAX_PARTS {
+        return Err(set_error(
+            "invalidProperties",
+            "too many body parts",
+            &["attachments"],
+        ));
+    }
     let mut attachments = Vec::with_capacity(body.files.len());
     let mut total = 0usize;
     for part in &body.files {
@@ -343,7 +368,7 @@ pub(super) fn create_email(context: &mut Context, item: &Args) -> Result<Value, 
             .get("blobId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let bytes = blob_bytes(context, id).ok_or_else(|| blob_not_found(id))?;
+        let bytes = blob_bytes(context, id)?;
         total = total.saturating_add(bytes.len());
         if total > crate::webmail::MAX_ATTACHMENT_BYTES {
             return Err(set_error(
@@ -411,11 +436,14 @@ pub(super) fn email_import(context: &mut Context, args: &Args) -> Result<Value, 
                 let id = item.get("blobId").and_then(Value::as_str).ok_or_else(|| {
                     set_error("invalidProperties", "blobId is required", &["blobId"])
                 })?;
-                let bytes = blob_bytes(context, id).ok_or_else(|| blob_not_found(id))?;
+                let bytes = blob_bytes(context, id)?;
                 if crate::mime::header_fields(crate::mime::split(&bytes).0).is_empty() {
                     return Err(set_error("invalidEmail", "the blob is not an email", &[]));
                 }
-                file_email(context, &bytes, item)
+                let filed = file_email(context, &bytes, item)?;
+                // An imported upload has served its purpose: free its share.
+                context.state.blobs.remove(&context.account, id);
+                Ok(filed)
             });
         match result {
             Ok(object) => {
@@ -549,7 +577,7 @@ fn create_mailbox(context: &mut Context, item: &Args) -> Result<String, Value> {
     Ok(mailbox_id(&name))
 }
 
-/// Rename or move (the id changes with the name) and (un)subscribe.
+/// (Un)subscribe; `name`/`parentId` may only repeat the current values.
 fn update_mailbox(context: &mut Context, id: &str, patch: &Args) -> Result<(), Value> {
     check_mailbox_properties(patch)?;
     let names = folder_names(context)?;
@@ -573,24 +601,23 @@ fn update_mailbox(context: &mut Context, id: &str, patch: &Args) -> Result<(), V
     } else {
         parent
     };
-    let target = full_name(parent, &leaf);
-    if target.starts_with(&format!("{current}.")) {
+    // Ids derive from names and must never change (RFC 8620 1.2): no
+    // rename or move here (`mayRename: false`); the webmail renames.
+    if full_name(parent, &leaf) != current {
         return Err(set_error(
-            "invalidProperties",
-            "a mailbox cannot move into itself",
-            &["parentId"],
+            "forbidden",
+            "mailboxes cannot be renamed or moved over JMAP",
+            &["name", "parentId"],
         ));
     }
-    if target != current {
-        context
-            .mailbox
-            .rename_mailbox(&current, &target)
-            .map_err(folder_error)?;
-    }
-    subscribe(context, &target, patch.get("isSubscribed"))
+    subscribe(context, &current, patch.get("isSubscribed"))
 }
 
-fn destroy_mailbox(context: &mut Context, id: &str, remove_emails: bool) -> Result<(), Value> {
+pub(super) fn destroy_mailbox(
+    context: &mut Context,
+    id: &str,
+    remove_emails: bool,
+) -> Result<(), Value> {
     let names = folder_names(context)?;
     let name = mailbox_name(id)
         .filter(|name| names.contains(name))
@@ -606,20 +633,19 @@ fn destroy_mailbox(context: &mut Context, id: &str, remove_emails: bool) -> Resu
             &[],
         ));
     }
-    let has_mail = context
-        .mailbox
-        .counts(&name)
-        .ok()
-        .flatten()
-        .is_some_and(|(total, _)| total > 0);
+    // An unreadable folder is never taken for an empty one: that would delete mail.
+    let has_mail = match context.mailbox.counts(&name) {
+        Ok(counts) => counts.is_some_and(|(total, _)| total > 0),
+        Err(_) => return Err(set_error("forbidden", "mailbox unavailable", &[])),
+    };
     if has_mail && !remove_emails {
         return Err(set_error("mailboxHasEmail", "the mailbox holds email", &[]));
     }
     context.mailbox.delete_mailbox(&name).map_err(folder_error)
 }
 
-/// Mailbox/set: create, rename/move/(un)subscribe, destroy with the webmail's
-/// folder operations. A rename changes the Mailbox id (ids derive from names).
+/// Mailbox/set: create, (un)subscribe and destroy with the webmail's folder
+/// operations; no rename (ids derive from names).
 pub(super) fn mailbox_set(context: &mut Context, args: &Args) -> Result<Value, Value> {
     let create = object_arg(args, "create")?;
     let update = object_arg(args, "update")?;

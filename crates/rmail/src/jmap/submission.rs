@@ -151,6 +151,16 @@ fn send(context: &mut Context, item: &Args) -> Result<Value, Value> {
             &[],
         ));
     }
+    // The webmail composer's address rule, for envelope and header recipients.
+    let invalid: Vec<&String> = recipients
+        .iter()
+        .filter(|address| !crate::webmail::valid_address(address))
+        .collect();
+    if !invalid.is_empty() {
+        let mut refusal = set_error("invalidRecipients", "invalid recipient addresses", &[]);
+        refusal["invalidRecipients"] = json!(invalid);
+        return Err(refusal);
+    }
     if !crate::dkim::from_address(&raw).is_some_and(|from| from.eq_ignore_ascii_case(&identity)) {
         return Err(set_error(
             "forbiddenFrom",
@@ -160,14 +170,9 @@ fn send(context: &mut Context, item: &Args) -> Result<Value, Value> {
     }
     services
         .submit_scheduled(runtime, grant, &identity, &recipients, &raw, None)
-        .map_err(|failure| {
-            let kind = if failure.code >= 500 {
-                "forbiddenToSend"
-            } else {
-                "rateLimit"
-            };
-            set_error(kind, &failure.text, &[])
-        })?;
+        // Submission's refusals (sending limits are permanent 554s) and its
+        // temporary outages alike: `rateLimit` would invite endless retries.
+        .map_err(|failure| set_error("forbiddenToSend", &failure.text, &[]))?;
     let id = crate::util::random_hex(12)
         .map(|hex| format!("S{hex}"))
         .ok_or_else(|| set_error("forbidden", "random numbers are unavailable", &[]))?;
