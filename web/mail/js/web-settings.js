@@ -1,6 +1,6 @@
 // Rmail web client: settings. An ES module; web.js loads every module, then starts them.
 import { LOCALE, api, el, icon, localSetting, node, state, t, toast } from "/assets/web-core.js";
-import { appPasswordSection, deviceSetupSection, passkeySection } from "/assets/web-signin.js";
+import { appPasswordSection, deviceSetupSection, passkeySection, sessionSection } from "/assets/web-signin.js";
 import { folderLabel, loadFolders } from "/assets/web-folders.js";
 import { loadMessages } from "/assets/web-list.js";
 import { dialog } from "/assets/web-folderadmin.js";
@@ -249,6 +249,7 @@ export async function openSettings(startRule) {
   personal.appendChild(changePassword);
   body.appendChild(personal);
   body.appendChild(await passkeySection());
+  body.appendChild(sessionSection());
   const appPasswords = await appPasswordSection();
   body.appendChild(appPasswords.section);
   body.appendChild(deviceSetupSection(appPasswords.render));

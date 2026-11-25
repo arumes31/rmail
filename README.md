@@ -592,7 +592,7 @@ dependency/            Dependency inventory and CVE audit
   shown above the mail hits),
   filter settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
   off, filtered, created from a message and run on the mail already in the
-  Inbox, or a hand-written Sieve script), passkey sign-in, a sender check
+  Inbox, or a hand-written Sieve script), passkey sign-in, a list of the account's signed-in browser sessions (browser, IP, last use; sign out one or all others), a sender check
   badge from the MX's own Authentication-Results (with lookalike-sender
   warnings), printing, PDF and image previews, message source and `.eml`
   download, one-click List-Unsubscribe (opened by the browser, never fetched by
