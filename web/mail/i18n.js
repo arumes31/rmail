@@ -7,6 +7,10 @@
   const LANG_KEY = "rmail.web.lang";
 
   const DE = {
+    // Out of office set on a phone (settings)
+    "Set on a phone: replies only from {start} to {end}.": "Am Telefon eingestellt: Antworten nur von {start} bis {end}.",
+    "Set on a phone: senders outside your domain get no reply (changing the message here replies to everyone).": "Am Telefon eingestellt: Absender außerhalb Ihrer Domain erhalten keine Antwort (wenn Sie die Nachricht hier ändern, erhalten alle eine Antwort).",
+    "Set on a phone: senders outside your domain get: {text} (changing the message here sends it to everyone).": "Am Telefon eingestellt: Absender außerhalb Ihrer Domain erhalten: {text} (wenn Sie die Nachricht hier ändern, erhalten alle diese Nachricht).",
     // Signed-in sessions (settings)
     "Signed-in sessions": "Angemeldete Sitzungen",
     "Browsers signed in to this webmail. Mail apps with a saved password are not listed.": "Browser, die in diesem Webmail angemeldet sind. Mail-Apps mit gespeichertem Passwort werden nicht aufgeführt.",
