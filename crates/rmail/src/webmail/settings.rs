@@ -5,20 +5,32 @@ use super::*;
 /// Marks a script written from these settings (and carries them back).
 pub(super) const SETTINGS_MARKER: &str = "# rmail-settings: ";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-pub(super) struct Vacation {
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub(crate) struct Vacation {
     #[serde(default)]
-    pub(super) enabled: bool,
+    pub(crate) enabled: bool,
     #[serde(default)]
     pub(super) subject: String,
     #[serde(default)]
-    pub(super) message: String,
+    pub(crate) message: String,
     #[serde(default = "default_days")]
     pub(super) days: u64,
 }
 
 pub(super) fn default_days() -> u64 {
     7
+}
+
+// Not derived: a fresh setting replies every 7 days, as deserialising gives.
+impl Default for Vacation {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            subject: String::new(),
+            message: String::new(),
+            days: default_days(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -74,9 +86,9 @@ impl InboxRule {
 pub(super) const MAX_RULE_CONDITIONS: usize = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-pub(super) struct MailSettings {
+pub(crate) struct MailSettings {
     #[serde(default)]
-    pub(super) vacation: Vacation,
+    pub(crate) vacation: Vacation,
     #[serde(default)]
     pub(super) rules: Vec<InboxRule>,
     /// File mail the spam filter tagged (`X-Spam: Yes`) into Junk (on unless
@@ -100,7 +112,7 @@ pub(super) fn sieve_string(value: &str) -> String {
 }
 
 /// The Sieve script for `settings`, or the reason it cannot be built.
-pub(super) fn settings_script(settings: &MailSettings) -> Result<String, &'static str> {
+pub(crate) fn settings_script(settings: &MailSettings) -> Result<String, &'static str> {
     if settings.rules.len() > 50 {
         return Err("at most 50 rules");
     }
@@ -244,6 +256,18 @@ pub(super) fn settings_of(script: &str) -> Option<MailSettings> {
     serde_json::from_str(json).ok()
 }
 
+/// The settings behind the stored script; `None` for a hand-written one.
+pub(crate) fn stored_settings(script: Option<&str>) -> Option<MailSettings> {
+    match script {
+        // No script yet: spam goes to Junk (delivery applies this default).
+        None => Some(MailSettings {
+            spam_to_junk: true,
+            ..MailSettings::default()
+        }),
+        Some(text) => settings_of(text),
+    }
+}
+
 pub(super) async fn get_settings(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
@@ -261,19 +285,9 @@ pub(super) async fn get_settings(
         let script = sieve
             .read(&address)
             .map_err(|_| reply(StatusCode::SERVICE_UNAVAILABLE, "mail rules unavailable"))?;
-        let (settings, custom) = match script.as_deref() {
-            // No script yet: spam goes to Junk (delivery applies this default).
-            None => (
-                MailSettings {
-                    spam_to_junk: true,
-                    ..MailSettings::default()
-                },
-                false,
-            ),
-            Some(text) => match settings_of(text) {
-                Some(settings) => (settings, false),
-                None => (MailSettings::default(), true),
-            },
+        let (settings, custom) = match stored_settings(script.as_deref()) {
+            Some(settings) => (settings, false),
+            None => (MailSettings::default(), true),
         };
         Ok(Json(json!({
             "vacation": settings.vacation,

@@ -13,7 +13,7 @@ pub(super) struct Upload {
     pub(super) cid: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(super) struct SendRequest {
     #[serde(default)]
     pub(super) to: Vec<String>,
@@ -638,16 +638,60 @@ pub(super) async fn draft(
         Err(response) => return response,
     };
     blocking(move || {
-        let unique = file_copy_named(&mail_root, &address, "Drafts", &message, &['D', 'S'])
+        let uid = file_draft(&mail_root, &address, &mut mailbox, &message, request.draft_uid)
             .map_err(mailbox_error)?;
-        let uid = uid_of(&mailbox, "Drafts", &unique);
-        // Autosave: the new copy is filed first, so a failure never loses the draft.
-        if let Some(previous) = request.draft_uid.filter(|p| Some(*p) != uid) {
-            drop_draft(&mut mailbox, previous);
-        }
         Ok(Json(json!({ "saved": true, "uid": uid })).into_response())
     })
     .await
+}
+
+/// File `message` in Drafts, replacing draft `replace`; returns its UID.
+pub(crate) fn file_draft(
+    mail_root: &std::path::Path,
+    address: &str,
+    mailbox: &mut UserMailbox,
+    message: &[u8],
+    replace: Option<u32>,
+) -> Result<Option<u32>, MailboxError> {
+    let unique = file_copy_named(mail_root, address, "Drafts", message, &['D', 'S'])?;
+    let uid = uid_of(mailbox, "Drafts", &unique);
+    // Autosave: the new copy is filed first, so a failure never loses the
+    // draft; with its UID unknown the previous copy stays too.
+    if let (Some(previous), Some(uid)) = (replace, uid)
+        && previous != uid
+    {
+        drop_draft(mailbox, previous);
+    }
+    Ok(uid)
+}
+
+/// A draft written on a phone (ActiveSync), built and checked like webmail's.
+/// Bcc is kept as a header: drafts are never submitted as stored.
+pub(crate) fn compose_draft(
+    from: &str,
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
+    subject: String,
+    text: String,
+    html: Option<String>,
+) -> Result<Vec<u8>, &'static str> {
+    let bcc_header = (!bcc.is_empty()).then(|| format!("Bcc: {}\r\n", clean_header(&bcc.join(", "))));
+    let request = SendRequest {
+        to,
+        cc,
+        bcc,
+        subject,
+        text,
+        html,
+        ..SendRequest::default()
+    };
+    let (message, _) = compose(from, &request, crate::util::unix_now())?;
+    // Checked by compose like every recipient, so the header is safe.
+    Ok(match bcc_header {
+        Some(header) => [header.as_bytes(), &message].concat(),
+        None => message,
+    })
 }
 
 /// A scheduled send of the signed-in user still waiting in the queue.
