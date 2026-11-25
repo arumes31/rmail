@@ -53,7 +53,7 @@ services:
     restart: "no"
 
   migrate:
-    image: rmail:device
+    image: "${RMAIL_DEVICE_IMAGE:-rmail:device}"
     pull_policy: build
     build:
       context: .
@@ -71,7 +71,7 @@ services:
     restart: "no"
 
   rmail:
-    image: rmail:device
+    image: "${RMAIL_DEVICE_IMAGE:-rmail:device}"
     pull_policy: never
     command: ["serve"]
     environment:

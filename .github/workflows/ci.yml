@@ -72,8 +72,8 @@ jobs:
 
   coverage:
     name: coverage (x64)
-    # After the contract tests: one heavy job at a time on the shared host.
-    needs: postgres
+    # After the image job: one heavy job at a time on the shared host.
+    needs: image
     runs-on: [self-hosted, docker-x64]
     timeout-minutes: 120
     steps:
@@ -91,11 +91,13 @@ jobs:
 
   image:
     name: image, UI smoke, vulnerability scan
-    needs: check
+    needs: postgres
     runs-on: [self-hosted, docker-x64]
     timeout-minutes: 120
     env:
       COMPOSE_PROJECT_NAME: rmail-ui-${{ github.run_id }}
+      # Run-specific tag: another run cannot replace the image under test.
+      RMAIL_DEVICE_IMAGE: rmail:ci-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
       - name: Playwright smoke tests (device lab, Chromium)
@@ -103,7 +105,10 @@ jobs:
       - name: Trivy (fixable HIGH/CRITICAL fail the build)
         # The image goes in through stdin: no Docker socket inside the scanner.
         run: |
-          docker save rmail:device | docker run --rm -i -v rmail-trivy-cache:/root/.cache \
+          docker save "$RMAIL_DEVICE_IMAGE" | docker run --rm -i -v rmail-trivy-cache:/root/.cache \
             --entrypoint sh aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
             -c 'cat > /tmp/image.tar && trivy image --input /tmp/image.tar --scanners vuln \
               --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress'
+      - name: Remove the run's image
+        if: always()
+        run: docker image rm -f "$RMAIL_DEVICE_IMAGE" || true
