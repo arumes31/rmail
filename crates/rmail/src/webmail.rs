@@ -3970,57 +3970,107 @@ async fn set_folder_policy(
         Err(response) => return response,
     };
     let folder = request.name.clone();
-    let checked = blocking(move || match mailbox.uid_validity(&folder) {
-        Ok(Some(_)) => Ok(StatusCode::NO_CONTENT.into_response()),
-        Ok(None) | Err(MailboxError::NotFound) => {
-            Err(reply(StatusCode::BAD_REQUEST, "check the folder name"))
+    let validity = match tokio::task::spawn_blocking(move || mailbox.uid_validity(&folder)).await {
+        Ok(Ok(Some(validity))) => validity,
+        Ok(Ok(None) | Err(MailboxError::NotFound)) => {
+            return reply(StatusCode::BAD_REQUEST, "check the folder name");
         }
-        Err(error) => Err(mailbox_error(error)),
-    })
-    .await;
-    if checked.status() != StatusCode::NO_CONTENT {
-        return checked;
-    }
+        Ok(Err(error)) => return mailbox_error(error),
+        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"),
+    };
     let Some(pool) = &state.pool else {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
     };
-    let mut policies = load_prefs(pool, &address).await.folder_policies;
-    if request.policy.is_empty() {
-        policies.remove(&request.name);
-    } else {
-        if !policies.contains_key(&request.name)
+    let PolicyRequest { name, mut policy } = request;
+    // Binds the policy to this folder: a later folder of the same name
+    // (recreated, or renamed over IMAP) gets a new UIDVALIDITY and no policy.
+    policy.uid_validity = validity;
+    let result = update_policies(pool, &address, move |policies| {
+        if policy.is_empty() {
+            policies.remove(&name);
+        } else if !policies.contains_key(&name)
             && policies.len() >= crate::folder_policy::MAX_POLICIES
         {
-            return reply(StatusCode::BAD_REQUEST, "at most 200 folders with a policy");
+            return false;
+        } else {
+            policies.insert(name, policy);
         }
-        policies.insert(request.name, request.policy);
+        true
+    })
+    .await;
+    match result {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => reply(StatusCode::BAD_REQUEST, "at most 200 folders with a policy"),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
     }
-    merge_prefs(pool, &address, json!({ "folder_policies": policies })).await
+}
+
+/// Change the stored folder policies in one locked transaction, so concurrent
+/// changes are not lost; a row that cannot be read is never overwritten.
+/// `change` returns false to write nothing.
+async fn update_policies(
+    pool: &sqlx::PgPool,
+    address: &str,
+    change: impl FnOnce(&mut BTreeMap<String, crate::folder_policy::FolderPolicy>) -> bool,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let stored: Option<Value> =
+        sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1 FOR UPDATE")
+            .bind(prefs_key(address))
+            .fetch_optional(&mut *tx)
+            .await?;
+    let mut policies = match stored.and_then(|mut v| v.get_mut("folder_policies").map(Value::take))
+    {
+        Some(value) => {
+            serde_json::from_value(value).map_err(|error| sqlx::Error::Decode(error.into()))?
+        }
+        None => BTreeMap::new(),
+    };
+    if !change(&mut policies) {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = rmail.server_settings.value || EXCLUDED.value,
+            revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(prefs_key(address))
+    .bind(json!({ "folder_policies": policies }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// After a folder rename (`to`) or delete (`None`): move or drop the policies
-/// of the folder and its subfolders, so a new folder of the old name never
-/// inherits a retention policy.
+/// of the folder and its subfolders. (Should this fail, the UIDVALIDITY in each
+/// policy still keeps a new folder of the old name from inheriting it.)
 async fn follow_policies(state: &WebmailState, headers: &HeaderMap, from: &str, to: Option<&str>) {
     let (Some(address), Some(pool)) = (state.users.signed_in(headers), &state.pool) else {
         return;
     };
-    let mut policies = load_prefs(pool, &address).await.folder_policies;
-    let moved: Vec<String> = policies
-        .keys()
-        .filter(|name| crate::folder_policy::within(name, from))
-        .cloned()
-        .collect();
-    if moved.is_empty() {
-        return;
-    }
-    for name in moved {
-        let policy = policies.remove(&name);
-        if let (Some(to), Some(policy)) = (to, policy) {
-            policies.insert(format!("{to}{}", &name[from.len()..]), policy);
+    let (from, to) = (from.to_owned(), to.map(str::to_owned));
+    let result = update_policies(pool, &address, move |policies| {
+        let moved: Vec<String> = policies
+            .keys()
+            .filter(|name| crate::folder_policy::within(name, &from))
+            .cloned()
+            .collect();
+        if moved.is_empty() {
+            return false;
         }
+        for name in moved {
+            let policy = policies.remove(&name);
+            if let (Some(to), Some(policy)) = (&to, policy) {
+                policies.insert(format!("{to}{}", &name[from.len()..]), policy);
+            }
+        }
+        true
+    })
+    .await;
+    if result.is_err() {
+        eprintln!("rmail: folder policies of {address} not updated after a folder change");
     }
-    let _ = merge_prefs(pool, &address, json!({ "folder_policies": policies })).await;
 }
 
 #[derive(Deserialize)]

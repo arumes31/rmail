@@ -37,6 +37,11 @@ pub struct FolderPolicy {
     pub retention: String,
     #[serde(default)]
     pub retention_days: u32,
+    /// The folder's UIDVALIDITY when the policy was set (by the server): a
+    /// later folder of the same name (recreated, or renamed over IMAP) has
+    /// another one, and the policy does not apply to it.
+    #[serde(default)]
+    pub uid_validity: u32,
 }
 
 impl FolderPolicy {
@@ -60,11 +65,19 @@ enum Kind {
     Retention,
 }
 
-/// The days after which `kind` applies to `folder`, or `None`.
-fn effective(policies: &BTreeMap<String, FolderPolicy>, folder: &str, kind: Kind) -> Option<u32> {
+/// The days after which `kind` applies to `folder`, or `None`. A policy
+/// counts only while its folder has the UIDVALIDITY in `validity`.
+fn effective(
+    policies: &BTreeMap<String, FolderPolicy>,
+    validity: &BTreeMap<String, u32>,
+    folder: &str,
+    kind: Kind,
+) -> Option<u32> {
     let mut folder = folder;
     loop {
-        let policy = policies.get(folder)?;
+        let policy = policies
+            .get(folder)
+            .filter(|p| validity.get(folder) == Some(&p.uid_validity))?;
         let (mode, days) = match kind {
             Kind::Archive => (policy.archive.as_str(), policy.archive_days),
             Kind::Retention => (policy.retention.as_str(), policy.retention_days),
@@ -101,12 +114,32 @@ pub struct Summary {
     pub expunged: usize,
 }
 
-/// UIDs in `folder` that arrived more than `days` before `now`, at most `budget`.
-/// A date that does not parse never counts as old.
+/// When the message file last changed place: a Maildir move is a rename,
+/// which sets the ctime on Linux (elsewhere the mtime is the best guess).
+fn entered(message: &crate::imap::Message) -> Option<SystemTime> {
+    let meta = std::fs::metadata(message.source.as_ref()?).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        u64::try_from(meta.ctime())
+            .ok()
+            .map(|secs| std::time::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified().ok()
+    }
+}
+
+/// UIDs in `folder` that arrived more than `days` before `now`, at most
+/// `budget`. With `since_entry` (Trash, Junk) a message counts from when it
+/// entered the folder, if later: deleted old mail keeps its grace period.
+/// A date that cannot be read never counts as old.
 fn older_than(
     mailbox: &UserMailbox,
     folder: &str,
     days: u32,
+    since_entry: bool,
     now: SystemTime,
     budget: usize,
 ) -> Result<Vec<u32>, MailboxError> {
@@ -120,7 +153,13 @@ fn older_than(
         .messages
         .iter()
         .filter(|m| {
-            crate::imap::parse_internal_date(&m.internal_date).is_some_and(|at| at < cutoff)
+            let arrived = crate::imap::parse_internal_date(&m.internal_date);
+            let at = if since_entry {
+                arrived.zip(entered(m)).map(|(a, e)| a.max(e))
+            } else {
+                arrived
+            };
+            at.is_some_and(|at| at < cutoff)
         })
         .map(|m| m.uid)
         .take(budget)
@@ -136,14 +175,22 @@ pub fn apply(
 ) -> Result<Summary, MailboxError> {
     let mut summary = Summary::default();
     let mut budget = MAX_ACTIONS;
-    let trash_exists = mailbox.uid_validity("Trash")?.is_some();
-    for entry in mailbox.entries()? {
-        let folder = entry.name;
-        if let Some(days) = effective(policies, &folder, Kind::Retention) {
-            let uids = older_than(mailbox, &folder, days, now, budget)?;
+    let mut validity = BTreeMap::new();
+    for name in policies.keys() {
+        if let Ok(Some(v)) = mailbox.uid_validity(name) {
+            validity.insert(name.clone(), v);
+        }
+    }
+    let last_stop = |f: &str| top_is(f, "Trash") || top_is(f, "Junk");
+    let mut folders: Vec<String> = mailbox.entries()?.into_iter().map(|e| e.name).collect();
+    // Trash and Junk first: nothing this run moves into Trash is expunged by it.
+    folders.sort_by_key(|f| !last_stop(f));
+    for folder in folders {
+        if let Some(days) = effective(policies, &validity, &folder, Kind::Retention) {
+            let uids = older_than(mailbox, &folder, days, last_stop(&folder), now, budget)?;
             if !uids.is_empty() {
                 budget -= uids.len();
-                if top_is(&folder, "Trash") || top_is(&folder, "Junk") || !trash_exists {
+                if last_stop(&folder) {
                     for uid in &uids {
                         mailbox.store_flags(
                             &folder,
@@ -156,6 +203,10 @@ pub fn apply(
                     }
                     summary.expunged += mailbox.expunge(&folder, &uids)?.len();
                 } else {
+                    // Elsewhere mail only ever moves to Trash, created when missing.
+                    if mailbox.uid_validity("Trash")?.is_none() {
+                        mailbox.create_mailbox("Trash")?;
+                    }
                     summary.trashed += mailbox.copy(&folder, &uids, "Trash", true)?.len();
                 }
             }
@@ -167,8 +218,8 @@ pub fn apply(
         {
             continue;
         }
-        if let Some(days) = effective(policies, &folder, Kind::Archive) {
-            let uids = older_than(mailbox, &folder, days, now, budget)?;
+        if let Some(days) = effective(policies, &validity, &folder, Kind::Archive) {
+            let uids = older_than(mailbox, &folder, days, false, now, budget)?;
             if !uids.is_empty() {
                 budget -= uids.len();
                 if mailbox.uid_validity("Archive")?.is_none() {
@@ -272,6 +323,7 @@ mod tests {
             archive_days,
             retention: retention.into(),
             retention_days,
+            uid_validity: 7,
         }
     }
 
@@ -284,21 +336,28 @@ mod tests {
             ("Work.A.B.C".to_owned(), policy("", 0, "inherit", 0)),
             ("Top".to_owned(), policy("inherit", 0, "inherit", 0)),
         ]);
-        let get = |f: &str| {
+        let mut validity: BTreeMap<String, u32> =
+            policies.keys().map(|name| (name.clone(), 7)).collect();
+        let get = |validity: &BTreeMap<String, u32>, f: &str| {
             (
-                effective(&policies, f, Kind::Archive),
-                effective(&policies, f, Kind::Retention),
+                effective(&policies, validity, f, Kind::Archive),
+                effective(&policies, validity, f, Kind::Retention),
             )
         };
-        assert_eq!(get("Work"), (Some(365), Some(1825)));
-        assert_eq!(get("Work.A"), (Some(365), Some(1825)));
+        assert_eq!(get(&validity, "Work"), (Some(365), Some(1825)));
+        assert_eq!(get(&validity, "Work.A"), (Some(365), Some(1825)));
         // "never" stops the inheritance; archive still inherits.
-        assert_eq!(get("Work.A.B"), (Some(365), None));
-        assert_eq!(get("Work.A.B.C"), (None, None));
+        assert_eq!(get(&validity, "Work.A.B"), (Some(365), None));
+        assert_eq!(get(&validity, "Work.A.B.C"), (None, None));
         // Unset: nothing, whatever the parent has.
-        assert_eq!(get("Work.Other"), (None, None));
+        assert_eq!(get(&validity, "Work.Other"), (None, None));
         // Inherit at the top: there is no parent.
-        assert_eq!(get("Top"), (None, None));
+        assert_eq!(get(&validity, "Top"), (None, None));
+        // Work recreated (or renamed away over IMAP): its policy is gone,
+        // also for the subfolders that inherit it.
+        validity.insert("Work".into(), 8);
+        assert_eq!(get(&validity, "Work"), (None, None));
+        assert_eq!(get(&validity, "Work.A"), (None, None));
     }
 
     #[test]
@@ -328,10 +387,7 @@ mod tests {
         let mail = dir.path().join("mail");
         let root = mail.join("example.test").join("u").join("Maildir");
         let inbox = Maildir::create(&root).unwrap();
-        let message = b"Subject: m
-
-m
-";
+        let message = b"Subject: m\r\n\r\nm\r\n";
         inbox.deliver(message, MaildirLimits::default()).unwrap();
         for (name, count) in [(".Work", 2), (".Old", 1), (".Junk", 1), (".Trash", 1)] {
             let maildir = Maildir::create(root.join(name)).unwrap();
@@ -346,38 +402,56 @@ m
                 domain: Some("example.test".into()),
             })
             .unwrap();
-        let now = SystemTime::now();
-        let two_years = now - Duration::from_secs(2 * 365 * 86_400);
-        let backdate = |mailbox: &mut UserMailbox, folder: &str| {
-            let uid = mailbox.snapshot(folder).unwrap().unwrap().messages[0].uid;
-            mailbox.set_internal_date(folder, uid, two_years).unwrap();
-        };
-        for folder in ["INBOX", "Work", "Old", "Junk", "Trash"] {
-            backdate(&mut mailbox, folder);
-        }
+        // File ctimes cannot be set: run "three years from now", where all
+        // mail is old by arrival and by entry, except what is dated then.
+        let real_now = SystemTime::now();
+        let later = real_now + Duration::from_secs(3 * 365 * 86_400);
+        let work = mailbox.snapshot("Work").unwrap().unwrap().messages[0].uid;
+        mailbox.set_internal_date("Work", work, later).unwrap();
         let policies = BTreeMap::from([
             ("Work".to_owned(), policy("days", 365, "", 0)),
             ("Old".to_owned(), policy("", 0, "days", 30)),
             ("Junk".to_owned(), policy("", 0, "days", 30)),
+            ("Trash".to_owned(), policy("", 0, "days", 30)),
         ]);
-        let summary = apply(&mut mailbox, &policies, now).unwrap();
+        let policies: BTreeMap<String, FolderPolicy> = policies
+            .into_iter()
+            .map(|(name, mut policy)| {
+                policy.uid_validity = mailbox.uid_validity(&name).unwrap().unwrap();
+                (name, policy)
+            })
+            .collect();
+        let summary = apply(&mut mailbox, &policies, later).unwrap();
         assert_eq!(
             summary,
             Summary {
                 archived: 1,
                 trashed: 1,
-                expunged: 1
+                expunged: 2
             }
         );
-        let count = |folder: &str| mailbox.snapshot(folder).unwrap().map(|s| s.messages.len());
+        let count = |mailbox: &UserMailbox, folder: &str| {
+            mailbox.snapshot(folder).unwrap().map(|s| s.messages.len())
+        };
         // The new Work message stays; the old one is in the created Archive.
-        assert_eq!(count("Work"), Some(1));
-        assert_eq!(count("Archive"), Some(1));
-        assert_eq!(count("Old"), Some(0));
-        assert_eq!(count("Junk"), Some(0));
-        // Trash has no policy: its own message plus the one from Old.
-        assert_eq!(count("Trash"), Some(2));
+        assert_eq!(count(&mailbox, "Work"), Some(1));
+        assert_eq!(count(&mailbox, "Archive"), Some(1));
+        assert_eq!(count(&mailbox, "Old"), Some(0));
+        assert_eq!(count(&mailbox, "Junk"), Some(0));
+        // Trash lost its own old message; the one moved in by this run stays.
+        assert_eq!(count(&mailbox, "Trash"), Some(1));
         // No policy: untouched.
-        assert_eq!(count("INBOX"), Some(1));
+        assert_eq!(count(&mailbox, "INBOX"), Some(1));
+
+        // Old by arrival but just moved into Trash: the grace period counts
+        // from the move, so the next run keeps it too.
+        let moved = mailbox.snapshot("Trash").unwrap().unwrap().messages[0].uid;
+        let two_years_ago = real_now - Duration::from_secs(2 * 365 * 86_400);
+        mailbox
+            .set_internal_date("Trash", moved, two_years_ago)
+            .unwrap();
+        let summary = apply(&mut mailbox, &policies, real_now).unwrap();
+        assert_eq!(summary, Summary::default());
+        assert_eq!(count(&mailbox, "Trash"), Some(1));
     }
 }

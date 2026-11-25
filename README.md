@@ -603,7 +603,8 @@ dependency/            Dependency inventory and CVE audit
   it up or down among its siblings, shows the unread or the total count, and
   sets archive and retention policies: move mail to Archive after 1 or 5 years
   (or a custom number of days), delete it after a week to 5 years (to Trash; in
-  Trash and Junk for good), "never delete", or "use the parent folder's
+  Trash and Junk for good, counted from when the mail entered the folder),
+  "never delete", or "use the parent folder's
   policy". The server applies policies hourly by arrival date (at most 10,000
   messages per mailbox and run); they are stored with the webmail preferences
   and follow a folder when it is renamed or deleted. Pins and

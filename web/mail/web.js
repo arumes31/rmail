@@ -4510,7 +4510,15 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
 
   // Merge `patches` (folder -> fields) into the folder styles and save them;
   // empty fields are dropped, and a folder with none left loses its entry.
-  async function setFolderStyles(patches) {
+  // One save at a time: each builds on the one before, so two quick changes both stay.
+  let styleSaves = Promise.resolve();
+  function setFolderStyles(patches) {
+    const run = styleSaves.then(() => saveFolderStyles(patches));
+    styleSaves = run.catch(() => {});
+    return run;
+  }
+
+  async function saveFolderStyles(patches) {
     const styles = { ...state.folderStyles };
     for (const [name, patch] of Object.entries(patches)) {
       const next = { ...styles[name], ...patch };
@@ -4556,8 +4564,11 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   // The folder's archive and retention policy, which the server applies hourly.
   async function folderPolicy(name) {
     // Fresh from the server: a rename or delete moves policies there.
+    const token = state.token;
     try {
-      state.folderPolicies = (await api("/mail/prefs")).folder_policies || {};
+      const policies = (await api("/mail/prefs")).folder_policies || {};
+      if (state.token !== token) return; // signed out (or in as someone else) meanwhile
+      state.folderPolicies = policies;
     } catch (error) {
       toast(error.message, "error");
       return;
@@ -4612,6 +4623,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       const [archiveMode, archiveDays] = split(archive.value, custom);
       const [retentionMode, retentionDays] = split(retention.value, 0);
       const policy = { archive: archiveMode, archive_days: archiveDays, retention: retentionMode, retention_days: retentionDays };
+      if (state.token !== token) return true;
       try {
         await api("/mail/folders/policy", { method: "POST", body: { name, ...policy } });
       } catch (error) {
