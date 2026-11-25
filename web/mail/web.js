@@ -781,10 +781,16 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     });
   }
 
-  // The folders sharing `name`'s parent, in list order.
+  // Standard folders always show; others when subscribed (shared with IMAP apps) or
+  // holding unread mail, so folders that Sieve fileinto created are not missed.
+  function folderShown(folder) {
+    return state.allFolders || folder.subscribed || folder.unread > 0 || folder.name === state.folder || FOLDER_ICONS[folder.name.toLowerCase()];
+  }
+
+  // The listed folders sharing `name`'s parent, in list order.
   function folderSiblings(name) {
     const parent = (n) => n.slice(0, Math.max(0, n.lastIndexOf(".")));
-    return folderTree(state.folders).filter((f) => parent(f.name) === parent(name));
+    return folderTree(state.folders).filter((f) => parent(f.name) === parent(name) && folderShown(f));
   }
 
   // The number on a folder: unread mail, or all mail when the folder's count says "total".
@@ -831,14 +837,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       renderFolders();
       nav.querySelector(`.web-nav__item[data-folder="${CSS.escape(name)}"]:not([data-favorite])`)?.focus();
     };
-    // Standard folders always show; others when subscribed (shared with IMAP apps) or
-    // holding unread mail, so folders that Sieve fileinto created are not missed.
-    const shown = (folder) =>
-      state.allFolders ||
-      folder.subscribed ||
-      folder.unread > 0 ||
-      folder.name === state.folder ||
-      FOLDER_ICONS[folder.name.toLowerCase()];
+    const shown = folderShown;
     const hidden = data.folders.filter((folder) => !shown(folder)).length;
     // Inside a collapsed parent that is itself listed: hidden.
     const folded = (folder) => data.folders.some((p) => collapsed.has(p.name) && shown(p) && under(p.name, folder.name));
@@ -4555,7 +4554,14 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
   ];
 
   // The folder's archive and retention policy, which the server applies hourly.
-  function folderPolicy(name) {
+  async function folderPolicy(name) {
+    // Fresh from the server: a rename or delete moves policies there.
+    try {
+      state.folderPolicies = (await api("/mail/prefs")).folder_policies || {};
+    } catch (error) {
+      toast(error.message, "error");
+      return;
+    }
     const current = state.folderPolicies[name] || {};
     const choose = (choices, mode, days) => {
       const select = node("select", "mt-select");
@@ -4583,7 +4589,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     days.value = current.archive === "days" ? String(current.archive_days) : "";
     const daysRow = labelled(t("Archive after (days)") + " ", days);
     const showDays = () => {
-      daysRow.hidden = archive.value !== "custom";
+      // .web-setting sets display, which would beat the hidden attribute.
+      daysRow.style.display = archive.value === "custom" ? "" : "none";
     };
     archive.addEventListener("change", showDays);
     showDays();
