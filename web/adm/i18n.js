@@ -494,6 +494,33 @@
     blocklists: "Blocklisten",
     Blocklists: "Blocklisten",
     "Blocklist monitoring needs OUTBOUND_DNS_SERVER.": "Die Blocklisten-Überwachung braucht OUTBOUND_DNS_SERVER.",
+    // Test setup (DNS health page)
+    "Test setup": "Einrichtung testen",
+    "Checks {domain} with what this server sees itself; nothing is sent to outside checking services.":
+      "Prüft {domain} mit dem, was dieser Server selbst sieht; nichts wird an externe Prüfdienste gesendet.",
+    "Send a test message to": "Testnachricht senden an",
+    "Optional: an address outside this server. The message is real mail; at most 5 per hour.":
+      "Optional: eine Adresse außerhalb dieses Servers. Die Nachricht ist echte Mail; höchstens 5 pro Stunde.",
+    "Optional: an existing mailbox of the domain. Default: its postmaster address.":
+      "Optional: ein vorhandenes Postfach der Domäne. Standard: ihre Postmaster-Adresse.",
+    "Run test": "Test starten",
+    "The check could not run or decide; read the finding and check again later.":
+      "Die Prüfung konnte nicht laufen oder nicht entscheiden; den Befund lesen und später erneut prüfen.",
+    "Testing...": "Wird getestet...",
+    "setup test": "Einrichtungstest",
+    "DKIM signature": "DKIM-Signatur",
+    "Test message": "Testnachricht",
+    Delivery: "Zustellung",
+    "Waiting for the delivery result...": "Warten auf das Zustellergebnis...",
+    "via {host}": "über {host}",
+    "Automatic updates stopped after 2 minutes; see the message trace.":
+      "Automatische Aktualisierung nach 2 Minuten beendet; siehe Nachrichtenverfolgung.",
+    "Publish the DKIM TXT record exactly as shown on the DKIM page, or activate the key whose record is published.":
+      "Den DKIM-TXT-Eintrag genau wie auf der DKIM-Seite angezeigt veröffentlichen oder den Schlüssel aktivieren, dessen Eintrag veröffentlicht ist.",
+    "Get or renew a certificate that covers the mail hostname (ACME, or upload on the certificates page).":
+      "Ein Zertifikat beschaffen oder erneuern, das den Mail-Hostnamen abdeckt (ACME oder Hochladen auf der Zertifikatsseite).",
+    "Check the sender mailbox, sending limits and outbound rules, then the message trace for the delivery attempt.":
+      "Absenderpostfach, Sendelimits und ausgehende Regeln prüfen, dann die Nachrichtenverfolgung für den Zustellversuch.",
     "The first check is running.": "Die erste Prüfung läuft.",
     "Not checked yet.": "Noch nicht geprüft.",
     "Last check {time}; IPs from {source}.": "Letzte Prüfung {time}; IPs aus {source}.",

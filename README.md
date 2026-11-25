@@ -670,7 +670,14 @@ dependency/            Dependency inventory and CVE audit
   autoconfig/autodiscover, PTR of the server IPs) with one-click copy, the
   live value and whether it matches, plus a 0-100 score with grade (MX, SPF
   including this server, DKIM, DMARC policy, forward-confirmed reverse DNS,
-  blocklists); the grade also shows on the accepted domains list. MTA-STS,
+  blocklists); the grade also shows on the accepted domains list. **Test
+  setup** (full admins) runs these checks plus a DKIM test signature verified
+  against the key in live DNS and the `MAIL_HOSTNAME` certificate (names,
+  expiry within 14 days), and optionally sends a real test message from
+  `postmaster@<domain>` to an outside address through normal submission
+  (five send attempts per hour per admin, failed attempts included; checks
+  without a recipient are unlimited) and follows its delivery in the message trace, all
+  from what rmail itself observes (`POST /api/v1/admin/setup-test`). MTA-STS,
   TLS-RPT and DMARC `rua=` are not suggested because rmail serves none of
   them. **Blocklist monitoring** checks the server's public IPs (entered on
   that page, else the A/AAAA records of `MAIL_HOSTNAME`) every 6 hours and on

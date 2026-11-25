@@ -214,6 +214,8 @@ mod tests {
             (Method::GET, "/api/v1/admin/tokens"),
             (Method::GET, "/api/v1/admin/dkim"),
             (Method::GET, "/api/v1/admin/dns-lookup"),
+            (Method::POST, "/api/v1/admin/setup-test"),
+            (Method::GET, "/api/v1/admin/setup-test/message/0"),
             (Method::GET, "/api/v1/admin/dnsbl"),
             (Method::POST, "/api/v1/admin/dnsbl/check"),
             (Method::GET, "/api/v1/admin/certificate"),

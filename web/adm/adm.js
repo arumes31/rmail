@@ -83,7 +83,7 @@
     }
   }
 
-  async function api(path, method = "GET", body, retried = false) {
+  async function api(path, method = "GET", body, signal, retried = false) {
     const headers = { Accept: "application/json" };
     if (session.token) headers.Authorization = `Bearer ${session.token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -95,6 +95,7 @@
         body: body === undefined ? undefined : JSON.stringify(body),
         credentials: "same-origin",
         cache: "no-store",
+        signal,
       });
     } catch {
       throw new ApiError(0, "The server could not be reached.", false);
@@ -103,7 +104,7 @@
     // Destructive requests need the password proven in the last 5 minutes:
     // ask once, then send the request again.
     if (response.status === 403 && data && data.error === "reauth_required" && !retried) {
-      if (await reauthDialog()) return api(path, method, body, true);
+      if (await reauthDialog()) return api(path, method, body, signal, true);
       throw new ApiError(403, t("Not done: confirming with your password was cancelled."), false);
     }
     if (!response.ok) {
@@ -132,7 +133,7 @@
         confirmLabel: "Continue",
         onConfirm: async () => {
           try {
-            await api("/session/reauth", "POST", { password: password.value, code: code.value.trim() || undefined }, true);
+            await api("/session/reauth", "POST", { password: password.value, code: code.value.trim() || undefined }, undefined, true);
             resolve(true);
             return true;
           } catch (error) {
@@ -3443,6 +3444,107 @@
     return box;
   }
 
+  const SETUP_STATE = { pass: "ok", warn: "warning", fail: "failed" };
+  const MESSAGE_STATE = { pending: "pending", queued: "pending", deferred: "deferred", delivered: "delivered", failed: "failed" };
+
+  // "Test setup": DNS, DKIM signature, certificate and an optional real test
+  // message; the results replace `host`, the message state is polled ~2 minutes.
+  function setupTestDialog(domain, host) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    const sendTo = field(wrapper, "Send a test message to", input("email", ""), "Optional: an address outside this server. The message is real mail; at most 5 per hour.");
+    const from = field(wrapper, "Sender", input("email", ""), "Optional: an existing mailbox of the domain. Default: its postmaster address.");
+    showDialog({
+      title: "Test setup",
+      body: wrapper,
+      confirmLabel: "Run test",
+      onConfirm: async () => {
+        const controller = discardSetupTest();
+        const run = setupRun.generation;
+        const current = () => run === setupRun.generation && host.isConnected;
+        host.replaceChildren(node("div", "adm-listempty", t("Testing...")));
+        let result;
+        try {
+          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined }, controller.signal);
+        } catch (error) {
+          // A discarded run (newer run, other domain) shows nothing.
+          if (!current()) return true;
+          host.replaceChildren();
+          handleError(error);
+          return error.status === 401;
+        }
+        if (!current()) return true;
+        const box = section("setup test");
+        const rows = result.checks.map((check) => ({
+          check: t(check.id),
+          state: SETUP_STATE[check.status] || check.status,
+          detail: check.detail,
+          fix: check.status === "pass" ? "" : t(check.hint || DNS_FIXES[check.id] || ""),
+        }));
+        const columns = [
+          { key: "check", label: "Check", width: "14%" },
+          { key: "state", label: "State", width: "10%", status: true },
+          { key: "detail", label: "Finding" },
+          { key: "fix", label: "How to fix" },
+        ];
+        const tableHost = node("div");
+        tableHost.appendChild(buildTable(columns, rows));
+        box.appendChild(tableHost);
+        host.replaceChildren(box);
+        if (result.message) pollSetupMessage(result.message.id, rows, columns, tableHost, controller, current);
+        return true;
+      },
+    });
+  }
+
+  // The latest setup run; a newer run or another domain discards the old one
+  // and aborts its requests.
+  const setupRun = { generation: 0, controller: null };
+  function discardSetupTest() {
+    setupRun.generation += 1;
+    setupRun.controller?.abort();
+    setupRun.controller = new AbortController();
+    return setupRun.controller;
+  }
+
+  async function pollSetupMessage(id, rows, columns, tableHost, controller, current) {
+    const row = { check: t("Delivery"), state: "pending", detail: t("Waiting for the delivery result..."), fix: "" };
+    rows.push(row);
+    const draw = () => tableHost.replaceChildren(buildTable(columns, rows));
+    draw();
+    let done = false;
+    // At the deadline the in-flight request is aborted too.
+    const deadline = window.setTimeout(() => controller.abort(), 120000);
+    while (current() && !controller.signal.aborted) {
+      try {
+        const status = await api(`/setup-test/message/${encodeURIComponent(id)}`, "GET", undefined, controller.signal);
+        if (!current()) break;
+        row.state = MESSAGE_STATE[status.state] || status.state;
+        const parts = [status.response, status.host ? t("via {host}", { host: status.host }) : ""].filter(Boolean);
+        row.detail = parts.join(" ") || t("Waiting for the delivery result...");
+        row.fix = status.state === "failed" || status.state === "deferred" ? t("Check the sender mailbox, sending limits and outbound rules, then the message trace for the delivery attempt.") : "";
+        draw();
+        if (status.done) {
+          done = true;
+          break;
+        }
+      } catch (error) {
+        if (!current()) break;
+        if (error.status === 401) {
+          window.clearTimeout(deadline);
+          return handleError(error);
+        }
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 5000));
+    }
+    window.clearTimeout(deadline);
+    // Stopped by the deadline (not discarded) before a final state.
+    if (current() && !done) {
+      row.detail = `${row.detail} ${t("Automatic updates stopped after 2 minutes; see the message trace.")}`;
+      draw();
+    }
+  }
+
   async function loadDnsHealth(main) {
     const data = await api("/domains");
     const domains = (data.domains || []).map((d) => d.name);
@@ -3476,8 +3578,17 @@
           results.replaceChildren(node("div", "adm-listempty", error.message));
         }
       };
-      choice.addEventListener("change", show);
-      main.append(toolbar([{ label: "Check again", icon: "Refresh", run: show }]), form, results);
+      // Full admins only: the route is closed to domain admins and a viewer's POST ends its session view.
+      const setupBox = node("div");
+      // Another domain drops the old test results (and stops their polling).
+      choice.addEventListener("change", () => {
+        discardSetupTest();
+        setupBox.replaceChildren();
+        show();
+      });
+      const actions = [{ label: "Check again", icon: "Refresh", run: show }];
+      if (session.role !== "viewer" && !domainSession()) actions.push({ label: "Test setup", icon: "CheckMark", run: () => setupTestDialog(choice.value, setupBox) });
+      main.append(toolbar(actions), form, setupBox, results);
       show();
     }
     main.appendChild(await blocklistPanel());
