@@ -3443,6 +3443,78 @@
     return box;
   }
 
+  const SETUP_STATE = { pass: "ok", warn: "warning", fail: "failed" };
+  const MESSAGE_STATE = { pending: "pending", queued: "pending", deferred: "deferred", delivered: "delivered", failed: "failed" };
+
+  // "Test setup": DNS, DKIM signature, certificate and an optional real test
+  // message; the results replace `host`, the message state is polled ~2 minutes.
+  function setupTestDialog(domain, host) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    const sendTo = field(wrapper, "Send a test message to", input("email", ""), "Optional: an address outside this server. The message is real mail; at most 5 per hour.");
+    const from = field(wrapper, "Sender", input("email", ""), "Optional: an existing mailbox of the domain. Default: its postmaster address.");
+    showDialog({
+      title: "Test setup",
+      body: wrapper,
+      confirmLabel: "Run test",
+      onConfirm: async () => {
+        host.replaceChildren(node("div", "adm-listempty", t("Testing...")));
+        let result;
+        try {
+          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined });
+        } catch (error) {
+          host.replaceChildren();
+          handleError(error);
+          return error.status === 401;
+        }
+        const box = section("setup test");
+        const rows = result.checks.map((check) => ({
+          check: t(check.id),
+          state: SETUP_STATE[check.status] || check.status,
+          detail: check.detail,
+          fix: check.status === "pass" ? "" : t(check.hint || DNS_FIXES[check.id] || ""),
+        }));
+        const columns = [
+          { key: "check", label: "Check", width: "14%" },
+          { key: "state", label: "State", width: "10%", status: true },
+          { key: "detail", label: "Finding" },
+          { key: "fix", label: "How to fix" },
+        ];
+        const tableHost = node("div");
+        tableHost.appendChild(buildTable(columns, rows));
+        box.appendChild(tableHost);
+        host.replaceChildren(box);
+        if (result.message) pollSetupMessage(result.message.id, rows, columns, tableHost);
+        return true;
+      },
+    });
+  }
+
+  async function pollSetupMessage(id, rows, columns, tableHost) {
+    const row = { check: t("Delivery"), state: "pending", detail: t("Waiting for the delivery result..."), fix: "" };
+    rows.push(row);
+    const deadline = Date.now() + 120000;
+    while (tableHost.isConnected) {
+      try {
+        const status = await api(`/setup-test/message/${encodeURIComponent(id)}`);
+        row.state = MESSAGE_STATE[status.state] || status.state;
+        const parts = [status.response, status.host ? t("via {host}", { host: status.host }) : ""].filter(Boolean);
+        row.detail = parts.join(" ") || t("Waiting for the delivery result...");
+        row.fix = status.state === "failed" || status.state === "deferred" ? t("Check the sender mailbox, sending limits and outbound rules, then the message trace for the delivery attempt.") : "";
+        tableHost.replaceChildren(buildTable(columns, rows));
+        if (status.done) return;
+      } catch (error) {
+        if (error.status === 401) return handleError(error);
+      }
+      if (Date.now() > deadline) {
+        if (row.state === "pending") row.detail = t("No delivery result after 2 minutes; see the message trace.");
+        tableHost.replaceChildren(buildTable(columns, rows));
+        return;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 5000));
+    }
+  }
+
   async function loadDnsHealth(main) {
     const data = await api("/domains");
     const domains = (data.domains || []).map((d) => d.name);
@@ -3477,7 +3549,11 @@
         }
       };
       choice.addEventListener("change", show);
-      main.append(toolbar([{ label: "Check again", icon: "Refresh", run: show }]), form, results);
+      const actions = [{ label: "Check again", icon: "Refresh", run: show }];
+      // Full admins only: the route is closed to domain admins and a viewer's POST ends its session view.
+      const setupBox = node("div");
+      if (session.role !== "viewer" && !domainSession()) actions.push({ label: "Test setup", icon: "CheckMark", run: () => setupTestDialog(choice.value, setupBox) });
+      main.append(toolbar(actions), form, setupBox, results);
       show();
     }
     main.appendChild(await blocklistPanel());

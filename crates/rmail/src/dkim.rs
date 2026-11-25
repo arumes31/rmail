@@ -337,6 +337,87 @@ pub(crate) fn relaxed_body(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Value of tag `name` in a `tag=value; ...` list, whitespace removed.
+fn tag_value(list: &str, name: &str) -> Option<String> {
+    list.split(';').find_map(|tag| {
+        let (key, value) = tag.split_once('=')?;
+        (key.trim() == name).then(|| value.chars().filter(|c| !c.is_whitespace()).collect())
+    })
+}
+
+/// Tag `name` of the message's first header field when it is a `DKIM-Signature`.
+pub(crate) fn signature_tag(message: &[u8], name: &str) -> Option<String> {
+    let (headers, _) = split_message(message)?;
+    let field = headers.first()?;
+    if !field_name(field).eq_ignore_ascii_case("dkim-signature") {
+        return None;
+    }
+    tag_value(field.split_once(':')?.1, name)
+}
+
+/// Verify the first `DKIM-Signature` of `message` (relaxed/relaxed, as
+/// [`signature_header`] writes it) with the key of one published DKIM TXT
+/// `record` (untrusted input). `Err` says why it does not verify.
+pub(crate) fn verify_with_record(message: &[u8], record: &str) -> Result<(), &'static str> {
+    let (headers, body) = split_message(message).ok_or("the message has no header")?;
+    let tag = |name| signature_tag(message, name);
+    let algorithm = tag("a").ok_or("the message has no DKIM signature")?;
+    if tag("c").as_deref() != Some("relaxed/relaxed") {
+        return Err("unsupported canonicalization");
+    }
+    let body_hash =
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(relaxed_body(body)));
+    if tag("bh").as_deref() != Some(body_hash.as_str()) {
+        return Err("the body hash does not match");
+    }
+    let names = tag("h").ok_or("the signature lists no header fields")?;
+    let names: Vec<&str> = names.split(':').collect();
+    let signature = base64::engine::general_purpose::STANDARD
+        .decode(tag("b").ok_or("the signature has no b= value")?)
+        .map_err(|_| "the signature is not base64")?;
+    // The signature field with its b= value removed (a `b=` that starts a tag).
+    let field = headers[0];
+    let start = field
+        .match_indices("b=")
+        .find(|(i, _)| *i > 0 && matches!(field.as_bytes()[i - 1], b' ' | b'\t' | b'\n' | b';'))
+        .ok_or("the signature has no b= value")?
+        .0
+        + 2;
+    let end = field[start..].find(';').map_or(field.len(), |i| start + i);
+    let unsigned = format!("{}{}", &field[..start], &field[end..]);
+    let data = header_hash_input(&headers[1..], &names, &unsigned);
+
+    let kind = tag_value(record, "k").unwrap_or_else(|| "rsa".to_owned());
+    let key = tag_value(record, "p").ok_or("the record has no p= key")?;
+    if key.is_empty() {
+        return Err("the published key is revoked (empty p=)");
+    }
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(key)
+        .map_err(|_| "the published key is not base64")?;
+    use ring::signature::{ED25519, RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY};
+    let verified = match (algorithm.as_str(), kind.as_str()) {
+        ("rsa-sha256", "rsa") => {
+            use rsa::pkcs1::EncodeRsaPublicKey;
+            use rsa::pkcs8::DecodePublicKey;
+            // p= is a SubjectPublicKeyInfo; ring wants the bare RSAPublicKey.
+            let public = rsa::RsaPublicKey::from_public_key_der(&key)
+                .ok()
+                .and_then(|public| public.to_pkcs1_der().ok())
+                .ok_or("the published RSA key cannot be read")?;
+            ring::signature::UnparsedPublicKey::new(
+                &RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+                public.as_bytes(),
+            )
+            .verify(&data, &signature)
+        }
+        ("ed25519-sha256", "ed25519") => ring::signature::UnparsedPublicKey::new(&ED25519, &key)
+            .verify(&Sha256::digest(&data), &signature),
+        _ => return Err("the published key type does not match the signature algorithm"),
+    };
+    verified.map_err(|_| "the published key does not verify the signature")
+}
+
 /// Lower-case domain of the (first) `From:` header address, only when it is a
 /// valid hostname (it becomes a key directory name).
 pub(crate) fn from_domain(message: &[u8]) -> Option<String> {

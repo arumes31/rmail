@@ -499,7 +499,7 @@ pub struct Publish {
 
 /// Values of one record set: empty when it does not exist, `Err` when the
 /// lookup failed, timed out or there is no resolver.
-type Live = Result<Vec<String>, ()>;
+pub(crate) type Live = Result<Vec<String>, ()>;
 
 fn publish(
     kind: &'static str,
@@ -524,7 +524,11 @@ fn publish(
     }
 }
 
-async fn live(resolver: Option<&dyn DnsResolver>, name: &str, record_type: RecordType) -> Live {
+pub(crate) async fn live(
+    resolver: Option<&dyn DnsResolver>,
+    name: &str,
+    record_type: RecordType,
+) -> Live {
     let resolver = resolver.ok_or(())?;
     match tokio::time::timeout(LOOKUP_TIMEOUT, resolver.lookup(name, record_type)).await {
         Ok(Ok(records)) => Ok(records
@@ -543,9 +547,9 @@ async fn live(resolver: Option<&dyn DnsResolver>, name: &str, record_type: Recor
 }
 
 pub struct DnsHealthState {
-    resolver: Option<Arc<dyn DnsResolver>>,
-    hostname: String,
-    dkim_dir: Option<PathBuf>,
+    pub(crate) resolver: Option<Arc<dyn DnsResolver>>,
+    pub(crate) hostname: String,
+    pub(crate) dkim_dir: Option<PathBuf>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     dnsbl: Option<Arc<DnsblMonitor>>,
 }
@@ -792,7 +796,7 @@ async fn health(
 
 /// Checks, score and wizard records of one domain. Without a resolver the
 /// records are still listed, with unknown live values.
-async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> serde_json::Value {
+pub(crate) async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> serde_json::Value {
     let hostname = state.hostname.trim_end_matches('.').to_ascii_lowercase();
     let resolver = state.resolver.as_deref();
     let unknown = |name: &'static str| {

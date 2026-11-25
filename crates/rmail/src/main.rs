@@ -810,6 +810,8 @@ async fn serve() -> Result<(), String> {
         });
         // Alerting, told below whether a queue worker delivers its mail.
         let alerting_state: Option<std::sync::Arc<rmail::alerting::AlertState>>;
+        // "Test setup", told below which submission services send its test mail.
+        let setup_test: std::sync::Arc<rmail::setup_test::SetupTestState>;
         // Session login for dedicated admin accounts (`rmail admin add`) is
         // always available; ADMIN_API_TOKEN stays an optional machine credential.
         {
@@ -1086,7 +1088,15 @@ async fn serve() -> Result<(), String> {
                 )
                 .router(),
             );
-            let admin_router = admin_router.merge(dns_health.router());
+            setup_test = std::sync::Arc::new(rmail::setup_test::SetupTestState::new(
+                dns_health.clone(),
+                gate_authorizer.clone(),
+                http_settings.certificate_file.clone(),
+                Some(pool.clone()),
+            ));
+            let admin_router = admin_router
+                .merge(dns_health.router())
+                .merge(setup_test.clone().router());
             // Alerting: rule checks every minute; alert mail goes through the
             // queue spool and leaves on the next queue poll.
             let alert_mailer: std::sync::Arc<
@@ -1650,6 +1660,7 @@ async fn serve() -> Result<(), String> {
                 webmail.enable_sending(submit.clone());
                 activesync.enable_sending(submit.clone());
                 dav.enable_sending(submit.clone());
+                setup_test.enable_sending(submit.clone());
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;

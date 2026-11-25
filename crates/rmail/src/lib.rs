@@ -108,6 +108,7 @@ pub mod rspamd;
 pub mod secret_box;
 pub mod sender_lists;
 pub mod sender_policy;
+pub mod setup_test;
 pub mod sharing_admin;
 pub mod sieve;
 pub mod sieve_exec;
