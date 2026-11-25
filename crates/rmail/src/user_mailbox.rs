@@ -161,18 +161,18 @@ impl UserMailbox {
     ) -> Result<Vec<u32>, MailboxError> {
         let (source, folder) = self.shared_target(from).ok_or(MailboxError::NotFound)?;
         let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
-        let mut messages: Vec<Message> = source
+        let messages: Vec<Message> = source
             .snapshot(&folder)?
             .ok_or(MailboxError::NotFound)?
             .messages
             .into_iter()
             .filter(|message| wanted.contains(&message.uid))
             .collect();
-        for message in &mut messages {
-            source.load_body(&folder, message)?;
-        }
         let mut copied = Vec::with_capacity(messages.len());
-        for message in messages {
+        // One body in memory at a time; each append is checked against the quota.
+        for mut message in messages {
+            let (source, folder) = self.shared_target(from).ok_or(MailboxError::NotFound)?;
+            source.load_body(&folder, &mut message)?;
             self.append(to, &message.raw, &message.flags)?;
             copied.push(message.uid);
         }
@@ -189,7 +189,7 @@ impl UserMailbox {
 /// IMAP namespace of mailboxes shared with the user (RFC 2342 "other users").
 pub const SHARED_PREFIX: &str = "Shared";
 /// Shared mailboxes opened per session.
-const MAX_SHARED: usize = 64;
+const MAX_SHARED: usize = 16;
 
 /// Validate a verified identity and return the legacy Maildir path below `root`.
 pub(crate) fn user_maildir_path(
@@ -295,7 +295,12 @@ impl Mailbox for UserMailbox {
         match mailbox {
             Some(name) => {
                 let (maildir, folder) = self.reader(name).ok_or(MailboxError::NotFound)?;
-                maildir.metadata(Some(&folder))
+                let mut entries = maildir.metadata(Some(&folder))?;
+                // The owner's /private annotations stay private.
+                if self.is_shared(name) {
+                    entries.retain(|entry, _| entry.starts_with("/shared/"));
+                }
+                Ok(entries)
             }
             None => self
                 .active

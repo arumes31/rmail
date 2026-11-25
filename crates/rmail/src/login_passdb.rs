@@ -224,11 +224,6 @@ impl PassdbAuth {
         &self.policy
     }
 
-    /// The database pool (IMAP reads mailbox shares after a login).
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
     /// Authenticate one login against the active projection.
     pub async fn authenticate(
         &self,

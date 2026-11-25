@@ -1719,6 +1719,7 @@ struct CommandRequest {
 struct ListOptions {
     select_subscribed: bool,
     recursive: bool,
+    select_special: bool,
     return_subscribed: bool,
     /// RETURN (STATUS (...)), RFC 5819.
     status: Option<Vec<StatusItem>>,
@@ -1813,6 +1814,7 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
                     match cursor.atom()?.to_ascii_uppercase().as_str() {
                         "SUBSCRIBED" => options.select_subscribed = true,
                         "RECURSIVEMATCH" => options.recursive = true,
+                        "SPECIAL-USE" => options.select_special = true,
                         "REMOTE" => {}
                         _ => return Err(ParseError::invalid("Invalid LIST selection option")),
                     }
@@ -1847,7 +1849,8 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
                 while !cursor.peek_rparen() {
                     match cursor.atom()?.to_ascii_uppercase().as_str() {
                         "SUBSCRIBED" => options.return_subscribed = true,
-                        "CHILDREN" => {}
+                        // Roles are always sent (RFC 6154 SPECIAL-USE return).
+                        "CHILDREN" | "SPECIAL-USE" => {}
                         // RFC 5819 LIST-STATUS.
                         "STATUS" => options.status = Some(cursor.status_items()?),
                         _ => return Err(ParseError::invalid("Invalid LIST return option")),
@@ -4232,6 +4235,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 "archive" | "archives" => Some("\\Archive"),
                 _ => None,
             };
+            // RFC 6154 5.1: the SPECIAL-USE selection lists role folders only.
+            if options.select_special && role.is_none() {
+                continue;
+            }
             if let Some(role) = role.filter(|_| !subscribed)
                 && !entry
                     .attributes
@@ -5279,6 +5286,14 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             return vec![tagged_bad(&tag, "Unknown command")];
         }
         let roots = match self.mailbox.quota_roots() {
+            // A shared mailbox counts against its owner, not this user.
+            Ok(_)
+                if mailbox
+                    .as_deref()
+                    .is_some_and(|m| self.mailbox.read_only(m)) =>
+            {
+                Vec::new()
+            }
             Ok(roots) => roots,
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
@@ -6355,6 +6370,8 @@ pub async fn serve(
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
+    // Pool for `rmail.mailbox_shares` (the one the webmail reads).
+    shares: Option<sqlx::PgPool>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let busy = (!implicit_tls).then_some(&b"* BYE Too many connections from your address\r\n"[..]);
@@ -6375,6 +6392,7 @@ pub async fn serve(
             let registry = registry.clone();
             let learner = learner.clone();
             let throttle = throttle.clone();
+            let shares = shares.clone();
             async move {
                 // Clients keep IMAP connections open; inactivity ends them.
                 let now = tokio::time::Instant::now();
@@ -6394,6 +6412,7 @@ pub async fn serve(
                     tls,
                     learner,
                     throttle,
+                    shares,
                     slot,
                     deadline,
                 );
@@ -6451,6 +6470,7 @@ async fn handle_imap_session(
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
+    shares: Option<sqlx::PgPool>,
     mut slot: LoginSlot,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
@@ -6513,6 +6533,7 @@ async fn handle_imap_session(
             registry_guard.as_ref(),
             auditor.as_deref(),
             throttle.as_deref(),
+            shares.as_ref(),
             &mut slot,
         )
         .await?;
@@ -6532,6 +6553,7 @@ async fn handle_imap_session(
         registry_guard.as_ref(),
         auditor.as_deref(),
         throttle.as_deref(),
+        shares.as_ref(),
         &mut slot,
     )
     .await?;
@@ -6558,6 +6580,7 @@ async fn handle_imap_session(
         registry_guard.as_ref(),
         auditor.as_deref(),
         throttle.as_deref(),
+        shares.as_ref(),
         &mut slot,
     )
     .await?;
@@ -6576,6 +6599,7 @@ async fn run_imap_session<T>(
     tracked: Option<&crate::connection_registry::TrackedConnection>,
     auditor: Option<&crate::login_audit::LoginAuditor>,
     throttle: Option<&crate::failure_throttle::FailureThrottle>,
+    shares: Option<&sqlx::PgPool>,
     slot: &mut LoginSlot,
 ) -> Result<
     (
@@ -6743,13 +6767,17 @@ where
             .await;
             // shortcut: shares are read at login; a revoked share stays visible
             // until the client reconnects (sessions end after 24 h at most).
-            if let (DeferredLoginResult::Approved(user), Some(passdb)) = (&result, passdb)
-                && let Some(domain) = user.domain.as_deref()
-            {
-                let member = format!("{}@{domain}", user.username).to_ascii_lowercase();
-                if let Ok(shared) = crate::webmail::shared_with(passdb.pool(), &member).await {
-                    session.set_shared_mailboxes(shared);
+            if let DeferredLoginResult::Approved(user) = &result {
+                let mut shared = Vec::new();
+                if let (Some(pool), Some(domain)) = (shares, user.domain.as_deref()) {
+                    let member = format!("{}@{domain}", user.username).to_ascii_lowercase();
+                    match crate::webmail::shared_with(pool, &member).await {
+                        Ok(found) => shared = found,
+                        // The login still works, only without shared mailboxes.
+                        Err(error) => eprintln!("imap: cannot read mailbox shares: {error}"),
+                    }
                 }
+                session.set_shared_mailboxes(shared);
             }
             let (result, reserved) = match result {
                 DeferredLoginResult::Approved(user) => match slot.reserve(&user) {

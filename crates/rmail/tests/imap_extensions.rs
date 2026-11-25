@@ -834,6 +834,45 @@ fn shared_mailboxes_are_listed_read_only_with_acl_rights() {
     );
     assert!(marked.contains("\\Subscribed"), "{marked}");
     assert!(reply(&mut session, "w6 LIST (RECURSIVEMATCH) \"\" \"*\"\r\n").contains("w6 BAD"));
+    // The owner's private annotations stay private; quota is the owner's.
+    let mut owner = MaildirMailbox::open(
+        root.path().join("example.test/boss/Maildir"),
+        MaildirMailboxLimits::default(),
+    )
+    .unwrap();
+    owner
+        .set_metadata(
+            Some("INBOX"),
+            &[
+                ("/private/comment".into(), Some(b"mine".to_vec())),
+                ("/shared/comment".into(), Some(b"team".to_vec())),
+            ],
+        )
+        .unwrap();
+    let notes = reply(
+        &mut session,
+        &format!("g1 GETMETADATA {inbox} (/private/comment /shared/comment)\r\n"),
+    );
+    assert!(notes.contains("team") && !notes.contains("mine"), "{notes}");
+    let quota = reply(&mut session, &format!("q1 GETQUOTAROOT {inbox}\r\n"));
+    assert!(
+        quota.contains(&format!("* QUOTAROOT \"{inbox}\"\r\n")),
+        "{quota}"
+    );
+    // RFC 6154 with LIST-EXTENDED: role folders only (ann has none yet).
+    reply(&mut session, "w8 CREATE Sent\r\n");
+    let roles = reply(
+        &mut session,
+        "w7 LIST (SPECIAL-USE) \"\" \"*\" RETURN (SPECIAL-USE)\r\n",
+    );
+    assert!(
+        roles.contains("(\\Sent \\HasNoChildren) \".\" \"Sent\""),
+        "{roles}"
+    );
+    assert!(
+        !roles.contains("\"INBOX\"") && !roles.contains("Work"),
+        "{roles}"
+    );
 }
 
 #[test]

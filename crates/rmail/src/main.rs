@@ -1237,6 +1237,7 @@ async fn serve() -> Result<(), String> {
                 certificates.clone(),
                 spam_learner.clone(),
                 Some(auth_throttle.clone()),
+                Some(pool.clone()),
                 stop.subscribe(),
             ));
         }
@@ -1254,6 +1255,7 @@ async fn serve() -> Result<(), String> {
                 certificates.clone(),
                 spam_learner.clone(),
                 Some(auth_throttle.clone()),
+                Some(pool.clone()),
                 stop.subscribe(),
             ));
         }

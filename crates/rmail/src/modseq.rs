@@ -151,6 +151,9 @@ pub fn sync(
     let lock = Lock::acquire(directory, FILE)?;
     // Re-read under the lock: another session may have synced meanwhile.
     let parsed = read(directory)?;
+    // Written even with nothing to record: HIGHESTMODSEQ must not follow
+    // the clock (backwards after a clock step) and later bumps must stick.
+    let missing = parsed.is_none();
     let seed = clock_seed();
     let mut parsed = match parsed {
         Some(parsed) => parsed,
@@ -173,6 +176,9 @@ pub fn sync(
     parsed.entries.retain(|uid, _| present.contains(uid));
     let expunged = parsed.entries.len() != before;
     if changed.is_empty() && !expunged {
+        if missing {
+            write(lock, &parsed)?;
+        }
         return Ok(map(&parsed));
     }
     let next = parsed.highest.saturating_add(1);
@@ -194,10 +200,14 @@ pub fn sync(
 /// Raise HIGHESTMODSEQ without a message change (mailbox METADATA).
 pub fn bump(directory: &Path) -> Result<u64, UidListError> {
     let lock = Lock::acquire(directory, FILE)?;
-    let Some(mut parsed) = read(directory)? else {
-        // No file yet: the first sync starts from the clock anyway.
-        return Ok(clock_seed());
-    };
+    // No file yet: start from the clock; UIDVALIDITY 0 makes the next sync
+    // record the messages while keeping this HIGHESTMODSEQ.
+    let mut parsed = read(directory)?.unwrap_or_else(|| Parsed {
+        validity: 0,
+        highest: clock_seed(),
+        last_expunge: 0,
+        entries: HashMap::new(),
+    });
     parsed.highest = parsed.highest.saturating_add(1);
     write(lock, &parsed)?;
     Ok(parsed.highest)
@@ -297,5 +307,22 @@ mod tests {
         let bumped = bump(dir.path()).unwrap();
         assert_eq!(bumped, third.highest + 1);
         assert_eq!(sync(dir.path(), 8, &[(1, &none)]).unwrap().highest, bumped);
+    }
+
+    #[test]
+    fn an_empty_folder_keeps_a_stable_durable_highest() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = sync(dir.path(), 3, &[]).unwrap();
+        assert!(dir.path().join(FILE).exists());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(sync(dir.path(), 3, &[]).unwrap().highest, first.highest);
+        let bumped = bump(dir.path()).unwrap();
+        assert_eq!(sync(dir.path(), 3, &[]).unwrap().highest, bumped);
+        // A bump before any listing is kept too.
+        let other = tempfile::tempdir().unwrap();
+        let early = bump(other.path()).unwrap();
+        let none = flags(&[]);
+        let listed = sync(other.path(), 9, &[(1, &none)]).unwrap();
+        assert_eq!(listed.highest, early + 1);
     }
 }
