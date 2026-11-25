@@ -2248,11 +2248,11 @@ impl<'a> Cursor<'a> {
 
     fn mailbox_name(&mut self) -> Result<String, ParseError> {
         let name = self.list_pattern()?;
-        // An ASCII name that is not canonical modified UTF-7 (`R&D` stored
-        // by the webmail) is meant as stored; re-encoding `&` would miss it.
-        if !self.utf8 || (name.is_ascii() && crate::imap_utf7::decode_canonical(&name).is_none()) {
+        if !self.utf8 {
             return Ok(name);
         }
+        // Canonical modified UTF-7; the session falls back to the literal
+        // name for a folder stored that way (see `ImapSession::stored_name`).
         let stored = crate::imap_utf7::encode(&name);
         if stored.len() > self.limits.max_mailbox_name_bytes {
             return Err(ParseError::invalid("Invalid mailbox name"));
@@ -3989,6 +3989,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let tag = request.tag;
         let mut command = request.command;
         self.resolve_saved(&mut command);
+        self.resolve_names(&mut command);
         match command {
             Command::Capability => vec![
                 untagged(&format!("CAPABILITY {}", self.capabilities())),
@@ -6223,6 +6224,75 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Command::Search { criteria, .. }
             | Command::Sort { criteria, .. }
             | Command::Thread { criteria, .. } => walk(&sets, criteria),
+            _ => {}
+        }
+    }
+
+    /// In a UTF-8 session every name was encoded canonically, so `R&D` is
+    /// looked up as `R&-D`. A folder stored literally (`R&D` from the
+    /// webmail, `&AOQ-&AOQ-`) is shown as stored; when the canonical folder
+    /// does not exist but the literal one does, the literal one is meant.
+    /// With both present the canonical one wins (both are listed as `R&D`;
+    /// the literal one stays reachable from IMAP4rev1 sessions and the
+    /// webmail). A new name is created canonically, so IMAP4rev1 clients
+    /// see it correctly.
+    fn stored_name(&self, encoded: &mut String, existing: &mut Option<HashSet<String>>) {
+        let Some(literal) = crate::imap_utf7::decode_canonical(encoded) else {
+            return;
+        };
+        if !literal.is_ascii() || literal == *encoded {
+            return;
+        }
+        let names = existing.get_or_insert_with(|| {
+            let mut names: HashSet<String> = self
+                .mailbox
+                .entries()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            names.extend(self.mailbox.subscriptions().unwrap_or_default());
+            names
+        });
+        if !names.contains(encoded.as_str()) && names.contains(&literal) {
+            *encoded = literal;
+        }
+    }
+
+    fn resolve_names(&self, command: &mut Command) {
+        if !self.utf8 {
+            return;
+        }
+        let mut existing = None;
+        let mut fix = |name: &mut String| self.stored_name(name, &mut existing);
+        match command {
+            Command::Select { mailbox, .. }
+            | Command::Status { mailbox, .. }
+            | Command::Append { mailbox, .. }
+            | Command::Copy { mailbox, .. }
+            | Command::Create { mailbox }
+            | Command::Delete { mailbox }
+            | Command::Subscribe { mailbox, .. }
+            | Command::Acl { mailbox, .. }
+            | Command::GetMetadata { mailbox, .. }
+            | Command::SetMetadata { mailbox, .. } => fix(mailbox),
+            Command::GetQuota { mailbox, root } => {
+                if let Some(mailbox) = mailbox {
+                    fix(mailbox);
+                }
+                fix(root);
+            }
+            Command::Rename { from, to } => {
+                fix(from);
+                fix(to);
+            }
+            Command::Notify(Some(set)) => {
+                for (filter, _) in &mut set.groups {
+                    if let NotifyFilter::Subtree(names) | NotifyFilter::Mailboxes(names) = filter {
+                        names.iter_mut().for_each(&mut fix);
+                    }
+                }
+            }
             _ => {}
         }
     }

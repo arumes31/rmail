@@ -611,7 +611,10 @@ dependency/            Dependency inventory and CVE audit
   UTF8=ACCEPT (UTF-8 mailbox names and `APPEND ... UTF8 (~{n})`; names stay
   modified UTF-7 on disk, as Dovecot keeps them, so older clients see the
   same folders; a stored name that is not canonical modified UTF-7, such as
-  `R&D` from the webmail, is shown and opened as stored),
+  `R&D` from the webmail, is shown as stored and opens when no canonical
+  `R&-D` exists; with both present, both are listed as `R&D` and UTF-8
+  clients open the canonical one; new folders are always created
+  canonically),
   COMPRESS=DEFLATE (after sign-in) and NOTIFY. NOTIFY checks the watched
   mailboxes every 20 s (as IDLE does) and sends STATUS for new, expunged and
   re-flagged mail in other mailboxes, EXISTS/EXPUNGE/FETCH for the selected

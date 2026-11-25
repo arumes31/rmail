@@ -452,3 +452,51 @@ fn compress_after_a_deferred_login_drops_pipelined_plain_input() {
     assert!(!done.contains("c OK"), "{done}");
     assert!(session.take_compress());
 }
+
+#[test]
+fn utf8_sessions_reach_canonical_and_literal_ampersand_folders() {
+    let (_root, path, _) = inbox_with(&["one"]);
+    // A legacy (IMAP4rev1) client creates "R&D" the canonical way.
+    let mut legacy = session(&path);
+    assert!(reply(&mut legacy, "c1 CREATE R&-D\r\n").contains("c1 OK"));
+    assert!(path.join(".R&-D").is_dir());
+
+    let mut utf8 = session(&path);
+    reply(&mut utf8, "e1 ENABLE UTF8=ACCEPT\r\n");
+    let list = reply(&mut utf8, "l1 LIST \"\" *\r\n");
+    assert!(
+        list.contains("\"R&D\"\r\n") && !list.contains("R&-D"),
+        "{list}"
+    );
+    assert!(reply(&mut utf8, "s1 SELECT \"R&D\"\r\n").contains("s1 OK"));
+    let status = reply(&mut utf8, "t1 STATUS \"R&D\" (MESSAGES)\r\n");
+    assert!(status.contains("* STATUS \"R&D\" (MESSAGES 0)"), "{status}");
+    let appended = reply(
+        &mut utf8,
+        "p1 APPEND \"R&D\" {14}\r\nSubject: a\r\n\r\n\r\n",
+    );
+    assert!(appended.contains("p1 OK"), "{appended}");
+    reply(&mut utf8, "s2 SELECT INBOX\r\n");
+    assert!(reply(&mut utf8, "m1 COPY 1 \"R&D\"\r\n").contains("m1 OK"));
+    let status = reply(&mut legacy, "t2 STATUS R&-D (MESSAGES)\r\n");
+    assert!(status.contains("MESSAGES 2"), "{status}");
+    // CREATE of an existing name is refused; a new one is stored canonically.
+    assert!(reply(&mut utf8, "c2 CREATE \"R&D\"\r\n").contains("c2 NO"));
+    assert!(reply(&mut utf8, "r1 RENAME \"R&D\" \"Q&A\"\r\n").contains("r1 OK"));
+    assert!(path.join(".Q&-A").is_dir() && !path.join(".R&-D").exists());
+    assert!(reply(&mut utf8, "d1 DELETE \"Q&A\"\r\n").contains("d1 OK"));
+    assert!(!path.join(".Q&-A").exists());
+
+    // Webmail-style literal "R&D" next to a canonical "R&-D": the canonical
+    // one wins in UTF-8 sessions; the literal one opens when it is alone.
+    Maildir::create(path.join(".R&D")).unwrap();
+    let mut utf8 = session(&path);
+    reply(&mut utf8, "e2 ENABLE UTF8=ACCEPT\r\n");
+    assert!(reply(&mut utf8, "s3 SELECT \"R&D\"\r\n").contains("* 0 EXISTS"));
+    let canonical = Maildir::create(path.join(".R&-D")).unwrap();
+    deliver(&canonical, "canonical");
+    let select = reply(&mut utf8, "s4 SELECT \"R&D\"\r\n");
+    assert!(select.contains("* 1 EXISTS"), "{select}");
+    let list = reply(&mut utf8, "l2 LIST \"\" R*\r\n");
+    assert_eq!(list.matches("\"R&D\"").count(), 2, "{list}");
+}
