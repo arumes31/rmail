@@ -15,7 +15,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::imap::{
-    AuthenticatedUser, FlagUpdate, Mailbox, MailboxEntry, MailboxError, MailboxSnapshot, Message,
+    AuthenticatedUser, BackendExtensions, FlagUpdate, Mailbox, MailboxEntry, MailboxError,
+    MailboxSnapshot, Message, QuotaRoot,
 };
 use crate::mail_home::HomeOverrides;
 use crate::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
@@ -169,6 +170,29 @@ impl Mailbox for UserMailbox {
 
     fn delimiter(&self) -> char {
         '.'
+    }
+
+    fn extensions(&self) -> BackendExtensions {
+        BackendExtensions {
+            // The same limits APPEND/COPY and delivery enforce.
+            quota: self.mail_root.is_some() && self.owner.is_some(),
+        }
+    }
+
+    fn quota_roots(&self) -> Result<Vec<QuotaRoot>, MailboxError> {
+        let (Some(root), Some((address, maildir))) = (&self.mail_root, &self.owner) else {
+            return Ok(Vec::new());
+        };
+        Ok(
+            crate::maildir_sink::store_quota_usage(root, address, maildir)?
+                .into_iter()
+                .map(|(name, used_bytes, limit_bytes)| QuotaRoot {
+                    name,
+                    used_bytes,
+                    limit_bytes,
+                })
+                .collect(),
+        )
     }
 
     fn entries(&self) -> Result<Vec<MailboxEntry>, MailboxError> {

@@ -439,3 +439,79 @@ fn sort_and_thread_read_headers_from_the_maildir() {
     let threads = reply_to(&mut session, "t1 THREAD REFERENCES UTF-8 ALL\r\n");
     assert!(threads.contains("* THREAD (3)(1 2)\r\n"), "{threads}");
 }
+
+/// A signed-in `UserMailbox` session for `ann@example.test` below `root`.
+fn user_session(root: &std::path::Path) -> ImapSession<UserMailbox, InMemoryAuthenticator> {
+    let mailbox = UserMailbox::new(root, MaildirMailboxLimits::default()).unwrap();
+    let mut session =
+        ImapSession::new(mailbox, InMemoryAuthenticator::new(), ImapLimits::default())
+            .unwrap()
+            .with_deferred_auth(true);
+    reply(&mut session, "a1 LOGIN ann secret\r\n");
+    let login = session.take_deferred_login().expect("deferred login");
+    let done: String = session
+        .complete_deferred_login(
+            login,
+            DeferredLoginResult::Approved(AuthenticatedUser {
+                username: "ann".into(),
+                domain: Some("example.test".into()),
+            }),
+        )
+        .into_iter()
+        .map(|unit| String::from_utf8_lossy(&unit).into_owned())
+        .collect();
+    assert!(done.contains("a1 OK"), "{done}");
+    session
+}
+
+#[test]
+fn quota_reports_the_operator_limits_and_status_sizes() {
+    let root = tempfile::tempdir().unwrap();
+    rmail::maildir_sink::install_store_quota(
+        root.path(),
+        std::sync::Arc::new(rmail::quota_report::QuotaConfig {
+            users: vec![("ann@example.test".into(), 10 * 1024 * 1024)],
+            domains: vec![("example.test".into(), 100 * 1024 * 1024)],
+            ..Default::default()
+        }),
+    );
+    let mut session = user_session(root.path());
+    let caps = reply(&mut session, "c1 CAPABILITY\r\n");
+    assert!(
+        caps.contains(" QUOTA QUOTA=RES-STORAGE") && !caps.contains("QUOTASET"),
+        "{caps}"
+    );
+    let message = format!("Subject: big\r\n\r\n{}\r\n", "x".repeat(4000));
+    let appended = reply(
+        &mut session,
+        &format!("p1 APPEND INBOX (\\Deleted) {{{}+}}\r\n{message}\r\n", message.len()),
+    );
+    assert!(appended.contains("p1 OK"), "{appended}");
+    let roots = reply(&mut session, "q1 GETQUOTAROOT INBOX\r\n");
+    assert!(
+        roots.contains("* QUOTAROOT \"INBOX\" \"User quota\" \"Domain quota\"\r\n"),
+        "{roots}"
+    );
+    assert!(
+        roots.contains("* QUOTA \"User quota\" (STORAGE 4 10240)\r\n"),
+        "{roots}"
+    );
+    assert!(roots.contains("(STORAGE 4 102400)"), "{roots}");
+    let one = reply(&mut session, "q2 GETQUOTA \"Domain quota\"\r\n");
+    assert!(one.contains("* QUOTA \"Domain quota\""), "{one}");
+    assert!(reply(&mut session, "q3 GETQUOTA nope\r\n").contains("q3 NO"));
+    let set = reply(&mut session, "q4 SETQUOTA \"User quota\" (STORAGE 1)\r\n");
+    assert!(set.contains("q4 NO [NOPERM]"), "{set}");
+    assert!(reply(&mut session, "q5 GETQUOTAROOT\r\n").contains("q5 BAD"));
+    let status = reply(
+        &mut session,
+        "s1 STATUS INBOX (MESSAGES SIZE DELETED DELETED-STORAGE)\r\n",
+    );
+    assert!(
+        status.contains(&format!(
+            "MESSAGES 1 SIZE {} DELETED 1 DELETED-STORAGE 4",
+            message.len()
+        )),
+        "{status}"
+    );
+}

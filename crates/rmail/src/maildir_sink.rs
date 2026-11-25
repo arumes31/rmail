@@ -340,6 +340,56 @@ pub fn check_store_quota(
     }
 }
 
+/// The limits [`check_store_quota`] enforces for `address`, with current
+/// usage, for IMAP QUOTA (RFC 9208): `(root name, used bytes, limit bytes)`.
+pub fn store_quota_usage(
+    mail_root: &Path,
+    address: &str,
+    maildir_root: &Path,
+) -> Result<Vec<(String, u64, u64)>, crate::imap::MailboxError> {
+    let config = STORE_QUOTAS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(mail_root)
+        .cloned();
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    let domain = store_domain(address).ok_or(crate::imap::MailboxError::Unavailable)?;
+    let usage_limits = UsageLimits {
+        max_entries: DELIVERY_SCAN_ENTRIES,
+        ..UsageLimits::default()
+    };
+    let mut roots = Vec::new();
+    if let Some((_, limit)) = config
+        .users
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(address))
+    {
+        let used = match USAGE_CACHE.usage(maildir_root, usage_limits, Instant::now()) {
+            Ok(summary) => summary.bytes,
+            Err(_) if !maildir_root.exists() => 0,
+            Err(_) => return Err(crate::imap::MailboxError::Unavailable),
+        };
+        roots.push(("User quota".to_owned(), used, *limit));
+    }
+    if let Some((_, limit)) = config
+        .domains
+        .iter()
+        .find(|(known, _)| known.trim_end_matches('.').eq_ignore_ascii_case(&domain))
+    {
+        let view = MaildirDomainUsage {
+            mail_root: mail_root.to_path_buf(),
+            limits: usage_limits,
+        };
+        let used = view
+            .used_bytes(&domain)
+            .map_err(|_| crate::imap::MailboxError::Unavailable)?;
+        roots.push(("Domain quota".to_owned(), used, *limit));
+    }
+    Ok(roots)
+}
+
 /// Add a successful user write to the cached usage totals.
 pub fn charge_store_quota(mail_root: &Path, address: &str, maildir_root: &Path, bytes: u64) {
     charge_usage(

@@ -152,7 +152,7 @@ const MAX_SEARCH_STRING_BYTES: usize = 1024;
 
 /// Extensions offered after sign-in.
 const AUTHENTICATED_CAPABILITIES: &str = "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE \
-     CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+";
+     CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+ STATUS=SIZE";
 
 fn in_range(value: usize, min: usize, max: usize) -> bool {
     (min..=max).contains(&value)
@@ -257,6 +257,22 @@ impl std::error::Error for MailboxError {}
 pub struct AuthenticatedUser {
     pub username: String,
     pub domain: Option<String>,
+}
+
+/// Storage extensions a backend really implements. The session advertises
+/// only these, so a client never relies on state the backend does not keep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackendExtensions {
+    /// [`Mailbox::quota_roots`] reports the enforced quotas (RFC 9208).
+    pub quota: bool,
+}
+
+/// One RFC 9208 quota root with its STORAGE usage and limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaRoot {
+    pub name: String,
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
 }
 
 /// Storage boundary for the session. Implementations are synchronous; a future
@@ -381,6 +397,14 @@ pub trait Mailbox {
     /// Hierarchy delimiter used by LIST/LSUB responses and `%` matching.
     fn delimiter(&self) -> char {
         '/'
+    }
+    /// The storage extensions this backend implements.
+    fn extensions(&self) -> BackendExtensions {
+        BackendExtensions::default()
+    }
+    /// The quota roots governing every mailbox of the signed-in user.
+    fn quota_roots(&self) -> Result<Vec<QuotaRoot>, MailboxError> {
+        Ok(Vec::new())
     }
     /// One message of the current snapshot by UID (body not loaded), or
     /// `None`; a backend may skip building the whole snapshot.
@@ -1361,6 +1385,11 @@ enum StatusItem {
     UidNext,
     UidValidity,
     Unseen,
+    /// Total octets (RFC 8438).
+    Size,
+    /// Messages marked \Deleted, and their size in KiB (RFC 9208 4.1.4).
+    Deleted,
+    DeletedStorage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1545,6 +1574,12 @@ enum Command {
         references: bool,
         criteria: SearchKey,
     },
+    /// GETQUOTAROOT (`Some(mailbox)`) or GETQUOTA (`None`, `root`).
+    GetQuota {
+        mailbox: Option<String>,
+        root: String,
+    },
+    SetQuota,
     Copy {
         uid: bool,
         set: SequenceSet,
@@ -1670,6 +1705,9 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
                     "UIDNEXT" => StatusItem::UidNext,
                     "UIDVALIDITY" => StatusItem::UidValidity,
                     "UNSEEN" => StatusItem::Unseen,
+                    "SIZE" => StatusItem::Size,
+                    "DELETED" => StatusItem::Deleted,
+                    "DELETED-STORAGE" => StatusItem::DeletedStorage,
                     _ => return Err(ParseError::invalid("Unsupported status item")),
                 };
                 if items.contains(&item) {
@@ -1827,6 +1865,24 @@ fn parse_command(raw: &RawCommand, limits: &ImapLimits) -> Result<CommandRequest
             } else {
                 Command::Enable
             }
+        }
+        "GETQUOTAROOT" => Command::GetQuota {
+            mailbox: Some(cursor.mailbox_name()?),
+            root: String::new(),
+        },
+        "GETQUOTA" => Command::GetQuota {
+            mailbox: None,
+            root: cursor.mailbox_name()?,
+        },
+        "SETQUOTA" => {
+            // Quotas are the operator's; the arguments are only validated.
+            cursor.mailbox_name()?;
+            cursor.expect_lparen()?;
+            while !cursor.peek_rparen() {
+                cursor.atom()?;
+            }
+            cursor.next();
+            Command::SetQuota
         }
         "SORT" => cursor.sort(false)?,
         "THREAD" => cursor.thread(false)?,
@@ -2947,6 +3003,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         out.push(' ');
         out.push_str(AUTHENTICATED_CAPABILITIES);
+        let extensions = self.mailbox.extensions();
+        if extensions.quota {
+            out.push_str(" QUOTA QUOTA=RES-STORAGE");
+        }
         out
     }
 
@@ -3275,6 +3335,24 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     return vec![bad_state(&tag)];
                 }
                 self.handle_sort(tag, uid, &criteria, SortOrder::Thread { references })
+            }
+            Command::GetQuota { mailbox, root } => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                self.handle_get_quota(tag, mailbox, root)
+            }
+            Command::SetQuota => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                vec![tagged_no(&tag, "[NOPERM] Quotas are set by the administrator")]
             }
             Command::Copy {
                 uid,
@@ -3871,57 +3949,72 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         mailbox: String,
         items: Vec<StatusItem>,
     ) -> Vec<Vec<u8>> {
-        // Only UIDNEXT/UIDVALIDITY need the uidlist; counts come from names alone.
-        let needs_uids = items
+        // MESSAGES/UNSEEN come from file names alone; the rest need a listing.
+        let needs_listing = items
             .iter()
-            .any(|item| matches!(item, StatusItem::UidNext | StatusItem::UidValidity));
-        let found = if needs_uids {
+            .any(|item| !matches!(item, StatusItem::Messages | StatusItem::Unseen | StatusItem::Recent));
+        let found = if needs_listing {
             self.mailbox.snapshot(&mailbox).map(|snapshot| {
                 snapshot.map(|snapshot| {
-                    let uid_next = snapshot
-                        .messages
-                        .iter()
-                        .map(|message| message.uid)
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                        .max(snapshot.uid_next);
-                    let unseen = snapshot
-                        .messages
-                        .iter()
-                        .filter(|message| !has_flag(&message.flags, "\\Seen"))
-                        .count();
-                    (
-                        snapshot.messages.len(),
-                        unseen,
-                        uid_next,
-                        snapshot.uid_validity,
-                    )
+                    let mut status = MailboxStatus {
+                        total: snapshot.messages.len(),
+                        uid_validity: snapshot.uid_validity,
+                        uid_next: snapshot
+                            .messages
+                            .iter()
+                            .map(|message| message.uid)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                            .max(snapshot.uid_next),
+                        ..MailboxStatus::default()
+                    };
+                    for message in &snapshot.messages {
+                        status.size = status.size.saturating_add(message.size);
+                        if !has_flag(&message.flags, "\\Seen") {
+                            status.unseen += 1;
+                        }
+                        if has_flag(&message.flags, "\\Deleted") {
+                            status.deleted += 1;
+                            status.deleted_size = status.deleted_size.saturating_add(message.size);
+                        }
+                    }
+                    status
                 })
             })
         } else {
-            self.mailbox
-                .counts(&mailbox)
-                .map(|counts| counts.map(|(total, unseen)| (total, unseen, 0, 0)))
+            self.mailbox.counts(&mailbox).map(|counts| {
+                counts.map(|(total, unseen)| MailboxStatus {
+                    total,
+                    unseen,
+                    ..MailboxStatus::default()
+                })
+            })
         };
-        let (total, unseen, uid_next, uid_validity) = match found {
+        let status = match found {
             Ok(Some(found)) => found,
             Ok(None) => {
                 return vec![tagged_no(&tag, "[NONEXISTENT] Mailbox does not exist")];
             }
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
-        if total > self.limits.max_messages {
+        if status.total > self.limits.max_messages {
             return vec![tagged_no(&tag, "[LIMIT] Mailbox has too many messages")];
         }
         let mut rendered = Vec::with_capacity(items.len());
         for item in items {
             rendered.push(match item {
-                StatusItem::Messages => format!("MESSAGES {total}"),
+                StatusItem::Messages => format!("MESSAGES {}", status.total),
                 StatusItem::Recent => "RECENT 0".to_owned(),
-                StatusItem::UidNext => format!("UIDNEXT {uid_next}"),
-                StatusItem::UidValidity => format!("UIDVALIDITY {uid_validity}"),
-                StatusItem::Unseen => format!("UNSEEN {unseen}"),
+                StatusItem::UidNext => format!("UIDNEXT {}", status.uid_next),
+                StatusItem::UidValidity => format!("UIDVALIDITY {}", status.uid_validity),
+                StatusItem::Unseen => format!("UNSEEN {}", status.unseen),
+                StatusItem::Size => format!("SIZE {}", status.size),
+                StatusItem::Deleted => format!("DELETED {}", status.deleted),
+                // STORAGE units (1024 octets), rounded up.
+                StatusItem::DeletedStorage => {
+                    format!("DELETED-STORAGE {}", status.deleted_size.div_ceil(1024))
+                }
             });
         }
         let line = format!(
@@ -4323,6 +4416,52 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         out
     }
 
+    /// GETQUOTAROOT / GETQUOTA (RFC 9208): every mailbox of the user shares
+    /// the same roots, so the mailbox only has to be a valid name.
+    fn handle_get_quota(
+        &mut self,
+        tag: String,
+        mailbox: Option<String>,
+        root: String,
+    ) -> Vec<Vec<u8>> {
+        if !self.mailbox.extensions().quota {
+            return vec![tagged_bad(&tag, "Unknown command")];
+        }
+        let roots = match self.mailbox.quota_roots() {
+            Ok(roots) => roots,
+            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+        };
+        let quota = |root: &QuotaRoot| {
+            untagged(&format!(
+                "QUOTA {} (STORAGE {} {})",
+                quote_string(&root.name),
+                root.used_bytes.div_ceil(1024),
+                root.limit_bytes / 1024
+            ))
+        };
+        let mut out = Vec::new();
+        match mailbox {
+            Some(mailbox) => {
+                let mut line = format!("QUOTAROOT {}", quote_string(&mailbox));
+                for root in &roots {
+                    line.push(' ');
+                    line.push_str(&quote_string(&root.name));
+                }
+                out.push(untagged(&line));
+                out.extend(roots.iter().map(quota));
+                out.push(tagged_ok(&tag, "GETQUOTAROOT completed"));
+            }
+            None => match roots.iter().find(|r| r.name == root) {
+                Some(found) => {
+                    out.push(quota(found));
+                    out.push(tagged_ok(&tag, "GETQUOTA completed"));
+                }
+                None => out.push(tagged_no(&tag, "[NONEXISTENT] No such quota root")),
+            },
+        }
+        out
+    }
+
     /// SORT and THREAD: SEARCH, then order the hits (RFC 5256).
     fn handle_sort(
         &mut self,
@@ -4428,6 +4567,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         Ok(out)
     }
+}
+
+/// STATUS values of one mailbox.
+#[derive(Default)]
+struct MailboxStatus {
+    total: usize,
+    unseen: usize,
+    uid_next: u32,
+    uid_validity: u32,
+    size: u64,
+    deleted: usize,
+    deleted_size: u64,
 }
 
 /// What a SORT or THREAD command orders by.
