@@ -601,8 +601,23 @@ dependency/            Dependency inventory and CVE audit
   LIST-EXTENDED, LIST-STATUS, STATUS=SIZE, LITERAL+, plus MOVE, IDLE,
   UIDPLUS, NAMESPACE, ID, ENABLE, SPECIAL-USE and CHILDREN. Mailboxes an
   admin shared with a user appear read-only under `#shared.<address>` (dots
-  in the address shown as `_`). Not offered: IMAP4rev2, COMPRESS=DEFLATE,
-  UTF8=ACCEPT, NOTIFY.
+  in the address shown as `_`).
+  IMAP4rev2 (RFC 9051) next to IMAP4rev1: after `ENABLE IMAP4rev2` SEARCH
+  answers ESEARCH, SELECT adds the mailbox's LIST reply and `[CLOSED]`, and
+  RECENT is no longer sent. Also UNSELECT, ESEARCH and SEARCHRES
+  (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), BINARY (decoded `BINARY[part]`,
+  `BINARY.SIZE`, `~{n}` literals in APPEND), SASL-IR, UTF8=ACCEPT (UTF-8
+  mailbox names and `APPEND ... UTF8 (~{n})`; names stay modified UTF-7 on
+  disk, as Dovecot keeps them, so older clients see the same folders),
+  COMPRESS=DEFLATE (after sign-in) and NOTIFY. NOTIFY checks the watched
+  mailboxes every 20 s (as IDLE does) and sends STATUS for new, expunged and
+  re-flagged mail in other mailboxes, EXISTS/EXPUNGE/FETCH for the selected
+  one, LIST for created, deleted and (un)subscribed mailboxes and METADATA for
+  changed annotations. Not supported: AnnotationChange (no ANNOTATE), the
+  OLDNAME of a renamed mailbox (a rename shows as a deletion plus a
+  creation), CONTEXT=SEARCH updates; INBOXES is treated as PERSONAL. An
+  APPEND with 8-bit header bytes from a client that did not enable
+  UTF8=ACCEPT is still accepted (so migrations of old mail keep working).
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
   attachments, all attachments as one ZIP, folder subscriptions shared with
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard

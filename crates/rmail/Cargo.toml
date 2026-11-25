@@ -42,6 +42,8 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bun
 webauthn-rs = { version = "=0.6.2", default-features = false, features = ["conditional-ui"] }
 # QR codes for phone setup links, rendered as SVG on the server (no image crates).
 qrcode = { version = "=0.15.0", default-features = false, features = ["std", "svg"] }
+# IMAP COMPRESS=DEFLATE (RFC 4978): raw deflate, pure Rust backend (miniz_oxide), no C zlib.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

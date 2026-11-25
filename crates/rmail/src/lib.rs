@@ -54,6 +54,7 @@ pub mod imap_metadata;
 pub mod imap_migration;
 pub mod imap_mime;
 pub mod imap_sort;
+pub mod imap_utf7;
 pub mod itip;
 pub mod jmap;
 pub mod last_seen;

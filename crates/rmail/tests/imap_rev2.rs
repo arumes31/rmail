@@ -1,0 +1,376 @@
+//! IMAP4rev2 (RFC 9051) and the extensions added with it, over a real
+//! Maildir: ENABLE IMAP4rev2, ESEARCH/SEARCHRES, UNSELECT, UTF8=ACCEPT,
+//! BINARY, COMPRESS=DEFLATE (session side) and NOTIFY.
+
+use rmail::imap::{ImapLimits, ImapSession, InMemoryAuthenticator};
+use rmail::maildir::{Maildir, MaildirLimits};
+use rmail::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
+
+type Session = ImapSession<MaildirMailbox, InMemoryAuthenticator>;
+
+fn session(root: &std::path::Path) -> Session {
+    let mailbox = MaildirMailbox::open(root, MaildirMailboxLimits::default()).unwrap();
+    let mut authenticator = InMemoryAuthenticator::new();
+    assert!(authenticator.add_user("ann", b"secret".to_vec()));
+    let mut session = ImapSession::new(mailbox, authenticator, ImapLimits::default()).unwrap();
+    assert!(reply(&mut session, "a1 LOGIN ann secret\r\n").contains("a1 OK"));
+    session
+}
+
+fn reply(session: &mut Session, input: &str) -> String {
+    text(session.receive(input.as_bytes()))
+}
+
+fn text(units: Vec<Vec<u8>>) -> String {
+    units
+        .into_iter()
+        .map(|unit| String::from_utf8_lossy(&unit).into_owned())
+        .collect()
+}
+
+fn deliver(maildir: &Maildir, subject: &str) {
+    maildir
+        .deliver(
+            format!("Subject: {subject}\r\n\r\n{subject}\r\n").as_bytes(),
+            MaildirLimits::default(),
+        )
+        .unwrap();
+}
+
+fn inbox_with(subjects: &[&str]) -> (tempfile::TempDir, std::path::PathBuf, Maildir) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for subject in subjects {
+        deliver(&maildir, subject);
+    }
+    (root, path, maildir)
+}
+
+#[test]
+fn capabilities_list_rev2_and_the_new_extensions() {
+    let (_root, path, _) = inbox_with(&[]);
+    let mailbox = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+    let mut fresh =
+        ImapSession::new(mailbox, InMemoryAuthenticator::new(), ImapLimits::default()).unwrap();
+    let before = reply(&mut fresh, "c0 CAPABILITY\r\n");
+    assert!(before.contains("IMAP4rev1 IMAP4rev2"), "{before}");
+    assert!(before.contains("SASL-IR"), "{before}");
+    // COMPRESS and NOTIFY are for signed-in clients only.
+    assert!(
+        !before.contains("COMPRESS") && !before.contains("NOTIFY"),
+        "{before}"
+    );
+    assert!(reply(&mut fresh, "c1 COMPRESS DEFLATE\r\n").contains("c1 BAD"));
+
+    let mut session = session(&path);
+    let caps = reply(&mut session, "c2 CAPABILITY\r\n");
+    for wanted in [
+        "IMAP4rev2",
+        "UNSELECT",
+        "ESEARCH",
+        "SEARCHRES",
+        "BINARY",
+        "UTF8=ACCEPT",
+        "COMPRESS=DEFLATE",
+        "NOTIFY",
+        "LITERAL+",
+        "STATUS=SIZE",
+        "LIST-STATUS",
+    ] {
+        assert!(caps.contains(wanted), "{wanted} missing: {caps}");
+    }
+}
+
+#[test]
+fn rev2_answers_esearch_lists_on_select_and_drops_recent() {
+    let (_root, path, _) = inbox_with(&["one", "two", "three"]);
+    let mut session = session(&path);
+    // IMAP4rev1 behaviour until ENABLE.
+    let select = reply(&mut session, "s1 SELECT INBOX\r\n");
+    assert!(select.contains("* 0 RECENT"), "{select}");
+    assert!(!select.contains("* LIST"), "{select}");
+    let search = reply(&mut session, "s2 SEARCH ALL\r\n");
+    assert!(search.contains("* SEARCH 1 2 3\r\n"), "{search}");
+    // ESEARCH (RFC 4731) also works without IMAP4rev2.
+    let extended = reply(&mut session, "s3 SEARCH RETURN (MIN MAX COUNT) ALL\r\n");
+    assert!(
+        extended.contains("* ESEARCH (TAG \"s3\") MIN 1 MAX 3 COUNT 3\r\n"),
+        "{extended}"
+    );
+    assert!(reply(&mut session, "s4 SEARCH RETURN (FOO) ALL\r\n").contains("s4 BAD"));
+
+    let enabled = reply(&mut session, "e1 ENABLE IMAP4rev2\r\n");
+    assert!(enabled.contains("* ENABLED IMAP4REV2"), "{enabled}");
+    let select = reply(&mut session, "s5 SELECT INBOX\r\n");
+    assert!(select.contains("* OK [CLOSED]"), "{select}");
+    assert!(
+        select.contains("* LIST (\\HasNoChildren) \".\" \"INBOX\""),
+        "{select}"
+    );
+    assert!(!select.contains("RECENT"), "{select}");
+    let all = reply(&mut session, "u1 UID SEARCH ALL\r\n");
+    assert!(
+        all.contains("* ESEARCH (TAG \"u1\") UID ALL 1:3\r\n"),
+        "{all}"
+    );
+    assert!(!all.contains("* SEARCH"), "{all}");
+    // No match: ESEARCH is still sent, without ALL.
+    let none = reply(&mut session, "u2 SEARCH SUBJECT nothing\r\n");
+    assert!(none.contains("* ESEARCH (TAG \"u2\")\r\n"), "{none}");
+    let status = reply(&mut session, "t1 STATUS INBOX (MESSAGES DELETED SIZE)\r\n");
+    assert!(status.contains("MESSAGES 3 DELETED 0 SIZE "), "{status}");
+
+    // UNSELECT leaves the mailbox without expunging.
+    reply(&mut session, "d1 STORE 1 +FLAGS.SILENT (\\Deleted)\r\n");
+    assert!(reply(&mut session, "d2 UNSELECT\r\n").contains("d2 OK"));
+    assert!(reply(&mut session, "d3 UNSELECT\r\n").contains("d3 BAD"));
+    let status = reply(&mut session, "t2 STATUS INBOX (MESSAGES DELETED)\r\n");
+    assert!(status.contains("MESSAGES 3 DELETED 1"), "{status}");
+}
+
+#[test]
+fn searchres_saves_results_for_dollar_sets() {
+    let (_root, path, _) = inbox_with(&["one", "two", "three", "two again"]);
+    let mut session = session(&path);
+    reply(&mut session, "s1 SELECT INBOX\r\n");
+    // `$` before any SAVE is the empty set: OK and nothing found.
+    let empty = reply(&mut session, "f0 FETCH $ (UID)\r\n");
+    assert!(
+        empty.contains("f0 OK") && !empty.contains("FETCH ("),
+        "{empty}"
+    );
+    // SAVE alone sends no ESEARCH.
+    let saved = reply(&mut session, "s2 UID SEARCH RETURN (SAVE) SUBJECT two\r\n");
+    assert!(
+        !saved.contains("ESEARCH") && saved.contains("s2 OK"),
+        "{saved}"
+    );
+    let fetched = reply(&mut session, "f1 FETCH $ (UID)\r\n");
+    assert!(
+        fetched.contains("* 2 FETCH (UID 2)") && fetched.contains("* 4 FETCH (UID 4)"),
+        "{fetched}"
+    );
+    assert!(
+        !fetched.contains("UID 1)") && !fetched.contains("UID 3)"),
+        "{fetched}"
+    );
+    let searched = reply(&mut session, "s3 SEARCH RETURN (COUNT) $ SUBJECT again\r\n");
+    assert!(searched.contains("COUNT 1"), "{searched}");
+    let by_uid = reply(&mut session, "s4 UID SEARCH UID $\r\n");
+    assert!(by_uid.contains("* SEARCH 2 4\r\n"), "{by_uid}");
+    // SAVE with MIN alone keeps only the lowest message.
+    let min = reply(&mut session, "s5 SEARCH RETURN (SAVE MIN) ALL\r\n");
+    assert!(min.contains("* ESEARCH (TAG \"s5\") MIN 1\r\n"), "{min}");
+    let stored = reply(&mut session, "f2 UID STORE $ +FLAGS (\\Flagged)\r\n");
+    assert!(
+        stored.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged))"),
+        "{stored}"
+    );
+    assert_eq!(stored.matches("FETCH").count(), 1, "{stored}");
+    // A new selection forgets the saved result.
+    reply(&mut session, "s6 SELECT INBOX\r\n");
+    let cleared = reply(&mut session, "f3 FETCH $ (UID)\r\n");
+    assert!(!cleared.contains("FETCH ("), "{cleared}");
+}
+
+#[test]
+fn utf8_accept_names_mailboxes_in_utf8_and_stores_modified_utf7() {
+    let (_root, path, _) = inbox_with(&[]);
+    let mut session = session(&path);
+    assert!(reply(&mut session, "c1 CREATE Entw&APw-rfe\r\n").contains("c1 OK"));
+    let legacy = reply(&mut session, "l1 LIST \"\" *\r\n");
+    assert!(legacy.contains("\"Entw&APw-rfe\""), "{legacy}");
+    let refused = reply(&mut session, "p1 APPEND INBOX UTF8 (~{3}\r\nx\r\n)\r\n");
+    assert!(refused.contains("p1 BAD"), "{refused}");
+
+    assert!(reply(&mut session, "e1 ENABLE UTF8=ACCEPT\r\n").contains("ENABLED UTF8=ACCEPT"));
+    let list = reply(&mut session, "l2 LIST \"\" *\r\n");
+    assert!(list.contains("\"Entwürfe\""), "{list}");
+    assert!(reply(&mut session, "c2 CREATE \"Été & co\"\r\n").contains("c2 OK"));
+    assert!(path.join(".&AMk-t&AOk- &- co").is_dir());
+    let status = reply(&mut session, "t1 STATUS \"Été & co\" (MESSAGES)\r\n");
+    assert!(
+        status.contains("* STATUS \"Été & co\" (MESSAGES 0)"),
+        "{status}"
+    );
+    let message = "Subject: Grüße\r\n\r\nHallo\r\n";
+    let appended = reply(
+        &mut session,
+        &format!(
+            "p2 APPEND \"Été & co\" UTF8 (~{{{}}}\r\n{message})\r\n",
+            message.len()
+        ),
+    );
+    assert!(appended.contains("p2 OK [APPENDUID"), "{appended}");
+    assert!(reply(&mut session, "s1 SELECT \"Entwürfe\"\r\n").contains("s1 OK"));
+    let charset = reply(&mut session, "s2 SEARCH CHARSET UTF-8 ALL\r\n");
+    assert!(charset.contains("s2 BAD"), "{charset}");
+    let control = reply(&mut session, "c3 CREATE \"bad\u{85}name\"\r\n");
+    assert!(control.contains("c3 BAD"), "{control}");
+}
+
+#[test]
+fn binary_fetch_decodes_parts_and_accepts_literal8() {
+    let (_root, path, maildir) = inbox_with(&[]);
+    let message = "Subject: parts\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=C3=A9\r\n--b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC\r\n--b\r\nContent-Type: application/x-old\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\nbegin 644 x\r\n--b--\r\n";
+    maildir
+        .deliver(message.as_bytes(), MaildirLimits::default())
+        .unwrap();
+    let mut session = session(&path);
+    reply(&mut session, "s1 SELECT INBOX\r\n");
+    let units = session.receive(b"f1 FETCH 1 (BINARY.PEEK[1] BINARY.SIZE[2] BINARY.PEEK[2])\r\n");
+    let raw: Vec<u8> = units.concat();
+    let fetched = String::from_utf8_lossy(&raw);
+    assert!(fetched.contains("BINARY[1] {5}\r\ncafé"), "{fetched}");
+    assert!(fetched.contains("BINARY.SIZE[2] 3"), "{fetched}");
+    // NUL bytes need a literal8.
+    assert!(raw.windows(14).any(|w| w == b"BINARY[2] ~{3}"), "{fetched}");
+    assert!(
+        raw.windows(5).any(|w| w == b"\r\n\x00\x01\x02"),
+        "{fetched}"
+    );
+    assert!(!fetched.contains("\\Seen"), "{fetched}");
+    let partial = reply(&mut session, "f2 FETCH 1 (BINARY.PEEK[1]<1.2>)\r\n");
+    assert!(partial.contains("BINARY[1]<1> {2}\r\naf"), "{partial}");
+    let unknown = reply(&mut session, "f3 FETCH 1 (BINARY.PEEK[3])\r\n");
+    assert!(unknown.contains("f3 NO [UNKNOWN-CTE]"), "{unknown}");
+    assert!(reply(&mut session, "f4 FETCH 1 (BINARY[1.HEADER])\r\n").contains("f4 BAD"));
+    // BINARY (not PEEK) marks the message read.
+    let seen = reply(&mut session, "f5 FETCH 1 (BINARY[1] FLAGS)\r\n");
+    assert!(seen.contains("\\Seen"), "{seen}");
+    // APPEND takes a literal8 (RFC 3516 4.4).
+    let appended = session.receive(b"p1 APPEND INBOX ~{14}\r\nSubject: \x00\r\n\r\n\r\n");
+    assert!(text(appended).contains("p1 OK"));
+}
+
+#[test]
+fn compress_is_offered_once_and_stops_plain_parsing() {
+    let (_root, path, _) = inbox_with(&[]);
+    let mut session = session(&path);
+    assert!(reply(&mut session, "z1 COMPRESS GZIP\r\n").contains("z1 BAD"));
+    assert!(!session.take_compress());
+    // Commands pipelined after COMPRESS are not parsed as plain text.
+    let done = reply(&mut session, "z2 COMPRESS DEFLATE\r\nz3 NOOP\r\n");
+    assert!(done.contains("z2 OK") && !done.contains("z3"), "{done}");
+    assert!(session.take_compress());
+    assert!(!session.take_compress());
+    let caps = reply(&mut session, "c1 CAPABILITY\r\n");
+    assert!(!caps.contains("COMPRESS"), "{caps}");
+    assert!(reply(&mut session, "z4 COMPRESS DEFLATE\r\n").contains("z4 BAD"));
+}
+
+#[test]
+fn notify_reports_other_mailboxes_names_and_new_mail() {
+    let (_root, path, inbox) = inbox_with(&["old"]);
+    let work = Maildir::create(path.join(".Work")).unwrap();
+    let mut a = session(&path);
+    let mut b = session(&path);
+    assert!(!a.wants_poll());
+
+    // Rules of RFC 5465 5 and 6.1.
+    assert!(reply(&mut a, "n1 NOTIFY SET (selected (MessageNew))\r\n").contains("n1 BAD"));
+    assert!(reply(&mut a, "n2 NOTIFY SET (selected (MailboxName))\r\n").contains("n2 BAD"));
+    let bad_event = reply(&mut a, "n3 NOTIFY SET (personal (AnnotationChange))\r\n");
+    assert!(
+        bad_event.contains("n3 NO [BADEVENT (MessageNew MessageExpunge FlagChange"),
+        "{bad_event}"
+    );
+
+    let set = reply(
+        &mut a,
+        "n4 NOTIFY SET STATUS (selected (MessageNew (UID BODY[HEADER.FIELDS (SUBJECT)]) MessageExpunge FlagChange)) (personal (MessageNew MessageExpunge FlagChange MailboxName SubscriptionChange MailboxMetadataChange))\r\n",
+    );
+    assert!(set.contains("n4 OK"), "{set}");
+    assert!(
+        set.contains("* STATUS \"Work\" (MESSAGES 0 UIDNEXT 1 UIDVALIDITY "),
+        "{set}"
+    );
+    assert!(a.wants_poll());
+    assert!(reply(&mut a, "s1 SELECT INBOX\r\n").contains("s1 OK"));
+    assert!(a.idle_poll().is_empty());
+
+    // New mail in another mailbox: STATUS; in the selected one: EXISTS and
+    // the requested attributes (peeked).
+    deliver(&work, "report");
+    deliver(&inbox, "fresh");
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("* STATUS \"Work\" (MESSAGES 1 UIDNEXT 2 UIDVALIDITY "),
+        "{polled}"
+    );
+    assert!(polled.contains("* 2 EXISTS"), "{polled}");
+    assert!(
+        polled.contains("* 2 FETCH (UID 2 BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{polled}"
+    );
+    assert!(polled.contains("Subject: fresh"), "{polled}");
+    assert!(text(a.idle_poll()).is_empty());
+    let flags = reply(&mut a, "f1 FETCH 2 (FLAGS)\r\n");
+    assert!(!flags.contains("\\Seen"), "{flags}");
+
+    // Another session creates, (un)subscribes and annotates mailboxes.
+    assert!(reply(&mut b, "b1 CREATE News\r\n").contains("b1 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("* LIST (") && polled.contains("\"News\""),
+        "{polled}"
+    );
+    assert!(polled.contains("\\Subscribed"), "{polled}");
+    assert!(reply(&mut b, "b2 UNSUBSCRIBE News\r\n").contains("b2 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("\"News\"") && !polled.contains("\\Subscribed"),
+        "{polled}"
+    );
+    assert!(reply(&mut b, "b3 SETMETADATA Work (/private/comment \"x\")\r\n").contains("b3 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("* METADATA \"Work\" \"/private/comment\""),
+        "{polled}"
+    );
+    assert!(reply(&mut b, "b4 DELETE News\r\n").contains("b4 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("* LIST (\\NonExistent) \".\" \"News\""),
+        "{polled}"
+    );
+
+    // The client's own changes are not echoed back.
+    assert!(reply(&mut a, "c1 CREATE Mine\r\n").contains("c1 OK"));
+    assert!(reply(&mut a, "c2 APPEND Work {13}\r\nSubject: me\r\n\r\n").contains("c2 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        !polled.contains("Mine") && !polled.contains("Work"),
+        "{polled}"
+    );
+
+    // NOTIFY NONE ends it.
+    assert!(reply(&mut a, "n5 NOTIFY NONE\r\n").contains("n5 OK"));
+    assert!(!a.wants_poll());
+    deliver(&work, "later");
+    assert!(a.idle_poll().is_empty());
+}
+
+#[test]
+fn notify_selected_delayed_waits_for_a_command() {
+    let (_root, path, inbox) = inbox_with(&["old"]);
+    let mut a = session(&path);
+    reply(&mut a, "s1 SELECT INBOX\r\n");
+    let set = reply(
+        &mut a,
+        "n1 NOTIFY SET (selected-delayed (MessageNew MessageExpunge))\r\n",
+    );
+    assert!(set.contains("n1 OK"), "{set}");
+    deliver(&inbox, "fresh");
+    assert!(text(a.idle_poll()).is_empty());
+    // The pending change is not lost: NOOP reports it.
+    let noop = reply(&mut a, "n2 NOOP\r\n");
+    assert!(noop.contains("* 2 EXISTS"), "{noop}");
+    // During IDLE the delayed events are sent.
+    reply(&mut a, "i1 IDLE\r\n");
+    deliver(&inbox, "fresher");
+    let polled = text(a.idle_poll());
+    assert!(polled.contains("* 3 EXISTS"), "{polled}");
+    assert!(reply(&mut a, "DONE\r\n").contains("i1 OK"));
+}
