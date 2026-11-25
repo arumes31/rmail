@@ -605,10 +605,13 @@ dependency/            Dependency inventory and CVE audit
   IMAP4rev2 (RFC 9051) next to IMAP4rev1: after `ENABLE IMAP4rev2` SEARCH
   answers ESEARCH, SELECT adds the mailbox's LIST reply and `[CLOSED]`, and
   RECENT is no longer sent. Also UNSELECT, ESEARCH and SEARCHRES
-  (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), BINARY (decoded `BINARY[part]`,
-  `BINARY.SIZE`, `~{n}` literals in APPEND), SASL-IR, UTF8=ACCEPT (UTF-8
-  mailbox names and `APPEND ... UTF8 (~{n})`; names stay modified UTF-7 on
-  disk, as Dovecot keeps them, so older clients see the same folders),
+  (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), the FETCH side of BINARY that
+  IMAP4rev2 includes (decoded `BINARY[part]`, `BINARY.SIZE`; the BINARY
+  capability is not offered, as APPEND refuses NUL bytes), SASL-IR,
+  UTF8=ACCEPT (UTF-8 mailbox names and `APPEND ... UTF8 (~{n})`; names stay
+  modified UTF-7 on disk, as Dovecot keeps them, so older clients see the
+  same folders; a stored name that is not canonical modified UTF-7, such as
+  `R&D` from the webmail, is shown and opened as stored),
   COMPRESS=DEFLATE (after sign-in) and NOTIFY. NOTIFY checks the watched
   mailboxes every 20 s (as IDLE does) and sends STATUS for new, expunged and
   re-flagged mail in other mailboxes, EXISTS/EXPUNGE/FETCH for the selected

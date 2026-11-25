@@ -48,6 +48,13 @@ fn flush(out: &mut String, pending: &mut Vec<u16>) {
     pending.clear();
 }
 
+/// [`decode`], only when [`encode`] gives `name` back: a stored name that is
+/// not canonical modified UTF-7 (`R&D` from the webmail, `&AOQ-&AOQ-`) is
+/// shown and addressed as stored, so it stays reachable.
+pub fn decode_canonical(name: &str) -> Option<String> {
+    decode(name).filter(|decoded| encode(decoded) == name)
+}
+
 /// Modified UTF-7 name to UTF-8, or `None` when it is not valid modified
 /// UTF-7 (such a name is then shown as stored).
 pub fn decode(name: &str) -> Option<String> {
@@ -89,8 +96,12 @@ pub fn decode(name: &str) -> Option<String> {
             return None;
         }
         let text = String::from_utf16(&units).ok()?;
-        // Printable ASCII must not be encoded (no alternate spellings).
-        if text.chars().any(|c| (' '..='~').contains(&c)) {
+        // Printable ASCII must not be encoded (no alternate spellings), and
+        // a UTF-8 name never carries controls or line/paragraph separators
+        // (RFC 6855 3): such a name is shown as stored.
+        if text.chars().any(|c| {
+            (' '..='~').contains(&c) || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+        }) {
             return None;
         }
         out.push_str(&text);
@@ -131,5 +142,14 @@ mod tests {
         assert_eq!(decode("&U,BTFw"), None);
         assert_eq!(decode("&A-"), None);
         assert_eq!(decode("caf\u{e9}"), None);
+        // Controls and separators never reach a UTF-8 client.
+        assert_eq!(decode("a&AAk-b"), None); // TAB
+        assert_eq!(decode_canonical("R&D"), None);
+        assert_eq!(decode_canonical("&AOQ-&AOQ-"), None);
+        assert_eq!(decode("&AOQ-&AOQ-").as_deref(), Some("ää"));
+        assert_eq!(decode_canonical("&AOQA5A-").as_deref(), Some("ää"));
+        assert_eq!(decode(&encode("x\u{85}")), None);
+        assert_eq!(decode(&encode("x\u{2028}")), None);
+        assert_eq!(decode(&encode("x\u{2029}")), None);
     }
 }

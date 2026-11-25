@@ -161,7 +161,7 @@ const MAX_SEARCH_STRING_BYTES: usize = 1024;
 /// Extensions offered after sign-in.
 const AUTHENTICATED_CAPABILITIES: &str = "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE \
      CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+ STATUS=SIZE \
-     LIST-EXTENDED LIST-STATUS UNSELECT ESEARCH SEARCHRES BINARY UTF8=ACCEPT NOTIFY";
+     LIST-EXTENDED LIST-STATUS UNSELECT ESEARCH SEARCHRES UTF8=ACCEPT NOTIFY";
 
 /// Most mailboxes one NOTIFY SET may watch (`NO [NOTIFICATIONOVERFLOW]`).
 const MAX_NOTIFY_MAILBOXES: usize = 1000;
@@ -1852,6 +1852,9 @@ struct ListOptions {
     return_subscribed: bool,
     /// RETURN (STATUS (...)), RFC 5819.
     status: Option<Vec<StatusItem>>,
+    /// Patterns are stored names compared literally (no wildcards): the
+    /// LIST reply of one known mailbox.
+    exact: bool,
 }
 
 /// `SELECT mailbox (QRESYNC (uidvalidity modseq [known-uids]))`; the
@@ -1960,19 +1963,19 @@ fn parse_command(
                     return Err(ParseError::invalid("RECURSIVEMATCH needs SUBSCRIBED"));
                 }
             }
-            let reference = cursor.mailbox_name()?;
+            let reference = cursor.list_pattern()?;
             let mut patterns = Vec::new();
             if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
                 cursor.next();
                 while !cursor.peek_rparen() {
-                    patterns.push(cursor.mailbox_name()?);
+                    patterns.push(cursor.list_pattern()?);
                     if patterns.len() > limits.max_status_items {
                         return Err(ParseError::invalid("Too many patterns"));
                     }
                 }
                 cursor.next();
             } else {
-                patterns.push(cursor.mailbox_name()?);
+                patterns.push(cursor.list_pattern()?);
             }
             if patterns.is_empty() || patterns.iter().any(String::is_empty) {
                 return Err(ParseError::invalid("Invalid mailbox pattern"));
@@ -2244,6 +2247,22 @@ impl<'a> Cursor<'a> {
     }
 
     fn mailbox_name(&mut self) -> Result<String, ParseError> {
+        let name = self.list_pattern()?;
+        // An ASCII name that is not canonical modified UTF-7 (`R&D` stored
+        // by the webmail) is meant as stored; re-encoding `&` would miss it.
+        if !self.utf8 || (name.is_ascii() && crate::imap_utf7::decode_canonical(&name).is_none()) {
+            return Ok(name);
+        }
+        let stored = crate::imap_utf7::encode(&name);
+        if stored.len() > self.limits.max_mailbox_name_bytes {
+            return Err(ParseError::invalid("Invalid mailbox name"));
+        }
+        Ok(stored)
+    }
+
+    /// A mailbox name as sent: LIST/LSUB patterns stay UTF-8 in a UTF-8
+    /// session and are matched against decoded names.
+    fn list_pattern(&mut self) -> Result<String, ParseError> {
         let value = self.astring()?;
         let name = String::from_utf8(value)
             .map_err(|_| ParseError::invalid("Invalid UTF-8 in mailbox name"))?;
@@ -2264,11 +2283,7 @@ impl<'a> Cursor<'a> {
         {
             return Err(ParseError::invalid("Invalid mailbox name"));
         }
-        let stored = crate::imap_utf7::encode(&name);
-        if stored.len() > self.limits.max_mailbox_name_bytes {
-            return Err(ParseError::invalid("Invalid mailbox name"));
-        }
-        Ok(stored)
+        Ok(name)
     }
 
     fn expect_lparen(&mut self) -> Result<(), ParseError> {
@@ -2316,14 +2331,8 @@ impl<'a> Cursor<'a> {
             }
             ret = Some(options);
         }
-        // RFC 6855 3: after ENABLE UTF8=ACCEPT a charset is a conflict.
-        if self.utf8
-            && matches!(self.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("CHARSET"))
-        {
-            return Err(ParseError::invalid(
-                "CHARSET is not allowed with UTF8=ACCEPT",
-            ));
-        }
+        // CHARSET UTF-8/US-ASCII stays accepted after ENABLE (RFC 9051
+        // 6.4.4); others get NO [BADCHARSET].
         let criteria = self.search_criteria()?;
         Ok(Command::Search { uid, criteria, ret })
     }
@@ -4013,6 +4022,14 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if utf8 && !self.utf8 {
                     return vec![tagged_bad(&tag, "UTF8=ACCEPT is not enabled")];
                 }
+                // A stored NUL would reach IMAP4rev1 clients in a plain
+                // literal; binary content has to be MIME-encoded.
+                if message.contains(&0) {
+                    return vec![tagged_no(
+                        &tag,
+                        "[CANNOT] Message contains NUL bytes; MIME-encode binary content",
+                    )];
+                }
                 let target = mailbox.clone();
                 let out = self.handle_append(tag, mailbox, flags, date, message);
                 self.notify_refresh_status(&target);
@@ -4672,9 +4689,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut entries: Vec<MailboxEntry> = names
             .into_iter()
             .filter(|entry| {
+                if options.exact {
+                    return patterns.iter().any(|name| {
+                        *name == entry.name
+                            || (name.eq_ignore_ascii_case("INBOX")
+                                && entry.name.eq_ignore_ascii_case("INBOX"))
+                    });
+                }
+                // A UTF-8 session's patterns are UTF-8 (wildcards and
+                // non-ASCII mixed), so they match the names it is shown.
+                let shown = self.name_out(&entry.name);
                 resolved
                     .iter()
-                    .any(|pattern| glob_matches(pattern, &entry.name, delimiter))
+                    .any(|pattern| glob_matches(pattern, &shown, delimiter))
             })
             .collect();
         entries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -5706,11 +5733,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             } else {
                 message
             };
-            if effective.iter().any(|item| {
-                matches!(item, FetchItem::Binary { part, .. } if binary_data(message, part).is_none())
-            }) {
-                out.push(tagged_no(&tag, "[UNKNOWN-CTE] Cannot decode this part"));
-                return out;
+            // BINARY content, decoded once for the check and the reply.
+            let mut decoded = Vec::with_capacity(effective.len());
+            for item in &effective {
+                decoded.push(match item {
+                    FetchItem::Binary { part, .. } => match binary_data(message, part) {
+                        Some(data) => Some(data),
+                        None => {
+                            out.push(tagged_no(&tag, "[UNKNOWN-CTE] Cannot decode this part"));
+                            return out;
+                        }
+                    },
+                    _ => None,
+                });
             }
             let mut flags = message.flags.clone();
             let wants_unpeeked_body = effective.iter().any(FetchItem::sets_seen);
@@ -5750,7 +5785,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if item_index > 0 {
                     response.push(b' ');
                 }
-                response.extend_from_slice(&render_fetch_item(item, message, &flags));
+                match (item, decoded[item_index].take()) {
+                    (
+                        FetchItem::Binary {
+                            size,
+                            part,
+                            partial,
+                            ..
+                        },
+                        Some(data),
+                    ) => response.extend_from_slice(&render_binary(*size, part, *partial, data)),
+                    _ => response.extend_from_slice(&render_fetch_item(item, message, &flags)),
+                }
             }
             response.extend_from_slice(b")\r\n");
             used = used.saturating_add(response.len());
@@ -6120,7 +6166,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     /// A stored (modified UTF-7) name as the client expects it.
     fn name_out(&self, name: &str) -> String {
         if self.utf8 {
-            crate::imap_utf7::decode(name).unwrap_or_else(|| name.to_owned())
+            crate::imap_utf7::decode_canonical(name).unwrap_or_else(|| name.to_owned())
         } else {
             name.to_owned()
         }
@@ -6131,6 +6177,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     fn list_line(&mut self, name: &str, subscribed: bool) -> Option<Vec<u8>> {
         let options = ListOptions {
             return_subscribed: subscribed,
+            exact: true,
             ..ListOptions::default()
         };
         let lines = self.handle_list(
@@ -6980,6 +7027,27 @@ fn binary_data(message: &Message, part: &[u32]) -> Option<Vec<u8>> {
     }
 }
 
+/// `BINARY.SIZE[part] n` or `BINARY[part]<origin> {n}` for decoded `data`.
+fn render_binary(size: bool, part: &[u32], partial: Option<Partial>, mut data: Vec<u8>) -> Vec<u8> {
+    let path: Vec<String> = part.iter().map(u32::to_string).collect();
+    let path = path.join(".");
+    if size {
+        return format!("BINARY.SIZE[{path}] {}", data.len()).into_bytes();
+    }
+    let mut name = format!("BINARY[{path}]");
+    if let Some(partial) = partial {
+        let start = partial.start.min(data.len());
+        let end = start.saturating_add(partial.count).min(data.len());
+        data = data[start..end].to_vec();
+        let _ = write!(name, "<{}>", partial.start);
+    }
+    // Content with NUL needs a literal8 (RFC 3516 4.2).
+    let marker = if data.contains(&0) { "~" } else { "" };
+    let mut output = format!("{name} {marker}{{{}}}\r\n", data.len()).into_bytes();
+    output.extend_from_slice(&data);
+    output
+}
+
 fn render_fetch_item(item: &FetchItem, message: &Message, flags: &[String]) -> Vec<u8> {
     match item {
         FetchItem::Flags => format!("FLAGS ({})", render_flags(flags)).into_bytes(),
@@ -7017,26 +7085,12 @@ fn render_fetch_item(item: &FetchItem, message: &Message, flags: &[String]) -> V
             part,
             partial,
             ..
-        } => {
-            let path: Vec<String> = part.iter().map(u32::to_string).collect();
-            let path = path.join(".");
-            let mut data = binary_data(message, part).unwrap_or_default();
-            if *size {
-                return format!("BINARY.SIZE[{path}] {}", data.len()).into_bytes();
-            }
-            let mut name = format!("BINARY[{path}]");
-            if let Some(partial) = partial {
-                let start = partial.start.min(data.len());
-                let end = start.saturating_add(partial.count).min(data.len());
-                data = data[start..end].to_vec();
-                let _ = write!(name, "<{}>", partial.start);
-            }
-            // Content with NUL needs a literal8 (RFC 3516 4.2).
-            let marker = if data.contains(&0) { "~" } else { "" };
-            let mut output = format!("{name} {marker}{{{}}}\r\n", data.len()).into_bytes();
-            output.extend_from_slice(&data);
-            output
-        }
+        } => render_binary(
+            *size,
+            part,
+            *partial,
+            binary_data(message, part).unwrap_or_default(),
+        ),
         FetchItem::Envelope => {
             let (header, _) = crate::imap_mime::split(&message.raw);
             format!("ENVELOPE {}", crate::imap_mime::envelope(header)).into_bytes()

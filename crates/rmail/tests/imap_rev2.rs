@@ -70,7 +70,6 @@ fn capabilities_list_rev2_and_the_new_extensions() {
         "UNSELECT",
         "ESEARCH",
         "SEARCHRES",
-        "BINARY",
         "UTF8=ACCEPT",
         "COMPRESS=DEFLATE",
         "NOTIFY",
@@ -80,6 +79,8 @@ fn capabilities_list_rev2_and_the_new_extensions() {
     ] {
         assert!(caps.contains(wanted), "{wanted} missing: {caps}");
     }
+    // Only the FETCH side of BINARY (IMAP4rev2) is there; APPEND refuses NUL.
+    assert!(!caps.contains(" BINARY"), "{caps}");
 }
 
 #[test]
@@ -204,8 +205,11 @@ fn utf8_accept_names_mailboxes_in_utf8_and_stores_modified_utf7() {
     );
     assert!(appended.contains("p2 OK [APPENDUID"), "{appended}");
     assert!(reply(&mut session, "s1 SELECT \"Entwürfe\"\r\n").contains("s1 OK"));
+    // RFC 9051 6.4.4 keeps CHARSET UTF-8/US-ASCII; others are NO.
     let charset = reply(&mut session, "s2 SEARCH CHARSET UTF-8 ALL\r\n");
-    assert!(charset.contains("s2 BAD"), "{charset}");
+    assert!(charset.contains("s2 OK"), "{charset}");
+    let charset = reply(&mut session, "s3 SEARCH CHARSET KOI8-R ALL\r\n");
+    assert!(charset.contains("s3 NO [BADCHARSET"), "{charset}");
     let control = reply(&mut session, "c3 CREATE \"bad\u{85}name\"\r\n");
     assert!(control.contains("c3 BAD"), "{control}");
 }
@@ -239,9 +243,12 @@ fn binary_fetch_decodes_parts_and_accepts_literal8() {
     // BINARY (not PEEK) marks the message read.
     let seen = reply(&mut session, "f5 FETCH 1 (BINARY[1] FLAGS)\r\n");
     assert!(seen.contains("\\Seen"), "{seen}");
-    // APPEND takes a literal8 (RFC 3516 4.4).
-    let appended = session.receive(b"p1 APPEND INBOX ~{14}\r\nSubject: \x00\r\n\r\n\r\n");
-    assert!(text(appended).contains("p1 OK"));
+    // A literal8 parses, but NUL bytes are refused: IMAP4rev1 clients would
+    // get them in plain literals.
+    let appended = text(session.receive(b"p1 APPEND INBOX ~{14}\r\nSubject: \x00\r\n\r\n\r\n"));
+    assert!(appended.contains("p1 NO [CANNOT]"), "{appended}");
+    let appended = text(session.receive(b"p2 APPEND INBOX ~{14}\r\nSubject: x\r\n\r\n\r\n"));
+    assert!(appended.contains("p2 OK"), "{appended}");
 }
 
 #[test]
@@ -373,4 +380,75 @@ fn notify_selected_delayed_waits_for_a_command() {
     let polled = text(a.idle_poll());
     assert!(polled.contains("* 3 EXISTS"), "{polled}");
     assert!(reply(&mut a, "DONE\r\n").contains("i1 OK"));
+}
+
+#[test]
+fn utf8_sessions_keep_legacy_names_reachable_and_safe() {
+    let (_root, path, _) = inbox_with(&["one"]);
+    // Stored by others: a raw name (webmail), a non-canonical form, a name
+    // hiding a TAB, and wildcard characters.
+    for name in [
+        "R&D",
+        "&AOQ-&AOQ-",
+        "a&AAk-b",
+        "x*y",
+        "Entw&APw-rfe",
+        "Entw&APw-rfe.Alt",
+    ] {
+        Maildir::create(path.join(format!(".{name}"))).unwrap();
+    }
+    let mut session = session(&path);
+    reply(&mut session, "e1 ENABLE IMAP4rev2\r\n");
+    let list = reply(&mut session, "l1 LIST \"\" *\r\n");
+    assert!(list.contains("\"R&D\"\r\n"), "{list}");
+    assert!(list.contains("\"&AOQ-&AOQ-\"\r\n"), "{list}");
+    assert!(list.contains("\"a&AAk-b\"\r\n"), "{list}");
+    assert!(!list.contains('\t'), "{list}");
+    assert!(list.contains("\"Entwürfe\""), "{list}");
+    // Shown as stored, they open as stored.
+    for (tag, name) in [("s1", "R&D"), ("s2", "&AOQ-&AOQ-"), ("s3", "a&AAk-b")] {
+        let select = reply(&mut session, &format!("{tag} SELECT \"{name}\"\r\n"));
+        assert!(select.contains(&format!("{tag} OK")), "{select}");
+    }
+    // The SELECT LIST line is the exact mailbox, even with wildcards in it.
+    let select = reply(&mut session, "s4 SELECT \"x*y\"\r\n");
+    assert!(select.contains("\".\" \"x*y\"\r\n"), "{select}");
+    assert_eq!(select.matches("* LIST").count(), 1, "{select}");
+    // Wildcards and non-ASCII mix in UTF-8 patterns.
+    let list = reply(&mut session, "l2 LIST \"\" \"Entwü%\"\r\n");
+    assert!(list.contains("\"Entwürfe\""), "{list}");
+    assert!(!list.contains("Alt"), "{list}");
+    let list = reply(&mut session, "l3 LIST \"\" \"*ürfe.A*\"\r\n");
+    assert!(list.contains("\"Entwürfe.Alt\""), "{list}");
+}
+
+#[test]
+fn compress_after_a_deferred_login_drops_pipelined_plain_input() {
+    let (_root, path, _) = inbox_with(&[]);
+    let mailbox = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+    let mut session =
+        ImapSession::new(mailbox, InMemoryAuthenticator::new(), ImapLimits::default())
+            .unwrap()
+            .with_deferred_auth(true);
+    assert!(
+        reply(
+            &mut session,
+            "a LOGIN ann secret\r\nb COMPRESS DEFLATE\r\nc NOOP\r\n"
+        )
+        .is_empty()
+    );
+    let login = session.take_deferred_login().unwrap();
+    let done = text(session.complete_deferred_login(
+        login,
+        rmail::imap::DeferredLoginResult::Approved(rmail::imap::AuthenticatedUser {
+            username: "ann".into(),
+            domain: None,
+        }),
+    ));
+    assert!(
+        done.contains("a OK") && done.contains("b OK DEFLATE active"),
+        "{done}"
+    );
+    assert!(!done.contains("c OK"), "{done}");
+    assert!(session.take_compress());
 }
