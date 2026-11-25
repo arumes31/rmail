@@ -698,7 +698,13 @@ dependency/            Dependency inventory and CVE audit
   the mailbox crosses 80 % and 95 % of its quota; they need `QUOTA_STORE_DIR`
   and use the usage of the last recalculation (`QUOTA_STATE_INTERVAL_SECS`).
 - **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
-  autodiscover and autoconfig for mail clients.
+  autodiscover and autoconfig for mail clients. ActiveSync (protocol 14.1)
+  sets the out-of-office reply from the phone (the same vacation setting as
+  webmail; refused while a hand-written Sieve script is active, no scheduled
+  replies, one reply for internal and external senders) and searches the address book of the user's own domain (up to 100
+  results). Drafts written on the phone (Sync Add/Change in Drafts, without
+  attachments) are filed like webmail drafts, but clients only send these
+  with protocol 16, which is not advertised yet.
 - **JMAP (minimal, off by default)**: with `JMAP_ENABLED=true`, a JMAP
   Core (RFC 8620) + Mail (RFC 8621) endpoint for the signed-in mailbox only:
   `GET /.well-known/jmap` (Session), `POST /jmap/api` and

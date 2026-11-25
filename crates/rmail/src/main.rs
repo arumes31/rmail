@@ -634,7 +634,9 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             )
             .with_dav_root(layout.root.join("dav"))
-            .with_learner(spam_learner.clone()),
+            .with_learner(spam_learner.clone())
+            .with_sieve(sieve_library.clone())
+            .with_pool(pool.clone()),
         );
         // DAV and ActiveSync take Basic credentials on every request: rate-limit
         // them per client IP, and the guard's client address feeds the

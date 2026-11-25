@@ -1,7 +1,11 @@
 //! ActiveSync (protocol 14.1, MS-ASCMD) for mail on phones:
 //! FolderSync, Sync (new mail, read flags, deletes, fetch), Ping (push),
 //! SendMail / SmartReply / SmartForward, MoveItems, GetItemEstimate,
-//! ItemOperations (bodies, attachments), Settings and a no-op Provision.
+//! ItemOperations (bodies, attachments), Settings (with Oof: the webmail
+//! vacation reply), Search (GAL of the user's own domain) and Provision.
+//! Drafts saved with Sync Add/Change in Drafts are handled, but 16.x
+//! clients would send them and 16.x is not advertised (calendar and
+//! AirSyncBase changes are not mapped).
 //!
 //! ```text
 //! OPTIONS|POST /Microsoft-Server-ActiveSync?Cmd=…&DeviceId=…&DeviceType=…
@@ -56,7 +60,7 @@ use crate::wbxml::{self, Element};
 
 const PATH: &str = "/Microsoft-Server-ActiveSync";
 const VERSIONS: &str = "2.5,12.0,12.1,14.0,14.1";
-const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,MoveItems,GetItemEstimate,Settings,Ping,ItemOperations,Provision,MeetingResponse";
+const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,MoveItems,GetItemEstimate,Settings,Search,Ping,ItemOperations,Provision,MeetingResponse";
 const WBXML: &str = "application/vnd.ms-sync.wbxml";
 const MAX_REQUEST: usize = 60 * 1024 * 1024; // 50 MiB SendMail plus WBXML framing
 /// Bodies up to this size are read without a large-body slot.
@@ -67,6 +71,16 @@ const LARGE_BODY_PER_USER: usize = 2;
 /// Partnerships idle this long are pruned when the device cap is reached.
 const STALE_DEVICE_SECS: u64 = 90 * 24 * 3600;
 const MAX_WINDOW: usize = 200;
+/// Draft bodies a phone may save (webmail shows at most 2 MiB of text).
+const MAX_DRAFT_BODY: usize = 2 * 1024 * 1024;
+/// ApplicationData elements that edit a draft rather than flags.
+const DRAFT_FIELDS: [&str; 5] = [
+    "Email:To",
+    "Email:Cc",
+    "Email:Subject",
+    "AirSyncBase:Body",
+    "Email2:Bcc",
+];
 const PING_CHECK: Duration = Duration::from_secs(20);
 /// Partnerships per user; each one is a state directory on disk.
 const MAX_DEVICES: usize = 50;
@@ -82,6 +96,10 @@ pub struct ActiveSync {
     dav_root: Option<PathBuf>,
     /// Trains rspamd on moves into and out of Junk, like IMAP and webmail.
     learner: Option<crate::spam_learn::Learner>,
+    /// The users' Sieve scripts: out of office, shared with webmail.
+    sieve: Option<Arc<crate::sieve_store::SieveLibrary>>,
+    /// Directory for the address book (Search in the GAL).
+    pool: Option<sqlx::PgPool>,
 }
 
 impl ActiveSync {
@@ -101,6 +119,8 @@ impl ActiveSync {
             stop,
             dav_root: None,
             learner: None,
+            sieve: None,
+            pool: None,
         }
     }
 
@@ -112,6 +132,16 @@ impl ActiveSync {
     /// Sync contacts and the default calendar from the DAV store.
     pub fn with_dav_root(mut self, dav_root: PathBuf) -> Self {
         self.dav_root = Some(dav_root);
+        self
+    }
+
+    pub fn with_sieve(mut self, sieve: Option<Arc<crate::sieve_store::SieveLibrary>>) -> Self {
+        self.sieve = sieve;
+        self
+    }
+
+    pub fn with_pool(mut self, pool: sqlx::PgPool) -> Self {
+        self.pool = Some(pool);
         self
     }
 
@@ -462,7 +492,12 @@ async fn endpoint(
                 .await
         }
         "Ping" => session.ping(request).await,
-        "Settings" => settings(&session.address, request.as_ref()),
+        "Settings" => {
+            session
+                .blocking(move |s| s.settings(request.as_ref()))
+                .await
+        }
+        "Search" => session.search(request).await,
         "Provision" => provision(request.as_ref(), &state.state_root, &session.device_dir),
         "SendMail" | "SmartReply" | "SmartForward" => {
             let save = query.save_in_sent.eq_ignore_ascii_case("T");
@@ -583,6 +618,10 @@ struct CollectionState {
     filter_days: Option<u64>,
     body_type: u8,
     truncation: Option<usize>,
+    /// ClientId -> UID of the drafts the last Add request filed, so a
+    /// retried request answers with them instead of filing copies.
+    #[serde(default)]
+    added: BTreeMap<String, u32>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -785,7 +824,43 @@ impl Session {
             let deletes_as_moves = request
                 .child_text("AirSync:DeletesAsMoves")
                 .is_none_or(|v| v != "0");
+            let mut drafts = 0usize;
+            let mut added_now = BTreeMap::new();
             for command in &commands.children {
+                if command.name == "AirSync:Add" {
+                    let client_id = command.child_text("AirSync:ClientId").unwrap_or("");
+                    drafts += 1;
+                    let retried = state
+                        .added
+                        .get(client_id)
+                        .copied()
+                        .filter(|uid| snapshot.messages.iter().any(|m| m.uid == *uid));
+                    let saved = if client_id.is_empty() || client_id.len() > 64 {
+                        Err("6")
+                    } else if drafts > MAX_WINDOW {
+                        Err("5")
+                    } else if let Some(uid) = retried {
+                        Ok(uid)
+                    } else {
+                        self.save_draft(mailbox, folder, command, None)
+                    };
+                    if let Ok(uid) = saved {
+                        added_now.insert(client_id.to_owned(), uid);
+                    }
+                    let mut added = Element::new("AirSync:Add")
+                        .with(Element::text("AirSync:ClientId", client_id));
+                    match saved {
+                        Ok(uid) => {
+                            // Held already, so it is not sent back as a new item.
+                            held.insert(uid, true);
+                            added.push(Element::text("AirSync:ServerId", server_id(folder, uid)));
+                            added.push(Element::text("AirSync:Status", "1"));
+                        }
+                        Err(status) => added.push(Element::text("AirSync:Status", status)),
+                    }
+                    responses.push(added);
+                    continue;
+                }
                 let Some(uid) = command
                     .child_text("AirSync:ServerId")
                     .and_then(|id| uid_of(id, folder))
@@ -828,6 +903,30 @@ impl Session {
                                 flags: vec!["\\Flagged".into()],
                             });
                         }
+                        let edited = command.child("Email2:Send").is_some()
+                            || data.is_some_and(|d| {
+                                d.children.iter().any(|c| DRAFT_FIELDS.contains(&c.name))
+                            });
+                        if edited {
+                            drafts += 1;
+                            let saved = if drafts > MAX_WINDOW {
+                                Err("5")
+                            } else {
+                                self.save_draft(mailbox, folder, command, Some(uid))
+                            };
+                            // The old UID stays held: this response deletes it
+                            // and adds the new copy.
+                            if let Err(status) = saved {
+                                responses.push(
+                                    Element::new("AirSync:Change")
+                                        .with(Element::text(
+                                            "AirSync:ServerId",
+                                            server_id(folder, uid),
+                                        ))
+                                        .with(Element::text("AirSync:Status", status)),
+                                );
+                            }
+                        }
                     }
                     "AirSync:Delete" => {
                         let trash = "Trash";
@@ -855,6 +954,9 @@ impl Session {
                     }
                     _ => {}
                 }
+            }
+            if !added_now.is_empty() {
+                state.added = added_now;
             }
         }
         // Server -> phone changes.
@@ -967,6 +1069,103 @@ impl Session {
             element.push(Element::new("AirSync:MoreAvailable"));
         }
         element
+    }
+
+    /// A draft written on the phone (EAS 16 Sync Add/Change in Drafts), filed
+    /// like webmail drafts; `Err` is the item status.
+    /// shortcut: no attachments or Email2:Send (phones send with SendMail); an
+    /// edit gets a new UID (Delete + Add on the phone) and loses In-Reply-To/
+    /// References, and a retried edit gets status 8 (the old UID is gone).
+    /// Fix these before advertising 16.x.
+    fn save_draft(
+        &self,
+        mailbox: &mut UserMailbox,
+        folder: &str,
+        command: &Element,
+        replace: Option<u32>,
+    ) -> Result<u32, &'static str> {
+        // Send sits beside ApplicationData (MS-ASEMAIL); only plain and HTML
+        // bodies are mapped. Both refused before anything is touched.
+        let data = command.child("AirSync:ApplicationData").ok_or("6")?;
+        let body_type = data
+            .child("AirSyncBase:Body")
+            .map(|b| b.child_text("AirSyncBase:Type"));
+        if folder != "Drafts"
+            || command.child("Email2:Send").is_some()
+            || body_type.is_some_and(|t| !matches!(t, Some("1" | "2")))
+        {
+            return Err("6");
+        }
+        let old = match replace {
+            Some(uid) => Some(load_message(mailbox, folder, uid).ok_or("8")?),
+            None => None,
+        };
+        // Rebuilding would drop attachments and inline images: refuse the edit.
+        if old.as_ref().is_some_and(|m| {
+            crate::mime::parts(&m.raw)
+                .iter()
+                .any(|p| p.attachment || p.content_id.is_some())
+        }) {
+            return Err("6");
+        }
+        // Fields the phone left out keep their stored value.
+        let raw = old.as_ref().map_or(&[][..], |m| &m.raw[..]);
+        let fields = crate::mime::header_fields(crate::mime::split(raw).0);
+        let pick = |element: &str, header: &str| match data.child(element) {
+            Some(value) => value.value().unwrap_or_default(),
+            None => crate::mime::header(&fields, header)
+                .map(crate::mime::decode_words)
+                .unwrap_or_default(),
+        };
+        let (text, html) = match data.child("AirSyncBase:Body") {
+            Some(body) => {
+                let content = body
+                    .child("AirSyncBase:Data")
+                    .and_then(Element::value)
+                    .unwrap_or_default();
+                if content.len() > MAX_DRAFT_BODY {
+                    return Err("6");
+                }
+                if body.child_text("AirSyncBase:Type") == Some("2") {
+                    (strip_html(&content), Some(content))
+                } else {
+                    (content, None)
+                }
+            }
+            None => {
+                let parts = old
+                    .as_ref()
+                    .map(|m| crate::mime::parts(&m.raw))
+                    .unwrap_or_default();
+                let text = |media: &str| {
+                    parts
+                        .iter()
+                        .find(|p| !p.attachment && p.media_type == media)
+                        .map(crate::mime::Part::text)
+                };
+                (text("text/plain").unwrap_or_default(), text("text/html"))
+            }
+        };
+        let message = crate::webmail::compose_draft(
+            &self.address,
+            addresses(&pick("Email:To", "to")),
+            addresses(&pick("Email:Cc", "cc")),
+            addresses(&pick("Email2:Bcc", "bcc")),
+            pick("Email:Subject", "subject"),
+            text,
+            html,
+        )
+        .map_err(|_| "6")?;
+        match crate::webmail::file_draft(
+            &self.state.mail_root,
+            &self.address,
+            mailbox,
+            &message,
+            replace,
+        ) {
+            Ok(Some(uid)) => Ok(uid),
+            _ => Err("5"),
+        }
     }
 
     // ---- GetItemEstimate ----
@@ -1712,29 +1911,239 @@ pub(crate) fn addresses(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn settings(address: &str, request: Option<&Element>) -> Response {
-    let mut root = Element::new("Settings:Settings").with(Element::text("Settings:Status", "1"));
-    if let Some(request) = request {
-        if request.child("Settings:DeviceInformation").is_some() {
-            root.push(
-                Element::new("Settings:DeviceInformation")
-                    .with(Element::text("Settings:Status", "1")),
+/// GAL results per Search (MS-ASCMD caps a Range at 100) and rows scanned.
+const MAX_GAL: usize = 100;
+const GAL_SCAN: usize = 1000;
+
+impl Session {
+    fn settings(&self, request: Option<&Element>) -> Response {
+        let mut root =
+            Element::new("Settings:Settings").with(Element::text("Settings:Status", "1"));
+        if let Some(request) = request {
+            if let Some(oof) = request.child("Settings:Oof") {
+                root.push(self.oof(oof));
+            }
+            if request.child("Settings:DeviceInformation").is_some() {
+                root.push(
+                    Element::new("Settings:DeviceInformation")
+                        .with(Element::text("Settings:Status", "1")),
+                );
+            }
+            if request.child("Settings:UserInformation").is_some() {
+                root.push(
+                    Element::new("Settings:UserInformation")
+                        .with(Element::text("Settings:Status", "1"))
+                        .with(
+                            Element::new("Settings:Get").with(
+                                Element::new("Settings:EmailAddresses").with(Element::text(
+                                    "Settings:SmtpAddress",
+                                    self.address.as_str(),
+                                )),
+                            ),
+                        ),
+                );
+            }
+        }
+        wbxml_reply(&root)
+    }
+
+    /// Out of office: the webmail's vacation reply in the user's Sieve script.
+    fn oof(&self, request: &Element) -> Element {
+        let status =
+            |code: &str| Element::new("Settings:Oof").with(Element::text("Settings:Status", code));
+        let Some(sieve) = &self.state.sieve else {
+            return status("4"); // server unavailable
+        };
+        if let Some(set) = request.child("Settings:Set") {
+            // Read and written under the library's write lock, so a webmail
+            // save in between is never lost.
+            let saved = sieve.update(&self.address, |script| {
+                // A hand-written script is never overwritten, as in webmail.
+                let mut settings = crate::webmail::stored_settings(script.as_deref()).ok_or("3")?;
+                match set.child_text("Settings:OofState") {
+                    Some("0") => settings.vacation.enabled = false,
+                    Some("1") => {
+                        settings.vacation.enabled = true;
+                        if let Some(message) = oof_message(set) {
+                            settings.vacation.message = message;
+                        }
+                    }
+                    // shortcut: no timed replies (OofState 2): delivery's Sieve has no currentdate; add it there first.
+                    _ => return Err("5"),
+                }
+                // e.g. no message to reply with
+                crate::webmail::settings_script(&settings).map_err(|_| "5")
+            });
+            return match saved {
+                Ok(Ok(())) => status("1"),
+                Ok(Err(code)) => status(code),
+                Err(_) => status("4"),
+            };
+        }
+        let Ok(script) = sieve.read(&self.address) else {
+            return status("4");
+        };
+        let stored = crate::webmail::stored_settings(script.as_deref());
+        let vacation = stored.map(|s| s.vacation).unwrap_or_default();
+        let html = request
+            .child("Settings:Get")
+            .and_then(|g| g.child_text("Settings:BodyType"))
+            .is_some_and(|t| t.eq_ignore_ascii_case("HTML"));
+        let (body, kind) = if html {
+            (escape_html(&vacation.message).replace('\n', "<br>"), "HTML")
+        } else {
+            (vacation.message.clone(), "Text")
+        };
+        let enabled = if vacation.enabled { "1" } else { "0" };
+        let mut get =
+            Element::new("Settings:Get").with(Element::text("Settings:OofState", enabled));
+        // One reply for everyone: Sieve's vacation cannot tell senders apart.
+        for audience in [
+            "Settings:AppliesToInternal",
+            "Settings:AppliesToExternalKnown",
+            "Settings:AppliesToExternalUnknown",
+        ] {
+            get.push(
+                Element::new("Settings:OofMessage")
+                    .with(Element::new(audience))
+                    .with(Element::text("Settings:Enabled", enabled))
+                    .with(Element::text("Settings:ReplyMessage", body.clone()))
+                    .with(Element::text("Settings:BodyType", kind)),
             );
         }
-        if request.child("Settings:UserInformation").is_some() {
-            root.push(
-                Element::new("Settings:UserInformation")
-                    .with(Element::text("Settings:Status", "1"))
-                    .with(
-                        Element::new("Settings:Get").with(
-                            Element::new("Settings:EmailAddresses")
-                                .with(Element::text("Settings:SmtpAddress", address)),
-                        ),
-                    ),
+        status("1").with(get)
+    }
+
+    /// Search: only the address book (GAL), and only the user's own domain.
+    async fn search(self, request: Option<Element>) -> Response {
+        let reply = |store: Element| {
+            wbxml_reply(
+                &Element::new("Search:Search")
+                    .with(Element::text("Search:Status", "1"))
+                    .with(Element::new("Search:Response").with(store)),
+            )
+        };
+        let store_status =
+            |code: &str| Element::new("Search:Store").with(Element::text("Search:Status", code));
+        let Some(store) = request.as_ref().and_then(|r| r.child("Search:Store")) else {
+            return wbxml_reply(
+                &Element::new("Search:Search").with(Element::text("Search:Status", "2")),
             );
+        };
+        let query = store
+            .child_text("Search:Query")
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let range = gal_range(
+            store
+                .child("Search:Options")
+                .and_then(|o| o.child_text("Search:Range")),
+        );
+        let gal = store
+            .child_text("Search:Name")
+            .is_some_and(|n| n.eq_ignore_ascii_case("GAL"));
+        let (true, Some(range), false, true) = (gal, range, query.is_empty(), query.len() <= 256)
+        else {
+            return reply(store_status("2")); // invalid request
+        };
+        let domain = self
+            .address
+            .rsplit_once('@')
+            .map(|(_, d)| d.to_ascii_lowercase())
+            .unwrap_or_default();
+        let Some(pool) = &self.state.pool else {
+            return reply(store_status("3"));
+        };
+        let rows: Result<Vec<(String, Option<String>)>, _> = sqlx::query_as(
+            "SELECT m.address, m.name FROM rmail.admin_mailbox_list($1) m \
+             WHERE NOT m.disabled \
+             AND (strpos(CASE WHEN strpos($2, '@') > 0 THEN lower(m.address) \
+             ELSE split_part(lower(m.address), '@', 1) END, $2) > 0 \
+             OR strpos(lower(coalesce(m.name, '')), $2) > 0) \
+             AND NOT EXISTS (SELECT 1 FROM rmail.alias_expiry e \
+             WHERE e.address = m.address AND e.expires_at <= now()) \
+             ORDER BY m.address LIMIT $3",
+        )
+        .bind(&domain)
+        .bind(&query)
+        .bind(GAL_SCAN as i64)
+        .fetch_all(pool)
+        .await;
+        match rows {
+            Ok(rows) => reply(gal_store(&rows, &domain, range)),
+            Err(_) => reply(store_status("3")),
         }
     }
-    wbxml_reply(&root)
+}
+
+/// The reply text of the first enabled OofMessage in a Settings Set.
+fn oof_message(set: &Element) -> Option<String> {
+    set.children_named("Settings:OofMessage")
+        .filter(|m| m.child_text("Settings:Enabled") != Some("0"))
+        .find_map(|m| {
+            let text = m.child("Settings:ReplyMessage")?.value()?;
+            let html = m
+                .child_text("Settings:BodyType")
+                .is_some_and(|t| t.eq_ignore_ascii_case("HTML"));
+            Some(
+                if html { strip_html(&text) } else { text }
+                    .trim()
+                    .to_owned(),
+            )
+        })
+}
+
+/// Search Range `first-last` (default 0-99), at most [`MAX_GAL`] long.
+fn gal_range(raw: Option<&str>) -> Option<(usize, usize)> {
+    let Some(raw) = raw else {
+        return Some((0, MAX_GAL - 1));
+    };
+    let (first, last) = raw.split_once('-')?;
+    let (first, last): (usize, usize) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+    (first <= last && first < GAL_SCAN).then(|| (first, last.min(first + MAX_GAL - 1)))
+}
+
+/// GAL results for `range`; rows outside `domain` are dropped (never leak
+/// other domains even if the query changes).
+fn gal_store(
+    rows: &[(String, Option<String>)],
+    domain: &str,
+    (first, last): (usize, usize),
+) -> Element {
+    let suffix = format!("@{domain}");
+    let own: Vec<_> = rows
+        .iter()
+        .filter(|(address, _)| address.to_ascii_lowercase().ends_with(&suffix))
+        .collect();
+    let mut store = Element::new("Search:Store").with(Element::text("Search:Status", "1"));
+    let page: Vec<_> = own.iter().skip(first).take(last + 1 - first).collect();
+    for (address, name) in &page {
+        let name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(address);
+        let alias = address.split('@').next().unwrap_or(address);
+        store.push(
+            Element::new("Search:Result").with(
+                Element::new("Search:Properties")
+                    .with(Element::text("GAL:DisplayName", name))
+                    .with(Element::text("GAL:Alias", alias))
+                    .with(Element::text("GAL:EmailAddress", address.as_str())),
+            ),
+        );
+    }
+    if page.is_empty() {
+        store.push(Element::new("Search:Result"));
+    } else {
+        store.push(Element::text(
+            "Search:Range",
+            format!("{first}-{}", first + page.len() - 1),
+        ));
+    }
+    store.push(Element::text("Search:Total", own.len().to_string()));
+    store
 }
 
 /// Provisioning without enforced policies: the device gets a policy key and
@@ -3591,6 +4000,358 @@ mod tests {
             .expect("learned")
             .unwrap();
         assert!(request.starts_with("POST /learnspam "), "{request}");
+    }
+
+    fn test_session(root: &Path, sieve: Option<Arc<crate::sieve_store::SieveLibrary>>) -> Session {
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let state = ActiveSync::new(
+            root.join("mail"),
+            root.join("activesync"),
+            SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+            crate::submit::default_throttle(),
+            stop,
+        )
+        .with_sieve(sieve);
+        Session {
+            state: Arc::new(state),
+            address: "ann@example.test".into(),
+            device_dir: root.join("activesync/ann@example.test/dev1"),
+        }
+    }
+
+    fn oof_set(state: &str, message: &str) -> Element {
+        Element::new("Settings:Settings").with(
+            Element::new("Settings:Oof").with(
+                Element::new("Settings:Set")
+                    .with(Element::text("Settings:OofState", state))
+                    .with(
+                        Element::new("Settings:OofMessage")
+                            .with(Element::new("Settings:AppliesToInternal"))
+                            .with(Element::text("Settings:Enabled", "1"))
+                            .with(Element::text("Settings:ReplyMessage", message))
+                            .with(Element::text("Settings:BodyType", "HTML")),
+                    ),
+            ),
+        )
+    }
+
+    async fn oof_status(session: &Session, request: &Element) -> (String, Element) {
+        let doc = decoded(session.settings(Some(request))).await;
+        let oof = doc.child("Settings:Oof").unwrap().clone();
+        (oof.child_text("Settings:Status").unwrap().to_owned(), oof)
+    }
+
+    #[tokio::test]
+    async fn out_of_office_reads_and_writes_the_webmail_vacation_script() {
+        let root = tempfile::tempdir().unwrap();
+        let sieve = crate::sieve_store::SieveLibrary::shared(&root.path().join("sieve")).unwrap();
+        let session = test_session(root.path(), Some(sieve.clone()));
+        let get =
+            Element::new("Settings:Settings").with(Element::new("Settings:Oof").with(
+                Element::new("Settings:Get").with(Element::text("Settings:BodyType", "Text")),
+            ));
+        let (status, oof) = oof_status(&session, &get).await;
+        assert_eq!(status, "1");
+        let got = oof.child("Settings:Get").unwrap();
+        assert_eq!(got.child_text("Settings:OofState"), Some("0"));
+        assert_eq!(got.children_named("Settings:OofMessage").count(), 3);
+
+        // Enabling without a message is refused like the webmail form.
+        assert_eq!(oof_status(&session, &oof_set("1", " ")).await.0, "5");
+        assert_eq!(oof_status(&session, &oof_set("2", "x")).await.0, "5");
+        assert_eq!(
+            oof_status(&session, &oof_set("1", "<p>Away</p>")).await.0,
+            "1"
+        );
+        let script = sieve.read("ann@example.test").unwrap().unwrap();
+        assert!(script.contains("vacation :days 7"), "{script}");
+        assert!(script.contains("\"Away\""), "{script}");
+        // Spam filing (the no-script default) survives the change.
+        assert!(script.contains("fileinto \"Junk\""), "{script}");
+        let settings = crate::webmail::stored_settings(Some(&script)).unwrap();
+        assert!(settings.vacation.enabled);
+        let (_, oof) = oof_status(&session, &get).await;
+        let got = oof.child("Settings:Get").unwrap();
+        assert_eq!(got.child_text("Settings:OofState"), Some("1"));
+        assert_eq!(
+            got.child("Settings:OofMessage")
+                .unwrap()
+                .child_text("Settings:ReplyMessage"),
+            Some("Away")
+        );
+        // Turning it off keeps the message for next time.
+        assert_eq!(oof_status(&session, &oof_set("0", "")).await.0, "1");
+        let settings =
+            crate::webmail::stored_settings(sieve.read("ann@example.test").unwrap().as_deref())
+                .unwrap();
+        assert!(!settings.vacation.enabled);
+        assert_eq!(settings.vacation.message, "Away");
+
+        // A hand-written script is never replaced.
+        sieve.write("ann@example.test", "keep;\n").unwrap();
+        assert_eq!(oof_status(&session, &oof_set("1", "x")).await.0, "3");
+        assert_eq!(
+            sieve.read("ann@example.test").unwrap().as_deref(),
+            Some("keep;\n")
+        );
+        // Without a Sieve store there is nothing to read or write.
+        let bare = test_session(root.path(), None);
+        assert_eq!(oof_status(&bare, &get).await.0, "4");
+    }
+
+    #[test]
+    fn gal_results_are_ranged_and_stay_in_the_own_domain() {
+        assert_eq!(gal_range(None), Some((0, 99)));
+        assert_eq!(gal_range(Some("5-1000")), Some((5, 104)));
+        assert_eq!(gal_range(Some("3-1")), None);
+        assert_eq!(gal_range(Some("x")), None);
+        assert_eq!(gal_range(Some("5000-5001")), None);
+        let rows = vec![
+            ("amy@example.test".to_owned(), Some("Amy A".to_owned())),
+            ("eve@evil.test".to_owned(), Some("Eve".to_owned())),
+            ("bob@example.test".to_owned(), None),
+            ("cat@example.test".to_owned(), Some(" ".to_owned())),
+        ];
+        let store = gal_store(&rows, "example.test", (1, 5));
+        assert_eq!(store.child_text("Search:Total"), Some("3"));
+        assert_eq!(store.child_text("Search:Range"), Some("1-2"));
+        let results: Vec<_> = store
+            .children_named("Search:Result")
+            .map(|r| r.child("Search:Properties").unwrap())
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].child_text("GAL:EmailAddress"),
+            Some("bob@example.test")
+        );
+        assert_eq!(
+            results[0].child_text("GAL:DisplayName"),
+            Some("bob@example.test")
+        );
+        assert_eq!(results[0].child_text("GAL:Alias"), Some("bob"));
+        let all = gal_store(&rows, "example.test", (0, 99));
+        assert!(
+            !wbxml::encode(&all).windows(4).any(|w| w == b"evil"),
+            "never another domain"
+        );
+        let empty = gal_store(&rows, "example.test", (10, 20));
+        assert_eq!(empty.child_text("Search:Total"), Some("3"));
+        assert!(empty.child("Search:Range").is_none());
+    }
+
+    #[tokio::test]
+    async fn search_refuses_other_stores_and_bad_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let store_status = |doc: &Element| {
+            doc.child("Search:Response")
+                .and_then(|r| r.child("Search:Store"))
+                .and_then(|s| s.child_text("Search:Status"))
+                .map(str::to_owned)
+        };
+        let search = |name: &str, query: &str| {
+            Element::new("Search:Search").with(
+                Element::new("Search:Store")
+                    .with(Element::text("Search:Name", name))
+                    .with(Element::text("Search:Query", query)),
+            )
+        };
+        let session = || test_session(root.path(), None);
+        let doc = decoded(session().search(Some(search("Mailbox", "x"))).await).await;
+        assert_eq!(store_status(&doc).as_deref(), Some("2"));
+        let doc = decoded(session().search(Some(search("GAL", " "))).await).await;
+        assert_eq!(store_status(&doc).as_deref(), Some("2"));
+        let doc = decoded(
+            session()
+                .search(Some(search("GAL", &"a".repeat(300))))
+                .await,
+        )
+        .await;
+        assert_eq!(store_status(&doc).as_deref(), Some("2"));
+        // No directory configured: server error, not an empty address book.
+        let doc = decoded(session().search(Some(search("GAL", "amy"))).await).await;
+        assert_eq!(store_status(&doc).as_deref(), Some("3"));
+        let doc = decoded(session().search(None).await).await;
+        assert_eq!(doc.child_text("Search:Status"), Some("2"));
+    }
+
+    #[tokio::test]
+    async fn drafts_written_on_the_phone_are_filed_and_edited() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Drafts")).unwrap();
+        let session = test_session(root.path(), None);
+        let drafts = |key: &str, commands: Element| {
+            Element::new("AirSync:Sync").with(
+                Element::new("AirSync:Collections").with(
+                    Element::new("AirSync:Collection")
+                        .with(Element::text("AirSync:SyncKey", key))
+                        .with(Element::text("AirSync:CollectionId", "Drafts"))
+                        .with(commands),
+                ),
+            )
+        };
+        let add = |client: &str, data: Element| {
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", client))
+                .with(data)
+        };
+        let body = |text: &str| {
+            Element::new("AirSyncBase:Body")
+                .with(Element::text("AirSyncBase:Type", "1"))
+                .with(Element::text("AirSyncBase:Data", text))
+        };
+        let first =
+            decoded(session.sync(Some(&drafts("0", Element::new("AirSync:Commands"))))).await;
+        assert_eq!(collection(&first).child_text("AirSync:Status"), Some("1"));
+        let commands = Element::new("AirSync:Commands")
+            .with(add(
+                "c1",
+                Element::new("AirSync:ApplicationData")
+                    .with(Element::text("Email:To", "\"Bob\" <bob@example.org>"))
+                    .with(Element::text("Email2:Bcc", "carol@example.net"))
+                    .with(Element::text("Email:Subject", "Plan\r\nBcc: x@evil.test"))
+                    .with(body("first draft")),
+            ))
+            // Send sits beside ApplicationData (MS-ASEMAIL).
+            .with(
+                add(
+                    "c2",
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:Subject", "now")),
+                )
+                .with(Element::new("Email2:Send")),
+            )
+            .with(add(
+                "c3",
+                Element::new("AirSync:ApplicationData").with(
+                    Element::new("AirSyncBase:Body")
+                        .with(Element::text("AirSyncBase:Type", "4"))
+                        .with(Element::text("AirSyncBase:Data", "Subject: x\r\n\r\nx")),
+                ),
+            ));
+        let doc = decoded(session.sync(Some(&drafts("1", commands.clone())))).await;
+        let reply = collection(&doc);
+        assert!(
+            reply.child("AirSync:Commands").is_none(),
+            "no echo of the new draft"
+        );
+        let statuses = |doc: &Element| -> Vec<(String, Option<String>)> {
+            collection(doc)
+                .child("AirSync:Responses")
+                .unwrap()
+                .children_named("AirSync:Add")
+                .map(|a| {
+                    (
+                        a.child_text("AirSync:Status").unwrap().to_owned(),
+                        a.child_text("AirSync:ServerId").map(str::to_owned),
+                    )
+                })
+                .collect()
+        };
+        let added = statuses(&doc);
+        assert_eq!(added[0].0, "1");
+        assert_eq!(added[1].0, "6", "Send is refused");
+        assert_eq!(added[2].0, "6", "MIME bodies are refused");
+        let id = added[0].1.clone().unwrap();
+        // A retry with the same key answers with the draft already filed.
+        let doc = decoded(session.sync(Some(&drafts("1", commands)))).await;
+        assert_eq!(statuses(&doc)[0], ("1".to_owned(), Some(id.clone())));
+        let files = || -> Vec<String> {
+            ["cur", "new"]
+                .iter()
+                .flat_map(|d| std::fs::read_dir(maildir.join(".Drafts").join(d)).unwrap())
+                .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+                .collect()
+        };
+        let saved = files();
+        assert_eq!(saved.len(), 1, "no copy from the retry");
+        assert!(saved[0].contains("To: bob@example.org\r\n"), "{}", saved[0]);
+        assert!(
+            saved[0].starts_with("Bcc: carol@example.net\r\n"),
+            "{}",
+            saved[0]
+        );
+        assert!(
+            !saved[0].contains("\nBcc: x@evil.test"),
+            "no header injection"
+        );
+
+        // An edited subject replaces the draft and keeps the other fields.
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:Subject", "Plan B")),
+                ),
+        );
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let doc = decoded(session.sync(Some(&drafts(&key, change)))).await;
+        let commands = collection(&doc).child("AirSync:Commands").unwrap();
+        assert_eq!(
+            commands
+                .child("AirSync:Delete")
+                .and_then(|d| d.child_text("AirSync:ServerId")),
+            Some(id.as_str())
+        );
+        assert!(commands.child("AirSync:Add").is_some());
+        let saved = files();
+        assert_eq!(saved.len(), 1, "the old copy is gone");
+        assert!(saved[0].contains("Subject: Plan B\r\n"), "{}", saved[0]);
+        assert!(
+            saved[0].starts_with("Bcc: carol@example.net\r\n"),
+            "{}",
+            saved[0]
+        );
+        assert!(saved[0].contains("To: bob@example.org\r\n"), "{}", saved[0]);
+
+        // A draft with an attachment is not rebuilt (it would lose the file).
+        crate::maildir::Maildir::open(maildir.join(".Drafts"))
+            .unwrap()
+            .deliver(
+                b"Subject: att\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let doc =
+            decoded(session.sync(Some(&drafts(&key, Element::new("AirSync:Commands"))))).await;
+        let id = collection(&doc)
+            .child("AirSync:Commands")
+            .unwrap()
+            .children_named("AirSync:Add")
+            .filter_map(|a| a.child_text("AirSync:ServerId"))
+            .max_by_key(|id| split_id(id).map(|(_, uid)| uid))
+            .unwrap()
+            .to_owned();
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:Subject", "x")),
+                ),
+        );
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let doc = decoded(session.sync(Some(&drafts(&key, change)))).await;
+        let refused = collection(&doc)
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Change"))
+            .unwrap();
+        assert_eq!(refused.child_text("AirSync:Status"), Some("6"));
+        assert_eq!(files().len(), 2, "both drafts kept");
     }
 
     #[test]

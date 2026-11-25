@@ -444,6 +444,63 @@ const PAGES: &[(u8, &str, &[&str])] = &[
         ],
     ),
     (
+        15,
+        "Search",
+        &[
+            "Search",
+            "Stores",
+            "Store",
+            "Name",
+            "Query",
+            "Options",
+            "Range",
+            "Status",
+            "Response",
+            "Result",
+            "Properties",
+            "Total",
+            "EqualTo",
+            "Value",
+            "And",
+            "Or",
+            "FreeText",
+            "Reserved",
+            "DeepTraversal",
+            "LongId",
+            "RebuildResults",
+            "LessThan",
+            "GreaterThan",
+            "Schema",
+            "Supported",
+            "UserName",
+            "Password",
+            "ConversationId",
+            "Picture",
+            "MaxSize",
+            "MaxPictures",
+        ],
+    ),
+    (
+        16,
+        "GAL",
+        &[
+            "DisplayName",
+            "Phone",
+            "Office",
+            "Title",
+            "Company",
+            "Alias",
+            "FirstName",
+            "LastName",
+            "HomePhone",
+            "MobilePhone",
+            "EmailAddress",
+            "Picture",
+            "Status",
+            "Data",
+        ],
+    ),
+    (
         18,
         "Settings",
         &[
@@ -534,6 +591,31 @@ const PAGES: &[(u8, &str, &[&str])] = &[
             "ClientId",
             "Status",
             "AccountId",
+        ],
+    ),
+    (
+        22,
+        "Email2",
+        &[
+            "UmCallerID",
+            "UmUserNotes",
+            "UmAttDuration",
+            "UmAttOrder",
+            "ConversationId",
+            "ConversationIndex",
+            "LastVerbExecuted",
+            "LastVerbExecutionTime",
+            "ReceivedAsBcc",
+            "Sender",
+            "CalendarType",
+            "IsLeapMonth",
+            "AccountId",
+            "FirstDayOfWeek",
+            "MeetingMessageType",
+            "Reserved",
+            "IsDraft",
+            "Bcc",
+            "Send",
         ],
     ),
 ];
@@ -757,6 +839,28 @@ mod tests {
                 .as_deref(),
             Some("héllo")
         );
+    }
+
+    #[test]
+    fn search_gal_and_email2_tokens_match_ms_aswbxml() {
+        // Literal bytes, so a shifted table fails (a round trip would not).
+        let request = [
+            0x03, 0x01, 0x6a, 0x00, 0x00, 0x0f, 0x45, 0x47, 0x48, 0x03, b'G', b'A', b'L', 0x00,
+            0x01, 0x49, 0x03, b'j', 0x00, 0x01, 0x4a, 0x4b, 0x03, b'0', 0x00, 0x01, 0x01, 0x01,
+            0x00, 0x10, 0x4f, 0x03, b'a', 0x00, 0x01, 0x00, 0x16, 0x15, 0x56, 0x03, b'b', 0x00,
+            0x01, 0x17, 0x01,
+        ];
+        let doc = decode(&request).unwrap();
+        assert_eq!(doc.name, "Search:Search");
+        let store = doc.child("Search:Store").unwrap();
+        assert_eq!(store.child_text("Search:Name"), Some("GAL"));
+        assert_eq!(store.child_text("Search:Query"), Some("j"));
+        let options = store.child("Search:Options").unwrap();
+        assert_eq!(options.child_text("Search:Range"), Some("0"));
+        assert_eq!(doc.child_text("GAL:EmailAddress"), Some("a"));
+        assert!(doc.child("Email2:IsDraft").is_some());
+        assert_eq!(doc.child_text("Email2:Bcc"), Some("b"));
+        assert!(doc.child("Email2:Send").is_some());
     }
 
     #[test]
