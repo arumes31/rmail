@@ -5585,7 +5585,11 @@
       twoFactorDialog();
       return;
     }
-    if (!domainSession()) refreshAlerts();
+    if (!domainSession()) {
+      refreshAlerts();
+      // /version needs the monitoring token; the admin API has the version too.
+      api("/system").then((system) => (el("adm-footer-version").textContent = system.version || "")).catch(() => {});
+    }
     render();
   }
 
@@ -5843,10 +5847,6 @@
   function init() {
     bindGlobal();
     state.route = routeFromHash();
-    fetch("/version", { cache: "no-store" })
-      .then((response) => (response.ok ? response.text() : ""))
-      .then((version) => (el("adm-footer-version").textContent = version.trim()))
-      .catch(() => {});
     showLogin("");
   }
 

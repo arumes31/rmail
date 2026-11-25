@@ -19,7 +19,7 @@ CMD ["/bin/false"]
 
 # One-shot legacy import (`docker compose --profile tools run --rm import ...`).
 # Separate image so the server image carries no SQLite.
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS import
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS import
 LABEL org.opencontainers.image.title="Rmail import" \
       org.opencontainers.image.description="One-shot import of a legacy mail server data copy into rmail"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -31,7 +31,7 @@ USER 10001:10001
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/rmail-import"]
 
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS runtime-base
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
 LABEL org.opencontainers.image.title="Rmail" \
       org.opencontainers.image.description="Self-hosted mail server written in Rust"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

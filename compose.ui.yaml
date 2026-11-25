@@ -1,0 +1,31 @@
+# Browser smoke tests (Playwright) on top of compose.device.yaml, synthetic
+# data only. Run through scripts/test-ui.sh, which starts and deletes the lab.
+services:
+  rmail:
+    # CI runners share a host: publish nothing, the browser uses the lab network.
+    ports: !reset []
+    networks:
+      device:
+        aliases: [mail.lab.test]
+
+  ui:
+    image: mcr.microsoft.com/playwright:v1.65.1-noble
+    profiles: [test]
+    init: true
+    ipc: host
+    environment:
+      RMAIL_UI_BASE: "https://mail.lab.test:8443"
+      RMAIL_UI_USER: phone@lab.test
+      RMAIL_UI_PASSWORD: "${RMAIL_DEVICE_USER_PASSWORD:?}"
+      RMAIL_UI_ADMIN: labadmin
+      RMAIL_UI_ADMIN_PASSWORD: "${RMAIL_DEVICE_ADMIN_PASSWORD:?}"
+    command:
+      - sh
+      - -c
+      - >
+        mkdir -p /tmp/ui && cp /ui/*.mjs /tmp/ui/ && cd /tmp/ui &&
+        npm init -y >/dev/null && npm i -s --no-audit --no-fund @playwright/test@1.65.1 &&
+        npx playwright test --config playwright.config.mjs
+    networks: [device]
+    volumes:
+      - ./scripts/ui:/ui:ro
