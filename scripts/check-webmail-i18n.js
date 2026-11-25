@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Webmail translations: every t("…") key in web.js has a German entry in
+// Webmail translations: every t("…") key in web.js and mail/js/*.js has a German entry in
 // i18n.js, every English text of index.html has one, and the German table has
 // no entries nobody uses. A key passed to t() through a variable counts as
 // used when it appears as a string literal in web.js or passkeys.js.
@@ -11,7 +11,8 @@ const path = require("path");
 
 const root = path.join(__dirname, "..", "web");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
-const web = read("mail/web.js");
+// web.js and its ES modules (mail/js/).
+const web = [read("mail/web.js"), ...fs.readdirSync(path.join(root, "mail/js")).sort().map((file) => read(`mail/js/${file}`))].join("\n");
 const i18n = read("mail/i18n.js");
 const html = read("mail/index.html");
 const passkeys = read("shared/passkeys.js");

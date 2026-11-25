@@ -99,7 +99,13 @@ lives in the tab's `sessionStorage` and is cleared on sign-out or a `401`.
 web/
   mail/index.html          web client shell
   mail/web.css             web client styles
-  mail/web.js              web client: sign-in, mail, settings, calendar, contacts, tasks
+  mail/web.js              web client entry module: imports mail/js/*, then runs each boot()
+  mail/js/web-*.js         ES modules by area: core (helpers, API, state), signin, folders,
+                           list, reader, commands, compose, settings, folderadmin, calendar,
+                           todo, contacts, shell (notifications, shortcuts, start). They
+                           import each other by "/assets/web-*.js"; the server versions
+                           those URLs (?v=) like the page's. Top-level side effects live in
+                           each module's boot(), which web.js calls in a fixed order.
   adm/index.html           admin shell
   adm/adm.css              admin styles
   adm/adm.js               admin sign-in, admin API calls, pages

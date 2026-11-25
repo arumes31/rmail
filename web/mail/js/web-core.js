@@ -1,0 +1,172 @@
+// Rmail web client: core. An ES module; web.js loads every module, then starts them.
+
+// Rmail web client: mailbox sign-in, folders, message list, reading pane and
+// message actions over /api/v1/user/*. The session token lives in this tab's
+// sessionStorage only (cleared on sign-out or a 401).
+
+export const el = (id) => document.getElementById(id);
+// Interface language (i18n.js): English text is the key.
+export const i18n = window.RmailI18n || { t: (text) => text, folderName: (name) => (name.toUpperCase() === "INBOX" ? "Inbox" : name) };
+export const t = (text, vars) => i18n.t(text, vars);
+// Dates in the interface language: the browser's own locale when it is in that language.
+export const LOCALE = (navigator.language || "").toLowerCase().startsWith(i18n.lang || "en") ? [] : i18n.lang;
+const TOKEN_KEY = "rmail.web.token";
+export const PAGE = 50;
+export const FOLDER_ICONS = {
+  inbox: "Inbox",
+  sent: "Send",
+  drafts: "Edit",
+  trash: "Delete",
+  junk: "Blocked",
+  archive: "Archive",
+};
+// Label and folder colours, and folder icons: the same lists the server accepts.
+export const STYLE_COLORS = [
+  ["#d13438", "Red"], ["#ca5010", "Orange"], ["#c19c00", "Yellow"], ["#498205", "Green"],
+  ["#038387", "Teal"], ["#0078d4", "Blue"], ["#8764b8", "Purple"], ["#69797e", "Grey"],
+];
+export const FOLDER_STYLE_ICONS = [
+  ["Folder", "Folder"], ["FavoriteStar", "Star"], ["Work", "Work"], ["Home", "Home"],
+  ["People", "People"], ["Airplane", "Travel"], ["Calendar", "Calendar"], ["Tag", "Tag"],
+  ["Lock", "Lock"], ["Bookmarks", "Bookmarks"], ["Mail", "Mail"], ["Archive", "Archive folder"],
+];
+// Pinned mail is the IMAP keyword $Pinned; labels are keywords without "$".
+export const PINNED = "$Pinned";
+export const COLLAPSED_KEY = "rmail.web.collapsed";
+export const state = {
+  token: null,
+  address: "",
+  // A shared mailbox on screen (read-only), or null for the own one.
+  shared: null,
+  // Bumped on every mailbox switch; answers to older mail calls are dropped.
+  mailboxGen: 0,
+  folders: [],
+  folder: "INBOX",
+  messages: [],
+  total: 0,
+  offset: 0,
+  selected: null,
+  // All messages of the open conversation (delete/move act on them).
+  selectedUids: [],
+  // Ticked conversations for bulk actions: first uid -> all its uids.
+  checked: new Map(),
+  // Where a Shift+click range starts, and the conversations as listed.
+  anchor: null,
+  rowGroups: [],
+  // A server search on screen ({q, all, terms}), and the folder it started from.
+  search: null,
+  searchHome: "INBOX",
+  // Quick filter of the listed mail: all, unread, flagged, attachments, contacts.
+  filter: "all",
+  // Lowercased addresses of the contacts (the "From contacts" filter), loaded once.
+  contactAddresses: null,
+  threads: localSetting("rmail.web.threads") === "1",
+  allFolders: false,
+  canned: [],
+  // From the preferences: label name -> colour, folder -> { color, icon }.
+  labelColors: {},
+  folderStyles: {},
+};
+
+// Per-browser conveniences; the page works without storage.
+export function localSetting(key, value) {
+  try {
+    if (value !== undefined) window.localStorage.setItem(key, value);
+    return window.localStorage.getItem(key);
+  } catch (_) {
+    return null;
+  }
+}
+
+export function storage(action, value) {
+  try {
+    if (action === "get") return window.sessionStorage.getItem(TOKEN_KEY);
+    if (action === "set") window.sessionStorage.setItem(TOKEN_KEY, value);
+    if (action === "clear") window.sessionStorage.removeItem(TOKEN_KEY);
+  } catch (_) {
+    // Private mode or blocked storage: the session lasts for this page only.
+  }
+  return null;
+}
+
+export function icon(name) {
+  const span = document.createElement("span");
+  span.className = `icon icon--${name}`;
+  span.setAttribute("aria-hidden", "true");
+  return span;
+}
+
+export function node(tag, className, text) {
+  const item = document.createElement(tag);
+  if (className) item.className = className;
+  if (text !== undefined) item.textContent = text;
+  return item;
+}
+
+// `undo` adds an Undo button and keeps the toast for 8 seconds.
+export function toast(message, kind, undo) {
+  const item = node("div", kind === "error" ? "mt-toast mt-toast--error" : "mt-toast");
+  item.appendChild(icon(kind === "error" ? "Error" : "Info"));
+  item.appendChild(node("span", "", message));
+  if (undo) {
+    const button = node("button", "mt-btn mt-btn--link mt-toast__undo", t("Undo"));
+    button.type = "button";
+    button.addEventListener("click", () => {
+      item.remove();
+      undo();
+    });
+    item.appendChild(button);
+  }
+  el("web-toast-host").appendChild(item);
+  window.setTimeout(() => item.remove(), undo ? 8000 : 4200);
+}
+
+// Own-account routes that never carry a shared mailbox's folder or uid.
+const OWN_ROUTES = ["/mail/prefs", "/mail/identities", "/mail/settings", "/mail/shared"];
+
+export async function api(path, options) {
+  const opts = options || {};
+  const headers = {};
+  if (state.token) headers.Authorization = `Bearer ${state.token}`;
+  // In a shared mailbox every mail call names it, so the server reads it or
+  // refuses (writes, sending) instead of acting on the own mailbox.
+  const scoped = path.startsWith("/mail/") && !OWN_ROUTES.includes(path.split("?")[0]);
+  if (state.shared && scoped) headers["X-Rmail-Mailbox"] = state.shared;
+  // An answer about the mailbox shown before a switch never completes, so
+  // no caller renders or acts on another mailbox's folders or uids.
+  const generation = state.mailboxGen;
+  const stale = () => scoped && generation !== state.mailboxGen;
+  if (opts.body) headers["Content-Type"] = "application/json";
+  const response = await fetch(`/api/v1/user${path}`, {
+    method: opts.method || "GET",
+    headers,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (response.status === 401 && state.token) {
+    hooks.signOut(false);
+    throw new Error(t("Your session has ended. Sign in again."));
+  }
+  if (stale()) return new Promise(() => {});
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    if (stale()) return new Promise(() => {});
+    throw new Error(data.error || t("Request failed ({status})", { status: response.status }));
+  }
+  if (opts.raw) return response;
+  const data = response.status === 204 ? null : await response.json();
+  if (stale()) return new Promise(() => {});
+  return data;
+}
+
+// Values other modules assign as well (imported bindings are read-only).
+export const shared = {
+  otherLoad: 0,
+  current: null, // the message open in the reading pane
+  knownSenders: null,
+  recentRecipients: null,
+  contactsCache: [],
+  lastUnread: null,
+};
+
+// Functions of later modules this one calls back into (set by their boot()).
+export const hooks = {};
