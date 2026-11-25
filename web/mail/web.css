@@ -1562,10 +1562,28 @@ body.web.is-dark {
   z-index: 90;
   display: flex;
   flex-direction: column;
-  width: min(540px, 100%);
+  width: min(var(--compose-width, 760px), 100%);
   border-left: 1px solid var(--mt-border-strong);
   background: var(--mt-surface);
   box-shadow: -10px 0 28px rgba(0, 0, 0, 0.2);
+}
+
+/* Drag the left edge to resize; the width is kept per browser. */
+.web-compose__resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  z-index: 2;
+  width: 6px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.web-compose__resize:hover,
+.web-compose__resize:focus-visible {
+  outline: none;
+  background: linear-gradient(var(--mt-accent), var(--mt-accent)) center / 2px 100% no-repeat;
 }
 
 .web-compose__head {
@@ -1964,7 +1982,8 @@ body.web.is-dark {
     max-width: none;
   }
 
-  .web-splitter {
+  .web-splitter,
+  .web-compose__resize {
     display: none;
   }
 
