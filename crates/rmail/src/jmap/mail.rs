@@ -455,20 +455,43 @@ fn check_filter(filter: &Value, depth: usize, nodes: &mut usize) -> Result<(), V
     Ok(())
 }
 
-/// One message being matched: header and text read once, on demand.
+/// One message being matched: header and text read once, on demand, each
+/// read charged to the request's search `budget`.
 struct Candidate<'a> {
     mailbox: &'a UserMailbox,
     folder: &'a str,
     message: &'a Message,
-    /// Lowercase from, to+cc+bcc, subject.
-    header: Option<[String; 3]>,
+    budget: &'a mut u64,
+    /// The budget ran out: the result would be incomplete.
+    spent: &'a mut bool,
+    /// Lowercase from, to, subject, and cc+bcc.
+    header: Option<[String; 4]>,
     text: Option<String>,
 }
 
+/// Take `bytes` from the budget, or mark it spent.
+fn charge(budget: &mut u64, spent: &mut bool, bytes: u64) -> bool {
+    match budget.checked_sub(bytes) {
+        Some(left) => {
+            *budget = left;
+            true
+        }
+        None => {
+            *spent = true;
+            false
+        }
+    }
+}
+
 impl Candidate<'_> {
-    fn header(&mut self) -> &[String; 3] {
+    fn header(&mut self) -> &[String; 4] {
+        let (message, budget, spent) = (self.message, &mut *self.budget, &mut *self.spent);
         self.header.get_or_insert_with(|| {
-            let fields = crate::mime::header_fields(&crate::webmail::head_of(self.message));
+            let head = crate::webmail::head_of(message);
+            if !charge(budget, spent, head.len() as u64) {
+                return Default::default();
+            }
+            let fields = crate::mime::header_fields(&head);
             let field = |name: &str| {
                 crate::mime::header(&fields, name)
                     .map(crate::mime::decode_words)
@@ -477,25 +500,24 @@ impl Candidate<'_> {
             };
             [
                 field("from"),
-                format!("{} {} {}", field("to"), field("cc"), field("bcc")),
+                field("to"),
                 field("subject"),
+                format!("{} {}", field("cc"), field("bcc")),
             ]
         })
     }
 
-    /// The message's text parts, lowercase. Large messages and a spent
-    /// `budget` match on their headers only.
-    fn text(&mut self, budget: &mut u64, spent: &mut bool) -> &str {
+    /// The message's text parts, lowercase. Large messages match on their
+    /// headers only.
+    fn text(&mut self) -> &str {
         let (mailbox, folder, message) = (self.mailbox, self.folder, self.message);
+        let (budget, spent) = (&mut *self.budget, &mut *self.spent);
         self.text.get_or_insert_with(|| {
-            if message.size > crate::webmail::SEARCH_BODY_BYTES {
+            if message.size > crate::webmail::SEARCH_BODY_BYTES
+                || !charge(budget, spent, message.size)
+            {
                 return String::new();
             }
-            let Some(left) = budget.checked_sub(message.size) else {
-                *spent = true;
-                return String::new();
-            };
-            *budget = left;
             let mut full = message.clone();
             if mailbox.load_body(folder, &mut full).is_err() {
                 return String::new();
@@ -505,7 +527,7 @@ impl Candidate<'_> {
     }
 }
 
-fn matches(filter: &Value, candidate: &mut Candidate, budget: &mut u64, spent: &mut bool) -> bool {
+fn matches(filter: &Value, candidate: &mut Candidate) -> bool {
     let Some(object) = filter.as_object() else {
         return false;
     };
@@ -514,23 +536,30 @@ fn matches(filter: &Value, candidate: &mut Candidate, budget: &mut u64, spent: &
         let mut results = conditions
             .into_iter()
             .flatten()
-            .map(|condition| matches(condition, candidate, budget, spent));
+            .map(|condition| matches(condition, candidate));
         return match operator {
             "AND" => results.all(|hit| hit),
             "OR" => results.any(|hit| hit),
             _ => !results.any(|hit| hit),
         };
     }
+    // The folder first: it needs no read at all.
+    if object
+        .get("inMailbox")
+        .is_some_and(|id| mailbox_id(candidate.folder) != id.as_str().unwrap_or_default())
+    {
+        return false;
+    }
     object.iter().all(|(key, value)| {
         let wanted = value.as_str().unwrap_or_default().to_lowercase();
         match key.as_str() {
-            "inMailbox" => mailbox_id(candidate.folder) == value.as_str().unwrap_or_default(),
+            "inMailbox" => true,
             "from" => candidate.header()[0].contains(&wanted),
             "to" => candidate.header()[1].contains(&wanted),
             "subject" => candidate.header()[2].contains(&wanted),
             _ => {
                 candidate.header().iter().any(|h| h.contains(&wanted))
-                    || candidate.text(budget, spent).contains(&wanted)
+                    || candidate.text().contains(&wanted)
             }
         }
     })
@@ -581,7 +610,6 @@ pub(super) fn email_query(context: &mut Context, args: &Args) -> MethodResult {
     let account = account(context);
     let index = index(&context.mailbox, &mut context.index)?;
     let mut hits: Vec<(u64, &String)> = Vec::new();
-    let mut budget = crate::webmail::SEARCH_TOTAL_BYTES;
     let mut spent = false;
     for (id, (folder, message)) in &index.emails {
         let keep = filter.is_none_or(|filter| {
@@ -589,10 +617,12 @@ pub(super) fn email_query(context: &mut Context, args: &Args) -> MethodResult {
                 mailbox: &context.mailbox,
                 folder,
                 message,
+                budget: &mut context.search_budget,
+                spent: &mut spent,
                 header: None,
                 text: None,
             };
-            matches(filter, &mut candidate, &mut budget, &mut spent)
+            matches(filter, &mut candidate)
         });
         if keep {
             hits.push((arrival(message), id));
@@ -851,10 +881,20 @@ pub(super) fn email_get(context: &mut Context, args: &Args) -> MethodResult {
     };
     let mut list = Vec::new();
     let mut not_found = Vec::new();
+    // Stop as soon as the list outgrows a response, not after building it all.
+    let mut size = 0usize;
     for id in ids {
         match index.emails.get(&id) {
             Some((folder, message)) => {
-                list.push(email_object(&context.mailbox, folder, message, &fetch))
+                let object = email_object(&context.mailbox, folder, message, &fetch);
+                size += object.to_string().len();
+                if size > super::MAX_SIZE_RESPONSE {
+                    return Err(error(
+                        "serverFail",
+                        "response too large: ask for fewer ids or smaller body values",
+                    ));
+                }
+                list.push(object);
             }
             None => not_found.push(id),
         }

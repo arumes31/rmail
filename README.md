@@ -702,9 +702,13 @@ dependency/            Dependency inventory and CVE audit
   (EventSource), Mailbox/set, Mailbox/query, SearchSnippet, `bodyStructure`,
   `headers` and `header:*`, shared mailboxes. Limits: 1 MiB requests, 16
   calls, 256 objects per get, 128 per set, 256 query results, 1 MiB body
-  values, 16 MiB responses, 4 concurrent requests per account. Each request
-  that needs email ids lists every folder, so very large mailboxes answer
-  slowly.
+  values, 16 MiB responses, 4 concurrent requests per account. `text`
+  searches headers and text parts of messages up to 256 KiB (larger ones by
+  header only); one request reads at most 256 MiB of mail for filters and
+  answers `serverFail` past that rather than a partial result. The Session
+  has no `uploadUrl` or `eventSourceUrl` (RFC 8620 lists both), so strict
+  clients may refuse it. Each request that needs email ids lists every
+  folder, so very large mailboxes answer slowly.
 - **Device setup with QR codes**: the mailbox detail page (admins, and domain
   admins for their domains) and the webmail settings (own mailbox) show a QR
   code for an iPhone/iPad configuration profile (.mobileconfig) with IMAP +

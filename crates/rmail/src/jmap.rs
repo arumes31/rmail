@@ -335,6 +335,8 @@ struct Context {
     identities: Vec<String>,
     /// Every Email by id, built on first use and dropped after a write.
     index: Option<mail::Index>,
+    /// Message bytes the request's text searches may still read.
+    search_budget: u64,
 }
 
 fn run(context: &mut Context, request: Request) -> Value {
@@ -465,6 +467,7 @@ async fn api(
         account: account_id(&address),
         identities,
         index: None,
+        search_budget: crate::webmail::SEARCH_TOTAL_BYTES,
     };
     match tokio::task::spawn_blocking(move || run(&mut context, request)).await {
         Ok(body) => axum::Json(body).into_response(),

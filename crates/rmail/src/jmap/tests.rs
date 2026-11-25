@@ -332,6 +332,45 @@ async fn query_get_with_back_references_and_errors() {
 }
 
 #[tokio::test]
+async fn advertised_limits_are_enforced() {
+    let (_dir, router, token, _) = setup();
+    let account = account_id("alice@example.test");
+    let ids: Vec<String> = (0..=MAX_OBJECTS_IN_GET).map(|i| format!("M{i}")).collect();
+    let destroy: Vec<String> = (0..=MAX_OBJECTS_IN_SET).map(|i| format!("M{i}")).collect();
+    let responses = jmap(
+        &router,
+        &token,
+        json!([
+            ["Email/get", {"accountId": account, "ids": ids}, "g"],
+            ["Email/set", {"accountId": account, "destroy": destroy}, "s"],
+            ["Email/query", {"accountId": account, "filter": {"to": "alice"}, "calculateTotal": true}, "to"],
+            ["Email/query", {"accountId": account, "filter": {"operator": "NOT", "conditions": [{"to": "alice"}]}, "calculateTotal": true}, "not"],
+        ]),
+    )
+    .await;
+    assert_eq!(responses[0][1]["type"], "requestTooLarge");
+    assert_eq!(responses[1][1]["type"], "requestTooLarge");
+    assert_eq!(responses[2][1]["total"], 1);
+    assert_eq!(responses[3][1]["total"], 1);
+
+    let big = format!(
+        r#"{{"using":["{CORE}"],"methodCalls":[["Core/echo",{{"pad":"{}"}},"e"]]}}"#,
+        "x".repeat(MAX_SIZE_REQUEST)
+    );
+    let (status, bytes, _) = call(
+        &router,
+        "POST",
+        "/jmap/api",
+        Some(&format!("Bearer {token}")),
+        Some(big),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let problem: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(problem["limit"], "maxSizeRequest");
+}
+
+#[tokio::test]
 async fn set_moves_flags_destroys_and_keeps_the_id() {
     let (_dir, router, token, maildir_path) = setup();
     let account = account_id("alice@example.test");

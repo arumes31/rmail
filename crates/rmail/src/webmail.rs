@@ -105,19 +105,21 @@ mod list;
 mod prefs;
 mod read;
 mod settings;
+pub(crate) use account::identity_list;
 use account::*;
 use actions::*;
+pub(crate) use actions::{maildir_unique, move_and_learn};
 use compose::*;
 pub(crate) use compose::{base64_lines, encode_header, file_copy};
-pub(crate) use account::{identity_list};
-pub(crate) use actions::{maildir_unique, move_and_learn};
-pub(crate) use list::{SEARCH_BODY_BYTES, SEARCH_TOTAL_BYTES, head_of, message_ids, searchable_text};
-pub(crate) use read::{listed_attachment, percent_encode};
 use folders::*;
 use invites::*;
 use list::*;
+pub(crate) use list::{
+    SEARCH_BODY_BYTES, SEARCH_TOTAL_BYTES, head_of, message_ids, searchable_text,
+};
 use prefs::*;
 use read::*;
+pub(crate) use read::{listed_attachment, percent_encode};
 use settings::*;
 
 const MAX_PAGE: usize = 200;
