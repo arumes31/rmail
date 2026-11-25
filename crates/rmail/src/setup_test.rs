@@ -108,7 +108,10 @@ pub fn dkim_item(signed: &[u8], name: &str, published: &Live) -> Item {
             DKIM_HINT,
         );
     };
-    let records: Vec<&String> = records.iter().filter(|r| r.contains("p=")).collect();
+    let records: Vec<&String> = records
+        .iter()
+        .filter(|r| crate::dkim::tag_value(r, "p").is_some())
+        .collect();
     if records.is_empty() {
         return item(
             id,
@@ -118,8 +121,20 @@ pub fn dkim_item(signed: &[u8], name: &str, published: &Live) -> Item {
         );
     }
     let mut why = "";
-    for record in records {
+    for record in &records {
         match crate::dkim::verify_with_record(signed, record) {
+            // Receivers may use any of several key records at one selector.
+            Ok(()) if records.len() > 1 => {
+                return item(
+                    id,
+                    "warn",
+                    format!(
+                        "{name} publishes {} key records; receivers may check with another one.",
+                        records.len()
+                    ),
+                    DKIM_HINT,
+                );
+            }
             Ok(()) => {
                 return item(
                     id,
@@ -170,12 +185,13 @@ pub fn tls_item(
         Some(Err(())) => return item(id, "fail", "The certificate file cannot be read.", TLS_HINT),
         Some(Ok(found)) => found,
     };
+    // The file on disk; a listener reloads it on its own schedule.
     if !names.iter().any(|name| name_covers(name, hostname)) {
         return item(
             id,
             "fail",
             format!(
-                "The certificate does not cover {hostname} (names: {}).",
+                "Certificate file on disk: does not cover {hostname} (names: {}).",
                 names.join(", ")
             ),
             TLS_HINT,
@@ -183,25 +199,29 @@ pub fn tls_item(
     }
     let days = |d: Duration| d.as_secs() / 86_400;
     match not_after.duration_since(now) {
-        Err(_) => item(id, "fail", "The certificate has expired.", TLS_HINT),
+        Err(_) => item(id, "fail", "Certificate file on disk: expired.", TLS_HINT),
         Ok(left) if left < EXPIRY_WARNING => item(
             id,
             "warn",
-            format!("The certificate expires in {} days.", days(left)),
+            format!("Certificate file on disk: expires in {} days.", days(left)),
             TLS_HINT,
         ),
         Ok(left) => item(
             id,
             "pass",
-            format!("Valid for {hostname}, {} more days.", days(left)),
+            format!(
+                "Certificate file on disk: valid for {hostname}, {} more days.",
+                days(left)
+            ),
             "",
         ),
     }
 }
 
-/// A single outside address for the `To:` header, or `None`.
+/// A single plain address for the `To:` header with a lower-case domain (the
+/// local part keeps its case), or `None`.
 pub fn valid_recipient(value: &str) -> Option<String> {
-    let value = value.trim().to_ascii_lowercase();
+    let value = value.trim();
     if value.len() > 254
         || value
             .chars()
@@ -210,8 +230,9 @@ pub fn valid_recipient(value: &str) -> Option<String> {
         return None;
     }
     let (local, domain) = value.rsplit_once('@')?;
-    (!local.is_empty() && !local.contains('@') && crate::smtp_checks::valid_hostname(domain))
-        .then_some(value)
+    let domain = domain.to_ascii_lowercase();
+    (!local.is_empty() && !local.contains('@') && crate::smtp_checks::valid_hostname(&domain))
+        .then(|| format!("{local}@{domain}"))
 }
 
 /// Delivery state of the test message from its trace events (oldest first):
@@ -367,10 +388,7 @@ impl SetupTestState {
             None => None,
             Some(file) => Some(
                 tokio::task::spawn_blocking(move || {
-                    Ok((
-                        rmail_tls::certificate_not_after(&file).map_err(|_| ())?,
-                        rmail_tls::certificate_dns_names(&file).map_err(|_| ())?,
-                    ))
+                    rmail_tls::certificate_not_after_and_names(&file).map_err(|_| ())
                 })
                 .await
                 .unwrap_or(Err(())),
@@ -460,15 +478,18 @@ impl SetupTestState {
                 Some(message_key),
             ),
             Ok(Ok(Err(why))) => (item(id, "fail", why, SEND_HINT), None),
-            _ => (
+            // The blocking submission keeps running and may still queue it:
+            // hand out the id so the status endpoint can tell.
+            Err(_) => (
                 item(
                     id,
-                    "fail",
-                    "The submission did not finish in time.",
+                    "warn",
+                    "The submission is still running; follow the delivery result.",
                     SEND_HINT,
                 ),
-                None,
+                Some(message_key),
             ),
+            Ok(Err(_)) => (item(id, "fail", "The submission failed.", SEND_HINT), None),
         }
     }
 }
@@ -531,9 +552,9 @@ async fn run(
                 .filter(|v| !v.is_empty())
             {
                 None => format!("postmaster@{domain}"),
-                // The grant needs the stored spelling: checked lower-case, kept as typed.
+                // The local part keeps its case: the grant needs the stored spelling.
                 Some(from) => match valid_recipient(from) {
-                    Some(lower) if lower.ends_with(&format!("@{domain}")) => from.to_owned(),
+                    Some(from) if from.ends_with(&format!("@{domain}")) => from,
                     _ => {
                         return error(
                             StatusCode::BAD_REQUEST,
@@ -580,7 +601,7 @@ async fn run(
                     client,
                     "setup_test.send",
                     &to,
-                    json!({ "from": from, "queued": id.is_some(), "detail": sent.detail }),
+                    json!({ "from": from, "outcome": sent.status, "message": id, "detail": sent.detail }),
                 )
                 .await;
                 (sent, id)
@@ -699,11 +720,37 @@ mod tests {
         let check = |published: Live| dkim_item(&signed, name, &published);
 
         assert_eq!(check(Ok(vec![entry.dns_value.clone()])).status, "pass");
-        // Any one matching record passes.
+        // A matching record among several keys at one selector only warns.
         assert_eq!(
             check(Ok(vec![wrong.dns_value.clone(), entry.dns_value.clone()])).status,
-            "pass"
+            "warn"
         );
+        // Whitespace around tags is valid.
+        let spaced = entry.dns_value.replace("p=", "p = ");
+        assert_eq!(check(Ok(vec![spaced])).status, "pass");
+        // The key record limits hash algorithms (h=).
+        let sha1 = format!("{}; h=sha1", entry.dns_value);
+        assert!(check(Ok(vec![sha1])).detail.contains("sha256"));
+        let both = format!("{}; h=sha1:sha256", entry.dns_value);
+        assert_eq!(check(Ok(vec![both])).status, "pass");
+        // A bare PKCS#1 RSAPublicKey in p= verifies too.
+        use base64::Engine as _;
+        let spki = base64::engine::general_purpose::STANDARD
+            .decode(entry.dns_value.rsplit_once("p=").unwrap().1)
+            .unwrap();
+        let bare = {
+            use rsa::pkcs1::EncodeRsaPublicKey;
+            use rsa::pkcs8::DecodePublicKey;
+            rsa::RsaPublicKey::from_public_key_der(&spki)
+                .unwrap()
+                .to_pkcs1_der()
+                .unwrap()
+        };
+        let bare = format!(
+            "v=DKIM1; k=rsa; p={}",
+            base64::engine::general_purpose::STANDARD.encode(bare.as_bytes())
+        );
+        assert_eq!(check(Ok(vec![bare])).status, "pass");
         let mismatch = check(Ok(vec![wrong.dns_value.clone()]));
         assert_eq!(mismatch.status, "fail");
         assert!(
@@ -756,7 +803,7 @@ mod tests {
     fn recipients_are_single_plain_addresses() {
         assert_eq!(
             valid_recipient(" Bob@Example.NET ").as_deref(),
-            Some("bob@example.net")
+            Some("Bob@example.net")
         );
         for bad in [
             "",

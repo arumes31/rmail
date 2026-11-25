@@ -675,7 +675,8 @@ dependency/            Dependency inventory and CVE audit
   against the key in live DNS and the `MAIL_HOSTNAME` certificate (names,
   expiry within 14 days), and optionally sends a real test message from
   `postmaster@<domain>` to an outside address through normal submission
-  (5 per hour per admin) and follows its delivery in the message trace, all
+  (five send attempts per hour per admin, failed attempts included; checks
+  without a recipient are unlimited) and follows its delivery in the message trace, all
   from what rmail itself observes (`POST /api/v1/admin/setup-test`). MTA-STS,
   TLS-RPT and DMARC `rua=` are not suggested because rmail serves none of
   them. **Blocklist monitoring** checks the server's public IPs (entered on

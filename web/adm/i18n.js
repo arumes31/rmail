@@ -513,8 +513,8 @@
     Delivery: "Zustellung",
     "Waiting for the delivery result...": "Warten auf das Zustellergebnis...",
     "via {host}": "über {host}",
-    "No delivery result after 2 minutes; see the message trace.":
-      "Nach 2 Minuten kein Zustellergebnis; siehe Nachrichtenverfolgung.",
+    "Automatic updates stopped after 2 minutes; see the message trace.":
+      "Automatische Aktualisierung nach 2 Minuten beendet; siehe Nachrichtenverfolgung.",
     "Publish the DKIM TXT record exactly as shown on the DKIM page, or activate the key whose record is published.":
       "Den DKIM-TXT-Eintrag genau wie auf der DKIM-Seite angezeigt veröffentlichen oder den Schlüssel aktivieren, dessen Eintrag veröffentlicht ist.",
     "Get or renew a certificate that covers the mail hostname (ACME, or upload on the certificates page).":

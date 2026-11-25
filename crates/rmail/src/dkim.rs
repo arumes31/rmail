@@ -338,7 +338,7 @@ pub(crate) fn relaxed_body(body: &[u8]) -> Vec<u8> {
 }
 
 /// Value of tag `name` in a `tag=value; ...` list, whitespace removed.
-fn tag_value(list: &str, name: &str) -> Option<String> {
+pub(crate) fn tag_value(list: &str, name: &str) -> Option<String> {
     list.split(';').find_map(|tag| {
         let (key, value) = tag.split_once('=')?;
         (key.trim() == name).then(|| value.chars().filter(|c| !c.is_whitespace()).collect())
@@ -388,6 +388,12 @@ pub(crate) fn verify_with_record(message: &[u8], record: &str) -> Result<(), &'s
     let data = header_hash_input(&headers[1..], &names, &unsigned);
 
     let kind = tag_value(record, "k").unwrap_or_else(|| "rsa".to_owned());
+    // RFC 6376 3.6.1: h= in the key record lists the hashes it may be used with.
+    if tag_value(record, "h")
+        .is_some_and(|h| !h.split(':').any(|h| h.eq_ignore_ascii_case("sha256")))
+    {
+        return Err("the published key does not allow sha256 (h=)");
+    }
     let key = tag_value(record, "p").ok_or("the record has no p= key")?;
     if key.is_empty() {
         return Err("the published key is revoked (empty p=)");
@@ -398,10 +404,12 @@ pub(crate) fn verify_with_record(message: &[u8], record: &str) -> Result<(), &'s
     use ring::signature::{ED25519, RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY};
     let verified = match (algorithm.as_str(), kind.as_str()) {
         ("rsa-sha256", "rsa") => {
-            use rsa::pkcs1::EncodeRsaPublicKey;
+            use rsa::pkcs1::{DecodeRsaPublicKey, EncodeRsaPublicKey};
             use rsa::pkcs8::DecodePublicKey;
-            // p= is a SubjectPublicKeyInfo; ring wants the bare RSAPublicKey.
+            // p= is a SubjectPublicKeyInfo (or, from some tools, a bare
+            // RSAPublicKey); ring wants the bare RSAPublicKey.
             let public = rsa::RsaPublicKey::from_public_key_der(&key)
+                .or_else(|_| rsa::RsaPublicKey::from_pkcs1_der(&key))
                 .ok()
                 .and_then(|public| public.to_pkcs1_der().ok())
                 .ok_or("the published RSA key cannot be read")?;
