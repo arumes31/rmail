@@ -11,6 +11,9 @@ use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 pub const MAX_PEM_FILE_BYTES: usize = 1024 * 1024;
 const MAX_CERTIFICATES: usize = 32;
 
+mod cms;
+pub use cms::{cms_sign, cms_sign_der};
+
 pub struct LoadedTls {
     pub server_config: Arc<rustls::ServerConfig>,
     pub fingerprint: [u8; 32],

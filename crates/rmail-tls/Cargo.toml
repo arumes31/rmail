@@ -19,6 +19,7 @@ libc = "0.2"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [dev-dependencies]
+ring = "0.17.14"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 tempfile = "3.27.0"
 time = "0.3.55"

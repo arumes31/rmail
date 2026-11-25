@@ -148,10 +148,17 @@ because they need DNS and signature downloads.
   and ten failed logins from one device lock everyone out for 15 minutes.
 - **`LIMIT_NOTICE_ADMIN`** (required in the compose example): the admin
   address that gets sending-limit notices, or `off` for none.
-- **`RMAIL_SECRET_KEY_FILE`**: the compose example mounts `./secret.key` as a
-  secret. rmail refuses to start when the file is accessible by group or
-  others. The key is in no backup; keep a copy off the host together with
+- **`RMAIL_SECRET_KEY_FILE`** (required): the compose example mounts
+  `./secret.key` as a secret. rmail refuses to start without it (unless
+  `RMAIL_ALLOW_PLAINTEXT_SECRETS=true`, for labs and tests only) and when the
+  file is accessible by group or others. The key is in no backup; keep a copy off the host together with
   `rmail.compose.env`, or the sealed values in every database dump are lost.
+- **Step-up for destructive admin actions**: deleting anything, emptying a
+  mailbox, wiping a mobile device or flushing Redis needs the admin's password
+  (and TOTP code) proven in the last 5 minutes (`POST
+  /api/v1/admin/session/reauth`); the admin center asks for it and retries.
+  API tokens are not asked. App passwords: at most 10 created per mailbox per
+  hour (webmail, device setup and admin center together).
 - **`ADMIN_REQUIRE_MFA`** (default `true`): an admin who signs in with a
   password and has no TOTP gets a session that can only turn on TOTP or add a
   passkey; after that they sign in again (with the code, or the passkey). Admins
@@ -683,11 +690,14 @@ dependency/            Dependency inventory and CVE audit
   settings and a QR code of them for Android. The QR code opens
   `/device-setup/<token>` at `WEBAUTHN_ORIGIN` (default
   `https://<MAIL_HOSTNAME>`): a random link that works once and for 10
-  minutes (kept in memory, so a restart drops open links). The profile has no
+  minutes (stored in `rmail.device_setup_links` as a hash of the token, the
+  profile sealed with a key derived from it, so restarts keep open links and
+  the database never holds a readable profile). The profile has no
   password (the device asks for it) unless "Create an app password for this
   device" is ticked: then a new app password is made and put only into that
-  one-time profile. It is not signed, so iOS shows it as
-  "Unverified". Admin-created links are audited (`mailbox.device_setup`).
+  one-time profile. It is signed (CMS) with the server's TLS certificate
+  (`TLS_CERT_FILE`), so iOS shows it as "Verified" when the certificate is
+  publicly trusted; if signing fails it is served unsigned. Admin-created links are audited (`mailbox.device_setup`).
 - **Meeting invitations (iMIP)**: saving or deleting an event you organise
   over CalDAV mails the attendees an invitation, update or cancellation
   (iTIP REQUEST/CANCEL, RFC 6047) through normal submission, with your
@@ -714,9 +724,10 @@ dependency/            Dependency inventory and CVE audit
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
   left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
-  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). Encryption is
-  opt-in: without the key file, admin TOTP seeds and relay passwords are stored
-  (and backed up) as plaintext and rmail logs a warning at startup. Create one
+  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
+  required: without it rmail does not start, unless
+  `RMAIL_ALLOW_PLAINTEXT_SECRETS=true` (labs and tests), which stores admin
+  TOTP seeds and relay passwords as plaintext and logs a warning. Create one
   with `openssl rand -base64 32`, mount it as in `compose.example.yaml` and keep
   a copy apart from the database backups; existing plaintext values keep working
   and are sealed the next time they are saved.

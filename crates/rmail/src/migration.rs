@@ -361,6 +361,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0050_admin_security.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            51,
+            "device setup links".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0051_device_setup_links.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");

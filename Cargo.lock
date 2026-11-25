@@ -2386,6 +2386,7 @@ dependencies = [
  "p256",
  "pem",
  "rcgen",
+ "ring",
  "rmail-config",
  "rustix",
  "rustls",

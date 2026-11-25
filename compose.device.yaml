@@ -91,6 +91,8 @@ services:
       SIEVE_STORE_DIR: /data/sieve
       # Lab only: the scripted admin signs in with a password (no TOTP).
       ADMIN_REQUIRE_MFA: "false"
+      # Lab only: synthetic data, no sealing key.
+      RMAIL_ALLOW_PLAINTEXT_SECRETS: "true"
     depends_on:
       certs:
         condition: service_completed_successfully

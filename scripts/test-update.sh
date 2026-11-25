@@ -96,6 +96,7 @@ services:
       DOVECOT_DATABASE_URL: "postgresql://rmail_dovecot:\${RMAIL_DOVECOT_PASSWORD:?}@postgres:5432/rmail"
       MAIL_HOSTNAME: mail.example.test
       HTTP_BIND: "0.0.0.0:8443"
+      RMAIL_ALLOW_PLAINTEXT_SECRETS: "true"
     depends_on:
       migrate:
         condition: service_completed_successfully

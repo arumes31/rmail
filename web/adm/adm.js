@@ -83,7 +83,7 @@
     }
   }
 
-  async function api(path, method = "GET", body) {
+  async function api(path, method = "GET", body, retried = false) {
     const headers = { Accept: "application/json" };
     if (session.token) headers.Authorization = `Bearer ${session.token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -100,6 +100,12 @@
       throw new ApiError(0, "The server could not be reached.", false);
     }
     const data = await response.json().catch(() => null);
+    // Destructive requests need the password proven in the last 5 minutes:
+    // ask once, then send the request again.
+    if (response.status === 403 && data && data.error === "reauth_required" && !retried) {
+      if (await reauthDialog()) return api(path, method, body, true);
+      throw new ApiError(403, t("Not done: confirming with your password was cancelled."), false);
+    }
     if (!response.ok) {
       const message = data && typeof data.error === "string" ? data.error : `HTTP ${response.status}`;
       const failure = new ApiError(response.status, message, response.status === 404 && !(data && data.error));
@@ -107,6 +113,39 @@
       throw failure;
     }
     return data;
+  }
+
+  // Step-up: resolves true once password (and code) are accepted, false on cancel.
+  function reauthDialog() {
+    return new Promise((resolve) => {
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      wrapper.appendChild(node("p", "adm-dialog__text", t("Deleting or wiping data needs your password again (at most every 5 minutes).")));
+      const password = field(wrapper, "Password", input("password", ""));
+      password.autocomplete = "current-password";
+      const code = field(wrapper, "Authenticator code", input("text", ""), "Only when two-factor sign-in is on.");
+      code.inputMode = "numeric";
+      code.maxLength = 6;
+      code.autocomplete = "one-time-code";
+      showDialog({
+        title: "Confirm it's you",
+        body: wrapper,
+        confirmLabel: "Continue",
+        onConfirm: async () => {
+          try {
+            await api("/session/reauth", "POST", { password: password.value, code: code.value.trim() || undefined }, true);
+            resolve(true);
+            return true;
+          } catch (error) {
+            if (error.status === 401 && !error.codeRequired) toast("The code or password was not accepted.", "error");
+            else if (error.codeRequired) toast("Enter the code from your authenticator app.", "error");
+            else handleError(error);
+            return false;
+          }
+        },
+        onClose: () => resolve(false),
+      });
+      password.focus();
+    });
   }
 
   // Shared error path for page loads and actions. 401 always returns to login.
@@ -5423,13 +5462,14 @@
     }
   }
 
-  function showDialog({ title, body, confirmLabel, danger, onConfirm }) {
+  function showDialog({ title, body, confirmLabel, danger, onConfirm, onClose }) {
     const host = el("adm-dialog-host");
     host.textContent = "";
     // Focus goes back to the control that opened the dialog.
     const opener = document.activeElement;
     const closeDialog = () => {
       if (!host.contains(dialog)) return;
+      onClose?.();
       host.textContent = "";
       if (opener?.isConnected) opener.focus();
     };
