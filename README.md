@@ -598,7 +598,15 @@ dependency/            Dependency inventory and CVE audit
   download, one-click List-Unsubscribe (opened by the browser, never fetched by
   the server) and search hits highlighted in the plain-text view, pinned
   messages (listed first), coloured labels, folder colours and icons, and
-  collapsible subfolders whose unread mail counts on the parent. Pins and
+  collapsible subfolders whose unread mail counts on the parent. The folder
+  right-click menu also adds a folder to Favorites (listed at the top), moves
+  it up or down among its siblings, shows the unread or the total count, and
+  sets archive and retention policies: move mail to Archive after 1 or 5 years
+  (or a custom number of days), delete it after a week to 5 years (to Trash; in
+  Trash and Junk for good), "never delete", or "use the parent folder's
+  policy". The server applies policies hourly by arrival date (at most 10,000
+  messages per mailbox and run); they are stored with the webmail preferences
+  and follow a folder when it is renamed or deleted. Pins and
   labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
   format (at most 26 per folder), so IMAP apps and migrated Dovecot mail share them.
   A message can become a To Do task (its note links back to the message) or

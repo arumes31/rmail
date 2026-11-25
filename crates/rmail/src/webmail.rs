@@ -9,6 +9,8 @@
 //! POST /api/v1/user/mail/folders/delete {"name"}             with its messages
 //! POST /api/v1/user/mail/folders/subscribe {"name","subscribed"}  shared with IMAP
 //! POST /api/v1/user/mail/folders/empty  {"name"}             Trash and Junk only
+//! POST /api/v1/user/mail/folders/policy {"name","archive","archive_days","retention","retention_days"}
+//!                                 see crate::folder_policy
 //! GET  /api/v1/user/mail/messages?folder=INBOX&offset=0&limit=50   newest first, with "thread"
 //! GET  /api/v1/user/mail/message?folder=INBOX&uid=7                marks it read;
 //!                                 "auth" (own Authentication-Results), "unsubscribe"
@@ -200,6 +202,7 @@ impl WebmailState {
                 post(subscribe_folder),
             )
             .route("/api/v1/user/mail/folders/empty", post(empty_folder))
+            .route("/api/v1/user/mail/folders/policy", post(set_folder_policy))
             .route("/api/v1/user/mail/messages", get(messages))
             .route("/api/v1/user/mail/message", get(message))
             .route("/api/v1/user/mail/search", get(search))
@@ -797,10 +800,15 @@ async fn rename_folder(
     headers: HeaderMap,
     Json(request): Json<FolderRequest>,
 ) -> Response {
-    folder_change(state, headers, move |m| {
+    let (from, to) = (request.from.clone(), request.to.clone());
+    let response = folder_change(state.clone(), headers.clone(), move |m| {
         m.rename_mailbox(&request.from, &request.to)
     })
-    .await
+    .await;
+    if response.status().is_success() {
+        follow_policies(&state, &headers, &from, Some(&to)).await;
+    }
+    response
 }
 
 async fn delete_folder(
@@ -808,7 +816,15 @@ async fn delete_folder(
     headers: HeaderMap,
     Json(request): Json<FolderRequest>,
 ) -> Response {
-    folder_change(state, headers, move |m| m.delete_mailbox(&request.name)).await
+    let name = request.name.clone();
+    let response = folder_change(state.clone(), headers.clone(), move |m| {
+        m.delete_mailbox(&request.name)
+    })
+    .await;
+    if response.status().is_success() {
+        follow_policies(&state, &headers, &name, None).await;
+    }
+    response
 }
 
 async fn subscribe_folder(
@@ -3290,6 +3306,10 @@ struct Prefs {
     /// Folder name -> colour and icon shown in the folder list.
     #[serde(default)]
     folder_styles: BTreeMap<String, FolderStyle>,
+    /// Folder name -> archive and retention policy, applied by
+    /// [`crate::folder_policy::run`]. Changed only through `/mail/folders/policy`.
+    #[serde(default)]
+    folder_policies: BTreeMap<String, crate::folder_policy::FolderPolicy>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -3298,6 +3318,19 @@ struct FolderStyle {
     color: String,
     #[serde(default)]
     icon: String,
+    /// Also listed under Favorites at the top of the folder list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    favorite: bool,
+    /// Position among the sibling folders (1 first); 0 keeps the default order.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    order: u32,
+    /// The count the folder list shows: "" (unread) or "total".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    count: String,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// The colours labels and folders can have (the webmail shows the same list).
@@ -3321,6 +3354,8 @@ const FOLDER_STYLE_ICONS: [&str; 12] = [
 ];
 const MAX_LABEL_COLORS: usize = 100;
 const MAX_FOLDER_STYLES: usize = 200;
+/// Highest sibling position a folder style can hold.
+const MAX_FOLDER_ORDER: u32 = 10_000;
 
 #[derive(Deserialize)]
 struct StylesRequest {
@@ -3345,6 +3380,8 @@ fn valid_styles(request: &StylesRequest) -> bool {
                     && !name.chars().any(char::is_control)
                     && (style.color.is_empty() || color(&style.color))
                     && (style.icon.is_empty() || FOLDER_STYLE_ICONS.contains(&style.icon.as_str()))
+                    && style.order <= MAX_FOLDER_ORDER
+                    && matches!(style.count.as_str(), "" | "unread" | "total")
             })
     })
 }
@@ -3849,7 +3886,12 @@ async fn put_prefs(
     // only its own fields, so a concurrent change to those is never lost.
     let mut value = serde_json::to_value(&prefs).unwrap_or_default();
     if let Some(fields) = value.as_object_mut() {
-        for kept in ["trusted_senders", "label_colors", "folder_styles"] {
+        for kept in [
+            "trusted_senders",
+            "label_colors",
+            "folder_styles",
+            "folder_policies",
+        ] {
             fields.remove(kept);
         }
     }
@@ -3899,6 +3941,86 @@ async fn merge_prefs(pool: &sqlx::PgPool, address: &str, fields: Value) -> Respo
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
     }
+}
+
+#[derive(Deserialize)]
+struct PolicyRequest {
+    name: String,
+    #[serde(flatten)]
+    policy: crate::folder_policy::FolderPolicy,
+}
+
+/// Set one folder's archive and retention policy (both unset clears it).
+async fn set_folder_policy(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<PolicyRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    if !request.policy.is_valid() {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "choose a listed policy; custom periods are 1 to 36500 days",
+        );
+    }
+    let mailbox = match state.open_address(&address) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let folder = request.name.clone();
+    let checked = blocking(move || match mailbox.uid_validity(&folder) {
+        Ok(Some(_)) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Ok(None) | Err(MailboxError::NotFound) => {
+            Err(reply(StatusCode::BAD_REQUEST, "check the folder name"))
+        }
+        Err(error) => Err(mailbox_error(error)),
+    })
+    .await;
+    if checked.status() != StatusCode::NO_CONTENT {
+        return checked;
+    }
+    let Some(pool) = &state.pool else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    let mut policies = load_prefs(pool, &address).await.folder_policies;
+    if request.policy.is_empty() {
+        policies.remove(&request.name);
+    } else {
+        if !policies.contains_key(&request.name)
+            && policies.len() >= crate::folder_policy::MAX_POLICIES
+        {
+            return reply(StatusCode::BAD_REQUEST, "at most 200 folders with a policy");
+        }
+        policies.insert(request.name, request.policy);
+    }
+    merge_prefs(pool, &address, json!({ "folder_policies": policies })).await
+}
+
+/// After a folder rename (`to`) or delete (`None`): move or drop the policies
+/// of the folder and its subfolders, so a new folder of the old name never
+/// inherits a retention policy.
+async fn follow_policies(state: &WebmailState, headers: &HeaderMap, from: &str, to: Option<&str>) {
+    let (Some(address), Some(pool)) = (state.users.signed_in(headers), &state.pool) else {
+        return;
+    };
+    let mut policies = load_prefs(pool, &address).await.folder_policies;
+    let moved: Vec<String> = policies
+        .keys()
+        .filter(|name| crate::folder_policy::within(name, from))
+        .cloned()
+        .collect();
+    if moved.is_empty() {
+        return;
+    }
+    for name in moved {
+        let policy = policies.remove(&name);
+        if let (Some(to), Some(policy)) = (to, policy) {
+            policies.insert(format!("{to}{}", &name[from.len()..]), policy);
+        }
+    }
+    let _ = merge_prefs(pool, &address, json!({ "folder_policies": policies })).await;
 }
 
 #[derive(Deserialize)]
@@ -6350,6 +6472,36 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
     }
 
     #[tokio::test]
+    async fn folder_policies_are_checked() {
+        let (_dir, router, token, _) = setup();
+        let token = Some(token.as_str());
+        let path = "/api/v1/user/mail/folders/policy";
+        for bad in [
+            r#"{"name":"Junk","archive":"never"}"#,
+            r#"{"name":"Junk","archive":"days","archive_days":0}"#,
+            r#"{"name":"Junk","retention":"days","retention_days":36501}"#,
+            r#"{"name":"Nope","retention":"never"}"#,
+        ] {
+            let (status, _, _) = call(&router, "POST", path, token, Some(bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        // Valid, but this test server has no database to keep it in.
+        let good = r#"{"name":"Junk","archive":"inherit","retention":"days","retention_days":30}"#;
+        let (status, _, _) = call(&router, "POST", path, token, Some(good)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let style = r##"{"folder_styles":{"Junk":{"favorite":true,"order":3,"count":"all"}}}"##;
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/styles",
+            token,
+            Some(style),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn label_colours_and_folder_styles_are_checked() {
         let (_dir, router, token, _) = setup();
         let token = Some(token.as_str());
@@ -6384,7 +6536,7 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         // Valid, but this test server has no database to keep it in.
-        let good = r##"{"label_colors":{"Work":"#d13438"},"folder_styles":{"Junk":{"color":"#0078d4","icon":"Work"}}}"##;
+        let good = r##"{"label_colors":{"Work":"#d13438"},"folder_styles":{"Junk":{"color":"#0078d4","icon":"Work","favorite":true,"order":2,"count":"total"}}}"##;
         let (status, _, _) = call(
             &router,
             "POST",

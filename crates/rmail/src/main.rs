@@ -509,6 +509,12 @@ async fn serve() -> Result<(), String> {
             layout.mail.clone(),
             stop.subscribe(),
         ));
+        // Webmail folder policies: archive and delete old mail hourly.
+        services.spawn(rmail::folder_policy::run(
+            pool.clone(),
+            layout.mail.clone(),
+            stop.subscribe(),
+        ));
         services.spawn(rmail::quarantine_store::expire_loop(
             quarantine_store.clone(),
             stop.subscribe(),

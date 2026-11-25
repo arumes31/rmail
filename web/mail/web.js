@@ -64,9 +64,11 @@
     threads: localSetting("rmail.web.threads") === "1",
     allFolders: false,
     canned: [],
-    // From the preferences: label name -> colour, folder -> { color, icon }.
+    // From the preferences: label name -> colour, folder -> { color, icon, favorite, order, count }.
     labelColors: {},
     folderStyles: {},
+    // Folder -> { archive, archive_days, retention, retention_days }, applied by the server.
+    folderPolicies: {},
   };
 
   // Per-browser conveniences; the page works without storage.
@@ -651,6 +653,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
         state.canned = prefs.canned || [];
         state.labelColors = prefs.label_colors || {};
         state.folderStyles = prefs.folder_styles || {};
+        state.folderPolicies = prefs.folder_policies || {};
         if (state.folders.length) renderFolders();
         if (state.messages.length) renderList();
         if (!state.address && prefs.address) state.address = prefs.address;
@@ -756,15 +759,38 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     return name.split(".").map((part, i) => (i === 0 ? i18n.folderName(part) : part)).join(" / ");
   }
 
-  // Children directly under their parent, parents in the server's order.
+  // Children directly under their parent. Siblings in their chosen order (Move up/down),
+  // else top-level folders in the server's order and subfolders by name.
   function folderTree(folders) {
     const rank = new Map();
     folders.forEach((folder, i) => {
       const top = folder.name.split(".")[0].toLowerCase();
       if (!rank.has(top)) rank.set(top, i);
     });
-    const key = (folder) => rank.get(folder.name.split(".")[0].toLowerCase());
-    return folders.slice().sort((a, b) => key(a) - key(b) || a.name.localeCompare(b.name));
+    const order = (path) => state.folderStyles[path]?.order || Infinity;
+    return folders.slice().sort((a, b) => {
+      const pa = a.name.split(".");
+      const pb = b.name.split(".");
+      for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
+        if (i === 0 ? pa[0].toLowerCase() === pb[0].toLowerCase() : pa[i] === pb[i]) continue;
+        const byDefault = i === 0 ? rank.get(pa[0].toLowerCase()) - rank.get(pb[0].toLowerCase()) : pa[i].localeCompare(pb[i]);
+        // Infinity - Infinity is NaN: neither has an order, so the default decides.
+        return order(pa.slice(0, i + 1).join(".")) - order(pb.slice(0, i + 1).join(".")) || byDefault;
+      }
+      return pa.length - pb.length;
+    });
+  }
+
+  // The folders sharing `name`'s parent, in list order.
+  function folderSiblings(name) {
+    const parent = (n) => n.slice(0, Math.max(0, n.lastIndexOf(".")));
+    return folderTree(state.folders).filter((f) => parent(f.name) === parent(name));
+  }
+
+  // The number on a folder: unread mail, or all mail when the folder's count says "total".
+  function folderCount(folder, children = []) {
+    const key = state.folderStyles[folder.name]?.count === "total" ? "total" : "unread";
+    return children.reduce((sum, f) => sum + f[key], folder[key]);
   }
 
   // A folder's icon: its chosen style, else the standard one.
@@ -803,7 +829,7 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       else collapsed.add(name);
       localSetting(COLLAPSED_KEY, JSON.stringify([...collapsed]));
       renderFolders();
-      nav.querySelector(`.web-nav__item[data-folder="${CSS.escape(name)}"]`)?.focus();
+      nav.querySelector(`.web-nav__item[data-folder="${CSS.escape(name)}"]:not([data-favorite])`)?.focus();
     };
     // Standard folders always show; others when subscribed (shared with IMAP apps) or
     // holding unread mail, so folders that Sieve fileinto created are not missed.
@@ -816,6 +842,33 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const hidden = data.folders.filter((folder) => !shown(folder)).length;
     // Inside a collapsed parent that is itself listed: hidden.
     const folded = (folder) => data.folders.some((p) => collapsed.has(p.name) && shown(p) && under(p.name, folder.name));
+    // Favorites: a flat copy at the top; the folder also stays in its place below.
+    const favorites = folderTree(data.folders).filter((folder) => state.folderStyles[folder.name]?.favorite);
+    if (favorites.length) {
+      const group = node("div", "web-nav__group");
+      const head = node("div", "web-nav__grouphead");
+      head.appendChild(node("span", "", t("Favorites")));
+      group.appendChild(head);
+      for (const folder of favorites) {
+        const item = node("button", "web-nav__item");
+        item.type = "button";
+        item.dataset.folder = folder.name;
+        item.dataset.favorite = "1";
+        if (folder.name === state.folder) item.classList.add("is-selected");
+        if (folder.unread > 0) item.classList.add("is-unread");
+        item.appendChild(folderIcon(folder.name));
+        item.appendChild(node("span", "web-nav__name", folderLabel(folder.name)));
+        const count = folderCount(folder);
+        if (count > 0) item.appendChild(node("span", "web-nav__count", String(count)));
+        item.addEventListener("click", () => openFolder(folder.name));
+        item.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          folderMenu(null, folder.name, { x: event.clientX, y: event.clientY });
+        });
+        group.appendChild(item);
+      }
+      nav.appendChild(group);
+    }
     for (const folder of folderTree(data.folders)) {
       if (!shown(folder) || folded(folder)) continue;
       const item = node("button", "web-nav__item");
@@ -850,7 +903,8 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
       }
       item.appendChild(folderIcon(folder.name));
       item.appendChild(node("span", "web-nav__name", depth ? folder.name.split(".").pop() : folderLabel(folder.name)));
-      if (unread > 0) item.appendChild(node("span", "web-nav__count", String(unread)));
+      const count = folderCount(folder, closed ? children : []);
+      if (count > 0) item.appendChild(node("span", "web-nav__count", String(count)));
       if (!folder.subscribed) item.classList.add("is-unsubscribed");
       item.addEventListener("click", () => openFolder(folder.name));
       item.addEventListener("contextmenu", (event) => {
@@ -4451,13 +4505,117 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const [iconName, iconRow] = pick(t("Icon"), FOLDER_STYLE_ICONS, style.icon);
     const box = node("div", "web-folder-style");
     box.append(colorRow, iconRow);
-    dialog(t("Colour and icon of {folder}", { folder: folderLabel(name) }), box, t("Save"), async () => {
-      const styles = { ...state.folderStyles };
-      if (color.value || iconName.value) styles[name] = { color: color.value, icon: iconName.value };
+    dialog(t("Colour and icon of {folder}", { folder: folderLabel(name) }), box, t("Save"), () =>
+      setFolderStyles({ [name]: { color: color.value, icon: iconName.value } }));
+  }
+
+  // Merge `patches` (folder -> fields) into the folder styles and save them;
+  // empty fields are dropped, and a folder with none left loses its entry.
+  async function setFolderStyles(patches) {
+    const styles = { ...state.folderStyles };
+    for (const [name, patch] of Object.entries(patches)) {
+      const next = { ...styles[name], ...patch };
+      for (const key of Object.keys(next)) if (!next[key]) delete next[key];
+      if (Object.keys(next).length) styles[name] = next;
       else delete styles[name];
-      if (!(await saveStyles({ folder_styles: styles }))) return false;
-      state.folderStyles = styles;
-      renderFolders();
+    }
+    if (!(await saveStyles({ folder_styles: styles }))) return false;
+    state.folderStyles = styles;
+    renderFolders();
+    return true;
+  }
+
+  // Move a folder one place up (-1) or down (1) among its siblings; the first
+  // move numbers them all, so the order holds from then on.
+  function moveFolder(name, step) {
+    const list = folderSiblings(name).map((f) => f.name);
+    const i = list.indexOf(name);
+    const j = i + step;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    setFolderStyles(Object.fromEntries(list.map((n, k) => [n, { order: k + 1 }])));
+  }
+
+  const ARCHIVE_CHOICES = [
+    ["", "None"],
+    ["inherit", "Use parent folder policy"],
+    ["365", "Move to Archive after 1 year"],
+    ["1825", "Move to Archive after 5 years"],
+    ["custom", "Custom (number of days)"],
+  ];
+  const RETENTION_CHOICES = [
+    ["", "None"],
+    ["inherit", "Use parent folder policy"],
+    ["7", "Delete after 1 week"],
+    ["30", "Delete after 1 month"],
+    ["182", "Delete after 6 months"],
+    ["365", "Delete after 1 year"],
+    ["1825", "Delete after 5 years"],
+    ["never", "Never delete"],
+  ];
+
+  // The folder's archive and retention policy, which the server applies hourly.
+  function folderPolicy(name) {
+    const current = state.folderPolicies[name] || {};
+    const choose = (choices, mode, days) => {
+      const select = node("select", "mt-select");
+      const list = choices
+        .filter(([key]) => key !== "inherit" || name.includes("."))
+        .map(([key, text]) => [key, t(text)]);
+      const value = mode === "days" ? String(days) : mode || "";
+      const listed = list.some(([key]) => key === value);
+      // A period set some other way than the listed ones still shows.
+      if (!listed && !list.some(([key]) => key === "custom")) list.push([value, t("After {count} days", { count: days })]);
+      for (const [key, text] of list) {
+        const option = node("option", "", text);
+        option.value = key;
+        select.appendChild(option);
+      }
+      select.value = listed || !list.some(([key]) => key === "custom") ? value : "custom";
+      return select;
+    };
+    const archive = choose(ARCHIVE_CHOICES, current.archive, current.archive_days);
+    const retention = choose(RETENTION_CHOICES, current.retention, current.retention_days);
+    const days = node("input", "mt-input");
+    days.type = "number";
+    days.min = "1";
+    days.max = "36500";
+    days.value = current.archive === "days" ? String(current.archive_days) : "";
+    const daysRow = labelled(t("Archive after (days)") + " ", days);
+    const showDays = () => {
+      daysRow.hidden = archive.value !== "custom";
+    };
+    archive.addEventListener("change", showDays);
+    showDays();
+    const box = node("div", "web-folder-style");
+    box.append(
+      labelled(t("Archive") + " ", archive),
+      daysRow,
+      labelled(t("Retention") + " ", retention),
+      node("p", "web-setting__hint", t("Retention deletes mail: older messages move to Trash, and in Trash and Junk they are deleted for good. Policies run every hour, by arrival date.")),
+    );
+    const split = (value, custom) =>
+      ["", "inherit", "never"].includes(value) ? [value, 0] : ["days", value === "custom" ? custom : Number(value)];
+    dialog(t("Policies of {folder}", { folder: folderLabel(name) }), box, t("Save"), async () => {
+      const custom = Number(days.value);
+      if (archive.value === "custom" && !(Number.isInteger(custom) && custom >= 1 && custom <= 36500)) {
+        toast(t("Enter a number of days from 1 to 36500."), "error");
+        return false;
+      }
+      const [archiveMode, archiveDays] = split(archive.value, custom);
+      const [retentionMode, retentionDays] = split(retention.value, 0);
+      const policy = { archive: archiveMode, archive_days: archiveDays, retention: retentionMode, retention_days: retentionDays };
+      try {
+        await api("/mail/folders/policy", { method: "POST", body: { name, ...policy } });
+      } catch (error) {
+        toast(error.message, "error");
+        return false;
+      }
+      const policies = { ...state.folderPolicies };
+      if (archiveMode || retentionMode) policies[name] = policy;
+      else delete policies[name];
+      state.folderPolicies = policies;
+      toast(t("Policies saved."));
       return true;
     });
   }
@@ -4526,6 +4684,18 @@ void main(){vec2 uv=gl_FragCoord.xy/R;vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
     const entries = [[t("New subfolder"), () => newFolder(folder.name)], [t("Colour and icon…"), () => folderStyle(folder.name)]];
     // From the list's options button: the open folder's list.
     if (anchor && !state.search) entries.unshift([t("Jump to date…"), jumpToDate]);
+    const style = state.folderStyles[folder.name] || {};
+    const siblings = folderSiblings(folder.name).map((f) => f.name);
+    const place = siblings.indexOf(folder.name);
+    entries.push([style.favorite ? t("Remove from favorites") : t("Add to favorites"), () =>
+      setFolderStyles({ [folder.name]: { favorite: !style.favorite } })]);
+    if (place > 0) entries.push([t("Move up"), () => moveFolder(folder.name, -1)]);
+    if (place >= 0 && place < siblings.length - 1) entries.push([t("Move down"), () => moveFolder(folder.name, 1)]);
+    entries.push(
+      [style.count === "total" ? t("Show unread count") : t("Show total count"), () =>
+        setFolderStyles({ [folder.name]: { count: style.count === "total" ? "" : "total" } })],
+      [t("Archive and retention…"), () => folderPolicy(folder.name)],
+    );
     if (folder.name.toUpperCase() !== "INBOX") entries.push(
       [folder.subscribed ? t("Unsubscribe") : t("Subscribe"), async () => {
         if (await folderAction("/mail/folders/subscribe", { name: folder.name, subscribed: !folder.subscribed },
