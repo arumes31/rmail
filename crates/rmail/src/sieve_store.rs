@@ -174,6 +174,8 @@ pub struct ManageSieveState {
 pub struct SieveLibrary {
     root: std::path::PathBuf,
     current: std::sync::RwLock<std::sync::Arc<SieveScripts>>,
+    /// Serialises script writes, so [`Self::update`] never loses another one.
+    writes: std::sync::Mutex<()>,
 }
 
 impl fmt::Debug for SieveLibrary {
@@ -207,6 +209,7 @@ impl SieveLibrary {
         let library = std::sync::Arc::new(Self {
             root: root.to_path_buf(),
             current: std::sync::RwLock::new(std::sync::Arc::new(SieveScripts::load(root)?)),
+            writes: std::sync::Mutex::new(()),
         });
         map.insert(root.to_path_buf(), library.clone());
         Ok(library)
@@ -254,8 +257,33 @@ impl SieveLibrary {
         }
     }
 
+    fn write_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Validate and store `text` as the script of `address` (atomic), then reload.
     pub fn write(&self, address: &str, text: &str) -> Result<(), SieveStoreError> {
+        let _guard = self.write_guard();
+        self.store(address, text)
+    }
+
+    /// Read, change and write the script of `address` with no other write in
+    /// between; `change` may refuse with its own error.
+    pub fn update<E>(
+        &self,
+        address: &str,
+        change: impl FnOnce(Option<String>) -> Result<String, E>,
+    ) -> Result<Result<(), E>, SieveStoreError> {
+        let _guard = self.write_guard();
+        match change(self.read(address)?) {
+            Ok(text) => self.store(address, &text).map(Ok),
+            Err(refused) => Ok(Err(refused)),
+        }
+    }
+
+    fn store(&self, address: &str, text: &str) -> Result<(), SieveStoreError> {
         let path = self.file_for(address)?;
         if text.len() > MAX_SCRIPT_BYTES {
             return Err(SieveStoreError::TooMany);
@@ -322,6 +350,7 @@ impl SieveLibrary {
 
     /// Remove the script of `address` (no error when there is none), then reload.
     pub fn remove(&self, address: &str) -> Result<(), SieveStoreError> {
+        let _guard = self.write_guard();
         match fs::remove_file(self.file_for(address)?) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

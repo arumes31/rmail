@@ -638,8 +638,14 @@ pub(super) async fn draft(
         Err(response) => return response,
     };
     blocking(move || {
-        let uid = file_draft(&mail_root, &address, &mut mailbox, &message, request.draft_uid)
-            .map_err(mailbox_error)?;
+        let uid = file_draft(
+            &mail_root,
+            &address,
+            &mut mailbox,
+            &message,
+            request.draft_uid,
+        )
+        .map_err(mailbox_error)?;
         Ok(Json(json!({ "saved": true, "uid": uid })).into_response())
     })
     .await
@@ -676,7 +682,8 @@ pub(crate) fn compose_draft(
     text: String,
     html: Option<String>,
 ) -> Result<Vec<u8>, &'static str> {
-    let bcc_header = (!bcc.is_empty()).then(|| format!("Bcc: {}\r\n", clean_header(&bcc.join(", "))));
+    let bcc_header =
+        (!bcc.is_empty()).then(|| format!("Bcc: {}\r\n", clean_header(&bcc.join(", "))));
     let request = SendRequest {
         to,
         cc,

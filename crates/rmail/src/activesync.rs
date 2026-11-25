@@ -618,6 +618,10 @@ struct CollectionState {
     filter_days: Option<u64>,
     body_type: u8,
     truncation: Option<usize>,
+    /// ClientId -> UID of the drafts the last Add request filed, so a
+    /// retried request answers with them instead of filing copies.
+    #[serde(default)]
+    added: BTreeMap<String, u32>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -821,17 +825,28 @@ impl Session {
                 .child_text("AirSync:DeletesAsMoves")
                 .is_none_or(|v| v != "0");
             let mut drafts = 0usize;
+            let mut added_now = BTreeMap::new();
             for command in &commands.children {
                 if command.name == "AirSync:Add" {
                     let client_id = command.child_text("AirSync:ClientId").unwrap_or("");
                     drafts += 1;
+                    let retried = state
+                        .added
+                        .get(client_id)
+                        .copied()
+                        .filter(|uid| snapshot.messages.iter().any(|m| m.uid == *uid));
                     let saved = if client_id.is_empty() || client_id.len() > 64 {
                         Err("6")
                     } else if drafts > MAX_WINDOW {
                         Err("5")
+                    } else if let Some(uid) = retried {
+                        Ok(uid)
                     } else {
                         self.save_draft(mailbox, folder, command, None)
                     };
+                    if let Ok(uid) = saved {
+                        added_now.insert(client_id.to_owned(), uid);
+                    }
                     let mut added = Element::new("AirSync:Add")
                         .with(Element::text("AirSync:ClientId", client_id));
                     match saved {
@@ -888,9 +903,10 @@ impl Session {
                                 flags: vec!["\\Flagged".into()],
                             });
                         }
-                        let edited = data.is_some_and(|d| {
-                            d.children.iter().any(|c| DRAFT_FIELDS.contains(&c.name))
-                        });
+                        let edited = command.child("Email2:Send").is_some()
+                            || data.is_some_and(|d| {
+                                d.children.iter().any(|c| DRAFT_FIELDS.contains(&c.name))
+                            });
                         if edited {
                             drafts += 1;
                             let saved = if drafts > MAX_WINDOW {
@@ -938,6 +954,9 @@ impl Session {
                     }
                     _ => {}
                 }
+            }
+            if !added_now.is_empty() {
+                state.added = added_now;
             }
         }
         // Server -> phone changes.
@@ -1056,7 +1075,8 @@ impl Session {
     /// like webmail drafts; `Err` is the item status.
     /// shortcut: no attachments or Email2:Send (phones send with SendMail); an
     /// edit gets a new UID (Delete + Add on the phone) and loses In-Reply-To/
-    /// References; a retried Sync files an Add twice. Fix all before advertising 16.x.
+    /// References, and a retried edit gets status 8 (the old UID is gone).
+    /// Fix these before advertising 16.x.
     fn save_draft(
         &self,
         mailbox: &mut UserMailbox,
@@ -1064,8 +1084,16 @@ impl Session {
         command: &Element,
         replace: Option<u32>,
     ) -> Result<u32, &'static str> {
+        // Send sits beside ApplicationData (MS-ASEMAIL); only plain and HTML
+        // bodies are mapped. Both refused before anything is touched.
         let data = command.child("AirSync:ApplicationData").ok_or("6")?;
-        if folder != "Drafts" || data.child("Email2:Send").is_some() {
+        let body_type = data
+            .child("AirSyncBase:Body")
+            .map(|b| b.child_text("AirSyncBase:Type"));
+        if folder != "Drafts"
+            || command.child("Email2:Send").is_some()
+            || body_type.is_some_and(|t| !matches!(t, Some("1" | "2")))
+        {
             return Err("6");
         }
         let old = match replace {
@@ -1926,32 +1954,36 @@ impl Session {
         let Some(sieve) = &self.state.sieve else {
             return status("4"); // server unavailable
         };
+        if let Some(set) = request.child("Settings:Set") {
+            // Read and written under the library's write lock, so a webmail
+            // save in between is never lost.
+            let saved = sieve.update(&self.address, |script| {
+                // A hand-written script is never overwritten, as in webmail.
+                let mut settings = crate::webmail::stored_settings(script.as_deref()).ok_or("3")?;
+                match set.child_text("Settings:OofState") {
+                    Some("0") => settings.vacation.enabled = false,
+                    Some("1") => {
+                        settings.vacation.enabled = true;
+                        if let Some(message) = oof_message(set) {
+                            settings.vacation.message = message;
+                        }
+                    }
+                    // shortcut: no timed replies (OofState 2): delivery's Sieve has no currentdate; add it there first.
+                    _ => return Err("5"),
+                }
+                // e.g. no message to reply with
+                crate::webmail::settings_script(&settings).map_err(|_| "5")
+            });
+            return match saved {
+                Ok(Ok(())) => status("1"),
+                Ok(Err(code)) => status(code),
+                Err(_) => status("4"),
+            };
+        }
         let Ok(script) = sieve.read(&self.address) else {
             return status("4");
         };
         let stored = crate::webmail::stored_settings(script.as_deref());
-        if let Some(set) = request.child("Settings:Set") {
-            // A hand-written script is never overwritten, as in webmail.
-            let Some(mut settings) = stored else {
-                return status("3"); // access denied
-            };
-            match set.child_text("Settings:OofState") {
-                Some("0") => settings.vacation.enabled = false,
-                Some("1") => {
-                    settings.vacation.enabled = true;
-                    if let Some(message) = oof_message(set) {
-                        settings.vacation.message = message;
-                    }
-                }
-                // shortcut: no timed replies (OofState 2): delivery's Sieve has no currentdate; add it there first.
-                _ => return status("5"),
-            }
-            return match crate::webmail::settings_script(&settings) {
-                Ok(text) if sieve.write(&self.address, &text).is_ok() => status("1"),
-                Ok(_) => status("4"),
-                Err(_) => status("5"), // e.g. no message to reply with
-            };
-        }
         let vacation = stored.map(|s| s.vacation).unwrap_or_default();
         let html = request
             .child("Settings:Get")
@@ -4177,33 +4209,54 @@ mod tests {
                 "c1",
                 Element::new("AirSync:ApplicationData")
                     .with(Element::text("Email:To", "\"Bob\" <bob@example.org>"))
+                    .with(Element::text("Email2:Bcc", "carol@example.net"))
                     .with(Element::text("Email:Subject", "Plan\r\nBcc: x@evil.test"))
                     .with(body("first draft")),
             ))
+            // Send sits beside ApplicationData (MS-ASEMAIL).
+            .with(
+                add(
+                    "c2",
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:Subject", "now")),
+                )
+                .with(Element::new("Email2:Send")),
+            )
             .with(add(
-                "c2",
-                Element::new("AirSync:ApplicationData")
-                    .with(Element::text("Email:Subject", "now"))
-                    .with(Element::new("Email2:Send")),
+                "c3",
+                Element::new("AirSync:ApplicationData").with(
+                    Element::new("AirSyncBase:Body")
+                        .with(Element::text("AirSyncBase:Type", "4"))
+                        .with(Element::text("AirSyncBase:Data", "Subject: x\r\n\r\nx")),
+                ),
             ));
-        let doc = decoded(session.sync(Some(&drafts("1", commands)))).await;
+        let doc = decoded(session.sync(Some(&drafts("1", commands.clone())))).await;
         let reply = collection(&doc);
         assert!(
             reply.child("AirSync:Commands").is_none(),
             "no echo of the new draft"
         );
-        let added: Vec<_> = reply
-            .child("AirSync:Responses")
-            .unwrap()
-            .children_named("AirSync:Add")
-            .collect();
-        assert_eq!(added[0].child_text("AirSync:Status"), Some("1"));
-        assert_eq!(
-            added[1].child_text("AirSync:Status"),
-            Some("6"),
-            "Send is refused"
-        );
-        let id = added[0].child_text("AirSync:ServerId").unwrap().to_owned();
+        let statuses = |doc: &Element| -> Vec<(String, Option<String>)> {
+            collection(doc)
+                .child("AirSync:Responses")
+                .unwrap()
+                .children_named("AirSync:Add")
+                .map(|a| {
+                    (
+                        a.child_text("AirSync:Status").unwrap().to_owned(),
+                        a.child_text("AirSync:ServerId").map(str::to_owned),
+                    )
+                })
+                .collect()
+        };
+        let added = statuses(&doc);
+        assert_eq!(added[0].0, "1");
+        assert_eq!(added[1].0, "6", "Send is refused");
+        assert_eq!(added[2].0, "6", "MIME bodies are refused");
+        let id = added[0].1.clone().unwrap();
+        // A retry with the same key answers with the draft already filed.
+        let doc = decoded(session.sync(Some(&drafts("1", commands)))).await;
+        assert_eq!(statuses(&doc)[0], ("1".to_owned(), Some(id.clone())));
         let files = || -> Vec<String> {
             ["cur", "new"]
                 .iter()
@@ -4212,8 +4265,13 @@ mod tests {
                 .collect()
         };
         let saved = files();
-        assert_eq!(saved.len(), 1);
+        assert_eq!(saved.len(), 1, "no copy from the retry");
         assert!(saved[0].contains("To: bob@example.org\r\n"), "{}", saved[0]);
+        assert!(
+            saved[0].starts_with("Bcc: carol@example.net\r\n"),
+            "{}",
+            saved[0]
+        );
         assert!(
             !saved[0].contains("\nBcc: x@evil.test"),
             "no header injection"
@@ -4244,6 +4302,11 @@ mod tests {
         let saved = files();
         assert_eq!(saved.len(), 1, "the old copy is gone");
         assert!(saved[0].contains("Subject: Plan B\r\n"), "{}", saved[0]);
+        assert!(
+            saved[0].starts_with("Bcc: carol@example.net\r\n"),
+            "{}",
+            saved[0]
+        );
         assert!(saved[0].contains("To: bob@example.org\r\n"), "{}", saved[0]);
 
         // A draft with an attachment is not rebuilt (it would lose the file).
