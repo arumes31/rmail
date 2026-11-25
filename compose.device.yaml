@@ -53,7 +53,7 @@ services:
     restart: "no"
 
   migrate:
-    image: rmail:device
+    image: "${RMAIL_DEVICE_IMAGE:-rmail:device}"
     pull_policy: build
     build:
       context: .
@@ -71,7 +71,7 @@ services:
     restart: "no"
 
   rmail:
-    image: rmail:device
+    image: "${RMAIL_DEVICE_IMAGE:-rmail:device}"
     pull_policy: never
     command: ["serve"]
     environment:
@@ -89,6 +89,8 @@ services:
       TLS_CERT_FILE: /tls/cert.pem
       TLS_KEY_FILE: /tls/key.pem
       SIEVE_STORE_DIR: /data/sieve
+      # Lab only: the scripted admin signs in with a password (no TOTP).
+      ADMIN_REQUIRE_MFA: "false"
     depends_on:
       certs:
         condition: service_completed_successfully

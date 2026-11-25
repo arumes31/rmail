@@ -8,7 +8,7 @@ Generated from `Cargo.toml` files, `Cargo.lock` (261 packages), `rust-toolchain.
 | --- | --- | --- |
 | Rust | 1.99.1 (MSRV `rust-version = 1.94`, edition 2024) | `rust-toolchain.toml`, `Cargo.toml` |
 | Rust build image | `rust:1.99.1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8` | `Dockerfile` |
-| Runtime image | `debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8` | `Dockerfile` |
+| Runtime image | `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` | `Dockerfile` |
 | Node (codec worker) | 24.22.1 (linux-x86_64, ABI 137) | `codec/components.json` |
 | PostgreSQL (lab) | 18 (`postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc`) | `compose.lab.yaml` |
 | nginx (lab) | `nginx:stable-trixie@sha256:a7675fcee220f59b4a99f7098c06a0d5d999c2c0ee37c0211efb780536e5cb20` | `compose.lab.yaml` |
@@ -29,7 +29,7 @@ Generated from `Cargo.toml` files, `Cargo.lock` (261 packages), `rust-toolchain.
 | zeroize | 1.9.1 | `=1.9.1` | `pkg:cargo/zeroize@1.9.1` | production | yes | rmail |
 | base64 | 0.22.1 | `=0.22.1` | `pkg:cargo/base64@0.22.1` | production | yes | rmail |
 | idna | 1.1.0 | `=1.1.0` | `pkg:cargo/idna@1.1.0` | production | yes | rmail |
-| url | 2.5.8 | `=2.5.8` | `pkg:cargo/url@2.5.8` | production | yes | rmail |
+| url | 2.5.9 | `=2.5.9` | `pkg:cargo/url@2.5.9` | production | yes | rmail |
 | tempfile | 3.27.0 | `=3.27.0` | `pkg:cargo/tempfile@3.27.0` | production | yes | rmail |
 | serde / serde_json | 1.0.229 / 1.0.154 | `1.0` | `pkg:cargo/serde@1.0.229` | production | yes | all |
 | rusqlite | 0.37.0 | `0.37` (bundled) | `pkg:cargo/rusqlite@0.37.0` | production | yes | rmail-import |

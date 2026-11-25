@@ -1,0 +1,29 @@
+# cargo deny check: run in CI (job "supply chain").
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = [
+  # rsa: Marvin timing attack on RSA decryption. rmail only generates DKIM
+  # keys with it (dkim_admin.rs); no decryption or signing oracle. Fixed only in rsa 0.10 (API break).
+  { id = "RUSTSEC-2023-0071", reason = "DKIM key generation only, only fixed in the rsa 0.10 line" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+# Workspace crates are publish = false and carry no license field.
+private = { ignore = true }
+allow = [
+  "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
+  "ISC", "Unicode-3.0", "Zlib", "MPL-2.0", "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

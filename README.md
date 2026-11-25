@@ -734,6 +734,11 @@ cargo test --workspace --locked
 
 - The `test` stage of the `Dockerfile` runs the same clippy check and compiles
   all tests, so the checks also work without a local Rust toolchain.
+- CI (`.github/workflows/ci.yml`) also runs `cargo deny check` (RustSec
+  advisories, licences, sources; exceptions with reasons in `deny.toml`), line
+  coverage with `cargo llvm-cov` and a floor (`COVERAGE_FLOOR`, raise it when
+  coverage grows), the browser smoke tests below and a Trivy scan of the
+  runtime image that fails on fixable HIGH/CRITICAL findings.
 - Update this README when a change is significant (new command, setting,
   listener or migration).
 
@@ -801,6 +806,10 @@ pwsh -NoProfile -File scripts/test-smtp-recovery.ps1  # SMTP contract test on a 
   webmail with a password, adds a passkey, signs out and signs in with it.
   It deletes the lab afterwards and is not part of CI. Safari and real devices
   still need a manual check (WebKit has no virtual authenticator on Linux).
+- **Browser smoke tests** (CI): `sh scripts/test-ui.sh` starts a fresh device
+  lab with `compose.ui.yaml` (no published ports) and runs the Playwright tests
+  in `scripts/ui/` in Chromium: admin center and webmail sign in and open their
+  main views without script errors, CSP violations or failed requests.
 - **Antispam lab**: `compose.antispam.yaml` builds the optional Laya and
   llama.cpp sidecars on an internal network without egress, and
   `compose.antispam-tls*.yaml` add an mTLS proxy. See `lab/antispam/README.md`.

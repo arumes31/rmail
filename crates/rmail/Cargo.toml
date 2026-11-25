@@ -25,7 +25,7 @@ ring = "0.17.14"
 rsa = { version = "0.9.8", features = ["getrandom"] }
 md-5 = { version = "=0.11.0", default-features = false }
 idna = { version = "=1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
-url = { version = "=2.5.8", default-features = false, features = ["std"] }
+url = { version = "=2.5.9", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.11"
