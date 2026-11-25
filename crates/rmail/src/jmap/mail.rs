@@ -617,7 +617,7 @@ pub(super) fn email_query(context: &mut Context, args: &Args) -> MethodResult {
                 mailbox: &context.mailbox,
                 folder,
                 message,
-                budget: &mut context.search_budget,
+                budget: &mut context.read_budget,
                 spent: &mut spent,
                 header: None,
                 text: None,
@@ -886,6 +886,17 @@ pub(super) fn email_get(context: &mut Context, args: &Args) -> MethodResult {
     for id in ids {
         match index.emails.get(&id) {
             Some((folder, message)) => {
+                // Full messages are read and parsed: charged like search reads.
+                if BODY_DERIVED
+                    .iter()
+                    .any(|name| wants(&fetch.properties, name))
+                    && !charge(&mut context.read_budget, &mut false, message.size)
+                {
+                    return Err(error(
+                        "requestTooLarge",
+                        "too much mail to read in one request; ask for fewer ids",
+                    ));
+                }
                 let object = email_object(&context.mailbox, folder, message, &fetch);
                 size += object.to_string().len();
                 if size > super::MAX_SIZE_RESPONSE {
@@ -1011,6 +1022,17 @@ fn update_email(
         }
         Ok(object.keys().cloned().collect())
     };
+    // RFC 8620 5.3: no patch path may be a prefix of another.
+    for whole in ["keywords", "mailboxIds"] {
+        let prefix = format!("{whole}/");
+        if patch.contains_key(whole) && patch.keys().any(|path| path.starts_with(&prefix)) {
+            return Err(set_error(
+                "invalidPatch",
+                "overlapping patch paths",
+                &[whole],
+            ));
+        }
+    }
     for (path, value) in patch {
         let (property, key) = match path.split_once('/') {
             Some((property, key)) => (property, Some(unescape(key))),
@@ -1080,34 +1102,54 @@ fn update_email(
     };
     let add = to_flags(wanted.difference(&current).collect())?;
     let remove = to_flags(current.difference(&wanted).collect())?;
+    let limit = |error| match error {
+        MailboxError::Limit => set_error(
+            "tooManyKeywords",
+            "a folder holds at most 26 different keywords",
+            &["keywords"],
+        ),
+        MailboxError::OverQuota => set_error("overQuota", "mailbox is full", &[]),
+        _ => set_error("forbidden", "mailbox unavailable", &[]),
+    };
+    // Flags first (a move keeps them), then the move; if anything fails the
+    // flags written so far are put back, so a notUpdated email is unchanged.
+    let mut done: Vec<(StoreMode, Vec<String>)> = Vec::new();
+    let mut result = Ok(());
     for (mode, flags) in [(StoreMode::Add, add), (StoreMode::Remove, remove)] {
         if flags.is_empty() {
             continue;
         }
-        context
+        let update = FlagUpdate { mode, flags };
+        result = context
             .mailbox
-            .store_flags(folder, message.uid, &FlagUpdate { mode, flags })
-            .map_err(|error| match error {
-                MailboxError::Limit => set_error(
-                    "tooManyKeywords",
-                    "a folder holds at most 26 different keywords",
-                    &["keywords"],
-                ),
-                _ => set_error("forbidden", "mailbox unavailable", &[]),
-            })?;
+            .store_flags(folder, message.uid, &update)
+            .map(|_| ());
+        if result.is_err() {
+            break;
+        }
+        done.push((update.mode, update.flags));
     }
-    if target != folder {
-        crate::webmail::move_and_learn(
+    if result.is_ok() && target != folder {
+        result = crate::webmail::move_and_learn(
             &mut context.mailbox,
             context.learner.as_ref(),
             folder,
             &[message.uid],
             &target,
         )
-        .map_err(|error| match error {
-            MailboxError::OverQuota => set_error("overQuota", "mailbox is full", &[]),
-            _ => set_error("forbidden", "the move failed", &[]),
-        })?;
+        .map(|_| ());
+    }
+    if let Err(error) = result {
+        for (mode, flags) in done {
+            let mode = match mode {
+                StoreMode::Add => StoreMode::Remove,
+                _ => StoreMode::Add,
+            };
+            let _ = context
+                .mailbox
+                .store_flags(folder, message.uid, &FlagUpdate { mode, flags });
+        }
+        return Err(limit(error));
     }
     Ok(())
 }

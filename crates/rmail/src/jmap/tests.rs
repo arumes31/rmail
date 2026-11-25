@@ -5,6 +5,119 @@ use axum::http::Request as HttpRequest;
 use std::path::PathBuf;
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn cross_site_and_non_json_posts_are_refused() {
+    let (_dir, router, token, _, _, _) = setup();
+    let body = json!({"using": [CORE], "methodCalls": [["Core/echo", {}, "e"]]}).to_string();
+    let post = |extra: &[(&str, &str)]| {
+        let mut builder = HttpRequest::builder()
+            .method("POST")
+            .uri("/jmap/api")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(Body::from(body.clone())).unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap().status() }
+    };
+    // A cross-site form can only send text/plain or form encodings.
+    assert_eq!(
+        post(&[("content-type", "text/plain")]).await,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(post(&[]).await, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let json = ("content-type", "Application/JSON; charset=utf-8");
+    assert_eq!(
+        post(&[json, ("origin", "https://evil.example")]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&[json, ("sec-fetch-site", "cross-site")]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&[json, ("origin", "https://mail.example.test")]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&[json, ("sec-fetch-site", "same-origin")]).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn requests_and_downloads_share_the_per_account_slots() {
+    let (_dir, router, _, _, carol, slots) = setup();
+    let auth = format!("Bearer {carol}");
+    let body = json!({"using": [CORE], "methodCalls": [["Core/echo", {}, "e"]]}).to_string();
+    let held: Vec<_> = (0..MAX_CONCURRENT)
+        .map(|_| slots.try_acquire("carol@example.test").unwrap())
+        .collect();
+    let (status, bytes, _) = call(
+        &router,
+        "POST",
+        "/jmap/api",
+        Some(&auth),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["limit"],
+        "maxConcurrentRequests"
+    );
+    let account = account_id("carol@example.test");
+    let uri = format!("/jmap/download/{account}/Bx/x");
+    let (status, _, _) = call(&router, "GET", &uri, Some(&auth), None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    drop(held);
+    let (status, _, _) = call(&router, "POST", "/jmap/api", Some(&auth), Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn overlapping_patches_and_failed_moves_leave_the_email_unchanged() {
+    let (_dir, router, token, maildir_path, _, _) = setup();
+    let account = account_id("alice@example.test");
+    let junk = mail::mailbox_id("Junk");
+    // Junk's keyword table is full, so moving mail with a new keyword fails.
+    let table: String = (0..26).map(|i| format!("{i} k{i}\n")).collect();
+    std::fs::write(maildir_path.join(".Junk/dovecot-keywords"), table).unwrap();
+    let found = jmap(
+        &router,
+        &token,
+        json!([["Email/query", {"accountId": account, "filter": {"subject": "first"}}, "q"]]),
+    )
+    .await;
+    let id = found[0][1]["ids"][0].as_str().unwrap().to_owned();
+    let responses = jmap(
+        &router,
+        &token,
+        json!([
+            ["Email/set", {"accountId": account, "update": {
+                id.clone(): {"keywords": {"$seen": true}, "keywords/$flagged": true},
+            }}, "overlap"],
+            ["Email/set", {"accountId": account, "update": {
+                id.clone(): {"keywords/fresh": true, "keywords/$seen": true, "mailboxIds": { junk: true }},
+            }}, "move"],
+            ["Email/get", {"accountId": account, "ids": [id.clone()], "properties": ["keywords", "mailboxIds"]}, "g"],
+        ]),
+    )
+    .await;
+    assert_eq!(responses[0][1]["notUpdated"][&id]["type"], "invalidPatch");
+    assert_eq!(
+        responses[1][1]["notUpdated"][&id]["type"],
+        "tooManyKeywords"
+    );
+    let email = &responses[2][1]["list"][0];
+    assert_eq!(email["keywords"], json!({}));
+    assert_eq!(
+        email["mailboxIds"],
+        json!({ mail::mailbox_id("INBOX"): true })
+    );
+}
+
 #[test]
 fn pointers_follow_jmap_wildcards() {
     let value = json!({"list": [{"id": "a", "x": [1, 2]}, {"id": "b", "x": [3]}], "ids": ["m1"]});
@@ -115,7 +228,14 @@ fn keywords_dates_and_ids() {
     );
 }
 
-fn setup() -> (tempfile::TempDir, Router, String, PathBuf) {
+fn setup() -> (
+    tempfile::TempDir,
+    Router,
+    String,
+    PathBuf,
+    String,
+    &'static crate::webmail::BodySlots,
+) {
     let dir = tempfile::tempdir().unwrap();
     let mail_root = dir.path().join("mail");
     let maildir_path = mail_root.join("example.test").join("alice").join("Maildir");
@@ -159,9 +279,15 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         crate::submit::default_throttle(),
     ));
     let token = users.session_for_test("alice@example.test");
+    let other = users.session_for_test("carol@example.test");
     let webmail = Arc::new(WebmailState::new(users, mail_root, None));
-    let router = Arc::new(JmapState::new(webmail, "https://mail.example.test/")).router();
-    (dir, router, token, maildir_path)
+    // Own slots: the tests run in parallel as the same account.
+    let slots: &'static crate::webmail::BodySlots =
+        Box::leak(Box::new(crate::webmail::BodySlots::new(64, MAX_CONCURRENT)));
+    let mut state = JmapState::new(webmail, "https://mail.example.test/");
+    state.requests = slots;
+    let router = Arc::new(state).router();
+    (dir, router, token, maildir_path, other, slots)
 }
 
 async fn call(
@@ -174,6 +300,9 @@ async fn call(
     let mut builder = HttpRequest::builder().method(method).uri(uri);
     if let Some(auth) = auth {
         builder = builder.header(header::AUTHORIZATION, auth);
+    }
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json; charset=utf-8");
     }
     let request = builder
         .body(body.map_or_else(Body::empty, Body::from))
@@ -211,7 +340,7 @@ async fn jmap(router: &Router, token: &str, calls: Value) -> Vec<Value> {
 
 #[tokio::test]
 async fn session_needs_sign_in_and_describes_the_account() {
-    let (_dir, router, token, _) = setup();
+    let (_dir, router, token, _, _, _) = setup();
     let (status, _, headers) = call(&router, "GET", "/.well-known/jmap", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(
@@ -256,7 +385,7 @@ async fn session_needs_sign_in_and_describes_the_account() {
 
 #[tokio::test]
 async fn query_get_with_back_references_and_errors() {
-    let (_dir, router, token, _) = setup();
+    let (_dir, router, token, _, _, _) = setup();
     let account = account_id("alice@example.test");
     let responses = jmap(
         &router,
@@ -333,7 +462,7 @@ async fn query_get_with_back_references_and_errors() {
 
 #[tokio::test]
 async fn advertised_limits_are_enforced() {
-    let (_dir, router, token, _) = setup();
+    let (_dir, router, token, _, _, _) = setup();
     let account = account_id("alice@example.test");
     let ids: Vec<String> = (0..=MAX_OBJECTS_IN_GET).map(|i| format!("M{i}")).collect();
     let destroy: Vec<String> = (0..=MAX_OBJECTS_IN_SET).map(|i| format!("M{i}")).collect();
@@ -372,7 +501,7 @@ async fn advertised_limits_are_enforced() {
 
 #[tokio::test]
 async fn set_moves_flags_destroys_and_keeps_the_id() {
-    let (_dir, router, token, maildir_path) = setup();
+    let (_dir, router, token, maildir_path, _, _) = setup();
     let account = account_id("alice@example.test");
     let junk = mail::mailbox_id("Junk");
     let found = jmap(

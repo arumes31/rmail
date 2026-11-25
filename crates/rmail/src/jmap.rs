@@ -66,6 +66,8 @@ pub struct JmapState {
     webmail: Arc<WebmailState>,
     /// Public origin the Session's URLs point at, e.g. `https://mail.example.com`.
     origin: String,
+    /// Request slots, server-wide and per account (a test seam).
+    requests: &'static crate::webmail::BodySlots,
 }
 
 impl JmapState {
@@ -73,6 +75,7 @@ impl JmapState {
         Self {
             webmail,
             origin: origin.trim_end_matches('/').to_owned(),
+            requests: &REQUESTS,
         }
     }
 
@@ -104,6 +107,26 @@ type ClientAddr = Option<axum::extract::Extension<crate::http_guard::ClientAddr>
 
 fn client_ip(client: ClientAddr) -> Option<std::net::IpAddr> {
     client.map(|axum::extract::Extension(addr)| addr.0)
+}
+
+impl JmapState {
+    /// A browser may hold Basic credentials for us: refuse requests another
+    /// site makes it send (CSRF). Native clients send neither header.
+    fn cross_site(&self, headers: &HeaderMap) -> bool {
+        let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        value("sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+            || value("origin").is_some_and(|origin| !origin.eq_ignore_ascii_case(&self.origin))
+    }
+}
+
+/// `application/json`, any case, parameters allowed: a cross-site form
+/// cannot send it without a CORS preflight.
+fn json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
 fn unauthorized() -> Response {
@@ -335,8 +358,8 @@ struct Context {
     identities: Vec<String>,
     /// Every Email by id, built on first use and dropped after a write.
     index: Option<mail::Index>,
-    /// Message bytes the request's text searches may still read.
-    search_budget: u64,
+    /// Message bytes the request may still read (filters, Email/get bodies).
+    read_budget: u64,
 }
 
 fn run(context: &mut Context, request: Request) -> Value {
@@ -417,10 +440,16 @@ async fn api(
     client: ClientAddr,
     body: axum::body::Body,
 ) -> Response {
+    if state.cross_site(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !json_content_type(&headers) {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
     let Some(address) = state.sign_in(&headers, client_ip(client)).await else {
         return unauthorized();
     };
-    let Some(_slot) = REQUESTS.try_acquire(&address) else {
+    let Some(slot) = state.requests.try_acquire(&address) else {
         return problem(
             "limit",
             "too many concurrent requests",
@@ -467,9 +496,15 @@ async fn api(
         account: account_id(&address),
         identities,
         index: None,
-        search_budget: crate::webmail::SEARCH_TOTAL_BYTES,
+        read_budget: crate::webmail::SEARCH_TOTAL_BYTES,
     };
-    match tokio::task::spawn_blocking(move || run(&mut context, request)).await {
+    // The slot lives in the blocking task: a client that disconnects drops
+    // the handler, not the work, so the work must keep its slot.
+    let work = move || {
+        let _slot = slot;
+        run(&mut context, request)
+    };
+    match tokio::task::spawn_blocking(work).await {
         Ok(body) => axum::Json(body).into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -481,18 +516,28 @@ async fn download(
     headers: HeaderMap,
     client: ClientAddr,
 ) -> Response {
+    if state.cross_site(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(address) = state.sign_in(&headers, client_ip(client)).await else {
         return unauthorized();
     };
     if account != account_id(&address) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    // A download lists every folder: it counts as one of the account's requests.
+    let Some(slot) = state.requests.try_acquire(&address) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     let mailbox = match state.webmail.open_address(&address) {
         Ok(mailbox) => mailbox,
         Err(response) => return response,
     };
-    let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || mail::blob(&mailbox, &blob)).await
-    else {
+    let work = move || {
+        let _slot = slot;
+        mail::blob(&mailbox, &blob)
+    };
+    let Ok(Some(bytes)) = tokio::task::spawn_blocking(work).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let name: String = name
