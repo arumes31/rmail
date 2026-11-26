@@ -168,12 +168,9 @@ impl Sessions {
 
     /// End `address`'s session with this id; false when there is none.
     fn revoke_id(&self, address: &str, id: &str) -> bool {
-        let Ok(mut map) = self.map.lock() else {
-            return false;
-        };
-        let before = map.len();
-        map.retain(|_, session| !(session.address == address && session.id == id));
-        map.len() < before
+        !self
+            .remove_where(|_, session| session.address == address && session.id == id)
+            .is_empty()
     }
 
     /// The grant of a live session whose last check is older than
@@ -212,19 +209,43 @@ impl Sessions {
     }
 
     /// End every session of `address` except `keep`'s.
-    fn revoke_others(&self, address: &str, keep: Option<&str>) {
+    fn revoke_others(&self, address: &str, keep: Option<&str>) -> Vec<Ended> {
         let keep = keep.map(hash);
-        if let Ok(mut map) = self.map.lock() {
-            map.retain(|key, session| Some(*key) == keep || session.address != address);
-        }
+        self.remove_where(|key, session| Some(*key) != keep && session.address == address)
     }
 
-    fn revoke(&self, token: &str) {
-        if let Ok(mut map) = self.map.lock() {
-            map.remove(&hash(token));
-        }
+    fn revoke(&self, token: &str) -> Vec<Ended> {
+        let token = hash(token);
+        self.remove_where(|key, _| *key == token)
+    }
+
+    /// Remove the matching sessions; what ended.
+    fn remove_where(&self, mut ends: impl FnMut(&[u8; 32], &UserSession) -> bool) -> Vec<Ended> {
+        let Ok(mut map) = self.map.lock() else {
+            return Vec::new();
+        };
+        let mut ended = Vec::new();
+        map.retain(|key, session| {
+            let end = ends(key, session);
+            if end {
+                ended.push((session.address.clone(), session.id.clone()));
+            }
+            !end
+        });
+        ended
+    }
+
+    /// Whether a live session has this id.
+    fn alive(&self, id: &str) -> bool {
+        let now = Instant::now();
+        self.map
+            .lock()
+            .is_ok_and(|map| map.values().any(|s| s.id == id && s.expiry > now))
     }
 }
+
+/// A session that ended: its address and id.
+type Ended = (String, String);
 
 fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
@@ -235,6 +256,8 @@ pub struct UserQuarantineState {
     auth: SmtpAuthenticator,
     throttle: Arc<crate::failure_throttle::FailureThrottle>,
     sessions: Sessions,
+    /// Where JMAP push subscriptions live: they end with their session.
+    pool: std::sync::OnceLock<sqlx::PgPool>,
     /// Test seam: the re-check verdict for grantless sessions (None = skip).
     #[cfg(test)]
     revalidate_for_test: Mutex<Option<Result<bool, crate::smtp_auth::SmtpAuthError>>>,
@@ -252,9 +275,39 @@ impl UserQuarantineState {
             auth,
             throttle,
             sessions: Sessions::default(),
+            pool: std::sync::OnceLock::new(),
             #[cfg(test)]
             revalidate_for_test: Mutex::new(None),
         }
+    }
+
+    /// The database holding JMAP push subscriptions (set by the webmail).
+    pub(crate) fn set_pool(&self, pool: sqlx::PgPool) {
+        let _ = self.pool.set(pool);
+    }
+
+    /// The push subscriptions made with these sessions end with them. The
+    /// rows are shared, so this holds on every instance; when the database
+    /// cannot be reached they still end with the session's expiry.
+    fn end_push(&self, ended: Vec<Ended>) -> Option<tokio::task::JoinHandle<()>> {
+        let pool = self.pool.get()?.clone();
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        (!ended.is_empty()).then(|| runtime.spawn(crate::jmap::end_webmail_sessions(pool, ended)))
+    }
+
+    /// The signed-in webmail session's id and expiry (Unix seconds).
+    pub(crate) fn session_id(&self, headers: &HeaderMap) -> Option<(String, u64)> {
+        let token = bearer(headers)?;
+        let map = self.sessions.map.lock().ok()?;
+        let session = map
+            .get(&hash(token))
+            .filter(|s| s.expiry > Instant::now())?;
+        Some((session.id.clone(), session.created + SESSION_TTL.as_secs()))
+    }
+
+    /// Whether the webmail session with this id is still signed in here.
+    pub(crate) fn session_alive(&self, id: &str) -> bool {
+        self.sessions.alive(id)
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -348,7 +401,7 @@ impl UserQuarantineState {
         let Some((address, _)) = self.sessions.get(token) else {
             return;
         };
-        self.sessions.revoke_others(&address, Some(token));
+        self.end_push(self.sessions.revoke_others(&address, Some(token)));
         if let Some(grant) = grant {
             self.sessions.replace_grant(token, Arc::new(grant));
         }
@@ -358,12 +411,12 @@ impl UserQuarantineState {
     /// everywhere"); returns how many ended.
     pub fn sign_out_everywhere(&self, address: &str) -> usize {
         let address = address.to_ascii_lowercase();
-        let Ok(mut map) = self.sessions.map.lock() else {
-            return 0;
-        };
-        let before = map.len();
-        map.retain(|_, session| session.address != address);
-        before - map.len()
+        let ended = self
+            .sessions
+            .remove_where(|_, session| session.address == address);
+        let count = ended.len();
+        self.end_push(ended);
+        count
     }
 
     /// Wrap every router that reads these sessions (quarantine, webmail,
@@ -409,7 +462,9 @@ async fn session_check(
         };
         match verdict {
             Some(Ok(true)) => state.sessions.mark_checked(&token, Instant::now()),
-            Some(Ok(false)) => state.sessions.revoke(&token),
+            Some(Ok(false)) => {
+                state.end_push(state.sessions.revoke(&token));
+            }
             Some(Err(_)) | None => {}
         }
     }
@@ -519,6 +574,9 @@ async fn revoke_session(
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
     if state.sessions.revoke_id(&address, &id) {
+        if let Some(ending) = state.end_push(vec![(address, id)]) {
+            let _ = ending.await;
+        }
         StatusCode::NO_CONTENT.into_response()
     } else {
         reply(StatusCode::NOT_FOUND, "no such session")
@@ -532,13 +590,17 @@ async fn revoke_other_sessions(
     let (Some(token), Some(address)) = (bearer(&headers), state.signed_in(&headers)) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    state.sessions.revoke_others(&address, Some(token));
+    if let Some(ending) = state.end_push(state.sessions.revoke_others(&address, Some(token))) {
+        let _ = ending.await;
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
 async fn logout(State(state): State<Arc<UserQuarantineState>>, headers: HeaderMap) -> Response {
-    if let Some(token) = bearer(&headers) {
-        state.sessions.revoke(token);
+    if let Some(token) = bearer(&headers)
+        && let Some(ending) = state.end_push(state.sessions.revoke(token))
+    {
+        let _ = ending.await;
     }
     StatusCode::NO_CONTENT.into_response()
 }

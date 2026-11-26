@@ -19,7 +19,11 @@
 //! A subscription is bound to the credential that created it
 //! ([`crate::smtp_auth::SmtpAuthGrant::binding`]): /get and /set only see
 //! those of the request's own credential, and the pass deletes those whose
-//! credential changed or was revoked (RFC 8620 7.2). The per-address create
+//! credential changed or was revoked (RFC 8620 7.2). One made with a webmail
+//! session is bound to that session too: it expires with it, and signing
+//! out (or ending the session from the session list or the admin's "sign
+//! out everywhere") deletes it in PostgreSQL, so every instance stops
+//! pushing to it. The per-address create
 //! limit and the pause after a failed push live in PostgreSQL, so they hold
 //! across instances.
 
@@ -469,18 +473,56 @@ fn or_null(map: Map<String, Value>) -> Value {
 }
 
 /// The request's credential binding: push subscriptions are only seen by the
-/// credential that created them (RFC 8620 7.2.1).
+/// credential that created them (RFC 8620 7.2.1). A webmail sign-in adds a
+/// line naming its session (a binding has no control characters), so the
+/// session sees only its own, and signing out ends them
+/// ([`end_webmail_sessions`]).
 fn credential(context: &Context) -> Result<String, Value> {
+    let binding = context.grant.as_ref().map(|grant| grant.binding());
+    let binding = binding.ok_or_else(|| {
+        error(
+            "forbidden",
+            "PushSubscription needs a password, app password or webmail sign-in",
+        )
+    })?;
+    Ok(match &context.webmail_session {
+        Some((id, _)) => format!("{binding}{}", session_line(id)),
+        None => binding,
+    })
+}
+
+/// What a webmail session adds to the credential binding.
+fn session_line(id: &str) -> String {
+    format!("\nwebmail {id}")
+}
+
+/// `expires` no later than the webmail session's own expiry, if any.
+fn session_capped(context: &Context, expires: i64) -> i64 {
     context
-        .grant
+        .webmail_session
         .as_ref()
-        .map(|grant| grant.binding())
-        .ok_or_else(|| {
-            error(
-                "forbidden",
-                "PushSubscription needs a password, app password or webmail sign-in",
-            )
-        })
+        .map_or(expires, |(_, end)| expires.min(*end as i64))
+}
+
+/// End the push subscriptions made with these webmail sessions (signed out,
+/// ended from the session list or by an admin). The rows are shared, so
+/// this holds on every instance.
+pub(crate) async fn end_webmail_sessions(pool: sqlx::PgPool, ended: Vec<(String, String)>) {
+    for (address, id) in ended {
+        let done = sqlx::query(
+            "DELETE FROM rmail.jmap_push_subscriptions
+             WHERE address = $1 AND right(credential, length($2)) = $2",
+        )
+        .bind(&address)
+        .bind(session_line(&id))
+        .execute(&pool)
+        .await;
+        if done.is_err() {
+            eprintln!(
+                "rmail: the push subscriptions of a signed-out session stay until it expires"
+            );
+        }
+    }
 }
 
 type Row = (String, String, bool, String, Option<Vec<String>>, i64);
@@ -671,6 +713,7 @@ fn create_one(
         ));
     }
     let expires = expires_arg(item.get("expires")).map_err(|text| bad(text, "expires"))?;
+    let expires = session_capped(context, expires);
     let types = types_arg(item.get("types")).map_err(|text| bad(text, "types"))?;
     let unavailable = || set_error("forbidden", "the database is unavailable", &[]);
     // Counted in PostgreSQL (every instance), in fixed hourly windows.
@@ -738,6 +781,17 @@ fn create_one(
             &[],
         ));
     }
+    // A sign-out that ran during the insert: its delete missed this row.
+    if let Some((session, _)) = &context.webmail_session
+        && !context.state.webmail.users.session_alive(session)
+    {
+        let _ = block_on(
+            sqlx::query("DELETE FROM rmail.jmap_push_subscriptions WHERE id = $1")
+                .bind(&id)
+                .execute(pool),
+        );
+        return Err(set_error("forbidden", "the session has ended", &[]));
+    }
     // The one POST an unverified URL gets; the request does not wait for it.
     let verification = json!({
         "@type": "PushVerification",
@@ -794,7 +848,7 @@ fn update_one(
     };
     let expires = patch
         .contains_key("expires")
-        .then(|| expires_arg(patch.get("expires")))
+        .then(|| expires_arg(patch.get("expires")).map(|e| session_capped(context, e)))
         .transpose()
         .map_err(|text| bad(text, "expires"))?;
     let types = types_arg(patch.get("types")).map_err(|text| bad(text, "types"))?;
@@ -960,11 +1014,13 @@ impl JmapState {
         if fresh {
             return true;
         }
+        // Without the webmail session line: that ends with the session.
+        let binding = credential.split('\n').next().unwrap_or_default();
         match self
             .webmail
             .users
             .authenticator()
-            .binding_current(credential)
+            .binding_current(binding)
             .await
         {
             Ok(true) => {

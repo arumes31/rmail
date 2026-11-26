@@ -56,6 +56,7 @@ mod upload;
 mod write;
 
 pub use push::PushLog;
+pub(crate) use push::end_webmail_sessions;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -438,6 +439,9 @@ struct Context {
     address: String,
     /// What EmailSubmission sends with; `None` for a session without one.
     grant: Option<Grant>,
+    /// The webmail session (id, expiry in Unix seconds) the request came
+    /// with: push subscriptions it makes end with it.
+    webmail_session: Option<(String, u64)>,
     /// Own address and aliases delivering to it, for Identity/get, the From
     /// of created Emails and EmailSubmission.
     identities: Vec<String>,
@@ -632,6 +636,7 @@ async fn api(
         account: account_id(&address),
         address,
         grant,
+        webmail_session: state.webmail.users.session_id(&headers),
         identities,
         index: None,
         read_budget: crate::webmail::SEARCH_TOTAL_BYTES,

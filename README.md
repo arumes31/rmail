@@ -789,11 +789,21 @@ dependency/            Dependency inventory and CVE audit
   drafts. A MIME draft is filed as the phone sent it, every header kept
   and only line ends made CRLF (To, Subject and the like sent beside it are
   ignored: the MIME is the message), so signed and encrypted drafts stay intact
-  and are sent unchanged; attachment changes beside a MIME body, and field
-  edits of a signed or encrypted draft (which would break it), are refused.
-  A sent draft goes out as the user: a From other than the user's address
-  becomes the user's and a Sender naming someone else is dropped (outer
-  headers are outside an S/MIME signature). An edit files a new copy, but the phone keeps the
+  and are sent unchanged. Attachments added or deleted beside an unsigned
+  MIME body are applied to it (the message is rebuilt from its From, To,
+  Cc, Bcc, Subject, threading headers, body and files, like a field edit;
+  other headers are dropped, and a Delete's file reference is matched to
+  the phone's MIME by name and content); beside a signed or encrypted MIME
+  body they are refused, as changing it would break the signature. A field
+  or attachment edit of a stored signed draft files it unsigned (phones sign
+  when they send): the signed part of `multipart/signed`, or the content of
+  an S/MIME `signed-data` body, under the draft's headers. An encrypted
+  draft cannot be read by the server, so its edits are refused. A sent draft
+  goes out as the user: a From that is neither the user's address nor one
+  of its send-as identities (the webmail's list: the aliases delivering to
+  the mailbox; submission checks it again) becomes the user's, and a Sender
+  naming someone else is dropped (outer headers are outside an S/MIME
+  signature). Rebuilt drafts keep their From address. An edit files a new copy, but the phone keeps the
   draft's ServerId and gets the copy back as a Change (with its new file
   references) instead of Delete + Add. 16.x
   clients send mail from Drafts (Email2:Send): it goes through the same
@@ -905,9 +915,14 @@ dependency/            Dependency inventory and CVE audit
   and the pass deletes them once it changes or is revoked (password
   changed, app password deleted, mailbox disabled or deleted, a newly
   activated identity generation; checked every minute). Like webmail
-  sessions, they do not come back when a disabled mailbox is re-enabled. Signing out of the webmail alone does not end them (webmail
-  sessions live in memory per instance); a grantless sign-in cannot create
-  any. Upgrading to migration 53 drops subscriptions made before it. The URL
+  sessions, they do not come back when a disabled mailbox is re-enabled. One
+  created with a webmail session is also bound to that session: only it
+  sees the subscription, which expires with it (at most an hour), and
+  signing out, ending the session from the session list, a password change
+  ending the other sessions or the admin's "sign out everywhere" delete it
+  in PostgreSQL, so every instance stops pushing (should the database be
+  unreachable then, it still ends with the session's expiry). A grantless
+  sign-in cannot create any. Upgrading to migration 53 drops subscriptions made before it. The URL
   must be `https` and resolve to public addresses only (loopback, private,
   link-local, CGNAT and ULA targets are refused when created and at every
   POST, and the vetted address is the one connected to); POSTs time out
