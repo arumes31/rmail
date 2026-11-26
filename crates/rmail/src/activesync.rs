@@ -5592,7 +5592,7 @@ mod tests {
         // Ping skips a folder whose change token stayed equal since its last
         // check without a change, and lists it again once the token moves.
         let old = std::time::SystemTime::now() - Duration::from_secs(3600);
-        for path in ["new", "cur", "dovecot-uidlist"] {
+        for path in ["new", "cur", "dovecot-uidlist", "rmail-modseq"] {
             std::fs::File::open(inbox.join(path))
                 .unwrap()
                 .set_modified(old)

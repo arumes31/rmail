@@ -535,11 +535,13 @@ impl Mailbox for MaildirMailbox {
     /// rename, expunge or UID assignment changes one of them.
     fn change_token(&self, mailbox: &str) -> Option<Vec<SystemTime>> {
         let directory = self.mailbox_directory(mailbox).ok()??;
-        let mut token = Vec::with_capacity(3);
+        let mut token = Vec::with_capacity(4);
         for path in [
             directory.join("new"),
             directory.join("cur"),
             directory.join("dovecot-uidlist"),
+            // Annotation writes and METADATA only rewrite the mod-sequences.
+            directory.join("rmail-modseq"),
         ] {
             let modified = fs::metadata(path).and_then(|m| m.modified()).ok()?;
             // A change later in the same timestamp tick would leave the mtime
@@ -1872,11 +1874,11 @@ mod tests {
     fn change_token_is_stable_until_the_folder_changes() {
         let (_root, mailbox, maildir) = mailbox();
         maildir.deliver(b"one", MaildirLimits::default()).unwrap();
-        mailbox.snapshot("INBOX").unwrap();
+        let validity = mailbox.snapshot("INBOX").unwrap().unwrap().uid_validity;
         // Fresh mtimes are not trusted.
         assert_eq!(mailbox.change_token("INBOX"), None);
         let old = SystemTime::now() - Duration::from_secs(60);
-        for path in ["new", "cur", "dovecot-uidlist"] {
+        for path in ["new", "cur", "dovecot-uidlist", "rmail-modseq"] {
             fs::File::open(maildir.root().join(path))
                 .unwrap()
                 .set_modified(old)
@@ -1885,6 +1887,9 @@ mod tests {
         let token = mailbox.change_token("INBOX");
         assert!(token.is_some());
         assert_eq!(mailbox.change_token("INBOX"), token);
+        // An annotation write (no file change) still ends the cached view.
+        mailbox.touch("INBOX", validity, &[1]).unwrap();
+        assert_ne!(mailbox.change_token("INBOX"), token);
         maildir.deliver(b"two", MaildirLimits::default()).unwrap();
         assert_ne!(mailbox.change_token("INBOX"), token);
     }

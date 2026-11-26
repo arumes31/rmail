@@ -270,6 +270,8 @@ fn scenario(pool: sqlx::PgPool, runtime: tokio::runtime::Handle) {
             .unwrap()
     };
     let highest = number(&select, "HIGHESTMODSEQ ");
+    let mut other = session(root.path(), &store);
+    reply(&mut other, "s11 SELECT INBOX (CONDSTORE)\r\n");
     let stored = reply(
         &mut a,
         "a9 UID STORE 3 ANNOTATION (/comment (value.shared \"seen\"))\r\n",
@@ -286,6 +288,20 @@ fn scenario(pool: sqlx::PgPool, runtime: tokio::runtime::Handle) {
     assert!(
         changed.contains("UID 3 ") && changed.matches(" FETCH (").count() == 1,
         "{changed}"
+    );
+    // Another CONDSTORE session sees it too.
+    let seen = reply(
+        &mut other,
+        &format!("f3 UID FETCH 1:* (FLAGS) (CHANGEDSINCE {highest})\r\n"),
+    );
+    assert!(
+        seen.contains(&format!("UID 3 FLAGS () MODSEQ ({modseq})")),
+        "{seen}"
+    );
+    let status = reply(&mut other, "t2 STATUS INBOX (HIGHESTMODSEQ)\r\n");
+    assert!(
+        status.contains(&format!("HIGHESTMODSEQ {modseq}")),
+        "{status}"
     );
 
     // bob, sharing ann's mailbox read-only, sees her .shared values only.

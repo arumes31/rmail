@@ -287,7 +287,7 @@ fn a_cached_listing_still_reports_new_mail_and_flag_changes() {
     assert!(reply_to(&mut session, "s1 SELECT INBOX\r\n").contains("* 2 EXISTS"));
     // Age the folder so its change token is trusted and the listing cached.
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    for entry in ["new", "cur", "dovecot-uidlist"] {
+    for entry in ["new", "cur", "dovecot-uidlist", "rmail-modseq"] {
         std::fs::File::open(path.join(entry))
             .unwrap()
             .set_modified(old)
