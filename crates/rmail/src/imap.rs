@@ -1816,9 +1816,10 @@ enum NotifyFilter {
     Selected {
         delayed: bool,
     },
-    /// INBOXES is treated as PERSONAL (RFC 5465 6.3: Sieve files into any
-    /// folder).
     Personal,
+    /// Mailboxes delivery can file into (RFC 5465 6.3), see
+    /// [`ImapSession::delivery_targets`].
+    Inboxes,
     Subscribed,
     Subtree(Vec<String>),
     Mailboxes(Vec<String>),
@@ -2358,7 +2359,8 @@ impl<'a> Cursor<'a> {
             let filter = match self.atom()?.to_ascii_uppercase().as_str() {
                 "SELECTED" => NotifyFilter::Selected { delayed: false },
                 "SELECTED-DELAYED" => NotifyFilter::Selected { delayed: true },
-                "INBOXES" | "PERSONAL" => NotifyFilter::Personal,
+                "INBOXES" => NotifyFilter::Inboxes,
+                "PERSONAL" => NotifyFilter::Personal,
                 "SUBSCRIBED" => NotifyFilter::Subscribed,
                 which @ ("SUBTREE" | "MAILBOXES") => {
                     let mut names = Vec::new();
@@ -3541,13 +3543,17 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     compressed: bool,
     /// NOTIFY SET in effect (RFC 5465).
     notify: Option<NotifyState>,
+    /// The delivery Sieve scripts, for the NOTIFY INBOXES filter.
+    sieve: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
 }
 
 /// A NOTIFY SET and what the client was last told, to report differences.
 struct NotifyState {
     set: NotifySet,
-    /// Mailbox names in the scope of MailboxName groups.
-    names: BTreeSet<String>,
+    /// Mailbox names in the scope of MailboxName groups, with the
+    /// UIDVALIDITY taken when each entered it (to tell a rename by another
+    /// session from a delete and a create: OLDNAME, RFC 5465 5.4).
+    names: BTreeMap<String, Option<u32>>,
     subscriptions: BTreeSet<String>,
     /// Last STATUS line sent (or baseline) per watched mailbox, with the
     /// change token it was taken at.
@@ -3624,6 +3630,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             output_paused: false,
             stats: None,
             learner: None,
+            sieve: None,
             snapshot_cache: std::sync::Mutex::new(None),
             condstore: false,
             qresync: false,
@@ -3637,6 +3644,16 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     /// Train the spam filter when the user moves mail into or out of Junk.
+    /// The Sieve scripts delivery runs, so NOTIFY INBOXES knows which
+    /// folders mail is filed into.
+    pub fn with_sieve(
+        mut self,
+        sieve: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
+    ) -> Self {
+        self.sieve = sieve;
+        self
+    }
+
     pub fn with_learner(mut self, learner: Option<crate::spam_learn::Learner>) -> Self {
         self.learner = learner;
         self
@@ -4422,7 +4439,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 out
             }
             Command::Rename { from, to } => {
-                self.mailbox_change(&tag, "RENAME", |m| m.rename_mailbox(&from, &to))
+                let mut out = self.mailbox_change(&tag, "RENAME", |m| m.rename_mailbox(&from, &to));
+                // RFC 9051 6.3.6: the new name's LIST with OLDNAME, so the
+                // client can tie it to the name it sent (names may be trimmed).
+                if self.rev2
+                    && out
+                        .last()
+                        .is_some_and(|l| l.starts_with(format!("{tag} OK").as_bytes()))
+                    && let Some(line) = self
+                        .list_line(&to, false)
+                        .or_else(|| self.list_line(to.trim(), false))
+                {
+                    let old = self.name_out(&from);
+                    out.insert(out.len() - 1, with_oldname(line, &old));
+                }
+                out
             }
             Command::Subscribe {
                 mailbox,
@@ -4860,7 +4891,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut out = self.mailbox_updates();
         self.notify = Some(NotifyState {
             set,
-            names: BTreeSet::new(),
+            names: BTreeMap::new(),
             subscriptions: BTreeSet::new(),
             status: BTreeMap::new(),
             metadata: BTreeMap::new(),
@@ -4952,17 +4983,59 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         out
     }
 
-    /// Whether `name` is in a NOTIFY filter's scope (names stored form).
-    fn notify_scope(&self, filter: &NotifyFilter, name: &str, subscriptions: &[String]) -> bool {
+    /// Mailboxes delivery can put mail into (RFC 5465 6.3 INBOXES): INBOX,
+    /// Junk (spam and blocked senders, also by mail flow rules) and every
+    /// `fileinto` folder of the user's Sieve script. `None` when that cannot
+    /// be known (no address to find the script by): INBOXES is then
+    /// PERSONAL, as 6.3 requires. Read per poll, as scripts change.
+    fn delivery_targets(&self) -> Option<BTreeSet<String>> {
+        let mut targets: BTreeSet<String> = ["INBOX".to_owned(), "Junk".to_owned()].into();
+        if let Some(library) = &self.sieve {
+            let user = self.user.as_deref().filter(|user| user.contains('@'))?;
+            if let Some(script) = library.current().get(user) {
+                targets.extend(
+                    crate::sieve_exec::fileinto_targets(script)
+                        .into_iter()
+                        .filter(|target| !target.eq_ignore_ascii_case("INBOX")),
+                );
+            }
+        }
+        Some(targets)
+    }
+
+    /// `delivery_targets` when a NOTIFY group uses INBOXES.
+    fn notify_inboxes(&self, set: &NotifySet) -> Option<BTreeSet<String>> {
+        set.groups
+            .iter()
+            .any(|(filter, _)| *filter == NotifyFilter::Inboxes)
+            .then(|| self.delivery_targets())
+            .flatten()
+    }
+
+    /// Whether `name` is in a NOTIFY filter's scope (names stored form);
+    /// `inboxes` from [`Self::notify_inboxes`].
+    fn notify_scope(
+        &self,
+        filter: &NotifyFilter,
+        name: &str,
+        subscriptions: &[String],
+        inboxes: Option<&BTreeSet<String>>,
+    ) -> bool {
         let delimiter = self.mailbox.delimiter();
         let same = |a: &str, b: &str| {
             a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
         };
+        let personal = || {
+            !self.mailbox.shared_namespace().is_some_and(|prefix| {
+                same(name, prefix) || name.starts_with(&format!("{prefix}{delimiter}"))
+            })
+        };
         match filter {
             NotifyFilter::Selected { .. } => false,
-            NotifyFilter::Personal => !self.mailbox.shared_namespace().is_some_and(|prefix| {
-                same(name, prefix) || name.starts_with(&format!("{prefix}{delimiter}"))
-            }),
+            NotifyFilter::Personal => personal(),
+            NotifyFilter::Inboxes => {
+                personal() && inboxes.is_none_or(|set| set.iter().any(|t| same(t, name)))
+            }
             NotifyFilter::Subscribed => subscriptions.iter().any(|s| same(s, name)),
             NotifyFilter::Subtree(roots) => roots
                 .iter()
@@ -4978,14 +5051,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         set: &NotifySet,
         entries: &[MailboxEntry],
         subscriptions: &[String],
+        inboxes: Option<&BTreeSet<String>>,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
         let names = entries
             .iter()
             .map(|entry| entry.name.clone())
             .filter(|name| {
-                set.groups
-                    .iter()
-                    .any(|(f, e)| e.mailbox_name && self.notify_scope(f, name, subscriptions))
+                set.groups.iter().any(|(f, e)| {
+                    e.mailbox_name && self.notify_scope(f, name, subscriptions, inboxes)
+                })
             })
             .collect();
         let subscribed = subscriptions
@@ -4994,12 +5068,31 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 set.groups.iter().any(|(f, e)| {
                     e.subscription
                         && (matches!(f, NotifyFilter::Subscribed)
-                            || self.notify_scope(f, name, subscriptions))
+                            || self.notify_scope(f, name, subscriptions, inboxes))
                 })
             })
             .cloned()
             .collect();
         (names, subscribed)
+    }
+
+    /// `names` with the UIDVALIDITY each had when it entered the watched
+    /// set (read once per name: reading it may write a new uidlist).
+    fn notify_identities(
+        &self,
+        names: BTreeSet<String>,
+        known: &BTreeMap<String, Option<u32>>,
+    ) -> BTreeMap<String, Option<u32>> {
+        names
+            .into_iter()
+            .map(|name| {
+                let validity = match known.get(&name) {
+                    Some(validity) => *validity,
+                    None => self.mailbox.uid_validity(&name).ok().flatten(),
+                };
+                (name, validity)
+            })
+            .collect()
     }
 
     /// After the client's own CREATE/DELETE/RENAME/(UN)SUBSCRIBE.
@@ -5009,7 +5102,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         };
         let entries = self.mailbox.entries().unwrap_or_default();
         let subscriptions = self.mailbox.subscriptions().unwrap_or_default();
-        let (names, subscribed) = self.notify_name_sets(&state.set, &entries, &subscriptions);
+        let inboxes = self.notify_inboxes(&state.set);
+        let (names, subscribed) =
+            self.notify_name_sets(&state.set, &entries, &subscriptions, inboxes.as_ref());
+        let names = self.notify_identities(names, &state.names);
         if let Some(state) = self.notify.as_mut() {
             state.names = names;
             state.subscriptions = subscribed;
@@ -5069,17 +5165,27 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         };
         let delimiter = quote_string(&self.mailbox.delimiter().to_string());
         let mut out = Vec::new();
-        let (names, subscribed) = self.notify_name_sets(&state.set, &entries, &subscriptions);
+        let inboxes = self.notify_inboxes(&state.set);
+        let (names, subscribed) =
+            self.notify_name_sets(&state.set, &entries, &subscriptions, inboxes.as_ref());
+        let names = self.notify_identities(names, &state.names);
         if report {
-            // RFC 5465 5.4: created mailboxes, then deleted ones.
-            for name in names.difference(&state.names) {
-                out.extend(self.list_line(name, true));
+            // RFC 5465 5.4: renamed, created, then deleted mailboxes.
+            let (renamed, created, deleted) =
+                renames(&state.names, &names, self.mailbox.delimiter());
+            for (old, new) in renamed {
+                if let Some(line) = self.list_line(&new, true) {
+                    out.push(with_oldname(line, &self.name_out(&old)));
+                }
             }
-            for name in state.names.difference(&names) {
+            for name in created {
+                out.extend(self.list_line(&name, true));
+            }
+            for name in deleted {
                 out.push(
                     format!(
                         "* LIST (\\NonExistent) {delimiter} {}\r\n",
-                        quote_string(&self.name_out(name))
+                        quote_string(&self.name_out(&name))
                     )
                     .into_bytes(),
                 );
@@ -5125,7 +5231,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 .set
                 .groups
                 .iter()
-                .filter(|(f, e)| e.message() && self.notify_scope(f, &entry.name, &subscriptions))
+                .filter(|(f, e)| {
+                    e.message()
+                        && self.notify_scope(f, &entry.name, &subscriptions, inboxes.as_ref())
+                })
                 .map(|(_, e)| e)
                 .collect();
             if groups.is_empty() {
@@ -5162,7 +5271,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         for entry in &entries {
             if state.set.groups.iter().any(|(f, e)| {
-                e.mailbox_metadata && self.notify_scope(f, &entry.name, &subscriptions)
+                e.mailbox_metadata
+                    && self.notify_scope(f, &entry.name, &subscriptions, inboxes.as_ref())
             }) {
                 targets.push(Some(entry.name.clone()));
             }
@@ -5761,7 +5871,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             let mut bound = prefix.len().saturating_add(2);
             for item in &effective {
                 bound = bound.saturating_add(
-                    fetch_item_bound(item, message, &bound_flags).saturating_add(1),
+                    fetch_item_bound(item, view(item), &bound_flags).saturating_add(1),
                 );
             }
             if used.saturating_add(bound) > self.limits.max_response_bytes {
@@ -5796,7 +5906,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         },
                         Some(data),
                     ) => response.extend_from_slice(&render_binary(*size, part, *partial, data)),
-                    _ => response.extend_from_slice(&render_fetch_item(item, message, &flags)),
+                    _ => response.extend_from_slice(&render_fetch_item(item, shown, &flags)),
                 }
             }
             response.extend_from_slice(b")\r\n");
@@ -6702,6 +6812,86 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         Ok(out)
     }
+}
+
+/// Split a change of watched names into `(old, new)` renames, created and
+/// deleted names. A rename keeps the mailbox's UIDVALIDITY; as that is a
+/// time in seconds, only a value exactly one gone and one new top-level
+/// name share counts. Children moved with a renamed parent get no event of
+/// their own (RFC 5465 5.4).
+fn renames(
+    before: &BTreeMap<String, Option<u32>>,
+    after: &BTreeMap<String, Option<u32>>,
+    delimiter: char,
+) -> (Vec<(String, String)>, Vec<String>, Vec<String>) {
+    type Names = Vec<(String, Option<u32>)>;
+    let below = |name: &str, parent: &str| {
+        name.strip_prefix(parent)
+            .and_then(|rest| rest.strip_prefix(delimiter))
+            .map(str::to_owned)
+    };
+    let changed = |from: &BTreeMap<String, Option<u32>>, other: &BTreeMap<String, Option<u32>>| {
+        from.iter()
+            .filter(|(name, _)| !other.contains_key(*name))
+            .map(|(name, validity)| (name.clone(), *validity))
+            .collect::<Names>()
+    };
+    let (gone, new) = (changed(before, after), changed(after, before));
+    // Names whose parent is not changing too.
+    let tops = |list: &Names| {
+        list.iter()
+            .filter(|(name, _)| !list.iter().any(|(parent, _)| below(name, parent).is_some()))
+            .cloned()
+            .collect::<Names>()
+    };
+    let (gone_tops, new_tops) = (tops(&gone), tops(&new));
+    let unique = |list: &Names, validity: u32| {
+        let mut found = list.iter().filter(|(_, v)| *v == Some(validity));
+        match (found.next(), found.next()) {
+            (Some((name, _)), None) => Some(name.clone()),
+            _ => None,
+        }
+    };
+    let pairs: Vec<(String, String)> = new_tops
+        .iter()
+        .filter_map(|(name, validity)| {
+            let validity = (*validity)?;
+            unique(&new_tops, validity)?;
+            Some((unique(&gone_tops, validity)?, name.clone()))
+        })
+        .collect();
+    // A child that left with a renamed parent and arrived under its new name.
+    let moved = |old: &str, fresh: &str| {
+        pairs.iter().any(|(from, to)| {
+            below(old, from).is_some_and(|rest| fresh == format!("{to}{delimiter}{rest}"))
+        })
+    };
+    let created = new
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            !pairs.iter().any(|(_, to)| to == name) && !gone.iter().any(|(old, _)| moved(old, name))
+        })
+        .collect();
+    let deleted = gone
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            !pairs.iter().any(|(from, _)| from == name)
+                && !new.iter().any(|(fresh, _)| moved(name, fresh))
+        })
+        .collect();
+    (pairs, created, deleted)
+}
+
+/// A LIST line with the OLDNAME extended data item (RFC 5465 5.4, RFC 9051
+/// 6.3.9.7).
+fn with_oldname(mut line: Vec<u8>, old: &str) -> Vec<u8> {
+    if line.ends_with(b"\r\n") {
+        line.truncate(line.len() - 2);
+    }
+    line.extend_from_slice(format!(" (\"OLDNAME\" ({}))\r\n", quote_string(old)).as_bytes());
+    line
 }
 
 /// `OK [HIGHESTMODSEQ n]`, or `OK [NOMODSEQ]` for a mailbox without them.
@@ -7711,7 +7901,11 @@ async fn handle_imap_session(
         .map_err(|_| "imap session creation failed")?
         .with_tls_policy(implicit_tls, require_tls)
         .with_deferred_auth(passdb.is_some())
-        .with_learner(learner);
+        .with_learner(learner)
+        // The library LMTP delivery uses (process-wide, loaded once).
+        .with_sieve(std::env::var_os("SIEVE_STORE_DIR").and_then(|dir| {
+            crate::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
+        }));
     let session = match stats {
         Some(stats) => session.with_stats(stats),
         None => session,

@@ -500,3 +500,99 @@ fn utf8_sessions_reach_canonical_and_literal_ampersand_folders() {
     let list = reply(&mut utf8, "l2 LIST \"\" R*\r\n");
     assert_eq!(list.matches("\"R&D\"").count(), 2, "{list}");
 }
+
+#[test]
+fn notify_inboxes_watches_only_folders_delivery_files_into() {
+    let (root, path, _) = inbox_with(&["old"]);
+    for name in ["Work", "Junk", "Invoices"] {
+        Maildir::create(path.join(format!(".{name}"))).unwrap();
+    }
+    // Without Sieve, delivery files into INBOX and Junk only.
+    let mut a = session(&path);
+    let set = reply(
+        &mut a,
+        "n1 NOTIFY SET STATUS (inboxes (MessageNew MessageExpunge))\r\n",
+    );
+    assert!(set.contains("n1 OK"), "{set}");
+    assert!(
+        set.contains("* STATUS \"INBOX\"") && set.contains("* STATUS \"Junk\""),
+        "{set}"
+    );
+    assert!(
+        !set.contains("\"Work\"") && !set.contains("\"Invoices\""),
+        "{set}"
+    );
+    let set = reply(
+        &mut a,
+        "n2 NOTIFY SET STATUS (personal (MessageNew MessageExpunge))\r\n",
+    );
+    assert!(
+        set.contains("\"Work\"") && set.contains("\"Invoices\""),
+        "{set}"
+    );
+
+    // With the user's Sieve script, its fileinto folders count too.
+    let scripts = root.path().join("sieve");
+    std::fs::create_dir(&scripts).unwrap();
+    std::fs::write(
+        scripts.join("ann@example.test.sieve"),
+        "require [\"fileinto\"];\nif header :contains \"subject\" \"invoice\" { fileinto \"Invoices\"; }\n",
+    )
+    .unwrap();
+    let library = rmail::sieve_store::SieveLibrary::shared(&scripts).unwrap();
+    let mailbox = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+    let mut authenticator = InMemoryAuthenticator::new();
+    assert!(authenticator.add_user("ann@example.test", b"secret".to_vec()));
+    let mut b = ImapSession::new(mailbox, authenticator, ImapLimits::default())
+        .unwrap()
+        .with_sieve(Some(library));
+    assert!(reply(&mut b, "a1 LOGIN ann@example.test secret\r\n").contains("a1 OK"));
+    let set = reply(
+        &mut b,
+        "n3 NOTIFY SET STATUS (inboxes (MessageNew MessageExpunge))\r\n",
+    );
+    assert!(
+        set.contains("* STATUS \"Invoices\"") && set.contains("* STATUS \"Junk\""),
+        "{set}"
+    );
+    assert!(!set.contains("\"Work\""), "{set}");
+}
+
+#[test]
+fn renames_carry_oldname_to_notify_and_rev2_clients() {
+    let (_root, path, _) = inbox_with(&[]);
+    let mut a = session(&path);
+    let mut b = session(&path);
+    for (tag, name) in [("c1", "Projects"), ("c2", "Projects.Old"), ("c3", "Other")] {
+        assert!(reply(&mut b, &format!("{tag} CREATE {name}\r\n")).contains(" OK"));
+    }
+    let set = reply(&mut a, "n1 NOTIFY SET (personal (MailboxName))\r\n");
+    assert!(set.contains("n1 OK"), "{set}");
+
+    // Another session's rename: one LIST with OLDNAME, nothing for the child.
+    assert!(reply(&mut b, "r1 RENAME Projects Archive\r\n").contains("r1 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("\"Archive\" (\"OLDNAME\" (\"Projects\"))\r\n"),
+        "{polled}"
+    );
+    assert_eq!(polled.matches("* LIST").count(), 1, "{polled}");
+    // A delete stays a delete.
+    assert!(reply(&mut b, "d1 DELETE Other\r\n").contains("d1 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("* LIST (\\NonExistent) \".\" \"Other\"\r\n"),
+        "{polled}"
+    );
+
+    // IMAP4rev2: the client's own RENAME answers the new LIST with OLDNAME.
+    let renamed = reply(&mut b, "r2 RENAME Archive Projects\r\n");
+    assert!(!renamed.contains("OLDNAME"), "{renamed}");
+    reply(&mut b, "e1 ENABLE IMAP4rev2\r\n");
+    let renamed = reply(&mut b, "r3 RENAME Projects Archive\r\n");
+    assert!(
+        renamed.contains("* LIST (")
+            && renamed.contains("\"Archive\" (\"OLDNAME\" (\"Projects\"))\r\nr3 OK"),
+        "{renamed}"
+    );
+}

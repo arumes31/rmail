@@ -307,6 +307,30 @@ fn check_commands(commands: &[Command]) -> Result<(), EvalError> {
     Ok(())
 }
 
+/// Every `fileinto` target of a script, in any branch (names are constant:
+/// [`check_supported`] refuses `set`, so no variable can name a folder).
+pub fn fileinto_targets(script: &Script) -> Vec<String> {
+    fn walk(commands: &[Command], out: &mut Vec<String>) {
+        for command in commands {
+            match command {
+                Command::FileInto { mailbox, .. } => out.push(mailbox.trim().to_owned()),
+                Command::If {
+                    arms, otherwise, ..
+                } => {
+                    for arm in arms {
+                        walk(&arm.block, out);
+                    }
+                    walk(otherwise.as_deref().unwrap_or_default(), out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(script.commands(), &mut out);
+    out
+}
+
 fn check_test(test: &Test) -> Result<(), EvalError> {
     match test {
         Test::True { .. } | Test::False { .. } => Ok(()),
