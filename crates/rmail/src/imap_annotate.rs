@@ -59,7 +59,12 @@ pub fn valid_entry(name: &str) -> bool {
         && !name.starts_with("/flags/")
         && name
             .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'*' | b'%' | b'"' | b'\\'))
+            .all(|b| atom_byte(b) && !matches!(b, b'*' | b'%'))
+}
+
+/// A byte an entry name may hold: responses send names as atoms.
+pub fn atom_byte(b: u8) -> bool {
+    b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'(' | b')' | b'{')
 }
 
 /// `(owner, mailbox, UIDVALIDITY, UID, entry, viewer)`.
@@ -477,7 +482,8 @@ impl AnnotationStore {
                         sqlx::query_as(
                             "SELECT mailbox, uidvalidity, uid, entry, viewer = '', changed
                              FROM rmail.imap_annotations
-                             WHERE owner = $1 AND (viewer = '' OR viewer = $2) LIMIT $3",
+                             WHERE owner = $1 AND (viewer = '' OR viewer = $2)
+                             ORDER BY mailbox, uidvalidity, uid, entry, viewer LIMIT $3",
                         )
                         .bind(owner)
                         .bind(viewer)

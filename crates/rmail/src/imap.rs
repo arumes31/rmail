@@ -6990,6 +6990,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     /// Take the annotation baseline anew (or drop it when nothing watches).
+    // shortcut: after the client's own write the whole baseline is re-read, so
+    // another session's change since the last poll goes unreported; keep the
+    // own write's (key, counter) pairs instead if clients miss such changes.
     fn annotation_rebaseline(&mut self) {
         self.annotation_seen = if self.annotation_watching() {
             self.mailbox.annotation_versions().ok()
@@ -7365,6 +7368,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         match command {
             Command::Fetch { uid, set, .. }
             | Command::Store { uid, set, .. }
+            | Command::StoreAnnotation { uid, set, .. }
             | Command::Copy { uid, set, .. }
                 if set.saved =>
             {
@@ -7769,7 +7773,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             highest = highest.max(m.modseq);
         }) {
             Ok(out) => out,
-            Err(out) => return out,
+            Err(out) => {
+                // RFC 5182 2.1: a failed command with SAVE empties `$`.
+                if ret.is_some_and(|ret| ret.save) {
+                    self.saved_search.clear();
+                }
+                return out;
+            }
         };
         out.splice(0..0, flushed);
         let (line, done) = match order {
@@ -8281,9 +8291,7 @@ fn valid_entry_pattern(pattern: &str) -> bool {
     matches!(pattern, "*" | "%")
         || ((pattern.starts_with('/') || pattern.starts_with(['*', '%']))
             && pattern.len() <= crate::imap_annotate::MAX_ENTRY_BYTES
-            && pattern
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\')))
+            && pattern.bytes().all(crate::imap_annotate::atom_byte))
 }
 
 const ANNOTATION_VALUE_PRIV: &str = "value.priv";

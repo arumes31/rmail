@@ -117,6 +117,17 @@ fn store_and_fetch_private_and_shared_values() {
     );
     let gone = reply(&mut s, "a9 FETCH 1 (ANNOTATION (/comment value.priv))\r\n");
     assert!(gone.contains("(/comment (value.priv NIL))"), "{gone}");
+    // `$` (SEARCHRES) names the targets too.
+    reply(&mut s, "r1 SEARCH RETURN (SAVE) 3\r\n");
+    reply(
+        &mut s,
+        "r2 UID STORE $ ANNOTATION (/comment (value.shared \"saved\"))\r\n",
+    );
+    let saved = reply(
+        &mut s,
+        "r3 FETCH 3 (ANNOTATION (/comment value.shared))\r\n",
+    );
+    assert!(saved.contains("\"saved\""), "{saved}");
 
     for bad in [
         "b1 STORE 1 ANNOTATION (/comment (value \"x\"))",
@@ -125,6 +136,9 @@ fn store_and_fetch_private_and_shared_values() {
         "b4 STORE 1 ANNOTATION (comment (value.priv \"x\"))",
         "b5 FETCH 1 (ANNOTATION (/comment flavor))",
         "b6 STORE 1 (UNCHANGEDSINCE 5) ANNOTATION (/comment (value.priv \"x\"))",
+        // Names go out as atoms: no parentheses or braces.
+        "b7 STORE 1 ANNOTATION (\"/a)b\" (value.shared \"x\"))",
+        "b8 FETCH 1 (ANNOTATION (\"/{1}\" value))",
     ] {
         let tag = &bad[..2];
         let answer = reply(&mut s, &format!("{bad}\r\n"));
