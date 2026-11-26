@@ -111,7 +111,9 @@ use actions::*;
 pub(crate) use actions::{maildir_unique, move_and_learn};
 use compose::*;
 pub(crate) use compose::{
-    DraftFile, MAX_ATTACHMENT_BYTES, PhoneDraft, SendRequest, Upload, base64_lines, compose, compose_draft, display_name, drop_draft, encode_header, file_copy, file_copy_named, file_draft, uid_of, valid_address,
+    DraftFile, MAX_ATTACHMENT_BYTES, PhoneDraft, SendRequest, Upload, base64_lines, compose,
+    compose_draft, display_name, drop_draft, encode_header, file_copy, file_copy_named, file_draft,
+    uid_of, valid_address,
 };
 use folders::*;
 pub(crate) use folders::{EVENT_KEEPALIVE, EVENT_MAX_AGE, EVENT_POLL};
