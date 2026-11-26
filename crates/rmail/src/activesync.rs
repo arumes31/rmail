@@ -6,8 +6,8 @@
 //! the user's own domain) and Provision. Each request is answered in the
 //! version it names (MS-ASProtocolVersion; 14.1 when none). 16.x adds drafts
 //! with attachments sent from Drafts (Email2:Send, through SendMail's path),
-//! the Email2 draft/reply-state elements, InstanceId occurrences and
-//! AirSyncBase:Location in calendars.
+//! the Email2 draft/reply-state elements, InstanceId occurrences,
+//! AirSyncBase:Location in calendars and SmartForward Forwardees.
 //!
 //! ```text
 //! OPTIONS|POST /Microsoft-Server-ActiveSync?Cmd=…&DeviceId=…&DeviceType=…
@@ -1954,8 +1954,68 @@ impl Session {
             "SmartForward" => Some("$Forwarded"),
             _ => None,
         };
+        // 16.x forwards a meeting to its Forwardees (MS-ASCMD SmartForward).
+        let forwardees = request
+            .as_ref()
+            .filter(|_| command == "SmartForward" && self.version >= 160)
+            .map(|doc| forwardees(doc, &self.address))
+            .unwrap_or_default();
+        let meeting = request
+            .as_ref()
+            .and_then(|doc| doc.child("ComposeMail:Source"))
+            .filter(|_| !forwardees.is_empty())
+            .and_then(|source| {
+                Some((
+                    source.child_text("ComposeMail:FolderId")?.to_owned(),
+                    source.child_text("ComposeMail:ItemId")?.to_owned(),
+                ))
+            });
         let outcome = tokio::task::spawn_blocking(move || {
+            let mut mime = mime;
+            let mut invite = None;
+            if let Some((ics, path)) = meeting
+                .as_ref()
+                .and_then(|(folder, item)| self.forwarded_meeting(folder, item))
+            {
+                let request = with_forwardees(&ics, &forwardees, true);
+                // Forwardees the mail does not reach get the invitation alone.
+                let (_, recipients) = strip_bcc(&crlf_lines(&mime));
+                let missing: Vec<String> = forwardees
+                    .iter()
+                    .map(|(_, email)| email.clone())
+                    .filter(|email| !recipients.contains(email))
+                    .collect();
+                mime = with_invitation(&mime, &request);
+                invite = Some((request, missing, path, ics));
+            }
             self.submit_mime(&mime, save)?;
+            if let Some((request, missing, path, ics)) = invite {
+                if !missing.is_empty() {
+                    let mail = crate::itip::compose(
+                        &self.address,
+                        &missing,
+                        crate::itip::Method::Request,
+                        &request,
+                        crate::util::unix_now(),
+                    );
+                    if self.submit_mime(&mail, false).is_err() {
+                        eprintln!("activesync: could not send a forwarded invitation");
+                    }
+                }
+                // The organiser's own event lists the forwardees as attendees.
+                if let Some(path) = path.filter(|_| organised_by(&ics, &self.address)) {
+                    let updated = with_forwardees(&ics, &forwardees, false);
+                    let written = path
+                        .parent()
+                        .zip(path.file_name().and_then(|n| n.to_str()))
+                        .map(|(dir, name)| {
+                            crate::dav_server::write_atomic(dir, name, updated.as_bytes())
+                        });
+                    if !matches!(written, Some(Ok(()))) {
+                        eprintln!("activesync: could not add forwardees to the event");
+                    }
+                }
+            }
             // The original shows as answered or forwarded (LastVerbExecuted).
             if let (Some((folder, uid)), Some(flag), Some(mut mailbox)) =
                 (source, verb, self.mailbox())
@@ -1979,6 +2039,151 @@ impl Session {
             _ => status_reply("110"),
         }
     }
+}
+
+/// Forwardees per SmartForward (as for attendees of a phone's event).
+const MAX_FORWARDEES: usize = 100;
+
+/// `(name, address)` of a SmartForward's Forwardees: valid addresses,
+/// lowercased, each once, never the user.
+fn forwardees(request: &Element, me: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for forwardee in request
+        .children_named("ComposeMail:Forwardees")
+        .flat_map(|f| f.children_named("ComposeMail:Forwardee"))
+    {
+        let value = |name: &str| {
+            forwardee
+                .child(name)
+                .and_then(Element::value)
+                .unwrap_or_default()
+        };
+        let email = value("ComposeMail:Email").trim().to_ascii_lowercase();
+        if !valid_address(&email)
+            || email.eq_ignore_ascii_case(me)
+            || out.iter().any(|(_, e)| *e == email)
+        {
+            continue;
+        }
+        out.push((value("ComposeMail:Name"), email));
+        if out.len() == MAX_FORWARDEES {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether `address` organises the (master) event of `ics`.
+fn organised_by(ics: &str, address: &str) -> bool {
+    props(ics, "VEVENT")
+        .iter()
+        .find(|(name, _, _)| name == "ORGANIZER")
+        .is_some_and(|(_, _, value)| mailto(value).eq_ignore_ascii_case(address))
+}
+
+/// `ics` with `forwardees` added as attendees of each event (those invited
+/// or organising already are left out); as a REQUEST when `request`.
+/// shortcut: a forwarded occurrence (Source InstanceId) forwards the whole
+/// series.
+fn with_forwardees(ics: &str, forwardees: &[(String, String)], request: bool) -> String {
+    let lines = logical_lines(ics);
+    let invited: HashSet<String> = lines
+        .iter()
+        .filter(|l| matches!(prop_name(l).as_str(), "ATTENDEE" | "ORGANIZER"))
+        .filter_map(|l| l.rsplit(':').next())
+        .map(|address| address.trim().to_ascii_lowercase())
+        .collect();
+    let added: Vec<String> = forwardees
+        .iter()
+        .filter(|(_, email)| !invited.contains(email))
+        .map(|(name, email)| {
+            let cn: String = name
+                .replace(['"', ';', ':', ','], " ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            let cn = match cn.trim() {
+                "" => String::new(),
+                cn => format!(";CN=\"{cn}\""),
+            };
+            format!(
+                "ATTENDEE{cn};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{email}"
+            )
+        })
+        .collect();
+    let mut out = String::new();
+    for line in &lines {
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("METHOD:") {
+            continue;
+        }
+        if upper == "END:VEVENT" {
+            for attendee in &added {
+                out.push_str(attendee);
+                out.push_str("\r\n");
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+        if request && upper == "BEGIN:VCALENDAR" {
+            out.push_str("METHOD:REQUEST\r\n");
+        }
+    }
+    out
+}
+
+/// A forwarded meeting mail: the phone's `mime` with the invitation `ics`
+/// as a `text/calendar; method=REQUEST` part beside its own content.
+fn with_invitation(mime: &[u8], ics: &str) -> Vec<u8> {
+    let full = crlf_lines(mime);
+    let (head, body) = crate::mime::split(&full);
+    let text = String::from_utf8_lossy(head);
+    let (mut outer, mut inner) = (String::new(), String::new());
+    // Content-* fields describe the inner part; MIME-Version is written anew.
+    let mut target = 0;
+    for line in text.split_inclusive('\n') {
+        if !line.starts_with([' ', '\t']) {
+            let name = line
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            target = match name.as_str() {
+                "mime-version" => 2,
+                n if n.starts_with("content-") => 1,
+                _ => 0,
+            };
+        }
+        match target {
+            0 => outer.push_str(line),
+            1 => inner.push_str(line),
+            _ => {}
+        }
+    }
+    for part in [&mut outer, &mut inner] {
+        if !part.is_empty() && !part.ends_with('\n') {
+            part.push_str("\r\n");
+        }
+    }
+    if inner.is_empty() {
+        inner.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+    }
+    let boundary = format!("fwd-{}", crate::pim::new_uid());
+    let mut out = format!(
+        "{outer}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{inner}\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out.extend_from_slice(
+        format!(
+            "\r\n--{boundary}\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{}--{boundary}--\r\n",
+            crate::webmail::base64_lines(ics.as_bytes())
+        )
+        .as_bytes(),
+    );
+    out
 }
 
 /// Note a draft sent with Email2:Send and save it at once: the Sync may
@@ -3391,6 +3596,24 @@ fn meeting_request(parts: &[crate::mime::Part], version: u16) -> Option<Element>
 }
 
 impl Session {
+    /// The meeting a SmartForward's Source names: a synced calendar event
+    /// (with its file) or the invitation in a mail.
+    fn forwarded_meeting(&self, folder: &str, item: &str) -> Option<(String, Option<PathBuf>)> {
+        if folder == CALENDAR_ID {
+            let (dir, extension) = self.pim_dir(CALENDAR_ID)?;
+            let stem = item
+                .strip_prefix(CALENDAR_ID)?
+                .strip_prefix(':')
+                .filter(|stem| safe_stem(stem))?;
+            let path = dir.join(format!("{stem}{extension}"));
+            let text = std::fs::read_to_string(&path).ok()?;
+            return Some((text, Some(path)));
+        }
+        let uid = self.current_uid(folder, uid_of(item, folder)?);
+        let message = load_message(&self.mailbox()?, folder, uid)?;
+        invitation(&crate::mime::parts(&message.raw)).map(|ics| (ics, None))
+    }
+
     /// Accept (1), tentatively accept (2) or decline (3) an invitation: the
     /// event goes into (or out of) the default calendar. The phone sends the
     /// reply mail to the organizer itself.
@@ -6713,6 +6936,85 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
                 .unwrap_err(),
             "6"
         );
+    }
+
+    #[tokio::test]
+    async fn forwarded_meetings_reach_their_forwardees() {
+        let root = tempfile::tempdir().unwrap();
+        crate::maildir::Maildir::create(root.path().join("mail/example.test/ann/Maildir")).unwrap();
+        let calendar = root.path().join("dav/ann@example.test/calendars/default");
+        std::fs::create_dir_all(&calendar).unwrap();
+        let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:meet\r\n\
+SUMMARY:Planning\r\nDTSTART:20261202T090000Z\r\nORGANIZER:mailto:ann@example.test\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(calendar.join("meet.ics"), event).unwrap();
+        let forwardee = |name: &str, email: &str| {
+            Element::new("ComposeMail:Forwardee")
+                .with(Element::text("ComposeMail:Name", name))
+                .with(Element::text("ComposeMail:Email", email))
+        };
+        let request = Element::new("ComposeMail:SmartForward")
+            .with(Element::text("ComposeMail:ClientId", "f1"))
+            .with(
+                Element::new("ComposeMail:Source")
+                    .with(Element::text("ComposeMail:FolderId", CALENDAR_ID))
+                    .with(Element::text("ComposeMail:ItemId", "@calendar:meet")),
+            )
+            .with(Element::text(
+                "ComposeMail:Mime",
+                "To: dan@example.org\r\nSubject: Fwd: Planning\r\nContent-Type: text/plain\r\n\r\nSee below\r\n",
+            ))
+            .with(
+                Element::new("ComposeMail:Forwardees")
+                    .with(forwardee("Dan", "Dan@example.org"))
+                    .with(forwardee("Eve", "eve@example.org"))
+                    .with(forwardee("Bob", "bob@example.org"))
+                    .with(forwardee("Me", "ann@example.test"))
+                    .with(forwardee("", "not an address")),
+            );
+        let session = session_with(root.path(), 161, None);
+        let state = session.state.clone();
+        let response = session
+            .send("SmartForward", Some(request), None, false)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent = state.outbox.as_ref().unwrap().lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        // The phone's mail, with the invitation added.
+        assert_eq!(sent[0].0, ["dan@example.org"]);
+        let parts = crate::mime::parts(&sent[0].1);
+        assert!(parts.iter().any(|p| p.text().contains("See below")));
+        let invite = parts
+            .iter()
+            .find(|p| p.media_type == "text/calendar")
+            .unwrap()
+            .text();
+        assert!(invite.contains("METHOD:REQUEST\r\n"), "{invite}");
+        for attendee in ["mailto:dan@example.org", "mailto:eve@example.org"] {
+            assert!(invite.contains(attendee), "{attendee}: {invite}");
+        }
+        assert_eq!(
+            invite.matches("mailto:bob@example.org").count(),
+            1,
+            "{invite}"
+        );
+        assert!(
+            invite.contains("ORGANIZER:mailto:ann@example.test"),
+            "{invite}"
+        );
+        // Forwardees the mail does not reach get the invitation alone.
+        let mut alone = sent[1].0.clone();
+        alone.sort();
+        assert_eq!(alone, ["bob@example.org", "eve@example.org"]);
+        // The organiser's event lists the new attendees.
+        let stored = std::fs::read_to_string(calendar.join("meet.ics")).unwrap();
+        assert!(stored.contains("CN=\"Eve\";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:eve@example.org"), "{stored}");
+        assert!(!stored.contains("METHOD"), "{stored}");
+        // Someone else's meeting is forwarded but not changed.
+        assert!(!organised_by(
+            &stored.replace("ann@", "zed@"),
+            "ann@example.test"
+        ));
     }
 
     #[tokio::test]
