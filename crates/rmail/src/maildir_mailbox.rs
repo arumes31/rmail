@@ -766,6 +766,37 @@ impl Mailbox for MaildirMailbox {
 }
 
 impl MaildirMailbox {
+    /// A fresh mod-sequence for `uids` of `mailbox` (annotation writes).
+    pub fn touch(&self, mailbox: &str, validity: u32, uids: &[u32]) -> Result<(), MailboxError> {
+        let directory = self
+            .mailbox_directory(mailbox)?
+            .ok_or(MailboxError::NotFound)?;
+        crate::modseq::touch(&directory, validity, uids)
+            .map(drop)
+            .map_err(uidlist_error)
+    }
+
+    /// Those of `uids` (of UIDVALIDITY `validity`) the folder's UID list no
+    /// longer holds: expunged by any writer, never just missed by a listing.
+    pub fn expunged(
+        &self,
+        mailbox: &str,
+        validity: u32,
+        uids: &[u32],
+    ) -> Result<Vec<u32>, MailboxError> {
+        let directory = self
+            .mailbox_directory(mailbox)?
+            .ok_or(MailboxError::NotFound)?;
+        match crate::uidlist::known(&directory).map_err(uidlist_error)? {
+            Some((current, known)) if current == validity => Ok(uids
+                .iter()
+                .copied()
+                .filter(|uid| !known.contains(uid))
+                .collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// COPY/MOVE that also hands out the target UIDs (UIDVALIDITY and
     /// `(source UID, target UID)` pairs), for state keyed by UID.
     pub fn copy_mapped(
