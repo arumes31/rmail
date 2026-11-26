@@ -12,7 +12,16 @@
 //! for every POST and connected to directly (see
 //! [`crate::alerting::post_https`]); POSTs are bounded in time and only the
 //! status line of the answer is read. With `keys`, every body is encrypted
-//! for the user agent (RFC 8291, `aes128gcm`); VAPID (RFC 8292) is not sent.
+//! for the user agent (RFC 8291, `aes128gcm`). Every POST carries a VAPID
+//! (RFC 8292) `Authorization` signed with the server's P-256 key, kept in
+//! `rmail.jmap_vapid_key` and advertised in the Session (RFC 9749).
+//!
+//! A subscription is bound to the credential that created it
+//! ([`crate::smtp_auth::SmtpAuthGrant::binding`]): /get and /set only see
+//! those of the request's own credential, and the pass deletes those whose
+//! credential changed or was revoked (RFC 8620 7.2). The per-address create
+//! limit and the pause after a failed push live in PostgreSQL, so they hold
+//! across instances.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -32,7 +41,7 @@ pub(super) const MAX_EXPIRES: Duration = Duration::from_secs(7 * 86_400);
 /// Subscriptions one address may hold.
 const MAX_PER_ADDRESS: i64 = 10;
 /// Creates per address and hour: each one POSTs to a URL the client chose.
-const MAX_CREATES_PER_HOUR: usize = 20;
+const MAX_CREATES_PER_HOUR: i32 = 20;
 const MAX_TYPES: usize = 32;
 const MAX_URL: usize = 2000;
 /// How often the pass compares states.
@@ -41,8 +50,8 @@ const POLL: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
-/// How often an address with subscriptions is checked to still be an
-/// enabled mailbox (like the webmail's session revalidation).
+/// How often a credential with subscriptions is checked to still be current
+/// (like the webmail's session revalidation).
 const RECHECK: Duration = Duration::from_secs(60);
 /// A subscription whose push failed (or was answered 429) waits this long.
 const BACKOFF: Duration = Duration::from_secs(300);
@@ -55,6 +64,9 @@ const TTL_SECONDS: u32 = 3600;
 /// RFC 8188 record size; one record carries the whole body.
 const RECORD_SIZE: u32 = 4096;
 const SECRET_CONTEXT: &str = "jmap-push";
+const VAPID_CONTEXT: &str = "jmap-vapid";
+/// VAPID JWT lifetime (RFC 8292 allows at most 24 hours).
+const VAPID_LIFETIME: i64 = 12 * 3600;
 const PROPERTIES: &[&str] = &[
     "id",
     "deviceClientId",
@@ -70,14 +82,15 @@ pub type PushLog = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 type Seen = (super::events::Tokens, (String, String));
 
 pub(super) struct Push {
-    capture: Option<PushLog>,
-    /// Recent creates by address.
-    creates: Mutex<HashMap<String, Vec<Instant>>>,
-    /// Subscriptions not pushed to before then.
-    backoff: Mutex<HashMap<String, Instant>>,
+    pub(super) capture: Option<PushLog>,
+    pool: Option<sqlx::PgPool>,
+    /// VAPID `sub`: a `mailto:` or `https:` contact.
+    pub(super) contact: String,
+    /// The VAPID key, loaded (or made) once.
+    vapid: tokio::sync::OnceCell<Vapid>,
     /// Per address: the folders' change tokens and the states computed for them.
     seen: Mutex<HashMap<String, Seen>>,
-    /// When each address was last found to be an enabled mailbox.
+    /// When each credential binding was last found current.
     checked: Mutex<HashMap<String, Instant>>,
     /// How long such a check holds (none while capturing, for tests).
     recheck: Duration,
@@ -85,7 +98,11 @@ pub(super) struct Push {
 }
 
 impl Push {
-    pub(super) fn new(capture: Option<PushLog>) -> Self {
+    pub(super) fn new(
+        capture: Option<PushLog>,
+        pool: Option<sqlx::PgPool>,
+        contact: String,
+    ) -> Self {
         Self {
             recheck: if capture.is_some() {
                 Duration::ZERO
@@ -93,8 +110,9 @@ impl Push {
                 RECHECK
             },
             capture,
-            creates: Mutex::default(),
-            backoff: Mutex::default(),
+            pool,
+            contact,
+            vapid: tokio::sync::OnceCell::new(),
             seen: Mutex::default(),
             checked: Mutex::default(),
             deliveries: tokio::sync::Semaphore::new(MAX_DELIVERIES),
@@ -111,6 +129,14 @@ impl Push {
         let mut headers = format!(
             "User-Agent: rmail-jmap\r\nContent-Type: application/json\r\nTTL: {TTL_SECONDS}\r\n"
         );
+        match self.vapid().await {
+            Some(vapid) => {
+                let value = vapid_authorization(vapid, &self.contact, url, now_seconds())
+                    .ok_or_else(|| "the VAPID token could not be signed".to_owned())?;
+                headers.push_str(&format!("Authorization: {value}\r\n"));
+            }
+            None => eprintln!("rmail: JMAP push sent without VAPID: the key is unavailable"),
+        }
         let body = match keys {
             None => json.to_vec(),
             Some(keys) => {
@@ -126,11 +152,124 @@ impl Push {
         crate::alerting::post_https(url, &headers, &body).await
     }
 
-    fn backed_off(&self, id: &str) -> bool {
-        lock(&self.backoff)
-            .get(id)
-            .is_some_and(|until| Instant::now() < *until)
+    /// The VAPID key: the stored one, else a new one stored first (the first
+    /// instance wins). `None` without a database or when the stored key
+    /// cannot be read (it is then neither replaced nor advertised).
+    pub(super) async fn vapid(&self) -> Option<&Vapid> {
+        let pool = self.pool.as_ref()?;
+        match self.vapid.get_or_try_init(|| load_vapid(pool)).await {
+            Ok(vapid) => Some(vapid),
+            Err(error) => {
+                eprintln!("rmail: JMAP VAPID key unavailable: {error}");
+                None
+            }
+        }
     }
+}
+
+/// The server's VAPID key pair and its public key (base64url, uncompressed).
+pub(super) struct Vapid {
+    key: ring::signature::EcdsaKeyPair,
+    pub(super) public: String,
+}
+
+impl Vapid {
+    fn from_pkcs8(der: &[u8]) -> Result<Self, String> {
+        use ring::signature::KeyPair as _;
+        let key = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            der,
+            &ring::rand::SystemRandom::new(),
+        )
+        .map_err(|_| "the stored key is not a P-256 PKCS#8 key".to_owned())?;
+        let public = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.public_key());
+        Ok(Self { key, public })
+    }
+}
+
+async fn load_vapid(pool: &sqlx::PgPool) -> Result<Vapid, String> {
+    let select = || {
+        sqlx::query_scalar::<_, String>("SELECT private_key FROM rmail.jmap_vapid_key")
+            .fetch_optional(pool)
+    };
+    let database = |_| "the database is unavailable".to_owned();
+    let stored = match select().await.map_err(database)? {
+        Some(stored) => stored,
+        None => {
+            let fresh = ring::signature::EcdsaKeyPair::generate_pkcs8(
+                &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+                &ring::rand::SystemRandom::new(),
+            )
+            .map_err(|_| "no key could be generated".to_owned())?;
+            let encoded = zeroize::Zeroizing::new(
+                base64::engine::general_purpose::STANDARD.encode(fresh.as_ref()),
+            );
+            let sealed = crate::secret_box::seal(VAPID_CONTEXT, &encoded)
+                .map_err(|_| "the key could not be sealed".to_owned())?;
+            sqlx::query(
+                "INSERT INTO rmail.jmap_vapid_key (private_key) VALUES ($1) ON CONFLICT DO NOTHING",
+            )
+            .bind(sealed)
+            .execute(pool)
+            .await
+            .map_err(database)?;
+            select()
+                .await
+                .map_err(database)?
+                .ok_or_else(|| "the key was not stored".to_owned())?
+        }
+    };
+    let encoded = zeroize::Zeroizing::new(
+        crate::secret_box::open(VAPID_CONTEXT, &stored)
+            .map_err(|_| "the stored key cannot be decrypted".to_owned())?,
+    );
+    let der = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|_| "the stored key is not base64".to_owned())?,
+    );
+    Vapid::from_pkcs8(&der)
+}
+
+/// RFC 8292 `vapid t=<JWT>, k=<key>` for a POST to `url`: ES256, `aud` the
+/// URL's origin, `exp` [`VAPID_LIFETIME`] after `now`.
+fn vapid_authorization(vapid: &Vapid, contact: &str, url: &str, now: i64) -> Option<String> {
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let audience = url::Url::parse(url).ok()?.origin().ascii_serialization();
+    let header = b64(br#"{"typ":"JWT","alg":"ES256"}"#);
+    let claims = json!({ "aud": audience, "exp": now + VAPID_LIFETIME, "sub": contact });
+    let input = format!("{header}.{}", b64(claims.to_string().as_bytes()));
+    let signature = vapid
+        .key
+        .sign(&ring::rand::SystemRandom::new(), input.as_bytes())
+        .ok()?;
+    Some(format!(
+        "vapid t={input}.{}, k={}",
+        b64(signature.as_ref()),
+        vapid.public
+    ))
+}
+
+/// A VAPID contact: `mailto:` with an address, or an `https:` URL; one line.
+pub(super) fn vapid_contact(value: &str) -> Option<String> {
+    let value = value.trim();
+    let one_line = value.len() <= 256 && !value.bytes().any(|b| b.is_ascii_control());
+    let valid = match value.strip_prefix("mailto:") {
+        Some(address) => address.contains('@') && !address.contains(char::is_whitespace),
+        None => {
+            url::Url::parse(value).is_ok_and(|url| url.scheme() == "https" && url.host().is_some())
+        }
+    };
+    (one_line && valid).then(|| value.to_owned())
+}
+
+/// The default VAPID contact: `mailto:` the postmaster of the web origin's host.
+pub(super) fn default_contact(origin: &str) -> String {
+    let host = url::Url::parse(origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "localhost".to_owned());
+    format!("mailto:postmaster@{host}")
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -329,10 +468,26 @@ fn or_null(map: Map<String, Value>) -> Value {
     }
 }
 
+/// The request's credential binding: push subscriptions are only seen by the
+/// credential that created them (RFC 8620 7.2.1).
+fn credential(context: &Context) -> Result<String, Value> {
+    context
+        .grant
+        .as_ref()
+        .map(|grant| grant.binding())
+        .ok_or_else(|| {
+            error(
+                "forbidden",
+                "PushSubscription needs a password, app password or webmail sign-in",
+            )
+        })
+}
+
 type Row = (String, String, bool, String, Option<Vec<String>>, i64);
 
 pub(super) fn push_get(context: &mut Context, args: &Args) -> Result<Value, Value> {
     let pool = pool(context)?;
+    let credential = credential(context)?;
     let ids = ids_arg(args)?;
     let properties = match args.get("properties") {
         None | Some(Value::Null) => PROPERTIES.iter().map(|p| (*p).to_owned()).collect(),
@@ -356,9 +511,11 @@ pub(super) fn push_get(context: &mut Context, args: &Args) -> Result<Value, Valu
             "SELECT id, device_client_id, verified, verification_code, types,
                     extract(epoch FROM expires_at)::bigint
              FROM rmail.jmap_push_subscriptions
-             WHERE address = $1 AND expires_at > clock_timestamp() ORDER BY id",
+             WHERE address = $1 AND credential = $2 AND expires_at > clock_timestamp()
+             ORDER BY id",
         )
         .bind(&context.address)
+        .bind(&credential)
         .fetch_all(&pool),
     )
     .map_err(|_| error("serverFail", "the database is unavailable"))?;
@@ -388,6 +545,7 @@ pub(super) fn push_get(context: &mut Context, args: &Args) -> Result<Value, Valu
 
 pub(super) fn push_set(context: &mut Context, args: &Args) -> Result<Value, Value> {
     let pool = pool(context)?;
+    let credential = credential(context)?;
     if args.get("ifInState").is_some_and(|s| !s.is_null()) {
         return Err(invalid("PushSubscription/set takes no ifInState"));
     }
@@ -403,7 +561,7 @@ pub(super) fn push_set(context: &mut Context, args: &Args) -> Result<Value, Valu
         let result = item
             .as_object()
             .ok_or_else(|| set_error("invalidProperties", "expected an object", &[]))
-            .and_then(|item| create_one(context, &pool, item));
+            .and_then(|item| create_one(context, &pool, &credential, item));
         match result {
             Ok(object) => {
                 context.created.insert(key.clone(), object["id"].clone());
@@ -420,7 +578,7 @@ pub(super) fn push_set(context: &mut Context, args: &Args) -> Result<Value, Valu
         let result = patch
             .as_object()
             .ok_or_else(|| set_error("invalidProperties", "expected an object", &[]))
-            .and_then(|patch| update_one(context, &pool, &id, patch));
+            .and_then(|patch| update_one(context, &pool, &credential, &id, patch));
         match result {
             Ok(changed) => {
                 updated.insert(id, changed);
@@ -437,9 +595,10 @@ pub(super) fn push_set(context: &mut Context, args: &Args) -> Result<Value, Valu
         block_on(
             sqlx::query_scalar(
                 "DELETE FROM rmail.jmap_push_subscriptions
-                 WHERE address = $1 AND id = ANY($2) RETURNING id",
+                 WHERE address = $1 AND credential = $2 AND id = ANY($3) RETURNING id",
             )
             .bind(&context.address)
+            .bind(&credential)
             .bind(&ids)
             .fetch_all(&pool),
         )
@@ -465,7 +624,12 @@ pub(super) fn push_set(context: &mut Context, args: &Args) -> Result<Value, Valu
     }))
 }
 
-fn create_one(context: &Context, pool: &sqlx::PgPool, item: &Args) -> Result<Value, Value> {
+fn create_one(
+    context: &Context,
+    pool: &sqlx::PgPool,
+    credential: &str,
+    item: &Args,
+) -> Result<Value, Value> {
     let bad = |text: &str, property: &str| set_error("invalidProperties", text, &[property]);
     if let Some(unknown) = item.keys().find(|key| {
         ![
@@ -508,21 +672,32 @@ fn create_one(context: &Context, pool: &sqlx::PgPool, item: &Args) -> Result<Val
     }
     let expires = expires_arg(item.get("expires")).map_err(|text| bad(text, "expires"))?;
     let types = types_arg(item.get("types")).map_err(|text| bad(text, "types"))?;
-    {
-        let mut creates = lock(&context.state.push.creates);
-        let recent = creates.entry(context.address.clone()).or_default();
-        recent.retain(|at| at.elapsed() < Duration::from_secs(3600));
-        if recent.len() >= MAX_CREATES_PER_HOUR {
-            return Err(set_error(
-                "overQuota",
-                "too many subscriptions created in the last hour",
-                &[],
-            ));
-        }
-        recent.push(Instant::now());
+    let unavailable = || set_error("forbidden", "the database is unavailable", &[]);
+    // Counted in PostgreSQL (every instance), in fixed hourly windows.
+    let creates: i32 = block_on(
+        sqlx::query_scalar(
+            "INSERT INTO rmail.jmap_push_creates AS c (address, window_start, creates)
+             VALUES ($1, clock_timestamp(), 1)
+             ON CONFLICT (address) DO UPDATE SET
+                 window_start = CASE WHEN c.window_start <= clock_timestamp() - interval '1 hour'
+                                THEN clock_timestamp() ELSE c.window_start END,
+                 creates = CASE WHEN c.window_start <= clock_timestamp() - interval '1 hour'
+                           THEN 1 ELSE least(c.creates, $2) + 1 END
+             RETURNING creates",
+        )
+        .bind(&context.address)
+        .bind(MAX_CREATES_PER_HOUR)
+        .fetch_one(pool),
+    )
+    .map_err(|_| unavailable())?;
+    if creates > MAX_CREATES_PER_HOUR {
+        return Err(set_error(
+            "overQuota",
+            "too many subscriptions created in the last hour",
+            &[],
+        ));
     }
     block_on(vet_url(&url)).map_err(|text| bad(&format!("url refused: {text}"), "url"))?;
-    let unavailable = || set_error("forbidden", "the database is unavailable", &[]);
     let id = crate::util::random_hex(12)
         .map(|hex| format!("P{hex}"))
         .ok_or_else(unavailable)?;
@@ -537,8 +712,9 @@ fn create_one(context: &Context, pool: &sqlx::PgPool, item: &Args) -> Result<Val
     let stored = block_on(
         sqlx::query(
             "INSERT INTO rmail.jmap_push_subscriptions
-                (id, address, device_client_id, url, keys, verification_code, types, expires_at)
-             SELECT $1, $2, $3, $4, $5, $6, $7, to_timestamp($8)
+                (id, address, device_client_id, url, keys, verification_code, types,
+                 expires_at, credential)
+             SELECT $1, $2, $3, $4, $5, $6, $7, to_timestamp($8), $10
              WHERE (SELECT count(*) FROM rmail.jmap_push_subscriptions
                     WHERE address = $2 AND expires_at > clock_timestamp()) < $9",
         )
@@ -551,6 +727,7 @@ fn create_one(context: &Context, pool: &sqlx::PgPool, item: &Args) -> Result<Val
         .bind(&types)
         .bind(expires as f64)
         .bind(MAX_PER_ADDRESS)
+        .bind(credential)
         .execute(pool),
     )
     .map_err(|_| unavailable())?;
@@ -585,6 +762,7 @@ fn create_one(context: &Context, pool: &sqlx::PgPool, item: &Args) -> Result<Val
 fn update_one(
     context: &Context,
     pool: &sqlx::PgPool,
+    credential: &str,
     id: &str,
     patch: &Args,
 ) -> Result<Value, Value> {
@@ -599,10 +777,12 @@ fn update_one(
     let code: Option<String> = block_on(
         sqlx::query_scalar(
             "SELECT verification_code FROM rmail.jmap_push_subscriptions
-             WHERE id = $1 AND address = $2 AND expires_at > clock_timestamp()",
+             WHERE id = $1 AND address = $2 AND credential = $3
+                 AND expires_at > clock_timestamp()",
         )
         .bind(id)
         .bind(&context.address)
+        .bind(credential)
         .fetch_optional(pool),
     )
     .map_err(|_| unavailable())?;
@@ -624,7 +804,7 @@ fn update_one(
              SET verified = verified OR $3,
                  expires_at = COALESCE(to_timestamp($4), expires_at),
                  types = CASE WHEN $5 THEN $6 ELSE types END
-             WHERE id = $1 AND address = $2",
+             WHERE id = $1 AND address = $2 AND credential = $7",
         )
         .bind(id)
         .bind(&context.address)
@@ -632,6 +812,7 @@ fn update_one(
         .bind(expires.map(|e| e as f64))
         .bind(patch.contains_key("types"))
         .bind(&types)
+        .bind(credential)
         .execute(pool),
     )
     .map_err(|_| unavailable())?;
@@ -647,6 +828,7 @@ type Subscription = (
     Option<String>,
     Option<Vec<String>>,
     Option<String>,
+    String,
 );
 
 impl JmapState {
@@ -677,9 +859,36 @@ impl JmapState {
         )
         .execute(&pool)
         .await;
+        let _ = sqlx::query(
+            "DELETE FROM rmail.jmap_push_creates
+             WHERE window_start <= clock_timestamp() - interval '1 hour'",
+        )
+        .execute(&pool)
+        .await;
+        // Unverified subscriptions too: a revoked credential's must not hold
+        // the per-address cap until they expire.
+        let Ok(credentials) = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT credential FROM rmail.jmap_push_subscriptions LIMIT $1",
+        )
+        .bind(MAX_PASS)
+        .fetch_all(&pool)
+        .await
+        else {
+            return;
+        };
+        lock(&self.push.checked).retain(|credential, _| credentials.contains(credential));
+        let mut live = std::collections::HashSet::new();
+        for credential in credentials {
+            if self.push_credential_live(&pool, &credential).await {
+                live.insert(credential);
+            }
+        }
         let Ok(rows) = sqlx::query_as::<_, Subscription>(
-            "SELECT id, address, url, keys, types, pushed FROM rmail.jmap_push_subscriptions
-             WHERE verified AND expires_at > clock_timestamp() ORDER BY address LIMIT $1",
+            "SELECT id, address, url, keys, types, pushed, credential
+             FROM rmail.jmap_push_subscriptions
+             WHERE verified AND expires_at > clock_timestamp()
+                 AND (paused_until IS NULL OR paused_until <= clock_timestamp())
+             ORDER BY address LIMIT $1",
         )
         .bind(MAX_PASS)
         .fetch_all(&pool)
@@ -689,16 +898,12 @@ impl JmapState {
         };
         let mut by_address: BTreeMap<String, Vec<Subscription>> = BTreeMap::new();
         for row in rows {
-            if !self.push.backed_off(&row.0) {
+            if live.contains(&row.6) {
                 by_address.entry(row.1.clone()).or_default().push(row);
             }
         }
         lock(&self.push.seen).retain(|address, _| by_address.contains_key(address));
-        lock(&self.push.checked).retain(|address, _| by_address.contains_key(address));
         for (address, subscriptions) in by_address {
-            if !self.push_account_live(&pool, &address).await {
-                continue;
-            }
             let Ok(mailbox) = self.webmail.open_address(&address) else {
                 continue;
             };
@@ -706,7 +911,7 @@ impl JmapState {
                 continue;
             };
             let account = account_id(&address);
-            for (id, _, url, keys, types, pushed) in subscriptions {
+            for (id, _, url, keys, types, pushed, _) in subscriptions {
                 let changed = super::events::changed(types.as_deref(), &states);
                 if changed.is_empty() {
                     continue;
@@ -742,12 +947,15 @@ impl JmapState {
         }
     }
 
-    /// Whether the address is still an enabled mailbox, checked at most every
-    /// [`RECHECK`]. A deleted or disabled one loses its subscriptions (RFC 8620
-    /// 7.2: revoked credentials end them); a failed check keeps them.
-    async fn push_account_live(&self, pool: &sqlx::PgPool, address: &str) -> bool {
+    /// Whether the credential that created subscriptions is still current,
+    /// checked at most every [`RECHECK`]. A changed or revoked one (new
+    /// password, deleted app password, disabled or deleted mailbox) loses its
+    /// subscriptions (RFC 8620 7.2); a check that cannot tell keeps them.
+    /// The binding carries the mailbox's exact stored spelling, so a
+    /// mixed-case mailbox is found although rows hold the lower-case address.
+    async fn push_credential_live(&self, pool: &sqlx::PgPool, credential: &str) -> bool {
         let fresh = lock(&self.push.checked)
-            .get(address)
+            .get(credential)
             .is_some_and(|at| at.elapsed() < self.push.recheck);
         if fresh {
             return true;
@@ -756,18 +964,19 @@ impl JmapState {
             .webmail
             .users
             .authenticator()
-            .grant_for_passkey(address)
+            .binding_current(credential)
             .await
         {
-            Ok(Some(_)) => {
-                lock(&self.push.checked).insert(address.to_owned(), Instant::now());
+            Ok(true) => {
+                lock(&self.push.checked).insert(credential.to_owned(), Instant::now());
                 true
             }
-            Ok(None) => {
-                let _ = sqlx::query("DELETE FROM rmail.jmap_push_subscriptions WHERE address = $1")
-                    .bind(address)
-                    .execute(pool)
-                    .await;
+            Ok(false) => {
+                let _ =
+                    sqlx::query("DELETE FROM rmail.jmap_push_subscriptions WHERE credential = $1")
+                        .bind(credential)
+                        .execute(pool)
+                        .await;
                 false
             }
             Err(_) => false,
@@ -845,13 +1054,16 @@ async fn deliver(
                 Ok(code) => eprintln!("rmail: JMAP push answered {code}"),
                 Err(error) => eprintln!("rmail: JMAP push failed: {error}"),
             }
-            lock(&push.backoff).insert(id.clone(), Instant::now() + BACKOFF);
+            // The pause is in PostgreSQL, so no instance retries before it ends.
             let _ = sqlx::query(
-                "UPDATE rmail.jmap_push_subscriptions SET pushed = NULL
-                 WHERE id = $1 AND pushed = $2",
+                "UPDATE rmail.jmap_push_subscriptions
+                 SET paused_until = clock_timestamp() + make_interval(secs => $3),
+                     pushed = CASE WHEN pushed = $2 THEN NULL ELSE pushed END
+                 WHERE id = $1",
             )
             .bind(&id)
             .bind(&body)
+            .bind(BACKOFF.as_secs_f64())
             .execute(&pool)
             .await;
         }
@@ -945,6 +1157,69 @@ mod tests {
         assert_eq!(types_arg(Some(&Value::Null)).unwrap(), None);
         assert!(types_arg(Some(&json!("Email"))).is_err());
         assert!(types_arg(Some(&json!(vec!["Email"; 33]))).is_err());
+    }
+
+    #[test]
+    fn vapid_tokens_verify_with_the_advertised_key() {
+        let der = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap();
+        let vapid = Vapid::from_pkcs8(der.as_ref()).unwrap();
+        let now = 1_700_000_000;
+        let value = vapid_authorization(
+            &vapid,
+            "mailto:postmaster@example.test",
+            "https://push.example.net:8443/send/abc?x=1",
+            now,
+        )
+        .unwrap();
+        let (token, key) = value
+            .strip_prefix("vapid t=")
+            .and_then(|rest| rest.split_once(", k="))
+            .unwrap();
+        assert_eq!(key, vapid.public);
+        let public = b64(key);
+        assert_eq!((public.len(), public[0]), (65, 4));
+        let (input, signature) = token.rsplit_once('.').unwrap();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, &public)
+            .verify(input.as_bytes(), &b64(signature))
+            .expect("ES256 signature");
+        let (header, claims) = input.split_once('.').unwrap();
+        let header: Value = serde_json::from_slice(&b64(header)).unwrap();
+        assert_eq!(header, json!({"typ": "JWT", "alg": "ES256"}));
+        let claims: Value = serde_json::from_slice(&b64(claims)).unwrap();
+        assert_eq!(
+            claims,
+            json!({
+                "aud": "https://push.example.net:8443",
+                "exp": now + VAPID_LIFETIME,
+                "sub": "mailto:postmaster@example.test",
+            })
+        );
+        const { assert!(VAPID_LIFETIME <= 24 * 3600) };
+        assert!(Vapid::from_pkcs8(b"not a key").is_err());
+    }
+
+    #[test]
+    fn vapid_contacts_are_checked() {
+        for good in ["mailto:ops@example.test", "https://example.test/contact"] {
+            assert_eq!(vapid_contact(good).as_deref(), Some(good));
+        }
+        for bad in [
+            "",
+            "ops@example.test",
+            "mailto:nobody",
+            "http://example.test/",
+            "mailto:a@b\r\nX-Evil: 1",
+        ] {
+            assert!(vapid_contact(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(
+            default_contact("https://mail.example.test:8443"),
+            "mailto:postmaster@mail.example.test"
+        );
     }
 
     #[tokio::test]

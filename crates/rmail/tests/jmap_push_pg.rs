@@ -87,6 +87,19 @@ async fn jmap_push_postgres_contract() {
             JOIN rmail.identity_imports i ON i.id=g.import_id AND i.source_key='jmap-contract'",
     )
     .await;
+    // A mailbox stored in mixed case (sessions use the lower-case address).
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.identity_users
+            (generation_id,import_id,source_table_ordinal,source_row_ordinal,address,
+             username,password,home,uid,domain_name,disabled,redirect_only,
+             redirect_to_legacy,discard)
+         SELECT g.id,g.import_id,1,1,'Bob@example.test','bob','x','/synthetic',
+                10002,'example.test',false,false,NULL,false
+            FROM rmail.identity_generations g
+            JOIN rmail.identity_imports i ON i.id=g.import_id AND i.source_key='jmap-contract'",
+    )
+    .await;
     exec(
         &mut owner,
         "UPDATE rmail.identity_activation SET generation_id=(SELECT g.id
@@ -133,7 +146,8 @@ async fn jmap_push_postgres_contract() {
         SmtpAuthenticator::new(&app_url, policy()).expect("authenticator"),
         rmail::submit::default_throttle(),
     ));
-    let webmail = rmail::webmail::WebmailState::new(users, mail_root, None).with_pool(app.clone());
+    let webmail = rmail::webmail::WebmailState::new(users.clone(), mail_root.clone(), None)
+        .with_pool(app.clone());
     let (state, log) = rmail::jmap::JmapState::new(Arc::new(webmail), "https://mail.example.test")
         .capture_pushes();
     let state = Arc::new(state);
@@ -143,11 +157,11 @@ async fn jmap_push_postgres_contract() {
         base64::engine::general_purpose::STANDARD
             .encode("alice@example.test:Rmail-synthetic-login-42")
     );
-    let api = |calls: Value| {
+    let api_as = |auth: String, calls: Value| {
         let request = Request::builder()
             .method("POST")
             .uri("/jmap/api")
-            .header(header::AUTHORIZATION, basic.clone())
+            .header(header::AUTHORIZATION, auth)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({"using": ["urn:ietf:params:jmap:core"], "methodCalls": calls}).to_string(),
@@ -170,6 +184,7 @@ async fn jmap_push_postgres_contract() {
             body["methodResponses"][0].clone()
         }
     };
+    let api = |calls: Value| api_as(basic.clone(), calls);
     // Captured POSTs arrive from spawned tasks.
     let wait_for = |count: usize| {
         let log = log.clone();
@@ -209,6 +224,55 @@ async fn jmap_push_postgres_contract() {
     assert_eq!(pushes[0].0, "https://1.1.1.1/push/alice?token=t");
     assert!(pushes[0].1.contains("Content-Type: application/json\r\n"));
     assert!(pushes[0].1.contains("TTL: "));
+
+    // VAPID: every POST is signed with the key the Session advertises.
+    let session = {
+        let request = Request::builder()
+            .uri("/.well-known/jmap")
+            .header(header::AUTHORIZATION, basic.clone())
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let server_key =
+        session["capabilities"]["urn:ietf:params:jmap:webpush-vapid"]["applicationServerKey"]
+            .as_str()
+            .expect("applicationServerKey")
+            .to_owned();
+    let b64d = |text: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .unwrap()
+    };
+    let authorization = pushes[0]
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("Authorization: vapid t="))
+        .expect("VAPID header")
+        .to_owned();
+    let (token, key) = authorization.split_once(", k=").unwrap();
+    assert_eq!(key, server_key);
+    let (input, signature) = token.rsplit_once('.').unwrap();
+    ring::signature::UnparsedPublicKey::new(
+        &ring::signature::ECDSA_P256_SHA256_FIXED,
+        b64d(&server_key),
+    )
+    .verify(input.as_bytes(), &b64d(signature))
+    .expect("ES256 signature");
+    let claims: Value = serde_json::from_slice(&b64d(input.split_once('.').unwrap().1)).unwrap();
+    assert_eq!(claims["aud"], "https://1.1.1.1");
+    assert_eq!(claims["sub"], "mailto:postmaster@mail.example.test");
+    // The key is stored once and kept: one row, sealed or not.
+    let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM rmail.jmap_vapid_key")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert_eq!(keys, 1);
     let verification = body_of(&pushes[0]);
     assert_eq!(verification["@type"], "PushVerification");
     assert_eq!(verification["pushSubscriptionId"], id.as_str());
@@ -363,7 +427,6 @@ async fn jmap_push_postgres_contract() {
     assert_eq!(response[1]["notFound"], json!([id]));
     wait_for(12).await;
 
-    // A disabled mailbox loses its subscriptions at the next pass.
     let count = || async {
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM rmail.jmap_push_subscriptions WHERE address = 'alice@example.test'",
@@ -372,7 +435,94 @@ async fn jmap_push_postgres_contract() {
         .await
         .unwrap()
     };
-    // The pass only looks at addresses with a verified subscription.
+
+    // The hourly create limit is shared through PostgreSQL.
+    sqlx::query(
+        "UPDATE rmail.jmap_push_creates SET creates = 20 WHERE address = 'alice@example.test'",
+    )
+    .execute(&app)
+    .await
+    .unwrap();
+    let response = api(json!([["PushSubscription/set", {"create": {
+        "r": {"deviceClientId": "r", "url": "https://1.1.1.1/rate"},
+    }}, "s"]]))
+    .await;
+    assert_eq!(
+        response[1]["notCreated"]["r"]["type"], "overQuota",
+        "{response}"
+    );
+    sqlx::query("DELETE FROM rmail.jmap_push_creates")
+        .execute(&app)
+        .await
+        .unwrap();
+    wait_for(12).await;
+
+    // An app password's subscriptions are its own, and end with it.
+    let app_hash = rmail::admin_users::hash_password(b"App-synthetic-pass-77").unwrap();
+    let app_password: i64 = sqlx::query_scalar(
+        "SELECT rmail.mailbox_app_password_add('alice@example.test', 'phone', $1)",
+    )
+    .bind(&app_hash)
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    let app_basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD
+            .encode("alice@example.test:App-synthetic-pass-77")
+    );
+    let response = api_as(
+        app_basic.clone(),
+        json!([["PushSubscription/set", {"create": {
+            "p": {"deviceClientId": "app", "url": "https://1.1.1.1/app"},
+        }}, "s"]]),
+    )
+    .await;
+    let app_sub = response[1]["created"]["p"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{response}"))
+        .to_owned();
+    wait_for(13).await;
+    let response = api_as(
+        app_basic.clone(),
+        json!([["PushSubscription/get", {"ids": null}, "g"]]),
+    )
+    .await;
+    assert_eq!(
+        response[1]["list"].as_array().unwrap().len(),
+        1,
+        "{response}"
+    );
+    assert_eq!(response[1]["list"][0]["id"], app_sub.as_str());
+    let response = api(json!([["PushSubscription/get", {"ids": [app_sub.clone()]}, "g"]])).await;
+    assert_eq!(
+        response[1]["notFound"],
+        json!([app_sub.clone()]),
+        "{response}"
+    );
+    let response = api(json!([["PushSubscription/get", {"ids": null}, "g"]])).await;
+    assert_eq!(
+        response[1]["list"].as_array().unwrap().len(),
+        8,
+        "{response}"
+    );
+    let response =
+        api(json!([["PushSubscription/set", {"destroy": [app_sub.clone()]}, "s"]])).await;
+    assert_eq!(response[1]["notDestroyed"][&app_sub]["type"], "notFound");
+    assert_eq!(count().await, 9);
+    sqlx::query("DELETE FROM rmail.mailbox_app_passwords WHERE id = $1")
+        .bind(app_password)
+        .execute(&app)
+        .await
+        .unwrap();
+    state.push_pass().await;
+    assert_eq!(
+        count().await,
+        8,
+        "only the revoked app password's subscription ends"
+    );
+
+    // A disabled mailbox loses its subscriptions at the next pass.
     sqlx::query("UPDATE rmail.jmap_push_subscriptions SET verified = true WHERE id = $1")
         .bind(&created_ids[1])
         .execute(&app)
@@ -380,6 +530,7 @@ async fn jmap_push_postgres_contract() {
         .unwrap();
     state.push_pass().await;
     assert_eq!(count().await, 8);
+    wait_for(14).await;
     exec(
         &mut owner,
         "UPDATE rmail.identity_users SET disabled = true WHERE address = 'alice@example.test'",
@@ -387,4 +538,119 @@ async fn jmap_push_postgres_contract() {
     .await;
     state.push_pass().await;
     assert_eq!(count().await, 0);
+
+    // A password change ends the subscriptions the old password made.
+    exec(
+        &mut owner,
+        "UPDATE rmail.identity_users SET disabled = false WHERE address = 'alice@example.test'",
+    )
+    .await;
+    let response = api(json!([["PushSubscription/set", {"create": {
+        "m": {"deviceClientId": "m", "url": "https://1.1.1.1/main"},
+    }}, "s"]]))
+    .await;
+    assert!(response[1]["created"]["m"]["id"].is_string(), "{response}");
+    wait_for(15).await;
+    state.push_pass().await;
+    assert_eq!(count().await, 1);
+    let new_hash = rmail::admin_users::hash_password(b"Rmail-synthetic-login-43").unwrap();
+    sqlx::query(
+        "UPDATE rmail.identity_users SET password = $1 WHERE address = 'alice@example.test'",
+    )
+    .bind(&new_hash)
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    state.push_pass().await;
+    assert_eq!(count().await, 0);
+
+    // A mixed-case mailbox signed in through the webmail (lower-case session
+    // address) keeps its subscription; a paused one waits.
+    let bob_maildir = mail_root.join("example.test").join("bob").join("Maildir");
+    for sub in ["cur", "new", "tmp"] {
+        std::fs::create_dir_all(bob_maildir.join(sub)).unwrap();
+    }
+    let (token, bob) = users
+        .passkey_session("Bob@example.test")
+        .await
+        .expect("session")
+        .expect("enabled mailbox");
+    assert_eq!(bob, "bob@example.test");
+    let bearer = format!("Bearer {token}");
+    let response = api_as(
+        bearer.clone(),
+        json!([["PushSubscription/set", {"create": {
+            "b": {"deviceClientId": "bob", "url": "https://1.1.1.1/bob"},
+        }}, "s"]]),
+    )
+    .await;
+    let bob_sub = response[1]["created"]["b"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{response}"))
+        .to_owned();
+    let pushes = wait_for(16).await;
+    let code = body_of(&pushes[15])["verificationCode"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = api_as(
+        bearer.clone(),
+        json!([["PushSubscription/set", {"update": {bob_sub.clone(): {"verificationCode": code}}}, "s"]]),
+    )
+    .await;
+    assert!(response[1]["updated"][&bob_sub].is_null(), "{response}");
+    state.push_pass().await;
+    let pushes = wait_for(17).await;
+    assert_eq!(body_of(&pushes[16])["@type"], "StateChange");
+    assert_eq!(pushes[16].0, "https://1.1.1.1/bob");
+    let bob_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM rmail.jmap_push_subscriptions WHERE address = 'bob@example.test'",
+        )
+        .fetch_one(&app)
+        .await
+        .unwrap()
+    };
+    assert_eq!(bob_count().await, 1);
+    // A failed push (here: unreadable stored keys) releases the claim and
+    // pauses the subscription in PostgreSQL for five minutes.
+    let set = |sql: &'static str| {
+        let (app, bob_sub) = (app.clone(), bob_sub.clone());
+        async move {
+            sqlx::query(sql).bind(bob_sub).execute(&app).await.unwrap();
+        }
+    };
+    set("UPDATE rmail.jmap_push_subscriptions SET keys = 'x' WHERE id = $1").await;
+    std::fs::write(
+        bob_maildir.join("new/1700000002.third.host"),
+        "From: Dan <dan@example.org>\r\nSubject: three\r\n\r\nz\r\n",
+    )
+    .unwrap();
+    state.push_pass().await;
+    let mut paused = None;
+    for _ in 0..200 {
+        paused = sqlx::query_as::<_, (f64, Option<String>)>(
+            "SELECT extract(epoch FROM paused_until - clock_timestamp())::float8, pushed
+             FROM rmail.jmap_push_subscriptions WHERE id = $1 AND paused_until IS NOT NULL",
+        )
+        .bind(&bob_sub)
+        .fetch_optional(&app)
+        .await
+        .unwrap();
+        if paused.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (left, pushed) = paused.expect("the failed push paused the subscription");
+    assert!(left > 240.0 && left <= 300.0, "{left}");
+    assert_eq!(pushed, None, "the claim is released");
+    wait_for(17).await;
+    set("UPDATE rmail.jmap_push_subscriptions SET keys = NULL WHERE id = $1").await;
+    state.push_pass().await;
+    wait_for(17).await;
+    set("UPDATE rmail.jmap_push_subscriptions SET paused_until = NULL WHERE id = $1").await;
+    state.push_pass().await;
+    wait_for(18).await;
+    assert_eq!(bob_count().await, 1);
 }

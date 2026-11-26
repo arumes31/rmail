@@ -197,6 +197,12 @@ because they need DNS and signature downloads.
   `/.well-known/jmap` and `/jmap/` to rmail, allow 35 MiB request bodies on
   `/jmap/upload/` and not buffer `/jmap/eventsource/` (rmail sends
   `X-Accel-Buffering: no`).
+- **`JMAP_PUSH_CONTACT`** (default `mailto:` + the postmaster address:
+  `POSTMASTER_ADDRESS`, `OUTBOUND_POSTMASTER`, else
+  `postmaster@<MAIL_HOSTNAME>`): the VAPID `sub` contact on JMAP push
+  POSTs, a `mailto:` address or an `https:` URL. An invalid
+  `JMAP_PUSH_CONTACT` stops startup; an unusable postmaster address falls
+  back to `postmaster@` the `WEBAUTHN_ORIGIN` host.
 - **ClamAV** reports files over its scan limits and password-protected
   archives; rmail rejects those with 554. Encrypted PDFs still pass.
 - **`LMTP_BIND`** must be a loopback or private address; set
@@ -858,19 +864,37 @@ dependency/            Dependency inventory and CVE audit
   background pass (every 10 s, the same states as EventSource, filtered by
   `types`) POSTs a `StateChange` whenever they move, claimed in PostgreSQL so
   several web instances never send one twice. `expires` is lowered to at most
-  7 days (null means 7 days) and expired subscriptions are deleted, as are
-  those of a deleted or disabled mailbox (checked every minute; a password
-  or app-password change does not end them before they expire). The URL
+  7 days (null means 7 days) and expired subscriptions are deleted. Each
+  subscription is bound to the credential that created it (the main
+  password, one app password, or the password/passkey behind a webmail
+  session; only row ids and auth versions are stored, never a secret):
+  /get and /set only see that credential's subscriptions (RFC 8620 7.2.1),
+  and the pass deletes them once it changes or is revoked (password
+  changed, app password deleted, mailbox disabled or deleted, a newly
+  activated identity generation; checked every minute). Like webmail
+  sessions, they do not come back when a disabled mailbox is re-enabled. Signing out of the webmail alone does not end them (webmail
+  sessions live in memory per instance); a grantless sign-in cannot create
+  any. Upgrading to migration 53 drops subscriptions made before it. The URL
   must be `https` and resolve to public addresses only (loopback, private,
   link-local, CGNAT and ULA targets are refused when created and at every
   POST, and the vetted address is the one connected to); POSTs time out
   after 10 s, read only the answer's status line, carry `TTL: 3600`, run at
   most 16 at once and never hold up a request or the pass. 404/410 delete the
   subscription; other failures (429 included) pause it for 5 minutes. At most
-  10 subscriptions per user and 20 creates per user and hour. With `keys`
+  10 subscriptions per user and 20 creates per user and hour (fixed hourly
+  windows). The pause and the create count are kept in PostgreSQL, so they
+  hold across web instances. With `keys`
   (`p256dh`, `auth`), every POST is encrypted per RFC 8291 (`aes128gcm`, one
-  4096-byte record); VAPID (RFC 8292) is not sent, so push services that
-  require it refuse the POSTs. Not supported:
+  4096-byte record). Every POST carries VAPID (RFC 8292): `Authorization:
+  vapid t=<ES256 JWT>, k=<public key>` with `aud` the push URL's origin,
+  `exp` 12 hours ahead and `sub` from `JMAP_PUSH_CONTACT`. The server's
+  P-256 key is made on first use and kept in `rmail.jmap_vapid_key` (sealed
+  by the secret box when one is configured, shared by every instance); the
+  Session advertises it as `urn:ietf:params:jmap:webpush-vapid` →
+  `applicationServerKey` (RFC 9749, base64url uncompressed point), which
+  Web Push clients pass to `PushManager.subscribe`. A stored key that cannot
+  be decrypted is neither replaced nor advertised (POSTs then go unsigned).
+  Not supported:
   Mailbox/query, Email/copy, Email/parse, SearchSnippet, `bodyStructure`
   on get, `headers` and `header:*`, shared mailboxes. Limits: 1 MiB
   requests, 16 calls, 256 objects per get, 128 per set, 256 query results,

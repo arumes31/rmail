@@ -150,6 +150,62 @@ impl SenderPolicyContext {
     }
 }
 
+impl SmtpAuthGrant {
+    /// The credential this proof binds, as text to store and check later with
+    /// [`SmtpAuthenticator::binding_current`]: row ids, auth versions and the
+    /// exact stored address, never a secret. It cannot be turned back into a
+    /// proof. Two proofs of the same credential state give the same text.
+    pub fn binding(&self) -> String {
+        let (kind, id) = self.origin.source.kind_id();
+        let GrantIdentity {
+            generation_id,
+            account_version,
+            generation_version,
+            activation_version,
+        } = self.identity;
+        format!(
+            "v1 {kind} {} {} {generation_id} {account_version} {generation_version} \
+             {activation_version} {}",
+            id.unwrap_or(0),
+            self.origin.version,
+            self.address
+        )
+    }
+}
+
+/// [`SmtpAuthGrant::binding`] read back.
+fn parse_binding(binding: &str) -> Option<(String, GrantIdentity, CredentialOrigin)> {
+    let mut parts = binding.splitn(9, ' ');
+    if parts.next()? != "v1" {
+        return None;
+    }
+    let kind = parts.next()?;
+    let mut number = || parts.next()?.parse::<i64>().ok().filter(|n| *n >= 0);
+    let id = number()?;
+    let version = number()?;
+    let identity = GrantIdentity {
+        generation_id: number()?,
+        account_version: number()?,
+        generation_version: number()?,
+        activation_version: number()?,
+    };
+    let source = match (kind, id) {
+        ("main", 0) => CredentialSource::Main,
+        ("session", id) if id > 0 => CredentialSource::Session(id),
+        ("app", id) if id > 0 => CredentialSource::App(id),
+        _ => return None,
+    };
+    let address = parts.next()?;
+    (!address.is_empty() && address.len() <= 320 && !address.bytes().any(|b| b.is_ascii_control()))
+        .then(|| {
+            (
+                address.to_owned(),
+                identity,
+                CredentialOrigin { source, version },
+            )
+        })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GrantIdentity {
     generation_id: i64,
@@ -473,6 +529,29 @@ impl SmtpAuthenticator {
         if Instant::now() >= deadline {
             return Err(SmtpAuthError::Timeout);
         }
+        Ok(result.is_some())
+    }
+
+    /// Whether a stored [`SmtpAuthGrant::binding`] still names a current
+    /// credential of an enabled mailbox: the same check as [`Self::revalidate`].
+    /// `Ok(false)` for a changed, revoked or deleted credential or a disabled
+    /// mailbox (and for text that is not a binding); `Err` when it cannot tell.
+    pub async fn binding_current(&self, binding: &str) -> Result<bool, SmtpAuthError> {
+        let Some((address, identity, origin)) = parse_binding(binding) else {
+            return Ok(false);
+        };
+        let deadline = Instant::now() + self.policy.total_timeout;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        let result = timeout_at(
+            deadline,
+            self.recheck_origins(&address, identity, std::slice::from_ref(&origin)),
+        )
+        .await
+        .map_err(|_| SmtpAuthError::Timeout)??;
         Ok(result.is_some())
     }
 
@@ -904,6 +983,50 @@ async fn run_worker_retaining_permit<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bindings_round_trip_and_reject_junk() {
+        let issuer = Arc::new(());
+        for (source, text) in [
+            (
+                CredentialSource::Main,
+                "v1 main 0 5 1 2 3 4 Mixed@Example.invalid",
+            ),
+            (
+                CredentialSource::App(9),
+                "v1 app 9 5 1 2 3 4 Mixed@Example.invalid",
+            ),
+        ] {
+            let grant = SmtpAuthGrant {
+                address: "Mixed@Example.invalid".into(),
+                identity: GrantIdentity {
+                    generation_id: 1,
+                    account_version: 2,
+                    generation_version: 3,
+                    activation_version: 4,
+                },
+                origin: CredentialOrigin { source, version: 5 },
+                issuer: issuer.clone(),
+            };
+            assert_eq!(grant.binding(), text);
+            let (address, identity, origin) = parse_binding(text).unwrap();
+            assert_eq!(address, grant.address);
+            assert!(identity == grant.identity && origin.source == source);
+            assert_eq!(origin.version, 5);
+        }
+        for junk in [
+            "",
+            "v2 main 0 5 1 2 3 4 a@b",
+            "v1 main 3 5 1 2 3 4 a@b",
+            "v1 app 0 5 1 2 3 4 a@b",
+            "v1 other 1 5 1 2 3 4 a@b",
+            "v1 main 0 x 1 2 3 4 a@b",
+            "v1 main 0 5 1 2 3 4",
+            "v1 main 0 5 1 2 3 -4 a@b",
+        ] {
+            assert!(parse_binding(junk).is_none(), "{junk}");
+        }
+    }
 
     #[tokio::test]
     async fn grants_are_bound_to_the_issuing_authenticator_clones() {
