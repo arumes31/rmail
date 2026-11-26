@@ -7,7 +7,8 @@
 //! version it names (MS-ASProtocolVersion; 14.1 when none). 16.x adds drafts
 //! with attachments sent from Drafts (Email2:Send, through SendMail's path),
 //! the Email2 draft/reply-state elements, InstanceId occurrences,
-//! AirSyncBase:Location in calendars and SmartForward Forwardees.
+//! AirSyncBase:Location in calendars and SmartForward Forwardees (single
+//! occurrences by InstanceId, the organiser notified).
 //!
 //! ```text
 //! OPTIONS|POST /Microsoft-Server-ActiveSync?Cmd=…&DeviceId=…&DeviceType=…
@@ -1537,7 +1538,7 @@ impl Session {
         self.submit_mime(&raw, true)
             .map_err(|failure| match failure {
                 SendFailure::Temporary | SendFailure::Unavailable => "5",
-                SendFailure::Invalid | SendFailure::Refused => "6",
+                SendFailure::Invalid | SendFailure::Refused | SendFailure::NotFound => "6",
             })?;
         // Only Drafts gets here (save_draft and Change + Send check it).
         crate::webmail::drop_draft(mailbox, uid);
@@ -1980,16 +1981,19 @@ impl Session {
                 Some((
                     source.child_text("ComposeMail:FolderId")?.to_owned(),
                     source.child_text("ComposeMail:ItemId")?.to_owned(),
+                    source
+                        .child_text("ComposeMail:InstanceId")
+                        .map(str::to_owned),
                 ))
             });
         let outcome = tokio::task::spawn_blocking(move || {
             let mut mime = mime;
             let mut invite = None;
-            if let Some((ics, path)) = meeting
-                .as_ref()
-                .and_then(|(folder, item)| self.forwarded_meeting(folder, item))
-            {
-                let request = with_forwardees(&ics, &forwardees, true);
+            if let Some(((ics, path), instance)) = meeting.as_ref().and_then(|(folder, item, i)| {
+                Some((self.forwarded_meeting(folder, item)?, i.as_deref()))
+            }) {
+                let forward =
+                    forward_meeting(&ics, instance, &forwardees).ok_or(SendFailure::NotFound)?;
                 // Forwardees the mail does not reach get the invitation alone.
                 let (_, recipients) = strip_bcc(&crlf_lines(&mime));
                 let missing: Vec<String> = forwardees
@@ -1997,35 +2001,44 @@ impl Session {
                     .map(|(_, email)| email.clone())
                     .filter(|email| !recipients.contains(email))
                     .collect();
-                mime = with_invitation(&mime, &request);
-                invite = Some((request, missing, path, ics));
+                mime = with_invitation(&mime, &forward.request);
+                invite = Some((forward, missing, path, ics));
             }
             self.submit_mime(&mime, save)?;
-            if let Some((request, missing, path, ics)) = invite {
+            if let Some((forward, missing, path, ics)) = invite {
                 if !missing.is_empty() {
                     let mail = crate::itip::compose(
                         &self.address,
                         &missing,
                         crate::itip::Method::Request,
-                        &request,
+                        &forward.request,
                         crate::util::unix_now(),
                     );
                     if self.submit_mime(&mail, false).is_err() {
                         eprintln!("activesync: could not send a forwarded invitation");
                     }
                 }
-                // The organiser's own event lists the forwardees as attendees.
-                if let Some(path) = path.filter(|_| organised_by(&ics, &self.address)) {
-                    let updated = with_forwardees(&ics, &forwardees, false);
-                    let written = path
-                        .parent()
-                        .zip(path.file_name().and_then(|n| n.to_str()))
-                        .map(|(dir, name)| {
-                            crate::dav_server::write_atomic(dir, name, updated.as_bytes())
-                        });
-                    if !matches!(written, Some(Ok(()))) {
-                        eprintln!("activesync: could not add forwardees to the event");
+                if organised_by(&ics, &self.address) {
+                    // The organiser's own event lists the forwardees as attendees.
+                    if let Some(path) = path {
+                        let written = path
+                            .parent()
+                            .zip(path.file_name().and_then(|n| n.to_str()))
+                            .map(|(dir, name)| {
+                                crate::dav_server::write_atomic(
+                                    dir,
+                                    name,
+                                    forward.stored.as_bytes(),
+                                )
+                            });
+                        if !matches!(written, Some(Ok(()))) {
+                            eprintln!("activesync: could not add forwardees to the event");
+                        }
                     }
+                } else if let Some(mail) = forward_notification(&self.address, &forward)
+                    && self.submit_mime(&mail, false).is_err()
+                {
+                    eprintln!("activesync: could not notify the organiser of a forward");
                 }
             }
             // The original shows as answered or forwarded (LastVerbExecuted).
@@ -2048,6 +2061,7 @@ impl Session {
             Ok(Ok(())) => StatusCode::OK.into_response(),
             Ok(Err(SendFailure::Invalid)) => status_reply("103"),
             Ok(Err(SendFailure::Temporary)) => status_reply("111"),
+            Ok(Err(SendFailure::NotFound)) => status_reply("150"),
             _ => status_reply("110"),
         }
     }
@@ -2093,21 +2107,147 @@ fn organised_by(ics: &str, address: &str) -> bool {
         .is_some_and(|(_, _, value)| mailto(value).eq_ignore_ascii_case(address))
 }
 
-/// `ics` with `forwardees` added as attendees of each event (those invited
-/// or organising already are left out); as a REQUEST when `request`.
-/// shortcut: a forwarded occurrence (Source InstanceId) forwards the whole
-/// series.
-fn with_forwardees(ics: &str, forwardees: &[(String, String)], request: bool) -> String {
-    let lines = logical_lines(ics);
-    let invited: HashSet<String> = lines
+/// The organiser's notice of a meeting `user` forwarded (the Meeting
+/// Forward Notification of MS-OXOCAL 3.1.4.10.1): a plain mail naming the
+/// new attendees. That object exists only in MAPI and Outlook skips it for
+/// organisers outside Exchange; there is no iTIP form (a REQUEST to the
+/// organiser would read as an invitation), so everyone gets this mail,
+/// whose Subject prefix is Exchange's. `None` without new attendees or a
+/// valid organiser other than the user.
+fn forward_notification(user: &str, forward: &Forward) -> Option<Vec<u8>> {
+    let organiser = props(&forward.base, "VEVENT")
+        .into_iter()
+        .find(|(name, _, _)| name == "ORGANIZER")
+        .map(|(_, _, value)| mailto(&value).to_ascii_lowercase())
+        .filter(|o| valid_address(o) && !o.eq_ignore_ascii_case(user))?;
+    if forward.added.is_empty() {
+        return None;
+    }
+    let summary = crate::pim::unescape(&crate::itip::shown(&forward.base, "SUMMARY"));
+    let occurrence = if forward.base.contains("RECURRENCE-ID") {
+        ", one occurrence"
+    } else {
+        ""
+    };
+    let mut text = format!(
+        "{user} forwarded your meeting \"{summary}\" ({}{occurrence}) to:\n\n",
+        crate::itip::when(&forward.base)
+    );
+    for (name, email) in &forward.added {
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        match name.trim() {
+            "" => text.push_str(&format!("  {email}\n")),
+            name => text.push_str(&format!("  {name} <{email}>\n")),
+        }
+    }
+    text.push_str("\nThey received your invitation and can answer it.\n");
+    let message = crate::webmail::compose_draft(
+        user,
+        crate::webmail::PhoneDraft {
+            to: vec![organiser],
+            subject: format!("Meeting Forward Notification: {summary}"),
+            text,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    // Automatic (RFC 3834): no vacation reply comes back for it.
+    Some([b"Auto-Submitted: auto-generated\r\n".as_slice(), &message].concat())
+}
+
+/// A meeting forwarded to Forwardees (SmartForward).
+struct Forward {
+    /// The calendar forwarded: the whole event, or one occurrence of it.
+    base: String,
+    /// `base` as an iTIP REQUEST with the new attendees.
+    request: String,
+    /// The stored file with the new attendees (on that occurrence only).
+    stored: String,
+    /// The forwardees not invited (or organising) already.
+    added: Vec<(String, String)>,
+}
+
+/// `ics` forwarded to `forwardees`; with a 16.x Source InstanceId only that
+/// occurrence of a series: a RECURRENCE-ID event (its edited copy, or the
+/// master's properties at that time without the rule) with the calendar's
+/// time zones, and in the stored file the forwardees are added to that
+/// occurrence alone (as an edited copy, like Exchange). A forwarded
+/// invitation for one occurrence (no series master) is forwarded as it is.
+/// `None` when the occurrence does not exist (cancelled or no time).
+fn forward_meeting(
+    ics: &str,
+    instance: Option<&str>,
+    forwardees: &[(String, String)],
+) -> Option<Forward> {
+    let occurrence = match instance.zip(Series::parse(ics)) {
+        None => None,
+        Some((instance, series)) => {
+            let when = series.instance(instance)?;
+            if series.cancelled(&when) {
+                return None;
+            }
+            let edited = edit_occurrence(ics, instance, &Element::new("AirSync:ApplicationData"))?;
+            let with = Series::parse(&edited)?;
+            let range = with.edited(&when)?;
+            Some((with, range))
+        }
+    };
+    let base = match &occurrence {
+        None => ics.to_owned(),
+        Some((with, range)) => {
+            let events = vevent_ranges(&with.lines);
+            let mut out = String::new();
+            for (i, line) in with.lines.iter().enumerate() {
+                if line.eq_ignore_ascii_case("END:VCALENDAR") {
+                    for line in &with.lines[range.0..=range.1] {
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                }
+                if !events
+                    .iter()
+                    .any(|(start, end)| (*start..=*end).contains(&i))
+                {
+                    out.push_str(line);
+                    out.push_str("\r\n");
+                }
+            }
+            out
+        }
+    };
+    let invited: HashSet<String> = logical_lines(&base)
         .iter()
         .filter(|l| matches!(prop_name(l).as_str(), "ATTENDEE" | "ORGANIZER"))
         .filter_map(|l| l.rsplit(':').next())
         .map(|address| address.trim().to_ascii_lowercase())
         .collect();
-    let added: Vec<String> = forwardees
+    let added: Vec<(String, String)> = forwardees
         .iter()
         .filter(|(_, email)| !invited.contains(email))
+        .cloned()
+        .collect();
+    let stored = match &occurrence {
+        None => with_attendees(ics, &added, false),
+        Some((with, range)) => {
+            let lines = logical_lines(&with_attendees(&base, &added, false));
+            let event = *vevent_ranges(&lines).first()?;
+            with.rebuild(Some(*range), &[], &lines[event.0..=event.1])
+        }
+    };
+    Some(Forward {
+        request: with_attendees(&base, &added, true),
+        base,
+        stored,
+        added,
+    })
+}
+
+/// `ics` with `added` as attendees of each event awaiting an answer; as a
+/// REQUEST when `request`.
+fn with_attendees(ics: &str, added: &[(String, String)], request: bool) -> String {
+    let lines = logical_lines(ics);
+    let added: Vec<String> = added
+        .iter()
         .map(|(name, email)| {
             let cn: String = name
                 .replace(['"', ';', ':', ','], " ")
@@ -2236,6 +2376,8 @@ enum SendFailure {
     Temporary,
     /// Refused (5xx: sender, policy, content).
     Refused,
+    /// The forwarded occurrence (Source InstanceId) does not exist.
+    NotFound,
 }
 
 fn folder_status(status: u8) -> Response {
@@ -4534,15 +4676,29 @@ impl Series {
     /// The edited copy of occurrence `when`, if there is one.
     fn edited(&self, when: &str) -> Option<(usize, usize)> {
         vevent_ranges(&self.lines).into_iter().find(|&r| {
-            self.line(r, "RECURRENCE-ID").is_some_and(|l| {
-                let id = self.utc(l.rsplit(':').next().unwrap_or(""));
-                if self.all_day {
-                    id.get(..8) == Some(when)
-                } else {
-                    id == when
-                }
-            })
+            self.line(r, "RECURRENCE-ID")
+                .is_some_and(|l| self.names(l.rsplit(':').next().unwrap_or(""), when))
         })
+    }
+
+    /// Whether occurrence `when` was cancelled (an EXDATE of the master).
+    fn cancelled(&self, when: &str) -> bool {
+        top_level(&self.lines, self.master)
+            .into_iter()
+            .map(|i| &self.lines[i])
+            .filter(|l| prop_name(l) == "EXDATE")
+            .flat_map(|l| l.rsplit(':').next().unwrap_or("").split(','))
+            .any(|value| self.names(value, when))
+    }
+
+    /// Whether RECURRENCE-ID or EXDATE `value` names occurrence `when`.
+    fn names(&self, value: &str, when: &str) -> bool {
+        let id = self.utc(value);
+        if self.all_day {
+            id.get(..8) == Some(when)
+        } else {
+            id == when
+        }
     }
 
     /// The file with `drop` removed and `insert` placed after the master.
@@ -7085,6 +7241,180 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR
             &stored.replace("ann@", "zed@"),
             "ann@example.test"
         ));
+    }
+
+    #[tokio::test]
+    async fn forwarded_occurrences_go_alone_and_notify_the_organiser() {
+        let root = tempfile::tempdir().unwrap();
+        crate::maildir::Maildir::create(root.path().join("mail/example.test/ann/Maildir")).unwrap();
+        let calendar = root.path().join("dav/ann@example.test/calendars/default");
+        std::fs::create_dir_all(&calendar).unwrap();
+        let series = |organiser: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:daily\r\nSUMMARY:Planning\r\n\
+DTSTART:20261202T090000Z\r\nDTEND:20261202T100000Z\r\nRRULE:FREQ=DAILY;COUNT=5\r\n\
+EXDATE:20261204T090000Z\r\nORGANIZER:mailto:{organiser}\r\n\
+ATTENDEE:mailto:ann@example.test\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:daily\r\n\
+RECURRENCE-ID:20261203T090000Z\r\nSUMMARY:Moved\r\nDTSTART:20261203T110000Z\r\n\
+DTEND:20261203T120000Z\r\nORGANIZER:mailto:{organiser}\r\nATTENDEE:mailto:ann@example.test\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let forward = |instance: &str, to: &str| {
+            Element::new("ComposeMail:SmartForward")
+                .with(Element::text("ComposeMail:ClientId", "f"))
+                .with(
+                    Element::new("ComposeMail:Source")
+                        .with(Element::text("ComposeMail:FolderId", CALENDAR_ID))
+                        .with(Element::text("ComposeMail:ItemId", "@calendar:daily"))
+                        .with(Element::text("ComposeMail:InstanceId", instance)),
+                )
+                .with(Element::text(
+                    "ComposeMail:Mime",
+                    format!("To: {to}\r\nSubject: Fwd\r\n\r\nSee below\r\n"),
+                ))
+                .with(
+                    Element::new("ComposeMail:Forwardees").with(
+                        Element::new("ComposeMail:Forwardee")
+                            .with(Element::text("ComposeMail:Name", "Dan"))
+                            .with(Element::text("ComposeMail:Email", to)),
+                    ),
+                )
+        };
+        let invite = |message: &[u8]| {
+            crate::mime::parts(message)
+                .iter()
+                .find(|p| p.media_type == "text/calendar")
+                .unwrap()
+                .text()
+        };
+        let run = async |request: Element| {
+            let session = session_with(root.path(), 161, None);
+            let state = session.state.clone();
+            let response = session
+                .send("SmartForward", Some(request), None, false)
+                .await;
+            let sent = state.outbox.as_ref().unwrap().lock().unwrap().clone();
+            (response, sent)
+        };
+
+        // Someone else's meeting: the edited occurrence goes alone, and the
+        // organiser is told who got it.
+        std::fs::write(calendar.join("daily.ics"), series("zed@example.org")).unwrap();
+        let (response, sent) = run(forward("2026-12-03T09:00:00.000Z", "dan@example.org")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let ics = invite(&sent[0].1);
+        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 1, "{ics}");
+        for line in [
+            "METHOD:REQUEST\r\n",
+            "RECURRENCE-ID:20261203T090000Z\r\n",
+            "SUMMARY:Moved\r\n",
+            "DTSTART:20261203T110000Z\r\n",
+            "mailto:dan@example.org",
+        ] {
+            assert!(ics.contains(line), "{line}: {ics}");
+        }
+        assert!(!ics.contains("RRULE"), "{ics}");
+        assert_eq!(sent[1].0, ["zed@example.org"]);
+        let notice = String::from_utf8_lossy(&sent[1].1).into_owned();
+        assert!(
+            notice.starts_with("Auto-Submitted: auto-generated\r\n"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("Subject: Meeting Forward Notification: Moved"),
+            "{notice}"
+        );
+        let body = |mail: &[u8]| -> String {
+            crate::mime::parts(mail)
+                .iter()
+                .find(|p| p.media_type == "text/plain")
+                .map(|p| p.text())
+                .unwrap_or_default()
+        };
+        let text = body(&sent[1].1);
+        assert!(text.contains("  Dan <dan@example.org>"), "{text}");
+        assert!(
+            text.contains("2026-12-03 11:00 UTC, one occurrence"),
+            "{text}"
+        );
+        assert!(
+            !crate::mime::parts(&sent[1].1)
+                .iter()
+                .any(|p| p.media_type == "text/calendar")
+        );
+        assert_eq!(
+            std::fs::read_to_string(calendar.join("daily.ics")).unwrap(),
+            series("zed@example.org"),
+            "not ours: unchanged"
+        );
+
+        // A cancelled occurrence is not found.
+        let (response, sent) = run(forward("2026-12-04T09:00:00.000Z", "dan@example.org")).await;
+        let doc = decoded(response).await;
+        assert_eq!(doc.child_text("ComposeMail:Status"), Some("150"), "{doc:?}");
+        assert!(sent.is_empty(), "nothing sent");
+
+        // Our own series: an unedited occurrence goes with the master's
+        // fields at its time, the forwardee is added to that occurrence
+        // only, and nobody is notified.
+        std::fs::write(calendar.join("daily.ics"), series("ann@example.test")).unwrap();
+        let (response, sent) = run(forward("2026-12-05T09:00:00.000Z", "eve@example.org")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(sent.len(), 1, "no notice to ourselves");
+        let ics = invite(&sent[0].1);
+        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 1, "{ics}");
+        for line in [
+            "RECURRENCE-ID:20261205T090000Z\r\n",
+            "DTSTART:20261205T090000Z\r\n",
+            "DTEND:20261205T100000Z\r\n",
+            "SUMMARY:Planning\r\n",
+            "mailto:eve@example.org",
+        ] {
+            assert!(ics.contains(line), "{line}: {ics}");
+        }
+        assert!(!ics.contains("RRULE") && !ics.contains("EXDATE"), "{ics}");
+        let stored = std::fs::read_to_string(calendar.join("daily.ics")).unwrap();
+        let parsed = Series::parse(&stored).unwrap();
+        let master = &parsed.lines[parsed.master.0..=parsed.master.1];
+        assert!(!master.iter().any(|l| l.contains("eve@")), "{stored}");
+        let edited = parsed.edited("20261205T090000Z").unwrap();
+        assert!(
+            parsed.lines[edited.0..=edited.1]
+                .iter()
+                .any(|l| l.ends_with("mailto:eve@example.org")),
+            "{stored}"
+        );
+        assert!(
+            stored.contains("SUMMARY:Moved"),
+            "other edits stay: {stored}"
+        );
+
+        // An invitation for one occurrence (no master) goes as it is.
+        let single = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n\
+RECURRENCE-ID:20261203T090000Z\r\nDTSTART:20261203T110000Z\r\n\
+ORGANIZER:mailto:zed@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let fwd = [("".to_owned(), "dan@example.org".to_owned())];
+        let forwarded = forward_meeting(single, Some("2026-12-03T09:00:00.000Z"), &fwd).unwrap();
+        assert_eq!(forwarded.base, single);
+        assert!(
+            forwarded
+                .request
+                .contains("RECURRENCE-ID:20261203T090000Z\r\n")
+        );
+        let notice = forward_notification("ann@example.test", &forwarded).unwrap();
+        assert!(
+            body(&notice).contains("  dan@example.org"),
+            "{}",
+            body(&notice)
+        );
+        // Nothing new for the organiser: no notice.
+        let known =
+            forward_meeting(single, None, &[("".into(), "zed@example.org".into())]).unwrap();
+        assert!(
+            known.added.is_empty() && forward_notification("ann@example.test", &known).is_none()
+        );
     }
 
     #[tokio::test]
