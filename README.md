@@ -659,13 +659,17 @@ dependency/            Dependency inventory and CVE audit
   value|value.priv|value.shared text` (case-insensitive substring), `SORT
   (ANNOTATION entry value.priv|value.shared)`, `APPEND ... ANNOTATION
   (...)`, `SELECT ... (ANNOTATE)` for unsolicited change reports and the
-  `[ANNOTATIONS 65536]` code (READ-ONLY for EXAMINE, NONE for shared
-  mailboxes). Values are at most 64 KiB (`[ANNOTATE TOOBIG]`), 64 per
-  message (`[ANNOTATE TOOMANY]`); `.priv` values belong to the signed-in
-  user. COPY and MOVE carry them, IMAP EXPUNGE, RENAME and DELETE follow the
-  folder; mail removed by other writers (webmail, POP3, cleanup) leaves rows
-  no UID can reach again. An annotation change does not change the
-  message's MODSEQ. An
+  `[ANNOTATIONS 65536]` code (READ-ONLY for EXAMINE and shared mailboxes).
+  Values are at most 64 KiB (`[ANNOTATE TOOBIG]`), 64 per message
+  (`[ANNOTATE TOOMANY]`); `.priv` values belong to the signed-in user, so a
+  shared mailbox shows its owner's `.shared` values and the reader's own
+  `.priv` ones, never the owner's. COPY and MOVE carry them (a MOVE keeps
+  every reader's values; COPY out of a shared mailbox too), and expunges,
+  RENAME and DELETE follow the folder, whether through IMAP, webmail, JMAP
+  or ActiveSync; values of mail POP3 or cleanup removed are dropped when an
+  IMAP session next lists the folder. An annotation write gives the message
+  a new MODSEQ (CONDSTORE STORE reports it; CHANGEDSINCE, SEARCH MODSEQ and
+  HIGHESTMODSEQ follow). An
   APPEND with 8-bit header bytes from a client that did not enable
   UTF8=ACCEPT is still accepted (so migrations of old mail keep working).
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
