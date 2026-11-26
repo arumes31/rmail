@@ -637,14 +637,35 @@ dependency/            Dependency inventory and CVE audit
   Junk and the `fileinto` folders of the user's active Sieve script (read on
   every check, so script changes apply at once); for a login without an
   address to find the script by it is PERSONAL, as RFC 5465 6.3 requires.
-  AnnotationChange is refused (`[BADEVENT]`): it reports per-message
-  annotations (ANNOTATE), which rmail does not keep; METADATA changes have
-  their own events. After `ENABLE IMAP4rev2` RENAME also answers the new
+  AnnotationChange reports another session's per-message annotation changes
+  (below): `* n FETCH (UID u ANNOTATION (entry ...))` with the entry names
+  only for the selected mailbox, STATUS for others. After `ENABLE IMAP4rev2`
+  RENAME also answers the new
   name's LIST with OLDNAME. CONTEXT=SEARCH (RFC 5267): `SEARCH RETURN
   (UPDATE)` keeps up to 8 results per selection current with ESEARCH
   ADDTO/REMOVEFROM (REMOVEFROM before the EXPUNGE, ADDTO after the EXISTS;
   only new and re-flagged messages are re-tested), CANCELUPDATE, `PARTIAL
-  m:n` and the CONTEXT hint; CONTEXT=SORT and ESORT are not offered. An
+  m:n` and the CONTEXT hint. ESORT: `SORT RETURN (MIN MAX ALL COUNT SAVE
+  PARTIAL m:n)` answers ESEARCH in sort order (MIN/MAX are the first and
+  last sorted message). CONTEXT=SORT: `SORT RETURN (UPDATE)` keeps a sorted
+  result (up to 50,000 messages) current with ADDTO/REMOVEFROM pairs of
+  position and message, a message whose sort place changes (an ANNOTATION
+  key) as a REMOVEFROM and an ADDTO.
+  ANNOTATE-EXPERIMENT-1 (RFC 5257) per-message annotations, kept in
+  PostgreSQL (`rmail.imap_annotations`, keyed by mailbox UIDVALIDITY and
+  UID): `STORE ... ANNOTATION (entry (value.priv|value.shared v))` (silent,
+  NIL removes, all or nothing), `FETCH ... ANNOTATION (entries attribs)`
+  with `*`/`%` wildcards and `value`/`size`, `SEARCH ANNOTATION entry
+  value|value.priv|value.shared text` (case-insensitive substring), `SORT
+  (ANNOTATION entry value.priv|value.shared)`, `APPEND ... ANNOTATION
+  (...)`, `SELECT ... (ANNOTATE)` for unsolicited change reports and the
+  `[ANNOTATIONS 65536]` code (READ-ONLY for EXAMINE, NONE for shared
+  mailboxes). Values are at most 64 KiB (`[ANNOTATE TOOBIG]`), 64 per
+  message (`[ANNOTATE TOOMANY]`); `.priv` values belong to the signed-in
+  user. COPY and MOVE carry them, IMAP EXPUNGE, RENAME and DELETE follow the
+  folder; mail removed by other writers (webmail, POP3, cleanup) leaves rows
+  no UID can reach again. An annotation change does not change the
+  message's MODSEQ. An
   APPEND with 8-bit header bytes from a client that did not enable
   UTF8=ACCEPT is still accepted (so migrations of old mail keep working).
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with

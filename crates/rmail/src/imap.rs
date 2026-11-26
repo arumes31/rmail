@@ -23,7 +23,9 @@
 //! `$`), BINARY (RFC 3516: FETCH BINARY and `~{n}` APPEND of binary bodies,
 //! stored byte-exact; other FETCH items send such bodies base64-encoded, see
 //! [`crate::imap_mime::textual`]), COMPRESS=DEFLATE (the listener wraps the
-//! stream) and NOTIFY (RFC 5465, polled like IDLE).
+//! stream) and NOTIFY (RFC 5465, polled like IDLE). ESORT and CONTEXT=SORT
+//! (RFC 5267) extend SORT; ANNOTATE-EXPERIMENT-1 (RFC 5257) per-message
+//! annotations go through [`Mailbox::annotations`] ([`crate::imap_annotate`]).
 //!
 //! Resource policy is explicit in [`ImapLimits`]. Command lines, literals,
 //! sequences, fetch item lists, LIST results, messages and response bytes are
@@ -163,12 +165,16 @@ const MAX_SEARCH_STRING_BYTES: usize = 1024;
 /// Extensions offered after sign-in.
 const AUTHENTICATED_CAPABILITIES: &str = "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE \
      CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+ STATUS=SIZE \
-     LIST-EXTENDED LIST-STATUS UNSELECT ESEARCH SEARCHRES CONTEXT=SEARCH BINARY \
+     LIST-EXTENDED LIST-STATUS UNSELECT ESEARCH SEARCHRES CONTEXT=SEARCH ESORT CONTEXT=SORT BINARY \
      UTF8=ACCEPT NOTIFY";
 
 /// Most SEARCH RETURN (UPDATE) results kept current at once (RFC 5267
 /// 4.3.1; more get `NO [NOUPDATE]`).
 const MAX_SEARCH_CONTEXTS: usize = 8;
+
+/// Largest SORT RETURN (UPDATE) result kept in order (its sort values stay
+/// in memory); a larger one gets `NO [NOUPDATE]`.
+const MAX_SORT_CONTEXT_ITEMS: usize = 50_000;
 
 /// Most mailboxes one NOTIFY SET may watch (`NO [NOTIFICATIONOVERFLOW]`).
 const MAX_NOTIFY_MAILBOXES: usize = 1000;
@@ -301,6 +307,9 @@ pub struct BackendExtensions {
     /// [`Mailbox::read_only`] tells shared (read-only) mailboxes apart, so
     /// the ACL read side (RFC 4314) reports true rights.
     pub acl: bool,
+    /// [`Mailbox::annotations`] stores per-message annotations durably
+    /// (RFC 5257 ANNOTATE-EXPERIMENT-1).
+    pub annotate: bool,
 }
 
 /// One RFC 9208 quota root with its STORAGE usage and limit.
@@ -474,6 +483,30 @@ pub trait Mailbox {
             .snapshot(mailbox)?
             .and_then(|s| s.messages.into_iter().find(|m| m.uid == uid)))
     }
+    /// RFC 5257 annotations of `uids` (`None`: every message) in `mailbox`
+    /// the signed-in user can read.
+    fn annotations(
+        &self,
+        _mailbox: &str,
+        _uids: Option<&[u32]>,
+    ) -> Result<Vec<crate::imap_annotate::Annotation>, MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Apply `writes` to every message of `uids`, all or nothing; `Limit`
+    /// when a message would hold too many values (ANNOTATE TOOMANY).
+    fn set_annotations(
+        &mut self,
+        _mailbox: &str,
+        _uids: &[u32],
+        _writes: &[crate::imap_annotate::AnnotationWrite],
+    ) -> Result<(), MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
+    /// Change counters of every annotation the user can read, to tell
+    /// changes by other sessions (NOTIFY AnnotationChange).
+    fn annotation_versions(&self) -> Result<crate::imap_annotate::Versions, MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -492,6 +525,9 @@ impl InMemoryStoredMailbox {
     }
 }
 
+/// The one user of [`InMemoryMailbox`] (owner of its `.priv` annotations).
+const IN_MEMORY_USER: &str = "user";
+
 /// Small deterministic backend used by tests and examples.
 #[derive(Debug, Clone)]
 pub struct InMemoryMailbox {
@@ -499,6 +535,7 @@ pub struct InMemoryMailbox {
     subscriptions: BTreeSet<String>,
     next_uid_validity: u32,
     delimiter: char,
+    annotations: crate::imap_annotate::AnnotationStore,
 }
 
 impl Default for InMemoryMailbox {
@@ -514,7 +551,14 @@ impl InMemoryMailbox {
             subscriptions: BTreeSet::new(),
             next_uid_validity: 1,
             delimiter: '/',
+            annotations: crate::imap_annotate::AnnotationStore::memory(),
         }
+    }
+
+    fn validity(&self, mailbox: &str) -> Result<(String, u32), MailboxError> {
+        let name = self.stored_name(mailbox).ok_or(MailboxError::NotFound)?;
+        let validity = self.mailboxes[&name].uid_validity;
+        Ok((name, validity))
     }
 
     /// Resolve `INBOX` case-insensitively, as required by IMAP4rev1. Other
@@ -629,8 +673,34 @@ impl Mailbox for InMemoryMailbox {
     fn extensions(&self) -> BackendExtensions {
         BackendExtensions {
             condstore: true,
+            annotate: true,
             ..BackendExtensions::default()
         }
+    }
+
+    fn annotations(
+        &self,
+        mailbox: &str,
+        uids: Option<&[u32]>,
+    ) -> Result<Vec<crate::imap_annotate::Annotation>, MailboxError> {
+        let (name, validity) = self.validity(mailbox)?;
+        self.annotations
+            .get("", IN_MEMORY_USER, &name, validity, uids)
+    }
+
+    fn set_annotations(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+        writes: &[crate::imap_annotate::AnnotationWrite],
+    ) -> Result<(), MailboxError> {
+        let (name, validity) = self.validity(mailbox)?;
+        self.annotations
+            .set("", IN_MEMORY_USER, &name, validity, uids, writes)
+    }
+
+    fn annotation_versions(&self) -> Result<crate::imap_annotate::Versions, MailboxError> {
+        self.annotations.versions("", IN_MEMORY_USER)
     }
 
     fn store_flags(
@@ -704,6 +774,8 @@ impl Mailbox for InMemoryMailbox {
         });
         if !removed.is_empty() {
             stored.last_expunge_modseq = stored.next_modseq();
+            let validity = stored.uid_validity;
+            self.annotations.expunge("", &mailbox, validity, &removed)?;
         }
         Ok(removed)
     }
@@ -723,7 +795,7 @@ impl Mailbox for InMemoryMailbox {
         }
         self.mailboxes.remove(&stored);
         self.subscriptions.remove(&stored);
-        Ok(())
+        self.annotations.delete_mailbox("", &stored)
     }
 
     fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<(), MailboxError> {
@@ -742,7 +814,8 @@ impl Mailbox for InMemoryMailbox {
         if self.subscriptions.remove(&stored) {
             self.subscriptions.insert(to.to_owned());
         }
-        Ok(())
+        // Children are not renamed here, so neither are their annotations.
+        self.annotations.rename("", &stored, to, '\0')
     }
 
     fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
@@ -770,11 +843,19 @@ impl Mailbox for InMemoryMailbox {
             .cloned()
             .collect();
         let handled: Vec<u32> = picked.iter().map(|message| message.uid).collect();
+        let mut pairs = Vec::new();
         for message in picked {
             let flags: Vec<&str> = message.flags.iter().map(String::as_str).collect();
-            self.add_message(&to, &flags, message.internal_date, message.raw)
+            let uid = message.uid;
+            let copied = self
+                .add_message(&to, &flags, message.internal_date, message.raw)
                 .ok_or(MailboxError::Limit)?;
+            pairs.push((uid, copied));
         }
+        let source = self.mailboxes[&from].uid_validity;
+        let target = self.mailboxes[&to].uid_validity;
+        self.annotations
+            .copy("", IN_MEMORY_USER, (&from, source), (&to, target), &pairs)?;
         if remove {
             self.expunge(&from, &handled)?;
         }
@@ -1465,6 +1546,12 @@ enum FetchItem {
         part: Vec<u32>,
         partial: Option<Partial>,
     },
+    /// `ANNOTATION (entries attribs)` (RFC 5257 4.3); `attribs` with their
+    /// `.priv`/`.shared` suffix.
+    Annotation {
+        entries: Vec<String>,
+        attribs: Vec<&'static str>,
+    },
 }
 
 impl FetchItem {
@@ -1557,6 +1644,14 @@ enum SearchKey {
     Nothing,
     /// MODSEQ: mod-sequence at least this (RFC 7162 3.1.5).
     Modseq(u64),
+    /// ANNOTATION (RFC 5257 4.8): a value of an entry matching `entry`
+    /// (`shared` `None`: either) contains `needle`. Replaced by the UIDs it
+    /// matches before a search runs ([`ImapSession::resolve_annotation_keys`]).
+    Annotation {
+        entry: String,
+        shared: Option<bool>,
+        needle: Vec<u8>,
+    },
     Not(Box<SearchKey>),
     Or(Box<SearchKey>, Box<SearchKey>),
     And(Vec<SearchKey>),
@@ -1682,6 +1777,8 @@ enum Command {
         mailbox: String,
         flags: Vec<String>,
         date: Option<std::time::SystemTime>,
+        /// `ANNOTATION (...)` (RFC 5257 4.7).
+        annotations: Vec<crate::imap_annotate::AnnotationWrite>,
         message: Vec<u8>,
         /// `UTF8 (~{n})` data (RFC 6855 4).
         utf8: bool,
@@ -1718,6 +1815,8 @@ enum Command {
         /// `(CONDSTORE)` parameter (RFC 7162).
         condstore: bool,
         qresync: Option<Qresync>,
+        /// `(ANNOTATE)`: report annotation changes unsolicited (RFC 5257 4.4).
+        annotate: bool,
     },
     Status {
         mailbox: String,
@@ -1739,6 +1838,12 @@ enum Command {
         /// `(UNCHANGEDSINCE n)` modifier (RFC 7162).
         unchanged_since: Option<u64>,
     },
+    /// `STORE set ANNOTATION (...)` (RFC 5257 4.5; implicitly silent).
+    StoreAnnotation {
+        uid: bool,
+        set: SequenceSet,
+        writes: Vec<crate::imap_annotate::AnnotationWrite>,
+    },
     Expunge {
         uid_set: Option<SequenceSet>,
     },
@@ -1753,6 +1858,10 @@ enum Command {
     Sort {
         uid: bool,
         keys: Vec<(crate::imap_sort::SortKey, bool)>,
+        /// `(entry, shared)` of each `SortKey::Annotation` index.
+        annotations: Vec<(String, bool)>,
+        /// ESORT `RETURN (...)` (RFC 5267 3).
+        ret: Option<SearchReturn>,
         criteria: SearchKey,
     },
     Thread {
@@ -1838,6 +1947,16 @@ struct SearchContext {
     criteria: SearchKey,
     /// UIDs in the result.
     results: BTreeSet<u32>,
+    /// SORT RETURN (UPDATE) (CONTEXT=SORT): the result in sort order.
+    sort: Option<SortContext>,
+}
+
+/// The order of a sorted context and its results as sort items (`number`
+/// and `sequence` both the UID, so expunges do not change ties).
+struct SortContext {
+    keys: Vec<(crate::imap_sort::SortKey, bool)>,
+    annotations: Vec<(String, bool)>,
+    items: Vec<crate::imap_sort::SortItem>,
 }
 
 /// `NOTIFY SET [STATUS] (filter events)...` (RFC 5465 8).
@@ -1872,6 +1991,8 @@ struct NotifyEvents {
     subscription: bool,
     mailbox_metadata: bool,
     server_metadata: bool,
+    /// AnnotationChange (RFC 5465 5.1, RFC 5257).
+    annotation: bool,
     /// MessageNew fetch attributes for the selected mailbox (peeking).
     fetch: Vec<FetchItem>,
 }
@@ -2046,12 +2167,13 @@ fn parse_command(
         "SELECT" | "EXAMINE" => {
             let read_only = verb == "EXAMINE";
             let mailbox = cursor.mailbox_name()?;
-            let (condstore, qresync) = cursor.select_parameters()?;
+            let (condstore, qresync, annotate) = cursor.select_parameters()?;
             Command::Select {
                 mailbox,
                 read_only,
                 condstore,
                 qresync,
+                annotate,
             }
         }
         "STATUS" => {
@@ -2130,6 +2252,12 @@ fn parse_command(
                         .ok_or_else(|| ParseError::invalid("Invalid date-time"))?,
                 );
             }
+            let mut annotations = Vec::new();
+            if matches!(cursor.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("ANNOTATION"))
+            {
+                cursor.next();
+                annotations = cursor.annotation_writes()?;
+            }
             let utf8 =
                 matches!(cursor.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("UTF8"));
             if utf8 {
@@ -2147,6 +2275,7 @@ fn parse_command(
                 mailbox,
                 flags,
                 date,
+                annotations,
                 message,
                 utf8,
             }
@@ -2359,6 +2488,15 @@ impl<'a> Cursor<'a> {
 
     /// `SEARCH [RETURN (...)] [CHARSET x] criteria`.
     fn search(&mut self, uid: bool) -> Result<Command, ParseError> {
+        let ret = self.search_return()?;
+        // CHARSET UTF-8/US-ASCII stays accepted after ENABLE (RFC 9051
+        // 6.4.4); others get NO [BADCHARSET].
+        let criteria = self.search_criteria()?;
+        Ok(Command::Search { uid, criteria, ret })
+    }
+
+    /// `RETURN (...)` of SEARCH (ESEARCH) or SORT (ESORT, RFC 5267 3).
+    fn search_return(&mut self) -> Result<Option<SearchReturn>, ParseError> {
         let mut ret = None;
         if matches!(self.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("RETURN")) {
             self.next();
@@ -2395,10 +2533,7 @@ impl<'a> Cursor<'a> {
             }
             ret = Some(options);
         }
-        // CHARSET UTF-8/US-ASCII stays accepted after ENABLE (RFC 9051
-        // 6.4.4); others get NO [BADCHARSET].
-        let criteria = self.search_criteria()?;
-        Ok(Command::Search { uid, criteria, ret })
+        Ok(ret)
     }
 
     /// `NOTIFY NONE` or `NOTIFY SET [STATUS] (filter events)...`.
@@ -2492,17 +2627,20 @@ impl<'a> Cursor<'a> {
                         "SUBSCRIPTIONCHANGE" => events.subscription = true,
                         "MAILBOXMETADATACHANGE" => events.mailbox_metadata = true,
                         "SERVERMETADATACHANGE" => events.server_metadata = true,
-                        // AnnotationChange (no ANNOTATE) and future events.
+                        "ANNOTATIONCHANGE" => events.annotation = true,
+                        // Future events.
                         _ => set.unsupported = true,
                     }
                 }
                 self.next();
             }
             // RFC 5465 5: MessageNew and MessageExpunge come together, and
-            // FlagChange needs both.
-            if events.message_new != events.expunge || (events.flags && !events.message_new) {
+            // FlagChange and AnnotationChange need both.
+            if events.message_new != events.expunge
+                || ((events.flags || events.annotation) && !events.message_new)
+            {
                 return Err(ParseError::invalid(
-                    "MessageNew, MessageExpunge and FlagChange must be combined",
+                    "MessageNew, MessageExpunge and FlagChange/AnnotationChange must be combined",
                 ));
             }
             let other = events.mailbox_name
@@ -2541,7 +2679,7 @@ impl<'a> Cursor<'a> {
             self.next();
             while !self.peek_rparen() {
                 let atom = self.atom()?;
-                self.expand_fetch_item(atom, &mut items)?;
+                self.fetch_item(atom, &mut items)?;
                 if self.peek().is_none() {
                     return Err(ParseError::invalid("Unterminated fetch item list"));
                 }
@@ -2552,9 +2690,116 @@ impl<'a> Cursor<'a> {
             }
         } else {
             let atom = self.atom()?;
-            self.expand_fetch_item(atom, &mut items)?;
+            self.fetch_item(atom, &mut items)?;
         }
         Ok(items)
+    }
+
+    /// One fetch item; `ANNOTATION (entries attribs)` (RFC 5257 4.3) takes
+    /// its argument list from the following tokens.
+    fn fetch_item(&mut self, atom: &str, items: &mut Vec<FetchItem>) -> Result<(), ParseError> {
+        if !atom.eq_ignore_ascii_case("ANNOTATION") {
+            return self.expand_fetch_item(atom, items);
+        }
+        self.expect_lparen()?;
+        let entries = self.annotation_list(|cursor| {
+            let entry = String::from_utf8(cursor.astring()?)
+                .ok()
+                .filter(|entry| valid_entry_pattern(entry))
+                .ok_or_else(|| ParseError::invalid("Invalid annotation entry"))?;
+            Ok(vec![entry])
+        })?;
+        let mut attribs = self.annotation_list(|cursor| {
+            Ok(match cursor.astring()?.as_slice() {
+                b"value" => vec![ANNOTATION_VALUE_PRIV, ANNOTATION_VALUE_SHARED],
+                b"value.priv" => vec![ANNOTATION_VALUE_PRIV],
+                b"value.shared" => vec![ANNOTATION_VALUE_SHARED],
+                b"size" => vec![ANNOTATION_SIZE_PRIV, ANNOTATION_SIZE_SHARED],
+                b"size.priv" => vec![ANNOTATION_SIZE_PRIV],
+                b"size.shared" => vec![ANNOTATION_SIZE_SHARED],
+                _ => return Err(ParseError::invalid("Unknown annotation attribute")),
+            })
+        })?;
+        attribs.dedup();
+        if !matches!(self.next(), Some(Token::RParen)) {
+            return Err(ParseError::invalid("Invalid ANNOTATION fetch item"));
+        }
+        items.push(FetchItem::Annotation { entries, attribs });
+        if items.len() > self.limits.max_fetch_items {
+            return Err(ParseError::invalid("Too many fetch items"));
+        }
+        Ok(())
+    }
+
+    /// `one` or `(one one ...)`, each expanded by `one`, at most
+    /// `max_flags` values.
+    fn annotation_list<T>(
+        &mut self,
+        mut one: impl FnMut(&mut Self) -> Result<Vec<T>, ParseError>,
+    ) -> Result<Vec<T>, ParseError> {
+        let mut values = Vec::new();
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            while !self.peek_rparen() {
+                values.extend(one(self)?);
+                if values.len() > self.limits.max_flags || self.peek().is_none() {
+                    return Err(ParseError::invalid("Invalid annotation list"));
+                }
+            }
+            self.next();
+        } else {
+            values.extend(one(self)?);
+        }
+        if values.is_empty() {
+            return Err(ParseError::invalid("Empty annotation list"));
+        }
+        Ok(values)
+    }
+
+    /// `(entry (attrib value ...) ...)` of STORE and APPEND (RFC 5257
+    /// 4.5/4.7): only `value.priv`/`value.shared`; `NIL` removes.
+    fn annotation_writes(
+        &mut self,
+    ) -> Result<Vec<crate::imap_annotate::AnnotationWrite>, ParseError> {
+        self.expect_lparen()?;
+        let mut writes = Vec::new();
+        while !self.peek_rparen() {
+            let entry = String::from_utf8(self.astring()?)
+                .ok()
+                .filter(|entry| crate::imap_annotate::valid_entry(entry))
+                .ok_or_else(|| ParseError::invalid("Invalid annotation entry"))?;
+            self.expect_lparen()?;
+            while !self.peek_rparen() {
+                let shared = match self.astring()?.as_slice() {
+                    b"value.priv" => false,
+                    b"value.shared" => true,
+                    _ => {
+                        return Err(ParseError::invalid(
+                            "Only value.priv and value.shared can be stored",
+                        ));
+                    }
+                };
+                let value = match self.next() {
+                    Some(Token::Atom(atom)) if atom.eq_ignore_ascii_case("NIL") => None,
+                    Some(Token::String(value)) => Some(value.clone()),
+                    _ => return Err(ParseError::invalid("Invalid annotation value")),
+                };
+                writes.push(crate::imap_annotate::AnnotationWrite {
+                    entry: entry.clone(),
+                    shared,
+                    value,
+                });
+                if writes.len() > self.limits.max_flags {
+                    return Err(ParseError::invalid("Too many annotations"));
+                }
+            }
+            self.next();
+        }
+        self.next();
+        if writes.is_empty() {
+            return Err(ParseError::invalid("Missing annotation"));
+        }
+        Ok(writes)
     }
 
     fn expand_fetch_item(&self, atom: &str, items: &mut Vec<FetchItem>) -> Result<(), ParseError> {
@@ -2696,6 +2941,17 @@ impl<'a> Cursor<'a> {
                 return Err(ParseError::invalid("Invalid STORE modifier"));
             }
         }
+        if matches!(self.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("ANNOTATION")) {
+            self.next();
+            if unchanged_since.is_some() {
+                return Err(ParseError::invalid("UNCHANGEDSINCE applies to flags only"));
+            }
+            return Ok(Command::StoreAnnotation {
+                uid,
+                set,
+                writes: self.annotation_writes()?,
+            });
+        }
         let (update, silent) = self.store_update()?;
         Ok(Command::Store {
             uid,
@@ -2707,15 +2963,17 @@ impl<'a> Cursor<'a> {
     }
 
     /// SELECT/EXAMINE `(CONDSTORE)` or `(QRESYNC (...))` parameters.
-    fn select_parameters(&mut self) -> Result<(bool, Option<Qresync>), ParseError> {
-        let (mut condstore, mut qresync) = (false, None);
+    /// Also `ANNOTATE` (RFC 5257 4.2).
+    fn select_parameters(&mut self) -> Result<(bool, Option<Qresync>, bool), ParseError> {
+        let (mut condstore, mut qresync, mut annotate) = (false, None, false);
         if !matches!(self.peek(), Some(Token::LParen)) {
-            return Ok((condstore, qresync));
+            return Ok((condstore, qresync, annotate));
         }
         self.next();
         while !self.peek_rparen() {
             match self.atom()?.to_ascii_uppercase().as_str() {
                 "CONDSTORE" if !condstore => condstore = true,
+                "ANNOTATE" if !annotate => annotate = true,
                 "QRESYNC" if qresync.is_none() => {
                     self.expect_lparen()?;
                     let uid_validity = self
@@ -2750,7 +3008,7 @@ impl<'a> Cursor<'a> {
             }
         }
         self.next();
-        Ok((condstore, qresync))
+        Ok((condstore, qresync, annotate))
     }
 
     /// `(MESSAGES UNSEEN ...)` STATUS items.
@@ -2874,11 +3132,14 @@ impl<'a> Cursor<'a> {
         Ok(Command::SetMetadata { mailbox, changes })
     }
 
-    /// `SORT (keys) charset criteria` (RFC 5256; the charset is mandatory).
+    /// `SORT [RETURN (...)] (keys) charset criteria` (RFC 5256, ESORT and
+    /// CONTEXT=SORT RFC 5267; the charset is mandatory).
     fn sort(&mut self, uid: bool) -> Result<Command, ParseError> {
         use crate::imap_sort::SortKey;
+        let ret = self.search_return()?;
         self.expect_lparen()?;
         let mut keys = Vec::new();
+        let mut annotations = Vec::new();
         while !self.peek_rparen() {
             let mut word = self.atom()?.to_ascii_uppercase();
             let reverse = word == "REVERSE";
@@ -2893,6 +3154,21 @@ impl<'a> Cursor<'a> {
                 "SIZE" => SortKey::Size,
                 "SUBJECT" => SortKey::Subject,
                 "TO" => SortKey::To,
+                // RFC 5257 4.9: one fully named entry, value.priv/.shared.
+                "ANNOTATION" => {
+                    let entry = String::from_utf8(self.astring()?)
+                        .ok()
+                        .filter(|entry| crate::imap_annotate::valid_entry(entry))
+                        .ok_or_else(|| ParseError::invalid("Invalid annotation entry"))?;
+                    // Entry and attribute names are case-sensitive (RFC 5257 3.2).
+                    let shared = match self.astring()?.as_slice() {
+                        b"value.priv" => false,
+                        b"value.shared" => true,
+                        _ => return Err(ParseError::invalid("Invalid annotation sort attribute")),
+                    };
+                    annotations.push((entry, shared));
+                    SortKey::Annotation(annotations.len() - 1)
+                }
                 _ => return Err(ParseError::invalid("Unsupported sort key")),
             };
             keys.push((key, reverse));
@@ -2908,6 +3184,8 @@ impl<'a> Cursor<'a> {
         Ok(Command::Sort {
             uid,
             keys,
+            annotations,
+            ret,
             criteria: self.search_rest()?,
         })
     }
@@ -3065,6 +3343,28 @@ impl<'a> Cursor<'a> {
                     }
                     "OLD" => Ok(SearchKey::All),
                     "NEW" | "RECENT" => Ok(SearchKey::Nothing),
+                    // RFC 5257 4.8: `ANNOTATION entry-match att-search value`.
+                    "ANNOTATION" => {
+                        let entry = String::from_utf8(self.astring()?)
+                            .ok()
+                            .filter(|entry| valid_entry_pattern(entry))
+                            .ok_or_else(|| ParseError::invalid("Invalid annotation entry"))?;
+                        let shared = match self.astring()?.as_slice() {
+                            b"value" => None,
+                            b"value.priv" => Some(false),
+                            b"value.shared" => Some(true),
+                            _ => {
+                                return Err(ParseError::invalid(
+                                    "Invalid annotation search attribute",
+                                ));
+                            }
+                        };
+                        Ok(SearchKey::Annotation {
+                            entry,
+                            shared,
+                            needle: self.search_string()?,
+                        })
+                    }
                     "MODSEQ" => {
                         // An entry name and type may precede the value; one
                         // mod-sequence per message covers every entry.
@@ -3555,6 +3855,9 @@ struct SelectedMailbox {
     known: Vec<(u32, Vec<String>)>,
     /// [`Mailbox::change_token`] when `known` was last brought up to date.
     change_token: Option<Vec<std::time::SystemTime>>,
+    /// Selected with `(ANNOTATE)`: other sessions' annotation changes are
+    /// reported (RFC 5257 4.4).
+    annotate: bool,
 }
 
 struct PendingAuthentication {
@@ -3608,8 +3911,12 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     notify: Option<NotifyState>,
     /// The delivery Sieve scripts, for the NOTIFY INBOXES filter.
     sieve: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
-    /// SEARCH RETURN (UPDATE) results kept current (CONTEXT=SEARCH).
+    /// SEARCH/SORT RETURN (UPDATE) results kept current (CONTEXT=SEARCH,
+    /// CONTEXT=SORT).
     contexts: Vec<SearchContext>,
+    /// Annotation change counters last seen, while annotation changes are
+    /// reported (SELECT (ANNOTATE), NOTIFY AnnotationChange).
+    annotation_seen: Option<crate::imap_annotate::Versions>,
 }
 
 /// A NOTIFY SET and what the client was last told, to report differences.
@@ -3697,6 +4004,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             learner: None,
             sieve: None,
             contexts: Vec::new(),
+            annotation_seen: None,
             snapshot_cache: std::sync::Mutex::new(None),
             condstore: false,
             qresync: false,
@@ -3927,6 +4235,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if extensions.metadata {
             out.push_str(" METADATA");
         }
+        if extensions.annotate {
+            out.push_str(" ANNOTATE-EXPERIMENT-1");
+        }
         if extensions.acl {
             out.push_str(" ACL RIGHTS=texk");
         }
@@ -4100,11 +4411,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 mailbox,
                 flags,
                 date,
+                annotations,
                 message,
                 utf8,
             } => {
                 if utf8 && !self.utf8 {
                     return vec![tagged_bad(&tag, "UTF8=ACCEPT is not enabled")];
+                }
+                if !annotations.is_empty() && !self.mailbox.extensions().annotate {
+                    return vec![tagged_bad(&tag, "ANNOTATE is not supported")];
                 }
                 // BINARY (RFC 3516 4.4): binary bodies are stored as sent
                 // (non-BINARY FETCH sends them base64-encoded, see
@@ -4116,7 +4431,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     )];
                 }
                 let target = mailbox.clone();
-                let out = self.handle_append(tag, mailbox, flags, date, message);
+                let out = self.handle_append(tag, mailbox, flags, date, &annotations, message);
                 self.notify_refresh_status(&target);
                 out
             }
@@ -4292,7 +4607,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 read_only,
                 condstore,
                 qresync,
+                annotate,
             } => {
+                if annotate && !self.mailbox.extensions().annotate {
+                    return vec![tagged_bad(&tag, "ANNOTATE is not supported")];
+                }
                 if !matches!(
                     self.state,
                     SessionState::Authenticated | SessionState::Selected
@@ -4312,7 +4631,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
                 // A shared mailbox opens read-only, as with EXAMINE.
                 let read_only = read_only || self.mailbox.read_only(&mailbox);
-                self.handle_select(tag, mailbox, read_only, qresync)
+                let ok = format!("{tag} OK");
+                let out = self.handle_select(tag, mailbox, read_only, qresync);
+                if out
+                    .last()
+                    .is_some_and(|line| line.starts_with(ok.as_bytes()))
+                {
+                    if let Some(selected) = self.selected.as_mut() {
+                        selected.annotate = annotate;
+                    }
+                    self.annotation_rebaseline();
+                }
+                out
             }
             Command::Status { mailbox, items } => {
                 if !matches!(
@@ -4339,6 +4669,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
                 if vanished && !self.qresync {
                     return vec![tagged_bad(&tag, "QRESYNC is not enabled")];
+                }
+                if !self.mailbox.extensions().annotate
+                    && items
+                        .iter()
+                        .any(|item| matches!(item, FetchItem::Annotation { .. }))
+                {
+                    return vec![tagged_bad(&tag, "ANNOTATE is not supported")];
                 }
                 let mut out = if modseq {
                     self.enable_condstore()
@@ -4368,6 +4705,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 out.extend(self.handle_store(tag, uid, set, update, silent, unchanged_since));
                 out
             }
+            Command::StoreAnnotation { uid, set, writes } => {
+                if self.state != SessionState::Selected {
+                    return vec![bad_state(&tag)];
+                }
+                if !self.mailbox.extensions().annotate {
+                    return vec![tagged_bad(&tag, "ANNOTATE is not supported")];
+                }
+                self.handle_store_annotation(tag, uid, set, writes)
+            }
             Command::Expunge { uid_set } => {
                 if self.state != SessionState::Selected {
                     return vec![bad_state(&tag)];
@@ -4384,17 +4730,28 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if self.state != SessionState::Selected {
                     return vec![bad_state(&tag)];
                 }
+                if uses_annotation(&criteria) && !self.mailbox.extensions().annotate {
+                    return vec![tagged_bad(&tag, "ANNOTATE is not supported")];
+                }
                 self.handle_search(tag, uid, &criteria, ret)
             }
             Command::Sort {
                 uid,
                 keys,
+                annotations,
+                ret,
                 criteria,
             } => {
                 if self.state != SessionState::Selected {
                     return vec![bad_state(&tag)];
                 }
-                self.handle_sort(tag, uid, &criteria, SortOrder::Keys(keys))
+                if (!annotations.is_empty() || uses_annotation(&criteria))
+                    && !self.mailbox.extensions().annotate
+                {
+                    return vec![tagged_bad(&tag, "ANNOTATE is not supported")];
+                }
+                let order = SortOrder::Keys { keys, annotations };
+                self.handle_sort(tag, uid, &criteria, order, ret)
             }
             Command::Thread {
                 uid,
@@ -4404,7 +4761,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if self.state != SessionState::Selected {
                     return vec![bad_state(&tag)];
                 }
-                self.handle_sort(tag, uid, &criteria, SortOrder::Thread { references })
+                self.handle_sort(tag, uid, &criteria, SortOrder::Thread { references }, None)
             }
             Command::GetQuota { mailbox, root } => {
                 if !matches!(
@@ -4938,7 +5295,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             && selected.change_token.is_some()
             && self.mailbox.change_token(&selected.name) == selected.change_token
         {
-            return Vec::new();
+            // Annotation writes do not touch the Maildir.
+            return self.annotation_changes();
         }
         self.mailbox_updates()
     }
@@ -4946,6 +5304,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     fn handle_notify(&mut self, tag: String, set: Option<NotifySet>) -> Vec<Vec<u8>> {
         let Some(set) = set else {
             self.notify = None;
+            self.annotation_rebaseline();
             return vec![tagged_ok(&tag, "NOTIFY completed")];
         };
         let metadata = self.mailbox.extensions().metadata;
@@ -4953,8 +5312,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .groups
             .iter()
             .any(|(_, e)| e.mailbox_metadata || e.server_metadata);
-        if set.unsupported || (wants_metadata && !metadata) {
+        let annotate = self.mailbox.extensions().annotate;
+        let wants_annotations = set.groups.iter().any(|(_, e)| e.annotation);
+        if set.unsupported || (wants_metadata && !metadata) || (wants_annotations && !annotate) {
             let mut events = NOTIFY_EVENTS.to_owned();
+            if annotate {
+                events.push_str(" AnnotationChange");
+            }
             if metadata {
                 events.push_str(" MailboxMetadataChange ServerMetadataChange");
             }
@@ -4973,9 +5337,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             status: BTreeMap::new(),
             metadata: BTreeMap::new(),
         });
+        self.annotation_rebaseline();
         let watched = self.notify_changes(false);
         if watched.len() > MAX_NOTIFY_MAILBOXES {
             self.notify = None;
+            self.annotation_rebaseline();
             out.push(tagged_no(
                 &tag,
                 "[NOTIFICATIONOVERFLOW] Too many mailboxes to watch",
@@ -5015,10 +5381,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 _ => None,
             });
         let mut out = Vec::new();
+        let mut annotations_done = false;
         if let Some((delayed, events)) = selected
             && events.message()
             && (idle || !delayed)
         {
+            annotations_done = true;
             let before: HashSet<u32> = self
                 .selected
                 .iter()
@@ -5052,9 +5420,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if self.notify.is_some() {
             out.extend(self.notify_changes(true));
         }
+        if !annotations_done {
+            out.extend(self.annotation_changes());
+        }
         if out.iter().map(Vec::len).sum::<usize>() > self.limits.max_response_bytes {
             // RFC 5465 5.8: give up and behave as after NOTIFY NONE.
             self.notify = None;
+            self.annotation_rebaseline();
             return vec![untagged("OK [NOTIFICATIONOVERFLOW] Too many changes")];
         }
         out
@@ -5393,8 +5765,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     /// Untagged EXPUNGE / FETCH (FLAGS) / EXISTS for what changed in the
-    /// selected mailbox since the client last saw it.
+    /// selected mailbox since the client last saw it, then annotation
+    /// changes when those are watched.
     fn mailbox_updates(&mut self) -> Vec<Vec<u8>> {
+        let mut out = self.message_updates();
+        out.extend(self.annotation_changes());
+        out
+    }
+
+    fn message_updates(&mut self) -> Vec<Vec<u8>> {
         let Some(selected) = self.selected.as_ref() else {
             return Vec::new();
         };
@@ -5535,6 +5914,26 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             for uid in &removed {
                 context.results.remove(uid);
             }
+            if let Some(sort) = context.sort.as_mut() {
+                let mut pairs = Vec::new();
+                let mut index = 0;
+                while index < sort.items.len() {
+                    let uid = sort.items[index].number;
+                    if gone.contains(&uid) {
+                        sort.items.remove(index);
+                        let number = if context.uid {
+                            uid
+                        } else {
+                            numbers.get(&uid).copied().unwrap_or(uid)
+                        };
+                        pairs.push((index + 1, number));
+                    } else {
+                        index += 1;
+                    }
+                }
+                out.extend(sort_context_update(context, "REMOVEFROM", &pairs));
+                continue;
+            }
             out.extend(context_update(context, "REMOVEFROM", &removed, &numbers));
         }
         out
@@ -5562,10 +5961,25 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let numbers = self.known_numbers();
         let mut contexts = std::mem::take(&mut self.contexts);
         let mut out = Vec::new();
+        let candidate_uids: Vec<u32> = candidates.iter().map(|(_, m)| m.uid).collect();
         contexts.retain_mut(|context| {
-            let load = search_load(&context.criteria);
+            let sorted = context.sort.as_ref();
+            let load = search_load(&context.criteria)
+                .max(sorted.map_or(SearchLoad::Nothing, |s| sort_load(&s.keys)));
+            // ANNOTATION keys as the UIDs matching now (annotations change).
+            let criteria = self.resolve_annotation_keys(&selected.name, &context.criteria);
+            let values = match sorted {
+                Some(sort) if !sort.annotations.is_empty() => self.sort_annotations(
+                    Some(&selected.name),
+                    &sort.annotations,
+                    Some(&candidate_uids),
+                ),
+                _ => std::collections::HashMap::new(),
+            };
             let mut budget = self.limits.max_search_bytes;
             let (mut added, mut removed) = (Vec::new(), Vec::new());
+            // Sorted: (UID, its new sort item if it matches).
+            let mut retest = Vec::new();
             for (sequence, message) in candidates {
                 let mut copy;
                 let message = if load == SearchLoad::Nothing {
@@ -5590,12 +6004,47 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     budget = left;
                     &copy
                 };
-                let matches = search_matches(&context.criteria, message, *sequence, count, max_uid);
-                if matches && context.results.insert(message.uid) {
+                let matches = search_matches(&criteria, message, *sequence, count, max_uid);
+                if context.sort.is_some() {
+                    let item = matches.then(|| {
+                        let (header, _) = crate::mime::split(&message.raw);
+                        let mut item = crate::imap_sort::SortItem::new(
+                            message.uid,
+                            message.uid,
+                            header,
+                            &message.internal_date,
+                            message.size,
+                        );
+                        item.annotations = values.get(&message.uid).cloned().unwrap_or_default();
+                        item
+                    });
+                    retest.push((message.uid, item));
+                } else if matches && context.results.insert(message.uid) {
                     added.push(message.uid);
                 } else if !matches && context.results.remove(&message.uid) {
                     removed.push(message.uid);
                 }
+            }
+            if let Some(sort) = context.sort.as_mut() {
+                let number = |uid: u32| {
+                    if context.uid {
+                        uid
+                    } else {
+                        numbers.get(&uid).copied().unwrap_or(uid)
+                    }
+                };
+                let (removals, additions) = sort_context_moves(sort, retest, &mut context.results);
+                let removals: Vec<(usize, u32)> = removals
+                    .into_iter()
+                    .map(|(p, uid)| (p, number(uid)))
+                    .collect();
+                let additions: Vec<(usize, u32)> = additions
+                    .into_iter()
+                    .map(|(p, uid)| (p, number(uid)))
+                    .collect();
+                out.extend(sort_context_update(context, "REMOVEFROM", &removals));
+                out.extend(sort_context_update(context, "ADDTO", &additions));
+                return true;
             }
             out.extend(context_update(context, "REMOVEFROM", &removed, &numbers));
             out.extend(context_update(context, "ADDTO", &added, &numbers));
@@ -5721,6 +6170,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         mailbox: String,
         flags: Vec<String>,
         date: Option<std::time::SystemTime>,
+        annotations: &[crate::imap_annotate::AnnotationWrite],
         message: Vec<u8>,
     ) -> Vec<Vec<u8>> {
         if !matches!(
@@ -5732,6 +6182,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if message.len() > self.limits.max_message_bytes {
             return vec![tagged_no(&tag, "[LIMIT] Message too large")];
         }
+        if let Some(refusal) = annotation_refusal(annotations) {
+            return vec![tagged_no(&tag, refusal)];
+        }
         let uid_validity = match self.mailbox.uid_validity(&mailbox) {
             Ok(Some(uid_validity)) => uid_validity,
             Ok(None) => return vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")],
@@ -5742,6 +6195,24 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if let Some(date) = date {
                     // The message is stored; a date that cannot be set keeps the arrival time.
                     let _ = self.mailbox.set_internal_date(&mailbox, uid, date);
+                }
+                if !annotations.is_empty() {
+                    if let Err(error) = self.mailbox.set_annotations(&mailbox, &[uid], annotations)
+                    {
+                        // APPEND is all or nothing: take the message back out.
+                        let deleted = FlagUpdate {
+                            mode: StoreMode::Add,
+                            flags: vec!["\\Deleted".to_owned()],
+                        };
+                        let _ = self.mailbox.store_flags(&mailbox, uid, &deleted);
+                        let _ = self.mailbox.expunge(&mailbox, &[uid]);
+                        let text = match error {
+                            MailboxError::Limit => "[ANNOTATE TOOMANY] Too many annotations",
+                            error => mailbox_error_text(error),
+                        };
+                        return vec![tagged_no(&tag, text)];
+                    }
+                    self.annotation_rebaseline();
                 }
                 let mut out = Vec::new();
                 if self
@@ -5856,6 +6327,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if self.condstore {
             lines.push(untagged(&modseq_status(&snapshot)));
         }
+        // RFC 5257 4.1: shared mailboxes keep no annotations of their reader.
+        if self.mailbox.extensions().annotate {
+            let level = if self.mailbox.read_only(&mailbox) {
+                "NONE".to_owned()
+            } else if read_only {
+                "READ-ONLY".to_owned()
+            } else {
+                crate::imap_annotate::MAX_VALUE_BYTES.to_string()
+            };
+            lines.push(untagged(&format!("OK [ANNOTATIONS {level}] Annotations")));
+        }
         if let Some(qresync) = qresync
             .filter(|q| q.uid_validity == snapshot.uid_validity && snapshot.highest_modseq > 0)
         {
@@ -5910,6 +6392,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 .map(|message| (message.uid, message.flags.clone()))
                 .collect(),
             change_token: None,
+            annotate: false,
         });
         self.state = SessionState::Selected;
         lines
@@ -6041,6 +6524,31 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         let view = self.addressable(&snapshot, &mut out);
         let star = self.star(uid, &view);
+        let mut annotations: std::collections::HashMap<u32, Vec<crate::imap_annotate::Annotation>> =
+            std::collections::HashMap::new();
+        if effective
+            .iter()
+            .any(|item| matches!(item, FetchItem::Annotation { .. }))
+        {
+            let wanted: Vec<u32> = view
+                .iter()
+                .filter(|(sequence, m)| set.includes(if uid { m.uid } else { *sequence }, star))
+                .map(|(_, m)| m.uid)
+                .collect();
+            // A long UID list costs more than reading the mailbox's few values.
+            let uids = (wanted.len() <= 10_000).then_some(wanted.as_slice());
+            match self.mailbox.annotations(&selected.name, uids) {
+                Ok(found) => {
+                    for value in found {
+                        annotations.entry(value.uid).or_default().push(value);
+                    }
+                }
+                Err(_) => {
+                    out.push(tagged_no(&tag, "[CANNOT] No annotations in this mailbox"));
+                    return out;
+                }
+            }
+        }
         if let Some(since) = changed_since.filter(|_| vanished) {
             let max_uid = star.max(snapshot.uid_next.saturating_sub(1));
             if let Some(gone) = vanished_since(&snapshot, &set, max_uid, since) {
@@ -6107,8 +6615,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     shown
                 }
             };
-            // BINARY content, decoded once for the check and the reply.
+            // BINARY content, decoded once for the check and the reply, and
+            // ANNOTATION data, rendered once.
             let mut decoded = Vec::with_capacity(effective.len());
+            let mut annotation_bytes = 0usize;
             for item in &effective {
                 decoded.push(match item {
                     FetchItem::Binary { part, .. } => match binary_data(message, part) {
@@ -6118,6 +6628,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                             return out;
                         }
                     },
+                    FetchItem::Annotation { entries, attribs } => {
+                        let values = annotations.get(&message.uid).map_or(&[][..], Vec::as_slice);
+                        let data = render_annotation(entries, attribs, values);
+                        annotation_bytes += data.len();
+                        Some(data)
+                    }
                     _ => None,
                 });
             }
@@ -6131,7 +6647,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 bound_flags.push("\\Seen".to_owned());
             }
             let prefix = format!("* {sequence} FETCH (");
-            let mut bound = prefix.len().saturating_add(2);
+            let mut bound = prefix
+                .len()
+                .saturating_add(2)
+                .saturating_add(annotation_bytes);
             for item in &effective {
                 bound = bound.saturating_add(
                     fetch_item_bound(item, view(item), &bound_flags).saturating_add(1),
@@ -6169,6 +6688,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         },
                         Some(data),
                     ) => response.extend_from_slice(&render_binary(*size, part, *partial, data)),
+                    (FetchItem::Annotation { .. }, Some(data)) => response.extend_from_slice(&data),
                     _ => response.extend_from_slice(&render_fetch_item(item, shown, &flags)),
                 }
             }
@@ -6319,6 +6839,248 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 &tag,
                 &format!("[MODIFIED {}] Conditional STORE failed", uid_set(&modified)),
             ));
+        }
+        out
+    }
+
+    /// `STORE set ANNOTATION (...)`: silent, all or nothing (RFC 5257 4.5).
+    fn handle_store_annotation(
+        &mut self,
+        tag: String,
+        uid: bool,
+        set: SequenceSet,
+        writes: Vec<crate::imap_annotate::AnnotationWrite>,
+    ) -> Vec<Vec<u8>> {
+        let Some(selected) = self.selected.clone() else {
+            return vec![bad_state(&tag)];
+        };
+        if selected.read_only {
+            return vec![tagged_no(&tag, "[READ-ONLY] Mailbox is read-only")];
+        }
+        if let Some(refusal) = annotation_refusal(&writes) {
+            return vec![tagged_no(&tag, refusal)];
+        }
+        let mut out = self.qresync_flush(uid);
+        let snapshot = match self.snapshot_for(&selected, &tag) {
+            Ok(snapshot) => snapshot,
+            Err(responses) => return responses,
+        };
+        let view = self.addressable(&snapshot, &mut out);
+        let star = self.star(uid, &view);
+        let targets: Vec<(u32, Message)> = view
+            .iter()
+            .filter(|(sequence, m)| set.includes(if uid { m.uid } else { *sequence }, star))
+            .map(|(sequence, m)| (*sequence, (*m).clone()))
+            .collect();
+        if !targets.is_empty() {
+            let uids: Vec<u32> = targets.iter().map(|(_, m)| m.uid).collect();
+            match self.mailbox.set_annotations(&selected.name, &uids, &writes) {
+                Ok(()) => {}
+                Err(MailboxError::Limit) => {
+                    out.push(tagged_no(&tag, "[ANNOTATE TOOMANY] Too many annotations"));
+                    return out;
+                }
+                Err(error) => {
+                    out.push(tagged_no(&tag, mailbox_error_text(error)));
+                    return out;
+                }
+            }
+            // The client's own change is not reported back to it.
+            self.annotation_rebaseline();
+            if self.annotation_contexts() {
+                out.extend(self.context_refresh(&targets));
+            }
+        }
+        out.push(tagged_ok(&tag, "STORE completed"));
+        out
+    }
+
+    /// Whether an updating SEARCH or SORT depends on annotations.
+    fn annotation_contexts(&self) -> bool {
+        self.contexts.iter().any(|context| {
+            uses_annotation(&context.criteria)
+                || context
+                    .sort
+                    .as_ref()
+                    .is_some_and(|sort| !sort.annotations.is_empty())
+        })
+    }
+
+    /// `key` with each ANNOTATION key replaced by the UIDs matching it now
+    /// (substring of the value, case-insensitive; RFC 5257 4.8).
+    fn resolve_annotation_keys<'k>(
+        &self,
+        mailbox: &str,
+        key: &'k SearchKey,
+    ) -> std::borrow::Cow<'k, SearchKey> {
+        if !uses_annotation(key) {
+            return std::borrow::Cow::Borrowed(key);
+        }
+        // Unreadable annotations match nothing.
+        let values = self.mailbox.annotations(mailbox, None).unwrap_or_default();
+        fn resolve(key: &SearchKey, values: &[crate::imap_annotate::Annotation]) -> SearchKey {
+            match key {
+                SearchKey::Annotation {
+                    entry,
+                    shared,
+                    needle,
+                } => {
+                    let needle = String::from_utf8_lossy(needle).to_lowercase();
+                    let mut uids: Vec<u32> = values
+                        .iter()
+                        .filter(|value| {
+                            glob_matches(entry, &value.entry, '/')
+                                && shared.is_none_or(|shared| shared == value.shared)
+                                && String::from_utf8_lossy(&value.value)
+                                    .to_lowercase()
+                                    .contains(&needle)
+                        })
+                        .map(|value| value.uid)
+                        .collect();
+                    uids.sort_unstable();
+                    uids.dedup();
+                    SearchKey::Uid(SequenceSet::from_sorted(&uids))
+                }
+                SearchKey::Not(inner) => SearchKey::Not(Box::new(resolve(inner, values))),
+                SearchKey::Or(left, right) => SearchKey::Or(
+                    Box::new(resolve(left, values)),
+                    Box::new(resolve(right, values)),
+                ),
+                SearchKey::And(keys) => {
+                    SearchKey::And(keys.iter().map(|key| resolve(key, values)).collect())
+                }
+                other => other.clone(),
+            }
+        }
+        std::borrow::Cow::Owned(resolve(key, &values))
+    }
+
+    /// Lowercased values of the SORT ANNOTATION `keys` per UID.
+    fn sort_annotations(
+        &self,
+        mailbox: Option<&str>,
+        keys: &[(String, bool)],
+        uids: Option<&[u32]>,
+    ) -> std::collections::HashMap<u32, Vec<String>> {
+        let mut out: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
+        let Some(mailbox) = mailbox else {
+            return out;
+        };
+        for value in self.mailbox.annotations(mailbox, uids).unwrap_or_default() {
+            for (index, (entry, shared)) in keys.iter().enumerate() {
+                if *entry == value.entry && *shared == value.shared {
+                    let slot = out
+                        .entry(value.uid)
+                        .or_insert_with(|| vec![String::new(); keys.len()]);
+                    slot[index] = String::from_utf8_lossy(&value.value).to_lowercase();
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether other sessions' annotation changes are reported: SELECT
+    /// (ANNOTATE) or NOTIFY AnnotationChange.
+    fn annotation_watching(&self) -> bool {
+        self.selected.as_ref().is_some_and(|s| s.annotate)
+            || self
+                .notify
+                .as_ref()
+                .is_some_and(|n| n.set.groups.iter().any(|(_, e)| e.annotation))
+    }
+
+    /// Take the annotation baseline anew (or drop it when nothing watches).
+    // shortcut: after the client's own write the whole baseline is re-read, so
+    // another session's change since the last poll goes unreported; keep the
+    // own write's (key, counter) pairs instead if clients miss such changes.
+    fn annotation_rebaseline(&mut self) {
+        self.annotation_seen = if self.annotation_watching() {
+            self.mailbox.annotation_versions().ok()
+        } else {
+            None
+        };
+    }
+
+    /// Annotation changes since the baseline: `* n FETCH (UID u ANNOTATION
+    /// (entry ...))` in the selected mailbox (entry names only, RFC 5257
+    /// 4.4; RFC 5465 5.1) and STATUS for other watched mailboxes.
+    fn annotation_changes(&mut self) -> Vec<Vec<u8>> {
+        if !self.annotation_watching() {
+            self.annotation_seen = None;
+            return Vec::new();
+        }
+        let Ok(now) = self.mailbox.annotation_versions() else {
+            return Vec::new();
+        };
+        let Some(before) = self.annotation_seen.replace(now.clone()) else {
+            return Vec::new();
+        };
+        let mut changed: BTreeMap<(String, u32, u32), BTreeSet<String>> = BTreeMap::new();
+        for key in before.keys().chain(now.keys()) {
+            if before.get(key) != now.get(key) {
+                let (mailbox, validity, uid, entry, _) = key;
+                changed
+                    .entry((mailbox.clone(), *validity, *uid))
+                    .or_default()
+                    .insert(entry.clone());
+            }
+        }
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let selected = self.selected.as_ref().map(|s| (s.name.clone(), s.annotate));
+        let notify_selected = self.notify.as_ref().is_some_and(|n| {
+            n.set
+                .groups
+                .iter()
+                .any(|(f, e)| e.annotation && matches!(f, NotifyFilter::Selected { .. }))
+        });
+        if let Some((name, annotate)) = &selected
+            && (*annotate || notify_selected)
+        {
+            let validity = self.mailbox.uid_validity(name).ok().flatten();
+            let numbers = self.known_numbers();
+            let mut candidates = Vec::new();
+            for ((mailbox, at, uid), entries) in &changed {
+                if mailbox != name || Some(*at) != validity {
+                    continue;
+                }
+                let Some(number) = numbers.get(uid) else {
+                    continue;
+                };
+                let names: Vec<&str> = entries.iter().map(String::as_str).collect();
+                out.push(untagged(&format!(
+                    "{number} FETCH (UID {uid} ANNOTATION ({}))",
+                    names.join(" ")
+                )));
+                if let Ok(Some(message)) = self.mailbox.message_by_uid(name, *uid) {
+                    candidates.push((*number, message));
+                }
+            }
+            if self.annotation_contexts() {
+                out.extend(self.context_refresh(&candidates));
+            }
+        }
+        let Some(state) = &self.notify else {
+            return out;
+        };
+        let subscriptions = self.mailbox.subscriptions().unwrap_or_default();
+        let inboxes = self.notify_inboxes(&state.set);
+        let flags = state.set.groups.iter().any(|(_, e)| e.flags);
+        let mut names: Vec<String> = changed
+            .keys()
+            .map(|(mailbox, ..)| mailbox.clone())
+            .filter(|mailbox| selected.as_ref().is_none_or(|(name, _)| name != mailbox))
+            .filter(|mailbox| {
+                state.set.groups.iter().any(|(f, e)| {
+                    e.annotation && self.notify_scope(f, mailbox, &subscriptions, inboxes.as_ref())
+                })
+            })
+            .collect();
+        names.dedup();
+        for name in names {
+            out.extend(self.notify_status_line(&name, flags));
         }
         out
     }
@@ -6500,6 +7262,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
         };
         let handled: HashSet<u32> = handled.into_iter().collect();
+        // Annotations copied along are this session's own change.
+        if self.annotation_seen.is_some() {
+            self.annotation_rebaseline();
+        }
         if let Some((learner, spam, bodies)) = learn {
             for (uid, raw) in &bodies {
                 if handled.contains(uid) {
@@ -6602,6 +7368,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         match command {
             Command::Fetch { uid, set, .. }
             | Command::Store { uid, set, .. }
+            | Command::StoreAnnotation { uid, set, .. }
             | Command::Copy { uid, set, .. }
                 if set.saved =>
             {
@@ -6764,6 +7531,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         uid,
                         criteria,
                         results: uids.iter().copied().collect(),
+                        sort: None,
                     });
                 }
             }
@@ -6774,39 +7542,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 out.push(tagged_ok(&tag, "SEARCH completed"));
                 return out;
             }
-            let mut line = format!("* ESEARCH (TAG {})", quote_string(&tag));
-            if uid {
-                line.push_str(" UID");
-            }
-            if let (true, Some(min)) = (ret.min, numbers.first()) {
-                let _ = write!(line, " MIN {min}");
-            }
-            if let (true, Some(max)) = (ret.max, numbers.last()) {
-                let _ = write!(line, " MAX {max}");
-            }
-            if ret.all && !numbers.is_empty() {
-                let _ = write!(line, " ALL {}", uid_set(&numbers));
-            }
-            if let Some((low, high)) = ret.partial {
-                // Positions past the end return what exists, or NIL (4.4).
-                let start = usize::try_from(low - 1).unwrap_or(usize::MAX);
-                let end = usize::try_from(high)
-                    .unwrap_or(usize::MAX)
-                    .min(numbers.len());
-                let found = numbers.get(start..end).filter(|found| !found.is_empty());
-                let _ = write!(
-                    line,
-                    " PARTIAL ({low}:{high} {})",
-                    found.map_or_else(|| "NIL".to_owned(), uid_set)
-                );
-            }
-            if ret.count {
-                let _ = write!(line, " COUNT {}", numbers.len());
-            }
-            if uses_modseq(criteria) && !numbers.is_empty() {
-                let _ = write!(line, " MODSEQ {highest}");
-            }
-            line.push_str("\r\n");
+            let modseq = (uses_modseq(criteria) && !numbers.is_empty()).then_some(highest);
+            let line = esearch_line(&tag, uid, &ret, &numbers, modseq);
             if line.len() > self.limits.max_response_bytes {
                 return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
             }
@@ -7014,35 +7751,119 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         uid: bool,
         criteria: &SearchKey,
         order: SortOrder,
+        ret: Option<SearchReturn>,
     ) -> Vec<Vec<u8>> {
-        use crate::imap_sort::{SortItem, needs_header};
+        use crate::imap_sort::SortItem;
+        if ret.is_some_and(|ret| ret.update) && self.contexts.iter().any(|c| c.tag == tag) {
+            return vec![tagged_bad(&tag, "Tag reuse")];
+        }
         let load = match &order {
-            SortOrder::Keys(keys) if !keys.iter().any(|(key, _)| needs_header(*key)) => {
-                SearchLoad::Nothing
-            }
-            _ => SearchLoad::Header,
+            SortOrder::Keys { keys, .. } => sort_load(keys),
+            SortOrder::Thread { .. } => SearchLoad::Header,
         };
+        let keyed = matches!(order, SortOrder::Keys { .. });
         let mut items = Vec::new();
         let mut highest = 0u64;
         let flushed = self.qresync_flush(uid);
+        // Sorted results carry the UID (reported as `sequence` without UID).
         let mut out = match self.search_hits(&tag, criteria, load, |seq, m| {
             let (header, _) = crate::mime::split(&m.raw);
-            let number = if uid { m.uid } else { seq };
+            let number = if uid || keyed { m.uid } else { seq };
             items.push(SortItem::new(number, seq, header, &m.internal_date, m.size));
             highest = highest.max(m.modseq);
         }) {
             Ok(out) => out,
-            Err(out) => return out,
+            Err(out) => {
+                // RFC 5182 2.1: a failed command with SAVE empties `$`.
+                if ret.is_some_and(|ret| ret.save) {
+                    self.saved_search.clear();
+                }
+                return out;
+            }
         };
         out.splice(0..0, flushed);
         let (line, done) = match order {
-            SortOrder::Keys(keys) => {
-                crate::imap_sort::sort(&mut items, &keys);
-                let mut line = String::from("* SORT");
-                for item in &items {
-                    let _ = write!(line, " {}", item.number);
+            SortOrder::Keys { keys, annotations } => {
+                if !annotations.is_empty() {
+                    let name = self.selected.as_ref().map(|s| s.name.clone());
+                    let values = self.sort_annotations(name.as_deref(), &annotations, None);
+                    for item in &mut items {
+                        item.annotations = values.get(&item.number).cloned().unwrap_or_default();
+                    }
                 }
-                if uses_modseq(criteria) && !items.is_empty() {
+                crate::imap_sort::sort(&mut items, &keys);
+                let numbers: Vec<u32> = items
+                    .iter()
+                    .map(|item| if uid { item.number } else { item.sequence })
+                    .collect();
+                let modseq = (uses_modseq(criteria) && !items.is_empty()).then_some(highest);
+                if let Some(ret) = ret {
+                    if ret.save {
+                        // `$` is a set (mailbox order); MIN/MAX alone save those.
+                        let mut saved: Vec<u32> = if ret.all || ret.count || !(ret.min || ret.max) {
+                            items.iter().map(|item| item.number).collect()
+                        } else {
+                            let mut ends = Vec::new();
+                            ends.extend(items.first().filter(|_| ret.min).map(|i| i.number));
+                            ends.extend(items.last().filter(|_| ret.max).map(|i| i.number));
+                            ends
+                        };
+                        saved.sort_unstable();
+                        saved.dedup();
+                        self.saved_search = saved;
+                    }
+                    if ret.update {
+                        if self.contexts.len() >= MAX_SEARCH_CONTEXTS
+                            || items.len() > MAX_SORT_CONTEXT_ITEMS
+                        {
+                            out.push(untagged(&format!(
+                                "NO [NOUPDATE {}] Cannot keep this sort current",
+                                quote_string(&tag)
+                            )));
+                        } else {
+                            let criteria = self.freeze_sequences(criteria);
+                            // UIDs break ties from now on: numbers shift on expunge.
+                            let ordered: Vec<SortItem> = items
+                                .iter()
+                                .cloned()
+                                .map(|mut item| {
+                                    item.sequence = item.number;
+                                    item
+                                })
+                                .collect();
+                            self.contexts.push(SearchContext {
+                                tag: tag.clone(),
+                                uid,
+                                criteria,
+                                results: items.iter().map(|item| item.number).collect(),
+                                sort: Some(SortContext {
+                                    keys,
+                                    annotations,
+                                    items: ordered,
+                                }),
+                            });
+                        }
+                    }
+                    if ret.save
+                        && !(ret.min || ret.max || ret.all || ret.count || ret.update)
+                        && ret.partial.is_none()
+                    {
+                        out.push(tagged_ok(&tag, "SORT completed"));
+                        return out;
+                    }
+                    let line = esearch_line(&tag, uid, &ret, &numbers, modseq);
+                    if line.len() > self.limits.max_response_bytes {
+                        return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+                    }
+                    out.push(line.into_bytes());
+                    out.push(tagged_ok(&tag, "SORT completed"));
+                    return out;
+                }
+                let mut line = String::from("* SORT");
+                for number in &numbers {
+                    let _ = write!(line, " {number}");
+                }
+                if let Some(highest) = modseq {
                     let _ = write!(line, " (MODSEQ {highest})");
                 }
                 (line, "SORT completed")
@@ -7093,6 +7914,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let view = self.addressable(&snapshot, &mut out);
         let count = self.star(false, &view);
         let max_uid = self.star(true, &view);
+        let resolved = self.resolve_annotation_keys(&selected.name, criteria);
+        let criteria = resolved.as_ref();
         let load = search_load(criteria).max(extra);
         // Bounds the disk reads of one SEARCH (it also runs on after a disconnect).
         let mut budget = self.limits.max_search_bytes;
@@ -7235,6 +8058,141 @@ fn context_update(
     Some(line.into_bytes())
 }
 
+/// `* ESEARCH` for SEARCH or SORT RETURN; `numbers` in result order (mailbox
+/// order for SEARCH, sort order for SORT, RFC 5267 3), CRLF-terminated.
+fn esearch_line(
+    tag: &str,
+    uid: bool,
+    ret: &SearchReturn,
+    numbers: &[u32],
+    modseq: Option<u64>,
+) -> String {
+    let mut line = format!("* ESEARCH (TAG {})", quote_string(tag));
+    if uid {
+        line.push_str(" UID");
+    }
+    if let (true, Some(min)) = (ret.min, numbers.first()) {
+        let _ = write!(line, " MIN {min}");
+    }
+    if let (true, Some(max)) = (ret.max, numbers.last()) {
+        let _ = write!(line, " MAX {max}");
+    }
+    // `uid_set` keeps the order and only joins ascending runs (3.2).
+    if ret.all && !numbers.is_empty() {
+        let _ = write!(line, " ALL {}", uid_set(numbers));
+    }
+    if let Some((low, high)) = ret.partial {
+        // Positions past the end return what exists, or NIL (4.4).
+        let start = usize::try_from(low - 1).unwrap_or(usize::MAX);
+        let end = usize::try_from(high)
+            .unwrap_or(usize::MAX)
+            .min(numbers.len());
+        let found = numbers.get(start..end).filter(|found| !found.is_empty());
+        let _ = write!(
+            line,
+            " PARTIAL ({low}:{high} {})",
+            found.map_or_else(|| "NIL".to_owned(), uid_set)
+        );
+    }
+    if ret.count {
+        let _ = write!(line, " COUNT {}", numbers.len());
+    }
+    if let Some(highest) = modseq {
+        let _ = write!(line, " MODSEQ {highest}");
+    }
+    line.push_str("\r\n");
+    line
+}
+
+/// `(1-based position, UID)` pairs of a sorted context update.
+type ContextPairs = Vec<(usize, u32)>;
+
+/// Apply re-tested messages (`Some(item)`: it matches, with its sort values)
+/// to a sorted context: the REMOVEFROM pairs, then the ADDTO pairs, as
+/// `(1-based position, UID)`. A result whose place does not change is not
+/// reported (a flag change rarely moves a message).
+fn sort_context_moves(
+    sort: &mut SortContext,
+    retest: Vec<(u32, Option<crate::imap_sort::SortItem>)>,
+    results: &mut BTreeSet<u32>,
+) -> (ContextPairs, ContextPairs) {
+    let (keys, items) = (&sort.keys, &mut sort.items);
+    let before = |x: &crate::imap_sort::SortItem, item: &crate::imap_sort::SortItem| {
+        crate::imap_sort::order(x, item, keys).is_lt()
+    };
+    let mut changes = Vec::new();
+    for (uid, item) in retest {
+        match (items.iter().position(|i| i.number == uid), item) {
+            (None, None) => {}
+            (Some(index), Some(item)) => {
+                let old = items.remove(index);
+                if items.partition_point(|x| before(x, &item)) == index {
+                    items.insert(index, item);
+                } else {
+                    items.insert(index, old);
+                    changes.push((uid, Some(item)));
+                }
+            }
+            (_, item) => changes.push((uid, item)),
+        }
+    }
+    let mut removals = Vec::new();
+    for (uid, _) in &changes {
+        if let Some(index) = items.iter().position(|i| i.number == *uid) {
+            items.remove(index);
+            results.remove(uid);
+            removals.push((index + 1, *uid));
+        }
+    }
+    let mut additions = Vec::new();
+    for (uid, item) in changes {
+        if let Some(item) = item {
+            let to = items.partition_point(|x| before(x, &item));
+            items.insert(to, item);
+            results.insert(uid);
+            additions.push((to + 1, uid));
+        }
+    }
+    (removals, additions)
+}
+
+/// How much of each message a sort by `keys` reads.
+fn sort_load(keys: &[(crate::imap_sort::SortKey, bool)]) -> SearchLoad {
+    if keys
+        .iter()
+        .any(|(key, _)| crate::imap_sort::needs_header(*key))
+    {
+        SearchLoad::Header
+    } else {
+        SearchLoad::Nothing
+    }
+}
+
+/// `* ESEARCH ... ADDTO|REMOVEFROM (position number ...)` for a sorted
+/// context; each pair applies to the list the previous one left (4.3.3).
+fn sort_context_update(
+    context: &SearchContext,
+    what: &str,
+    pairs: &[(usize, u32)],
+) -> Option<Vec<u8>> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut line = format!("* ESEARCH (TAG {})", quote_string(&context.tag));
+    if context.uid {
+        line.push_str(" UID");
+    }
+    let _ = write!(line, " {what} (");
+    for (index, (position, number)) in pairs.iter().enumerate() {
+        if index > 0 {
+            line.push(' ');
+        }
+        let _ = write!(line, "{position} {number}");
+    }
+    line.push_str(")\r\n");
+    Some(line.into_bytes())
+}
+
 /// `OK [HIGHESTMODSEQ n]`, or `OK [NOMODSEQ]` for a mailbox without them.
 fn modseq_status(snapshot: &MailboxSnapshot) -> String {
     if snapshot.highest_modseq == 0 {
@@ -7277,8 +8235,13 @@ struct MailboxStatus {
 
 /// What a SORT or THREAD command orders by.
 enum SortOrder {
-    Keys(Vec<(crate::imap_sort::SortKey, bool)>),
-    Thread { references: bool },
+    Keys {
+        keys: Vec<(crate::imap_sort::SortKey, bool)>,
+        annotations: Vec<(String, bool)>,
+    },
+    Thread {
+        references: bool,
+    },
 }
 
 /// How much of each message a SEARCH must read.
@@ -7307,8 +8270,123 @@ fn search_load(key: &SearchKey) -> SearchLoad {
         | SearchKey::Date { sent: false, .. }
         | SearchKey::Size { .. }
         | SearchKey::Modseq(_)
+        | SearchKey::Annotation { .. }
         | SearchKey::Nothing => SearchLoad::Nothing,
     }
+}
+
+/// Whether a search uses the ANNOTATION key.
+fn uses_annotation(key: &SearchKey) -> bool {
+    match key {
+        SearchKey::Annotation { .. } => true,
+        SearchKey::Not(inner) => uses_annotation(inner),
+        SearchKey::Or(left, right) => uses_annotation(left) || uses_annotation(right),
+        SearchKey::And(keys) => keys.iter().any(uses_annotation),
+        _ => false,
+    }
+}
+
+/// An entry name with `*`/`%` wildcards (FETCH and SEARCH, RFC 5257 4.3).
+fn valid_entry_pattern(pattern: &str) -> bool {
+    matches!(pattern, "*" | "%")
+        || ((pattern.starts_with('/') || pattern.starts_with(['*', '%']))
+            && pattern.len() <= crate::imap_annotate::MAX_ENTRY_BYTES
+            && pattern.bytes().all(crate::imap_annotate::atom_byte))
+}
+
+const ANNOTATION_VALUE_PRIV: &str = "value.priv";
+const ANNOTATION_VALUE_SHARED: &str = "value.shared";
+const ANNOTATION_SIZE_PRIV: &str = "size.priv";
+const ANNOTATION_SIZE_SHARED: &str = "size.shared";
+
+/// `NO` text for writes over the limits (RFC 5257 4.5), checked before
+/// anything is stored.
+fn annotation_refusal(writes: &[crate::imap_annotate::AnnotationWrite]) -> Option<&'static str> {
+    if writes.iter().any(|w| {
+        w.value
+            .as_ref()
+            .is_some_and(|v| v.len() > crate::imap_annotate::MAX_VALUE_BYTES)
+    }) {
+        return Some("[ANNOTATE TOOBIG] Annotation value too large");
+    }
+    if writes.len() > crate::imap_annotate::MAX_PER_MESSAGE {
+        return Some("[ANNOTATE TOOMANY] Too many annotations");
+    }
+    None
+}
+
+/// An annotation value as `NIL`, a quoted string or a literal (`~{n}` when
+/// it holds NUL).
+fn render_nstring(value: Option<&[u8]>, out: &mut Vec<u8>) {
+    let Some(value) = value else {
+        out.extend_from_slice(b"NIL");
+        return;
+    };
+    if value.len() <= 1024
+        && value
+            .iter()
+            .all(|b| (0x20..0x7f).contains(b) && !matches!(b, b'"' | b'\\'))
+    {
+        out.push(b'"');
+        out.extend_from_slice(value);
+        out.push(b'"');
+    } else {
+        let marker = if value.contains(&0) { "~" } else { "" };
+        out.extend_from_slice(format!("{marker}{{{}}}\r\n", value.len()).as_bytes());
+        out.extend_from_slice(value);
+    }
+}
+
+/// `ANNOTATION (entry (attrib value ...) ...)` for one message: entries
+/// matching a wildcard are listed when they hold a value, named entries
+/// always (value NIL, size "0" when unset, RFC 5257 3.2.2).
+fn render_annotation(
+    entries: &[String],
+    attribs: &[&'static str],
+    values: &[crate::imap_annotate::Annotation],
+) -> Vec<u8> {
+    let mut names: Vec<&str> = Vec::new();
+    for pattern in entries {
+        if pattern.contains(['*', '%']) {
+            for value in values {
+                if glob_matches(pattern, &value.entry, '/')
+                    && !names.contains(&value.entry.as_str())
+                {
+                    names.push(&value.entry);
+                }
+            }
+        } else if !names.contains(&pattern.as_str()) {
+            names.push(pattern);
+        }
+    }
+    let mut out = b"ANNOTATION (".to_vec();
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b" (");
+        for (at, attrib) in attribs.iter().enumerate() {
+            if at > 0 {
+                out.push(b' ');
+            }
+            let shared = attrib.ends_with(".shared");
+            let value = values
+                .iter()
+                .find(|v| v.entry == *name && v.shared == shared)
+                .map(|v| v.value.as_slice());
+            out.extend_from_slice(attrib.as_bytes());
+            out.push(b' ');
+            if attrib.starts_with("size") {
+                out.extend_from_slice(format!("\"{}\"", value.map_or(0, <[u8]>::len)).as_bytes());
+            } else {
+                render_nstring(value, &mut out);
+            }
+        }
+        out.push(b')');
+    }
+    out.push(b')');
+    out
 }
 
 /// Whether a search uses the MODSEQ key (a CONDSTORE enabling command).
@@ -7442,7 +8520,8 @@ fn search_matches(
                 message.size < *bytes
             }
         }
-        SearchKey::Nothing => false,
+        // Resolved to UIDs before the search; unresolved, nothing matches.
+        SearchKey::Nothing | SearchKey::Annotation { .. } => false,
         SearchKey::Modseq(at_least) => message.modseq >= *at_least,
         SearchKey::Not(inner) => !search_matches(inner, message, sequence, count, max_uid),
         SearchKey::Or(left, right) => {
@@ -7491,6 +8570,8 @@ fn fetch_item_bound(item: &FetchItem, message: &Message, flags: &[String]) -> us
         FetchItem::Envelope | FetchItem::BodyStructure { .. } => {
             render_fetch_item(item, message, flags).len()
         }
+        // Rendered ahead from the store; its length is added by the caller.
+        FetchItem::Annotation { .. } => 0,
     }
 }
 
@@ -7705,6 +8786,8 @@ fn render_fetch_item(item: &FetchItem, message: &Message, flags: &[String]) -> V
             )
             .into_bytes()
         }
+        // Needs the store: rendered by `handle_fetch`.
+        FetchItem::Annotation { entries, attribs } => render_annotation(entries, attribs, &[]),
     }
 }
 
@@ -8105,7 +9188,8 @@ pub async fn serve(
     tls: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ServerConfig>>,
     learner: Option<crate::spam_learn::Learner>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
-    // Pool for `rmail.mailbox_shares` (the one the webmail reads).
+    // Pool for `rmail.mailbox_shares` (the one the webmail reads) and
+    // `rmail.imap_annotations`.
     shares: Option<sqlx::PgPool>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
@@ -8226,7 +9310,7 @@ async fn handle_imap_session(
             implicit_tls,
         )
     });
-    let mailbox = match mail_root {
+    let mut mailbox = match mail_root {
         Some(root) => crate::user_mailbox::UserMailbox::new(
             root,
             crate::maildir_mailbox::MaildirMailboxLimits::default(),
@@ -8234,6 +9318,12 @@ async fn handle_imap_session(
         .map_err(|_| "imap maildir mail root is unavailable")?,
         None => crate::user_mailbox::UserMailbox::disabled(),
     };
+    if let Some(pool) = &shares {
+        mailbox = mailbox.with_annotations(crate::imap_annotate::AnnotationStore::postgres(
+            pool.clone(),
+            tokio::runtime::Handle::current(),
+        ));
+    }
     let limits = ImapLimits {
         max_search_bytes: search_max_bytes(),
         ..ImapLimits::default()

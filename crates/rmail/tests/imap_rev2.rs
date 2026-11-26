@@ -416,11 +416,18 @@ fn notify_reports_other_mailboxes_names_and_new_mail() {
     // Rules of RFC 5465 5 and 6.1.
     assert!(reply(&mut a, "n1 NOTIFY SET (selected (MessageNew))\r\n").contains("n1 BAD"));
     assert!(reply(&mut a, "n2 NOTIFY SET (selected (MailboxName))\r\n").contains("n2 BAD"));
-    let bad_event = reply(&mut a, "n3 NOTIFY SET (personal (AnnotationChange))\r\n");
+    // AnnotationChange needs MessageNew and MessageExpunge, and a backend
+    // that keeps annotations (plain Maildir does not).
+    assert!(reply(&mut a, "n3 NOTIFY SET (personal (AnnotationChange))\r\n").contains("n3 BAD"));
+    let bad_event = reply(
+        &mut a,
+        "n3 NOTIFY SET (personal (MessageNew MessageExpunge AnnotationChange))\r\n",
+    );
     assert!(
         bad_event.contains("n3 NO [BADEVENT (MessageNew MessageExpunge FlagChange"),
         "{bad_event}"
     );
+    assert!(!bad_event.contains("AnnotationChange"), "{bad_event}");
 
     let set = reply(
         &mut a,
@@ -742,7 +749,12 @@ fn context_search_partial_results_and_updates() {
     let mut b = session(&path);
     let caps = reply(&mut a, "c1 CAPABILITY\r\n");
     assert!(caps.contains(" CONTEXT=SEARCH "), "{caps}");
-    assert!(!caps.contains("CONTEXT=SORT"), "{caps}");
+    assert!(
+        caps.contains(" ESORT ") && caps.contains(" CONTEXT=SORT "),
+        "{caps}"
+    );
+    // Plain Maildir keeps no annotations: not offered.
+    assert!(!caps.contains("ANNOTATE"), "{caps}");
     reply(&mut a, "s1 SELECT INBOX\r\n");
 
     // PARTIAL (RFC 5267 4.4).
@@ -834,5 +846,94 @@ fn context_search_partial_results_and_updates() {
             && over.contains("COUNT 4")
             && over.contains("m8 OK"),
         "{over}"
+    );
+}
+
+#[test]
+fn esort_answers_in_sort_order_and_context_sort_reports_positions() {
+    let (_root, path, inbox) = inbox_with(&["delta", "alpha", "charlie"]);
+    let mut a = session(&path);
+    let mut b = session(&path);
+    reply(&mut a, "s1 SELECT INBOX\r\n");
+    // Without RETURN, SORT answers as before.
+    let plain = reply(&mut a, "t0 SORT (SUBJECT) UTF-8 ALL\r\n");
+    assert!(plain.contains("* SORT 2 3 1\r\n"), "{plain}");
+
+    // ESORT (RFC 5267 3): MIN/MAX/ALL/PARTIAL follow the sort order.
+    let all = reply(
+        &mut a,
+        "t1 SORT RETURN (MIN MAX COUNT ALL) (SUBJECT) UTF-8 ALL\r\n",
+    );
+    assert!(
+        all.contains("* ESEARCH (TAG \"t1\") MIN 2 MAX 1 ALL 2:3,1 COUNT 3\r\n"),
+        "{all}"
+    );
+    let partial = reply(
+        &mut a,
+        "t2 UID SORT RETURN (PARTIAL 2:3) (REVERSE SUBJECT) UTF-8 ALL\r\n",
+    );
+    assert!(
+        partial.contains("* ESEARCH (TAG \"t2\") UID PARTIAL (2:3 3,2)\r\n"),
+        "{partial}"
+    );
+    let empty = reply(&mut a, "t3 SORT RETURN () (SUBJECT) UTF-8 ALL\r\n");
+    assert!(
+        empty.contains("* ESEARCH (TAG \"t3\") ALL 2:3,1\r\n"),
+        "{empty}"
+    );
+    assert!(reply(&mut a, "t4 THREAD RETURN () REFERENCES UTF-8 ALL\r\n").contains("t4 BAD"));
+    // SAVE keeps the matches for `$`.
+    let saved = reply(
+        &mut a,
+        "t5 SORT RETURN (SAVE) (SUBJECT) UTF-8 SUBJECT ha\r\n",
+    );
+    assert!(
+        !saved.contains("ESEARCH") && saved.contains("t5 OK"),
+        "{saved}"
+    );
+    assert!(reply(&mut a, "t6 SEARCH $\r\n").contains("* SEARCH 2 3\r\n"));
+
+    // CONTEXT=SORT: updates carry the position in the sorted result.
+    let up = reply(
+        &mut a,
+        "u1 SORT RETURN (UPDATE COUNT) (SUBJECT) UTF-8 UNSEEN\r\n",
+    );
+    assert!(up.contains("* ESEARCH (TAG \"u1\") COUNT 3\r\n"), "{up}");
+    let up = reply(
+        &mut a,
+        "u2 UID SORT RETURN (UPDATE) (REVERSE SUBJECT) UTF-8 ALL\r\n",
+    );
+    assert!(up.contains("u2 OK"), "{up}");
+    assert!(reply(&mut a, "u1 SORT RETURN (UPDATE) (SUBJECT) UTF-8 ALL\r\n").contains("u1 BAD"));
+    deliver(&inbox, "bravo");
+    let noop = reply(&mut a, "n1 NOOP\r\n");
+    let added = noop
+        .find("* ESEARCH (TAG \"u1\") ADDTO (2 4)\r\n")
+        .expect(&noop);
+    assert!(noop.find("* 4 EXISTS").expect(&noop) < added, "{noop}");
+    assert!(
+        noop.contains("* ESEARCH (TAG \"u2\") UID ADDTO (3 4)\r\n"),
+        "{noop}"
+    );
+    // The client's own STORE: charlie (3) leaves UNSEEN at position 3; the
+    // full list keeps its order, so u2 hears nothing.
+    let stored = reply(&mut a, "f1 STORE 3 +FLAGS (\\Seen)\r\n");
+    assert!(
+        stored.contains("* ESEARCH (TAG \"u1\") REMOVEFROM (3 3)\r\n"),
+        "{stored}"
+    );
+    assert!(!stored.contains("\"u2\""), "{stored}");
+    // Another session's expunge of delta (1): REMOVEFROM before EXPUNGE.
+    reply(&mut b, "s2 SELECT INBOX\r\n");
+    reply(&mut b, "f2 STORE 1 +FLAGS.SILENT (\\Deleted)\r\n");
+    assert!(reply(&mut b, "e1 EXPUNGE\r\n").contains("e1 OK"));
+    let noop = reply(&mut a, "n2 NOOP\r\n");
+    let removed = noop
+        .find("* ESEARCH (TAG \"u1\") REMOVEFROM (3 1)\r\n")
+        .expect(&noop);
+    assert!(removed < noop.find("* 1 EXPUNGE").expect(&noop), "{noop}");
+    assert!(
+        noop.contains("* ESEARCH (TAG \"u2\") UID REMOVEFROM (1 1)\r\n"),
+        "{noop}"
     );
 }
