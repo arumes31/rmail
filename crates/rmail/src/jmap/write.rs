@@ -305,13 +305,15 @@ pub(super) fn create_email(context: &mut Context, item: &Args) -> Result<Value, 
     } else {
         format!("{} <{email}>", crate::webmail::display_name(&name))
     };
-    let emails = |key: &str| -> Result<Vec<String>, Value> {
-        Ok(address_list(item, key)?
-            .into_iter()
-            .map(|(_, email)| email)
-            .collect())
+    let (to_named, cc_named, bcc_named) = (
+        address_list(item, "to")?,
+        address_list(item, "cc")?,
+        address_list(item, "bcc")?,
+    );
+    let emails = |list: &[(String, String)]| -> Vec<String> {
+        list.iter().map(|(_, email)| email.clone()).collect()
     };
-    let (to, cc, bcc) = (emails("to")?, emails("cc")?, emails("bcc")?);
+    let (to, cc, bcc) = (emails(&to_named), emails(&cc_named), emails(&bcc_named));
     let subject = match item.get("subject") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(subject)) => subject.clone(),
@@ -404,14 +406,53 @@ pub(super) fn create_email(context: &mut Context, item: &Args) -> Result<Value, 
     };
     let (message, _) = crate::webmail::compose(&from, &request, crate::util::unix_now())
         .map_err(|problem| set_error("invalidProperties", problem, &[]))?;
+    // The composer writes plain addresses (which it checked): put the
+    // recipients' display names back.
+    let message = with_names(message, "To", &to_named);
+    let message = with_names(message, "Cc", &cc_named);
     // Like an ActiveSync draft: Bcc stays as a header (compose checked it)
     // and is stripped when the draft is submitted.
     let message = if bcc.is_empty() {
         message
     } else {
-        [format!("Bcc: {}\r\n", bcc.join(", ")).as_bytes(), &message].concat()
+        [
+            format!("Bcc: {}\r\n", named_addresses(&bcc_named)).as_bytes(),
+            &message,
+        ]
+        .concat()
     };
     file_email(context, &message, item)
+}
+
+/// `"Name" <email>` (or the bare address) items, folded one per line.
+pub(super) fn named_addresses(list: &[(String, String)]) -> String {
+    list.iter()
+        .map(|(name, email)| match name.trim() {
+            "" => email.clone(),
+            name => format!("{} <{email}>", crate::webmail::display_name(name)),
+        })
+        .collect::<Vec<_>>()
+        .join(",\r\n ")
+}
+
+/// Replace the `field` line of the message head with the named addresses.
+pub(super) fn with_names(message: Vec<u8>, field: &str, list: &[(String, String)]) -> Vec<u8> {
+    if list.iter().all(|(name, _)| name.trim().is_empty()) {
+        return message;
+    }
+    let head_end = memchr::memmem::find(&message, b"\r\n\r\n").map_or(message.len(), |end| end + 2);
+    let prefix = format!("{field}: ");
+    let mut start = 0;
+    while start < head_end {
+        let end = memchr::memmem::find(&message[start..head_end], b"\r\n")
+            .map_or(head_end, |end| start + end + 2);
+        if message[start..end].starts_with(prefix.as_bytes()) {
+            let line = format!("{field}: {}\r\n", named_addresses(list));
+            return [&message[..start], line.as_bytes(), &message[end..]].concat();
+        }
+        start = end;
+    }
+    message
 }
 
 /// Email/import: uploaded (or existing) RFC 5322 messages into a mailbox.

@@ -697,10 +697,23 @@ fn final_status(mut buffer: &[u8]) -> Result<Option<u16>, &'static str> {
     }
 }
 
-/// POST `body` as JSON to `url` over HTTPS, to a public address only (the
-/// address is resolved and vetted once, then connected to directly). Only the
-/// status is read; any final non-2xx answer, redirects included, is an error.
+/// POST `body` as JSON to `url` over HTTPS, to a public address only. Any
+/// final non-2xx answer, redirects included, is an error.
 async fn post_json(url: &str, body: &[u8]) -> Result<(), String> {
+    let headers = "User-Agent: rmail-alerts\r\nContent-Type: application/json\r\n";
+    let code = post_https(url, headers, body).await?;
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        Err(format!("the webhook answered {code}"))
+    }
+}
+
+/// POST `body` to `url` over HTTPS, to a public address only (the address is
+/// resolved and vetted once, then connected to directly), within
+/// [`WEBHOOK_TIMEOUT`]. `headers` are whole CRLF-terminated lines. Only the
+/// final status code is read.
+pub(crate) async fn post_https(url: &str, headers: &str, body: &[u8]) -> Result<u16, String> {
     let url = webhook_url(url).map_err(str::to_owned)?;
     let host = match url.host() {
         Some(url::Host::Domain(name)) => name.to_owned(),
@@ -725,8 +738,8 @@ async fn post_json(url: &str, body: &[u8]) -> Result<(), String> {
         let target = &url[url::Position::BeforePath..url::Position::AfterQuery];
         let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
         let head = format!(
-            "POST {target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: rmail-alerts\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {target} HTTP/1.1\r\nHost: {authority}\r\n{headers}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         tls.write_all(head.as_bytes())
@@ -753,14 +766,9 @@ async fn post_json(url: &str, body: &[u8]) -> Result<(), String> {
             buffer.extend_from_slice(&chunk[..read]);
         }
     };
-    let code = tokio::time::timeout(WEBHOOK_TIMEOUT, exchange)
+    tokio::time::timeout(WEBHOOK_TIMEOUT, exchange)
         .await
-        .map_err(|_| "the webhook timed out".to_owned())??;
-    if (200..300).contains(&code) {
-        Ok(())
-    } else {
-        Err(format!("the webhook answered {code}"))
-    }
+        .map_err(|_| "the webhook timed out".to_owned())?
 }
 
 async fn show(State(state): State<Arc<AlertState>>, headers: HeaderMap) -> Response {

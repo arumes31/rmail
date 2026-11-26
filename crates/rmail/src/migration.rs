@@ -368,6 +368,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0051_device_setup_links.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            52,
+            "jmap push subscriptions".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0052_jmap_push_subscriptions.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
@@ -416,6 +423,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=51).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=52).collect::<Vec<_>>());
     }
 }

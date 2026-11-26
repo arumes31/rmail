@@ -790,7 +790,7 @@ dependency/            Dependency inventory and CVE audit
   `anchor`), Email/get (header, keyword, mailbox, body part and body value
   properties), Email/set (`create` builds a draft with the webmail's
   composer from `from` (one of the user's identities), `to`/`cc`/`bcc`
-  (addresses only; display names of recipients are dropped), `subject`,
+  (with display names), `subject`,
   `inReplyTo`, `references`, one text/plain and one text/html body value,
   and attachments or inline images from uploaded blobs or parts of existing
   mail, given as `textBody`/`htmlBody`/`attachments` or a `bodyStructure`
@@ -833,7 +833,28 @@ dependency/            Dependency inventory and CVE audit
   `closeafter=state` it sends only the first change and closes. Changes are
   noticed through the folders' change tokens (checked every 5 s); at most 3
   streams per account (separate from the webmail's), each ending after 10
-  minutes (clients reconnect). Not supported: PushSubscription,
+  minutes (clients reconnect). **PushSubscription** (RFC 8620 7.2; needs
+  the database, stored in `rmail.jmap_push_subscriptions` with the URL and
+  keys sealed by the secret box when one is configured): PushSubscription/get
+  (never returns `url` or `keys`, nor the verification code before the
+  client sent it) and /set. A new subscription gets one `PushVerification`
+  POST and nothing more until the client sets its `verificationCode`; then a
+  background pass (every 10 s, the same states as EventSource, filtered by
+  `types`) POSTs a `StateChange` whenever they move, claimed in PostgreSQL so
+  several web instances never send one twice. `expires` is lowered to at most
+  7 days (null means 7 days) and expired subscriptions are deleted, as are
+  those of a deleted or disabled mailbox (checked every minute; a password
+  or app-password change does not end them before they expire). The URL
+  must be `https` and resolve to public addresses only (loopback, private,
+  link-local, CGNAT and ULA targets are refused when created and at every
+  POST, and the vetted address is the one connected to); POSTs time out
+  after 10 s, read only the answer's status line, carry `TTL: 3600`, run at
+  most 16 at once and never hold up a request or the pass. 404/410 delete the
+  subscription; other failures (429 included) pause it for 5 minutes. At most
+  10 subscriptions per user and 20 creates per user and hour. With `keys`
+  (`p256dh`, `auth`), every POST is encrypted per RFC 8291 (`aes128gcm`, one
+  4096-byte record); VAPID (RFC 8292) is not sent, so push services that
+  require it refuse the POSTs. Not supported:
   Mailbox/query, Email/copy, Email/parse, SearchSnippet, `bodyStructure`
   on get, `headers` and `header:*`, shared mailboxes. Limits: 1 MiB
   requests, 16 calls, 256 objects per get, 128 per set, 256 query results,

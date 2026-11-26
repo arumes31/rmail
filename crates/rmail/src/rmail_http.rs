@@ -1043,7 +1043,7 @@ fn rfc3339_seconds(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn parse_rfc3339(value: &str) -> Result<u64, ()> {
+pub(crate) fn parse_rfc3339(value: &str) -> Result<u64, ()> {
     let value = value.strip_suffix('Z').ok_or(())?;
     let (date, time) = value.split_once('T').ok_or(())?;
     let mut date = date.split('-');
