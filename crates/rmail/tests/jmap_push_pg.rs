@@ -612,26 +612,44 @@ async fn jmap_push_postgres_contract() {
         .unwrap()
     };
     assert_eq!(bob_count().await, 1);
-    sqlx::query(
-        "UPDATE rmail.jmap_push_subscriptions SET paused_until = clock_timestamp() + interval '1 hour'
-         WHERE id = $1",
-    )
-    .bind(&bob_sub)
-    .execute(&app)
-    .await
-    .unwrap();
+    // A failed push (here: unreadable stored keys) releases the claim and
+    // pauses the subscription in PostgreSQL for five minutes.
+    let set = |sql: &'static str| {
+        let (app, bob_sub) = (app.clone(), bob_sub.clone());
+        async move {
+            sqlx::query(sql).bind(bob_sub).execute(&app).await.unwrap();
+        }
+    };
+    set("UPDATE rmail.jmap_push_subscriptions SET keys = 'x' WHERE id = $1").await;
     std::fs::write(
         bob_maildir.join("new/1700000002.third.host"),
         "From: Dan <dan@example.org>\r\nSubject: three\r\n\r\nz\r\n",
     )
     .unwrap();
     state.push_pass().await;
-    wait_for(17).await;
-    sqlx::query("UPDATE rmail.jmap_push_subscriptions SET paused_until = NULL WHERE id = $1")
+    let mut paused = None;
+    for _ in 0..200 {
+        paused = sqlx::query_as::<_, (f64, Option<String>)>(
+            "SELECT extract(epoch FROM paused_until - clock_timestamp())::float8, pushed
+             FROM rmail.jmap_push_subscriptions WHERE id = $1 AND paused_until IS NOT NULL",
+        )
         .bind(&bob_sub)
-        .execute(&app)
+        .fetch_optional(&app)
         .await
         .unwrap();
+        if paused.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (left, pushed) = paused.expect("the failed push paused the subscription");
+    assert!(left > 240.0 && left <= 300.0, "{left}");
+    assert_eq!(pushed, None, "the claim is released");
+    wait_for(17).await;
+    set("UPDATE rmail.jmap_push_subscriptions SET keys = NULL WHERE id = $1").await;
+    state.push_pass().await;
+    wait_for(17).await;
+    set("UPDATE rmail.jmap_push_subscriptions SET paused_until = NULL WHERE id = $1").await;
     state.push_pass().await;
     wait_for(18).await;
     assert_eq!(bob_count().await, 1);

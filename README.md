@@ -200,7 +200,9 @@ because they need DNS and signature downloads.
 - **`JMAP_PUSH_CONTACT`** (default `mailto:` + the postmaster address:
   `POSTMASTER_ADDRESS`, `OUTBOUND_POSTMASTER`, else
   `postmaster@<MAIL_HOSTNAME>`): the VAPID `sub` contact on JMAP push
-  POSTs, a `mailto:` address or an `https:` URL; anything else stops startup.
+  POSTs, a `mailto:` address or an `https:` URL. An invalid
+  `JMAP_PUSH_CONTACT` stops startup; an unusable postmaster address falls
+  back to `postmaster@` the `WEBAUTHN_ORIGIN` host.
 - **ClamAV** reports files over its scan limits and password-protected
   archives; rmail rejects those with 554. Encrypted PDFs still pass.
 - **`LMTP_BIND`** must be a loopback or private address; set
@@ -868,8 +870,9 @@ dependency/            Dependency inventory and CVE audit
   session; only row ids and auth versions are stored, never a secret):
   /get and /set only see that credential's subscriptions (RFC 8620 7.2.1),
   and the pass deletes them once it changes or is revoked (password
-  changed, app password deleted, mailbox disabled or deleted; checked every
-  minute). Signing out of the webmail alone does not end them (webmail
+  changed, app password deleted, mailbox disabled or deleted, a newly
+  activated identity generation; checked every minute). Like webmail
+  sessions, they do not come back when a disabled mailbox is re-enabled. Signing out of the webmail alone does not end them (webmail
   sessions live in memory per instance); a grantless sign-in cannot create
   any. Upgrading to migration 53 drops subscriptions made before it. The URL
   must be `https` and resolve to public addresses only (loopback, private,
