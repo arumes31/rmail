@@ -1324,8 +1324,9 @@ impl Session {
         {
             return Err("6");
         }
-        // A MIME draft (type 4) is the whole message: its headers, body and
-        // files take the place of the stored draft's.
+        // A MIME draft (type 4) is the whole message, filed as sent (only
+        // line ends made CRLF): its headers, body and files take the place
+        // of the stored draft's, and a signed or encrypted one stays intact.
         let mime = data
             .child("AirSyncBase:Body")
             .filter(|_| body_type == Some(Some("4")))
@@ -1339,8 +1340,12 @@ impl Session {
                     .map(|m| crlf_lines(&m))
                     .unwrap_or_default()
             });
+        // Attachment changes beside a MIME body are refused: the MIME is the
+        // whole draft (its files included), so a Delete's FileReference names
+        // a part of the copy it replaces, and an Add would have to rebuild the
+        // phone's message (breaking it when signed).
         if let Some(mime) = &mime
-            && (mime.is_empty() || changes.is_some() || sealed(mime))
+            && (mime.is_empty() || changes.is_some())
         {
             return Err("6");
         }
@@ -1348,12 +1353,25 @@ impl Session {
             Some((uid, _)) => Some(load_message(mailbox, folder, uid).ok_or("8")?),
             None => None,
         };
-        // Fields the phone left out keep their stored value.
-        let raw = match (&mime, &old) {
-            (Some(mime), _) => &mime[..],
-            (None, Some(old)) => &old.raw[..],
-            (None, None) => &[][..],
+        let file_copy = |mailbox: &mut UserMailbox, message: &[u8]| match crate::webmail::file_draft(
+            &self.state.mail_root,
+            &self.address,
+            mailbox,
+            message,
+            replace.map(|(uid, _)| uid),
+        ) {
+            Ok(Some(uid)) => Ok(uid),
+            _ => Err("5"),
         };
+        if let Some(mime) = &mime {
+            return Ok((file_copy(mailbox, mime)?, Vec::new()));
+        }
+        // Rebuilding a signed or encrypted draft from fields would break it.
+        let raw = old.as_ref().map_or(&[][..], |old| &old.raw[..]);
+        if sealed(raw) {
+            return Err("6");
+        }
+        // Fields the phone left out keep their stored value.
         let fields = crate::mime::header_fields(crate::mime::split(raw).0);
         let stored = |header: &str| {
             crate::mime::header(&fields, header)
@@ -1384,7 +1402,7 @@ impl Session {
         // Only the parts used as the body are rebuilt; any other text part stays a file.
         let body_parts = [body_part("text/plain"), body_part("text/html")];
         let is_body_at = |index: usize| body_parts.contains(&Some(index));
-        let (text, html) = match data.child("AirSyncBase:Body").filter(|_| mime.is_none()) {
+        let (text, html) = match data.child("AirSyncBase:Body") {
             Some(body) => {
                 let content = body
                     .child("AirSyncBase:Data")
@@ -1485,16 +1503,7 @@ impl Session {
             },
         )
         .map_err(|_| "6")?;
-        let uid = match crate::webmail::file_draft(
-            &self.state.mail_root,
-            &self.address,
-            mailbox,
-            &message,
-            replace.map(|(uid, _)| uid),
-        ) {
-            Ok(Some(uid)) => uid,
-            _ => return Err("5"),
-        };
+        let uid = file_copy(mailbox, &message)?;
         let shown = replace.map_or(uid, |(_, shown)| shown);
         // The new parts, matched by content, give the added files' references.
         let mut references = Vec::new();
@@ -2604,16 +2613,34 @@ fn sealed(mime: &[u8]) -> bool {
 
 /// `raw` with a fresh Date and Message-ID: a draft goes out later than it
 /// was saved, and each send is a new message.
+/// It goes out as the user: a From that is not exactly the user's address
+/// (a MIME draft is filed as the phone wrote it) becomes the user's, and a
+/// Sender naming anyone else is dropped. Outer headers are outside an
+/// S/MIME signature, so a signed draft stays valid.
+/// shortcut: a send-as alias in From is replaced too (drafts were always
+/// sent from the user's address); keep owned aliases if phones need them.
 fn restamp(raw: &[u8], address: &str) -> Option<Vec<u8>> {
     let (head, body) = crate::mime::split(raw);
+    let own_from = crate::dkim::from_count(raw) == 1
+        && crate::dkim::from_address(raw).is_some_and(|from| from.eq_ignore_ascii_case(address));
+    let fields = crate::mime::header_fields(head);
+    let own_sender = fields
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("sender"))
+        .all(|(_, sender)| addresses(sender) == [address.to_ascii_lowercase()]);
     let text = String::from_utf8_lossy(head);
     let mut kept = String::with_capacity(text.len());
+    if !own_from {
+        kept.push_str(&format!("From: {address}\r\n"));
+    }
     let mut skipping = false;
     for line in text.split_inclusive('\n') {
         if !line.starts_with([' ', '\t']) {
             skipping = line.split_once(':').is_some_and(|(name, _)| {
-                let name = name.trim();
-                name.eq_ignore_ascii_case("date") || name.eq_ignore_ascii_case("message-id")
+                let name = name.trim().to_ascii_lowercase();
+                matches!(name.as_str(), "date" | "message-id")
+                    || (name == "from" && !own_from)
+                    || (name == "sender" && !own_sender)
             });
         }
         if !skipping {
@@ -5709,11 +5736,8 @@ mod tests {
                 "c3",
                 Element::new("AirSync:ApplicationData").with(
                     Element::new("AirSyncBase:Body")
-                        .with(Element::text("AirSyncBase:Type", "4"))
-                        .with(Element::text(
-                            "AirSyncBase:Data",
-                            "Subject: x\r\nContent-Type: multipart/signed; boundary=b\r\n\r\nx",
-                        )),
+                        .with(Element::text("AirSyncBase:Type", "3"))
+                        .with(Element::text("AirSyncBase:Data", "{\\rtf1 x}")),
                 ),
             ));
         let doc = decoded(session.sync(Some(&drafts("1", commands.clone())))).await;
@@ -5738,7 +5762,7 @@ mod tests {
         let added = statuses(&doc);
         assert_eq!(added[0].0, "1");
         assert_eq!(added[1].0, "6", "Send is refused");
-        assert_eq!(added[2].0, "6", "signed MIME bodies are refused");
+        assert_eq!(added[2].0, "6", "RTF bodies are refused");
         let id = added[0].1.clone().unwrap();
         // A retry with the same key answers with the draft already filed.
         let doc = decoded(session.sync(Some(&drafts("1", commands)))).await;
@@ -7098,32 +7122,10 @@ PDF\n--b--\n";
             .unwrap_or_else(|| panic!("{doc:?}"));
         assert_eq!(added.child_text("AirSync:Status"), Some("1"));
         let id = added.child_text("AirSync:ServerId").unwrap().to_owned();
+        // Filed as sent, every header kept; only the line ends become CRLF.
         let saved = folder_files(&maildir.join(".Drafts"));
         assert_eq!(saved.len(), 1);
-        for header in [
-            "To: bob@example.org\r\n",
-            "Cc: carol@example.net\r\n",
-            "Subject: Plan\r\n",
-            "In-Reply-To: <orig@example.org>\r\n",
-        ] {
-            assert!(saved[0].contains(header), "{header}: {}", saved[0]);
-        }
-        assert!(
-            saved[0].contains("ann@example.test") && !saved[0].contains("someone@else.test"),
-            "the sender is the user: {}",
-            saved[0]
-        );
-        let parts = crate::mime::parts(saved[0].as_bytes());
-        assert!(
-            parts
-                .iter()
-                .any(|p| p.media_type == "text/plain" && p.text().contains("Hello Bob"))
-        );
-        assert!(
-            parts
-                .iter()
-                .any(|p| p.filename.as_deref() == Some("a.pdf") && p.body == b"PDF")
-        );
+        assert_eq!(saved[0], mime.replace('\n', "\r\n"));
 
         // A MIME edit replaces the draft under the same ServerId.
         let key = collection(&doc)
@@ -7150,22 +7152,82 @@ PDF\n--b--\n";
         assert_eq!(saved.len(), 1);
         assert!(saved[0].contains("Subject: Second\r\n"), "{}", saved[0]);
         assert!(!saved[0].contains("a.pdf"), "{}", saved[0]);
-        // An HTML-only MIME draft gets its plain text from the HTML.
+
+        // A signed draft is filed byte for byte and sent unchanged, as the
+        // user: a foreign From becomes the user's, a foreign Sender goes.
         let mut mailbox = session.mailbox().unwrap();
-        let html = Element::new("AirSync:Add").with(data(
-            "To: bob@example.org\r\nContent-Type: text/html\r\n\r\n<p>Hi <b>Bob</b></p>\r\n",
-        ));
+        let signed = "From: Someone <someone@else.test>\r\nSender: boss@else.test\r\n\
+To: bob@example.org\r\nX-Custom: kept\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=s\r\n\r\n\
+--s\r\nContent-Type: text/plain\r\n\r\nSigned text\r\n--s\r\n\
+Content-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+MIIB\r\n--s--\r\n";
+        let add = Element::new("AirSync:Add").with(data(signed));
         let (uid, _) = session
-            .save_draft(&mut mailbox, "Drafts", &html, None)
+            .save_draft(&mut mailbox, "Drafts", &add, None)
             .unwrap();
         let stored = load_message(&mailbox, "Drafts", uid).unwrap();
-        let parts = crate::mime::parts(&stored.raw);
+        assert_eq!(stored.raw, signed.as_bytes());
+        // A field edit would rebuild (and break) it; attachment changes
+        // beside a MIME body are refused too.
+        let edit = Element::new("AirSync:Change").with(
+            Element::new("AirSync:ApplicationData").with(Element::text("Email:Subject", "New")),
+        );
+        assert_eq!(
+            session
+                .save_draft(&mut mailbox, "Drafts", &edit, Some((uid, uid)))
+                .unwrap_err(),
+            "6"
+        );
+        let with_files = Element::new("AirSync:Add").with(
+            data(signed).with(
+                Element::new("AirSyncBase:Attachments").with(
+                    Element::new("AirSyncBase:Add")
+                        .with(Element::text("AirSyncBase:ClientId", "f"))
+                        .with(Element::text("AirSyncBase:DisplayName", "x.txt"))
+                        .with(Element::text("AirSyncBase:Content", "x")),
+                ),
+            ),
+        );
+        assert_eq!(
+            session
+                .save_draft(&mut mailbox, "Drafts", &with_files, None)
+                .unwrap_err(),
+            "6"
+        );
+        session.send_draft(&mut mailbox, "Drafts", uid).unwrap();
+        let sent = session
+            .state
+            .outbox
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, ["bob@example.org"]);
+        let out = String::from_utf8(sent[0].1.clone()).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            body,
+            signed.split_once("\r\n\r\n").unwrap().1,
+            "body unchanged"
+        );
+        assert!(head.contains("From: ann@example.test\r\n"), "{head}");
+        assert!(!head.contains("else.test"), "{head}");
+        assert!(head.contains("X-Custom: kept\r\n"), "{head}");
         assert!(
-            parts
-                .iter()
-                .any(|p| p.media_type == "text/plain" && p.text().contains("Hi Bob")),
-            "{}",
-            String::from_utf8_lossy(&stored.raw)
+            load_message(&mailbox, "Drafts", uid).is_none(),
+            "sent drafts go"
+        );
+        // The user's own From (with its name) and Sender stay.
+        let own = "From: Ann <ann@example.test>\r\nSender: ann@example.test\r\nX: y\r\n\r\nz\r\n";
+        let restamped =
+            String::from_utf8(restamp(own.as_bytes(), "ann@example.test").unwrap()).unwrap();
+        assert!(
+            restamped.contains("From: Ann <ann@example.test>\r\nSender: ann@example.test\r\n")
+                && restamped.matches("From:").count() == 1,
+            "{restamped}"
         );
     }
 
