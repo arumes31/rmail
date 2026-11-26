@@ -17,10 +17,11 @@
 //! Email/query, Email/get, Email/set (create, keywords, mailboxIds, destroy),
 //! Email/import, Email/changes, Thread/get, Thread/changes, Identity/get,
 //! EmailSubmission/get, /query and /set (sent through the webmail's
-//! submission path). `*/changes` only answer "nothing changed" for the
+//! submission path), PushSubscription/get and /set (with a database; see
+//! [`push`]). `*/changes` only answer "nothing changed" for the
 //! current state, otherwise `cannotCalculateChanges`.
 //! Not supported: Mailbox/query, Email/copy, Email/parse, SearchSnippet,
-//! PushSubscription, `bodyStructure` on get, `headers` and `header:*`.
+//! `bodyStructure` on get, `headers` and `header:*`.
 //!
 //! Ids: Mailbox `F` + base64url(folder name); Email `M` + 24 hex digits of
 //! SHA-256 of the Maildir unique name, which a move keeps (a copy gets a new
@@ -47,11 +48,14 @@ use crate::webmail::WebmailState;
 
 mod events;
 mod mail;
+mod push;
 mod submission;
 #[cfg(test)]
 mod tests;
 mod upload;
 mod write;
+
+pub use push::PushLog;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -83,6 +87,7 @@ pub struct JmapState {
     streams: &'static crate::webmail::BodySlots,
     blobs: upload::Blobs,
     submissions: submission::Submissions,
+    push: Arc<push::Push>,
 }
 
 /// Uploads buffered at once, server-wide and per account.
@@ -103,7 +108,15 @@ impl JmapState {
             streams: &STREAMS,
             blobs: upload::Blobs::default(),
             submissions: submission::Submissions::default(),
+            push: Arc::new(push::Push::new(None)),
         }
+    }
+
+    /// Record push POSTs instead of sending them (a test seam).
+    pub fn capture_pushes(mut self) -> (Self, PushLog) {
+        let log = PushLog::default();
+        self.push = Arc::new(push::Push::new(Some(log.clone())));
+        (self, log)
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -484,6 +497,20 @@ fn dispatch(
                     "unknownMethod",
                     "add urn:ietf:params:jmap:core to using",
                 ))
+            };
+        }
+        // Per sign-in, not per account (RFC 8620 7.2): no accountId.
+        "PushSubscription/get" | "PushSubscription/set" => {
+            if !using.iter().any(|u| u == CORE) {
+                return Err(error(
+                    "unknownMethod",
+                    "add urn:ietf:params:jmap:core to using",
+                ));
+            }
+            return if name == "PushSubscription/get" {
+                push::push_get(context, &args)
+            } else {
+                push::push_set(context, &args)
             };
         }
         "Mailbox/get" => mail::mailbox_get,

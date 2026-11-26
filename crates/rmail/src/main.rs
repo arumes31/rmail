@@ -711,10 +711,11 @@ async fn serve() -> Result<(), String> {
             Ok(_) => return Err("JMAP_ENABLED must be true or false".into()),
         };
         if jmap_enabled {
-            user_router = user_router.merge(
-                std::sync::Arc::new(rmail::jmap::JmapState::new(webmail.clone(), &device_origin))
-                    .router(),
-            );
+            let jmap =
+                std::sync::Arc::new(rmail::jmap::JmapState::new(webmail.clone(), &device_origin));
+            // PushSubscription StateChanges (with a database only).
+            jmap.spawn_push();
+            user_router = user_router.merge(jmap.router());
         }
         // Sessions of disabled, deleted or re-keyed mailboxes end within a minute.
         let user_router = users.clone().with_session_check(user_router);

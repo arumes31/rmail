@@ -25,9 +25,9 @@ const MAX_PING: u64 = 300;
 /// at most this often.
 const UNKNOWN_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 
-type Tokens = Vec<(String, Option<Vec<SystemTime>>)>;
+pub(super) type Tokens = Vec<(String, Option<Vec<SystemTime>>)>;
 
-fn tokens(mailbox: &UserMailbox) -> Option<Tokens> {
+pub(super) fn tokens(mailbox: &UserMailbox) -> Option<Tokens> {
     Some(
         mailbox
             .entries()
@@ -42,10 +42,24 @@ fn tokens(mailbox: &UserMailbox) -> Option<Tokens> {
 }
 
 /// The Mailbox and Email states, as Mailbox/get and Email/get report them.
-fn states(mailbox: &UserMailbox) -> Option<(String, String)> {
+pub(super) fn states(mailbox: &UserMailbox) -> Option<(String, String)> {
     let mailbox_state = super::mail::mailboxes(mailbox, Some(&[])).ok()?.1;
     let email_state = super::mail::build_index(mailbox).ok()?.state;
     Some((mailbox_state, email_state))
+}
+
+/// The `changed` map for new states, filtered by `types` (`None`: every type).
+pub(super) fn changed(
+    types: Option<&[String]>,
+    (mailbox, email): &(String, String),
+) -> Map<String, Value> {
+    let mut changed = Map::new();
+    for (kind, value) in [("Mailbox", mailbox), ("Email", email), ("Thread", email)] {
+        if types.is_none_or(|types| types.iter().any(|t| t == kind)) {
+            changed.insert(kind.to_owned(), Value::from(value.clone()));
+        }
+    }
+    changed
 }
 
 struct Stream {
@@ -71,21 +85,8 @@ struct Stream {
 }
 
 impl Stream {
-    fn wants(&self, kind: &str) -> bool {
-        self.types
-            .as_ref()
-            .is_none_or(|types| types.iter().any(|t| t == kind))
-    }
-
-    /// The `changed` map for new states, filtered by `types`.
-    fn changed(&self, (mailbox, email): &(String, String)) -> Map<String, Value> {
-        let mut changed = Map::new();
-        for (kind, value) in [("Mailbox", mailbox), ("Email", email), ("Thread", email)] {
-            if self.wants(kind) {
-                changed.insert(kind.to_owned(), Value::from(value.clone()));
-            }
-        }
-        changed
+    fn changed(&self, states: &(String, String)) -> Map<String, Value> {
+        changed(self.types.as_deref(), states)
     }
 
     fn state_change(&self, changed: Map<String, Value>) -> String {

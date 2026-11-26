@@ -1,0 +1,365 @@
+//! Fresh-PostgreSQL contract for JMAP PushSubscription (RFC 8620 7.2):
+//! create with a PushVerification POST, verification, get never showing the
+//! url, keys or an unproven code, the background pass pushing StateChanges
+//! (filtered by `types`, once per change), Web Push encryption, the per-user
+//! cap, destroy and expiry. POSTs are captured, never sent.
+//!
+//! Runs only with the isolated lab roles `RMAIL_TEST_MIGRATOR_URL` and
+//! `RMAIL_TEST_APP_URL`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use base64::Engine as _;
+use rmail::smtp_auth::{SmtpAuthPolicy, SmtpAuthenticator};
+use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection, PgConnection};
+use tower::ServiceExt;
+
+// Public synthetic fixture (password "Rmail-synthetic-login-42").
+const HASH: &str = "$6$RmailTest$A0HFsx5HTY7xieXJ0p3aMY31hsWNK5ERSne/qOtV49iqc6XNG/omJ1r85z8gh/S5wltC15YoffoBdMMv3Ne5N.";
+
+async fn exec(db: &mut PgConnection, sql: &'static str) {
+    sqlx::query(sql)
+        .execute(&mut *db)
+        .await
+        .unwrap_or_else(|error| panic!("{error}: {sql}"));
+}
+
+fn policy() -> SmtpAuthPolicy {
+    SmtpAuthPolicy {
+        total_timeout: Duration::from_secs(30),
+        ..SmtpAuthPolicy::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires fresh isolated PostgreSQL and app role env"]
+async fn jmap_push_postgres_contract() {
+    let migrator = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("migrator URL");
+    rmail::migration::run(&migrator).await.expect("migrations");
+    let mut owner = PgConnection::connect(&migrator).await.expect("owner");
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.identity_imports
+            (source_key,codec_version,descriptor,fingerprint,table_count,row_count)
+         VALUES('jmap-contract',1,decode('00','hex'),decode(repeat('00',32),'hex'),2,2)",
+    )
+    .await;
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.identity_import_rows(import_id,table_ordinal,ordinal,payload)
+         SELECT i.id,t,n,decode('00','hex')
+            FROM rmail.identity_imports i, generate_series(0,1) t, generate_series(0,1) n
+            WHERE i.source_key='jmap-contract'",
+    )
+    .await;
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.identity_generations
+            (import_id,mapping,projection_version,domain_count,user_count,status)
+         SELECT id,decode('00','hex'),1,1,1,'active'
+            FROM rmail.identity_imports WHERE source_key='jmap-contract'",
+    )
+    .await;
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.identity_domains
+            (generation_id,import_id,source_table_ordinal,source_row_ordinal,name,
+             disabled,domain_bin,domain_bin_address,forward,forward_domain)
+         SELECT g.id,g.import_id,0,0,'example.test',false,false,NULL,false,NULL
+            FROM rmail.identity_generations g
+            JOIN rmail.identity_imports i ON i.id=g.import_id AND i.source_key='jmap-contract'",
+    )
+    .await;
+    exec(
+        &mut owner,
+        "INSERT INTO rmail.identity_users
+            (generation_id,import_id,source_table_ordinal,source_row_ordinal,address,
+             username,password,home,uid,domain_name,disabled,redirect_only,
+             redirect_to_legacy,discard)
+         SELECT g.id,g.import_id,1,0,'alice@example.test','alice','x','/synthetic',
+                10001,'example.test',false,false,NULL,false
+            FROM rmail.identity_generations g
+            JOIN rmail.identity_imports i ON i.id=g.import_id AND i.source_key='jmap-contract'",
+    )
+    .await;
+    exec(
+        &mut owner,
+        "UPDATE rmail.identity_activation SET generation_id=(SELECT g.id
+            FROM rmail.identity_generations g JOIN rmail.identity_imports i
+            ON i.id=g.import_id WHERE i.source_key='jmap-contract')",
+    )
+    .await;
+    sqlx::query("UPDATE rmail.identity_users SET password=$1 WHERE address='alice@example.test'")
+        .bind(HASH)
+        .execute(&mut owner)
+        .await
+        .expect("alice password");
+
+    let app_url = std::env::var("RMAIL_TEST_APP_URL").expect("app URL");
+    let app = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&app_url)
+        .await
+        .expect("app pool");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mail_root = dir.path().join("mail");
+    let maildir = mail_root.join("example.test").join("alice").join("Maildir");
+    for sub in ["cur", "new", "tmp"] {
+        std::fs::create_dir_all(maildir.join(sub)).unwrap();
+    }
+    std::fs::write(
+        maildir.join("new/1700000000.first.host"),
+        "From: Bob <bob@example.org>\r\nSubject: one\r\n\r\nx\r\n",
+    )
+    .unwrap();
+    let held = Arc::new(
+        rmail::alias_forward::QueueForwarder::new(
+            rmail::queue_spool::QueueSpool::create(dir.path().join("queue")).unwrap(),
+            rmail::queue_spool::QueuePolicy::default(),
+        )
+        .unwrap(),
+    );
+    let users = Arc::new(rmail::user_quarantine::UserQuarantineState::new(
+        Arc::new(
+            rmail::quarantine_store::QuarantineStore::open(&dir.path().join("q"), held).unwrap(),
+        ),
+        SmtpAuthenticator::new(&app_url, policy()).expect("authenticator"),
+        rmail::submit::default_throttle(),
+    ));
+    let webmail = rmail::webmail::WebmailState::new(users, mail_root, None).with_pool(app.clone());
+    let (state, log) = rmail::jmap::JmapState::new(Arc::new(webmail), "https://mail.example.test")
+        .capture_pushes();
+    let state = Arc::new(state);
+    let router = state.clone().router();
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD
+            .encode("alice@example.test:Rmail-synthetic-login-42")
+    );
+    let api = |calls: Value| {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/jmap/api")
+            .header(header::AUTHORIZATION, basic.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"using": ["urn:ietf:params:jmap:core"], "methodCalls": calls}).to_string(),
+            ))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            body["methodResponses"][0].clone()
+        }
+    };
+    // Captured POSTs arrive from spawned tasks.
+    let wait_for = |count: usize| {
+        let log = log.clone();
+        async move {
+            for _ in 0..200 {
+                if log.lock().unwrap().len() >= count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            // Nothing beyond what was expected trickles in.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let pushes = log.lock().unwrap().clone();
+            assert_eq!(pushes.len(), count, "{pushes:?}");
+            pushes
+        }
+    };
+    let body_of = |push: &(String, String, Vec<u8>)| -> Value {
+        serde_json::from_slice(&push.2).expect("JSON push")
+    };
+
+    // Create: the server sets the id and lowers `expires` to its maximum.
+    let response = api(json!([["PushSubscription/set", {"create": {"a": {
+        "deviceClientId": "phone-1",
+        "url": "https://1.1.1.1/push/alice?token=t",
+        "types": ["Email"],
+        "expires": "2999-01-01T00:00:00Z",
+    }}}, "s"]]))
+    .await;
+    assert_eq!(response[0], "PushSubscription/set", "{response}");
+    let created = &response[1]["created"]["a"];
+    let id = created["id"].as_str().unwrap().to_owned();
+    let expires = created["expires"].as_str().unwrap();
+    assert!(expires < "2999", "{expires}");
+    assert!(created.get("verificationCode").is_none());
+    let pushes = wait_for(1).await;
+    assert_eq!(pushes[0].0, "https://1.1.1.1/push/alice?token=t");
+    assert!(pushes[0].1.contains("Content-Type: application/json\r\n"));
+    assert!(pushes[0].1.contains("TTL: "));
+    let verification = body_of(&pushes[0]);
+    assert_eq!(verification["@type"], "PushVerification");
+    assert_eq!(verification["pushSubscriptionId"], id.as_str());
+    let code = verification["verificationCode"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Get never shows the url, keys, or a code the client has not proven.
+    let response = api(json!([["PushSubscription/get", {"ids": null}, "g"]])).await;
+    let list = response[1]["list"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], id.as_str());
+    assert_eq!(list[0]["deviceClientId"], "phone-1");
+    assert_eq!(list[0]["verificationCode"], Value::Null);
+    assert_eq!(list[0]["types"], json!(["Email"]));
+    assert!(list[0].get("url").is_none() && list[0].get("keys").is_none());
+    let response = api(json!([["PushSubscription/get", {"properties": ["url"]}, "g"]])).await;
+    assert_eq!(response[0], "error");
+    assert_eq!(response[1]["type"], "forbidden");
+
+    // Unverified: the pass sends nothing.
+    state.push_pass().await;
+    wait_for(1).await;
+
+    let response = api(json!([["PushSubscription/set", {"update": {
+        id.clone(): {"verificationCode": "0".repeat(32)},
+    }}, "s"]]))
+    .await;
+    assert_eq!(response[1]["notUpdated"][&id]["type"], "invalidProperties");
+    let response = api(json!([["PushSubscription/set", {"update": {
+        id.clone(): {"url": "https://1.1.1.1/other"},
+    }}, "s"]]))
+    .await;
+    assert_eq!(response[1]["notUpdated"][&id]["type"], "invalidProperties");
+    let response = api(json!([["PushSubscription/set", {"update": {
+        id.clone(): {"verificationCode": code.clone()},
+    }}, "s"]]))
+    .await;
+    assert!(response[1]["updated"][&id].is_null(), "{response}");
+    let response = api(json!([["PushSubscription/get", {"ids": [id.clone()]}, "g"]])).await;
+    assert_eq!(response[1]["list"][0]["verificationCode"], code.as_str());
+
+    // Verified: the current state once, filtered to the requested types.
+    state.push_pass().await;
+    let pushes = wait_for(2).await;
+    let change = body_of(&pushes[1]);
+    assert_eq!(change["@type"], "StateChange");
+    let changed = change["changed"].as_object().unwrap();
+    assert_eq!(changed.len(), 1);
+    let (account, types) = changed.iter().next().unwrap();
+    assert!(account.starts_with('A'));
+    assert_eq!(
+        types.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["Email"]
+    );
+    let first_state = types["Email"].clone();
+    state.push_pass().await;
+    wait_for(2).await;
+
+    // New mail moves the Email state: one more StateChange.
+    std::fs::write(
+        maildir.join("new/1700000001.second.host"),
+        "From: Carol <carol@example.org>\r\nSubject: two\r\n\r\ny\r\n",
+    )
+    .unwrap();
+    state.push_pass().await;
+    let pushes = wait_for(3).await;
+    let change = body_of(&pushes[2]);
+    assert_ne!(change["changed"][account]["Email"], first_state);
+
+    // Private, local and plain-http targets are refused before any POST.
+    let response = api(json!([["PushSubscription/set", {"create": {
+        "private": {"deviceClientId": "x", "url": "https://10.0.0.1/push"},
+        "loopback": {"deviceClientId": "x", "url": "https://[::1]/push"},
+        "http": {"deviceClientId": "x", "url": "http://1.1.1.1/push"},
+        "code": {"deviceClientId": "x", "url": "https://1.1.1.1/p", "verificationCode": "x"},
+        "badkeys": {"deviceClientId": "x", "url": "https://1.1.1.1/p", "keys": {"p256dh": "AA", "auth": "AA"}},
+    }}, "s"]]))
+    .await;
+    let not_created = response[1]["notCreated"].as_object().unwrap();
+    assert_eq!(not_created.len(), 5, "{response}");
+    for refusal in not_created.values() {
+        assert_eq!(refusal["type"], "invalidProperties", "{refusal}");
+    }
+    wait_for(3).await;
+
+    // With keys, every POST is RFC 8291 encrypted.
+    let rng = ring::rand::SystemRandom::new();
+    let ua =
+        ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).unwrap();
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let response = api(json!([["PushSubscription/set", {"create": {"k": {
+        "deviceClientId": "browser-1",
+        "url": "https://1.1.1.1/webpush",
+        "keys": {"p256dh": b64(ua.compute_public_key().unwrap().as_ref()), "auth": b64(&[9; 16])},
+    }}}, "s"]]))
+    .await;
+    assert!(response[1]["created"]["k"]["id"].is_string(), "{response}");
+    let pushes = wait_for(4).await;
+    assert!(pushes[3].1.contains("Content-Encoding: aes128gcm\r\n"));
+    assert_eq!(&pushes[3].2[16..21], &[0, 0, 16, 0, 65]);
+    assert!(serde_json::from_slice::<Value>(&pushes[3].2).is_err());
+
+    // At most ten per user.
+    let mut create = serde_json::Map::new();
+    for n in 0..9 {
+        create.insert(
+            format!("c{n}"),
+            json!({"deviceClientId": format!("d{n}"), "url": "https://1.1.1.1/many"}),
+        );
+    }
+    let response = api(json!([["PushSubscription/set", {"create": create}, "s"]])).await;
+    assert_eq!(response[1]["created"].as_object().unwrap().len(), 8);
+    let refused = response[1]["notCreated"].as_object().unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused.values().next().unwrap()["type"], "overQuota");
+    let created_ids: Vec<String> = response[1]["created"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .collect();
+    wait_for(12).await;
+
+    // Destroy.
+    let response = api(json!([["PushSubscription/set", {
+        "destroy": [created_ids[0].clone(), "Pnope"],
+    }, "s"]]))
+    .await;
+    assert_eq!(response[1]["destroyed"], json!([created_ids[0].clone()]));
+    assert_eq!(response[1]["notDestroyed"]["Pnope"]["type"], "notFound");
+
+    // An expired subscription is gone at the next pass.
+    sqlx::query(
+        "UPDATE rmail.jmap_push_subscriptions SET expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&app)
+    .await
+    .unwrap();
+    state.push_pass().await;
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rmail.jmap_push_subscriptions WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&app)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+    let response = api(json!([["PushSubscription/get", {"ids": [id.clone()]}, "g"]])).await;
+    assert_eq!(response[1]["notFound"], json!([id]));
+    wait_for(12).await;
+}
