@@ -245,8 +245,8 @@ async fn jmap_submission_postgres_contract() {
             "mailboxIds": {drafts.clone(): true},
             "keywords": {"$draft": true, "$seen": true},
             "from": [{"name": "Alice", "email": "alice@example.test"}],
-            "to": [{"email": "bob@remote.example"}],
-            "bcc": [{"email": "carol@remote.example"}],
+            "to": [{"name": "Bob B", "email": "bob@remote.example"}, {"name": "Doe, Dave", "email": "dave@remote.example"}],
+            "bcc": [{"name": "Carol C", "email": "carol@remote.example"}, {"name": "Erin \"E\"", "email": "erin@remote.example"}],
             "subject": "Hello from JMAP",
             "textBody": [{"partId": "t", "type": "text/plain"}],
             "bodyValues": {"t": {"value": "Hi Bob"}},
@@ -291,12 +291,20 @@ async fn jmap_submission_postgres_contract() {
         recipients,
         &vec![
             "bob@remote.example".to_owned(),
-            "carol@remote.example".to_owned()
+            "carol@remote.example".to_owned(),
+            "dave@remote.example".to_owned(),
+            "erin@remote.example".to_owned(),
         ]
     );
     let text = String::from_utf8_lossy(message);
     assert!(text.contains("Subject: Hello from JMAP"), "{text}");
     assert!(!text.to_ascii_lowercase().contains("bcc:"), "{text}");
+    // The folded, named Bcc header is gone entirely, continuation included.
+    assert!(!text.contains("carol") && !text.contains("erin"), "{text}");
+    assert!(
+        text.contains("\"Doe, Dave\" <dave@remote.example>"),
+        "{text}"
+    );
     // The draft moved to Sent.
     assert_eq!(
         std::fs::read_dir(maildir.join(".Drafts/cur"))
