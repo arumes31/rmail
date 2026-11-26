@@ -294,7 +294,12 @@ fn virtual_size(unique: &str) -> Option<u64> {
 /// bare LF (imported Poste.io mail does) and converts when serving; sent as
 /// is, clients such as iOS Mail fail to parse the header and show an empty
 /// message from 1970. Only bare LF changes, so the result matches `W=`.
+/// A message with NUL (BINARY APPEND) stays byte-exact: the session serves
+/// non-BINARY items from its textual form (`imap_mime::textual`).
 fn crlf(raw: Vec<u8>) -> Vec<u8> {
+    if raw.contains(&0) {
+        return raw;
+    }
     let bare_lf = |i: usize| raw[i] == b'\n' && (i == 0 || raw[i - 1] != b'\r');
     let bare = (0..raw.len()).filter(|&i| bare_lf(i)).count();
     if bare == 0 {

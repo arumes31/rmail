@@ -477,9 +477,115 @@ pub fn bodystructure(node: &Node<'_>, extensible: bool) -> String {
     out
 }
 
+/// A message as non-BINARY FETCH and POP3 send it. Only a BINARY literal8
+/// may carry NUL (RFC 9051 4.3, RFC 3516), so each leaf body with NUL is
+/// sent base64-encoded (its Content-Transfer-Encoding replaced) and line
+/// ends become CRLF; BINARY decodes that back to the stored bytes. `None`
+/// when `raw` has no NUL: it is sent as stored.
+pub fn textual(raw: &[u8]) -> Option<Vec<u8>> {
+    raw.contains(&0).then(|| transcode(raw).0)
+}
+
+/// Whether a NUL in `raw` sits where no encoding can carry it: a header, a
+/// multipart preamble, or a base64 / quoted-printable body. APPEND refuses
+/// those (`[UNKNOWN-CTE]`); a binary body is fine.
+pub fn unencodable_nul(raw: &[u8]) -> bool {
+    raw.contains(&0) && transcode(raw).1
+}
+
+/// `(textual form, a NUL had to be replaced)`. A stored message APPEND did
+/// not check (an LMTP delivery) still never sends NUL: it becomes `?`.
+fn transcode(raw: &[u8]) -> (Vec<u8>, bool) {
+    fn leaves<'n, 'a>(node: &'n Node<'a>, out: &mut Vec<&'n Node<'a>>) {
+        if let Some(message) = &node.message {
+            leaves(message, out);
+        } else if node.children.is_empty() {
+            if node.body.contains(&0) {
+                out.push(node);
+            }
+        } else {
+            node.children.iter().for_each(|child| leaves(child, out));
+        }
+    }
+    let root = parse(raw);
+    let mut nodes = Vec::new();
+    leaves(&root, &mut nodes);
+    let base = raw.as_ptr() as usize;
+    let mut out = Vec::with_capacity(raw.len() / 3 * 4 + 64);
+    let mut at = 0;
+    for node in nodes {
+        let fields = crate::mime::header_fields(node.header);
+        let encoding = crate::mime::header(&fields, "content-transfer-encoding")
+            .unwrap_or("7bit")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(encoding.as_str(), "7bit" | "8bit" | "binary" | "") {
+            continue;
+        }
+        // Both are slices of `raw` (a body with NUL is never the empty default).
+        let start = node.header.as_ptr() as usize - base;
+        let end = node.body.as_ptr() as usize - base + node.body.len();
+        out.extend_from_slice(&raw[at..start]);
+        let mut skipping = false;
+        for line in node.header.split_inclusive(|byte| *byte == b'\n') {
+            let folded = line
+                .first()
+                .is_some_and(|byte| matches!(byte, b' ' | b'\t'));
+            if !folded {
+                skipping = line.len() >= 26
+                    && line[..26].eq_ignore_ascii_case(b"content-transfer-encoding:");
+            }
+            if !skipping {
+                out.extend_from_slice(line);
+            }
+        }
+        out.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n\r\n");
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, node.body);
+        for (index, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+            if index > 0 {
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(chunk);
+        }
+        at = end;
+    }
+    out.extend_from_slice(&raw[at..]);
+    let mut out = crate::maildir_pop3::canonicalize(&out).unwrap_or_default();
+    let lossy = out.contains(&0);
+    for byte in out.iter_mut().filter(|byte| **byte == 0) {
+        *byte = b'?';
+    }
+    (out, lossy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn textual_form_base64_encodes_binary_bodies_only() {
+        let raw = b"Subject: b\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nplain\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n\x00\n\r\x01\r\n--x--\r\n";
+        assert_eq!(textual(b"Subject: a\r\n\r\nno nul\n"), None);
+        let text = textual(raw).unwrap();
+        assert!(!text.contains(&0));
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nAAoNAQ==\r\n--x--\r\n"),
+            "{text}"
+        );
+        assert!(!text.contains("binary"), "{text}");
+        assert!(text.contains("\r\n\r\nplain\r\n--x\r\n"), "{text}");
+        assert!(!unencodable_nul(raw));
+        // A NUL in a header or a base64 body cannot be carried.
+        assert!(unencodable_nul(b"Subject: \x00\r\n\r\nbody\r\n"));
+        assert!(unencodable_nul(
+            b"Content-Transfer-Encoding: base64\r\n\r\nAA\x00\r\n"
+        ));
+        assert_eq!(
+            textual(b"Subject: \x00\r\n\r\n").unwrap(),
+            b"Subject: ?\r\n\r\n"
+        );
+    }
 
     const MIXED: &[u8] = b"From: \"Ann B\" <ann@example.com>\r\nTo: bob@example.org, \"C, D\" <cd@example.net>\r\nSubject: Hi\r\nMessage-ID: <m1@example.com>\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\npreamble\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\nthere\r\n--b1\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nUERG\r\n--b1\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nContent-Type: text/plain\r\n\r\ninner body\r\n--b1--\r\nepilogue\r\n";
 

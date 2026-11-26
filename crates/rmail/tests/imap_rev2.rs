@@ -79,8 +79,7 @@ fn capabilities_list_rev2_and_the_new_extensions() {
     ] {
         assert!(caps.contains(wanted), "{wanted} missing: {caps}");
     }
-    // Only the FETCH side of BINARY (IMAP4rev2) is there; APPEND refuses NUL.
-    assert!(!caps.contains(" BINARY"), "{caps}");
+    assert!(caps.contains(" BINARY "), "{caps}");
 }
 
 #[test]
@@ -243,12 +242,111 @@ fn binary_fetch_decodes_parts_and_accepts_literal8() {
     // BINARY (not PEEK) marks the message read.
     let seen = reply(&mut session, "f5 FETCH 1 (BINARY[1] FLAGS)\r\n");
     assert!(seen.contains("\\Seen"), "{seen}");
-    // A literal8 parses, but NUL bytes are refused: IMAP4rev1 clients would
-    // get them in plain literals.
+    // A NUL in a header has no carrier, even in a literal8.
     let appended = text(session.receive(b"p1 APPEND INBOX ~{14}\r\nSubject: \x00\r\n\r\n\r\n"));
-    assert!(appended.contains("p1 NO [CANNOT]"), "{appended}");
+    assert!(appended.contains("p1 NO [UNKNOWN-CTE]"), "{appended}");
     let appended = text(session.receive(b"p2 APPEND INBOX ~{14}\r\nSubject: x\r\n\r\n\r\n"));
     assert!(appended.contains("p2 OK"), "{appended}");
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The `{n}`/`~{n}` literal that follows `item ` in a FETCH response.
+fn literal_after<'a>(response: &'a [u8], item: &str) -> (bool, &'a [u8]) {
+    let at = find(response, format!("{item} ").as_bytes()).expect(item) + item.len() + 1;
+    let binary = response[at] == b'~';
+    let open = at + usize::from(binary) + 1;
+    let close = open + find(&response[open..], b"}").unwrap();
+    let size: usize = std::str::from_utf8(&response[open..close])
+        .unwrap()
+        .parse()
+        .unwrap();
+    (binary, &response[close + 3..close + 3 + size])
+}
+
+#[test]
+fn binary_append_is_stored_exactly_and_fetched_without_nul_elsewhere() {
+    let (_root, path, _) = inbox_with(&[]);
+    let payload: &[u8] = b"\x00\x01\nbare lf\rbare cr\r\n\xff\x00";
+    let mut message = b"Subject: bin\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n".to_vec();
+    message.extend_from_slice(payload);
+    message.extend_from_slice(b"\r\n--b--\r\n");
+    let mut session = session(&path);
+    // A plain literal may not carry NUL (RFC 9051 4.3).
+    let mut plain = format!("p0 APPEND INBOX {{{}}}\r\n", message.len()).into_bytes();
+    plain.extend_from_slice(&message);
+    plain.extend_from_slice(b"\r\n");
+    let refused = text(session.receive(&plain));
+    assert!(refused.contains("p0 BAD"), "{refused}");
+    let mut append = format!("p1 APPEND INBOX ~{{{}}}\r\n", message.len()).into_bytes();
+    append.extend_from_slice(&message);
+    append.extend_from_slice(b"\r\n");
+    let appended = text(session.receive(&append));
+    assert!(appended.contains("p1 OK [APPENDUID"), "{appended}");
+    // Stored byte for byte.
+    let stored: Vec<_> = std::fs::read_dir(path.join("new"))
+        .unwrap()
+        .chain(std::fs::read_dir(path.join("cur")).unwrap())
+        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(stored, vec![message.clone()]);
+
+    reply(&mut session, "s1 SELECT INBOX\r\n");
+    let whole = session
+        .receive(b"f1 FETCH 1 (BINARY.PEEK[] BINARY.SIZE[] BINARY.PEEK[2] BINARY.SIZE[2])\r\n")
+        .concat();
+    assert_eq!(literal_after(&whole, "BINARY[]"), (true, &message[..]));
+    assert_eq!(literal_after(&whole, "BINARY[2]"), (true, payload));
+    let shown = String::from_utf8_lossy(&whole);
+    assert!(
+        shown.contains(&format!("BINARY.SIZE[] {}", message.len())),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("BINARY.SIZE[2] {}", payload.len())),
+        "{shown}"
+    );
+
+    // Everything else is NUL-free: the binary part goes out base64-encoded,
+    // and RFC822.SIZE matches BODY[] with or without the body loaded.
+    let text_items = session
+        .receive(b"f2 FETCH 1 (RFC822.SIZE BODY.PEEK[] BODY.PEEK[2] BODYSTRUCTURE RFC822.TEXT)\r\n")
+        .concat();
+    assert!(
+        !text_items.contains(&0),
+        "{}",
+        String::from_utf8_lossy(&text_items)
+    );
+    let (binary, body) = literal_after(&text_items, "BODY[]");
+    assert!(!binary);
+    let shown = String::from_utf8_lossy(&text_items);
+    assert!(
+        shown.contains(&format!("RFC822.SIZE {}", body.len())),
+        "{shown}"
+    );
+    assert!(shown.contains("\"BASE64\""), "{shown}");
+    let (_, part) = literal_after(&text_items, "BODY[2]");
+    use base64::Engine as _;
+    let part: Vec<u8> = part
+        .iter()
+        .copied()
+        .filter(|b| !b"\r\n".contains(b))
+        .collect();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(part)
+            .unwrap(),
+        payload
+    );
+    let mut fresh = self::session(&path);
+    reply(&mut fresh, "s2 EXAMINE INBOX\r\n");
+    let size = reply(&mut fresh, "f3 FETCH 1 (RFC822.SIZE)\r\n");
+    assert!(
+        size.contains(&format!("RFC822.SIZE {})", body.len())),
+        "{size}"
+    );
 }
 
 #[test]

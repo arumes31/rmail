@@ -607,9 +607,13 @@ dependency/            Dependency inventory and CVE audit
   IMAP4rev2 (RFC 9051) next to IMAP4rev1: after `ENABLE IMAP4rev2` SEARCH
   answers ESEARCH, SELECT adds the mailbox's LIST reply and `[CLOSED]`, and
   RECENT is no longer sent. Also UNSELECT, ESEARCH and SEARCHRES
-  (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), the FETCH side of BINARY that
-  IMAP4rev2 includes (decoded `BINARY[part]`, `BINARY.SIZE`; the BINARY
-  capability is not offered, as APPEND refuses NUL bytes), SASL-IR,
+  (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), BINARY (decoded `BINARY[part]`,
+  `BINARY.SIZE`, and `APPEND ... ~{n}` of messages whose binary body parts
+  contain NUL bytes: stored byte for byte, returned as a literal8 by
+  `BINARY[]`/`BINARY[part]`, while BODY/RFC822/BODYSTRUCTURE and POP3 send
+  those parts base64-encoded, with RFC822.SIZE matching; a NUL in a header
+  is refused with `[UNKNOWN-CTE]`, and a plain `{n}` literal with NUL is
+  BAD), SASL-IR,
   UTF8=ACCEPT (UTF-8 mailbox names and `APPEND ... UTF8 (~{n})`; names stay
   modified UTF-7 on disk, as Dovecot keeps them, so older clients see the
   same folders; a stored name that is not canonical modified UTF-7, such as

@@ -20,8 +20,10 @@
 //! SELECT, drops `RECENT` and makes mailbox names UTF-8 (as UTF8=ACCEPT,
 //! RFC 6855, does; names stay modified UTF-7 in storage, see
 //! [`crate::imap_utf7`]). Also: UNSELECT, ESEARCH/SEARCHRES (`RETURN (...)`,
-//! `$`), BINARY fetch and `~{n}` literals, COMPRESS=DEFLATE (the listener
-//! wraps the stream) and NOTIFY (RFC 5465, polled like IDLE).
+//! `$`), BINARY (RFC 3516: FETCH BINARY and `~{n}` APPEND of binary bodies,
+//! stored byte-exact; other FETCH items send such bodies base64-encoded, see
+//! [`crate::imap_mime::textual`]), COMPRESS=DEFLATE (the listener wraps the
+//! stream) and NOTIFY (RFC 5465, polled like IDLE).
 //!
 //! Resource policy is explicit in [`ImapLimits`]. Command lines, literals,
 //! sequences, fetch item lists, LIST results, messages and response bytes are
@@ -161,7 +163,7 @@ const MAX_SEARCH_STRING_BYTES: usize = 1024;
 /// Extensions offered after sign-in.
 const AUTHENTICATED_CAPABILITIES: &str = "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE \
      CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+ STATUS=SIZE \
-     LIST-EXTENDED LIST-STATUS UNSELECT ESEARCH SEARCHRES UTF8=ACCEPT NOTIFY";
+     LIST-EXTENDED LIST-STATUS UNSELECT ESEARCH SEARCHRES BINARY UTF8=ACCEPT NOTIFY";
 
 /// Most mailboxes one NOTIFY SET may watch (`NO [NOTIFICATIONOVERFLOW]`).
 const MAX_NOTIFY_MAILBOXES: usize = 1000;
@@ -893,11 +895,15 @@ struct CommandDecoder {
     sasl: bool,
     literal_count: usize,
     command_bytes: usize,
+    /// A plain `{n}` literal of this command held a NUL (only `~{n}` may).
+    nul_literal: bool,
 }
 
 struct LiteralState {
     remaining: usize,
     data: Vec<u8>,
+    /// `~{n}` (literal8, RFC 3516).
+    binary: bool,
 }
 
 enum DecodeEvent {
@@ -948,6 +954,7 @@ impl CommandDecoder {
         self.literal = None;
         self.literal_count = 0;
         self.command_bytes = 0;
+        self.nul_literal = false;
     }
 
     fn compact(&mut self) {
@@ -1039,6 +1046,7 @@ impl CommandDecoder {
                     return None;
                 }
                 let literal = self.literal.take().expect("literal state checked above");
+                self.nul_literal |= !literal.binary && literal.data.contains(&0);
                 self.push_token(Token::String(literal.data));
                 self.compact();
                 continue;
@@ -1103,9 +1111,14 @@ impl CommandDecoder {
             let Some(marker) = marker else {
                 let tag = self.tag.clone();
                 let tokens = std::mem::take(&mut self.tokens);
+                let nul = self.nul_literal;
                 self.reset_command();
                 if tokens.is_empty() {
                     return Some(DecodeEvent::Bad(tag, "Empty command"));
+                }
+                // RFC 9051 4.3: CHAR8 excludes NUL; binary data needs ~{n}.
+                if nul {
+                    return Some(DecodeEvent::Bad(tag, "NUL needs a literal8 (~{n})"));
                 }
                 return Some(DecodeEvent::Command(RawCommand { tag, tokens }));
             };
@@ -1127,6 +1140,7 @@ impl CommandDecoder {
             self.literal = Some(LiteralState {
                 remaining: size,
                 data: Vec::with_capacity(size.min(8192)),
+                binary: line[marker.start] == b'~',
             });
             if !marker.non_sync {
                 return Some(DecodeEvent::Continuation);
@@ -4040,12 +4054,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if utf8 && !self.utf8 {
                     return vec![tagged_bad(&tag, "UTF8=ACCEPT is not enabled")];
                 }
-                // A stored NUL would reach IMAP4rev1 clients in a plain
-                // literal; binary content has to be MIME-encoded.
-                if message.contains(&0) {
+                // BINARY (RFC 3516 4.4): binary bodies are stored as sent
+                // (non-BINARY FETCH sends them base64-encoded, see
+                // imap_mime::textual); a NUL in a header has no carrier.
+                if crate::imap_mime::unencodable_nul(&message) {
                     return vec![tagged_no(
                         &tag,
-                        "[CANNOT] Message contains NUL bytes; MIME-encode binary content",
+                        "[UNKNOWN-CTE] NUL is only allowed in a binary body part",
                     )];
                 }
                 let target = mailbox.clone();
@@ -5843,6 +5858,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
             } else {
                 message
+            };
+            // Every item but BINARY is sent from the NUL-free textual form
+            // (RFC 9051 4.3); RFC822.SIZE is its length, as W= records.
+            let textual = crate::imap_mime::textual(&message.raw).map(|raw| Message {
+                size: raw.len() as u64,
+                raw,
+                ..message.clone()
+            });
+            let shown = textual.as_ref().unwrap_or(message);
+            let view = |item: &FetchItem| {
+                if matches!(item, FetchItem::Binary { .. }) {
+                    message
+                } else {
+                    shown
+                }
             };
             // BINARY content, decoded once for the check and the reply.
             let mut decoded = Vec::with_capacity(effective.len());
