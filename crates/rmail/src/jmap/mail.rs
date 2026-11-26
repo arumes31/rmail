@@ -111,16 +111,16 @@ const BODY_DERIVED: &[&str] = &[
 
 /// Every message of every folder by Email id.
 pub(super) struct Index {
-    emails: HashMap<String, (String, Message)>,
+    pub(super) emails: HashMap<String, (String, Message)>,
     /// Changes with any folder, message or flag change.
-    state: String,
+    pub(super) state: String,
 }
 
-fn server_fail(_: MailboxError) -> Value {
+pub(super) fn server_fail(_: MailboxError) -> Value {
     error("serverFail", "mailbox unavailable")
 }
 
-fn hash_of(message: &Message) -> Option<String> {
+pub(super) fn hash_of(message: &Message) -> Option<String> {
     let unique = message
         .source
         .as_deref()
@@ -130,7 +130,7 @@ fn hash_of(message: &Message) -> Option<String> {
 
 /// shortcut: lists every folder on each request that needs an Email id;
 /// keep an id map on disk if large mailboxes make that slow.
-fn build_index(mailbox: &UserMailbox) -> Result<Index, Value> {
+pub(super) fn build_index(mailbox: &UserMailbox) -> Result<Index, Value> {
     let mut emails = HashMap::new();
     let mut state = sha2::Sha256::new();
     for entry in mailbox.entries().map_err(server_fail)? {
@@ -156,7 +156,10 @@ fn build_index(mailbox: &UserMailbox) -> Result<Index, Value> {
     Ok(Index { emails, state })
 }
 
-fn index<'a>(mailbox: &UserMailbox, slot: &'a mut Option<Index>) -> Result<&'a Index, Value> {
+pub(super) fn index<'a>(
+    mailbox: &UserMailbox,
+    slot: &'a mut Option<Index>,
+) -> Result<&'a Index, Value> {
     Ok(match slot {
         Some(index) => index,
         None => slot.insert(build_index(mailbox)?),
@@ -170,7 +173,7 @@ pub(super) fn mailbox_id(name: &str) -> String {
     )
 }
 
-fn mailbox_name(id: &str) -> Option<String> {
+pub(super) fn mailbox_name(id: &str) -> Option<String> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(id.strip_prefix('F')?)
         .ok()?;
@@ -224,7 +227,7 @@ fn keywords(message: &Message) -> BTreeSet<String> {
 }
 
 /// `ids`: null (all) or at most [`MAX_OBJECTS_IN_GET`] strings.
-fn ids_arg(args: &Args) -> Result<Option<Vec<String>>, Value> {
+pub(super) fn ids_arg(args: &Args) -> Result<Option<Vec<String>>, Value> {
     match args.get("ids") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) if items.len() > MAX_OBJECTS_IN_GET => {
@@ -241,7 +244,11 @@ fn ids_arg(args: &Args) -> Result<Option<Vec<String>>, Value> {
 }
 
 /// A property list argument: null (all) or known names only.
-fn properties_arg(args: &Args, key: &str, known: &[&str]) -> Result<Option<Vec<String>>, Value> {
+pub(super) fn properties_arg(
+    args: &Args,
+    key: &str,
+    known: &[&str],
+) -> Result<Option<Vec<String>>, Value> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => {
@@ -265,14 +272,14 @@ fn wants(properties: &Option<Vec<String>>, name: &str) -> bool {
 }
 
 /// Keep only the requested properties (and `keep`, e.g. `id`).
-fn pick(mut object: Value, properties: &Option<Vec<String>>, keep: &str) -> Value {
+pub(super) fn pick(mut object: Value, properties: &Option<Vec<String>>, keep: &str) -> Value {
     if let (Some(properties), Value::Object(map)) = (properties, &mut object) {
         map.retain(|key, _| key == keep || properties.contains(key));
     }
     object
 }
 
-fn flag_arg(args: &Args, key: &str) -> Result<bool, Value> {
+pub(super) fn flag_arg(args: &Args, key: &str) -> Result<bool, Value> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
@@ -280,7 +287,7 @@ fn flag_arg(args: &Args, key: &str) -> Result<bool, Value> {
     }
 }
 
-fn account(context: &Context) -> Value {
+pub(super) fn account(context: &Context) -> Value {
     Value::from(context.account.clone())
 }
 
@@ -302,7 +309,7 @@ pub(super) fn mailbox_get(context: &mut Context, args: &Args) -> MethodResult {
 
 /// The wanted Mailbox objects, the Mailbox state (over all of them) and the
 /// wanted ids that do not exist.
-fn mailboxes(
+pub(super) fn mailboxes(
     mailbox: &UserMailbox,
     ids: Option<&[String]>,
 ) -> Result<(Vec<Value>, String, Vec<String>), Value> {
@@ -347,10 +354,10 @@ fn mailboxes(
                 "mayRemoveItems": true,
                 "maySetSeen": true,
                 "maySetKeywords": true,
-                "mayCreateChild": false,
+                "mayCreateChild": true,
                 "mayRename": false,
-                "mayDelete": false,
-                "maySubmit": false,
+                "mayDelete": !entry.name.eq_ignore_ascii_case("INBOX"),
+                "maySubmit": true,
             },
             "isSubscribed": is_subscribed,
         }));
@@ -470,7 +477,7 @@ struct Candidate<'a> {
 }
 
 /// Take `bytes` from the budget, or mark it spent.
-fn charge(budget: &mut u64, spent: &mut bool, bytes: u64) -> bool {
+pub(super) fn charge(budget: &mut u64, spent: &mut bool, bytes: u64) -> bool {
     match budget.checked_sub(bytes) {
         Some(left) => {
             *budget = left;
@@ -565,7 +572,7 @@ fn matches(filter: &Value, candidate: &mut Candidate) -> bool {
     })
 }
 
-fn int_arg(args: &Args, key: &str) -> Result<Option<i64>, Value> {
+pub(super) fn int_arg(args: &Args, key: &str) -> Result<Option<i64>, Value> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
@@ -871,6 +878,12 @@ pub(super) fn email_get(context: &mut Context, args: &Args) -> MethodResult {
         },
     };
     let account = account(context);
+    // Creation ids (`#k`) of earlier calls name their Emails.
+    let ids: Option<Vec<String>> = ids.map(|ids| {
+        ids.iter()
+            .map(|id| super::resolve_id(context, id))
+            .collect()
+    });
     let index = index(&context.mailbox, &mut context.index)?;
     let ids = match ids {
         Some(ids) => ids,
@@ -984,7 +997,7 @@ pub(super) fn identity_get(context: &mut Context, args: &Args) -> MethodResult {
     }))
 }
 
-fn set_error(kind: &str, description: &str, properties: &[&str]) -> Value {
+pub(super) fn set_error(kind: &str, description: &str, properties: &[&str]) -> Value {
     let mut value = error(kind, description);
     if !properties.is_empty() {
         value["properties"] = json!(properties);
@@ -1154,7 +1167,7 @@ fn update_email(
     Ok(())
 }
 
-fn string_list(value: Option<&Value>, key: &str) -> Result<Vec<String>, Value> {
+pub(super) fn string_list(value: Option<&Value>, key: &str) -> Result<Vec<String>, Value> {
     match value {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => items
@@ -1166,7 +1179,7 @@ fn string_list(value: Option<&Value>, key: &str) -> Result<Vec<String>, Value> {
     }
 }
 
-fn object_arg<'a>(args: &'a Args, key: &str) -> Result<Option<&'a Args>, Value> {
+pub(super) fn object_arg<'a>(args: &'a Args, key: &str) -> Result<Option<&'a Args>, Value> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(object)) => Ok(Some(object)),
@@ -1176,7 +1189,7 @@ fn object_arg<'a>(args: &'a Args, key: &str) -> Result<Option<&'a Args>, Value> 
 
 /// Email/set: keywords and mailboxIds updates, destroy (expunged for good,
 /// as RFC 8621 means it; clients move to Trash with a mailboxIds update).
-/// Creating Emails is refused per item.
+/// Creates build a message from JMAP properties ([`super::write`]).
 pub(super) fn email_set(context: &mut Context, args: &Args) -> MethodResult {
     let create = object_arg(args, "create")?;
     let update = object_arg(args, "update")?;
@@ -1204,17 +1217,32 @@ pub(super) fn email_set(context: &mut Context, args: &Args) -> MethodResult {
             .get(id)
             .cloned())
     };
-    let mut not_created = Map::new();
-    for key in create.into_iter().flat_map(Map::keys) {
-        not_created.insert(
-            key.clone(),
-            set_error("forbidden", "creating emails is not supported", &[]),
-        );
+    let (mut created, mut not_created) = (Map::new(), Map::new());
+    for (key, item) in create.into_iter().flatten() {
+        context.index = None;
+        let result = item
+            .as_object()
+            .ok_or_else(|| set_error("invalidProperties", "expected an object", &[]))
+            .and_then(|item| super::write::create_email(context, item));
+        match result {
+            Ok(object) => {
+                context.created.insert(key.clone(), object["id"].clone());
+                created.insert(key.clone(), object);
+            }
+            Err(error) => {
+                not_created.insert(key.clone(), error);
+            }
+        }
     }
+    let destroy: Vec<String> = destroy
+        .into_iter()
+        .map(|id| super::resolve_id(context, &id))
+        .collect();
     // Every target is looked up before the first write changes the index.
     let mut updates = Vec::new();
     let mut not_updated = Map::new();
     for (id, patch) in update.into_iter().flatten() {
+        let id = &super::resolve_id(context, id);
         match (lookup(context, id)?, patch.as_object()) {
             _ if destroy.contains(id) => {
                 not_updated.insert(
@@ -1290,7 +1318,7 @@ pub(super) fn email_set(context: &mut Context, args: &Args) -> MethodResult {
         "accountId": account(context),
         "oldState": old_state,
         "newState": new_state,
-        "created": null,
+        "created": or_null(created),
         "updated": or_null(updated),
         "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
         "notCreated": or_null(not_created),
@@ -1302,14 +1330,29 @@ pub(super) fn email_set(context: &mut Context, args: &Args) -> MethodResult {
 /// Bytes of a blob: `B<hash>` the raw message, `B<hash>-<n>` its n-th MIME
 /// part (decoded). None when there is no such blob.
 pub(super) fn blob(mailbox: &UserMailbox, blob: &str) -> Option<Vec<u8>> {
+    let index = build_index(mailbox).ok()?;
+    let (folder, message, part) = blob_source(&index, blob)?;
+    read_blob(mailbox, &folder, message, part)
+}
+
+/// The folder, message and part number blob id `blob` names in `index`.
+pub(super) fn blob_source(index: &Index, blob: &str) -> Option<(String, Message, Option<usize>)> {
     let rest = blob.strip_prefix('B')?;
     let (hash, part) = match rest.split_once('-') {
         Some((hash, part)) => (hash, Some(part.parse::<usize>().ok()?)),
         None => (rest, None),
     };
-    let index = build_index(mailbox).ok()?;
     let (folder, message) = index.emails.get(&format!("M{hash}"))?;
-    let mut message = message.clone();
+    Some((folder.clone(), message.clone(), part))
+}
+
+/// The bytes of a [`blob_source`].
+pub(super) fn read_blob(
+    mailbox: &UserMailbox,
+    folder: &str,
+    mut message: Message,
+    part: Option<usize>,
+) -> Option<Vec<u8>> {
     mailbox.load_body(folder, &mut message).ok()?;
     match part {
         None => Some(message.raw),

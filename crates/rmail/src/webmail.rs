@@ -111,10 +111,12 @@ use actions::*;
 pub(crate) use actions::{maildir_unique, move_and_learn};
 use compose::*;
 pub(crate) use compose::{
-    DraftFile, PhoneDraft, base64_lines, compose_draft, drop_draft, encode_header, file_copy,
-    file_draft,
+    DraftFile, MAX_ATTACHMENT_BYTES, PhoneDraft, SendRequest, Upload, base64_lines, compose,
+    compose_draft, display_name, drop_draft, encode_header, file_copy, file_copy_named, file_draft,
+    uid_of, valid_address,
 };
 use folders::*;
+pub(crate) use folders::{EVENT_KEEPALIVE, EVENT_MAX_AGE, EVENT_POLL};
 use invites::*;
 use list::*;
 pub(crate) use list::{
@@ -135,7 +137,7 @@ const MAX_BODY_CHARS: usize = 2 * 1024 * 1024;
 
 pub struct WebmailState {
     pub(crate) users: Arc<UserQuarantineState>,
-    mail_root: PathBuf,
+    pub(crate) mail_root: PathBuf,
     pub(crate) learner: Option<crate::spam_learn::Learner>,
     /// Set once submission is configured; sending is refused until then.
     submit: std::sync::OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
@@ -209,6 +211,13 @@ impl WebmailState {
         let _ = self
             .submit
             .set((services, tokio::runtime::Handle::current()));
+    }
+
+    /// Submission services and runtime, once sending is configured.
+    pub(crate) fn sending(
+        &self,
+    ) -> Option<(crate::submit::SubmitServices, tokio::runtime::Handle)> {
+        self.submit.get().cloned()
     }
 
     /// List and cancel scheduled sends in the outbound queue `spool`.

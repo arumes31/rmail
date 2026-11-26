@@ -4,25 +4,29 @@
 //! ```text
 //! GET  /.well-known/jmap                             Session resource
 //! POST /jmap/api                                     method calls
-//! GET  /jmap/download/{accountId}/{blobId}/{name}    raw message or one MIME part
+//! GET  /jmap/download/{accountId}/{blobId}/{name}    raw message, MIME part or upload
+//! POST /jmap/upload/{accountId}/                     binary upload (RFC 8620 6.1)
+//! GET  /jmap/eventsource/?types=&closeafter=&ping=   push (RFC 8620 7.3)
 //! ```
 //! Sign-in on every request: HTTP Basic with the mailbox address and its
 //! password or an app password (the DAV/ActiveSync authenticator and the
 //! shared login-failure throttle), or `Bearer <webmail session token>`.
 //! Only the account's own mailbox is served: never a shared one.
 //!
-//! Methods: Core/echo, Mailbox/get, Mailbox/changes, Email/query, Email/get,
-//! Email/set (keywords, mailboxIds, destroy), Email/changes, Thread/get,
-//! Thread/changes, Identity/get. `*/changes` only answer "nothing changed"
-//! for the current state, otherwise `cannotCalculateChanges`.
-//! Not supported: upload, push (EventSource), Mailbox/set, Mailbox/query,
-//! Email/import, Email/copy, Email/parse, SearchSnippet, EmailSubmission,
-//! creating Emails, `bodyStructure`, `headers` and `header:*` properties.
+//! Methods: Core/echo, Mailbox/get, Mailbox/changes, Mailbox/set,
+//! Email/query, Email/get, Email/set (create, keywords, mailboxIds, destroy),
+//! Email/import, Email/changes, Thread/get, Thread/changes, Identity/get,
+//! EmailSubmission/get, /query and /set (sent through the webmail's
+//! submission path). `*/changes` only answer "nothing changed" for the
+//! current state, otherwise `cannotCalculateChanges`.
+//! Not supported: Mailbox/query, Email/copy, Email/parse, SearchSnippet,
+//! PushSubscription, `bodyStructure` on get, `headers` and `header:*`.
 //!
 //! Ids: Mailbox `F` + base64url(folder name); Email `M` + 24 hex digits of
 //! SHA-256 of the Maildir unique name, which a move keeps (a copy gets a new
 //! one); Thread `T` + the same hash (one Email per thread); blob `B` + the
-//! same hash for the raw message, `-<part>` for one MIME part.
+//! same hash for the raw message, `-<part>` for one MIME part, `U` + random
+//! hex for an upload; EmailSubmission `S` + random hex.
 
 // Handlers return axum's `Response` as the error: it is the refusal to send.
 #![allow(clippy::result_large_err)]
@@ -41,12 +45,17 @@ use sha2::Digest;
 use crate::user_mailbox::UserMailbox;
 use crate::webmail::WebmailState;
 
+mod events;
 mod mail;
+mod submission;
 #[cfg(test)]
 mod tests;
+mod upload;
+mod write;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
+const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 const MAX_SIZE_REQUEST: usize = 1024 * 1024;
 const MAX_CALLS: usize = 16;
 const MAX_OBJECTS_IN_GET: usize = 256;
@@ -68,7 +77,21 @@ pub struct JmapState {
     origin: String,
     /// Request slots, server-wide and per account (a test seam).
     requests: &'static crate::webmail::BodySlots,
+    /// Upload slots, server-wide and per account (a test seam).
+    uploads: &'static crate::webmail::BodySlots,
+    /// EventSource streams, server-wide and per account (a test seam).
+    streams: &'static crate::webmail::BodySlots,
+    blobs: upload::Blobs,
+    submissions: submission::Submissions,
 }
+
+/// Uploads buffered at once, server-wide and per account.
+static UPLOADS: crate::webmail::BodySlots =
+    crate::webmail::BodySlots::new(8, upload::MAX_CONCURRENT_UPLOAD);
+/// EventSource streams open at once, server-wide and per account.
+static STREAMS: crate::webmail::BodySlots = crate::webmail::BodySlots::new(200, 3);
+
+type Grant = Arc<crate::smtp_auth::SmtpAuthGrant>;
 
 impl JmapState {
     pub fn new(webmail: Arc<WebmailState>, origin: &str) -> Self {
@@ -76,6 +99,10 @@ impl JmapState {
             webmail,
             origin: origin.trim_end_matches('/').to_owned(),
             requests: &REQUESTS,
+            uploads: &UPLOADS,
+            streams: &STREAMS,
+            blobs: upload::Blobs::default(),
+            submissions: submission::Submissions::default(),
         }
     }
 
@@ -84,22 +111,26 @@ impl JmapState {
             .route("/.well-known/jmap", get(session))
             .route("/jmap/api", post(api))
             .route("/jmap/download/{account}/{blob}/{name}", get(download))
+            .route("/jmap/upload/{account}/", post(upload::upload))
+            .route("/jmap/eventsource/", get(events::event_source))
             .with_state(self)
     }
 
     /// Webmail session (Bearer) first, else Basic through the shared throttle.
+    /// The grant (when the sign-in has one) is what sending needs.
     async fn sign_in(
         &self,
         headers: &HeaderMap,
         client: Option<std::net::IpAddr>,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<Grant>)> {
         let users = &self.webmail.users;
         if let Some(address) = users.signed_in(headers) {
-            return Some(address);
+            let grant = users.session_grant(headers).map(|(_, grant)| grant);
+            return Some((address, grant));
         }
         crate::dav_server::basic_sign_in(users.authenticator(), users.throttle(), headers, client)
             .await
-            .map(|(address, _)| address)
+            .map(|(address, grant)| (address, Some(Arc::new(grant))))
     }
 }
 
@@ -183,7 +214,7 @@ async fn session(
     headers: HeaderMap,
     client: ClientAddr,
 ) -> Response {
-    let Some(address) = state.sign_in(&headers, client_ip(client)).await else {
+    let Some((address, _)) = state.sign_in(&headers, client_ip(client)).await else {
         return unauthorized();
     };
     let account = account_id(&address);
@@ -192,15 +223,15 @@ async fn session(
         "maxMailboxesPerEmail": 1,
         "maxMailboxDepth": null,
         "maxSizeMailboxName": 128,
-        "maxSizeAttachmentsPerEmail": 0,
+        "maxSizeAttachmentsPerEmail": crate::webmail::MAX_ATTACHMENT_BYTES,
         "emailQuerySortOptions": ["receivedAt"],
-        "mayCreateTopLevelMailbox": false,
+        "mayCreateTopLevelMailbox": true,
     });
-    axum::Json(json!({
+    let mut body = json!({
         "capabilities": {
             CORE: {
-                "maxSizeUpload": 0,
-                "maxConcurrentUpload": 0,
+                "maxSizeUpload": upload::MAX_SIZE_UPLOAD,
+                "maxConcurrentUpload": upload::MAX_CONCURRENT_UPLOAD,
                 "maxSizeRequest": MAX_SIZE_REQUEST,
                 "maxConcurrentRequests": MAX_CONCURRENT,
                 "maxCallsInRequest": MAX_CALLS,
@@ -222,9 +253,18 @@ async fn session(
         "username": address,
         "apiUrl": format!("{origin}/jmap/api"),
         "downloadUrl": format!("{origin}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
+        "uploadUrl": format!("{origin}/jmap/upload/{{accountId}}/"),
+        "eventSourceUrl": format!("{origin}/jmap/eventsource/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
         "state": SESSION_STATE,
-    }))
-    .into_response()
+    });
+    // Submission only where sending is configured.
+    if state.webmail.sending().is_some() {
+        body["capabilities"][SUBMISSION] = json!({});
+        body["accounts"][&account]["accountCapabilities"][SUBMISSION] =
+            json!({ "maxDelayedSend": 0, "submissionExtensions": {} });
+        body["primaryAccounts"][SUBMISSION] = Value::from(account);
+    }
+    axum::Json(body).into_response()
 }
 
 /// A parsed JMAP Request object.
@@ -264,7 +304,10 @@ fn parse_request(body: &[u8]) -> Result<Request, Response> {
         };
         parsed.push((name.clone(), args.clone(), id.clone()));
     }
-    if let Some(unknown) = using.iter().find(|u| *u != CORE && *u != MAIL) {
+    if let Some(unknown) = using
+        .iter()
+        .find(|u| ![CORE, MAIL, SUBMISSION].contains(&u.as_str()))
+    {
         return Err(problem(
             "unknownCapability",
             &format!("unsupported capability {unknown}"),
@@ -351,46 +394,77 @@ fn walk(value: &Value, tokens: &[String]) -> Option<Value> {
 
 /// Per-request state for the mail methods.
 struct Context {
+    state: Arc<JmapState>,
     mailbox: UserMailbox,
     learner: Option<crate::spam_learn::Learner>,
     account: String,
-    /// Own address and aliases delivering to it, for Identity/get.
+    /// The signed-in mailbox address.
+    address: String,
+    /// What EmailSubmission sends with; `None` for a session without one.
+    grant: Option<Grant>,
+    /// Own address and aliases delivering to it, for Identity/get, the From
+    /// of created Emails and EmailSubmission.
     identities: Vec<String>,
     /// Every Email by id, built on first use and dropped after a write.
     index: Option<mail::Index>,
     /// Message bytes the request may still read (filters, Email/get bodies).
     read_budget: u64,
+    /// Creation id to server id (RFC 8620 3.3 `createdIds`).
+    created: Map<String, Value>,
+    /// Extra responses of the current call (the implicit Email/set of
+    /// EmailSubmission/set), sent after its own.
+    extra: Vec<(String, Value)>,
+}
+
+/// `#creationId` as the id created for it in this request, else `id`.
+fn resolve_id(context: &Context, id: &str) -> String {
+    id.strip_prefix('#')
+        .and_then(|key| context.created.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or(id)
+        .to_owned()
 }
 
 fn run(context: &mut Context, request: Request) -> Value {
     let mut responses: Vec<Value> = Vec::with_capacity(request.calls.len());
     let mut size = 0usize;
+    if let Some(Value::Object(created)) = &request.created_ids {
+        context.created = created.clone();
+    }
     for (name, args, id) in request.calls {
         let result = resolve_references(args, &responses)
             .and_then(|args| dispatch(context, &request.using, &name, args));
-        let mut response = match result {
+        let mut out = vec![match result {
             Ok(args) => json!([name, args, id]),
             Err(error) => json!(["error", error, id]),
-        };
-        let mut length = response.to_string().len();
-        if size + length > MAX_SIZE_RESPONSE {
-            response = json!([
-                "error",
-                error(
-                    "serverFail",
-                    "response too large: ask for fewer objects or smaller body values"
-                ),
-                id,
-            ]);
-            length = response.to_string().len();
+        }];
+        out.extend(
+            context
+                .extra
+                .drain(..)
+                .map(|(name, args)| json!([name, args, id])),
+        );
+        for mut response in out {
+            let mut length = response.to_string().len();
+            if size + length > MAX_SIZE_RESPONSE {
+                response = json!([
+                    "error",
+                    error(
+                        "serverFail",
+                        "response too large: ask for fewer objects or smaller body values"
+                    ),
+                    id,
+                ]);
+                length = response.to_string().len();
+            }
+            size += length;
+            responses.push(response);
         }
-        size += length;
-        responses.push(response);
     }
     let mut body = json!({ "methodResponses": responses, "sessionState": SESSION_STATE });
-    // Nothing is ever created, so the client's map comes back as it was.
-    if let Some(created) = request.created_ids {
-        body["createdIds"] = created;
+    // Returned only when the client sent a map (RFC 8620 3.4).
+    if request.created_ids.is_some() {
+        body["createdIds"] = Value::Object(context.created.clone());
     }
     body
 }
@@ -414,19 +488,30 @@ fn dispatch(
         }
         "Mailbox/get" => mail::mailbox_get,
         "Mailbox/changes" => mail::mailbox_changes,
+        "Mailbox/set" => write::mailbox_set,
         "Email/query" => mail::email_query,
         "Email/get" => mail::email_get,
         "Email/set" => mail::email_set,
+        "Email/import" => write::email_import,
         "Email/changes" | "Thread/changes" => mail::email_changes,
         "Thread/get" => mail::thread_get,
         "Identity/get" => mail::identity_get,
+        "EmailSubmission/get" => submission::submission_get,
+        "EmailSubmission/query" => submission::submission_query,
+        "EmailSubmission/set" => submission::submission_set,
         _ => return Err(error("unknownMethod", &format!("{name} is not supported"))),
     };
-    if !using.iter().any(|u| u == MAIL) {
-        return Err(error(
-            "unknownMethod",
-            "add urn:ietf:params:jmap:mail to using",
-        ));
+    let has = |capability: &str| using.iter().any(|u| u == capability);
+    // Identity/get predates the submission capability here: MAIL still does.
+    let (allowed, needed) = if name.starts_with("EmailSubmission/") {
+        (has(SUBMISSION), SUBMISSION)
+    } else if name == "Identity/get" {
+        (has(MAIL) || has(SUBMISSION), SUBMISSION)
+    } else {
+        (has(MAIL), MAIL)
+    };
+    if !allowed {
+        return Err(error("unknownMethod", &format!("add {needed} to using")));
     }
     if args.get("accountId").and_then(Value::as_str) != Some(context.account.as_str()) {
         return Err(error("accountNotFound", "no such account"));
@@ -446,7 +531,7 @@ async fn api(
     if !json_content_type(&headers) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let Some(address) = state.sign_in(&headers, client_ip(client)).await else {
+    let Some((address, grant)) = state.sign_in(&headers, client_ip(client)).await else {
         return unauthorized();
     };
     let Some(slot) = state.requests.try_acquire(&address) else {
@@ -475,15 +560,15 @@ async fn api(
         Ok(request) => request,
         Err(response) => return response,
     };
+    // The webmail's identity list, read only for calls that use it.
+    let needs_identities = request.calls.iter().any(|(name, args, _)| {
+        matches!(name.as_str(), "Identity/get" | "EmailSubmission/set")
+            || (name == "Email/set"
+                && (args.get("create").is_some_and(|c| !c.is_null())
+                    || args.contains_key("#create")))
+    });
     let identities = match &state.webmail.pool {
-        Some(pool)
-            if request
-                .calls
-                .iter()
-                .any(|(name, ..)| name == "Identity/get") =>
-        {
-            crate::webmail::identity_list(pool, &address).await
-        }
+        Some(pool) if needs_identities => crate::webmail::identity_list(pool, &address).await,
         _ => vec![address.clone()],
     };
     let mailbox = match state.webmail.open_address(&address) {
@@ -491,12 +576,17 @@ async fn api(
         Err(response) => return response,
     };
     let mut context = Context {
+        state: state.clone(),
         mailbox,
         learner: state.webmail.learner.clone(),
         account: account_id(&address),
+        address,
+        grant,
         identities,
         index: None,
         read_budget: crate::webmail::SEARCH_TOTAL_BYTES,
+        created: Map::new(),
+        extra: Vec::new(),
     };
     // The slot lives in the blocking task: a client that disconnects drops
     // the handler, not the work, so the work must keep its slot.
@@ -519,7 +609,7 @@ async fn download(
     if state.cross_site(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(address) = state.sign_in(&headers, client_ip(client)).await else {
+    let Some((address, _)) = state.sign_in(&headers, client_ip(client)).await else {
         return unauthorized();
     };
     if account != account_id(&address) {
@@ -533,9 +623,13 @@ async fn download(
         Ok(mailbox) => mailbox,
         Err(response) => return response,
     };
+    let uploaded = state
+        .blobs
+        .get(&account, &blob)
+        .map(|(_, bytes)| bytes.to_vec());
     let work = move || {
         let _slot = slot;
-        mail::blob(&mailbox, &blob)
+        uploaded.or_else(|| mail::blob(&mailbox, &blob))
     };
     let Ok(Some(bytes)) = tokio::task::spawn_blocking(work).await else {
         return StatusCode::NOT_FOUND.into_response();

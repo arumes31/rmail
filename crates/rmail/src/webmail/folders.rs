@@ -36,16 +36,16 @@ pub(super) async fn folders(
 pub(super) const EVENT_STREAMS: usize = 200;
 pub(super) const EVENT_STREAMS_PER_USER: usize = 3;
 /// How often a stream compares the folders' change tokens.
-pub(super) const EVENT_POLL: std::time::Duration = if cfg!(test) {
+pub(crate) const EVENT_POLL: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(50)
 } else {
     std::time::Duration::from_secs(5)
 };
 /// A comment line this often keeps proxies from closing a quiet stream.
-pub(super) const EVENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(25);
+pub(crate) const EVENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(25);
 /// Streams end after this long; the reconnect passes the session check
 /// (grant re-validation) again.
-pub(super) const EVENT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const EVENT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 /// Subscribed folders a stream watches besides INBOX.
 pub(super) const EVENT_FOLDERS: usize = 100;
 
