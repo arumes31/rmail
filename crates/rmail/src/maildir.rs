@@ -149,15 +149,18 @@ impl Maildir {
         // Dovecot size fields let POP3 list without reading every message.
         // W= is Dovecot's: the size with each bare LF as CRLF, which is what
         // IMAP serves (maildir_mailbox::crlf).
-        let bare_lf = (0..bytes.len())
-            .filter(|&i| bytes[i] == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
-            .count();
-        let unique = format!(
-            "{},S={},W={}",
-            unique_name(),
-            bytes.len(),
-            bytes.len() + bare_lf
-        );
+        // A message with NUL (IMAP BINARY APPEND) is served in its textual
+        // form (binary parts base64-encoded): W= is that size.
+        let served = match crate::imap_mime::textual(bytes) {
+            Some(text) => text.len(),
+            None => {
+                bytes.len()
+                    + (0..bytes.len())
+                        .filter(|&i| bytes[i] == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+                        .count()
+            }
+        };
+        let unique = format!("{},S={},W={served}", unique_name(), bytes.len());
         let tmp = self.root.join("tmp").join(&unique);
         let published = self.root.join("new").join(&unique);
 

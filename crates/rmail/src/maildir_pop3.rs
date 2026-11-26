@@ -136,7 +136,11 @@ impl MaildirMessageStore {
             Ok(raw) if raw.len() as u64 > self.limits.max_message_bytes => {
                 Err(MaildirStoreError::Limit)
             }
-            Ok(raw) => canonicalize(&raw).map(Some),
+            // NUL (an IMAP BINARY APPEND): the textual form IMAP serves too.
+            Ok(raw) => match crate::imap_mime::textual(&raw) {
+                Some(text) => Ok(Some(text)),
+                None => canonicalize(&raw).map(Some),
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(MaildirStoreError::Unavailable),
         }

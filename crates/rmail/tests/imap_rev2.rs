@@ -79,8 +79,7 @@ fn capabilities_list_rev2_and_the_new_extensions() {
     ] {
         assert!(caps.contains(wanted), "{wanted} missing: {caps}");
     }
-    // Only the FETCH side of BINARY (IMAP4rev2) is there; APPEND refuses NUL.
-    assert!(!caps.contains(" BINARY"), "{caps}");
+    assert!(caps.contains(" BINARY "), "{caps}");
 }
 
 #[test]
@@ -243,12 +242,151 @@ fn binary_fetch_decodes_parts_and_accepts_literal8() {
     // BINARY (not PEEK) marks the message read.
     let seen = reply(&mut session, "f5 FETCH 1 (BINARY[1] FLAGS)\r\n");
     assert!(seen.contains("\\Seen"), "{seen}");
-    // A literal8 parses, but NUL bytes are refused: IMAP4rev1 clients would
-    // get them in plain literals.
+    // A NUL in a header has no carrier, even in a literal8.
     let appended = text(session.receive(b"p1 APPEND INBOX ~{14}\r\nSubject: \x00\r\n\r\n\r\n"));
-    assert!(appended.contains("p1 NO [CANNOT]"), "{appended}");
+    assert!(appended.contains("p1 NO [UNKNOWN-CTE]"), "{appended}");
     let appended = text(session.receive(b"p2 APPEND INBOX ~{14}\r\nSubject: x\r\n\r\n\r\n"));
     assert!(appended.contains("p2 OK"), "{appended}");
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The `{n}`/`~{n}` literal that follows `item ` in a FETCH response.
+fn literal_after<'a>(response: &'a [u8], item: &str) -> (bool, &'a [u8]) {
+    let at = find(response, format!("{item} ").as_bytes()).expect(item) + item.len() + 1;
+    let binary = response[at] == b'~';
+    let open = at + usize::from(binary) + 1;
+    let close = open + find(&response[open..], b"}").unwrap();
+    let size: usize = std::str::from_utf8(&response[open..close])
+        .unwrap()
+        .parse()
+        .unwrap();
+    (binary, &response[close + 3..close + 3 + size])
+}
+
+#[test]
+fn binary_append_is_stored_exactly_and_fetched_without_nul_elsewhere() {
+    let (_root, path, _) = inbox_with(&[]);
+    let payload: &[u8] = b"\x00\x01\nbare lf\rbare cr\r\n\xff\x00";
+    let mut message = b"Subject: bin\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n".to_vec();
+    message.extend_from_slice(payload);
+    message.extend_from_slice(b"\r\n--b--\r\n");
+    let mut session = session(&path);
+    // A plain literal may not carry NUL (RFC 9051 4.3).
+    let mut plain = format!("p0 APPEND INBOX {{{}}}\r\n", message.len()).into_bytes();
+    plain.extend_from_slice(&message);
+    plain.extend_from_slice(b"\r\n");
+    let refused = text(session.receive(&plain));
+    assert!(refused.contains("p0 BAD"), "{refused}");
+    let mut append = format!("p1 APPEND INBOX ~{{{}}}\r\n", message.len()).into_bytes();
+    append.extend_from_slice(&message);
+    append.extend_from_slice(b"\r\n");
+    let appended = text(session.receive(&append));
+    assert!(appended.contains("p1 OK [APPENDUID"), "{appended}");
+    // Stored byte for byte.
+    let stored: Vec<_> = std::fs::read_dir(path.join("new"))
+        .unwrap()
+        .chain(std::fs::read_dir(path.join("cur")).unwrap())
+        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(stored, vec![message.clone()]);
+
+    reply(&mut session, "s1 SELECT INBOX\r\n");
+    let whole = session
+        .receive(b"f1 FETCH 1 (BINARY.PEEK[] BINARY.SIZE[] BINARY.PEEK[2] BINARY.SIZE[2])\r\n")
+        .concat();
+    assert_eq!(literal_after(&whole, "BINARY[]"), (true, &message[..]));
+    assert_eq!(literal_after(&whole, "BINARY[2]"), (true, payload));
+    let shown = String::from_utf8_lossy(&whole);
+    assert!(
+        shown.contains(&format!("BINARY.SIZE[] {}", message.len())),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("BINARY.SIZE[2] {}", payload.len())),
+        "{shown}"
+    );
+
+    // Everything else is NUL-free: the binary part goes out base64-encoded,
+    // and RFC822.SIZE matches BODY[] with or without the body loaded.
+    let text_items = session
+        .receive(b"f2 FETCH 1 (RFC822.SIZE BODY.PEEK[] BODY.PEEK[2] BODYSTRUCTURE RFC822.TEXT)\r\n")
+        .concat();
+    assert!(
+        !text_items.contains(&0),
+        "{}",
+        String::from_utf8_lossy(&text_items)
+    );
+    let (binary, body) = literal_after(&text_items, "BODY[]");
+    assert!(!binary);
+    let shown = String::from_utf8_lossy(&text_items);
+    assert!(
+        shown.contains(&format!("RFC822.SIZE {}", body.len())),
+        "{shown}"
+    );
+    assert!(shown.contains("\"BASE64\""), "{shown}");
+    let (_, part) = literal_after(&text_items, "BODY[2]");
+    use base64::Engine as _;
+    let part: Vec<u8> = part
+        .iter()
+        .copied()
+        .filter(|b| !b"\r\n".contains(b))
+        .collect();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(part)
+            .unwrap(),
+        payload
+    );
+    let mut fresh = self::session(&path);
+    reply(&mut fresh, "s2 EXAMINE INBOX\r\n");
+    let size = reply(&mut fresh, "f3 FETCH 1 (RFC822.SIZE)\r\n");
+    assert!(
+        size.contains(&format!("RFC822.SIZE {})", body.len())),
+        "{size}"
+    );
+}
+
+#[test]
+fn single_part_binary_message_headers_agree_with_and_without_the_body() {
+    let (_root, path, _) = inbox_with(&[]);
+    let mut session = session(&path);
+    let append = |session: &mut Session, tag: &str, message: &[u8]| {
+        let mut command = format!("{tag} APPEND INBOX ~{{{}}}\r\n", message.len()).into_bytes();
+        command.extend_from_slice(message);
+        command.extend_from_slice(b"\r\n");
+        text(session.receive(&command))
+    };
+    // Without CTE binary a top-level NUL body is refused.
+    let refused = append(&mut session, "p0", b"Subject: x\r\n\r\n\x00\x01\r\n");
+    assert!(refused.contains("p0 NO [UNKNOWN-CTE]"), "{refused}");
+    let message = b"Subject: x\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n\x00\x01\n\x02";
+    assert!(append(&mut session, "p1", message).contains("p1 OK"));
+    reply(&mut session, "s1 SELECT INBOX\r\n");
+    let alone = session
+        .receive(b"f1 FETCH 1 (BODY.PEEK[HEADER])\r\n")
+        .concat();
+    let both = session
+        .receive(b"f2 FETCH 1 (RFC822.SIZE BODY.PEEK[HEADER] BODY.PEEK[TEXT])\r\n")
+        .concat();
+    let header = literal_after(&alone, "BODY[HEADER]").1;
+    assert_eq!(header, literal_after(&both, "BODY[HEADER]").1);
+    assert!(
+        String::from_utf8_lossy(header).contains("Content-Transfer-Encoding: base64"),
+        "{}",
+        String::from_utf8_lossy(header)
+    );
+    let body = literal_after(&both, "BODY[TEXT]").1;
+    assert!(!both.contains(&0));
+    let shown = String::from_utf8_lossy(&both);
+    assert!(
+        shown.contains(&format!("RFC822.SIZE {}", header.len() + body.len())),
+        "{shown}"
+    );
+    let binary = session.receive(b"f3 FETCH 1 (BINARY.PEEK[])\r\n").concat();
+    assert_eq!(literal_after(&binary, "BINARY[]"), (true, &message[..]));
 }
 
 #[test]
@@ -499,4 +637,202 @@ fn utf8_sessions_reach_canonical_and_literal_ampersand_folders() {
     assert!(select.contains("* 1 EXISTS"), "{select}");
     let list = reply(&mut utf8, "l2 LIST \"\" R*\r\n");
     assert_eq!(list.matches("\"R&D\"").count(), 2, "{list}");
+}
+
+#[test]
+fn notify_inboxes_watches_only_folders_delivery_files_into() {
+    let (root, path, _) = inbox_with(&["old"]);
+    for name in ["Work", "Junk", "Invoices"] {
+        Maildir::create(path.join(format!(".{name}"))).unwrap();
+    }
+    // Without Sieve, delivery files into INBOX and Junk only.
+    let mut a = session(&path);
+    let set = reply(
+        &mut a,
+        "n1 NOTIFY SET STATUS (inboxes (MessageNew MessageExpunge))\r\n",
+    );
+    assert!(set.contains("n1 OK"), "{set}");
+    assert!(
+        set.contains("* STATUS \"INBOX\"") && set.contains("* STATUS \"Junk\""),
+        "{set}"
+    );
+    assert!(
+        !set.contains("\"Work\"") && !set.contains("\"Invoices\""),
+        "{set}"
+    );
+    let set = reply(
+        &mut a,
+        "n2 NOTIFY SET STATUS (personal (MessageNew MessageExpunge))\r\n",
+    );
+    assert!(
+        set.contains("\"Work\"") && set.contains("\"Invoices\""),
+        "{set}"
+    );
+
+    // With the user's Sieve script, its fileinto folders count too.
+    let scripts = root.path().join("sieve");
+    std::fs::create_dir(&scripts).unwrap();
+    std::fs::write(
+        scripts.join("ann@example.test.sieve"),
+        "require [\"fileinto\"];\nif header :contains \"subject\" \"invoice\" { fileinto \"Invoices\"; }\n",
+    )
+    .unwrap();
+    let library = rmail::sieve_store::SieveLibrary::shared(&scripts).unwrap();
+    let mailbox = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+    let mut authenticator = InMemoryAuthenticator::new();
+    assert!(authenticator.add_user("ann@example.test", b"secret".to_vec()));
+    let mut b = ImapSession::new(mailbox, authenticator, ImapLimits::default())
+        .unwrap()
+        .with_sieve(Some(library));
+    assert!(reply(&mut b, "a1 LOGIN ann@example.test secret\r\n").contains("a1 OK"));
+    let set = reply(
+        &mut b,
+        "n3 NOTIFY SET STATUS (inboxes (MessageNew MessageExpunge))\r\n",
+    );
+    assert!(
+        set.contains("* STATUS \"Invoices\"") && set.contains("* STATUS \"Junk\""),
+        "{set}"
+    );
+    assert!(!set.contains("\"Work\""), "{set}");
+}
+
+#[test]
+fn renames_carry_oldname_to_notify_and_rev2_clients() {
+    let (_root, path, _) = inbox_with(&[]);
+    let mut a = session(&path);
+    let mut b = session(&path);
+    for (tag, name) in [("c1", "Projects"), ("c2", "Projects.Old"), ("c3", "Other")] {
+        assert!(reply(&mut b, &format!("{tag} CREATE {name}\r\n")).contains(" OK"));
+    }
+    let set = reply(&mut a, "n1 NOTIFY SET (personal (MailboxName))\r\n");
+    assert!(set.contains("n1 OK"), "{set}");
+
+    // Another session's rename: one LIST with OLDNAME, nothing for the child.
+    assert!(reply(&mut b, "r1 RENAME Projects Archive\r\n").contains("r1 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("\"Archive\" (\"OLDNAME\" (\"Projects\"))\r\n"),
+        "{polled}"
+    );
+    assert_eq!(polled.matches("* LIST").count(), 1, "{polled}");
+    // A delete stays a delete.
+    assert!(reply(&mut b, "d1 DELETE Other\r\n").contains("d1 OK"));
+    let polled = text(a.idle_poll());
+    assert!(
+        polled.contains("* LIST (\\NonExistent) \".\" \"Other\"\r\n"),
+        "{polled}"
+    );
+
+    // IMAP4rev2: the client's own RENAME answers the new LIST with OLDNAME.
+    let renamed = reply(&mut b, "r2 RENAME Archive Projects\r\n");
+    assert!(!renamed.contains("OLDNAME"), "{renamed}");
+    reply(&mut b, "e1 ENABLE IMAP4rev2\r\n");
+    let renamed = reply(&mut b, "r3 RENAME Projects Archive\r\n");
+    assert!(
+        renamed.contains("* LIST (")
+            && renamed.contains("\"Archive\" (\"OLDNAME\" (\"Projects\"))\r\nr3 OK"),
+        "{renamed}"
+    );
+}
+
+#[test]
+fn context_search_partial_results_and_updates() {
+    let (_root, path, inbox) = inbox_with(&["one", "two", "three", "four"]);
+    let mut a = session(&path);
+    let mut b = session(&path);
+    let caps = reply(&mut a, "c1 CAPABILITY\r\n");
+    assert!(caps.contains(" CONTEXT=SEARCH "), "{caps}");
+    assert!(!caps.contains("CONTEXT=SORT"), "{caps}");
+    reply(&mut a, "s1 SELECT INBOX\r\n");
+
+    // PARTIAL (RFC 5267 4.4).
+    let partial = reply(&mut a, "p1 UID SEARCH RETURN (PARTIAL 2:3) ALL\r\n");
+    assert!(
+        partial.contains("* ESEARCH (TAG \"p1\") UID PARTIAL (2:3 2:3)\r\n"),
+        "{partial}"
+    );
+    let beyond = reply(&mut a, "p2 SEARCH RETURN (PARTIAL 9:12) ALL\r\n");
+    assert!(beyond.contains("PARTIAL (9:12 NIL)"), "{beyond}");
+    assert!(reply(&mut a, "p3 SEARCH RETURN (ALL PARTIAL 1:2) ALL\r\n").contains("p3 BAD"));
+
+    // UPDATE by message number and by UID; the tag may not be reused.
+    let up = reply(&mut a, "u1 SEARCH RETURN (UPDATE CONTEXT COUNT) UNSEEN\r\n");
+    assert!(
+        up.contains("* ESEARCH (TAG \"u1\") COUNT 4\r\nu1 OK"),
+        "{up}"
+    );
+    let up = reply(&mut a, "u2 UID SEARCH RETURN (UPDATE) FLAGGED\r\n");
+    assert!(up.contains("* ESEARCH (TAG \"u2\") UID\r\nu2 OK"), "{up}");
+    assert!(reply(&mut a, "u1 SEARCH RETURN (UPDATE) ALL\r\n").contains("u1 BAD"));
+
+    // The client's own STORE.
+    let stored = reply(&mut a, "f1 STORE 2 +FLAGS (\\Seen \\Flagged)\r\n");
+    assert!(
+        stored.contains("* ESEARCH (TAG \"u1\") REMOVEFROM (0 2)\r\n"),
+        "{stored}"
+    );
+    assert!(
+        stored.contains("* ESEARCH (TAG \"u2\") UID ADDTO (0 2)\r\n"),
+        "{stored}"
+    );
+
+    // New mail: ADDTO after the EXISTS that numbers it.
+    deliver(&inbox, "five");
+    let noop = reply(&mut a, "n1 NOOP\r\n");
+    let added = noop
+        .find("* ESEARCH (TAG \"u1\") ADDTO (0 5)\r\n")
+        .expect(&noop);
+    assert!(noop.find("* 5 EXISTS").expect(&noop) < added, "{noop}");
+    // Another session's expunge: REMOVEFROM before the EXPUNGE.
+    reply(&mut b, "s2 SELECT INBOX\r\n");
+    reply(&mut b, "f2 STORE 1 +FLAGS.SILENT (\\Deleted)\r\n");
+    assert!(reply(&mut b, "e1 EXPUNGE\r\n").contains("e1 OK"));
+    let noop = reply(&mut a, "n2 NOOP\r\n");
+    let removed = noop
+        .find("* ESEARCH (TAG \"u1\") REMOVEFROM (0 1)\r\n")
+        .expect(&noop);
+    assert!(removed < noop.find("* 1 EXPUNGE").expect(&noop), "{noop}");
+    assert!(!noop.contains("\"u2\""), "{noop}");
+    // The client's own EXPUNGE.
+    reply(&mut a, "f3 STORE 1 +FLAGS.SILENT (\\Deleted)\r\n");
+    let expunged = reply(&mut a, "e2 EXPUNGE\r\n");
+    let removed = expunged
+        .find("* ESEARCH (TAG \"u2\") UID REMOVEFROM (0 2)\r\n")
+        .expect(&expunged);
+    assert!(
+        removed < expunged.find("* 1 EXPUNGE").expect(&expunged),
+        "{expunged}"
+    );
+
+    // Message numbers in the criteria are taken when the command runs.
+    let frozen = reply(&mut a, "u3 SEARCH RETURN (UPDATE COUNT) 1:2\r\n");
+    assert!(frozen.contains("COUNT 2"), "{frozen}");
+    deliver(&inbox, "six");
+    let noop = reply(&mut a, "n3 NOOP\r\n");
+    assert!(
+        noop.contains("* ESEARCH (TAG \"u1\") ADDTO (0 4)\r\n"),
+        "{noop}"
+    );
+    assert!(!noop.contains("\"u3\""), "{noop}");
+
+    // CANCELUPDATE ends one; a new selection ends them all.
+    assert!(reply(&mut a, "x1 CANCELUPDATE \"u1\"\r\n").contains("x1 OK"));
+    let stored = reply(&mut a, "f4 STORE 4 +FLAGS (\\Seen)\r\n");
+    assert!(!stored.contains("ESEARCH"), "{stored}");
+    reply(&mut a, "s3 SELECT INBOX\r\n");
+    let stored = reply(&mut a, "f5 STORE 1 +FLAGS (\\Flagged)\r\n");
+    assert!(!stored.contains("ESEARCH"), "{stored}");
+
+    // Beyond the context limit the search still answers, without updates.
+    for index in 0..8 {
+        let tag = format!("m{index}");
+        assert!(reply(&mut a, &format!("{tag} SEARCH RETURN (UPDATE) ALL\r\n")).contains(" OK"));
+    }
+    let over = reply(&mut a, "m8 SEARCH RETURN (UPDATE COUNT) ALL\r\n");
+    assert!(
+        over.contains("* NO [NOUPDATE \"m8\"]")
+            && over.contains("COUNT 4")
+            && over.contains("m8 OK"),
+        "{over}"
+    );
 }

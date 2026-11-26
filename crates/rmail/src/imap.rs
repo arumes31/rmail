@@ -20,8 +20,10 @@
 //! SELECT, drops `RECENT` and makes mailbox names UTF-8 (as UTF8=ACCEPT,
 //! RFC 6855, does; names stay modified UTF-7 in storage, see
 //! [`crate::imap_utf7`]). Also: UNSELECT, ESEARCH/SEARCHRES (`RETURN (...)`,
-//! `$`), BINARY fetch and `~{n}` literals, COMPRESS=DEFLATE (the listener
-//! wraps the stream) and NOTIFY (RFC 5465, polled like IDLE).
+//! `$`), BINARY (RFC 3516: FETCH BINARY and `~{n}` APPEND of binary bodies,
+//! stored byte-exact; other FETCH items send such bodies base64-encoded, see
+//! [`crate::imap_mime::textual`]), COMPRESS=DEFLATE (the listener wraps the
+//! stream) and NOTIFY (RFC 5465, polled like IDLE).
 //!
 //! Resource policy is explicit in [`ImapLimits`]. Command lines, literals,
 //! sequences, fetch item lists, LIST results, messages and response bytes are
@@ -161,7 +163,12 @@ const MAX_SEARCH_STRING_BYTES: usize = 1024;
 /// Extensions offered after sign-in.
 const AUTHENTICATED_CAPABILITIES: &str = "MOVE IDLE UIDPLUS NAMESPACE ID ENABLE SPECIAL-USE \
      CHILDREN SORT THREAD=ORDEREDSUBJECT THREAD=REFERENCES LITERAL+ STATUS=SIZE \
-     LIST-EXTENDED LIST-STATUS UNSELECT ESEARCH SEARCHRES UTF8=ACCEPT NOTIFY";
+     LIST-EXTENDED LIST-STATUS UNSELECT ESEARCH SEARCHRES CONTEXT=SEARCH BINARY \
+     UTF8=ACCEPT NOTIFY";
+
+/// Most SEARCH RETURN (UPDATE) results kept current at once (RFC 5267
+/// 4.3.1; more get `NO [NOUPDATE]`).
+const MAX_SEARCH_CONTEXTS: usize = 8;
 
 /// Most mailboxes one NOTIFY SET may watch (`NO [NOTIFICATIONOVERFLOW]`).
 const MAX_NOTIFY_MAILBOXES: usize = 1000;
@@ -893,11 +900,15 @@ struct CommandDecoder {
     sasl: bool,
     literal_count: usize,
     command_bytes: usize,
+    /// A plain `{n}` literal of this command held a NUL (only `~{n}` may).
+    nul_literal: bool,
 }
 
 struct LiteralState {
     remaining: usize,
     data: Vec<u8>,
+    /// `~{n}` (literal8, RFC 3516).
+    binary: bool,
 }
 
 enum DecodeEvent {
@@ -948,6 +959,7 @@ impl CommandDecoder {
         self.literal = None;
         self.literal_count = 0;
         self.command_bytes = 0;
+        self.nul_literal = false;
     }
 
     fn compact(&mut self) {
@@ -1039,6 +1051,7 @@ impl CommandDecoder {
                     return None;
                 }
                 let literal = self.literal.take().expect("literal state checked above");
+                self.nul_literal |= !literal.binary && literal.data.contains(&0);
                 self.push_token(Token::String(literal.data));
                 self.compact();
                 continue;
@@ -1103,9 +1116,14 @@ impl CommandDecoder {
             let Some(marker) = marker else {
                 let tag = self.tag.clone();
                 let tokens = std::mem::take(&mut self.tokens);
+                let nul = self.nul_literal;
                 self.reset_command();
                 if tokens.is_empty() {
                     return Some(DecodeEvent::Bad(tag, "Empty command"));
+                }
+                // RFC 9051 4.3: CHAR8 excludes NUL; binary data needs ~{n}.
+                if nul {
+                    return Some(DecodeEvent::Bad(tag, "NUL needs a literal8 (~{n})"));
                 }
                 return Some(DecodeEvent::Command(RawCommand { tag, tokens }));
             };
@@ -1127,6 +1145,7 @@ impl CommandDecoder {
             self.literal = Some(LiteralState {
                 remaining: size,
                 data: Vec::with_capacity(size.min(8192)),
+                binary: line[marker.start] == b'~',
             });
             if !marker.non_sync {
                 return Some(DecodeEvent::Continuation);
@@ -1669,6 +1688,8 @@ enum Command {
     },
     Idle,
     Unselect,
+    /// CANCELUPDATE of these SEARCH RETURN (UPDATE) tags (RFC 5267 4.3.5).
+    CancelUpdate(Vec<String>),
     /// COMPRESS mechanism (RFC 4978).
     Compress(String),
     /// NOTIFY SET (`Some`) or NOTIFY NONE (RFC 5465).
@@ -1792,7 +1813,8 @@ struct CommandRequest {
     command: Command,
 }
 
-/// SEARCH `RETURN (MIN MAX ALL COUNT SAVE)`; `RETURN ()` means ALL.
+/// SEARCH `RETURN (MIN MAX ALL COUNT SAVE UPDATE CONTEXT PARTIAL m:n)`;
+/// `RETURN ()` means ALL.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SearchReturn {
     min: bool,
@@ -1800,6 +1822,22 @@ struct SearchReturn {
     all: bool,
     count: bool,
     save: bool,
+    /// Keep the result current with ADDTO/REMOVEFROM (RFC 5267 4.3).
+    update: bool,
+    /// Positions `m:n` (1-based) of the result to return (RFC 5267 4.4).
+    partial: Option<(u32, u32)>,
+}
+
+/// A SEARCH RETURN (UPDATE) result kept current until CANCELUPDATE or the
+/// mailbox is no longer selected (RFC 5267 4.3).
+struct SearchContext {
+    tag: String,
+    uid: bool,
+    /// Message numbers already turned into UIDs (4.3: they are taken when
+    /// the command is received).
+    criteria: SearchKey,
+    /// UIDs in the result.
+    results: BTreeSet<u32>,
 }
 
 /// `NOTIFY SET [STATUS] (filter events)...` (RFC 5465 8).
@@ -1816,9 +1854,10 @@ enum NotifyFilter {
     Selected {
         delayed: bool,
     },
-    /// INBOXES is treated as PERSONAL (RFC 5465 6.3: Sieve files into any
-    /// folder).
     Personal,
+    /// Mailboxes delivery can file into (RFC 5465 6.3), see
+    /// [`ImapSession::delivery_targets`].
+    Inboxes,
     Subscribed,
     Subtree(Vec<String>),
     Mailboxes(Vec<String>),
@@ -2115,6 +2154,16 @@ fn parse_command(
         "CHECK" => Command::Noop,
         "IDLE" => Command::Idle,
         "UNSELECT" => Command::Unselect,
+        "CANCELUPDATE" => {
+            let mut tags = Vec::new();
+            while cursor.peek().is_some() {
+                tags.push(String::from_utf8_lossy(&cursor.astring()?).into_owned());
+            }
+            if tags.is_empty() {
+                return Err(ParseError::invalid("Missing search tag"));
+            }
+            Command::CancelUpdate(tags)
+        }
         "COMPRESS" => Command::Compress(cursor.atom()?.to_ascii_uppercase()),
         "NOTIFY" => cursor.notify()?,
         "NAMESPACE" => Command::Namespace,
@@ -2322,10 +2371,25 @@ impl<'a> Cursor<'a> {
                     "ALL" => options.all = true,
                     "COUNT" => options.count = true,
                     "SAVE" => options.save = true,
+                    "UPDATE" => options.update = true,
+                    // A hint (RFC 5267 4.2); results are not cached.
+                    "CONTEXT" => {}
+                    "PARTIAL" if options.partial.is_none() => {
+                        let range = self.atom()?;
+                        let (low, high) = range
+                            .split_once(':')
+                            .and_then(|(low, high)| Some((low.parse().ok()?, high.parse().ok()?)))
+                            .filter(|(low, high): &(u32, u32)| *low > 0 && *high > 0)
+                            .ok_or_else(|| ParseError::invalid("Invalid PARTIAL range"))?;
+                        options.partial = Some((low.min(high), low.max(high)));
+                    }
                     _ => return Err(ParseError::invalid("Unknown SEARCH return option")),
                 }
             }
             self.next();
+            if options.all && options.partial.is_some() {
+                return Err(ParseError::invalid("PARTIAL and ALL exclude each other"));
+            }
             if options == SearchReturn::default() {
                 options.all = true;
             }
@@ -2358,7 +2422,8 @@ impl<'a> Cursor<'a> {
             let filter = match self.atom()?.to_ascii_uppercase().as_str() {
                 "SELECTED" => NotifyFilter::Selected { delayed: false },
                 "SELECTED-DELAYED" => NotifyFilter::Selected { delayed: true },
-                "INBOXES" | "PERSONAL" => NotifyFilter::Personal,
+                "INBOXES" => NotifyFilter::Inboxes,
+                "PERSONAL" => NotifyFilter::Personal,
                 "SUBSCRIBED" => NotifyFilter::Subscribed,
                 which @ ("SUBTREE" | "MAILBOXES") => {
                     let mut names = Vec::new();
@@ -3541,13 +3606,19 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     compressed: bool,
     /// NOTIFY SET in effect (RFC 5465).
     notify: Option<NotifyState>,
+    /// The delivery Sieve scripts, for the NOTIFY INBOXES filter.
+    sieve: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
+    /// SEARCH RETURN (UPDATE) results kept current (CONTEXT=SEARCH).
+    contexts: Vec<SearchContext>,
 }
 
 /// A NOTIFY SET and what the client was last told, to report differences.
 struct NotifyState {
     set: NotifySet,
-    /// Mailbox names in the scope of MailboxName groups.
-    names: BTreeSet<String>,
+    /// Mailbox names in the scope of MailboxName groups, with the
+    /// UIDVALIDITY taken when each entered it (to tell a rename by another
+    /// session from a delete and a create: OLDNAME, RFC 5465 5.4).
+    names: BTreeMap<String, Option<u32>>,
     subscriptions: BTreeSet<String>,
     /// Last STATUS line sent (or baseline) per watched mailbox, with the
     /// change token it was taken at.
@@ -3624,6 +3695,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             output_paused: false,
             stats: None,
             learner: None,
+            sieve: None,
+            contexts: Vec::new(),
             snapshot_cache: std::sync::Mutex::new(None),
             condstore: false,
             qresync: false,
@@ -3637,6 +3710,16 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     /// Train the spam filter when the user moves mail into or out of Junk.
+    /// The Sieve scripts delivery runs, so NOTIFY INBOXES knows which
+    /// folders mail is filed into.
+    pub fn with_sieve(
+        mut self,
+        sieve: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
+    ) -> Self {
+        self.sieve = sieve;
+        self
+    }
+
     pub fn with_learner(mut self, learner: Option<crate::spam_learn::Learner>) -> Self {
         self.learner = learner;
         self
@@ -4023,12 +4106,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if utf8 && !self.utf8 {
                     return vec![tagged_bad(&tag, "UTF8=ACCEPT is not enabled")];
                 }
-                // A stored NUL would reach IMAP4rev1 clients in a plain
-                // literal; binary content has to be MIME-encoded.
-                if message.contains(&0) {
+                // BINARY (RFC 3516 4.4): binary bodies are stored as sent
+                // (non-BINARY FETCH sends them base64-encoded, see
+                // imap_mime::textual); a NUL in a header has no carrier.
+                if crate::imap_mime::unencodable_nul(&message) {
                     return vec![tagged_no(
                         &tag,
-                        "[CANNOT] Message contains NUL bytes; MIME-encode binary content",
+                        "[UNKNOWN-CTE] NUL is only allowed in a binary body part",
                     )];
                 }
                 let target = mailbox.clone();
@@ -4042,6 +4126,16 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
                 self.deselect();
                 vec![tagged_ok(&tag, "UNSELECT completed")]
+            }
+            Command::CancelUpdate(tags) => {
+                if !matches!(
+                    self.state,
+                    SessionState::Authenticated | SessionState::Selected
+                ) {
+                    return vec![bad_state(&tag)];
+                }
+                self.contexts.retain(|context| !tags.contains(&context.tag));
+                vec![tagged_ok(&tag, "CANCELUPDATE completed")]
             }
             Command::Compress(mechanism) => {
                 if !matches!(
@@ -4422,7 +4516,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 out
             }
             Command::Rename { from, to } => {
-                self.mailbox_change(&tag, "RENAME", |m| m.rename_mailbox(&from, &to))
+                let mut out = self.mailbox_change(&tag, "RENAME", |m| m.rename_mailbox(&from, &to));
+                // RFC 9051 6.3.6: the new name's LIST with OLDNAME, so the
+                // client can tie it to the name it sent (names may be trimmed).
+                if self.rev2
+                    && out
+                        .last()
+                        .is_some_and(|l| l.starts_with(format!("{tag} OK").as_bytes()))
+                    && let Some(line) = self
+                        .list_line(&to, false)
+                        .or_else(|| self.list_line(to.trim(), false))
+                {
+                    let old = self.name_out(&from);
+                    out.insert(out.len() - 1, with_oldname(line, &old));
+                }
+                out
             }
             Command::Subscribe {
                 mailbox,
@@ -4860,7 +4968,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut out = self.mailbox_updates();
         self.notify = Some(NotifyState {
             set,
-            names: BTreeSet::new(),
+            names: BTreeMap::new(),
             subscriptions: BTreeSet::new(),
             status: BTreeMap::new(),
             metadata: BTreeMap::new(),
@@ -4952,17 +5060,59 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         out
     }
 
-    /// Whether `name` is in a NOTIFY filter's scope (names stored form).
-    fn notify_scope(&self, filter: &NotifyFilter, name: &str, subscriptions: &[String]) -> bool {
+    /// Mailboxes delivery can put mail into (RFC 5465 6.3 INBOXES): INBOX,
+    /// Junk (spam and blocked senders, also by mail flow rules) and every
+    /// `fileinto` folder of the user's Sieve script. `None` when that cannot
+    /// be known (no address to find the script by): INBOXES is then
+    /// PERSONAL, as 6.3 requires. Read per poll, as scripts change.
+    fn delivery_targets(&self) -> Option<BTreeSet<String>> {
+        let mut targets: BTreeSet<String> = ["INBOX".to_owned(), "Junk".to_owned()].into();
+        if let Some(library) = &self.sieve {
+            let user = self.user.as_deref().filter(|user| user.contains('@'))?;
+            if let Some(script) = library.current().get(user) {
+                targets.extend(
+                    crate::sieve_exec::fileinto_targets(script)
+                        .into_iter()
+                        .filter(|target| !target.eq_ignore_ascii_case("INBOX")),
+                );
+            }
+        }
+        Some(targets)
+    }
+
+    /// `delivery_targets` when a NOTIFY group uses INBOXES.
+    fn notify_inboxes(&self, set: &NotifySet) -> Option<BTreeSet<String>> {
+        set.groups
+            .iter()
+            .any(|(filter, _)| *filter == NotifyFilter::Inboxes)
+            .then(|| self.delivery_targets())
+            .flatten()
+    }
+
+    /// Whether `name` is in a NOTIFY filter's scope (names stored form);
+    /// `inboxes` from [`Self::notify_inboxes`].
+    fn notify_scope(
+        &self,
+        filter: &NotifyFilter,
+        name: &str,
+        subscriptions: &[String],
+        inboxes: Option<&BTreeSet<String>>,
+    ) -> bool {
         let delimiter = self.mailbox.delimiter();
         let same = |a: &str, b: &str| {
             a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
         };
+        let personal = || {
+            !self.mailbox.shared_namespace().is_some_and(|prefix| {
+                same(name, prefix) || name.starts_with(&format!("{prefix}{delimiter}"))
+            })
+        };
         match filter {
             NotifyFilter::Selected { .. } => false,
-            NotifyFilter::Personal => !self.mailbox.shared_namespace().is_some_and(|prefix| {
-                same(name, prefix) || name.starts_with(&format!("{prefix}{delimiter}"))
-            }),
+            NotifyFilter::Personal => personal(),
+            NotifyFilter::Inboxes => {
+                personal() && inboxes.is_none_or(|set| set.iter().any(|t| same(t, name)))
+            }
             NotifyFilter::Subscribed => subscriptions.iter().any(|s| same(s, name)),
             NotifyFilter::Subtree(roots) => roots
                 .iter()
@@ -4978,14 +5128,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         set: &NotifySet,
         entries: &[MailboxEntry],
         subscriptions: &[String],
+        inboxes: Option<&BTreeSet<String>>,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
         let names = entries
             .iter()
             .map(|entry| entry.name.clone())
             .filter(|name| {
-                set.groups
-                    .iter()
-                    .any(|(f, e)| e.mailbox_name && self.notify_scope(f, name, subscriptions))
+                set.groups.iter().any(|(f, e)| {
+                    e.mailbox_name && self.notify_scope(f, name, subscriptions, inboxes)
+                })
             })
             .collect();
         let subscribed = subscriptions
@@ -4994,12 +5145,31 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 set.groups.iter().any(|(f, e)| {
                     e.subscription
                         && (matches!(f, NotifyFilter::Subscribed)
-                            || self.notify_scope(f, name, subscriptions))
+                            || self.notify_scope(f, name, subscriptions, inboxes))
                 })
             })
             .cloned()
             .collect();
         (names, subscribed)
+    }
+
+    /// `names` with the UIDVALIDITY each had when it entered the watched
+    /// set (read once per name: reading it may write a new uidlist).
+    fn notify_identities(
+        &self,
+        names: BTreeSet<String>,
+        known: &BTreeMap<String, Option<u32>>,
+    ) -> BTreeMap<String, Option<u32>> {
+        names
+            .into_iter()
+            .map(|name| {
+                let validity = match known.get(&name) {
+                    Some(validity) => *validity,
+                    None => self.mailbox.uid_validity(&name).ok().flatten(),
+                };
+                (name, validity)
+            })
+            .collect()
     }
 
     /// After the client's own CREATE/DELETE/RENAME/(UN)SUBSCRIBE.
@@ -5009,7 +5179,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         };
         let entries = self.mailbox.entries().unwrap_or_default();
         let subscriptions = self.mailbox.subscriptions().unwrap_or_default();
-        let (names, subscribed) = self.notify_name_sets(&state.set, &entries, &subscriptions);
+        let inboxes = self.notify_inboxes(&state.set);
+        let (names, subscribed) =
+            self.notify_name_sets(&state.set, &entries, &subscriptions, inboxes.as_ref());
+        let names = self.notify_identities(names, &state.names);
         if let Some(state) = self.notify.as_mut() {
             state.names = names;
             state.subscriptions = subscribed;
@@ -5069,17 +5242,27 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         };
         let delimiter = quote_string(&self.mailbox.delimiter().to_string());
         let mut out = Vec::new();
-        let (names, subscribed) = self.notify_name_sets(&state.set, &entries, &subscriptions);
+        let inboxes = self.notify_inboxes(&state.set);
+        let (names, subscribed) =
+            self.notify_name_sets(&state.set, &entries, &subscriptions, inboxes.as_ref());
+        let names = self.notify_identities(names, &state.names);
         if report {
-            // RFC 5465 5.4: created mailboxes, then deleted ones.
-            for name in names.difference(&state.names) {
-                out.extend(self.list_line(name, true));
+            // RFC 5465 5.4: renamed, created, then deleted mailboxes.
+            let (renamed, created, deleted) =
+                renames(&state.names, &names, self.mailbox.delimiter());
+            for (old, new) in renamed {
+                if let Some(line) = self.list_line(&new, true) {
+                    out.push(with_oldname(line, &self.name_out(&old)));
+                }
             }
-            for name in state.names.difference(&names) {
+            for name in created {
+                out.extend(self.list_line(&name, true));
+            }
+            for name in deleted {
                 out.push(
                     format!(
                         "* LIST (\\NonExistent) {delimiter} {}\r\n",
-                        quote_string(&self.name_out(name))
+                        quote_string(&self.name_out(&name))
                     )
                     .into_bytes(),
                 );
@@ -5125,7 +5308,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 .set
                 .groups
                 .iter()
-                .filter(|(f, e)| e.message() && self.notify_scope(f, &entry.name, &subscriptions))
+                .filter(|(f, e)| {
+                    e.message()
+                        && self.notify_scope(f, &entry.name, &subscriptions, inboxes.as_ref())
+                })
                 .map(|(_, e)| e)
                 .collect();
             if groups.is_empty() {
@@ -5162,7 +5348,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         for entry in &entries {
             if state.set.groups.iter().any(|(f, e)| {
-                e.mailbox_metadata && self.notify_scope(f, &entry.name, &subscriptions)
+                e.mailbox_metadata
+                    && self.notify_scope(f, &entry.name, &subscriptions, inboxes.as_ref())
             }) {
                 targets.push(Some(entry.name.clone()));
             }
@@ -5226,11 +5413,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .map(|message| (message.uid, message))
             .collect();
         let (condstore, qresync) = (self.condstore, self.qresync);
+        // REMOVEFROM by message number precedes the EXPUNGE (RFC 5267 4.3.4).
+        let gone: HashSet<u32> = self
+            .selected
+            .iter()
+            .flat_map(|s| s.known.iter().map(|(uid, _)| *uid))
+            .filter(|uid| !current.contains_key(uid))
+            .collect();
+        let mut out = self.context_removals(&gone);
         let Some(selected) = self.selected.as_mut() else {
             return Vec::new();
         };
         selected.change_token = token;
-        let mut out = Vec::new();
+        let mut changed = HashSet::new();
         if qresync {
             // RFC 7162 3.2.10: VANISHED (by UID) instead of EXPUNGE.
             let mut gone: Vec<u32> = selected
@@ -5256,6 +5451,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             if let Some(now) = current.get(uid)
                 && now.flags != *flags
             {
+                changed.insert(*uid);
                 *flags = now.flags.clone();
                 let modseq = if condstore {
                     format!(" MODSEQ ({})", now.modseq)
@@ -5279,11 +5475,162 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .map(|message| (message.uid, message.flags.clone()))
             .collect();
         added.sort_by_key(|(uid, _)| *uid);
+        changed.extend(added.iter().map(|(uid, _)| *uid));
         selected.known.extend(added);
         if selected.known.len() != before {
             out.push(untagged(&format!("{} EXISTS", selected.known.len())));
         }
+        // ADDTO after the EXISTS that numbers the new messages (4.3.3).
+        let candidates = self.context_candidates(&changed, &current);
+        out.extend(self.context_refresh(&candidates));
         out
+    }
+
+    /// `(number, message)` of the selected messages in `uids`.
+    fn context_candidates(
+        &self,
+        uids: &HashSet<u32>,
+        messages: &std::collections::HashMap<u32, &Message>,
+    ) -> Vec<(u32, Message)> {
+        if self.contexts.is_empty() || uids.is_empty() {
+            return Vec::new();
+        }
+        self.selected
+            .iter()
+            .flat_map(|s| s.known.iter().enumerate())
+            .filter(|(_, (uid, _))| uids.contains(uid))
+            .filter_map(|(index, (uid, _))| {
+                Some((
+                    u32::try_from(index + 1).unwrap_or(u32::MAX),
+                    (*messages.get(uid)?).clone(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Message number of each UID the client knows.
+    fn known_numbers(&self) -> std::collections::HashMap<u32, u32> {
+        self.selected
+            .iter()
+            .flat_map(|s| s.known.iter().enumerate())
+            .map(|(index, (uid, _))| (*uid, u32::try_from(index + 1).unwrap_or(u32::MAX)))
+            .collect()
+    }
+
+    /// REMOVEFROM for results about to be expunged, while their numbers are
+    /// still valid (RFC 5267 4.3.4).
+    fn context_removals(&mut self, gone: &HashSet<u32>) -> Vec<Vec<u8>> {
+        if self.contexts.is_empty() || gone.is_empty() {
+            return Vec::new();
+        }
+        let numbers = self.known_numbers();
+        let mut out = Vec::new();
+        for context in &mut self.contexts {
+            let removed: Vec<u32> = context
+                .results
+                .iter()
+                .filter(|uid| gone.contains(uid))
+                .copied()
+                .collect();
+            for uid in &removed {
+                context.results.remove(uid);
+            }
+            out.extend(context_update(context, "REMOVEFROM", &removed, &numbers));
+        }
+        out
+    }
+
+    /// Re-test `candidates` (new or re-flagged messages, numbered as the
+    /// client knows them) against each updating search: REMOVEFROM for
+    /// results that no longer match, ADDTO for new matches. Only these are
+    /// read, never the whole mailbox; a search reading more than the SEARCH
+    /// budget stops updating (`NO [NOUPDATE]`).
+    fn context_refresh(&mut self, candidates: &[(u32, Message)]) -> Vec<Vec<u8>> {
+        if self.contexts.is_empty() || candidates.is_empty() {
+            return Vec::new();
+        }
+        let Some(selected) = self.selected.as_ref() else {
+            return Vec::new();
+        };
+        let count = u32::try_from(selected.known.len()).unwrap_or(u32::MAX);
+        let max_uid = selected
+            .known
+            .iter()
+            .map(|(uid, _)| *uid)
+            .max()
+            .unwrap_or(0);
+        let numbers = self.known_numbers();
+        let mut contexts = std::mem::take(&mut self.contexts);
+        let mut out = Vec::new();
+        contexts.retain_mut(|context| {
+            let load = search_load(&context.criteria);
+            let mut budget = self.limits.max_search_bytes;
+            let (mut added, mut removed) = (Vec::new(), Vec::new());
+            for (sequence, message) in candidates {
+                let mut copy;
+                let message = if load == SearchLoad::Nothing {
+                    message
+                } else {
+                    copy = message.clone();
+                    let result = if load == SearchLoad::Body {
+                        self.mailbox.load_body(&selected.name, &mut copy)
+                    } else {
+                        self.mailbox.load_header(&selected.name, &mut copy)
+                    };
+                    if result.is_err() {
+                        continue;
+                    }
+                    let Some(left) = budget.checked_sub(copy.raw.len()) else {
+                        out.push(untagged(&format!(
+                            "NO [NOUPDATE {}] Search reads too much mail to update",
+                            quote_string(&context.tag)
+                        )));
+                        return false;
+                    };
+                    budget = left;
+                    &copy
+                };
+                let matches = search_matches(&context.criteria, message, *sequence, count, max_uid);
+                if matches && context.results.insert(message.uid) {
+                    added.push(message.uid);
+                } else if !matches && context.results.remove(&message.uid) {
+                    removed.push(message.uid);
+                }
+            }
+            out.extend(context_update(context, "REMOVEFROM", &removed, &numbers));
+            out.extend(context_update(context, "ADDTO", &added, &numbers));
+            true
+        });
+        self.contexts = contexts;
+        out
+    }
+
+    /// Message numbers in `key` as the UIDs they name now (RFC 5267 4.3).
+    fn freeze_sequences(&self, key: &SearchKey) -> SearchKey {
+        match key {
+            SearchKey::Sequence(set) => {
+                let known = self.selected.as_ref().map_or(&[][..], |s| &s.known[..]);
+                let star = u32::try_from(known.len()).unwrap_or(u32::MAX);
+                let uids: Vec<u32> = known
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        set.includes(u32::try_from(index + 1).unwrap_or(u32::MAX), star)
+                    })
+                    .map(|(_, (uid, _))| *uid)
+                    .collect();
+                SearchKey::Uid(SequenceSet::from_sorted(&uids))
+            }
+            SearchKey::Not(inner) => SearchKey::Not(Box::new(self.freeze_sequences(inner))),
+            SearchKey::Or(left, right) => SearchKey::Or(
+                Box::new(self.freeze_sequences(left)),
+                Box::new(self.freeze_sequences(right)),
+            ),
+            SearchKey::And(keys) => {
+                SearchKey::And(keys.iter().map(|key| self.freeze_sequences(key)).collect())
+            }
+            other => other.clone(),
+        }
     }
 
     /// Messages of `snapshot` the client can address, numbered as it was told
@@ -5305,6 +5652,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .filter(|message| !known.contains(&message.uid))
             .map(|message| (message.uid, message.flags.clone()))
             .collect();
+        let new: HashSet<u32> = added.iter().map(|(uid, _)| *uid).collect();
         if !added.is_empty() {
             added.sort_by_key(|(uid, _)| *uid);
             selected.known.extend(added);
@@ -5315,6 +5663,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .iter()
             .map(|message| (message.uid, message))
             .collect();
+        let candidates = self.context_candidates(&new, &by_uid);
+        out.extend(self.context_refresh(&candidates));
+        let Some(selected) = self.selected.as_ref() else {
+            return Vec::new();
+        };
         selected
             .known
             .iter()
@@ -5547,6 +5900,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             self.notify_refresh_status(&old.name);
         }
         self.saved_search.clear();
+        self.contexts.clear();
         self.selected = Some(SelectedMailbox {
             name: mailbox,
             read_only,
@@ -5715,9 +6069,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     .all(FetchItem::header_only);
                 let loaded_message = if headers_only {
                     let mut copy = message.clone();
-                    self.mailbox
-                        .load_header(&selected.name, &mut copy)
-                        .map(|()| copy)
+                    match self.mailbox.load_header(&selected.name, &mut copy) {
+                        // Its header is sent rewritten if the body has NUL.
+                        Ok(()) if crate::imap_mime::binary_message(&copy.raw) => {
+                            self.with_body(&selected.name, message)
+                        }
+                        result => result.map(|()| copy),
+                    }
                 } else {
                     self.with_body(&selected.name, message)
                 };
@@ -5733,6 +6091,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
             } else {
                 message
+            };
+            // Every item but BINARY is sent from the NUL-free textual form
+            // (RFC 9051 4.3); RFC822.SIZE is its length, as W= records.
+            let textual = crate::imap_mime::textual(&message.raw).map(|raw| Message {
+                size: raw.len() as u64,
+                raw,
+                ..message.clone()
+            });
+            let shown = textual.as_ref().unwrap_or(message);
+            let view = |item: &FetchItem| {
+                if matches!(item, FetchItem::Binary { .. }) {
+                    message
+                } else {
+                    shown
+                }
             };
             // BINARY content, decoded once for the check and the reply.
             let mut decoded = Vec::with_capacity(effective.len());
@@ -5761,7 +6134,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             let mut bound = prefix.len().saturating_add(2);
             for item in &effective {
                 bound = bound.saturating_add(
-                    fetch_item_bound(item, message, &bound_flags).saturating_add(1),
+                    fetch_item_bound(item, view(item), &bound_flags).saturating_add(1),
                 );
             }
             if used.saturating_add(bound) > self.limits.max_response_bytes {
@@ -5796,7 +6169,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         },
                         Some(data),
                     ) => response.extend_from_slice(&render_binary(*size, part, *partial, data)),
-                    _ => response.extend_from_slice(&render_fetch_item(item, message, &flags)),
+                    _ => response.extend_from_slice(&render_fetch_item(item, shown, &flags)),
                 }
             }
             response.extend_from_slice(b")\r\n");
@@ -5878,6 +6251,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut used = 0usize;
         let mut modified = Vec::new();
         let mut changed = Vec::new();
+        let mut restored = Vec::new();
         for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
             if !set.includes(key, star) {
@@ -5895,6 +6269,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             {
                 Ok(Some(flags)) => {
                     self.note_flags(sequence, message.uid, &flags);
+                    if !self.contexts.is_empty() {
+                        restored.push((
+                            sequence,
+                            Message {
+                                flags: flags.clone(),
+                                ..message.clone()
+                            },
+                        ));
+                    }
                     if self.condstore {
                         // Reported below with the new mod-sequence.
                         changed.push((sequence, message.uid));
@@ -5927,6 +6310,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if !changed.is_empty() && (!silent || unchanged_since.is_some()) {
             out.extend(self.modseq_updates(&selected.name, &changed));
         }
+        out.extend(self.context_refresh(&restored));
         if modified.is_empty() {
             out.push(tagged_ok(&tag, "STORE completed"));
         } else {
@@ -5986,6 +6370,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         mut out: Vec<Vec<u8>>,
         done: &str,
     ) -> Vec<Vec<u8>> {
+        out.extend(self.context_removals(removed));
         self.forget_known(removed);
         if self.qresync {
             let mut gone: Vec<u32> = targets
@@ -6162,6 +6547,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         self.state = SessionState::Authenticated;
         // RFC 5182 2.1: the saved result belongs to the selected mailbox.
         self.saved_search.clear();
+        // RFC 5267 4.3: updates cease when the mailbox is no longer selected.
+        self.contexts.clear();
     }
 
     /// A stored (modified UTF-7) name as the client expects it.
@@ -6321,6 +6708,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut numbers = Vec::new();
         let mut uids = Vec::new();
         let mut highest = 0u64;
+        // RFC 5267 4.3: an updating search's tag may not be reused.
+        if ret.is_some_and(|ret| ret.update) && self.contexts.iter().any(|c| c.tag == tag) {
+            return vec![tagged_bad(&tag, "Tag reuse")];
+        }
         let flushed = self.qresync_flush(uid);
         let save = ret.is_some_and(|ret| ret.save);
         let mut out = match self.search_hits(&tag, criteria, SearchLoad::Nothing, |seq, m| {
@@ -6360,7 +6751,26 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     }
                 };
             }
-            if ret.save && !(ret.min || ret.max || ret.all || ret.count) {
+            if ret.update {
+                if self.contexts.len() >= MAX_SEARCH_CONTEXTS {
+                    out.push(untagged(&format!(
+                        "NO [NOUPDATE {}] Too many updating searches",
+                        quote_string(&tag)
+                    )));
+                } else {
+                    let criteria = self.freeze_sequences(criteria);
+                    self.contexts.push(SearchContext {
+                        tag: tag.clone(),
+                        uid,
+                        criteria,
+                        results: uids.iter().copied().collect(),
+                    });
+                }
+            }
+            if ret.save
+                && !(ret.min || ret.max || ret.all || ret.count || ret.update)
+                && ret.partial.is_none()
+            {
                 out.push(tagged_ok(&tag, "SEARCH completed"));
                 return out;
             }
@@ -6376,6 +6786,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             if ret.all && !numbers.is_empty() {
                 let _ = write!(line, " ALL {}", uid_set(&numbers));
+            }
+            if let Some((low, high)) = ret.partial {
+                // Positions past the end return what exists, or NIL (4.4).
+                let start = usize::try_from(low - 1).unwrap_or(usize::MAX);
+                let end = usize::try_from(high)
+                    .unwrap_or(usize::MAX)
+                    .min(numbers.len());
+                let found = numbers.get(start..end).filter(|found| !found.is_empty());
+                let _ = write!(
+                    line,
+                    " PARTIAL ({low}:{high} {})",
+                    found.map_or_else(|| "NIL".to_owned(), uid_set)
+                );
             }
             if ret.count {
                 let _ = write!(line, " COUNT {}", numbers.len());
@@ -6702,6 +7125,114 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         Ok(out)
     }
+}
+
+/// Split a change of watched names into `(old, new)` renames, created and
+/// deleted names. A rename keeps the mailbox's UIDVALIDITY; as that is a
+/// time in seconds, only a value exactly one gone and one new top-level
+/// name share counts. Children moved with a renamed parent get no event of
+/// their own (RFC 5465 5.4).
+fn renames(
+    before: &BTreeMap<String, Option<u32>>,
+    after: &BTreeMap<String, Option<u32>>,
+    delimiter: char,
+) -> (Vec<(String, String)>, Vec<String>, Vec<String>) {
+    type Names = Vec<(String, Option<u32>)>;
+    let below = |name: &str, parent: &str| {
+        name.strip_prefix(parent)
+            .and_then(|rest| rest.strip_prefix(delimiter))
+            .map(str::to_owned)
+    };
+    let changed = |from: &BTreeMap<String, Option<u32>>, other: &BTreeMap<String, Option<u32>>| {
+        from.iter()
+            .filter(|(name, _)| !other.contains_key(*name))
+            .map(|(name, validity)| (name.clone(), *validity))
+            .collect::<Names>()
+    };
+    let (gone, new) = (changed(before, after), changed(after, before));
+    // Names whose parent is not changing too.
+    let tops = |list: &Names| {
+        list.iter()
+            .filter(|(name, _)| !list.iter().any(|(parent, _)| below(name, parent).is_some()))
+            .cloned()
+            .collect::<Names>()
+    };
+    let (gone_tops, new_tops) = (tops(&gone), tops(&new));
+    let unique = |list: &Names, validity: u32| {
+        let mut found = list.iter().filter(|(_, v)| *v == Some(validity));
+        match (found.next(), found.next()) {
+            (Some((name, _)), None) => Some(name.clone()),
+            _ => None,
+        }
+    };
+    let pairs: Vec<(String, String)> = new_tops
+        .iter()
+        .filter_map(|(name, validity)| {
+            let validity = (*validity)?;
+            unique(&new_tops, validity)?;
+            Some((unique(&gone_tops, validity)?, name.clone()))
+        })
+        .collect();
+    // A child that left with a renamed parent and arrived under its new name.
+    let moved = |old: &str, fresh: &str| {
+        pairs.iter().any(|(from, to)| {
+            below(old, from).is_some_and(|rest| fresh == format!("{to}{delimiter}{rest}"))
+        })
+    };
+    let created = new
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            !pairs.iter().any(|(_, to)| to == name) && !gone.iter().any(|(old, _)| moved(old, name))
+        })
+        .collect();
+    let deleted = gone
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            !pairs.iter().any(|(from, _)| from == name)
+                && !new.iter().any(|(fresh, _)| moved(name, fresh))
+        })
+        .collect();
+    (pairs, created, deleted)
+}
+
+/// A LIST line with the OLDNAME extended data item (RFC 5465 5.4, RFC 9051
+/// 6.3.9.7).
+fn with_oldname(mut line: Vec<u8>, old: &str) -> Vec<u8> {
+    if line.ends_with(b"\r\n") {
+        line.truncate(line.len() - 2);
+    }
+    line.extend_from_slice(format!(" (\"OLDNAME\" ({}))\r\n", quote_string(old)).as_bytes());
+    line
+}
+
+/// `* ESEARCH (TAG ..) [UID] ADDTO|REMOVEFROM (0 set)` for `uids` of an
+/// updating search, by message number unless it was a UID SEARCH; position
+/// 0 lets the client keep mailbox order (RFC 5267 4.3.3).
+fn context_update(
+    context: &SearchContext,
+    what: &str,
+    uids: &[u32],
+    numbers: &std::collections::HashMap<u32, u32>,
+) -> Option<Vec<u8>> {
+    let mut values: Vec<u32> = if context.uid {
+        uids.to_vec()
+    } else {
+        uids.iter()
+            .filter_map(|uid| numbers.get(uid).copied())
+            .collect()
+    };
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let mut line = format!("* ESEARCH (TAG {})", quote_string(&context.tag));
+    if context.uid {
+        line.push_str(" UID");
+    }
+    let _ = write!(line, " {what} (0 {})\r\n", uid_set(&values));
+    Some(line.into_bytes())
 }
 
 /// `OK [HIGHESTMODSEQ n]`, or `OK [NOMODSEQ]` for a mailbox without them.
@@ -7711,7 +8242,11 @@ async fn handle_imap_session(
         .map_err(|_| "imap session creation failed")?
         .with_tls_policy(implicit_tls, require_tls)
         .with_deferred_auth(passdb.is_some())
-        .with_learner(learner);
+        .with_learner(learner)
+        // The library LMTP delivery uses (process-wide, loaded once).
+        .with_sieve(std::env::var_os("SIEVE_STORE_DIR").and_then(|dir| {
+            crate::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
+        }));
     let session = match stats {
         Some(stats) => session.with_stats(stats),
         None => session,

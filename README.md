@@ -607,9 +607,13 @@ dependency/            Dependency inventory and CVE audit
   IMAP4rev2 (RFC 9051) next to IMAP4rev1: after `ENABLE IMAP4rev2` SEARCH
   answers ESEARCH, SELECT adds the mailbox's LIST reply and `[CLOSED]`, and
   RECENT is no longer sent. Also UNSELECT, ESEARCH and SEARCHRES
-  (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), the FETCH side of BINARY that
-  IMAP4rev2 includes (decoded `BINARY[part]`, `BINARY.SIZE`; the BINARY
-  capability is not offered, as APPEND refuses NUL bytes), SASL-IR,
+  (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), BINARY (decoded `BINARY[part]`,
+  `BINARY.SIZE`, and `APPEND ... ~{n}` of messages whose binary body parts
+  contain NUL bytes: stored byte for byte, returned as a literal8 by
+  `BINARY[]`/`BINARY[part]`, while BODY/RFC822/BODYSTRUCTURE and POP3 send
+  those parts base64-encoded, with RFC822.SIZE matching; a NUL in a header
+  is refused with `[UNKNOWN-CTE]`, and a plain `{n}` literal with NUL is
+  BAD), SASL-IR,
   UTF8=ACCEPT (UTF-8 mailbox names and `APPEND ... UTF8 (~{n})`; names stay
   modified UTF-7 on disk, as Dovecot keeps them, so older clients see the
   same folders; a stored name that is not canonical modified UTF-7, such as
@@ -620,10 +624,21 @@ dependency/            Dependency inventory and CVE audit
   COMPRESS=DEFLATE (after sign-in) and NOTIFY. NOTIFY checks the watched
   mailboxes every 20 s (as IDLE does) and sends STATUS for new, expunged and
   re-flagged mail in other mailboxes, EXISTS/EXPUNGE/FETCH for the selected
-  one, LIST for created, deleted and (un)subscribed mailboxes and METADATA for
-  changed annotations. Not supported: AnnotationChange (no ANNOTATE), the
-  OLDNAME of a renamed mailbox (a rename shows as a deletion plus a
-  creation), CONTEXT=SEARCH updates; INBOXES is treated as PERSONAL. An
+  one, LIST for created, deleted and (un)subscribed mailboxes (a rename by
+  another session as one LIST with OLDNAME, recognised by the folder keeping
+  its UIDVALIDITY; children moved along get no event) and METADATA for
+  changed annotations. INBOXES means the folders delivery files into: INBOX,
+  Junk and the `fileinto` folders of the user's active Sieve script (read on
+  every check, so script changes apply at once); for a login without an
+  address to find the script by it is PERSONAL, as RFC 5465 6.3 requires.
+  AnnotationChange is refused (`[BADEVENT]`): it reports per-message
+  annotations (ANNOTATE), which rmail does not keep; METADATA changes have
+  their own events. After `ENABLE IMAP4rev2` RENAME also answers the new
+  name's LIST with OLDNAME. CONTEXT=SEARCH (RFC 5267): `SEARCH RETURN
+  (UPDATE)` keeps up to 8 results per selection current with ESEARCH
+  ADDTO/REMOVEFROM (REMOVEFROM before the EXPUNGE, ADDTO after the EXISTS;
+  only new and re-flagged messages are re-tested), CANCELUPDATE, `PARTIAL
+  m:n` and the CONTEXT hint; CONTEXT=SORT and ESORT are not offered. An
   APPEND with 8-bit header bytes from a client that did not enable
   UTF8=ACCEPT is still accepted (so migrations of old mail keep working).
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
