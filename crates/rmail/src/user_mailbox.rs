@@ -18,6 +18,7 @@ use crate::imap::{
     AuthenticatedUser, BackendExtensions, FlagUpdate, Mailbox, MailboxEntry, MailboxError,
     MailboxSnapshot, Message, QuotaRoot,
 };
+use crate::imap_annotate::{Annotation, AnnotationStore, AnnotationWrite, Versions};
 use crate::mail_home::HomeOverrides;
 use crate::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
 
@@ -34,6 +35,8 @@ pub struct UserMailbox {
     /// opened read-only at activation under [`SHARED_PREFIX`].
     shared_addresses: Vec<String>,
     shared: Vec<(String, MaildirMailbox)>,
+    /// RFC 5257 annotation store (PostgreSQL), when the listener has one.
+    annotations: Option<AnnotationStore>,
 }
 
 impl UserMailbox {
@@ -56,6 +59,7 @@ impl UserMailbox {
             allowed_home_roots: vec![mail_root],
             shared_addresses: Vec::new(),
             shared: Vec::new(),
+            annotations: None,
         })
     }
 
@@ -70,6 +74,7 @@ impl UserMailbox {
             allowed_home_roots: Vec::new(),
             shared_addresses: Vec::new(),
             shared: Vec::new(),
+            annotations: None,
         }
     }
 
@@ -77,6 +82,33 @@ impl UserMailbox {
     pub fn with_home_overrides(mut self, overrides: HomeOverrides) -> Self {
         self.overrides = overrides;
         self
+    }
+
+    /// Keep RFC 5257 message annotations in `store`.
+    pub fn with_annotations(mut self, store: AnnotationStore) -> Self {
+        self.annotations = Some(store);
+        self
+    }
+
+    /// The signed-in address (owner and `.priv` viewer of the own
+    /// mailboxes) and the store, when annotations are kept.
+    fn annotation_store(&mut self) -> Option<(String, &mut AnnotationStore)> {
+        let account = self.owner.as_ref()?.0.to_ascii_lowercase();
+        Some((account, self.annotations.as_mut()?))
+    }
+
+    /// After an expunge, DELETE or RENAME in the Maildir: follow it in the
+    /// store. A failure only leaves rows no UID can reach, so it is logged,
+    /// never turned into a failed command.
+    fn sync_annotations(
+        &mut self,
+        change: impl FnOnce(&str, &mut AnnotationStore) -> Result<(), MailboxError>,
+    ) {
+        if let Some((account, store)) = self.annotation_store()
+            && change(&account, store).is_err()
+        {
+            eprintln!("imap: annotations of {account} not updated after a mailbox change");
+        }
     }
 
     /// Additional roots an override may point into (for example a legacy
@@ -298,7 +330,45 @@ impl Mailbox for UserMailbox {
             condstore: self.active.is_some(),
             metadata: self.active.is_some(),
             acl: self.active.is_some(),
+            annotate: self.active.is_some() && self.owner.is_some() && self.annotations.is_some(),
         }
+    }
+
+    /// Own mailboxes only: shared ones answer `[ANNOTATIONS NONE]`.
+    fn annotations(
+        &self,
+        mailbox: &str,
+        uids: Option<&[u32]>,
+    ) -> Result<Vec<Annotation>, MailboxError> {
+        let (Some((account, _)), Some(store)) = (&self.owner, &self.annotations) else {
+            return Err(MailboxError::Unavailable);
+        };
+        if self.is_shared(mailbox) {
+            return Err(MailboxError::Unavailable);
+        }
+        let validity = self.uid_validity(mailbox)?.ok_or(MailboxError::NotFound)?;
+        let account = account.to_ascii_lowercase();
+        store.get(&account, &account, mailbox, validity, uids)
+    }
+
+    fn set_annotations(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+        writes: &[AnnotationWrite],
+    ) -> Result<(), MailboxError> {
+        self.writer(mailbox)?;
+        let validity = self.uid_validity(mailbox)?.ok_or(MailboxError::NotFound)?;
+        let (account, store) = self.annotation_store().ok_or(MailboxError::Unavailable)?;
+        store.set(&account, &account, mailbox, validity, uids, writes)
+    }
+
+    fn annotation_versions(&self) -> Result<Versions, MailboxError> {
+        let (Some((account, _)), Some(store)) = (&self.owner, &self.annotations) else {
+            return Err(MailboxError::Unavailable);
+        };
+        let account = account.to_ascii_lowercase();
+        store.versions(&account, &account)
     }
 
     fn set_shared(&mut self, addresses: Vec<String>) {
@@ -465,7 +535,17 @@ impl Mailbox for UserMailbox {
         if self.active.is_none() {
             return Ok(Vec::new());
         }
-        self.writer(mailbox)?.expunge(mailbox, uids)
+        let validity = match self.annotations {
+            Some(_) => self.uid_validity(mailbox)?,
+            None => None,
+        };
+        let removed = self.writer(mailbox)?.expunge(mailbox, uids)?;
+        if let Some(validity) = validity.filter(|_| !removed.is_empty()) {
+            self.sync_annotations(|account, store| {
+                store.expunge(account, mailbox, validity, &removed)
+            });
+        }
+        Ok(removed)
     }
 
     fn create_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
@@ -476,14 +556,19 @@ impl Mailbox for UserMailbox {
     }
 
     fn delete_mailbox(&mut self, name: &str) -> Result<(), MailboxError> {
-        self.writer(name)?.delete_mailbox(name)
+        self.writer(name)?.delete_mailbox(name)?;
+        self.sync_annotations(|account, store| store.delete_mailbox(account, name));
+        Ok(())
     }
 
     fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<(), MailboxError> {
         if Self::reserved(to) {
             return Err(MailboxError::ReadOnly);
         }
-        self.writer(from)?.rename_mailbox(from, to)
+        self.writer(from)?.rename_mailbox(from, to)?;
+        let to = to.trim();
+        self.sync_annotations(|account, store| store.rename(account, from, to, '.'));
+        Ok(())
     }
 
     fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
@@ -530,10 +615,40 @@ impl Mailbox for UserMailbox {
                 Ok(bytes)
             })?;
         }
-        let copied = match &mut self.active {
-            Some(maildir) => maildir.copy(from, uids, to, remove)?,
+        // Target UIDs are only worked out when there are values to carry.
+        // A long UID list costs more than the folder's few values.
+        let probe = (uids.len() <= 10_000).then_some(uids);
+        let annotated = match self.annotations(from, probe) {
+            Ok(found) => !found.is_empty(),
+            Err(_) => false,
+        };
+        let validity = if annotated {
+            self.uid_validity(from)?
+        } else {
+            None
+        };
+        let (copied, map) = match &mut self.active {
+            Some(maildir) if validity.is_some() => maildir.copy_mapped(from, uids, to, remove)?,
+            Some(maildir) => (maildir.copy(from, uids, to, remove)?, None),
             None => return Err(MailboxError::NotFound),
         };
+        if let (Some(source), Some(map)) = (validity, map) {
+            self.sync_annotations(|account, store| {
+                store.copy(
+                    account,
+                    account,
+                    (from, source),
+                    (to, map.validity),
+                    &map.pairs,
+                )?;
+                // A MOVE leaves nothing behind (the files are gone from `from`).
+                if remove {
+                    let moved: Vec<u32> = map.pairs.iter().map(|(uid, _)| *uid).collect();
+                    store.expunge(account, from, source, &moved)?;
+                }
+                Ok(())
+            });
+        }
         if let Some(bytes) = charged {
             self.charge_quota(bytes);
         }

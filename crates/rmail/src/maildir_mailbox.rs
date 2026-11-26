@@ -760,6 +760,32 @@ impl Mailbox for MaildirMailbox {
         to: &str,
         remove: bool,
     ) -> Result<Vec<u32>, MailboxError> {
+        self.copy_into(from, uids, to, remove, false)
+            .map(|(handled, _)| handled)
+    }
+}
+
+impl MaildirMailbox {
+    /// COPY/MOVE that also hands out the target UIDs (UIDVALIDITY and
+    /// `(source UID, target UID)` pairs), for state keyed by UID.
+    pub fn copy_mapped(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<(Vec<u32>, Option<CopyMap>), MailboxError> {
+        self.copy_into(from, uids, to, remove, true)
+    }
+
+    fn copy_into(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+        mapped: bool,
+    ) -> Result<(Vec<u32>, Option<CopyMap>), MailboxError> {
         let target = self.mailbox_directory(to)?.ok_or(MailboxError::NotFound)?;
         let target = Maildir::open(target).map_err(|_| MailboxError::NotFound)?;
         let source = self.listing(from)?.ok_or(MailboxError::NotFound)?;
@@ -800,6 +826,8 @@ impl Mailbox for MaildirMailbox {
         }
         let mut handled = Vec::new();
         let mut moved = Vec::new();
+        // (source UID, unique name, file name in the target).
+        let mut placed: Vec<(u32, String, String)> = Vec::new();
         for (uid, entry, letters) in planned {
             if remove {
                 // One atomic rename that keeps the unique name and mtime, straight
@@ -823,22 +851,51 @@ impl Mailbox for MaildirMailbox {
                     return Err(MailboxError::Unavailable);
                 }
                 moved.push(name);
+                if let Some(stored) = path.file_name().and_then(|n| n.to_str()) {
+                    placed.push((uid, entry.unique.clone(), stored.to_owned()));
+                }
             } else {
                 let raw = fs::read(&entry.path).map_err(|_| MailboxError::Unavailable)?;
-                let copied = target
+                let mut copied = target
                     .deliver(&raw, self.maildir_limits())
                     .map_err(|_| MailboxError::Limit)?;
                 if !letters.is_empty() {
-                    target
+                    copied = target
                         .set_flags(&copied, &letters, self.maildir_limits())
                         .map_err(|_| MailboxError::Unavailable)?;
+                }
+                if let Some(stored) = file_name(&copied) {
+                    placed.push((uid, copied.unique.clone(), stored.to_owned()));
                 }
             }
             handled.push(uid);
         }
         crate::uidlist::forget(source.maildir.root(), &moved).map_err(uidlist_error)?;
-        Ok(handled)
+        if !mapped || placed.is_empty() {
+            return Ok((handled, None));
+        }
+        // UIDs for just these files, as APPEND does.
+        let names: Vec<&str> = placed.iter().map(|(_, _, name)| name.as_str()).collect();
+        let map = crate::uidlist::sync(target.root(), &names).map_err(uidlist_error)?;
+        let pairs = placed
+            .iter()
+            .filter_map(|(uid, unique, _)| Some((*uid, *map.uids.get(unique)?)))
+            .collect();
+        Ok((
+            handled,
+            Some(CopyMap {
+                validity: map.validity,
+                pairs,
+            }),
+        ))
     }
+}
+
+/// Target UIDVALIDITY and `(source UID, target UID)` of a mapped copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyMap {
+    pub validity: u32,
+    pub pairs: Vec<(u32, u32)>,
 }
 
 fn valid_mailbox_name(name: &str) -> bool {

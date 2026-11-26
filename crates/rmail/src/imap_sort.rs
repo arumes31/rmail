@@ -17,6 +17,9 @@ pub(crate) enum SortKey {
     Size,
     Subject,
     To,
+    /// `ANNOTATION entry value.priv|value.shared` (RFC 5257 4.9): the value
+    /// at this index of [`SortItem::annotations`].
+    Annotation(usize),
 }
 
 /// One searched message with every value SORT/THREAD compare.
@@ -36,6 +39,8 @@ pub(crate) struct SortItem {
     cc: String,
     message_id: Option<String>,
     references: Vec<String>,
+    /// Annotation values of the ANNOTATION keys, lowercased ("" if unset).
+    pub annotations: Vec<String>,
 }
 
 impl SortItem {
@@ -76,11 +81,18 @@ impl SortItem {
             cc: first_mailbox(value("cc")),
             message_id: value("message-id").and_then(|v| message_ids(v).into_iter().next()),
             references,
+            annotations: Vec::new(),
         }
     }
 
     fn compare(&self, other: &Self, key: SortKey) -> Ordering {
         match key {
+            // No value sorts as the empty string.
+            SortKey::Annotation(index) => {
+                let mine = self.annotations.get(index).map_or("", String::as_str);
+                let theirs = other.annotations.get(index).map_or("", String::as_str);
+                mine.cmp(theirs)
+            }
             SortKey::Arrival => self.arrival.cmp(&other.arrival),
             SortKey::Cc => self.cc.cmp(&other.cc),
             SortKey::Date => self.sent.cmp(&other.sent),
@@ -100,20 +112,26 @@ impl SortItem {
 
 /// Whether the key needs the header block (not just size and arrival).
 pub(crate) fn needs_header(key: SortKey) -> bool {
-    !matches!(key, SortKey::Arrival | SortKey::Size)
+    !matches!(
+        key,
+        SortKey::Arrival | SortKey::Size | SortKey::Annotation(_)
+    )
+}
+
+/// Order by `keys` (`true` = REVERSE), then by sequence number.
+pub(crate) fn order(a: &SortItem, b: &SortItem, keys: &[(SortKey, bool)]) -> Ordering {
+    keys.iter()
+        .map(|&(key, reverse)| {
+            let order = a.compare(b, key);
+            if reverse { order.reverse() } else { order }
+        })
+        .find(|order| order.is_ne())
+        .unwrap_or_else(|| a.sequence.cmp(&b.sequence))
 }
 
 /// Sort by `keys` (`true` = REVERSE), then by sequence number.
 pub(crate) fn sort(items: &mut [SortItem], keys: &[(SortKey, bool)]) {
-    items.sort_by(|a, b| {
-        keys.iter()
-            .map(|&(key, reverse)| {
-                let order = a.compare(b, key);
-                if reverse { order.reverse() } else { order }
-            })
-            .find(|order| order.is_ne())
-            .unwrap_or_else(|| a.sequence.cmp(&b.sequence))
-    });
+    items.sort_by(|a, b| order(a, b, keys));
 }
 
 /// RFC 5256 2.1 base subject (lowercased for comparison) and whether the
