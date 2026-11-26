@@ -758,7 +758,11 @@ dependency/            Dependency inventory and CVE audit
   ends the outside split when the message is changed there. Search covers the address
   book of the user's own domain (up to 100 results). Drafts written on the
   phone (Sync Add/Change in Drafts, with attachments added or deleted from
-  16.0) are filed like webmail drafts; an edit gets a new ServerId. 16.x
+  16.0, or as a whole MIME message, body type 4, whose headers, text and
+  files are taken over; signed or encrypted MIME is refused) are filed like
+  webmail drafts. An edit files a new copy, but the phone keeps the
+  draft's ServerId and gets the copy back as a Change (with its new file
+  references) instead of Delete + Add. 16.x
   clients send mail from Drafts (Email2:Send): it goes through the same
   submission as SendMail (sender, limits, outbound spam scan, queue), always
   with a Sent copy (which keeps Bcc) and a fresh Date and Message-ID, and
@@ -768,11 +772,23 @@ dependency/            Dependency inventory and CVE audit
   For 16.x calendars, single occurrences are changed or deleted by
   InstanceId (an edited copy or an EXDATE), elements a phone leaves out of a
   change stay as stored, the server returns the UID of new events, and
-  all-day events carry no TimeZone. Not mapped yet: SmartForward
-  Forwardees, MIME (type 4) bodies on drafts, and dropping a series'
-  exceptions when a 16.x phone moves its start.
-  SmartReply/SmartForward mark the original answered or forwarded
-  (Email2:LastVerbExecuted for 16.x).
+  all-day events carry no TimeZone. When a 16.x phone moves a series'
+  start without resending its exceptions, cancelled and edited occurrences
+  move with the start's time of day and are dropped when they are no
+  occurrence of the new start and rule any more. Event times use their
+  real time zone: TZID times (tz database or Windows names, or the file's
+  own VTIMEZONE) are converted to UTC for the phone and the event's zone
+  goes along as its TimeZone (so a series keeps its local time across DST
+  changes); a new event from the phone is stored in the zone its TimeZone
+  names (matched by name or rules, else UTC), and an edit keeps the stored
+  event's zone. A 16.x SmartForward with Forwardees forwards the meeting
+  (a synced event or an invitation mail): the phone's mail carries the
+  invitation (METHOD:REQUEST, the forwardees added as attendees),
+  forwardees it does not reach get the invitation by itself, and when the
+  user organises the event, the forwardees are added to its attendees
+  (a forwarded occurrence forwards the whole series; the organiser of
+  someone else's meeting is not notified). SmartReply/SmartForward mark
+  the original answered or forwarded (Email2:LastVerbExecuted for 16.x).
 - **JMAP (minimal, off by default)**: with `JMAP_ENABLED=true`, a JMAP
   Core (RFC 8620) + Mail (RFC 8621) endpoint for the signed-in mailbox only:
   `GET /.well-known/jmap` (Session), `POST /jmap/api`,

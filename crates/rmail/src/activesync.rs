@@ -6,8 +6,8 @@
 //! the user's own domain) and Provision. Each request is answered in the
 //! version it names (MS-ASProtocolVersion; 14.1 when none). 16.x adds drafts
 //! with attachments sent from Drafts (Email2:Send, through SendMail's path),
-//! the Email2 draft/reply-state elements, InstanceId occurrences and
-//! AirSyncBase:Location in calendars.
+//! the Email2 draft/reply-state elements, InstanceId occurrences,
+//! AirSyncBase:Location in calendars and SmartForward Forwardees.
 //!
 //! ```text
 //! OPTIONS|POST /Microsoft-Server-ActiveSync?Cmd=…&DeviceId=…&DeviceType=…
@@ -31,7 +31,8 @@
 //! response can be retried with the previous key.
 //! Contacts and the default calendar sync as the folders `@contacts` and
 //! `@calendar` from the CalDAV/CardDAV files (both directions; event times
-//! are sent in UTC).
+//! are sent in UTC with the event's time zone, and phone events are stored
+//! in the zone their TimeZone names).
 //! Recurrence (daily/weekly/monthly/yearly), organizer and attendees are
 //! mapped; invitation mails appear as meeting requests and MeetingResponse
 //! files accepted ones into the calendar. Deleted and edited occurrences
@@ -664,6 +665,28 @@ struct CollectionState {
     /// never sends them twice.
     #[serde(default)]
     sent: Vec<(String, u32)>,
+    /// Drafts edited on the phone: current UID -> the UID of the ServerId
+    /// the phone knows (an edit files a new copy, but the phone keeps its
+    /// item: a Change, not Delete + Add). Superseded UIDs stay while a
+    /// snapshot still holds them.
+    #[serde(default)]
+    aliases: BTreeMap<u32, u32>,
+}
+
+impl CollectionState {
+    /// The UID in the ServerId of message `uid`.
+    fn shown(&self, uid: u32) -> u32 {
+        self.aliases.get(&uid).copied().unwrap_or(uid)
+    }
+
+    /// The current UID of the message whose ServerId has UID `id`.
+    fn current(&self, id: u32) -> u32 {
+        self.aliases
+            .iter()
+            .rev()
+            .find(|(_, shown)| **shown == id)
+            .map_or(id, |(uid, _)| *uid)
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -710,6 +733,15 @@ impl Session {
         let digest = sha2::Sha256::digest(folder.as_bytes());
         let name: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
         self.device_dir.join(format!("c-{name}.json"))
+    }
+
+    /// The current UID of the message a ServerId names by `id`: only phone
+    /// drafts change UID under a kept ServerId.
+    fn current_uid(&self, folder: &str, id: u32) -> u32 {
+        if folder != "Drafts" {
+            return id;
+        }
+        read_json::<CollectionState>(&self.collection_path(folder)).map_or(id, |s| s.current(id))
     }
 
     // ---- FolderSync ----
@@ -851,6 +883,7 @@ impl Session {
             // A phone starting over may count its ClientIds from 1 again.
             state.added.clear();
             state.sent.clear();
+            state.aliases.clear();
             return match write_json(&path, &state) {
                 Ok(()) => reply("1", "1"),
                 Err(_) => reply(key, "5"),
@@ -866,9 +899,16 @@ impl Session {
         if snapshot.uid_validity != state.uid_validity {
             return reply("0", "3"); // folder was recreated: start over
         }
-        let mut held = base.items.clone();
+        // Drafts edited since `base` (a retried request) count as their copy.
+        let mut held: BTreeMap<u32, bool> = base
+            .items
+            .iter()
+            .map(|(&uid, &read)| (state.current(state.shown(uid)), read))
+            .collect();
         // Sent drafts: deleted on the phone with the next Sync, not this one.
         let mut deferred = HashSet::new();
+        // Edited drafts: sent back as a Change (new file references).
+        let mut rebuilt = Vec::new();
         let mut responses = Element::new("AirSync:Responses");
         // Phone -> server changes.
         if let Some(commands) = request.child("AirSync:Commands") {
@@ -957,6 +997,8 @@ impl Session {
                 else {
                     continue;
                 };
+                // `shown` names the item to the phone, `uid` in the folder.
+                let (shown, uid) = (uid, state.current(uid));
                 match command.name {
                     "AirSync:Change" => {
                         let data = command.child("AirSync:ApplicationData");
@@ -1001,7 +1043,7 @@ impl Session {
                                         || c.name == "AirSyncBase:Attachments"
                                 })
                             });
-                        let sent_key = format!("{key} s:{uid}");
+                        let sent_key = format!("{key} s:{shown}");
                         if send && state.sent.iter().any(|(key, _)| *key == sent_key) {
                             continue; // a retry: sent already
                         }
@@ -1011,12 +1053,11 @@ impl Session {
                             let saved = if drafts > MAX_WINDOW {
                                 Err("5")
                             } else if edited {
-                                self.save_draft(mailbox, folder, command, Some(uid)).map(
-                                    |(new, refs)| {
+                                self.save_draft(mailbox, folder, command, Some((uid, shown)))
+                                    .map(|(new, refs)| {
                                         references = refs;
                                         new
-                                    },
-                                )
+                                    })
                             } else if folder == "Drafts" {
                                 Ok(uid) // sent as stored
                             } else {
@@ -1027,12 +1068,21 @@ impl Session {
                                     self.send_draft(mailbox, folder, new)?;
                                     remember_sent(&mut state, sent_key, new, &path);
                                 }
-                                Ok(())
+                                Ok(new)
                             });
-                            // The old UID stays held: this response deletes it
-                            // (and adds the new copy of an edited draft).
+                            // An edited draft's copy takes over its ServerId; a
+                            // sent one stays held, so this response deletes it.
+                            if let (Ok(new), false) = (&done, send)
+                                && *new != uid
+                            {
+                                held.remove(&uid);
+                                held.insert(*new, true);
+                                state.aliases.insert(*new, shown);
+                                rebuilt.push(*new);
+                            }
+                            let done = done.map(|_| ());
                             let mut response = Element::new("AirSync:Change")
-                                .with(Element::text("AirSync:ServerId", server_id(folder, uid)));
+                                .with(Element::text("AirSync:ServerId", server_id(folder, shown)));
                             match done {
                                 Err(status) => {
                                     response.push(Element::text("AirSync:Status", status));
@@ -1061,7 +1111,7 @@ impl Session {
                                     Element::new("AirSync:Delete")
                                         .with(Element::text(
                                             "AirSync:ServerId",
-                                            server_id(folder, uid),
+                                            server_id(folder, shown),
                                         ))
                                         .with(Element::text("AirSync:Status", "5")),
                                 );
@@ -1088,7 +1138,7 @@ impl Session {
                     }
                     "AirSync:Fetch" => {
                         let mut fetched = Element::new("AirSync:Fetch")
-                            .with(Element::text("AirSync:ServerId", server_id(folder, uid)));
+                            .with(Element::text("AirSync:ServerId", server_id(folder, shown)));
                         match snapshot.messages.iter().find(|m| m.uid == uid) {
                             Some(message) => {
                                 let mut message = message.clone();
@@ -1147,10 +1197,10 @@ impl Session {
                     more = true;
                     break;
                 }
-                commands.push(
-                    Element::new("AirSync:Delete")
-                        .with(Element::text("AirSync:ServerId", server_id(folder, uid))),
-                );
+                commands.push(Element::new("AirSync:Delete").with(Element::text(
+                    "AirSync:ServerId",
+                    server_id(folder, state.shown(uid)),
+                )));
                 held.remove(&uid);
                 sent += 1;
             }
@@ -1164,7 +1214,10 @@ impl Session {
                     }
                     commands.push(
                         Element::new("AirSync:Change")
-                            .with(Element::text("AirSync:ServerId", server_id(folder, uid)))
+                            .with(Element::text(
+                                "AirSync:ServerId",
+                                server_id(folder, state.shown(uid)),
+                            ))
                             .with(
                                 Element::new("AirSync:ApplicationData").with(Element::text(
                                     "Email:Read",
@@ -1175,6 +1228,23 @@ impl Session {
                     *old = read;
                     sent += 1;
                 }
+            }
+            for message in visible.iter().filter(|m| rebuilt.contains(&m.uid)) {
+                if sent >= window {
+                    more = true;
+                    break;
+                }
+                let mut message = (*message).clone();
+                let _ = mailbox.load_body(folder, &mut message);
+                commands.push(
+                    Element::new("AirSync:Change")
+                        .with(Element::text(
+                            "AirSync:ServerId",
+                            server_id(folder, state.shown(message.uid)),
+                        ))
+                        .with(application_data(&message, &state, folder, self.version)),
+                );
+                sent += 1;
             }
             // Newest mail first.
             for message in visible.iter().rev() {
@@ -1203,6 +1273,11 @@ impl Session {
             }
         }
         let next = base.key + 1;
+        // Aliases live while the folder or a snapshot the phone may retry has the UID.
+        let in_folder: HashSet<u32> = snapshot.messages.iter().map(|m| m.uid).collect();
+        state.aliases.retain(|uid, _| {
+            in_folder.contains(uid) || held.contains_key(uid) || base.items.contains_key(uid)
+        });
         state.previous = Some(base);
         state.current = Snapshot {
             key: next,
@@ -1226,18 +1301,17 @@ impl Session {
 
     /// A draft written on the phone (EAS 16 Sync Add/Change in Drafts), filed
     /// like webmail drafts: its UID and, per attachment the request added,
-    /// `(ClientId, FileReference)`. `Err` is the item status.
-    /// shortcut: an edit gets a new UID (Delete + Add on the phone) and a
-    /// retried edit gets status 8 (the old UID is gone); stable ServerIds
-    /// need a per-folder UID map.
+    /// `(ClientId, FileReference)`. `replace` is the edited draft: its UID
+    /// and the UID of its ServerId (the copy keeps that ServerId, and its
+    /// files' references name it). `Err` is the item status.
     fn save_draft(
         &self,
         mailbox: &mut UserMailbox,
         folder: &str,
         command: &Element,
-        replace: Option<u32>,
+        replace: Option<(u32, u32)>,
     ) -> Result<(u32, Vec<AttachmentRef>), &'static str> {
-        // Only plain and HTML bodies are mapped; Send and attachment changes
+        // Plain, HTML and MIME bodies are mapped; Send and attachment changes
         // exist from 16.0 on. All refused before anything is touched.
         let data = command.child("AirSync:ApplicationData").ok_or("6")?;
         let body_type = data
@@ -1246,16 +1320,40 @@ impl Session {
         let changes = data.child("AirSyncBase:Attachments");
         if folder != "Drafts"
             || (self.version < 160 && (command.child("Email2:Send").is_some() || changes.is_some()))
-            || body_type.is_some_and(|t| !matches!(t, Some("1" | "2")))
+            || body_type.is_some_and(|t| !matches!(t, Some("1" | "2" | "4")))
+        {
+            return Err("6");
+        }
+        // A MIME draft (type 4) is the whole message: its headers, body and
+        // files take the place of the stored draft's.
+        let mime = data
+            .child("AirSyncBase:Body")
+            .filter(|_| body_type == Some(Some("4")))
+            .map(|body| {
+                body.child("AirSyncBase:Data")
+                    .and_then(|d| {
+                        d.opaque
+                            .clone()
+                            .or_else(|| d.text.clone().map(String::into_bytes))
+                    })
+                    .map(|m| crlf_lines(&m))
+                    .unwrap_or_default()
+            });
+        if let Some(mime) = &mime
+            && (mime.is_empty() || changes.is_some() || sealed(mime))
         {
             return Err("6");
         }
         let old = match replace {
-            Some(uid) => Some(load_message(mailbox, folder, uid).ok_or("8")?),
+            Some((uid, _)) => Some(load_message(mailbox, folder, uid).ok_or("8")?),
             None => None,
         };
         // Fields the phone left out keep their stored value.
-        let raw = old.as_ref().map_or(&[][..], |m| &m.raw[..]);
+        let raw = match (&mime, &old) {
+            (Some(mime), _) => &mime[..],
+            (None, Some(old)) => &old.raw[..],
+            (None, None) => &[][..],
+        };
         let fields = crate::mime::header_fields(crate::mime::split(raw).0);
         let stored = |header: &str| {
             crate::mime::header(&fields, header)
@@ -1266,10 +1364,11 @@ impl Session {
             Some(value) => value.value().unwrap_or_default(),
             None => stored(header),
         };
-        let parts = old
-            .as_ref()
-            .map(|m| crate::mime::parts(&m.raw))
-            .unwrap_or_default();
+        let parts = if raw.is_empty() {
+            Vec::new()
+        } else {
+            crate::mime::parts(raw)
+        };
         // Up to 14.1 a draft with files is not rebuilt (as before 16.x).
         if self.version < 160 && parts.iter().any(|p| p.attachment || p.content_id.is_some()) {
             return Err("6");
@@ -1285,7 +1384,7 @@ impl Session {
         // Only the parts used as the body are rebuilt; any other text part stays a file.
         let body_parts = [body_part("text/plain"), body_part("text/html")];
         let is_body_at = |index: usize| body_parts.contains(&Some(index));
-        let (text, html) = match data.child("AirSyncBase:Body") {
+        let (text, html) = match data.child("AirSyncBase:Body").filter(|_| mime.is_none()) {
             Some(body) => {
                 let content = body
                     .child("AirSyncBase:Data")
@@ -1302,7 +1401,10 @@ impl Session {
             }
             None => {
                 let text = |at: Option<usize>| at.map(|i| parts[i].text());
-                (text(body_parts[0]).unwrap_or_default(), text(body_parts[1]))
+                let html = text(body_parts[1]);
+                // An HTML-only message gets its plain text from the HTML.
+                let plain = text(body_parts[0]).or_else(|| html.as_deref().map(strip_html));
+                (plain.unwrap_or_default(), html)
             }
         };
         // Stored files stay unless the phone deleted them (by FileReference).
@@ -1312,7 +1414,9 @@ impl Session {
             .filter_map(|d| d.child_text("AirSyncBase:FileReference"))
             .filter_map(|reference| {
                 let (rest, index) = reference.rsplit_once(':')?;
-                (split_id(rest) == Some((folder, replace?))).then_some(())?;
+                let (uid, shown) = replace?;
+                let (named_folder, named) = split_id(rest)?;
+                (named_folder == folder && (named == uid || named == shown)).then_some(())?;
                 index.parse().ok()
             })
             .collect();
@@ -1386,11 +1490,12 @@ impl Session {
             &self.address,
             mailbox,
             &message,
-            replace,
+            replace.map(|(uid, _)| uid),
         ) {
             Ok(Some(uid)) => uid,
             _ => return Err("5"),
         };
+        let shown = replace.map_or(uid, |(_, shown)| shown);
         // The new parts, matched by content, give the added files' references.
         let mut references = Vec::new();
         if !added.is_empty() {
@@ -1402,7 +1507,7 @@ impl Session {
                     .find(|i| !used.contains(i) && file(&parts[*i]) && parts[*i].body == content)
                 {
                     used.insert(index);
-                    references.push((client, format!("{folder}:{uid}:{index}")));
+                    references.push((client, format!("{folder}:{shown}:{index}")));
                 }
             }
         }
@@ -1561,7 +1666,8 @@ impl Session {
             let next_uid = *next_uids
                 .entry(to.to_owned())
                 .or_insert_with(|| mailbox.snapshot(to).ok().flatten().map(|s| s.uid_next));
-            let status = match (uid_of(source_id, from), next_uid) {
+            let source = uid_of(source_id, from).map(|id| self.current_uid(from, id));
+            let status = match (source, next_uid) {
                 (None, _) => "1",       // invalid source
                 (_, None) => "2",       // invalid destination
                 _ if from == to => "4", // same folder
@@ -1628,7 +1734,7 @@ impl Session {
             let (Some((folder, uid)), Ok(part)) = (split_id(rest), part.parse::<usize>()) else {
                 return failed("15");
             };
-            let Some(message) = load_message(mailbox, folder, uid) else {
+            let Some(message) = load_message(mailbox, folder, self.current_uid(folder, uid)) else {
                 return failed("15");
             };
             let parts = crate::mime::parts(&message.raw);
@@ -1660,7 +1766,7 @@ impl Session {
         else {
             return failed("6");
         };
-        let Some(message) = load_message(mailbox, folder, uid) else {
+        let Some(message) = load_message(mailbox, folder, self.current_uid(folder, uid)) else {
             return failed("6");
         };
         let mut state: CollectionState =
@@ -1844,15 +1950,75 @@ impl Session {
             .and_then(|source| {
                 let folder = source.child_text("ComposeMail:FolderId")?;
                 let uid = uid_of(source.child_text("ComposeMail:ItemId")?, folder)?;
-                Some((folder.to_owned(), uid))
+                Some((folder.to_owned(), self.current_uid(folder, uid)))
             });
         let verb = match command {
             "SmartReply" => Some("\\Answered"),
             "SmartForward" => Some("$Forwarded"),
             _ => None,
         };
+        // 16.x forwards a meeting to its Forwardees (MS-ASCMD SmartForward).
+        let forwardees = request
+            .as_ref()
+            .filter(|_| command == "SmartForward" && self.version >= 160)
+            .map(|doc| forwardees(doc, &self.address))
+            .unwrap_or_default();
+        let meeting = request
+            .as_ref()
+            .and_then(|doc| doc.child("ComposeMail:Source"))
+            .filter(|_| !forwardees.is_empty())
+            .and_then(|source| {
+                Some((
+                    source.child_text("ComposeMail:FolderId")?.to_owned(),
+                    source.child_text("ComposeMail:ItemId")?.to_owned(),
+                ))
+            });
         let outcome = tokio::task::spawn_blocking(move || {
+            let mut mime = mime;
+            let mut invite = None;
+            if let Some((ics, path)) = meeting
+                .as_ref()
+                .and_then(|(folder, item)| self.forwarded_meeting(folder, item))
+            {
+                let request = with_forwardees(&ics, &forwardees, true);
+                // Forwardees the mail does not reach get the invitation alone.
+                let (_, recipients) = strip_bcc(&crlf_lines(&mime));
+                let missing: Vec<String> = forwardees
+                    .iter()
+                    .map(|(_, email)| email.clone())
+                    .filter(|email| !recipients.contains(email))
+                    .collect();
+                mime = with_invitation(&mime, &request);
+                invite = Some((request, missing, path, ics));
+            }
             self.submit_mime(&mime, save)?;
+            if let Some((request, missing, path, ics)) = invite {
+                if !missing.is_empty() {
+                    let mail = crate::itip::compose(
+                        &self.address,
+                        &missing,
+                        crate::itip::Method::Request,
+                        &request,
+                        crate::util::unix_now(),
+                    );
+                    if self.submit_mime(&mail, false).is_err() {
+                        eprintln!("activesync: could not send a forwarded invitation");
+                    }
+                }
+                // The organiser's own event lists the forwardees as attendees.
+                if let Some(path) = path.filter(|_| organised_by(&ics, &self.address)) {
+                    let updated = with_forwardees(&ics, &forwardees, false);
+                    let written = path
+                        .parent()
+                        .zip(path.file_name().and_then(|n| n.to_str()))
+                        .map(|(dir, name)| {
+                            crate::dav_server::write_atomic(dir, name, updated.as_bytes())
+                        });
+                    if !matches!(written, Some(Ok(()))) {
+                        eprintln!("activesync: could not add forwardees to the event");
+                    }
+                }
+            }
             // The original shows as answered or forwarded (LastVerbExecuted).
             if let (Some((folder, uid)), Some(flag), Some(mut mailbox)) =
                 (source, verb, self.mailbox())
@@ -1876,6 +2042,151 @@ impl Session {
             _ => status_reply("110"),
         }
     }
+}
+
+/// Forwardees per SmartForward (as for attendees of a phone's event).
+const MAX_FORWARDEES: usize = 100;
+
+/// `(name, address)` of a SmartForward's Forwardees: valid addresses,
+/// lowercased, each once, never the user.
+fn forwardees(request: &Element, me: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for forwardee in request
+        .children_named("ComposeMail:Forwardees")
+        .flat_map(|f| f.children_named("ComposeMail:Forwardee"))
+    {
+        let value = |name: &str| {
+            forwardee
+                .child(name)
+                .and_then(Element::value)
+                .unwrap_or_default()
+        };
+        let email = value("ComposeMail:Email").trim().to_ascii_lowercase();
+        if !valid_address(&email)
+            || email.eq_ignore_ascii_case(me)
+            || out.iter().any(|(_, e)| *e == email)
+        {
+            continue;
+        }
+        out.push((value("ComposeMail:Name"), email));
+        if out.len() == MAX_FORWARDEES {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether `address` organises the (master) event of `ics`.
+fn organised_by(ics: &str, address: &str) -> bool {
+    props(ics, "VEVENT")
+        .iter()
+        .find(|(name, _, _)| name == "ORGANIZER")
+        .is_some_and(|(_, _, value)| mailto(value).eq_ignore_ascii_case(address))
+}
+
+/// `ics` with `forwardees` added as attendees of each event (those invited
+/// or organising already are left out); as a REQUEST when `request`.
+/// shortcut: a forwarded occurrence (Source InstanceId) forwards the whole
+/// series.
+fn with_forwardees(ics: &str, forwardees: &[(String, String)], request: bool) -> String {
+    let lines = logical_lines(ics);
+    let invited: HashSet<String> = lines
+        .iter()
+        .filter(|l| matches!(prop_name(l).as_str(), "ATTENDEE" | "ORGANIZER"))
+        .filter_map(|l| l.rsplit(':').next())
+        .map(|address| address.trim().to_ascii_lowercase())
+        .collect();
+    let added: Vec<String> = forwardees
+        .iter()
+        .filter(|(_, email)| !invited.contains(email))
+        .map(|(name, email)| {
+            let cn: String = name
+                .replace(['"', ';', ':', ','], " ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            let cn = match cn.trim() {
+                "" => String::new(),
+                cn => format!(";CN=\"{cn}\""),
+            };
+            format!(
+                "ATTENDEE{cn};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{email}"
+            )
+        })
+        .collect();
+    let mut out = String::new();
+    for line in &lines {
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("METHOD:") {
+            continue;
+        }
+        if upper == "END:VEVENT" {
+            for attendee in &added {
+                out.push_str(attendee);
+                out.push_str("\r\n");
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+        if request && upper == "BEGIN:VCALENDAR" {
+            out.push_str("METHOD:REQUEST\r\n");
+        }
+    }
+    out
+}
+
+/// A forwarded meeting mail: the phone's `mime` with the invitation `ics`
+/// as a `text/calendar; method=REQUEST` part beside its own content.
+fn with_invitation(mime: &[u8], ics: &str) -> Vec<u8> {
+    let full = crlf_lines(mime);
+    let (head, body) = crate::mime::split(&full);
+    let text = String::from_utf8_lossy(head);
+    let (mut outer, mut inner) = (String::new(), String::new());
+    // Content-* fields describe the inner part; MIME-Version is written anew.
+    let mut target = 0;
+    for line in text.split_inclusive('\n') {
+        if !line.starts_with([' ', '\t']) {
+            let name = line
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            target = match name.as_str() {
+                "mime-version" => 2,
+                n if n.starts_with("content-") => 1,
+                _ => 0,
+            };
+        }
+        match target {
+            0 => outer.push_str(line),
+            1 => inner.push_str(line),
+            _ => {}
+        }
+    }
+    for part in [&mut outer, &mut inner] {
+        if !part.is_empty() && !part.ends_with('\n') {
+            part.push_str("\r\n");
+        }
+    }
+    if inner.is_empty() {
+        inner.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+    }
+    let boundary = format!("fwd-{}", crate::pim::new_uid());
+    let mut out = format!(
+        "{outer}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{inner}\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out.extend_from_slice(
+        format!(
+            "\r\n--{boundary}\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{}--{boundary}--\r\n",
+            crate::webmail::base64_lines(ics.as_bytes())
+        )
+        .as_bytes(),
+    );
+    out
 }
 
 /// Note a draft sent with Email2:Send and save it at once: the Sync may
@@ -2111,7 +2422,7 @@ fn application_data(
                     ))
                     .with(Element::text(
                         "AirSyncBase:FileReference",
-                        format!("{folder}:{}:{index}", message.uid),
+                        format!("{folder}:{}:{index}", state.shown(message.uid)),
                     ))
                     .with(Element::text("AirSyncBase:Method", "1"))
                     .with(Element::text(
@@ -2273,6 +2584,22 @@ pub(crate) fn crlf_lines(mime: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// A signed or encrypted message: a draft rebuilt from it would break that.
+fn sealed(mime: &[u8]) -> bool {
+    let fields = crate::mime::header_fields(crate::mime::split(mime).0);
+    crate::mime::header(&fields, "content-type").is_some_and(|value| {
+        let value = value.trim().to_ascii_lowercase();
+        [
+            "multipart/signed",
+            "multipart/encrypted",
+            "application/pkcs7-mime",
+            "application/x-pkcs7-mime",
+        ]
+        .iter()
+        .any(|sealed| value.starts_with(sealed))
+    })
 }
 
 /// `raw` with a fresh Date and Message-ID: a draft goes out later than it
@@ -2826,6 +3153,17 @@ pub(crate) fn content_hash(text: &str) -> String {
         .collect()
 }
 
+/// The version of a synced contact or event the phone holds. Events with
+/// TZID times hash differently from before they were sent in their real
+/// zone: phones that hold the old rendering get them again (and an edit
+/// made on that rendering meets "server wins" instead of shifting times).
+fn item_hash(text: &str) -> String {
+    match text.contains(";TZID=") {
+        true => content_hash(&format!("tz1\n{text}")),
+        false => content_hash(text),
+    }
+}
+
 fn safe_stem(stem: &str) -> bool {
     !stem.is_empty()
         && stem.len() <= 80
@@ -2857,7 +3195,7 @@ impl Session {
                 .into_iter()
                 .filter_map(|(file, text)| {
                     let stem = file.strip_suffix(extension)?.to_owned();
-                    safe_stem(&stem).then(|| (stem, (content_hash(&text), text)))
+                    safe_stem(&stem).then(|| (stem, (item_hash(&text), text)))
                 })
                 .collect(),
         )
@@ -2928,7 +3266,7 @@ impl Session {
                         let text = data
                             .map(|d| {
                                 if calendar {
-                                    ics_from(d, &uid)
+                                    ics_from(d, &uid, phone_zone(d).as_ref())
                                 } else {
                                     vcard_from(d, &uid)
                                 }
@@ -2944,7 +3282,7 @@ impl Session {
                             )
                         }) {
                             Some((Ok(()), text)) => {
-                                held.insert(uid.clone(), content_hash(&text));
+                                held.insert(uid.clone(), item_hash(&text));
                                 added.push(Element::text(
                                     "AirSync:ServerId",
                                     server_pim_id(folder, &uid),
@@ -2975,20 +3313,25 @@ impl Session {
                             continue;
                         };
                         let file = dir.join(format!("{stem}{extension}"));
-                        let fresh = if calendar {
-                            ics_from(data, &stem)
-                        } else {
-                            vcard_from(data, &stem)
-                        };
                         let stored = match std::fs::read_to_string(&file) {
                             Ok(old) => Some(Some(old)),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
                             Err(_) => None,
                         };
+                        // An edit keeps the stored event's zone (UTC stays UTC).
+                        let fresh = if calendar {
+                            let zone = match &stored {
+                                Some(Some(old)) => stored_zone(old),
+                                _ => phone_zone(data),
+                            };
+                            ics_from(data, &stem, zone.as_ref())
+                        } else {
+                            vcard_from(data, &stem)
+                        };
                         // Edited on the server since the phone's copy: the server
                         // wins, and its version goes back with this Sync.
                         if let Some(Some(old)) = &stored
-                            && held.get(&stem) != Some(&content_hash(old))
+                            && held.get(&stem) != Some(&item_hash(old))
                         {
                             responses.push(
                                 Element::new("AirSync:Change")
@@ -3008,7 +3351,15 @@ impl Session {
                         let text = stored.and_then(|old| match (old, instance) {
                             (Some(old), Some(instance)) => edit_occurrence(&old, instance, data),
                             (Some(old), None) => {
-                                Some(merge_pim(&old, &fresh, calendar, only.as_deref()))
+                                let merged = merge_pim(&old, &fresh, calendar, only.as_deref());
+                                // Exceptions the phone did not resend follow a moved start.
+                                let kept =
+                                    only.as_ref().is_some_and(|o| !o.contains(&"RECURRENCE-ID"));
+                                Some(if kept {
+                                    realign_exceptions(&old, &merged)
+                                } else {
+                                    merged
+                                })
                             }
                             (None, _) => Some(fresh),
                         });
@@ -3021,7 +3372,7 @@ impl Session {
                             )
                             .is_ok()
                         {
-                            held.insert(stem, content_hash(&text));
+                            held.insert(stem, item_hash(&text));
                         } else {
                             // The phone keeps its edit; a stale hash makes the
                             // next Sync send the server version back.
@@ -3064,7 +3415,7 @@ impl Session {
                                     )
                                     .is_ok() =>
                             {
-                                held.insert(stem, content_hash(&text));
+                                held.insert(stem, item_hash(&text));
                             }
                             // The series goes back to the phone with this Sync.
                             _ => {
@@ -3216,14 +3567,17 @@ fn meeting_request(parts: &[crate::mime::Part], version: u16) -> Option<Element>
         "Email:AllDayEvent",
         if all_day { "1" } else { "0" },
     ));
-    if let Some((_, _, start)) = get("DTSTART") {
-        request.push(Element::text("Email:StartTime", eas_time(start)));
+    if let Some((_, params, start)) = get("DTSTART") {
+        request.push(Element::text(
+            "Email:StartTime",
+            utc_time(&text, params, start),
+        ));
     }
     if let Some((_, _, stamp)) = get("DTSTAMP") {
         request.push(Element::text("Email:DTStamp", eas_time(stamp)));
     }
-    if let Some((_, _, end)) = get("DTEND").or_else(|| get("DTSTART")) {
-        request.push(Element::text("Email:EndTime", eas_time(end)));
+    if let Some((_, params, end)) = get("DTEND").or_else(|| get("DTSTART")) {
+        request.push(Element::text("Email:EndTime", utc_time(&text, params, end)));
     }
     request.push(Element::text("Email:InstanceType", "0"));
     if let Some((_, _, place)) = get("LOCATION") {
@@ -3242,7 +3596,7 @@ fn meeting_request(parts: &[crate::mime::Part], version: u16) -> Option<Element>
     request.push(Element::text("Email:BusyStatus", "2"));
     request.push(Element::text(
         "Email:TimeZone",
-        base64::engine::general_purpose::STANDARD.encode([0u8; 172]),
+        timezone_blob(&text, get("DTSTART")),
     ));
     // 16.x names the event by its UID instead of GlobalObjId (MS-ASWBXML).
     if let Some((_, _, uid)) = get("UID") {
@@ -3256,6 +3610,24 @@ fn meeting_request(parts: &[crate::mime::Part], version: u16) -> Option<Element>
 }
 
 impl Session {
+    /// The meeting a SmartForward's Source names: a synced calendar event
+    /// (with its file) or the invitation in a mail.
+    fn forwarded_meeting(&self, folder: &str, item: &str) -> Option<(String, Option<PathBuf>)> {
+        if folder == CALENDAR_ID {
+            let (dir, extension) = self.pim_dir(CALENDAR_ID)?;
+            let stem = item
+                .strip_prefix(CALENDAR_ID)?
+                .strip_prefix(':')
+                .filter(|stem| safe_stem(stem))?;
+            let path = dir.join(format!("{stem}{extension}"));
+            let text = std::fs::read_to_string(&path).ok()?;
+            return Some((text, Some(path)));
+        }
+        let uid = self.current_uid(folder, uid_of(item, folder)?);
+        let message = load_message(&self.mailbox()?, folder, uid)?;
+        invitation(&crate::mime::parts(&message.raw)).map(|ics| (ics, None))
+    }
+
     /// Accept (1), tentatively accept (2) or decline (3) an invitation: the
     /// event goes into (or out of) the default calendar. The phone sends the
     /// reply mail to the organizer itself.
@@ -3363,6 +3735,65 @@ fn eas_time(value: &str) -> String {
     }
 }
 
+/// The zone of a local DATE-TIME with `;TZID=` in `params`: a tz database
+/// name or the calendar's own VTIMEZONE. None for UTC, DATE and floating
+/// values and for zones neither knows.
+fn value_zone(text: &str, params: &str, value: &str) -> Option<jiff::tz::TimeZone> {
+    let value = value.trim();
+    if value.len() <= 8 || value.ends_with(['Z', 'z']) {
+        return None;
+    }
+    crate::ical_tz::file_zone(text, &param(params, "TZID")?)
+}
+
+/// A calendar time as ActiveSync compact UTC: a TZID time converted from
+/// its zone, a DATE as its midnight. Floating times and zones that cannot
+/// be read keep their digits (shown as UTC).
+fn utc_time(text: &str, params: &str, value: &str) -> String {
+    value_zone(text, params, value)
+        .and_then(|tz| crate::ical_tz::instant_in(value, &tz))
+        .map_or_else(|| eas_time(value), crate::ical_tz::utc_value)
+}
+
+/// `Calendar:TimeZone` / `Email:TimeZone` for an event starting at
+/// `start`: its TZID's rules, so the phone repeats a series at the same
+/// local time across DST changes; all zero (UTC) for other values.
+fn timezone_blob(text: &str, start: Option<&(String, String, String)>) -> String {
+    let blob = start
+        .and_then(|(_, params, value)| {
+            let tz = value_zone(text, params, value)?;
+            let at = crate::ical_tz::instant_in(value, &tz)?;
+            Some(crate::ical_tz::eas_timezone(&tz, at))
+        })
+        .unwrap_or([0u8; 172]);
+    base64::engine::general_purpose::STANDARD.encode(blob)
+}
+
+/// The zone a phone's appointment names in `Calendar:TimeZone`, as
+/// `(IANA name, zone)`; None for UTC and zones that cannot be matched.
+fn phone_zone(data: &Element) -> Option<(String, jiff::tz::TimeZone)> {
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(data.child("Calendar:TimeZone")?.value()?.trim())
+        .ok()?;
+    let start = data.child("Calendar:StartTime").and_then(Element::value)?;
+    let at = crate::ical_tz::instant(&eas_time(&start), None)?;
+    let name = crate::ical_tz::zone_of_eas(&blob, at)?;
+    let tz = jiff::tz::TimeZone::get(&name).ok()?;
+    Some((name, tz))
+}
+
+/// The zone of a stored event's series master DTSTART, as `(TZID, zone)`:
+/// a phone's edit is written back in it.
+fn stored_zone(text: &str) -> Option<(String, jiff::tz::TimeZone)> {
+    let events = vevents(text);
+    let master = events
+        .iter()
+        .find(|e| !e.iter().any(|(n, _, _)| n == "RECURRENCE-ID"))?;
+    let (_, params, value) = master.iter().find(|(n, _, _)| n == "DTSTART")?;
+    let tz = value_zone(text, params, value)?;
+    Some((param(params, "TZID")?, tz))
+}
+
 /// `ApplicationData` for a contact or event file.
 fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
     let mut data = Element::new("AirSync:ApplicationData");
@@ -3381,12 +3812,12 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
         let get = |n: &str| props.iter().find(|(name, _, _)| name == n);
         let all_day = get("DTSTART")
             .is_some_and(|(_, p, v)| p.to_ascii_uppercase().contains("VALUE=DATE") || v.len() == 8);
-        // UTC (an all-zero TIME_ZONE_INFORMATION); times are sent in UTC.
+        // Times are sent in UTC, with the event's zone for its rules.
         // 16.x: an all-day event has no TimeZone (MS-ASCAL AllDayEvent).
         if !(all_day && version >= 160) {
             data.push(Element::text(
                 "Calendar:TimeZone",
-                base64::engine::general_purpose::STANDARD.encode([0u8; 172]),
+                timezone_blob(text, get("DTSTART")),
             ));
         }
         data.push(Element::text(
@@ -3396,11 +3827,17 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
         if let Some((_, _, stamp)) = get("DTSTAMP") {
             data.push(Element::text("Calendar:DtStamp", eas_time(stamp)));
         }
-        if let Some((_, _, start)) = get("DTSTART") {
-            data.push(Element::text("Calendar:StartTime", eas_time(start)));
+        if let Some((_, params, start)) = get("DTSTART") {
+            data.push(Element::text(
+                "Calendar:StartTime",
+                utc_time(text, params, start),
+            ));
         }
-        if let Some((_, _, end)) = get("DTEND").or_else(|| get("DTSTART")) {
-            data.push(Element::text("Calendar:EndTime", eas_time(end)));
+        if let Some((_, params, end)) = get("DTEND").or_else(|| get("DTSTART")) {
+            data.push(Element::text(
+                "Calendar:EndTime",
+                utc_time(text, params, end),
+            ));
         }
         data.push(Element::text(
             "Calendar:Subject",
@@ -3450,7 +3887,11 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
             let removed: Vec<String> = props
                 .iter()
                 .filter(|(n, _, _)| n == "EXDATE")
-                .flat_map(|(_, _, v)| v.split(',').map(eas_time).collect::<Vec<_>>())
+                .flat_map(|(_, p, v)| {
+                    v.split(',')
+                        .map(|x| utc_time(text, p, x))
+                        .collect::<Vec<_>>()
+                })
                 .filter(|t| !t.is_empty())
                 .take(256)
                 .collect();
@@ -3472,16 +3913,10 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                 }
                 // Edited occurrences: their own times, title and place.
                 for event in &overrides {
-                    let field = |n: &str| {
-                        event
-                            .iter()
-                            .find(|(name, _, _)| name == n)
-                            .map(|p| p.2.as_str())
-                    };
-                    let Some(original) = field("RECURRENCE-ID")
-                        .map(eas_time)
-                        .filter(|t| !t.is_empty())
-                    else {
+                    let prop = |n: &str| event.iter().find(|(name, _, _)| name == n);
+                    let field = |n: &str| prop(n).map(|p| p.2.as_str());
+                    let time = |n: &str| prop(n).map(|(_, p, v)| utc_time(text, p, v));
+                    let Some(original) = time("RECURRENCE-ID").filter(|t| !t.is_empty()) else {
                         continue;
                     };
                     let mut exception = Element::new("Calendar:Exception")
@@ -3490,11 +3925,11 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                     if let Some(subject) = field("SUMMARY") {
                         exception.push(Element::text("Calendar:Subject", subject));
                     }
-                    if let Some(start) = field("DTSTART") {
-                        exception.push(Element::text("Calendar:StartTime", eas_time(start)));
+                    if let Some(start) = time("DTSTART") {
+                        exception.push(Element::text("Calendar:StartTime", start));
                     }
-                    if let Some(end) = field("DTEND") {
-                        exception.push(Element::text("Calendar:EndTime", eas_time(end)));
+                    if let Some(end) = time("DTEND") {
+                        exception.push(Element::text("Calendar:EndTime", end));
                     }
                     if let Some(place) = field("LOCATION") {
                         exception.push(location(place, version, "Calendar:Location"));
@@ -3654,20 +4089,32 @@ fn vcard_from(data: &Element, uid: &str) -> String {
     card
 }
 
-/// iCalendar event from a phone's appointment (times in UTC).
-fn ics_from(data: &Element, uid: &str) -> String {
+/// iCalendar event from a phone's appointment: times local in `zone`
+/// (`(TZID, zone)`, with a VTIMEZONE for a tz database name), else UTC.
+fn ics_from(data: &Element, uid: &str, zone: Option<&(String, jiff::tz::TimeZone)>) -> String {
     let value = |n: &str| data.child(n).and_then(Element::value).unwrap_or_default();
     let e = |v: &str| crate::pim::escape(v);
     let all_day = value("Calendar:AllDayEvent") == "1";
+    let zone = zone.filter(|_| !all_day);
     let time = |v: String| {
         let digits: String = v.chars().filter(char::is_ascii_digit).collect();
         if all_day {
-            digits.get(..8).map(str::to_owned)
-        } else {
-            (digits.len() >= 14).then(|| format!("{}T{}Z", &digits[..8], &digits[8..14]))
+            return digits.get(..8).map(str::to_owned);
+        }
+        let utc = format!("{}T{}Z", digits.get(..8)?, digits.get(8..14)?);
+        match zone {
+            Some((_, tz)) => {
+                crate::ical_tz::instant(&utc, None).map(|at| crate::ical_tz::local_in(at, tz))
+            }
+            None => Some(utc),
         }
     };
-    let kind = if all_day { ";VALUE=DATE" } else { "" };
+    let kind = match zone {
+        _ if all_day => ";VALUE=DATE".to_owned(),
+        Some((tzid, _)) if tzid.contains([':', ';', ',']) => format!(";TZID=\"{tzid}\""),
+        Some((tzid, _)) => format!(";TZID={tzid}"),
+        None => String::new(),
+    };
     let event_uid = Some(value("Calendar:UID"))
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| uid.to_owned());
@@ -3783,7 +4230,7 @@ fn ics_from(data: &Element, uid: &str) -> String {
         ics.push_str("END:VEVENT\r\n");
     }
     ics.push_str("END:VCALENDAR\r\n");
-    ics
+    crate::pim::add_missing_vtimezones(&ics)
 }
 
 /// The stored item with only what `pim_data` showed the phone replaced by
@@ -3977,6 +4424,8 @@ struct Series {
     /// whether its value is UTC: RECURRENCE-ID and EXDATE are written alike.
     form: String,
     utc: bool,
+    /// The zone of a TZID series (None: UTC, all-day, floating or unknown).
+    zone: Option<jiff::tz::TimeZone>,
 }
 
 impl Series {
@@ -3994,6 +4443,7 @@ impl Series {
             all_day: false,
             form: String::new(),
             utc: true,
+            zone: None,
         };
         let start = series.line(master, "DTSTART")?.clone();
         let (head, value) = start.split_once(':')?;
@@ -4003,6 +4453,7 @@ impl Series {
         series.all_day =
             series.form.to_ascii_uppercase().contains("VALUE=DATE") || value.trim().len() == 8;
         series.utc = value.trim().ends_with(['Z', 'z']);
+        series.zone = value_zone(text, &series.form, value);
         series.line(master, "RRULE").is_some().then_some(series)
     }
 
@@ -4023,23 +4474,41 @@ impl Series {
         }
     }
 
-    /// `name` with time `compact` in the master DTSTART's form. A local
-    /// (TZID or floating) series takes the digits as they are: the phone was
-    /// shown its local times as UTC (see `pim_data`).
+    /// `name` with time `compact` in the master DTSTART's form: local in a
+    /// TZID series' zone. A floating series (or an unknown zone) takes the
+    /// digits as they are: the phone was shown them as UTC (see `pim_data`).
     fn prop(&self, name: &str, compact: &str) -> String {
-        let value = if self.utc || self.all_day {
-            compact
-        } else {
-            compact.trim_end_matches('Z')
+        let local = self
+            .zone
+            .as_ref()
+            .filter(|_| !self.utc && !self.all_day)
+            .and_then(|tz| crate::ical_tz::instant(compact, None).map(|at| (at, tz)))
+            .map(|(at, tz)| crate::ical_tz::local_in(at, tz));
+        let value = match &local {
+            Some(local) => local.as_str(),
+            None if self.utc || self.all_day => compact,
+            None => compact.trim_end_matches('Z'),
         };
         format!("{name}{}:{value}", self.form)
+    }
+
+    /// A RECURRENCE-ID or EXDATE value of this series as compact UTC.
+    fn utc(&self, value: &str) -> String {
+        let value = value.trim();
+        match &self.zone {
+            Some(tz) if value.len() > 8 && !value.ends_with(['Z', 'z']) => {
+                crate::ical_tz::instant_in(value, tz)
+                    .map_or_else(|| eas_time(value), crate::ical_tz::utc_value)
+            }
+            _ => eas_time(value),
+        }
     }
 
     /// The edited copy of occurrence `when`, if there is one.
     fn edited(&self, when: &str) -> Option<(usize, usize)> {
         vevent_ranges(&self.lines).into_iter().find(|&r| {
             self.line(r, "RECURRENCE-ID").is_some_and(|l| {
-                let id = eas_time(l.rsplit(':').next().unwrap_or(""));
+                let id = self.utc(l.rsplit(':').next().unwrap_or(""));
                 if self.all_day {
                     id.get(..8) == Some(when)
                 } else {
@@ -4159,6 +4628,142 @@ fn edit_occurrence(stored: &str, instance: &str, data: &Element) -> Option<Strin
     }
     event.push("END:VEVENT".to_owned());
     Some(series.rebuild(previous, &[], &event))
+}
+
+/// `merged` (a series after a change that kept its exceptions) with its
+/// exclusions and edited occurrences realigned when the change moved the
+/// series start (`old`: before the change): they move by the change of
+/// the start's time of day, and those that are then no occurrence of the
+/// new start and rule are dropped (an exception belongs to an occurrence).
+/// shortcut: INTERVAL and COUNT are not checked (as `itip::fits_rule`).
+fn realign_exceptions(old: &str, merged: &str) -> String {
+    let (Some(before), Some(after)) = (Series::parse(old), Series::parse(merged)) else {
+        return merged.to_owned();
+    };
+    let value_of = |s: &Series, name: &str| {
+        s.line(s.master, name)
+            .and_then(|l| l.rsplit(':').next())
+            .map(|v| v.trim().to_owned())
+    };
+    let (Some(old_start), Some(new_start)) =
+        (value_of(&before, "DTSTART"), value_of(&after, "DTSTART"))
+    else {
+        return merged.to_owned();
+    };
+    let to = after.utc(&new_start);
+    if before.utc(&old_start) == to {
+        return merged.to_owned();
+    }
+    let rule = after
+        .line(after.master, "RRULE")
+        .and_then(|l| l.split_once(':'))
+        .map_or(String::new(), |(_, rule)| rule.to_owned());
+    // (a DATE?, as compact UTC)
+    let until = rule.split(';').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("UNTIL")
+            .then(|| (v.trim().len() == 8, after.utc(v)))
+    });
+    let time_of_day = |v: &str| compact_secs(v).map(|s| s.rem_euclid(86_400));
+    let delta = match (
+        before.all_day || after.all_day,
+        time_of_day(&old_start),
+        time_of_day(&new_start),
+    ) {
+        (false, Some(from), Some(to)) => to - from,
+        _ => 0,
+    };
+    // An exception's value in the new form, or None when it is dropped.
+    let moved = |value: &str| {
+        let value = value.trim();
+        let shifted = if delta == 0 || value.len() <= 8 {
+            value.to_owned()
+        } else {
+            let utc = value.ends_with(['Z', 'z']);
+            let local = crate::ical_tz::shift_local(value.trim_end_matches(['Z', 'z']), delta)?;
+            if utc { local + "Z" } else { local }
+        };
+        let utc = before.utc(&shifted);
+        let compact = if after.all_day { utc.get(..8)? } else { &utc };
+        let line = after.prop("X", compact);
+        let new = line.rsplit(':').next()?.to_owned();
+        let in_range = utc >= to
+            && until.as_ref().is_none_or(|(date, u)| match date {
+                true => utc.get(..8) <= u.get(..8),
+                false => utc <= *u,
+            });
+        (in_range && crate::itip::fits_rule(&rule, &new_start, &new)).then_some(new)
+    };
+    let mut dropped = HashSet::new();
+    let mut replaced = HashMap::new();
+    for i in top_level(&after.lines, after.master) {
+        if prop_name(&after.lines[i]) != "EXDATE" {
+            continue;
+        }
+        let values = after.lines[i].rsplit(':').next().unwrap_or_default();
+        let kept: Vec<String> = values.split(',').filter_map(&moved).collect();
+        if kept.is_empty() {
+            dropped.insert(i);
+        } else {
+            replaced.insert(i, format!("EXDATE{}:{}", after.form, kept.join(",")));
+        }
+    }
+    let value = |line: &str| {
+        line.rsplit(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    for range in vevent_ranges(&after.lines) {
+        let own = top_level(&after.lines, range);
+        let find = |name: &str| {
+            own.iter()
+                .copied()
+                .find(|&i| prop_name(&after.lines[i]) == name)
+        };
+        let Some(at) = find("RECURRENCE-ID") else {
+            continue;
+        };
+        let old_id = value(&after.lines[at]);
+        let Some(new) = moved(&old_id) else {
+            dropped.extend(range.0..=range.1);
+            continue;
+        };
+        replaced.insert(at, format!("RECURRENCE-ID{}:{new}", after.form));
+        // An occurrence edited without a new time moves with the series.
+        let Some(start) = find("DTSTART").filter(|&i| value(&after.lines[i]) == old_id) else {
+            continue;
+        };
+        replaced.insert(start, format!("DTSTART{}:{new}", after.form));
+        let shift = compact_secs(&new)
+            .zip(compact_secs(&old_id))
+            .map(|(a, b)| a - b);
+        if let (Some(end), Some(shift)) = (find("DTEND"), shift) {
+            let (head, end_value) = after.lines[end].rsplit_once(':').unwrap_or_default();
+            let end_value = end_value.trim();
+            let moved_end = if end_value.len() <= 8 {
+                crate::ical_tz::shift_date(end_value, shift.div_euclid(86_400))
+            } else {
+                let utc = end_value.ends_with(['Z', 'z']);
+                crate::ical_tz::shift_local(end_value.trim_end_matches(['Z', 'z']), shift)
+                    .map(|v| if utc { v + "Z" } else { v })
+            };
+            if let Some(moved_end) = moved_end {
+                replaced.insert(end, format!("{head}:{moved_end}"));
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, line) in after.lines.iter().enumerate() {
+        if dropped.contains(&i) {
+            continue;
+        }
+        out.push_str(replaced.get(&i).unwrap_or(line));
+        out.push_str("\r\n");
+    }
+    out
 }
 
 /// Content lines, each with its folded continuation lines (CRLF-joined).
@@ -5105,7 +5710,10 @@ mod tests {
                 Element::new("AirSync:ApplicationData").with(
                     Element::new("AirSyncBase:Body")
                         .with(Element::text("AirSyncBase:Type", "4"))
-                        .with(Element::text("AirSyncBase:Data", "Subject: x\r\n\r\nx")),
+                        .with(Element::text(
+                            "AirSyncBase:Data",
+                            "Subject: x\r\nContent-Type: multipart/signed; boundary=b\r\n\r\nx",
+                        )),
                 ),
             ));
         let doc = decoded(session.sync(Some(&drafts("1", commands.clone())))).await;
@@ -5130,7 +5738,7 @@ mod tests {
         let added = statuses(&doc);
         assert_eq!(added[0].0, "1");
         assert_eq!(added[1].0, "6", "Send is refused");
-        assert_eq!(added[2].0, "6", "MIME bodies are refused");
+        assert_eq!(added[2].0, "6", "signed MIME bodies are refused");
         let id = added[0].1.clone().unwrap();
         // A retry with the same key answers with the draft already filed.
         let doc = decoded(session.sync(Some(&drafts("1", commands)))).await;
@@ -5168,15 +5776,25 @@ mod tests {
             .child_text("AirSync:SyncKey")
             .unwrap()
             .to_owned();
-        let doc = decoded(session.sync(Some(&drafts(&key, change)))).await;
-        let commands = collection(&doc).child("AirSync:Commands").unwrap();
-        assert_eq!(
-            commands
-                .child("AirSync:Delete")
-                .and_then(|d| d.child_text("AirSync:ServerId")),
-            Some(id.as_str())
-        );
-        assert!(commands.child("AirSync:Add").is_some());
+        // The phone keeps its item: a Change of it, no Delete + Add.
+        let only_change = |doc: &Element| {
+            let commands = collection(doc).child("AirSync:Commands").unwrap();
+            let names: Vec<&str> = commands.children.iter().map(|c| c.name).collect();
+            assert_eq!(names, ["AirSync:Change"], "{doc:?}");
+            assert_eq!(
+                commands.children[0].child_text("AirSync:ServerId"),
+                Some(id.as_str())
+            );
+            assert!(
+                collection(doc).child("AirSync:Responses").is_none(),
+                "{doc:?}"
+            );
+        };
+        let doc = decoded(session.sync(Some(&drafts(&key, change.clone())))).await;
+        only_change(&doc);
+        // A retry with the old key edits the same draft, still without Delete.
+        let retry = decoded(session.sync(Some(&drafts(&key, change)))).await;
+        only_change(&retry);
         let saved = files();
         assert_eq!(saved.len(), 1, "the old copy is gone");
         assert!(saved[0].contains("Subject: Plan B\r\n"), "{}", saved[0]);
@@ -5523,7 +6141,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         let attendee = data.child("Calendar:Attendees").unwrap().children[0].clone();
         assert_eq!(attendee.child_text("Calendar:Name"), Some("Bob B"));
         assert_eq!(attendee.child_text("Calendar:AttendeeType"), Some("2"));
-        let back = ics_from(&data, "r1");
+        let back = ics_from(&data, "r1", None);
         assert!(
             back.contains("RRULE:FREQ=WEEKLY;INTERVAL=1;COUNT=10;BYDAY=MO,WE,FR"),
             "{back}"
@@ -5541,7 +6159,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             exception.child_text("Calendar:ExceptionStartTime"),
             Some("20261118T080000Z")
         );
-        assert!(ics_from(&data, "r1").contains("EXDATE:20261118T080000Z"));
+        assert!(ics_from(&data, "r1", None).contains("EXDATE:20261118T080000Z"));
         // An edited occurrence (moved Friday stand-up) maps both ways.
         let moved = ics.replace(
             "END:VEVENT\r\nEND:VCALENDAR",
@@ -5568,7 +6186,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             edited.child_text("Calendar:StartTime"),
             Some("20261120T100000Z")
         );
-        let back = ics_from(&data, "r1");
+        let back = ics_from(&data, "r1", None);
         assert!(back.contains("RECURRENCE-ID:20261120T080000Z\r\nSUMMARY:Standup (moved)\r\nDTSTART:20261120T100000Z"), "{back}");
         assert_eq!(vevents(&back).len(), 2);
         assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
@@ -6291,6 +6909,67 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             saved[0]
         );
         assert!(saved[0].contains("Subject: files"), "{}", saved[0]);
+        // The edited draft keeps its ServerId: the phone gets a Change with
+        // the new file references, fetches by them and deletes by them.
+        let changed = collection(&doc)
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Change"))
+            .unwrap_or_else(|| panic!("{doc:?}"));
+        assert_eq!(changed.child_text("AirSync:ServerId"), Some(id.as_str()));
+        let fresh: Vec<String> = changed
+            .child("AirSync:ApplicationData")
+            .and_then(|d| d.child("AirSyncBase:Attachments"))
+            .unwrap()
+            .children_named("AirSyncBase:Attachment")
+            .filter_map(|a| a.child_text("AirSyncBase:FileReference"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(fresh.len(), 1, "{fresh:?}");
+        assert!(fresh[0].starts_with(&format!("{id}:")), "{fresh:?}");
+        let mailbox = session.mailbox().unwrap();
+        let fetched = session.fetch_item(
+            &mailbox,
+            &Element::new("ItemOperations:Fetch")
+                .with(Element::text("AirSync:CollectionId", "Drafts"))
+                .with(Element::text("AirSync:ServerId", id.as_str())),
+        );
+        assert_eq!(fetched.child_text("ItemOperations:Status"), Some("1"));
+        let fetched_ref = session.fetch_item(
+            &mailbox,
+            &Element::new("ItemOperations:Fetch").with(Element::text(
+                "AirSyncBase:FileReference",
+                fresh[0].as_str(),
+            )),
+        );
+        assert_eq!(fetched_ref.child_text("ItemOperations:Status"), Some("1"));
+        assert!(
+            fetched_ref
+                .child("ItemOperations:Properties")
+                .and_then(|p| p.child_text("ItemOperations:Data"))
+                .is_some_and(|d| d == base64::engine::general_purpose::STANDARD.encode(b"second"))
+        );
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(Element::new("AirSync:ApplicationData").with(
+                    Element::new("AirSyncBase:Attachments").with(
+                        Element::new("AirSyncBase:Delete").with(Element::text(
+                            "AirSyncBase:FileReference",
+                            fresh[0].as_str(),
+                        )),
+                    ),
+                )),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request(&key, change)))).await;
+        let commands = collection(&doc).child("AirSync:Commands").unwrap();
+        assert!(commands.child("AirSync:Delete").is_none(), "{doc:?}");
+        let saved = folder_files(&maildir.join(".Drafts"));
+        assert_eq!(saved.len(), 1);
+        assert!(!saved[0].contains("b.txt"), "{}", saved[0]);
         // 14.1 never adds attachments.
         let old = test_session(root.path(), None);
         let item = Element::new("AirSync:Add").with(
@@ -6302,6 +6981,191 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             old.save_draft(&mut mailbox, "Drafts", &item, None)
                 .unwrap_err(),
             "6"
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarded_meetings_reach_their_forwardees() {
+        let root = tempfile::tempdir().unwrap();
+        crate::maildir::Maildir::create(root.path().join("mail/example.test/ann/Maildir")).unwrap();
+        let calendar = root.path().join("dav/ann@example.test/calendars/default");
+        std::fs::create_dir_all(&calendar).unwrap();
+        let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:meet\r\n\
+SUMMARY:Planning\r\nDTSTART:20261202T090000Z\r\nORGANIZER:mailto:ann@example.test\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(calendar.join("meet.ics"), event).unwrap();
+        let forwardee = |name: &str, email: &str| {
+            Element::new("ComposeMail:Forwardee")
+                .with(Element::text("ComposeMail:Name", name))
+                .with(Element::text("ComposeMail:Email", email))
+        };
+        let request = Element::new("ComposeMail:SmartForward")
+            .with(Element::text("ComposeMail:ClientId", "f1"))
+            .with(
+                Element::new("ComposeMail:Source")
+                    .with(Element::text("ComposeMail:FolderId", CALENDAR_ID))
+                    .with(Element::text("ComposeMail:ItemId", "@calendar:meet")),
+            )
+            .with(Element::text(
+                "ComposeMail:Mime",
+                "To: dan@example.org\r\nSubject: Fwd: Planning\r\nContent-Type: text/plain\r\n\r\nSee below\r\n",
+            ))
+            .with(
+                Element::new("ComposeMail:Forwardees")
+                    .with(forwardee("Dan", "Dan@example.org"))
+                    .with(forwardee("Eve", "eve@example.org"))
+                    .with(forwardee("Bob", "bob@example.org"))
+                    .with(forwardee("Me", "ann@example.test"))
+                    .with(forwardee("", "not an address")),
+            );
+        let session = session_with(root.path(), 161, None);
+        let state = session.state.clone();
+        let response = session
+            .send("SmartForward", Some(request), None, false)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent = state.outbox.as_ref().unwrap().lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        // The phone's mail, with the invitation added.
+        assert_eq!(sent[0].0, ["dan@example.org"]);
+        let parts = crate::mime::parts(&sent[0].1);
+        assert!(parts.iter().any(|p| p.text().contains("See below")));
+        let invite = parts
+            .iter()
+            .find(|p| p.media_type == "text/calendar")
+            .unwrap()
+            .text();
+        assert!(invite.contains("METHOD:REQUEST\r\n"), "{invite}");
+        for attendee in ["mailto:dan@example.org", "mailto:eve@example.org"] {
+            assert!(invite.contains(attendee), "{attendee}: {invite}");
+        }
+        assert_eq!(
+            invite.matches("mailto:bob@example.org").count(),
+            1,
+            "{invite}"
+        );
+        assert!(
+            invite.contains("ORGANIZER:mailto:ann@example.test"),
+            "{invite}"
+        );
+        // Forwardees the mail does not reach get the invitation alone.
+        let mut alone = sent[1].0.clone();
+        alone.sort();
+        assert_eq!(alone, ["bob@example.org", "eve@example.org"]);
+        // The organiser's event lists the new attendees.
+        let stored = std::fs::read_to_string(calendar.join("meet.ics")).unwrap();
+        assert!(stored.contains("CN=\"Eve\";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:eve@example.org"), "{stored}");
+        assert!(!stored.contains("METHOD"), "{stored}");
+        // Someone else's meeting is forwarded but not changed.
+        assert!(!organised_by(
+            &stored.replace("ann@", "zed@"),
+            "ann@example.test"
+        ));
+    }
+
+    #[tokio::test]
+    async fn mime_drafts_are_parsed_and_filed() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Drafts")).unwrap();
+        let session = session_with(root.path(), 161, None);
+        decoded(session.sync(Some(&drafts_request("0", Element::new("AirSync:Commands"))))).await;
+        let data = |mime: &str| {
+            Element::new("AirSync:ApplicationData").with(
+                Element::new("AirSyncBase:Body")
+                    .with(Element::text("AirSyncBase:Type", "4"))
+                    .with(Element::opaque(
+                        "AirSyncBase:Data",
+                        mime.as_bytes().to_vec(),
+                    )),
+            )
+        };
+        let mime = "From: someone@else.test\nTo: Bob <bob@example.org>\nCc: carol@example.net\n\
+Subject: Plan\nIn-Reply-To: <orig@example.org>\nMIME-Version: 1.0\n\
+Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain; charset=utf-8\n\n\
+Hello Bob\n--b\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=a.pdf\n\n\
+PDF\n--b--\n";
+        let add = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "m1"))
+                .with(data(mime)),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request("1", add)))).await;
+        let added = collection(&doc)
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Add"))
+            .unwrap_or_else(|| panic!("{doc:?}"));
+        assert_eq!(added.child_text("AirSync:Status"), Some("1"));
+        let id = added.child_text("AirSync:ServerId").unwrap().to_owned();
+        let saved = folder_files(&maildir.join(".Drafts"));
+        assert_eq!(saved.len(), 1);
+        for header in [
+            "To: bob@example.org\r\n",
+            "Cc: carol@example.net\r\n",
+            "Subject: Plan\r\n",
+            "In-Reply-To: <orig@example.org>\r\n",
+        ] {
+            assert!(saved[0].contains(header), "{header}: {}", saved[0]);
+        }
+        assert!(
+            saved[0].contains("ann@example.test") && !saved[0].contains("someone@else.test"),
+            "the sender is the user: {}",
+            saved[0]
+        );
+        let parts = crate::mime::parts(saved[0].as_bytes());
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.media_type == "text/plain" && p.text().contains("Hello Bob"))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.filename.as_deref() == Some("a.pdf") && p.body == b"PDF")
+        );
+
+        // A MIME edit replaces the draft under the same ServerId.
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(data(
+                    "To: bob@example.org\r\nSubject: Second\r\n\r\nChanged\r\n",
+                )),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request(&key, change)))).await;
+        let commands = collection(&doc).child("AirSync:Commands").unwrap();
+        assert!(commands.child("AirSync:Delete").is_none(), "{doc:?}");
+        assert_eq!(
+            commands
+                .child("AirSync:Change")
+                .and_then(|c| c.child_text("AirSync:ServerId")),
+            Some(id.as_str())
+        );
+        let saved = folder_files(&maildir.join(".Drafts"));
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].contains("Subject: Second\r\n"), "{}", saved[0]);
+        assert!(!saved[0].contains("a.pdf"), "{}", saved[0]);
+        // An HTML-only MIME draft gets its plain text from the HTML.
+        let mut mailbox = session.mailbox().unwrap();
+        let html = Element::new("AirSync:Add").with(data(
+            "To: bob@example.org\r\nContent-Type: text/html\r\n\r\n<p>Hi <b>Bob</b></p>\r\n",
+        ));
+        let (uid, _) = session
+            .save_draft(&mut mailbox, "Drafts", &html, None)
+            .unwrap();
+        let stored = load_message(&mailbox, "Drafts", uid).unwrap();
+        let parts = crate::mime::parts(&stored.raw);
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.media_type == "text/plain" && p.text().contains("Hi Bob")),
+            "{}",
+            String::from_utf8_lossy(&stored.raw)
         );
     }
 
@@ -6416,7 +7280,7 @@ RRULE:FREQ=WEEKLY\r\nSTATUS:CONFIRMED\r\nATTENDEE;CN=Bob:mailto:bob@example.org\
 BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let data = Element::new("AirSync:ApplicationData")
             .with(Element::text("Calendar:Subject", "Team (moved)"));
-        let edited = edit_occurrence(local, "20261109T090000Z", &data).unwrap();
+        let edited = edit_occurrence(local, "20261109T080000Z", &data).unwrap();
         let copy = &edited[edited.rfind("BEGIN:VEVENT").unwrap()..];
         for kept in [
             "RECURRENCE-ID;TZID=Europe/Vienna:20261109T090000\r\n",
@@ -6434,7 +7298,7 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
             !copy.contains("RRULE") && !copy.contains("SUMMARY:Team\r\n"),
             "{copy}"
         );
-        let cancelled = cancel_occurrence(local, "20261116T090000Z").unwrap();
+        let cancelled = cancel_occurrence(local, "20261116T080000Z").unwrap();
         assert!(
             cancelled.contains("EXDATE;TZID=Europe/Vienna:20261116T090000\r\n"),
             "{cancelled}"
@@ -6464,6 +7328,7 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
             &Element::new("AirSync:ApplicationData")
                 .with(Element::text("Calendar:Subject", "Daily")),
             "weekly",
+            None,
         );
         let only = sent_properties(
             &Element::new("AirSync:ApplicationData")
@@ -6490,12 +7355,234 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
                     .with(Element::text("Calendar:Interval", "2"))
                     .with(Element::text("Calendar:DayOfWeek", "2")),
             );
-        let fresh = ics_from(&resent, "weekly");
+        let fresh = ics_from(&resent, "weekly", None);
         let merged = merge_pim(&excluded, &fresh, true, Some(&sent_properties(&resent)));
         assert!(merged.contains("INTERVAL=2"), "{merged}");
         assert!(!merged.contains("RRULE:FREQ=WEEKLY\r\n"), "{merged}");
         assert!(merged.contains("EXDATE:20261116T090000Z"), "{merged}");
         assert!(merged.contains("SUMMARY:Moved"), "{merged}");
+    }
+
+    #[test]
+    fn calendar_times_use_their_time_zones() {
+        let b64 = |blob: &[u8]| base64::engine::general_purpose::STANDARD.encode(blob);
+        let local = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:team\r\nSUMMARY:Team\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T090000\r\nDTEND;TZID=Europe/Vienna:20261102T100000\r\n\
+RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Europe/Vienna:20261116T090000\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:team\r\nRECURRENCE-ID;TZID=Europe/Vienna:20261109T090000\r\n\
+DTSTART;TZID=Europe/Vienna:20261109T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let data = pim_data(local, true, 161);
+        assert_eq!(
+            data.child_text("Calendar:StartTime"),
+            Some("20261102T080000Z")
+        );
+        assert_eq!(
+            data.child_text("Calendar:EndTime"),
+            Some("20261102T090000Z")
+        );
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(data.child_text("Calendar:TimeZone").unwrap())
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(blob[..4].try_into().unwrap()), -60);
+        let exceptions: Vec<&Element> = data
+            .child("Calendar:Exceptions")
+            .unwrap()
+            .children_named("Calendar:Exception")
+            .collect();
+        let ids: Vec<_> = exceptions
+            .iter()
+            .map(|e| e.child_text("AirSyncBase:InstanceId").unwrap())
+            .collect();
+        assert_eq!(ids, ["20261116T080000Z", "20261109T080000Z"]);
+        assert_eq!(
+            exceptions[1].child_text("Calendar:StartTime"),
+            Some("20261109T100000Z")
+        );
+        // Summer time, and a zone only the file's VTIMEZONE defines.
+        let summer =
+            "BEGIN:VEVENT\r\nUID:s\r\nDTSTART;TZID=Europe/Vienna:20260702T090000\r\nEND:VEVENT\r\n";
+        assert_eq!(
+            pim_data(summer, true, 161).child_text("Calendar:StartTime"),
+            Some("20260702T070000Z")
+        );
+        let at = crate::ical_tz::instant("20261102T080000Z", None).unwrap();
+        let custom = format!(
+            "BEGIN:VCALENDAR\r\n{}BEGIN:VEVENT\r\nUID:c\r\nDTSTART;TZID=\"My Zone\":20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            crate::ical_tz::vtimezone("Europe/Vienna", at)
+                .unwrap()
+                .replace("TZID:Europe/Vienna", "TZID:My Zone")
+        );
+        assert_eq!(
+            pim_data(&custom, true, 161).child_text("Calendar:StartTime"),
+            Some("20261102T080000Z")
+        );
+        // UTC events keep the all-zero TimeZone.
+        let utc = pim_data(SERIES, true, 161);
+        assert_eq!(
+            utc.child_text("Calendar:TimeZone"),
+            Some(b64(&[0; 172]).as_str())
+        );
+
+        // A new appointment in the phone's zone is stored in that zone.
+        let vienna = crate::ical_tz::zone("Europe/Vienna").unwrap();
+        let appointment = Element::new("AirSync:ApplicationData")
+            .with(Element::text(
+                "Calendar:TimeZone",
+                b64(&crate::ical_tz::eas_timezone(&vienna, at)),
+            ))
+            .with(Element::text("Calendar:StartTime", "20261102T080000Z"))
+            .with(Element::text("Calendar:EndTime", "20261102T090000Z"))
+            .with(Element::text("Calendar:Subject", "Team"));
+        let zone = phone_zone(&appointment);
+        assert_eq!(zone.as_ref().map(|z| z.0.as_str()), Some("Europe/Vienna"));
+        let ics = ics_from(&appointment, "n1", zone.as_ref());
+        assert!(
+            ics.contains("DTSTART;TZID=Europe/Vienna:20261102T090000\r\n"),
+            "{ics}"
+        );
+        assert!(
+            ics.contains("BEGIN:VTIMEZONE\r\nTZID:Europe/Vienna"),
+            "{ics}"
+        );
+        assert_eq!(
+            pim_data(&ics, true, 161).child_text("Calendar:StartTime"),
+            Some("20261102T080000Z")
+        );
+        // An edit of a TZID event stays in its zone.
+        let zone = stored_zone(local);
+        let moved = Element::new("AirSync:ApplicationData")
+            .with(Element::text("Calendar:StartTime", "20261102T090000Z"));
+        let fresh = ics_from(&moved, "team", zone.as_ref());
+        let merged = merge_pim(local, &fresh, true, Some(&sent_properties(&moved)));
+        assert!(
+            merged.contains("DTSTART;TZID=Europe/Vienna:20261102T100000\r\n"),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn moving_a_series_start_realigns_its_exceptions() {
+        // Weekly on Mondays 09:00Z, 11-09 edited, 11-16 cancelled.
+        let stored = cancel_occurrence(SERIES, "20261116T090000Z").unwrap();
+        let change = |start: &str, end: &str| {
+            let data = Element::new("AirSync:ApplicationData")
+                .with(Element::text("Calendar:StartTime", start))
+                .with(Element::text("Calendar:EndTime", end));
+            let fresh = ics_from(&data, "weekly", None);
+            let merged = merge_pim(&stored, &fresh, true, Some(&sent_properties(&data)));
+            realign_exceptions(&stored, &merged)
+        };
+        // An hour later: the exceptions move with the occurrences.
+        let later = change("20261102T100000Z", "20261102T103000Z");
+        assert!(later.contains("EXDATE:20261116T100000Z\r\n"), "{later}");
+        assert!(
+            later.contains("RECURRENCE-ID:20261109T100000Z\r\n"),
+            "{later}"
+        );
+        assert!(later.contains("SUMMARY:Moved"), "{later}");
+        // On Tuesdays: no Monday exception is an occurrence any more.
+        let tuesday = change("20261103T090000Z", "20261103T093000Z");
+        assert!(!tuesday.contains("EXDATE"), "{tuesday}");
+        assert!(!tuesday.contains("Moved"), "{tuesday}");
+        assert!(tuesday.contains("RRULE:FREQ=WEEKLY"), "{tuesday}");
+        // Starting a week later: 11-09 is before the start, 11-16 stays.
+        let next = change("20261116T090000Z", "20261116T093000Z");
+        assert!(!next.contains("Moved"), "{next}");
+        assert!(next.contains("EXDATE:20261116T090000Z\r\n"), "{next}");
+        // Same start: untouched.
+        assert_eq!(realign_exceptions(&stored, &stored), stored);
+        // An occurrence edited only in its title moves with the series.
+        let retitled = Element::new("AirSync:ApplicationData")
+            .with(Element::text("Calendar:Subject", "Retro"));
+        let titled = edit_occurrence(SERIES, "20261116T090000Z", &retitled).unwrap();
+        let data = Element::new("AirSync:ApplicationData")
+            .with(Element::text("Calendar:StartTime", "20261102T100000Z"))
+            .with(Element::text("Calendar:EndTime", "20261102T103000Z"));
+        let fresh = ics_from(&data, "weekly", None);
+        let merged = merge_pim(&titled, &fresh, true, Some(&sent_properties(&data)));
+        let moved = realign_exceptions(&titled, &merged);
+        let copy = &moved[moved.find("RECURRENCE-ID:20261116T100000Z").unwrap()..];
+        let copy = &copy[..copy.find("END:VEVENT").unwrap()];
+        assert!(copy.contains("DTSTART:20261116T100000Z\r\n"), "{copy}");
+        assert!(copy.contains("DTEND:20261116T103000Z\r\n"), "{copy}");
+        assert!(copy.contains("SUMMARY:Retro"), "{copy}");
+        // The edited one with its own time keeps it.
+        assert!(
+            moved.contains("RECURRENCE-ID:20261109T100000Z\r\n"),
+            "{moved}"
+        );
+        assert!(
+            moved.contains("DTSTART:20261109T100000Z\r\nDTEND:20261109T103000Z"),
+            "{moved}"
+        );
+        // A TZID series moved an hour keeps its zone.
+        let local = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:team\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T090000\r\nRRULE:FREQ=WEEKLY\r\n\
+EXDATE;TZID=Europe/Vienna:20261116T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let moved = local.replace("20261102T090000", "20261102T100000");
+        let realigned = realign_exceptions(local, &moved);
+        assert!(
+            realigned.contains("EXDATE;TZID=Europe/Vienna:20261116T100000\r\n"),
+            "{realigned}"
+        );
+    }
+
+    #[test]
+    fn tzid_events_synced_before_zones_are_sent_again() {
+        let root = tempfile::tempdir().unwrap();
+        let session = session_with(root.path(), 161, None);
+        let calendar = root.path().join("dav/ann@example.test/calendars/default");
+        std::fs::create_dir_all(&calendar).unwrap();
+        let event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:team\r\nSUMMARY:Team\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(calendar.join("team.ics"), event).unwrap();
+        let request = |key: &str, commands: Option<Element>| {
+            let mut c = Element::new("AirSync:Collection")
+                .with(Element::text("AirSync:SyncKey", key))
+                .with(Element::text("AirSync:CollectionId", CALENDAR_ID));
+            c.children.extend(commands);
+            c
+        };
+        session.sync_pim(&request("0", None), None);
+        session.sync_pim(&request("1", None), None);
+        // The phone got the event before times were zoned (the old hash).
+        let path = session.collection_path(CALENDAR_ID);
+        let mut state: PimCollection = read_json(&path).unwrap();
+        let held = state.current.items.values_mut().next().unwrap();
+        assert_eq!(*held, item_hash(event));
+        assert_ne!(*held, content_hash(event));
+        *held = content_hash(event);
+        write_json(&path, &state).unwrap();
+        // Its edit of the old rendering is refused, the event sent again.
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", "@calendar:team"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Calendar:StartTime", "20261102T090000Z")),
+                ),
+        );
+        let reply = session.sync_pim(&request("2", Some(change)), None);
+        let refused = reply
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Change"))
+            .unwrap_or_else(|| panic!("{reply:?}"));
+        assert_eq!(refused.child_text("AirSync:Status"), Some("7"));
+        assert_eq!(
+            std::fs::read_to_string(calendar.join("team.ics")).unwrap(),
+            event
+        );
+        let resent = reply
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Change"))
+            .and_then(|c| c.child("AirSync:ApplicationData"))
+            .unwrap_or_else(|| panic!("{reply:?}"));
+        assert_eq!(
+            resent.child_text("Calendar:StartTime"),
+            Some("20261102T080000Z")
+        );
+        // Events without TZID keep their hash.
+        assert_eq!(item_hash(SERIES), content_hash(SERIES));
     }
 
     #[tokio::test]
