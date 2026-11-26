@@ -31,7 +31,8 @@
 //! response can be retried with the previous key.
 //! Contacts and the default calendar sync as the folders `@contacts` and
 //! `@calendar` from the CalDAV/CardDAV files (both directions; event times
-//! are sent in UTC).
+//! are sent in UTC with the event's time zone, and phone events are stored
+//! in the zone their TimeZone names).
 //! Recurrence (daily/weekly/monthly/yearly), organizer and attendees are
 //! mapped; invitation mails appear as meeting requests and MeetingResponse
 //! files accepted ones into the calendar. Deleted and edited occurrences
@@ -2928,7 +2929,7 @@ impl Session {
                         let text = data
                             .map(|d| {
                                 if calendar {
-                                    ics_from(d, &uid)
+                                    ics_from(d, &uid, phone_zone(d).as_ref())
                                 } else {
                                     vcard_from(d, &uid)
                                 }
@@ -2975,15 +2976,20 @@ impl Session {
                             continue;
                         };
                         let file = dir.join(format!("{stem}{extension}"));
-                        let fresh = if calendar {
-                            ics_from(data, &stem)
-                        } else {
-                            vcard_from(data, &stem)
-                        };
                         let stored = match std::fs::read_to_string(&file) {
                             Ok(old) => Some(Some(old)),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
                             Err(_) => None,
+                        };
+                        // An edit keeps the stored event's zone (UTC stays UTC).
+                        let fresh = if calendar {
+                            let zone = match &stored {
+                                Some(Some(old)) => stored_zone(old),
+                                _ => phone_zone(data),
+                            };
+                            ics_from(data, &stem, zone.as_ref())
+                        } else {
+                            vcard_from(data, &stem)
                         };
                         // Edited on the server since the phone's copy: the server
                         // wins, and its version goes back with this Sync.
@@ -3008,7 +3014,15 @@ impl Session {
                         let text = stored.and_then(|old| match (old, instance) {
                             (Some(old), Some(instance)) => edit_occurrence(&old, instance, data),
                             (Some(old), None) => {
-                                Some(merge_pim(&old, &fresh, calendar, only.as_deref()))
+                                let merged = merge_pim(&old, &fresh, calendar, only.as_deref());
+                                // Exceptions the phone did not resend follow a moved start.
+                                let kept =
+                                    only.as_ref().is_some_and(|o| !o.contains(&"RECURRENCE-ID"));
+                                Some(if kept {
+                                    realign_exceptions(&old, &merged)
+                                } else {
+                                    merged
+                                })
                             }
                             (None, _) => Some(fresh),
                         });
@@ -3216,14 +3230,17 @@ fn meeting_request(parts: &[crate::mime::Part], version: u16) -> Option<Element>
         "Email:AllDayEvent",
         if all_day { "1" } else { "0" },
     ));
-    if let Some((_, _, start)) = get("DTSTART") {
-        request.push(Element::text("Email:StartTime", eas_time(start)));
+    if let Some((_, params, start)) = get("DTSTART") {
+        request.push(Element::text(
+            "Email:StartTime",
+            utc_time(&text, params, start),
+        ));
     }
     if let Some((_, _, stamp)) = get("DTSTAMP") {
         request.push(Element::text("Email:DTStamp", eas_time(stamp)));
     }
-    if let Some((_, _, end)) = get("DTEND").or_else(|| get("DTSTART")) {
-        request.push(Element::text("Email:EndTime", eas_time(end)));
+    if let Some((_, params, end)) = get("DTEND").or_else(|| get("DTSTART")) {
+        request.push(Element::text("Email:EndTime", utc_time(&text, params, end)));
     }
     request.push(Element::text("Email:InstanceType", "0"));
     if let Some((_, _, place)) = get("LOCATION") {
@@ -3242,7 +3259,7 @@ fn meeting_request(parts: &[crate::mime::Part], version: u16) -> Option<Element>
     request.push(Element::text("Email:BusyStatus", "2"));
     request.push(Element::text(
         "Email:TimeZone",
-        base64::engine::general_purpose::STANDARD.encode([0u8; 172]),
+        timezone_blob(&text, get("DTSTART")),
     ));
     // 16.x names the event by its UID instead of GlobalObjId (MS-ASWBXML).
     if let Some((_, _, uid)) = get("UID") {
@@ -3363,6 +3380,65 @@ fn eas_time(value: &str) -> String {
     }
 }
 
+/// The zone of a local DATE-TIME with `;TZID=` in `params`: a tz database
+/// name or the calendar's own VTIMEZONE. None for UTC, DATE and floating
+/// values and for zones neither knows.
+fn value_zone(text: &str, params: &str, value: &str) -> Option<jiff::tz::TimeZone> {
+    let value = value.trim();
+    if value.len() <= 8 || value.ends_with(['Z', 'z']) {
+        return None;
+    }
+    crate::ical_tz::file_zone(text, &param(params, "TZID")?)
+}
+
+/// A calendar time as ActiveSync compact UTC: a TZID time converted from
+/// its zone, a DATE as its midnight. Floating times and zones that cannot
+/// be read keep their digits (shown as UTC).
+fn utc_time(text: &str, params: &str, value: &str) -> String {
+    value_zone(text, params, value)
+        .and_then(|tz| crate::ical_tz::instant_in(value, &tz))
+        .map_or_else(|| eas_time(value), crate::ical_tz::utc_value)
+}
+
+/// `Calendar:TimeZone` / `Email:TimeZone` for an event starting at
+/// `start`: its TZID's rules, so the phone repeats a series at the same
+/// local time across DST changes; all zero (UTC) for other values.
+fn timezone_blob(text: &str, start: Option<&(String, String, String)>) -> String {
+    let blob = start
+        .and_then(|(_, params, value)| {
+            let tz = value_zone(text, params, value)?;
+            let at = crate::ical_tz::instant_in(value, &tz)?;
+            Some(crate::ical_tz::eas_timezone(&tz, at))
+        })
+        .unwrap_or([0u8; 172]);
+    base64::engine::general_purpose::STANDARD.encode(blob)
+}
+
+/// The zone a phone's appointment names in `Calendar:TimeZone`, as
+/// `(IANA name, zone)`; None for UTC and zones that cannot be matched.
+fn phone_zone(data: &Element) -> Option<(String, jiff::tz::TimeZone)> {
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(data.child("Calendar:TimeZone")?.value()?.trim())
+        .ok()?;
+    let start = data.child("Calendar:StartTime").and_then(Element::value)?;
+    let at = crate::ical_tz::instant(&eas_time(&start), None)?;
+    let name = crate::ical_tz::zone_of_eas(&blob, at)?;
+    let tz = jiff::tz::TimeZone::get(&name).ok()?;
+    Some((name, tz))
+}
+
+/// The zone of a stored event's series master DTSTART, as `(TZID, zone)`:
+/// a phone's edit is written back in it.
+fn stored_zone(text: &str) -> Option<(String, jiff::tz::TimeZone)> {
+    let events = vevents(text);
+    let master = events
+        .iter()
+        .find(|e| !e.iter().any(|(n, _, _)| n == "RECURRENCE-ID"))?;
+    let (_, params, value) = master.iter().find(|(n, _, _)| n == "DTSTART")?;
+    let tz = value_zone(text, params, value)?;
+    Some((param(params, "TZID")?, tz))
+}
+
 /// `ApplicationData` for a contact or event file.
 fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
     let mut data = Element::new("AirSync:ApplicationData");
@@ -3381,12 +3457,12 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
         let get = |n: &str| props.iter().find(|(name, _, _)| name == n);
         let all_day = get("DTSTART")
             .is_some_and(|(_, p, v)| p.to_ascii_uppercase().contains("VALUE=DATE") || v.len() == 8);
-        // UTC (an all-zero TIME_ZONE_INFORMATION); times are sent in UTC.
+        // Times are sent in UTC, with the event's zone for its rules.
         // 16.x: an all-day event has no TimeZone (MS-ASCAL AllDayEvent).
         if !(all_day && version >= 160) {
             data.push(Element::text(
                 "Calendar:TimeZone",
-                base64::engine::general_purpose::STANDARD.encode([0u8; 172]),
+                timezone_blob(text, get("DTSTART")),
             ));
         }
         data.push(Element::text(
@@ -3396,11 +3472,17 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
         if let Some((_, _, stamp)) = get("DTSTAMP") {
             data.push(Element::text("Calendar:DtStamp", eas_time(stamp)));
         }
-        if let Some((_, _, start)) = get("DTSTART") {
-            data.push(Element::text("Calendar:StartTime", eas_time(start)));
+        if let Some((_, params, start)) = get("DTSTART") {
+            data.push(Element::text(
+                "Calendar:StartTime",
+                utc_time(text, params, start),
+            ));
         }
-        if let Some((_, _, end)) = get("DTEND").or_else(|| get("DTSTART")) {
-            data.push(Element::text("Calendar:EndTime", eas_time(end)));
+        if let Some((_, params, end)) = get("DTEND").or_else(|| get("DTSTART")) {
+            data.push(Element::text(
+                "Calendar:EndTime",
+                utc_time(text, params, end),
+            ));
         }
         data.push(Element::text(
             "Calendar:Subject",
@@ -3450,7 +3532,11 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
             let removed: Vec<String> = props
                 .iter()
                 .filter(|(n, _, _)| n == "EXDATE")
-                .flat_map(|(_, _, v)| v.split(',').map(eas_time).collect::<Vec<_>>())
+                .flat_map(|(_, p, v)| {
+                    v.split(',')
+                        .map(|x| utc_time(text, p, x))
+                        .collect::<Vec<_>>()
+                })
                 .filter(|t| !t.is_empty())
                 .take(256)
                 .collect();
@@ -3472,16 +3558,10 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                 }
                 // Edited occurrences: their own times, title and place.
                 for event in &overrides {
-                    let field = |n: &str| {
-                        event
-                            .iter()
-                            .find(|(name, _, _)| name == n)
-                            .map(|p| p.2.as_str())
-                    };
-                    let Some(original) = field("RECURRENCE-ID")
-                        .map(eas_time)
-                        .filter(|t| !t.is_empty())
-                    else {
+                    let prop = |n: &str| event.iter().find(|(name, _, _)| name == n);
+                    let field = |n: &str| prop(n).map(|p| p.2.as_str());
+                    let time = |n: &str| prop(n).map(|(_, p, v)| utc_time(text, p, v));
+                    let Some(original) = time("RECURRENCE-ID").filter(|t| !t.is_empty()) else {
                         continue;
                     };
                     let mut exception = Element::new("Calendar:Exception")
@@ -3490,11 +3570,11 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                     if let Some(subject) = field("SUMMARY") {
                         exception.push(Element::text("Calendar:Subject", subject));
                     }
-                    if let Some(start) = field("DTSTART") {
-                        exception.push(Element::text("Calendar:StartTime", eas_time(start)));
+                    if let Some(start) = time("DTSTART") {
+                        exception.push(Element::text("Calendar:StartTime", start));
                     }
-                    if let Some(end) = field("DTEND") {
-                        exception.push(Element::text("Calendar:EndTime", eas_time(end)));
+                    if let Some(end) = time("DTEND") {
+                        exception.push(Element::text("Calendar:EndTime", end));
                     }
                     if let Some(place) = field("LOCATION") {
                         exception.push(location(place, version, "Calendar:Location"));
@@ -3654,20 +3734,32 @@ fn vcard_from(data: &Element, uid: &str) -> String {
     card
 }
 
-/// iCalendar event from a phone's appointment (times in UTC).
-fn ics_from(data: &Element, uid: &str) -> String {
+/// iCalendar event from a phone's appointment: times local in `zone`
+/// (`(TZID, zone)`, with a VTIMEZONE for a tz database name), else UTC.
+fn ics_from(data: &Element, uid: &str, zone: Option<&(String, jiff::tz::TimeZone)>) -> String {
     let value = |n: &str| data.child(n).and_then(Element::value).unwrap_or_default();
     let e = |v: &str| crate::pim::escape(v);
     let all_day = value("Calendar:AllDayEvent") == "1";
+    let zone = zone.filter(|_| !all_day);
     let time = |v: String| {
         let digits: String = v.chars().filter(char::is_ascii_digit).collect();
         if all_day {
-            digits.get(..8).map(str::to_owned)
-        } else {
-            (digits.len() >= 14).then(|| format!("{}T{}Z", &digits[..8], &digits[8..14]))
+            return digits.get(..8).map(str::to_owned);
+        }
+        let utc = format!("{}T{}Z", digits.get(..8)?, digits.get(8..14)?);
+        match zone {
+            Some((_, tz)) => {
+                crate::ical_tz::instant(&utc, None).map(|at| crate::ical_tz::local_in(at, tz))
+            }
+            None => Some(utc),
         }
     };
-    let kind = if all_day { ";VALUE=DATE" } else { "" };
+    let kind = match zone {
+        _ if all_day => ";VALUE=DATE".to_owned(),
+        Some((tzid, _)) if tzid.contains([':', ';', ',']) => format!(";TZID=\"{tzid}\""),
+        Some((tzid, _)) => format!(";TZID={tzid}"),
+        None => String::new(),
+    };
     let event_uid = Some(value("Calendar:UID"))
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| uid.to_owned());
@@ -3783,7 +3875,7 @@ fn ics_from(data: &Element, uid: &str) -> String {
         ics.push_str("END:VEVENT\r\n");
     }
     ics.push_str("END:VCALENDAR\r\n");
-    ics
+    crate::pim::add_missing_vtimezones(&ics)
 }
 
 /// The stored item with only what `pim_data` showed the phone replaced by
@@ -3977,6 +4069,8 @@ struct Series {
     /// whether its value is UTC: RECURRENCE-ID and EXDATE are written alike.
     form: String,
     utc: bool,
+    /// The zone of a TZID series (None: UTC, all-day, floating or unknown).
+    zone: Option<jiff::tz::TimeZone>,
 }
 
 impl Series {
@@ -3994,6 +4088,7 @@ impl Series {
             all_day: false,
             form: String::new(),
             utc: true,
+            zone: None,
         };
         let start = series.line(master, "DTSTART")?.clone();
         let (head, value) = start.split_once(':')?;
@@ -4003,6 +4098,7 @@ impl Series {
         series.all_day =
             series.form.to_ascii_uppercase().contains("VALUE=DATE") || value.trim().len() == 8;
         series.utc = value.trim().ends_with(['Z', 'z']);
+        series.zone = value_zone(text, &series.form, value);
         series.line(master, "RRULE").is_some().then_some(series)
     }
 
@@ -4023,23 +4119,41 @@ impl Series {
         }
     }
 
-    /// `name` with time `compact` in the master DTSTART's form. A local
-    /// (TZID or floating) series takes the digits as they are: the phone was
-    /// shown its local times as UTC (see `pim_data`).
+    /// `name` with time `compact` in the master DTSTART's form: local in a
+    /// TZID series' zone. A floating series (or an unknown zone) takes the
+    /// digits as they are: the phone was shown them as UTC (see `pim_data`).
     fn prop(&self, name: &str, compact: &str) -> String {
-        let value = if self.utc || self.all_day {
-            compact
-        } else {
-            compact.trim_end_matches('Z')
+        let local = self
+            .zone
+            .as_ref()
+            .filter(|_| !self.utc && !self.all_day)
+            .and_then(|tz| crate::ical_tz::instant(compact, None).map(|at| (at, tz)))
+            .map(|(at, tz)| crate::ical_tz::local_in(at, tz));
+        let value = match &local {
+            Some(local) => local.as_str(),
+            None if self.utc || self.all_day => compact,
+            None => compact.trim_end_matches('Z'),
         };
         format!("{name}{}:{value}", self.form)
+    }
+
+    /// A RECURRENCE-ID or EXDATE value of this series as compact UTC.
+    fn utc(&self, value: &str) -> String {
+        let value = value.trim();
+        match &self.zone {
+            Some(tz) if value.len() > 8 && !value.ends_with(['Z', 'z']) => {
+                crate::ical_tz::instant_in(value, tz)
+                    .map_or_else(|| eas_time(value), crate::ical_tz::utc_value)
+            }
+            _ => eas_time(value),
+        }
     }
 
     /// The edited copy of occurrence `when`, if there is one.
     fn edited(&self, when: &str) -> Option<(usize, usize)> {
         vevent_ranges(&self.lines).into_iter().find(|&r| {
             self.line(r, "RECURRENCE-ID").is_some_and(|l| {
-                let id = eas_time(l.rsplit(':').next().unwrap_or(""));
+                let id = self.utc(l.rsplit(':').next().unwrap_or(""));
                 if self.all_day {
                     id.get(..8) == Some(when)
                 } else {
@@ -4159,6 +4273,110 @@ fn edit_occurrence(stored: &str, instance: &str, data: &Element) -> Option<Strin
     }
     event.push("END:VEVENT".to_owned());
     Some(series.rebuild(previous, &[], &event))
+}
+
+/// `merged` (a series after a change that kept its exceptions) with its
+/// exclusions and edited occurrences realigned when the change moved the
+/// series start (`old`: before the change): they move by the change of
+/// the start's time of day, and those that are then no occurrence of the
+/// new start and rule are dropped (an exception belongs to an occurrence).
+/// shortcut: INTERVAL and COUNT are not checked (as `itip::fits_rule`).
+fn realign_exceptions(old: &str, merged: &str) -> String {
+    let (Some(before), Some(after)) = (Series::parse(old), Series::parse(merged)) else {
+        return merged.to_owned();
+    };
+    let value_of = |s: &Series, name: &str| {
+        s.line(s.master, name)
+            .and_then(|l| l.rsplit(':').next())
+            .map(|v| v.trim().to_owned())
+    };
+    let (Some(old_start), Some(new_start)) =
+        (value_of(&before, "DTSTART"), value_of(&after, "DTSTART"))
+    else {
+        return merged.to_owned();
+    };
+    let to = after.utc(&new_start);
+    if before.utc(&old_start) == to {
+        return merged.to_owned();
+    }
+    let rule = after
+        .line(after.master, "RRULE")
+        .and_then(|l| l.split_once(':'))
+        .map_or(String::new(), |(_, rule)| rule.to_owned());
+    // (a DATE?, as compact UTC)
+    let until = rule.split(';').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("UNTIL")
+            .then(|| (v.trim().len() == 8, after.utc(v)))
+    });
+    let time_of_day = |v: &str| compact_secs(v).map(|s| s.rem_euclid(86_400));
+    let delta = match (
+        before.all_day || after.all_day,
+        time_of_day(&old_start),
+        time_of_day(&new_start),
+    ) {
+        (false, Some(from), Some(to)) => to - from,
+        _ => 0,
+    };
+    // An exception's value in the new form, or None when it is dropped.
+    let moved = |value: &str| {
+        let value = value.trim();
+        let shifted = if delta == 0 || value.len() <= 8 {
+            value.to_owned()
+        } else {
+            let utc = value.ends_with(['Z', 'z']);
+            let local = crate::ical_tz::shift_local(value.trim_end_matches(['Z', 'z']), delta)?;
+            if utc { local + "Z" } else { local }
+        };
+        let utc = before.utc(&shifted);
+        let compact = if after.all_day { utc.get(..8)? } else { &utc };
+        let line = after.prop("X", compact);
+        let new = line.rsplit(':').next()?.to_owned();
+        let in_range = utc >= to
+            && until.as_ref().is_none_or(|(date, u)| match date {
+                true => utc.get(..8) <= u.get(..8),
+                false => utc <= *u,
+            });
+        (in_range && crate::itip::fits_rule(&rule, &new_start, &new)).then_some(new)
+    };
+    let mut dropped = HashSet::new();
+    let mut replaced = HashMap::new();
+    for i in top_level(&after.lines, after.master) {
+        if prop_name(&after.lines[i]) != "EXDATE" {
+            continue;
+        }
+        let values = after.lines[i].rsplit(':').next().unwrap_or_default();
+        let kept: Vec<String> = values.split(',').filter_map(|v| moved(v)).collect();
+        if kept.is_empty() {
+            dropped.insert(i);
+        } else {
+            replaced.insert(i, format!("EXDATE{}:{}", after.form, kept.join(",")));
+        }
+    }
+    for range in vevent_ranges(&after.lines) {
+        let Some(at) = top_level(&after.lines, range)
+            .into_iter()
+            .find(|&i| prop_name(&after.lines[i]) == "RECURRENCE-ID")
+        else {
+            continue;
+        };
+        match after.lines[at].rsplit(':').next().and_then(|v| moved(v)) {
+            Some(new) => {
+                replaced.insert(at, format!("RECURRENCE-ID{}:{new}", after.form));
+            }
+            None => dropped.extend(range.0..=range.1),
+        }
+    }
+    let mut out = String::new();
+    for (i, line) in after.lines.iter().enumerate() {
+        if dropped.contains(&i) {
+            continue;
+        }
+        out.push_str(replaced.get(&i).unwrap_or(line));
+        out.push_str("\r\n");
+    }
+    out
 }
 
 /// Content lines, each with its folded continuation lines (CRLF-joined).
@@ -5523,7 +5741,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         let attendee = data.child("Calendar:Attendees").unwrap().children[0].clone();
         assert_eq!(attendee.child_text("Calendar:Name"), Some("Bob B"));
         assert_eq!(attendee.child_text("Calendar:AttendeeType"), Some("2"));
-        let back = ics_from(&data, "r1");
+        let back = ics_from(&data, "r1", None);
         assert!(
             back.contains("RRULE:FREQ=WEEKLY;INTERVAL=1;COUNT=10;BYDAY=MO,WE,FR"),
             "{back}"
@@ -5541,7 +5759,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             exception.child_text("Calendar:ExceptionStartTime"),
             Some("20261118T080000Z")
         );
-        assert!(ics_from(&data, "r1").contains("EXDATE:20261118T080000Z"));
+        assert!(ics_from(&data, "r1", None).contains("EXDATE:20261118T080000Z"));
         // An edited occurrence (moved Friday stand-up) maps both ways.
         let moved = ics.replace(
             "END:VEVENT\r\nEND:VCALENDAR",
@@ -5568,7 +5786,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             edited.child_text("Calendar:StartTime"),
             Some("20261120T100000Z")
         );
-        let back = ics_from(&data, "r1");
+        let back = ics_from(&data, "r1", None);
         assert!(back.contains("RECURRENCE-ID:20261120T080000Z\r\nSUMMARY:Standup (moved)\r\nDTSTART:20261120T100000Z"), "{back}");
         assert_eq!(vevents(&back).len(), 2);
         assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
@@ -6416,7 +6634,7 @@ RRULE:FREQ=WEEKLY\r\nSTATUS:CONFIRMED\r\nATTENDEE;CN=Bob:mailto:bob@example.org\
 BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let data = Element::new("AirSync:ApplicationData")
             .with(Element::text("Calendar:Subject", "Team (moved)"));
-        let edited = edit_occurrence(local, "20261109T090000Z", &data).unwrap();
+        let edited = edit_occurrence(local, "20261109T080000Z", &data).unwrap();
         let copy = &edited[edited.rfind("BEGIN:VEVENT").unwrap()..];
         for kept in [
             "RECURRENCE-ID;TZID=Europe/Vienna:20261109T090000\r\n",
@@ -6434,7 +6652,7 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
             !copy.contains("RRULE") && !copy.contains("SUMMARY:Team\r\n"),
             "{copy}"
         );
-        let cancelled = cancel_occurrence(local, "20261116T090000Z").unwrap();
+        let cancelled = cancel_occurrence(local, "20261116T080000Z").unwrap();
         assert!(
             cancelled.contains("EXDATE;TZID=Europe/Vienna:20261116T090000\r\n"),
             "{cancelled}"
@@ -6464,6 +6682,7 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
             &Element::new("AirSync:ApplicationData")
                 .with(Element::text("Calendar:Subject", "Daily")),
             "weekly",
+            None,
         );
         let only = sent_properties(
             &Element::new("AirSync:ApplicationData")
@@ -6490,12 +6709,152 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
                     .with(Element::text("Calendar:Interval", "2"))
                     .with(Element::text("Calendar:DayOfWeek", "2")),
             );
-        let fresh = ics_from(&resent, "weekly");
+        let fresh = ics_from(&resent, "weekly", None);
         let merged = merge_pim(&excluded, &fresh, true, Some(&sent_properties(&resent)));
         assert!(merged.contains("INTERVAL=2"), "{merged}");
         assert!(!merged.contains("RRULE:FREQ=WEEKLY\r\n"), "{merged}");
         assert!(merged.contains("EXDATE:20261116T090000Z"), "{merged}");
         assert!(merged.contains("SUMMARY:Moved"), "{merged}");
+    }
+
+    #[test]
+    fn calendar_times_use_their_time_zones() {
+        let b64 = |blob: &[u8]| base64::engine::general_purpose::STANDARD.encode(blob);
+        let local = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:team\r\nSUMMARY:Team\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T090000\r\nDTEND;TZID=Europe/Vienna:20261102T100000\r\n\
+RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Europe/Vienna:20261116T090000\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:team\r\nRECURRENCE-ID;TZID=Europe/Vienna:20261109T090000\r\n\
+DTSTART;TZID=Europe/Vienna:20261109T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let data = pim_data(local, true, 161);
+        assert_eq!(
+            data.child_text("Calendar:StartTime"),
+            Some("20261102T080000Z")
+        );
+        assert_eq!(
+            data.child_text("Calendar:EndTime"),
+            Some("20261102T090000Z")
+        );
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(data.child_text("Calendar:TimeZone").unwrap())
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(blob[..4].try_into().unwrap()), -60);
+        let exceptions: Vec<&Element> = data
+            .child("Calendar:Exceptions")
+            .unwrap()
+            .children_named("Calendar:Exception")
+            .collect();
+        let ids: Vec<_> = exceptions
+            .iter()
+            .map(|e| e.child_text("AirSyncBase:InstanceId").unwrap())
+            .collect();
+        assert_eq!(ids, ["20261116T080000Z", "20261109T080000Z"]);
+        assert_eq!(
+            exceptions[1].child_text("Calendar:StartTime"),
+            Some("20261109T100000Z")
+        );
+        // Summer time, and a zone only the file's VTIMEZONE defines.
+        let summer =
+            "BEGIN:VEVENT\r\nUID:s\r\nDTSTART;TZID=Europe/Vienna:20260702T090000\r\nEND:VEVENT\r\n";
+        assert_eq!(
+            pim_data(summer, true, 161).child_text("Calendar:StartTime"),
+            Some("20260702T070000Z")
+        );
+        let at = crate::ical_tz::instant("20261102T080000Z", None).unwrap();
+        let custom = format!(
+            "BEGIN:VCALENDAR\r\n{}BEGIN:VEVENT\r\nUID:c\r\nDTSTART;TZID=\"My Zone\":20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            crate::ical_tz::vtimezone("Europe/Vienna", at)
+                .unwrap()
+                .replace("TZID:Europe/Vienna", "TZID:My Zone")
+        );
+        assert_eq!(
+            pim_data(&custom, true, 161).child_text("Calendar:StartTime"),
+            Some("20261102T080000Z")
+        );
+        // UTC events keep the all-zero TimeZone.
+        let utc = pim_data(SERIES, true, 161);
+        assert_eq!(
+            utc.child_text("Calendar:TimeZone"),
+            Some(b64(&[0; 172]).as_str())
+        );
+
+        // A new appointment in the phone's zone is stored in that zone.
+        let vienna = crate::ical_tz::zone("Europe/Vienna").unwrap();
+        let appointment = Element::new("AirSync:ApplicationData")
+            .with(Element::text(
+                "Calendar:TimeZone",
+                b64(&crate::ical_tz::eas_timezone(&vienna, at)),
+            ))
+            .with(Element::text("Calendar:StartTime", "20261102T080000Z"))
+            .with(Element::text("Calendar:EndTime", "20261102T090000Z"))
+            .with(Element::text("Calendar:Subject", "Team"));
+        let zone = phone_zone(&appointment);
+        assert_eq!(zone.as_ref().map(|z| z.0.as_str()), Some("Europe/Vienna"));
+        let ics = ics_from(&appointment, "n1", zone.as_ref());
+        assert!(
+            ics.contains("DTSTART;TZID=Europe/Vienna:20261102T090000\r\n"),
+            "{ics}"
+        );
+        assert!(
+            ics.contains("BEGIN:VTIMEZONE\r\nTZID:Europe/Vienna"),
+            "{ics}"
+        );
+        assert_eq!(
+            pim_data(&ics, true, 161).child_text("Calendar:StartTime"),
+            Some("20261102T080000Z")
+        );
+        // An edit of a TZID event stays in its zone.
+        let zone = stored_zone(local);
+        let moved = Element::new("AirSync:ApplicationData")
+            .with(Element::text("Calendar:StartTime", "20261102T090000Z"));
+        let fresh = ics_from(&moved, "team", zone.as_ref());
+        let merged = merge_pim(local, &fresh, true, Some(&sent_properties(&moved)));
+        assert!(
+            merged.contains("DTSTART;TZID=Europe/Vienna:20261102T100000\r\n"),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn moving_a_series_start_realigns_its_exceptions() {
+        // Weekly on Mondays 09:00Z, 11-09 edited, 11-16 cancelled.
+        let stored = cancel_occurrence(SERIES, "20261116T090000Z").unwrap();
+        let change = |start: &str, end: &str| {
+            let data = Element::new("AirSync:ApplicationData")
+                .with(Element::text("Calendar:StartTime", start))
+                .with(Element::text("Calendar:EndTime", end));
+            let fresh = ics_from(&data, "weekly", None);
+            let merged = merge_pim(&stored, &fresh, true, Some(&sent_properties(&data)));
+            realign_exceptions(&stored, &merged)
+        };
+        // An hour later: the exceptions move with the occurrences.
+        let later = change("20261102T100000Z", "20261102T103000Z");
+        assert!(later.contains("EXDATE:20261116T100000Z\r\n"), "{later}");
+        assert!(
+            later.contains("RECURRENCE-ID:20261109T100000Z\r\n"),
+            "{later}"
+        );
+        assert!(later.contains("SUMMARY:Moved"), "{later}");
+        // On Tuesdays: no Monday exception is an occurrence any more.
+        let tuesday = change("20261103T090000Z", "20261103T093000Z");
+        assert!(!tuesday.contains("EXDATE"), "{tuesday}");
+        assert!(!tuesday.contains("Moved"), "{tuesday}");
+        assert!(tuesday.contains("RRULE:FREQ=WEEKLY"), "{tuesday}");
+        // Starting a week later: 11-09 is before the start, 11-16 stays.
+        let next = change("20261116T090000Z", "20261116T093000Z");
+        assert!(!next.contains("Moved"), "{next}");
+        assert!(next.contains("EXDATE:20261116T090000Z\r\n"), "{next}");
+        // Same start: untouched.
+        assert_eq!(realign_exceptions(&stored, &stored), stored);
+        // A TZID series moved an hour keeps its zone.
+        let local = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:team\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T090000\r\nRRULE:FREQ=WEEKLY\r\n\
+EXDATE;TZID=Europe/Vienna:20261116T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let moved = local.replace("20261102T090000", "20261102T100000");
+        let realigned = realign_exceptions(local, &moved);
+        assert!(
+            realigned.contains("EXDATE;TZID=Europe/Vienna:20261116T100000\r\n"),
+            "{realigned}"
+        );
     }
 
     #[tokio::test]

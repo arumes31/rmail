@@ -1249,7 +1249,7 @@ fn count_before(
 /// starting `start`: the same time of day, and for a simple weekly /
 /// monthly / yearly rule the same weekday (or one of BYDAY) / day / date.
 /// Other BY* rules are not expanded.
-fn fits_rule(rule: &str, start: &str, rid: &str) -> bool {
+pub(crate) fn fits_rule(rule: &str, start: &str, rid: &str) -> bool {
     let value = |key: &str| {
         rule.split(';').find_map(|p| {
             let (k, v) = p.split_once('=')?;
