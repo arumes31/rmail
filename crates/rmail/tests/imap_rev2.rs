@@ -694,3 +694,105 @@ fn renames_carry_oldname_to_notify_and_rev2_clients() {
         "{renamed}"
     );
 }
+
+#[test]
+fn context_search_partial_results_and_updates() {
+    let (_root, path, inbox) = inbox_with(&["one", "two", "three", "four"]);
+    let mut a = session(&path);
+    let mut b = session(&path);
+    let caps = reply(&mut a, "c1 CAPABILITY\r\n");
+    assert!(caps.contains(" CONTEXT=SEARCH "), "{caps}");
+    assert!(!caps.contains("CONTEXT=SORT"), "{caps}");
+    reply(&mut a, "s1 SELECT INBOX\r\n");
+
+    // PARTIAL (RFC 5267 4.4).
+    let partial = reply(&mut a, "p1 UID SEARCH RETURN (PARTIAL 2:3) ALL\r\n");
+    assert!(
+        partial.contains("* ESEARCH (TAG \"p1\") UID PARTIAL (2:3 2:3)\r\n"),
+        "{partial}"
+    );
+    let beyond = reply(&mut a, "p2 SEARCH RETURN (PARTIAL 9:12) ALL\r\n");
+    assert!(beyond.contains("PARTIAL (9:12 NIL)"), "{beyond}");
+    assert!(reply(&mut a, "p3 SEARCH RETURN (ALL PARTIAL 1:2) ALL\r\n").contains("p3 BAD"));
+
+    // UPDATE by message number and by UID; the tag may not be reused.
+    let up = reply(&mut a, "u1 SEARCH RETURN (UPDATE CONTEXT COUNT) UNSEEN\r\n");
+    assert!(
+        up.contains("* ESEARCH (TAG \"u1\") COUNT 4\r\nu1 OK"),
+        "{up}"
+    );
+    let up = reply(&mut a, "u2 UID SEARCH RETURN (UPDATE) FLAGGED\r\n");
+    assert!(up.contains("* ESEARCH (TAG \"u2\") UID\r\nu2 OK"), "{up}");
+    assert!(reply(&mut a, "u1 SEARCH RETURN (UPDATE) ALL\r\n").contains("u1 BAD"));
+
+    // The client's own STORE.
+    let stored = reply(&mut a, "f1 STORE 2 +FLAGS (\\Seen \\Flagged)\r\n");
+    assert!(
+        stored.contains("* ESEARCH (TAG \"u1\") REMOVEFROM (0 2)\r\n"),
+        "{stored}"
+    );
+    assert!(
+        stored.contains("* ESEARCH (TAG \"u2\") UID ADDTO (0 2)\r\n"),
+        "{stored}"
+    );
+
+    // New mail: ADDTO after the EXISTS that numbers it.
+    deliver(&inbox, "five");
+    let noop = reply(&mut a, "n1 NOOP\r\n");
+    let added = noop
+        .find("* ESEARCH (TAG \"u1\") ADDTO (0 5)\r\n")
+        .expect(&noop);
+    assert!(noop.find("* 5 EXISTS").expect(&noop) < added, "{noop}");
+    // Another session's expunge: REMOVEFROM before the EXPUNGE.
+    reply(&mut b, "s2 SELECT INBOX\r\n");
+    reply(&mut b, "f2 STORE 1 +FLAGS.SILENT (\\Deleted)\r\n");
+    assert!(reply(&mut b, "e1 EXPUNGE\r\n").contains("e1 OK"));
+    let noop = reply(&mut a, "n2 NOOP\r\n");
+    let removed = noop
+        .find("* ESEARCH (TAG \"u1\") REMOVEFROM (0 1)\r\n")
+        .expect(&noop);
+    assert!(removed < noop.find("* 1 EXPUNGE").expect(&noop), "{noop}");
+    assert!(!noop.contains("\"u2\""), "{noop}");
+    // The client's own EXPUNGE.
+    reply(&mut a, "f3 STORE 1 +FLAGS.SILENT (\\Deleted)\r\n");
+    let expunged = reply(&mut a, "e2 EXPUNGE\r\n");
+    let removed = expunged
+        .find("* ESEARCH (TAG \"u2\") UID REMOVEFROM (0 2)\r\n")
+        .expect(&expunged);
+    assert!(
+        removed < expunged.find("* 1 EXPUNGE").expect(&expunged),
+        "{expunged}"
+    );
+
+    // Message numbers in the criteria are taken when the command runs.
+    let frozen = reply(&mut a, "u3 SEARCH RETURN (UPDATE COUNT) 1:2\r\n");
+    assert!(frozen.contains("COUNT 2"), "{frozen}");
+    deliver(&inbox, "six");
+    let noop = reply(&mut a, "n3 NOOP\r\n");
+    assert!(
+        noop.contains("* ESEARCH (TAG \"u1\") ADDTO (0 4)\r\n"),
+        "{noop}"
+    );
+    assert!(!noop.contains("\"u3\""), "{noop}");
+
+    // CANCELUPDATE ends one; a new selection ends them all.
+    assert!(reply(&mut a, "x1 CANCELUPDATE \"u1\"\r\n").contains("x1 OK"));
+    let stored = reply(&mut a, "f4 STORE 4 +FLAGS (\\Seen)\r\n");
+    assert!(!stored.contains("ESEARCH"), "{stored}");
+    reply(&mut a, "s3 SELECT INBOX\r\n");
+    let stored = reply(&mut a, "f5 STORE 1 +FLAGS (\\Flagged)\r\n");
+    assert!(!stored.contains("ESEARCH"), "{stored}");
+
+    // Beyond the context limit the search still answers, without updates.
+    for index in 0..8 {
+        let tag = format!("m{index}");
+        assert!(reply(&mut a, &format!("{tag} SEARCH RETURN (UPDATE) ALL\r\n")).contains(" OK"));
+    }
+    let over = reply(&mut a, "m8 SEARCH RETURN (UPDATE COUNT) ALL\r\n");
+    assert!(
+        over.contains("* NO [NOUPDATE \"m8\"]")
+            && over.contains("COUNT 4")
+            && over.contains("m8 OK"),
+        "{over}"
+    );
+}
