@@ -12,7 +12,7 @@ pub const MAX_PEM_FILE_BYTES: usize = 1024 * 1024;
 const MAX_CERTIFICATES: usize = 32;
 
 mod cms;
-pub use cms::{cms_sign, cms_sign_der};
+pub use cms::{cms_sign, cms_sign_der, cms_signed_content};
 
 pub struct LoadedTls {
     pub server_config: Arc<rustls::ServerConfig>,

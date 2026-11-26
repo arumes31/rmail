@@ -107,6 +107,56 @@ pub fn cms_sign_der(
     Ok(seq(&[oid(OID_SIGNED_DATA), tlv(0xa0, &signed_data)]))
 }
 
+/// The content a CMS SignedData carries (an S/MIME `signed-data` body, BER
+/// or DER, chunked OCTET STRINGs joined), its signature not checked. `None`
+/// for anything else, a detached signature included.
+pub fn cms_signed_content(ber: &[u8]) -> Option<Vec<u8>> {
+    use x509_parser::asn1_rs::{Any, Class, FromBer, Tag};
+    /// The elements inside a constructed value, up to an end-of-contents.
+    fn items(data: &[u8]) -> Option<Vec<Any<'_>>> {
+        let (mut rest, mut out) = (data, Vec::new());
+        while !rest.is_empty() {
+            let (next, any) = Any::from_ber(rest).ok()?;
+            if any.class() == Class::Universal && any.tag() == Tag::EndOfContent {
+                break;
+            }
+            out.push(any);
+            rest = next;
+        }
+        Some(out)
+    }
+    /// What an `[0] EXPLICIT` holds.
+    fn explicit<'a>(any: &Any<'a>) -> Option<Any<'a>> {
+        (any.class() == Class::ContextSpecific && any.tag() == Tag(0) && any.header.constructed())
+            .then(|| items(any.data)?.into_iter().next())?
+    }
+    fn octets(any: &Any<'_>, out: &mut Vec<u8>, depth: usize) -> Option<()> {
+        if any.class() != Class::Universal || any.tag() != Tag::OctetString || depth > 8 {
+            return None;
+        }
+        if !any.header.constructed() {
+            out.extend_from_slice(any.data);
+            return Some(());
+        }
+        items(any.data)?
+            .iter()
+            .try_for_each(|chunk| octets(chunk, out, depth + 1))
+    }
+    let (_, info) = Any::from_ber(ber).ok()?;
+    let info = items(info.data)?;
+    let kind = info.first()?;
+    if kind.tag() != Tag::Oid || kind.data != OID_SIGNED_DATA {
+        return None;
+    }
+    // SignedData: version, digestAlgorithms, encapContentInfo, ...
+    let signed = items(explicit(info.get(1)?)?.data)?;
+    // EncapsulatedContentInfo: eContentType, [0] eContent.
+    let encapsulated = items(signed.get(2)?.data)?;
+    let mut out = Vec::new();
+    octets(&explicit(encapsulated.get(1)?)?, &mut out, 0)?;
+    Some(out)
+}
+
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     let len = content.len();
@@ -202,5 +252,44 @@ mod tests {
         );
         public.verify(&tlv(0x31, &attributes), signature).unwrap();
         assert!(der.windows(content.len()).any(|w| w == content.as_slice()));
+        assert_eq!(cms_signed_content(&der).as_deref(), Some(&content[..]));
+    }
+
+    #[test]
+    fn signed_content_is_read_from_ber_too() {
+        // Indefinite lengths and a chunked OCTET STRING, as mail clients write.
+        let indefinite =
+            |tag: u8, items: &[Vec<u8>]| [vec![tag, 0x80], items.concat(), vec![0, 0]].concat();
+        let encapsulated = indefinite(
+            0x30,
+            &[
+                oid(OID_DATA),
+                indefinite(
+                    0xa0,
+                    &[indefinite(0x24, &[octets(b"Hello, "), octets(b"Bob")])],
+                ),
+            ],
+        );
+        let signed_data = indefinite(0x30, &[integer(&[1]), set(&[]), encapsulated, set(&[])]);
+        let ber = indefinite(
+            0x30,
+            &[oid(OID_SIGNED_DATA), indefinite(0xa0, &[signed_data])],
+        );
+        assert_eq!(
+            cms_signed_content(&ber).as_deref(),
+            Some(&b"Hello, Bob"[..])
+        );
+        // Detached (no eContent), another content type or junk: nothing.
+        let detached = seq(&[
+            oid(OID_SIGNED_DATA),
+            tlv(
+                0xa0,
+                &seq(&[integer(&[1]), set(&[]), seq(&[oid(OID_DATA)]), set(&[])]),
+            ),
+        ]);
+        assert_eq!(cms_signed_content(&detached), None);
+        let enveloped = seq(&[oid(OID_DATA), tlv(0xa0, &octets(b"x"))]);
+        assert_eq!(cms_signed_content(&enveloped), None);
+        assert_eq!(cms_signed_content(b"MIIB"), None);
     }
 }

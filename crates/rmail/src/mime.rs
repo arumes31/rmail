@@ -370,7 +370,8 @@ pub fn deep_leaves<'a>(
     visit(&crate::imap_mime::parse(message), f);
 }
 
-fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+/// The parts of a multipart body, each with its own header block.
+pub fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     let delimiter = format!("--{boundary}");
     let delimiter = delimiter.as_bytes();
     let mut starts = Vec::new();
