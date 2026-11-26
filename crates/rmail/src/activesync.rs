@@ -665,6 +665,28 @@ struct CollectionState {
     /// never sends them twice.
     #[serde(default)]
     sent: Vec<(String, u32)>,
+    /// Drafts edited on the phone: current UID -> the UID of the ServerId
+    /// the phone knows (an edit files a new copy, but the phone keeps its
+    /// item: a Change, not Delete + Add). Superseded UIDs stay while a
+    /// snapshot still holds them.
+    #[serde(default)]
+    aliases: BTreeMap<u32, u32>,
+}
+
+impl CollectionState {
+    /// The UID in the ServerId of message `uid`.
+    fn shown(&self, uid: u32) -> u32 {
+        self.aliases.get(&uid).copied().unwrap_or(uid)
+    }
+
+    /// The current UID of the message whose ServerId has UID `id`.
+    fn current(&self, id: u32) -> u32 {
+        self.aliases
+            .iter()
+            .rev()
+            .find(|(_, shown)| **shown == id)
+            .map_or(id, |(uid, _)| *uid)
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -711,6 +733,15 @@ impl Session {
         let digest = sha2::Sha256::digest(folder.as_bytes());
         let name: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
         self.device_dir.join(format!("c-{name}.json"))
+    }
+
+    /// The current UID of the message a ServerId names by `id`: only phone
+    /// drafts change UID under a kept ServerId.
+    fn current_uid(&self, folder: &str, id: u32) -> u32 {
+        if folder != "Drafts" {
+            return id;
+        }
+        read_json::<CollectionState>(&self.collection_path(folder)).map_or(id, |s| s.current(id))
     }
 
     // ---- FolderSync ----
@@ -852,6 +883,7 @@ impl Session {
             // A phone starting over may count its ClientIds from 1 again.
             state.added.clear();
             state.sent.clear();
+            state.aliases.clear();
             return match write_json(&path, &state) {
                 Ok(()) => reply("1", "1"),
                 Err(_) => reply(key, "5"),
@@ -867,9 +899,16 @@ impl Session {
         if snapshot.uid_validity != state.uid_validity {
             return reply("0", "3"); // folder was recreated: start over
         }
-        let mut held = base.items.clone();
+        // Drafts edited since `base` (a retried request) count as their copy.
+        let mut held: BTreeMap<u32, bool> = base
+            .items
+            .iter()
+            .map(|(&uid, &read)| (state.current(state.shown(uid)), read))
+            .collect();
         // Sent drafts: deleted on the phone with the next Sync, not this one.
         let mut deferred = HashSet::new();
+        // Edited drafts: sent back as a Change (new file references).
+        let mut rebuilt = Vec::new();
         let mut responses = Element::new("AirSync:Responses");
         // Phone -> server changes.
         if let Some(commands) = request.child("AirSync:Commands") {
@@ -958,6 +997,8 @@ impl Session {
                 else {
                     continue;
                 };
+                // `shown` names the item to the phone, `uid` in the folder.
+                let (shown, uid) = (uid, state.current(uid));
                 match command.name {
                     "AirSync:Change" => {
                         let data = command.child("AirSync:ApplicationData");
@@ -1002,7 +1043,7 @@ impl Session {
                                         || c.name == "AirSyncBase:Attachments"
                                 })
                             });
-                        let sent_key = format!("{key} s:{uid}");
+                        let sent_key = format!("{key} s:{shown}");
                         if send && state.sent.iter().any(|(key, _)| *key == sent_key) {
                             continue; // a retry: sent already
                         }
@@ -1012,12 +1053,11 @@ impl Session {
                             let saved = if drafts > MAX_WINDOW {
                                 Err("5")
                             } else if edited {
-                                self.save_draft(mailbox, folder, command, Some(uid)).map(
-                                    |(new, refs)| {
+                                self.save_draft(mailbox, folder, command, Some((uid, shown)))
+                                    .map(|(new, refs)| {
                                         references = refs;
                                         new
-                                    },
-                                )
+                                    })
                             } else if folder == "Drafts" {
                                 Ok(uid) // sent as stored
                             } else {
@@ -1028,12 +1068,21 @@ impl Session {
                                     self.send_draft(mailbox, folder, new)?;
                                     remember_sent(&mut state, sent_key, new, &path);
                                 }
-                                Ok(())
+                                Ok(new)
                             });
-                            // The old UID stays held: this response deletes it
-                            // (and adds the new copy of an edited draft).
+                            // An edited draft's copy takes over its ServerId; a
+                            // sent one stays held, so this response deletes it.
+                            if let (Ok(new), false) = (&done, send)
+                                && *new != uid
+                            {
+                                held.remove(&uid);
+                                held.insert(*new, true);
+                                state.aliases.insert(*new, shown);
+                                rebuilt.push(*new);
+                            }
+                            let done = done.map(|_| ());
                             let mut response = Element::new("AirSync:Change")
-                                .with(Element::text("AirSync:ServerId", server_id(folder, uid)));
+                                .with(Element::text("AirSync:ServerId", server_id(folder, shown)));
                             match done {
                                 Err(status) => {
                                     response.push(Element::text("AirSync:Status", status));
@@ -1062,7 +1111,7 @@ impl Session {
                                     Element::new("AirSync:Delete")
                                         .with(Element::text(
                                             "AirSync:ServerId",
-                                            server_id(folder, uid),
+                                            server_id(folder, shown),
                                         ))
                                         .with(Element::text("AirSync:Status", "5")),
                                 );
@@ -1089,7 +1138,7 @@ impl Session {
                     }
                     "AirSync:Fetch" => {
                         let mut fetched = Element::new("AirSync:Fetch")
-                            .with(Element::text("AirSync:ServerId", server_id(folder, uid)));
+                            .with(Element::text("AirSync:ServerId", server_id(folder, shown)));
                         match snapshot.messages.iter().find(|m| m.uid == uid) {
                             Some(message) => {
                                 let mut message = message.clone();
@@ -1148,10 +1197,10 @@ impl Session {
                     more = true;
                     break;
                 }
-                commands.push(
-                    Element::new("AirSync:Delete")
-                        .with(Element::text("AirSync:ServerId", server_id(folder, uid))),
-                );
+                commands.push(Element::new("AirSync:Delete").with(Element::text(
+                    "AirSync:ServerId",
+                    server_id(folder, state.shown(uid)),
+                )));
                 held.remove(&uid);
                 sent += 1;
             }
@@ -1165,7 +1214,10 @@ impl Session {
                     }
                     commands.push(
                         Element::new("AirSync:Change")
-                            .with(Element::text("AirSync:ServerId", server_id(folder, uid)))
+                            .with(Element::text(
+                                "AirSync:ServerId",
+                                server_id(folder, state.shown(uid)),
+                            ))
                             .with(
                                 Element::new("AirSync:ApplicationData").with(Element::text(
                                     "Email:Read",
@@ -1176,6 +1228,23 @@ impl Session {
                     *old = read;
                     sent += 1;
                 }
+            }
+            for message in visible.iter().filter(|m| rebuilt.contains(&m.uid)) {
+                if sent >= window {
+                    more = true;
+                    break;
+                }
+                let mut message = (*message).clone();
+                let _ = mailbox.load_body(folder, &mut message);
+                commands.push(
+                    Element::new("AirSync:Change")
+                        .with(Element::text(
+                            "AirSync:ServerId",
+                            server_id(folder, state.shown(message.uid)),
+                        ))
+                        .with(application_data(&message, &state, folder, self.version)),
+                );
+                sent += 1;
             }
             // Newest mail first.
             for message in visible.iter().rev() {
@@ -1204,6 +1273,11 @@ impl Session {
             }
         }
         let next = base.key + 1;
+        // Aliases live while the folder or a snapshot the phone may retry has the UID.
+        let in_folder: HashSet<u32> = snapshot.messages.iter().map(|m| m.uid).collect();
+        state.aliases.retain(|uid, _| {
+            in_folder.contains(uid) || held.contains_key(uid) || base.items.contains_key(uid)
+        });
         state.previous = Some(base);
         state.current = Snapshot {
             key: next,
@@ -1227,18 +1301,17 @@ impl Session {
 
     /// A draft written on the phone (EAS 16 Sync Add/Change in Drafts), filed
     /// like webmail drafts: its UID and, per attachment the request added,
-    /// `(ClientId, FileReference)`. `Err` is the item status.
-    /// shortcut: an edit gets a new UID (Delete + Add on the phone) and a
-    /// retried edit gets status 8 (the old UID is gone); stable ServerIds
-    /// need a per-folder UID map.
+    /// `(ClientId, FileReference)`. `replace` is the edited draft: its UID
+    /// and the UID of its ServerId (the copy keeps that ServerId, and its
+    /// files' references name it). `Err` is the item status.
     fn save_draft(
         &self,
         mailbox: &mut UserMailbox,
         folder: &str,
         command: &Element,
-        replace: Option<u32>,
+        replace: Option<(u32, u32)>,
     ) -> Result<(u32, Vec<AttachmentRef>), &'static str> {
-        // Only plain and HTML bodies are mapped; Send and attachment changes
+        // Plain, HTML and MIME bodies are mapped; Send and attachment changes
         // exist from 16.0 on. All refused before anything is touched.
         let data = command.child("AirSync:ApplicationData").ok_or("6")?;
         let body_type = data
@@ -1247,16 +1320,40 @@ impl Session {
         let changes = data.child("AirSyncBase:Attachments");
         if folder != "Drafts"
             || (self.version < 160 && (command.child("Email2:Send").is_some() || changes.is_some()))
-            || body_type.is_some_and(|t| !matches!(t, Some("1" | "2")))
+            || body_type.is_some_and(|t| !matches!(t, Some("1" | "2" | "4")))
+        {
+            return Err("6");
+        }
+        // A MIME draft (type 4) is the whole message: its headers, body and
+        // files take the place of the stored draft's.
+        let mime = data
+            .child("AirSyncBase:Body")
+            .filter(|_| body_type == Some(Some("4")))
+            .map(|body| {
+                body.child("AirSyncBase:Data")
+                    .and_then(|d| {
+                        d.opaque
+                            .clone()
+                            .or_else(|| d.text.clone().map(String::into_bytes))
+                    })
+                    .map(|m| crlf_lines(&m))
+                    .unwrap_or_default()
+            });
+        if let Some(mime) = &mime
+            && (mime.is_empty() || changes.is_some() || sealed(mime))
         {
             return Err("6");
         }
         let old = match replace {
-            Some(uid) => Some(load_message(mailbox, folder, uid).ok_or("8")?),
+            Some((uid, _)) => Some(load_message(mailbox, folder, uid).ok_or("8")?),
             None => None,
         };
         // Fields the phone left out keep their stored value.
-        let raw = old.as_ref().map_or(&[][..], |m| &m.raw[..]);
+        let raw = match (&mime, &old) {
+            (Some(mime), _) => &mime[..],
+            (None, Some(old)) => &old.raw[..],
+            (None, None) => &[][..],
+        };
         let fields = crate::mime::header_fields(crate::mime::split(raw).0);
         let stored = |header: &str| {
             crate::mime::header(&fields, header)
@@ -1267,10 +1364,11 @@ impl Session {
             Some(value) => value.value().unwrap_or_default(),
             None => stored(header),
         };
-        let parts = old
-            .as_ref()
-            .map(|m| crate::mime::parts(&m.raw))
-            .unwrap_or_default();
+        let parts = if raw.is_empty() {
+            Vec::new()
+        } else {
+            crate::mime::parts(raw)
+        };
         // Up to 14.1 a draft with files is not rebuilt (as before 16.x).
         if self.version < 160 && parts.iter().any(|p| p.attachment || p.content_id.is_some()) {
             return Err("6");
@@ -1286,7 +1384,7 @@ impl Session {
         // Only the parts used as the body are rebuilt; any other text part stays a file.
         let body_parts = [body_part("text/plain"), body_part("text/html")];
         let is_body_at = |index: usize| body_parts.contains(&Some(index));
-        let (text, html) = match data.child("AirSyncBase:Body") {
+        let (text, html) = match data.child("AirSyncBase:Body").filter(|_| mime.is_none()) {
             Some(body) => {
                 let content = body
                     .child("AirSyncBase:Data")
@@ -1313,7 +1411,9 @@ impl Session {
             .filter_map(|d| d.child_text("AirSyncBase:FileReference"))
             .filter_map(|reference| {
                 let (rest, index) = reference.rsplit_once(':')?;
-                (split_id(rest) == Some((folder, replace?))).then_some(())?;
+                let (uid, shown) = replace?;
+                let (named_folder, named) = split_id(rest)?;
+                (named_folder == folder && (named == uid || named == shown)).then_some(())?;
                 index.parse().ok()
             })
             .collect();
@@ -1387,11 +1487,12 @@ impl Session {
             &self.address,
             mailbox,
             &message,
-            replace,
+            replace.map(|(uid, _)| uid),
         ) {
             Ok(Some(uid)) => uid,
             _ => return Err("5"),
         };
+        let shown = replace.map_or(uid, |(_, shown)| shown);
         // The new parts, matched by content, give the added files' references.
         let mut references = Vec::new();
         if !added.is_empty() {
@@ -1403,7 +1504,7 @@ impl Session {
                     .find(|i| !used.contains(i) && file(&parts[*i]) && parts[*i].body == content)
                 {
                     used.insert(index);
-                    references.push((client, format!("{folder}:{uid}:{index}")));
+                    references.push((client, format!("{folder}:{shown}:{index}")));
                 }
             }
         }
@@ -1562,7 +1663,8 @@ impl Session {
             let next_uid = *next_uids
                 .entry(to.to_owned())
                 .or_insert_with(|| mailbox.snapshot(to).ok().flatten().map(|s| s.uid_next));
-            let status = match (uid_of(source_id, from), next_uid) {
+            let source = uid_of(source_id, from).map(|id| self.current_uid(from, id));
+            let status = match (source, next_uid) {
                 (None, _) => "1",       // invalid source
                 (_, None) => "2",       // invalid destination
                 _ if from == to => "4", // same folder
@@ -1629,7 +1731,7 @@ impl Session {
             let (Some((folder, uid)), Ok(part)) = (split_id(rest), part.parse::<usize>()) else {
                 return failed("15");
             };
-            let Some(message) = load_message(mailbox, folder, uid) else {
+            let Some(message) = load_message(mailbox, folder, self.current_uid(folder, uid)) else {
                 return failed("15");
             };
             let parts = crate::mime::parts(&message.raw);
@@ -1661,7 +1763,7 @@ impl Session {
         else {
             return failed("6");
         };
-        let Some(message) = load_message(mailbox, folder, uid) else {
+        let Some(message) = load_message(mailbox, folder, self.current_uid(folder, uid)) else {
             return failed("6");
         };
         let mut state: CollectionState =
@@ -1845,7 +1947,7 @@ impl Session {
             .and_then(|source| {
                 let folder = source.child_text("ComposeMail:FolderId")?;
                 let uid = uid_of(source.child_text("ComposeMail:ItemId")?, folder)?;
-                Some((folder.to_owned(), uid))
+                Some((folder.to_owned(), self.current_uid(folder, uid)))
             });
         let verb = match command {
             "SmartReply" => Some("\\Answered"),
@@ -2112,7 +2214,7 @@ fn application_data(
                     ))
                     .with(Element::text(
                         "AirSyncBase:FileReference",
-                        format!("{folder}:{}:{index}", message.uid),
+                        format!("{folder}:{}:{index}", state.shown(message.uid)),
                     ))
                     .with(Element::text("AirSyncBase:Method", "1"))
                     .with(Element::text(
@@ -2274,6 +2376,22 @@ pub(crate) fn crlf_lines(mime: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// A signed or encrypted message: a draft rebuilt from it would break that.
+fn sealed(mime: &[u8]) -> bool {
+    let fields = crate::mime::header_fields(crate::mime::split(mime).0);
+    crate::mime::header(&fields, "content-type").is_some_and(|value| {
+        let value = value.trim().to_ascii_lowercase();
+        [
+            "multipart/signed",
+            "multipart/encrypted",
+            "application/pkcs7-mime",
+            "application/x-pkcs7-mime",
+        ]
+        .iter()
+        .any(|sealed| value.starts_with(sealed))
+    })
 }
 
 /// `raw` with a fresh Date and Message-ID: a draft goes out later than it
@@ -5323,7 +5441,10 @@ mod tests {
                 Element::new("AirSync:ApplicationData").with(
                     Element::new("AirSyncBase:Body")
                         .with(Element::text("AirSyncBase:Type", "4"))
-                        .with(Element::text("AirSyncBase:Data", "Subject: x\r\n\r\nx")),
+                        .with(Element::text(
+                            "AirSyncBase:Data",
+                            "Subject: x\r\nContent-Type: multipart/signed; boundary=b\r\n\r\nx",
+                        )),
                 ),
             ));
         let doc = decoded(session.sync(Some(&drafts("1", commands.clone())))).await;
@@ -5348,7 +5469,7 @@ mod tests {
         let added = statuses(&doc);
         assert_eq!(added[0].0, "1");
         assert_eq!(added[1].0, "6", "Send is refused");
-        assert_eq!(added[2].0, "6", "MIME bodies are refused");
+        assert_eq!(added[2].0, "6", "signed MIME bodies are refused");
         let id = added[0].1.clone().unwrap();
         // A retry with the same key answers with the draft already filed.
         let doc = decoded(session.sync(Some(&drafts("1", commands)))).await;
@@ -5386,15 +5507,25 @@ mod tests {
             .child_text("AirSync:SyncKey")
             .unwrap()
             .to_owned();
-        let doc = decoded(session.sync(Some(&drafts(&key, change)))).await;
-        let commands = collection(&doc).child("AirSync:Commands").unwrap();
-        assert_eq!(
-            commands
-                .child("AirSync:Delete")
-                .and_then(|d| d.child_text("AirSync:ServerId")),
-            Some(id.as_str())
-        );
-        assert!(commands.child("AirSync:Add").is_some());
+        // The phone keeps its item: a Change of it, no Delete + Add.
+        let only_change = |doc: &Element| {
+            let commands = collection(doc).child("AirSync:Commands").unwrap();
+            let names: Vec<&str> = commands.children.iter().map(|c| c.name).collect();
+            assert_eq!(names, ["AirSync:Change"], "{doc:?}");
+            assert_eq!(
+                commands.children[0].child_text("AirSync:ServerId"),
+                Some(id.as_str())
+            );
+            assert!(
+                collection(doc).child("AirSync:Responses").is_none(),
+                "{doc:?}"
+            );
+        };
+        let doc = decoded(session.sync(Some(&drafts(&key, change.clone())))).await;
+        only_change(&doc);
+        // A retry with the old key edits the same draft, still without Delete.
+        let retry = decoded(session.sync(Some(&drafts(&key, change)))).await;
+        only_change(&retry);
         let saved = files();
         assert_eq!(saved.len(), 1, "the old copy is gone");
         assert!(saved[0].contains("Subject: Plan B\r\n"), "{}", saved[0]);
@@ -6509,6 +6640,67 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             saved[0]
         );
         assert!(saved[0].contains("Subject: files"), "{}", saved[0]);
+        // The edited draft keeps its ServerId: the phone gets a Change with
+        // the new file references, fetches by them and deletes by them.
+        let changed = collection(&doc)
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Change"))
+            .unwrap_or_else(|| panic!("{doc:?}"));
+        assert_eq!(changed.child_text("AirSync:ServerId"), Some(id.as_str()));
+        let fresh: Vec<String> = changed
+            .child("AirSync:ApplicationData")
+            .and_then(|d| d.child("AirSyncBase:Attachments"))
+            .unwrap()
+            .children_named("AirSyncBase:Attachment")
+            .filter_map(|a| a.child_text("AirSyncBase:FileReference"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(fresh.len(), 1, "{fresh:?}");
+        assert!(fresh[0].starts_with(&format!("{id}:")), "{fresh:?}");
+        let mailbox = session.mailbox().unwrap();
+        let fetched = session.fetch_item(
+            &mailbox,
+            &Element::new("ItemOperations:Fetch")
+                .with(Element::text("AirSync:CollectionId", "Drafts"))
+                .with(Element::text("AirSync:ServerId", id.as_str())),
+        );
+        assert_eq!(fetched.child_text("ItemOperations:Status"), Some("1"));
+        let fetched_ref = session.fetch_item(
+            &mailbox,
+            &Element::new("ItemOperations:Fetch").with(Element::text(
+                "AirSyncBase:FileReference",
+                fresh[0].as_str(),
+            )),
+        );
+        assert_eq!(fetched_ref.child_text("ItemOperations:Status"), Some("1"));
+        assert!(
+            fetched_ref
+                .child("ItemOperations:Properties")
+                .and_then(|p| p.child_text("ItemOperations:Data"))
+                .is_some_and(|d| d == base64::engine::general_purpose::STANDARD.encode(b"second"))
+        );
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(Element::new("AirSync:ApplicationData").with(
+                    Element::new("AirSyncBase:Attachments").with(
+                        Element::new("AirSyncBase:Delete").with(Element::text(
+                            "AirSyncBase:FileReference",
+                            fresh[0].as_str(),
+                        )),
+                    ),
+                )),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request(&key, change)))).await;
+        let commands = collection(&doc).child("AirSync:Commands").unwrap();
+        assert!(commands.child("AirSync:Delete").is_none(), "{doc:?}");
+        let saved = folder_files(&maildir.join(".Drafts"));
+        assert_eq!(saved.len(), 1);
+        assert!(!saved[0].contains("b.txt"), "{}", saved[0]);
         // 14.1 never adds attachments.
         let old = test_session(root.path(), None);
         let item = Element::new("AirSync:Add").with(
@@ -6521,6 +6713,95 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
                 .unwrap_err(),
             "6"
         );
+    }
+
+    #[tokio::test]
+    async fn mime_drafts_are_parsed_and_filed() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Drafts")).unwrap();
+        let session = session_with(root.path(), 161, None);
+        decoded(session.sync(Some(&drafts_request("0", Element::new("AirSync:Commands"))))).await;
+        let data = |mime: &str| {
+            Element::new("AirSync:ApplicationData").with(
+                Element::new("AirSyncBase:Body")
+                    .with(Element::text("AirSyncBase:Type", "4"))
+                    .with(Element::opaque(
+                        "AirSyncBase:Data",
+                        mime.as_bytes().to_vec(),
+                    )),
+            )
+        };
+        let mime = "From: someone@else.test\nTo: Bob <bob@example.org>\nCc: carol@example.net\n\
+Subject: Plan\nIn-Reply-To: <orig@example.org>\nMIME-Version: 1.0\n\
+Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain; charset=utf-8\n\n\
+Hello Bob\n--b\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=a.pdf\n\n\
+PDF\n--b--\n";
+        let add = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "m1"))
+                .with(data(mime)),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request("1", add)))).await;
+        let added = collection(&doc)
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Add"))
+            .unwrap_or_else(|| panic!("{doc:?}"));
+        assert_eq!(added.child_text("AirSync:Status"), Some("1"));
+        let id = added.child_text("AirSync:ServerId").unwrap().to_owned();
+        let saved = folder_files(&maildir.join(".Drafts"));
+        assert_eq!(saved.len(), 1);
+        for header in [
+            "To: bob@example.org\r\n",
+            "Cc: carol@example.net\r\n",
+            "Subject: Plan\r\n",
+            "In-Reply-To: <orig@example.org>\r\n",
+        ] {
+            assert!(saved[0].contains(header), "{header}: {}", saved[0]);
+        }
+        assert!(
+            saved[0].contains("ann@example.test") && !saved[0].contains("someone@else.test"),
+            "the sender is the user: {}",
+            saved[0]
+        );
+        let parts = crate::mime::parts(saved[0].as_bytes());
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.media_type == "text/plain" && p.text().contains("Hello Bob"))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.filename.as_deref() == Some("a.pdf") && p.body == b"PDF")
+        );
+
+        // A MIME edit replaces the draft under the same ServerId.
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(data(
+                    "To: bob@example.org\r\nSubject: Second\r\n\r\nChanged\r\n",
+                )),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request(&key, change)))).await;
+        let commands = collection(&doc).child("AirSync:Commands").unwrap();
+        assert!(commands.child("AirSync:Delete").is_none(), "{doc:?}");
+        assert_eq!(
+            commands
+                .child("AirSync:Change")
+                .and_then(|c| c.child_text("AirSync:ServerId")),
+            Some(id.as_str())
+        );
+        let saved = folder_files(&maildir.join(".Drafts"));
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].contains("Subject: Second\r\n"), "{}", saved[0]);
+        assert!(!saved[0].contains("a.pdf"), "{}", saved[0]);
     }
 
     #[test]
