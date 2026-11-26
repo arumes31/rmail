@@ -1401,7 +1401,10 @@ impl Session {
             }
             None => {
                 let text = |at: Option<usize>| at.map(|i| parts[i].text());
-                (text(body_parts[0]).unwrap_or_default(), text(body_parts[1]))
+                let html = text(body_parts[1]);
+                // An HTML-only message gets its plain text from the HTML.
+                let plain = text(body_parts[0]).or_else(|| html.as_deref().map(strip_html));
+                (plain.unwrap_or_default(), html)
             }
         };
         // Stored files stay unless the phone deleted them (by FileReference).
@@ -3150,6 +3153,17 @@ pub(crate) fn content_hash(text: &str) -> String {
         .collect()
 }
 
+/// The version of a synced contact or event the phone holds. Events with
+/// TZID times hash differently from before they were sent in their real
+/// zone: phones that hold the old rendering get them again (and an edit
+/// made on that rendering meets "server wins" instead of shifting times).
+fn item_hash(text: &str) -> String {
+    match text.contains(";TZID=") {
+        true => content_hash(&format!("tz1\n{text}")),
+        false => content_hash(text),
+    }
+}
+
 fn safe_stem(stem: &str) -> bool {
     !stem.is_empty()
         && stem.len() <= 80
@@ -3181,7 +3195,7 @@ impl Session {
                 .into_iter()
                 .filter_map(|(file, text)| {
                     let stem = file.strip_suffix(extension)?.to_owned();
-                    safe_stem(&stem).then(|| (stem, (content_hash(&text), text)))
+                    safe_stem(&stem).then(|| (stem, (item_hash(&text), text)))
                 })
                 .collect(),
         )
@@ -3268,7 +3282,7 @@ impl Session {
                             )
                         }) {
                             Some((Ok(()), text)) => {
-                                held.insert(uid.clone(), content_hash(&text));
+                                held.insert(uid.clone(), item_hash(&text));
                                 added.push(Element::text(
                                     "AirSync:ServerId",
                                     server_pim_id(folder, &uid),
@@ -3317,7 +3331,7 @@ impl Session {
                         // Edited on the server since the phone's copy: the server
                         // wins, and its version goes back with this Sync.
                         if let Some(Some(old)) = &stored
-                            && held.get(&stem) != Some(&content_hash(old))
+                            && held.get(&stem) != Some(&item_hash(old))
                         {
                             responses.push(
                                 Element::new("AirSync:Change")
@@ -3358,7 +3372,7 @@ impl Session {
                             )
                             .is_ok()
                         {
-                            held.insert(stem, content_hash(&text));
+                            held.insert(stem, item_hash(&text));
                         } else {
                             // The phone keeps its edit; a stale hash makes the
                             // next Sync send the server version back.
@@ -3401,7 +3415,7 @@ impl Session {
                                     )
                                     .is_ok() =>
                             {
-                                held.insert(stem, content_hash(&text));
+                                held.insert(stem, item_hash(&text));
                             }
                             // The series goes back to the phone with this Sync.
                             _ => {
@@ -4688,25 +4702,57 @@ fn realign_exceptions(old: &str, merged: &str) -> String {
             continue;
         }
         let values = after.lines[i].rsplit(':').next().unwrap_or_default();
-        let kept: Vec<String> = values.split(',').filter_map(|v| moved(v)).collect();
+        let kept: Vec<String> = values.split(',').filter_map(&moved).collect();
         if kept.is_empty() {
             dropped.insert(i);
         } else {
             replaced.insert(i, format!("EXDATE{}:{}", after.form, kept.join(",")));
         }
     }
+    let value = |line: &str| {
+        line.rsplit(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
     for range in vevent_ranges(&after.lines) {
-        let Some(at) = top_level(&after.lines, range)
-            .into_iter()
-            .find(|&i| prop_name(&after.lines[i]) == "RECURRENCE-ID")
-        else {
+        let own = top_level(&after.lines, range);
+        let find = |name: &str| {
+            own.iter()
+                .copied()
+                .find(|&i| prop_name(&after.lines[i]) == name)
+        };
+        let Some(at) = find("RECURRENCE-ID") else {
             continue;
         };
-        match after.lines[at].rsplit(':').next().and_then(|v| moved(v)) {
-            Some(new) => {
-                replaced.insert(at, format!("RECURRENCE-ID{}:{new}", after.form));
+        let old_id = value(&after.lines[at]);
+        let Some(new) = moved(&old_id) else {
+            dropped.extend(range.0..=range.1);
+            continue;
+        };
+        replaced.insert(at, format!("RECURRENCE-ID{}:{new}", after.form));
+        // An occurrence edited without a new time moves with the series.
+        let Some(start) = find("DTSTART").filter(|&i| value(&after.lines[i]) == old_id) else {
+            continue;
+        };
+        replaced.insert(start, format!("DTSTART{}:{new}", after.form));
+        let shift = compact_secs(&new)
+            .zip(compact_secs(&old_id))
+            .map(|(a, b)| a - b);
+        if let (Some(end), Some(shift)) = (find("DTEND"), shift) {
+            let (head, end_value) = after.lines[end].rsplit_once(':').unwrap_or_default();
+            let end_value = end_value.trim();
+            let moved_end = if end_value.len() <= 8 {
+                crate::ical_tz::shift_date(end_value, shift.div_euclid(86_400))
+            } else {
+                let utc = end_value.ends_with(['Z', 'z']);
+                crate::ical_tz::shift_local(end_value.trim_end_matches(['Z', 'z']), shift)
+                    .map(|v| if utc { v + "Z" } else { v })
+            };
+            if let Some(moved_end) = moved_end {
+                replaced.insert(end, format!("{head}:{moved_end}"));
             }
-            None => dropped.extend(range.0..=range.1),
         }
     }
     let mut out = String::new();
@@ -7104,6 +7150,23 @@ PDF\n--b--\n";
         assert_eq!(saved.len(), 1);
         assert!(saved[0].contains("Subject: Second\r\n"), "{}", saved[0]);
         assert!(!saved[0].contains("a.pdf"), "{}", saved[0]);
+        // An HTML-only MIME draft gets its plain text from the HTML.
+        let mut mailbox = session.mailbox().unwrap();
+        let html = Element::new("AirSync:Add").with(data(
+            "To: bob@example.org\r\nContent-Type: text/html\r\n\r\n<p>Hi <b>Bob</b></p>\r\n",
+        ));
+        let (uid, _) = session
+            .save_draft(&mut mailbox, "Drafts", &html, None)
+            .unwrap();
+        let stored = load_message(&mailbox, "Drafts", uid).unwrap();
+        let parts = crate::mime::parts(&stored.raw);
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.media_type == "text/plain" && p.text().contains("Hi Bob")),
+            "{}",
+            String::from_utf8_lossy(&stored.raw)
+        );
     }
 
     #[test]
@@ -7428,6 +7491,30 @@ DTSTART;TZID=Europe/Vienna:20261109T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         assert!(next.contains("EXDATE:20261116T090000Z\r\n"), "{next}");
         // Same start: untouched.
         assert_eq!(realign_exceptions(&stored, &stored), stored);
+        // An occurrence edited only in its title moves with the series.
+        let retitled = Element::new("AirSync:ApplicationData")
+            .with(Element::text("Calendar:Subject", "Retro"));
+        let titled = edit_occurrence(SERIES, "20261116T090000Z", &retitled).unwrap();
+        let data = Element::new("AirSync:ApplicationData")
+            .with(Element::text("Calendar:StartTime", "20261102T100000Z"))
+            .with(Element::text("Calendar:EndTime", "20261102T103000Z"));
+        let fresh = ics_from(&data, "weekly", None);
+        let merged = merge_pim(&titled, &fresh, true, Some(&sent_properties(&data)));
+        let moved = realign_exceptions(&titled, &merged);
+        let copy = &moved[moved.find("RECURRENCE-ID:20261116T100000Z").unwrap()..];
+        let copy = &copy[..copy.find("END:VEVENT").unwrap()];
+        assert!(copy.contains("DTSTART:20261116T100000Z\r\n"), "{copy}");
+        assert!(copy.contains("DTEND:20261116T103000Z\r\n"), "{copy}");
+        assert!(copy.contains("SUMMARY:Retro"), "{copy}");
+        // The edited one with its own time keeps it.
+        assert!(
+            moved.contains("RECURRENCE-ID:20261109T100000Z\r\n"),
+            "{moved}"
+        );
+        assert!(
+            moved.contains("DTSTART:20261109T100000Z\r\nDTEND:20261109T103000Z"),
+            "{moved}"
+        );
         // A TZID series moved an hour keeps its zone.
         let local = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:team\r\n\
 DTSTART;TZID=Europe/Vienna:20261102T090000\r\nRRULE:FREQ=WEEKLY\r\n\
@@ -7438,6 +7525,64 @@ EXDATE;TZID=Europe/Vienna:20261116T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             realigned.contains("EXDATE;TZID=Europe/Vienna:20261116T100000\r\n"),
             "{realigned}"
         );
+    }
+
+    #[test]
+    fn tzid_events_synced_before_zones_are_sent_again() {
+        let root = tempfile::tempdir().unwrap();
+        let session = session_with(root.path(), 161, None);
+        let calendar = root.path().join("dav/ann@example.test/calendars/default");
+        std::fs::create_dir_all(&calendar).unwrap();
+        let event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:team\r\nSUMMARY:Team\r\n\
+DTSTART;TZID=Europe/Vienna:20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(calendar.join("team.ics"), event).unwrap();
+        let request = |key: &str, commands: Option<Element>| {
+            let mut c = Element::new("AirSync:Collection")
+                .with(Element::text("AirSync:SyncKey", key))
+                .with(Element::text("AirSync:CollectionId", CALENDAR_ID));
+            c.children.extend(commands);
+            c
+        };
+        session.sync_pim(&request("0", None), None);
+        session.sync_pim(&request("1", None), None);
+        // The phone got the event before times were zoned (the old hash).
+        let path = session.collection_path(CALENDAR_ID);
+        let mut state: PimCollection = read_json(&path).unwrap();
+        let held = state.current.items.values_mut().next().unwrap();
+        assert_eq!(*held, item_hash(event));
+        assert_ne!(*held, content_hash(event));
+        *held = content_hash(event);
+        write_json(&path, &state).unwrap();
+        // Its edit of the old rendering is refused, the event sent again.
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", "@calendar:team"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Calendar:StartTime", "20261102T090000Z")),
+                ),
+        );
+        let reply = session.sync_pim(&request("2", Some(change)), None);
+        let refused = reply
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Change"))
+            .unwrap_or_else(|| panic!("{reply:?}"));
+        assert_eq!(refused.child_text("AirSync:Status"), Some("7"));
+        assert_eq!(
+            std::fs::read_to_string(calendar.join("team.ics")).unwrap(),
+            event
+        );
+        let resent = reply
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Change"))
+            .and_then(|c| c.child("AirSync:ApplicationData"))
+            .unwrap_or_else(|| panic!("{reply:?}"));
+        assert_eq!(
+            resent.child_text("Calendar:StartTime"),
+            Some("20261102T080000Z")
+        );
+        // Events without TZID keep their hash.
+        assert_eq!(item_hash(SERIES), content_hash(SERIES));
     }
 
     #[tokio::test]

@@ -477,7 +477,16 @@ pub fn zone_of_eas(blob: &[u8], at: Timestamp) -> Option<String> {
         .take_while(|u| *u != 0)
         .collect();
     let name = String::from_utf16_lossy(&units);
-    if let Some(iana) = zone(name.trim()).and_then(|tz| tz.iana_name().map(str::to_owned)) {
+    // The name counts when the blob agrees on bias and on having DST
+    // (tzdb also has fixed-offset names such as `EST`).
+    let agrees = |tz: &TimeZone| {
+        let own = eas_timezone(tz, at);
+        own[..4] == blob[..4] && (own[154] == 0) == (blob[154] == 0)
+    };
+    if let Some(iana) = zone(name.trim())
+        .filter(agrees)
+        .and_then(|tz| tz.iana_name().map(str::to_owned))
+    {
         return Some(iana).filter(|z| z != "Etc/UTC" && z != "UTC");
     }
     // Bias, dates (their wYear left out) and biases: the rules without names.
@@ -528,6 +537,16 @@ mod tests {
         assert_eq!(i32::from_le_bytes(la[..4].try_into().unwrap()), 480);
         assert_eq!(
             zone_of_eas(&la, winter).as_deref(),
+            Some("America/Los_Angeles")
+        );
+        // A name the rules contradict (fixed-offset `EST`) is not taken.
+        let mut misnamed = la;
+        misnamed[4..68].fill(0);
+        for (i, unit) in "EST".encode_utf16().enumerate() {
+            misnamed[4 + 2 * i..6 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            zone_of_eas(&misnamed, winter).as_deref(),
             Some("America/Los_Angeles")
         );
         let tokyo = eas_timezone(&zone("Asia/Tokyo").unwrap(), winter);
