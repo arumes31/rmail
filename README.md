@@ -764,9 +764,15 @@ dependency/            Dependency inventory and CVE audit
   ends the outside split when the message is changed there. Search covers the address
   book of the user's own domain (up to 100 results). Drafts written on the
   phone (Sync Add/Change in Drafts, with attachments added or deleted from
-  16.0, or as a whole MIME message, body type 4, whose headers, text and
-  files are taken over; signed or encrypted MIME is refused) are filed like
-  webmail drafts. An edit files a new copy, but the phone keeps the
+  16.0, or as a whole MIME message, body type 4) are filed like webmail
+  drafts. A MIME draft is filed as the phone sent it, every header kept
+  and only line ends made CRLF (To, Subject and the like sent beside it are
+  ignored: the MIME is the message), so signed and encrypted drafts stay intact
+  and are sent unchanged; attachment changes beside a MIME body, and field
+  edits of a signed or encrypted draft (which would break it), are refused.
+  A sent draft goes out as the user: a From other than the user's address
+  becomes the user's and a Sender naming someone else is dropped (outer
+  headers are outside an S/MIME signature). An edit files a new copy, but the phone keeps the
   draft's ServerId and gets the copy back as a Change (with its new file
   references) instead of Delete + Add. 16.x
   clients send mail from Drafts (Email2:Send): it goes through the same
@@ -791,9 +797,15 @@ dependency/            Dependency inventory and CVE audit
   (a synced event or an invitation mail): the phone's mail carries the
   invitation (METHOD:REQUEST, the forwardees added as attendees),
   forwardees it does not reach get the invitation by itself, and when the
-  user organises the event, the forwardees are added to its attendees
-  (a forwarded occurrence forwards the whole series; the organiser of
-  someone else's meeting is not notified). SmartReply/SmartForward mark
+  user organises the event, the forwardees are added to its attendees.
+  With a Source InstanceId only that occurrence is forwarded (a REQUEST
+  with its RECURRENCE-ID, carrying its own changes when it was edited) and
+  the organiser's file gets the forwardees on that occurrence only; a
+  cancelled occurrence, or a time that is no occurrence of the rule (its
+  INTERVAL and COUNT are not checked), answers status 150. When someone else organises
+  the meeting, they get a "Meeting Forward Notification" mail listing the
+  new attendees (MS-OXOCAL's notification is a MAPI object without an iTIP
+  form, so every organiser gets a plain mail). SmartReply/SmartForward mark
   the original answered or forwarded (Email2:LastVerbExecuted for 16.x).
 - **JMAP (minimal, off by default)**: with `JMAP_ENABLED=true`, a JMAP
   Core (RFC 8620) + Mail (RFC 8621) endpoint for the signed-in mailbox only:
