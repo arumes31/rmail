@@ -355,6 +355,7 @@ fn context_for(state: &Arc<JmapState>) -> Context {
         account: account_id("alice@example.test"),
         address: "alice@example.test".into(),
         grant: None,
+        webmail_session: None,
         identities: vec!["alice@example.test".into()],
         index: None,
         read_budget: crate::webmail::SEARCH_TOTAL_BYTES,

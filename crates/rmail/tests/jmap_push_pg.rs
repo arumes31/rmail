@@ -653,4 +653,73 @@ async fn jmap_push_postgres_contract() {
     state.push_pass().await;
     wait_for(18).await;
     assert_eq!(bob_count().await, 1);
+
+    // A webmail session's subscription lives no longer than the session,
+    // and another session of the same mailbox does not see it.
+    let left: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM expires_at - clock_timestamp())::float8
+         FROM rmail.jmap_push_subscriptions WHERE id = $1",
+    )
+    .bind(&bob_sub)
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    assert!(left > 0.0 && left <= 3600.0, "{left}");
+    let (other, _) = users
+        .passkey_session("Bob@example.test")
+        .await
+        .expect("session")
+        .expect("enabled mailbox");
+    let other = format!("Bearer {other}");
+    let response = api_as(
+        other.clone(),
+        json!([["PushSubscription/get", {"ids": null}, "g"]]),
+    )
+    .await;
+    assert_eq!(response[1]["list"], json!([]), "{response}");
+    // Signing out ends the session's subscriptions (in PostgreSQL, so on
+    // every instance); the other session keeps its own.
+    let response = api_as(
+        other.clone(),
+        json!([["PushSubscription/set", {"create": {
+            "o": {"deviceClientId": "other", "url": "https://1.1.1.1/other"},
+        }}, "s"]]),
+    )
+    .await;
+    assert!(response[1]["created"]["o"]["id"].is_string(), "{response}");
+    wait_for(19).await;
+    assert_eq!(bob_count().await, 2);
+    let response = users
+        .clone()
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/user/session")
+                .header(header::AUTHORIZATION, bearer.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let gone: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rmail.jmap_push_subscriptions WHERE id = $1")
+            .bind(&bob_sub)
+            .fetch_one(&app)
+            .await
+            .unwrap();
+    assert_eq!(gone, 0, "the signed-out session's subscription ended");
+    assert_eq!(bob_count().await, 1);
+    // An admin's "sign out everywhere" ends the rest.
+    assert_eq!(users.sign_out_everywhere("bob@example.test"), 1);
+    for _ in 0..200 {
+        if bob_count().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(bob_count().await, 0);
+    state.push_pass().await;
+    wait_for(19).await;
 }

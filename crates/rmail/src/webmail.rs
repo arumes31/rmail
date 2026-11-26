@@ -194,6 +194,8 @@ impl WebmailState {
 
     /// Enable preferences and password changes (PostgreSQL).
     pub fn with_pool(mut self, pool: sqlx::PgPool) -> Self {
+        // Signing out ends the session's JMAP push subscriptions.
+        self.users.set_pool(pool.clone());
         self.pool = Some(pool);
         self
     }
