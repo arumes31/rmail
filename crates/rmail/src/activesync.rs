@@ -1380,7 +1380,10 @@ impl Session {
         let raw = match &mime {
             Some(mime) => &mime[..],
             None if sealed(stored_raw) => {
-                unwrapped = unsigned(stored_raw).ok_or("6")?;
+                // Encrypted inside the signature: unreadable too.
+                unwrapped = unsigned(stored_raw)
+                    .filter(|inner| !sealed(inner))
+                    .ok_or("6")?;
                 &unwrapped[..]
             }
             None => stored_raw,
@@ -1392,10 +1395,12 @@ impl Session {
                 .map(crate::mime::decode_words)
                 .unwrap_or_default()
         };
-        let pick = |element: &str, header: &str| match data.child(element) {
-            Some(value) => value.value().unwrap_or_default(),
-            None => stored(header),
-        };
+        // Beside a MIME body the MIME is the message: its fields win.
+        let pick =
+            |element: &str, header: &str| match data.child(element).filter(|_| mime.is_none()) {
+                Some(value) => value.value().unwrap_or_default(),
+                None => stored(header),
+            };
         let parts = if raw.is_empty() {
             Vec::new()
         } else {
@@ -7872,6 +7877,24 @@ MIIB\r\n--s--\r\n";
         let out = String::from_utf8(sent[0].1.clone()).unwrap();
         assert!(out.contains("From: team@example.test\r\n"), "{out}");
         assert!(!out.contains("From: ann@"), "{out}");
+
+        // Signed around encrypted content: still unreadable, refused.
+        let wrapped = "To: bob@example.org\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHA6CAMIACAQAx\r\n--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\r\nMIIB\r\n--s--\r\n";
+        let add = Element::new("AirSync:Add")
+            .with(Element::new("AirSync:ApplicationData").with(mime(wrapped)));
+        let (uid, _) = session
+            .save_draft(&mut mailbox, "Drafts", &add, None)
+            .unwrap();
+        assert_eq!(
+            session
+                .save_draft(&mut mailbox, "Drafts", &subject_edit, Some((uid, uid)))
+                .unwrap_err(),
+            "6"
+        );
 
         // Opaque signed-data: its content is taken out of the CMS.
         let tlv = |tag: u8, content: &[u8]| [&[tag, content.len() as u8][..], content].concat();
