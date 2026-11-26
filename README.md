@@ -760,7 +760,8 @@ dependency/            Dependency inventory and CVE audit
   phone (Sync Add/Change in Drafts, with attachments added or deleted from
   16.0, or as a whole MIME message, body type 4) are filed like webmail
   drafts. A MIME draft is filed as the phone sent it, every header kept
-  and only line ends made CRLF, so signed and encrypted drafts stay intact
+  and only line ends made CRLF (To, Subject and the like sent beside it are
+  ignored: the MIME is the message), so signed and encrypted drafts stay intact
   and are sent unchanged; attachment changes beside a MIME body, and field
   edits of a signed or encrypted draft (which would break it), are refused.
   A sent draft goes out as the user: a From other than the user's address
@@ -794,7 +795,8 @@ dependency/            Dependency inventory and CVE audit
   With a Source InstanceId only that occurrence is forwarded (a REQUEST
   with its RECURRENCE-ID, carrying its own changes when it was edited) and
   the organiser's file gets the forwardees on that occurrence only; a
-  cancelled occurrence answers status 150. When someone else organises
+  cancelled occurrence, or a time that is no occurrence of the rule (its
+  INTERVAL and COUNT are not checked), answers status 150. When someone else organises
   the meeting, they get a "Meeting Forward Notification" mail listing the
   new attendees (MS-OXOCAL's notification is a MAPI object without an iTIP
   form, so every organiser gets a plain mail). SmartReply/SmartForward mark

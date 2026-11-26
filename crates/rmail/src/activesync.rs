@@ -2020,7 +2020,9 @@ impl Session {
                 }
                 if organised_by(&ics, &self.address) {
                     // The organiser's own event lists the forwardees as attendees.
-                    if let Some(path) = path {
+                    // Nobody new: no write (an occurrence would get an
+                    // edited copy for nothing).
+                    if let Some(path) = path.filter(|_| !forward.added.is_empty()) {
                         let written = path
                             .parent()
                             .zip(path.file_name().and_then(|n| n.to_str()))
@@ -2173,7 +2175,8 @@ struct Forward {
 /// time zones, and in the stored file the forwardees are added to that
 /// occurrence alone (as an edited copy, like Exchange). A forwarded
 /// invitation for one occurrence (no series master) is forwarded as it is.
-/// `None` when the occurrence does not exist (cancelled or no time).
+/// `None` when the occurrence does not exist (cancelled, no time, or no
+/// occurrence of the rule).
 fn forward_meeting(
     ics: &str,
     instance: Option<&str>,
@@ -2183,7 +2186,7 @@ fn forward_meeting(
         None => None,
         Some((instance, series)) => {
             let when = series.instance(instance)?;
-            if series.cancelled(&when) {
+            if series.cancelled(&when) || !series.occurs(&when) {
                 return None;
             }
             let edited = edit_occurrence(ics, instance, &Element::new("AirSync:ApplicationData"))?;
@@ -4689,6 +4692,34 @@ impl Series {
             .filter(|l| prop_name(l) == "EXDATE")
             .flat_map(|l| l.rsplit(':').next().unwrap_or("").split(','))
             .any(|value| self.names(value, when))
+    }
+
+    /// Whether `when` (compact UTC, a date for all-day) is an occurrence of
+    /// the master: not before its start or after UNTIL, and fitting its rule.
+    /// shortcut: INTERVAL and COUNT are not checked (as `itip::fits_rule`).
+    fn occurs(&self, when: &str) -> bool {
+        let start = self.line(self.master, "DTSTART");
+        let rule = self
+            .line(self.master, "RRULE")
+            .and_then(|l| l.split_once(':'));
+        let (Some(start), Some((_, rule))) = (start, rule) else {
+            return false;
+        };
+        let start = start.rsplit(':').next().unwrap_or("").trim();
+        // Compared as dates when either side is one.
+        let not_after = |a: &str, b: &str, date: bool| match date || self.all_day {
+            true => a.get(..8) <= b.get(..8),
+            false => a <= b,
+        };
+        let in_range = not_after(&self.utc(start), when, false)
+            && rule.split(';').all(|p| match p.split_once('=') {
+                Some((k, v)) if k.trim().eq_ignore_ascii_case("UNTIL") => {
+                    not_after(when, &self.utc(v), v.trim().len() == 8)
+                }
+                _ => true,
+            });
+        let local = self.prop("X", when);
+        in_range && crate::itip::fits_rule(rule, start, local.rsplit(':').next().unwrap_or(""))
     }
 
     /// Whether RECURRENCE-ID or EXDATE `value` names occurrence `when`.
@@ -7254,7 +7285,8 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR
                 "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:daily\r\nSUMMARY:Planning\r\n\
 DTSTART:20261202T090000Z\r\nDTEND:20261202T100000Z\r\nRRULE:FREQ=DAILY;COUNT=5\r\n\
 EXDATE:20261204T090000Z\r\nORGANIZER:mailto:{organiser}\r\n\
-ATTENDEE:mailto:ann@example.test\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:daily\r\n\
+ATTENDEE:mailto:ann@example.test\r\nATTENDEE:mailto:bob@example.org\r\n\
+END:VEVENT\r\nBEGIN:VEVENT\r\nUID:daily\r\n\
 RECURRENCE-ID:20261203T090000Z\r\nSUMMARY:Moved\r\nDTSTART:20261203T110000Z\r\n\
 DTEND:20261203T120000Z\r\nORGANIZER:mailto:{organiser}\r\nATTENDEE:mailto:ann@example.test\r\n\
 END:VEVENT\r\nEND:VCALENDAR\r\n"
@@ -7390,12 +7422,53 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
             stored.contains("SUMMARY:Moved"),
             "other edits stay: {stored}"
         );
+        // Someone invited already: the file is not touched.
+        let (response, sent) = run(forward("2026-12-06T09:00:00.000Z", "bob@example.org")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(calendar.join("daily.ics")).unwrap(),
+            stored
+        );
+        // Times that are no occurrence are not found.
+        for instance in ["2026-12-06T10:00:00.000Z", "2026-12-01T09:00:00.000Z", "x"] {
+            let (response, sent) = run(forward(instance, "dan@example.org")).await;
+            let doc = decoded(response).await;
+            assert_eq!(
+                doc.child_text("ComposeMail:Status"),
+                Some("150"),
+                "{instance}"
+            );
+            assert!(sent.is_empty());
+        }
+
+        // A series in a zone: the occurrence keeps its zone and VTIMEZONE.
+        let zoned = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Vienna\r\n\
+BEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\n\
+DTSTART:19700329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\nUID:z\r\nSUMMARY:Standup\r\nDTSTART;TZID=Europe/Vienna:20261202T100000\r\n\
+DTEND;TZID=Europe/Vienna:20261202T101500\r\nRRULE:FREQ=DAILY\r\n\
+EXDATE;TZID=Europe/Vienna:20261204T100000\r\nORGANIZER:mailto:zed@example.org\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let fwd = [("".to_owned(), "dan@example.org".to_owned())];
+        let one = forward_meeting(zoned, Some("2026-12-05T09:00:00.000Z"), &fwd).unwrap();
+        for line in [
+            "BEGIN:VTIMEZONE\r\n",
+            "RECURRENCE-ID;TZID=Europe/Vienna:20261205T100000\r\n",
+            "DTSTART;TZID=Europe/Vienna:20261205T100000\r\n",
+            "DTEND;TZID=Europe/Vienna:20261205T101500\r\n",
+        ] {
+            assert!(one.request.contains(line), "{line}: {}", one.request);
+        }
+        assert_eq!(one.request.matches("BEGIN:VEVENT").count(), 1);
+        assert!(forward_meeting(zoned, Some("2026-12-04T09:00:00.000Z"), &fwd).is_none());
 
         // An invitation for one occurrence (no master) goes as it is.
         let single = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n\
 RECURRENCE-ID:20261203T090000Z\r\nDTSTART:20261203T110000Z\r\n\
 ORGANIZER:mailto:zed@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let fwd = [("".to_owned(), "dan@example.org".to_owned())];
         let forwarded = forward_meeting(single, Some("2026-12-03T09:00:00.000Z"), &fwd).unwrap();
         assert_eq!(forwarded.base, single);
         assert!(
@@ -7498,6 +7571,21 @@ MIIB\r\n--s--\r\n";
             .unwrap();
         let stored = load_message(&mailbox, "Drafts", uid).unwrap();
         assert_eq!(stored.raw, signed.as_bytes());
+        let encrypted = "To: bob@example.org\r\nMIME-Version: 1.0\r\n\
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHA6CAMIACAQAx\r\n";
+        let (sealed_uid, _) = session
+            .save_draft(
+                &mut mailbox,
+                "Drafts",
+                &Element::new("AirSync:Add").with(data(encrypted)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            load_message(&mailbox, "Drafts", sealed_uid).unwrap().raw,
+            encrypted.as_bytes()
+        );
         // A field edit would rebuild (and break) it; attachment changes
         // beside a MIME body are refused too.
         let edit = Element::new("AirSync:Change").with(
