@@ -127,13 +127,13 @@ fn normal_flow_capability_login_list_status_select_logout() {
     let mut session = session();
     let greeting = String::from_utf8(session.greeting()).expect("greeting is ASCII");
     assert!(
-        greeting.starts_with("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN LITERAL+]"),
+        greeting.starts_with("* OK [CAPABILITY IMAP4rev1 IMAP4rev2 AUTH=PLAIN SASL-IR LITERAL+]"),
         "{greeting}"
     );
     assert_eq!(session.state(), SessionState::NotAuthenticated);
 
     let response = reply(&mut session, "a1 CAPABILITY\r\n");
-    assert!(response.contains("* CAPABILITY IMAP4rev1 AUTH=PLAIN LITERAL+\r\n"));
+    assert!(response.contains("* CAPABILITY IMAP4rev1 IMAP4rev2 AUTH=PLAIN SASL-IR LITERAL+\r\n"));
     assert!(response.contains("a1 OK CAPABILITY completed\r\n"));
     assert_eq!(session.state(), SessionState::NotAuthenticated);
 
@@ -154,7 +154,7 @@ fn normal_flow_capability_login_list_status_select_logout() {
 
     let response = reply(&mut session, "a5 CAPABILITY\r\n");
     assert!(
-        response.contains("* CAPABILITY IMAP4rev1 MOVE IDLE UIDPLUS NAMESPACE"),
+        response.contains("* CAPABILITY IMAP4rev1 IMAP4rev2 MOVE IDLE UIDPLUS NAMESPACE"),
         "{response}"
     );
     assert!(!response.contains("AUTH=PLAIN"));

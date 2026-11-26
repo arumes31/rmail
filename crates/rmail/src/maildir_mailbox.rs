@@ -358,7 +358,8 @@ impl Mailbox for MaildirMailbox {
     }
 
     fn subscriptions(&self) -> Result<Vec<String>, MailboxError> {
-        Ok(self.subscriptions.clone())
+        // Read afresh: other sessions (webmail, IMAP NOTIFY peers) change it.
+        read_subscriptions(&self.root, self.limits)
     }
 
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError> {
