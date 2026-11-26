@@ -490,7 +490,32 @@ pub fn textual(raw: &[u8]) -> Option<Vec<u8>> {
 /// multipart preamble, or a base64 / quoted-printable body. APPEND refuses
 /// those (`[UNKNOWN-CTE]`); a binary body is fine.
 pub fn unencodable_nul(raw: &[u8]) -> bool {
-    raw.contains(&0) && transcode(raw).1
+    if !raw.contains(&0) {
+        return false;
+    }
+    // A single-part message's own header changes in the textual form; the
+    // header-only FETCH path can only tell that from `binary_message`.
+    let root = parse(raw);
+    let single = root.children.is_empty() && root.message.is_none();
+    (single && root.body.contains(&0) && !binary_message(root.header)) || transcode(raw).1
+}
+
+/// Whether a message header declares a single-part binary body, the only
+/// top-level body that may hold NUL: its header is sent rewritten (see
+/// [`textual`]), so a header-only FETCH has to load the body.
+pub fn binary_message(header: &[u8]) -> bool {
+    let root = parse(header);
+    root.media_type != "multipart"
+        && !(root.media_type == "message" && root.subtype == "rfc822")
+        && encoding(root.header) == "binary"
+}
+
+fn encoding(header: &[u8]) -> String {
+    let fields = crate::mime::header_fields(header);
+    crate::mime::header(&fields, "content-transfer-encoding")
+        .unwrap_or("7bit")
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// `(textual form, a NUL had to be replaced)`. A stored message APPEND did
@@ -514,12 +539,10 @@ fn transcode(raw: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(raw.len() / 3 * 4 + 64);
     let mut at = 0;
     for node in nodes {
-        let fields = crate::mime::header_fields(node.header);
-        let encoding = crate::mime::header(&fields, "content-transfer-encoding")
-            .unwrap_or("7bit")
-            .trim()
-            .to_ascii_lowercase();
-        if !matches!(encoding.as_str(), "7bit" | "8bit" | "binary" | "") {
+        if !matches!(
+            encoding(node.header).as_str(),
+            "7bit" | "8bit" | "binary" | ""
+        ) {
             continue;
         }
         // Both are slices of `raw` (a body with NUL is never the empty default).

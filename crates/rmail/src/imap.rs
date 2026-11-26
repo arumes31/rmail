@@ -6069,9 +6069,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     .all(FetchItem::header_only);
                 let loaded_message = if headers_only {
                     let mut copy = message.clone();
-                    self.mailbox
-                        .load_header(&selected.name, &mut copy)
-                        .map(|()| copy)
+                    match self.mailbox.load_header(&selected.name, &mut copy) {
+                        // Its header is sent rewritten if the body has NUL.
+                        Ok(()) if crate::imap_mime::binary_message(&copy.raw) => {
+                            self.with_body(&selected.name, message)
+                        }
+                        result => result.map(|()| copy),
+                    }
                 } else {
                     self.with_body(&selected.name, message)
                 };

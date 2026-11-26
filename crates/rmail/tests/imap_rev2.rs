@@ -350,6 +350,46 @@ fn binary_append_is_stored_exactly_and_fetched_without_nul_elsewhere() {
 }
 
 #[test]
+fn single_part_binary_message_headers_agree_with_and_without_the_body() {
+    let (_root, path, _) = inbox_with(&[]);
+    let mut session = session(&path);
+    let append = |session: &mut Session, tag: &str, message: &[u8]| {
+        let mut command = format!("{tag} APPEND INBOX ~{{{}}}\r\n", message.len()).into_bytes();
+        command.extend_from_slice(message);
+        command.extend_from_slice(b"\r\n");
+        text(session.receive(&command))
+    };
+    // Without CTE binary a top-level NUL body is refused.
+    let refused = append(&mut session, "p0", b"Subject: x\r\n\r\n\x00\x01\r\n");
+    assert!(refused.contains("p0 NO [UNKNOWN-CTE]"), "{refused}");
+    let message = b"Subject: x\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n\x00\x01\n\x02";
+    assert!(append(&mut session, "p1", message).contains("p1 OK"));
+    reply(&mut session, "s1 SELECT INBOX\r\n");
+    let alone = session
+        .receive(b"f1 FETCH 1 (BODY.PEEK[HEADER])\r\n")
+        .concat();
+    let both = session
+        .receive(b"f2 FETCH 1 (RFC822.SIZE BODY.PEEK[HEADER] BODY.PEEK[TEXT])\r\n")
+        .concat();
+    let header = literal_after(&alone, "BODY[HEADER]").1;
+    assert_eq!(header, literal_after(&both, "BODY[HEADER]").1);
+    assert!(
+        String::from_utf8_lossy(header).contains("Content-Transfer-Encoding: base64"),
+        "{}",
+        String::from_utf8_lossy(header)
+    );
+    let body = literal_after(&both, "BODY[TEXT]").1;
+    assert!(!both.contains(&0));
+    let shown = String::from_utf8_lossy(&both);
+    assert!(
+        shown.contains(&format!("RFC822.SIZE {}", header.len() + body.len())),
+        "{shown}"
+    );
+    let binary = session.receive(b"f3 FETCH 1 (BINARY.PEEK[])\r\n").concat();
+    assert_eq!(literal_after(&binary, "BINARY[]"), (true, &message[..]));
+}
+
+#[test]
 fn compress_is_offered_once_and_stops_plain_parsing() {
     let (_root, path, _) = inbox_with(&[]);
     let mut session = session(&path);
