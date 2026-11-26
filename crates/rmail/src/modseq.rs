@@ -8,6 +8,8 @@
 //! of a listing with the flags recorded at the last sync and gives every
 //! new, re-flagged or vanished message a fresh mod-sequence. No writer can
 //! be missed, and a change is reported at the latest on the next listing.
+//! Message annotations (kept in PostgreSQL, changed only through
+//! [`crate::user_mailbox`]) bump their messages directly with [`touch`].
 //!
 //! ```text
 //! 1 V1700000000 H1700000000000123 X1700000000000120
@@ -213,6 +215,30 @@ pub fn bump(directory: &Path) -> Result<u64, UidListError> {
     Ok(parsed.highest)
 }
 
+/// Give `uids` a fresh mod-sequence without a file change (a message
+/// annotation write, RFC 5257 4.5). Their flag hashes stay, so the next
+/// [`sync`] keeps the new value; UIDs not recorded yet (or of another
+/// UIDVALIDITY) get a fresh one at that sync anyway.
+pub fn touch(directory: &Path, validity: u32, uids: &[u32]) -> Result<u64, UidListError> {
+    let lock = Lock::acquire(directory, FILE)?;
+    let mut parsed = read(directory)?.unwrap_or_else(|| Parsed {
+        validity: 0,
+        highest: clock_seed(),
+        last_expunge: 0,
+        entries: HashMap::new(),
+    });
+    parsed.highest = parsed.highest.saturating_add(1);
+    if parsed.validity == validity {
+        for uid in uids {
+            if let Some((modseq, _)) = parsed.entries.get_mut(uid) {
+                *modseq = parsed.highest;
+            }
+        }
+    }
+    write(lock, &parsed)?;
+    Ok(parsed.highest)
+}
+
 fn write(lock: Lock<'_>, parsed: &Parsed) -> Result<(), UidListError> {
     let mut text = format!(
         "1 V{} H{} X{}\n",
@@ -307,6 +333,27 @@ mod tests {
         let bumped = bump(dir.path()).unwrap();
         assert_eq!(bumped, third.highest + 1);
         assert_eq!(sync(dir.path(), 8, &[(1, &none)]).unwrap().highest, bumped);
+    }
+
+    #[test]
+    fn a_touch_gives_only_those_messages_a_new_modseq_that_sticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = flags(&[]);
+        let first = sync(dir.path(), 7, &[(1, &none), (2, &none)]).unwrap();
+        let touched = touch(dir.path(), 7, &[2, 9]).unwrap();
+        assert_eq!(touched, first.highest + 1);
+        let after = sync(dir.path(), 7, &[(1, &none), (2, &none)]).unwrap();
+        assert_eq!(after.highest, touched);
+        assert_eq!(after.modseq[&1], first.highest);
+        assert_eq!(after.modseq[&2], touched);
+        // Another UIDVALIDITY touches no entry but still raises HIGHESTMODSEQ.
+        assert_eq!(touch(dir.path(), 8, &[1]).unwrap(), touched + 1);
+        assert_eq!(
+            sync(dir.path(), 7, &[(1, &none), (2, &none)])
+                .unwrap()
+                .modseq[&1],
+            first.highest
+        );
     }
 
     #[test]

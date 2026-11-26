@@ -311,3 +311,44 @@ fn notify_accepts_annotation_change_with_message_events() {
     let noop = reply(&mut s, "n3 NOOP\r\n");
     assert!(!noop.contains("ANNOTATION"), "{noop}");
 }
+
+#[test]
+fn an_annotation_write_raises_the_message_modseq() {
+    let mut s = session();
+    let select = reply(&mut s, "s1 SELECT INBOX (CONDSTORE)\r\n");
+    let highest = |text: &str| -> u64 {
+        let start = text.find("HIGHESTMODSEQ ").expect("HIGHESTMODSEQ") + 14;
+        text[start..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let before = highest(&select);
+    // Under CONDSTORE the STORE reports the new mod-sequence (RFC 5257 4.5).
+    let stored = reply(
+        &mut s,
+        "a1 STORE 2 ANNOTATION (/comment (value.shared \"x\"))\r\n",
+    );
+    let line = format!("* 2 FETCH (UID 2 FLAGS () MODSEQ ({}))", before + 1);
+    assert!(
+        stored.contains(&line) && stored.contains("a1 OK"),
+        "{stored}"
+    );
+    let status = reply(&mut s, "t1 STATUS INBOX (HIGHESTMODSEQ)\r\n");
+    assert!(
+        status.contains(&format!("HIGHESTMODSEQ {}", before + 1)),
+        "{status}"
+    );
+    let changed = reply(
+        &mut s,
+        &format!("f1 FETCH 1:* (FLAGS) (CHANGEDSINCE {before})\r\n"),
+    );
+    assert!(
+        changed.contains("* 2 FETCH") && !changed.contains("* 1 FETCH"),
+        "{changed}"
+    );
+    let found = reply(&mut s, &format!("f2 SEARCH MODSEQ {}\r\n", before + 1));
+    assert!(found.contains("* SEARCH 2 (MODSEQ"), "{found}");
+}

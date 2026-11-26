@@ -696,7 +696,17 @@ impl Mailbox for InMemoryMailbox {
     ) -> Result<(), MailboxError> {
         let (name, validity) = self.validity(mailbox)?;
         self.annotations
-            .set("", IN_MEMORY_USER, &name, validity, uids, writes)
+            .set("", IN_MEMORY_USER, &name, validity, uids, writes)?;
+        // RFC 5257 4.5 / RFC 7162: an annotation change is a message change.
+        if let Some(stored) = self.mailboxes.get_mut(&name) {
+            let modseq = stored.next_modseq();
+            for message in &mut stored.messages {
+                if uids.contains(&message.uid) {
+                    message.modseq = modseq;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn annotation_versions(&self) -> Result<crate::imap_annotate::Versions, MailboxError> {
@@ -854,8 +864,12 @@ impl Mailbox for InMemoryMailbox {
         }
         let source = self.mailboxes[&from].uid_validity;
         let target = self.mailboxes[&to].uid_validity;
-        self.annotations
-            .copy("", IN_MEMORY_USER, (&from, source), (&to, target), &pairs)?;
+        self.annotations.copy(
+            (!remove).then_some(IN_MEMORY_USER),
+            ("", &from, source),
+            ("", &to, target),
+            &pairs,
+        )?;
         if remove {
             self.expunge(&from, &handled)?;
         }
@@ -6327,11 +6341,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if self.condstore {
             lines.push(untagged(&modseq_status(&snapshot)));
         }
-        // RFC 5257 4.1: shared mailboxes keep no annotations of their reader.
+        // RFC 5257 4.1: a read-only (shared) mailbox shows its values but
+        // takes no writes.
         if self.mailbox.extensions().annotate {
-            let level = if self.mailbox.read_only(&mailbox) {
-                "NONE".to_owned()
-            } else if read_only {
+            let level = if read_only || self.mailbox.read_only(&mailbox) {
                 "READ-ONLY".to_owned()
             } else {
                 crate::imap_annotate::MAX_VALUE_BYTES.to_string()
@@ -6887,6 +6900,14 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             // The client's own change is not reported back to it.
             self.annotation_rebaseline();
+            // RFC 5257 4.5 / RFC 7162 3.1.3: the new mod-sequences.
+            if self.condstore {
+                let changed: Vec<(u32, u32)> = targets
+                    .iter()
+                    .map(|(sequence, message)| (*sequence, message.uid))
+                    .collect();
+                out.extend(self.modseq_updates(&selected.name, &changed));
+            }
             if self.annotation_contexts() {
                 out.extend(self.context_refresh(&targets));
             }

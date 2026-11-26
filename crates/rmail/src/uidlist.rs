@@ -14,7 +14,7 @@
 //! every listed entry, so a caller's stale folder listing can never drop or
 //! renumber a UID; entries are removed only by [`forget`] after an expunge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -169,6 +169,15 @@ pub fn forget(directory: &Path, files: &[&str]) -> Result<(), UidListError> {
         return Ok(());
     }
     write(lock, &parsed)
+}
+
+/// UIDVALIDITY and every UID still listed: a UID left out was expunged
+/// (only [`forget`] drops entries). `None` without a readable list.
+pub fn known(directory: &Path) -> Result<Option<(u32, HashSet<u32>)>, UidListError> {
+    Ok(read(directory)?.map(|parsed| {
+        let uids = parsed.entries.values().map(|(uid, ..)| *uid).collect();
+        (parsed.validity, uids)
+    }))
 }
 
 /// Write every entry of `parsed`, in UID order, through the held lock.

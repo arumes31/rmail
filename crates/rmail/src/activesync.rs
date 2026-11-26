@@ -725,6 +725,13 @@ impl Session {
         let (user, domain) = self.address.split_once('@')?;
         let mut mailbox =
             UserMailbox::new(&self.state.mail_root, MaildirMailboxLimits::default()).ok()?;
+        // Moves and deletes keep IMAP annotations (RFC 5257) in step.
+        if let (Some(pool), Ok(runtime)) = (&self.state.pool, tokio::runtime::Handle::try_current())
+        {
+            mailbox = mailbox.with_annotation_hooks(
+                crate::imap_annotate::AnnotationStore::postgres(pool.clone(), runtime),
+            );
+        }
         mailbox
             .activate(&AuthenticatedUser {
                 username: user.to_owned(),
@@ -5708,7 +5715,7 @@ mod tests {
         // Ping skips a folder whose change token stayed equal since its last
         // check without a change, and lists it again once the token moves.
         let old = std::time::SystemTime::now() - Duration::from_secs(3600);
-        for path in ["new", "cur", "dovecot-uidlist"] {
+        for path in ["new", "cur", "dovecot-uidlist", "rmail-modseq"] {
             std::fs::File::open(inbox.join(path))
                 .unwrap()
                 .set_modified(old)
