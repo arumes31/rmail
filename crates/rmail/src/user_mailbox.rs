@@ -34,10 +34,17 @@ pub struct UserMailbox {
     /// Addresses an admin shared with this user (`rmail.mailbox_shares`),
     /// opened read-only at activation under [`SHARED_PREFIX`].
     shared_addresses: Vec<String>,
-    shared: Vec<(String, MaildirMailbox)>,
+    /// `(label, owner address (lowercase), Maildir)` of each shared mailbox.
+    shared: Vec<(String, String, MaildirMailbox)>,
     /// RFC 5257 annotation store (PostgreSQL), when the listener has one.
     annotations: Option<AnnotationStore>,
+    /// `(owner, folder)` -> last-expunge mod-sequence when the folder was
+    /// last checked for values of messages other writers expunged (IMAP
+    /// only; `None`: no check).
+    orphans_checked: Option<std::sync::Mutex<OrphanChecks>>,
 }
+
+type OrphanChecks = std::collections::HashMap<(String, String), u64>;
 
 impl UserMailbox {
     /// Backend bound to the legacy mail root (`/data/mail`).
@@ -60,6 +67,7 @@ impl UserMailbox {
             shared_addresses: Vec::new(),
             shared: Vec::new(),
             annotations: None,
+            orphans_checked: None,
         })
     }
 
@@ -75,6 +83,7 @@ impl UserMailbox {
             shared_addresses: Vec::new(),
             shared: Vec::new(),
             annotations: None,
+            orphans_checked: None,
         }
     }
 
@@ -84,10 +93,83 @@ impl UserMailbox {
         self
     }
 
-    /// Keep RFC 5257 message annotations in `store`.
+    /// Keep RFC 5257 message annotations in `store` (the IMAP listener):
+    /// also drops, once per folder and expunge, the values of messages
+    /// POP3 or cleanup removed (they only `forget` the UID).
     pub fn with_annotations(mut self, store: AnnotationStore) -> Self {
         self.annotations = Some(store);
+        self.orphans_checked = Some(Default::default());
         self
+    }
+
+    /// Keep `store` in step with this backend's moves, copies, expunges and
+    /// folder changes (webmail, JMAP, ActiveSync), without the folder check.
+    pub fn with_annotation_hooks(mut self, store: AnnotationStore) -> Self {
+        self.annotations = Some(store);
+        self
+    }
+
+    /// The owner address (lowercase) whose values `name` holds, the Maildir
+    /// serving it and the folder name there.
+    fn annotation_scope(&self, name: &str) -> Option<(String, &MaildirMailbox, String)> {
+        if self.is_shared(name) {
+            let (maildir, folder, owner) = self.shared_target(name)?;
+            return Some((owner.to_owned(), maildir, folder));
+        }
+        let account = self.owner.as_ref()?.0.to_ascii_lowercase();
+        Some((account, self.active.as_ref()?, name.to_owned()))
+    }
+
+    /// Drop the values of messages of `snapshot` that another writer
+    /// expunged. A UID counts as gone only when the UID list no longer has
+    /// it (a listing can miss a file being renamed) and it is below
+    /// UIDNEXT (APPEND/COPY may add values for UIDs the listing predates).
+    fn drop_orphans(&self, name: &str, snapshot: &MailboxSnapshot) {
+        let (Some(checked), Some(store)) = (&self.orphans_checked, &self.annotations) else {
+            return;
+        };
+        let Some((owner, maildir, folder)) = self.annotation_scope(name) else {
+            return;
+        };
+        let key = (owner.clone(), folder.clone());
+        let seen = checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied();
+        if seen == Some(snapshot.last_expunge_modseq) {
+            return;
+        }
+        let validity = snapshot.uid_validity;
+        let present: std::collections::HashSet<u32> =
+            snapshot.messages.iter().map(|m| m.uid).collect();
+        let result = store
+            .annotated(&owner, &folder, validity, None)
+            .and_then(|uids| {
+                let missing: Vec<u32> = uids
+                    .into_iter()
+                    .filter(|uid| *uid < snapshot.uid_next && !present.contains(uid))
+                    .collect();
+                if missing.is_empty() {
+                    return Ok(());
+                }
+                let gone = maildir.expunged(&folder, validity, &missing)?;
+                if gone.is_empty() {
+                    return Ok(());
+                }
+                // shortcut: snapshots take `&self`, so this runs on a clone: the
+                // pool handle deletes for real, the in-memory test store does not.
+                store.clone().expunge(&owner, &folder, validity, &gone)
+            });
+        match result {
+            Ok(()) => {
+                checked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, snapshot.last_expunge_modseq);
+            }
+            Err(_) => eprintln!("imap: annotations of expunged messages in {folder} not dropped"),
+        }
     }
 
     /// The signed-in address (owner and `.priv` viewer of the own
@@ -154,11 +236,11 @@ impl UserMailbox {
 
     /// The shared mailbox and its folder for `#shared.<label>.<folder>`.
     /// `<label>` is the address with `.` as `_` (`.` is the delimiter).
-    fn shared_target(&self, name: &str) -> Option<(&MaildirMailbox, String)> {
+    fn shared_target(&self, name: &str) -> Option<(&MaildirMailbox, String, &str)> {
         let rest = name.strip_prefix(SHARED_PREFIX)?.strip_prefix('.')?;
-        self.shared.iter().find_map(|(label, maildir)| {
+        self.shared.iter().find_map(|(label, owner, maildir)| {
             let folder = rest.strip_prefix(label.as_str())?.strip_prefix('.')?;
-            Some((maildir, folder.to_owned()))
+            Some((maildir, folder.to_owned(), owner.as_str()))
         })
     }
 
@@ -171,7 +253,7 @@ impl UserMailbox {
                 || self
                     .shared
                     .iter()
-                    .any(|(label, _)| name == format!("{SHARED_PREFIX}.{label}"))
+                    .any(|(label, ..)| name == format!("{SHARED_PREFIX}.{label}"))
                 || self.shared_target(name).is_some())
     }
 
@@ -186,7 +268,8 @@ impl UserMailbox {
     /// The Maildir and folder name that serve reads of `name`.
     fn reader(&self, name: &str) -> Option<(&MaildirMailbox, String)> {
         if self.is_shared(name) {
-            return self.shared_target(name);
+            let (maildir, folder, _) = self.shared_target(name)?;
+            return Some((maildir, folder));
         }
         Some((self.active.as_ref()?, name.to_owned()))
     }
@@ -206,7 +289,7 @@ impl UserMailbox {
         uids: &[u32],
         to: &str,
     ) -> Result<Vec<u32>, MailboxError> {
-        let (source, folder) = self.shared_target(from).ok_or(MailboxError::NotFound)?;
+        let (source, folder, _) = self.shared_target(from).ok_or(MailboxError::NotFound)?;
         let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
         let messages: Vec<Message> = source
             .snapshot(&folder)?
@@ -216,14 +299,62 @@ impl UserMailbox {
             .filter(|message| wanted.contains(&message.uid))
             .collect();
         let mut copied = Vec::with_capacity(messages.len());
+        let mut pairs = Vec::with_capacity(messages.len());
         // One body in memory at a time; each append is checked against the quota.
         for mut message in messages {
-            let (source, folder) = self.shared_target(from).ok_or(MailboxError::NotFound)?;
+            let (source, folder, _) = self.shared_target(from).ok_or(MailboxError::NotFound)?;
             source.load_body(&folder, &mut message)?;
-            self.append(to, &message.raw, &message.flags)?;
+            pairs.push((message.uid, self.append(to, &message.raw, &message.flags)?));
             copied.push(message.uid);
         }
+        if self.annotations.is_some()
+            && let (Some(source), Some(target)) = (self.uid_validity(from)?, self.uid_validity(to)?)
+        {
+            self.carry_annotations((from, source), (to, target), &pairs, false);
+        }
         Ok(copied)
+    }
+
+    /// After a COPY (or MOVE: `remove`) of `(source UID, target UID)` pairs:
+    /// copy the values along (RFC 5257 4.6), drop a MOVE's source values and
+    /// give the targets a fresh mod-sequence. Failures are logged only.
+    fn carry_annotations(
+        &mut self,
+        (from, source): (&str, u32),
+        (to, validity): (&str, u32),
+        pairs: &[(u32, u32)],
+        remove: bool,
+    ) {
+        if pairs.is_empty() || self.annotations.is_none() {
+            return;
+        }
+        let (Some((owner, _, folder)), Some((target_owner, _, target))) =
+            (self.annotation_scope(from), self.annotation_scope(to))
+        else {
+            return;
+        };
+        let viewer = self.owner.as_ref().map(|(a, _)| a.to_ascii_lowercase());
+        let targets: Vec<u32> = pairs.iter().map(|(_, uid)| *uid).collect();
+        self.sync_annotations(|_, store| {
+            // A MOVE in one owner's folders keeps share members' values too.
+            let only = if remove { None } else { viewer.as_deref() };
+            store.copy(
+                only,
+                (&owner, &folder, source),
+                (&target_owner, &target, validity),
+                pairs,
+            )?;
+            if remove {
+                let moved: Vec<u32> = pairs.iter().map(|(uid, _)| *uid).collect();
+                store.expunge(&owner, &folder, source, &moved)?;
+            }
+            Ok(())
+        });
+        if let Some(maildir) = &self.active
+            && maildir.touch(&target, validity, &targets).is_err()
+        {
+            eprintln!("imap: mod-sequences of copied annotations in {target} not raised");
+        }
     }
 
     fn charge_quota(&self, bytes: u64) {
@@ -279,7 +410,7 @@ impl Mailbox for UserMailbox {
                     domain: Some(domain.to_owned()),
                 };
                 let label = address.to_ascii_lowercase().replace('.', "_");
-                if self.shared.iter().any(|(known, _)| *known == label) {
+                if self.shared.iter().any(|(known, ..)| *known == label) {
                     // a.b@x and a_b@x show under the same name: keep the first.
                     eprintln!("imap: shared mailbox {address} hidden, its name {label} is taken");
                     continue;
@@ -293,7 +424,8 @@ impl Mailbox for UserMailbox {
                 ) && other_path != path
                     && let Ok(shared) = MaildirMailbox::open(&other_path, self.limits)
                 {
-                    self.shared.push((label, shared));
+                    self.shared
+                        .push((label, address.to_ascii_lowercase(), shared));
                 }
             }
         }
@@ -334,7 +466,9 @@ impl Mailbox for UserMailbox {
         }
     }
 
-    /// Own mailboxes only: shared ones answer `[ANNOTATIONS NONE]`.
+    /// Shared mailboxes show their owner's `.shared` values and the
+    /// reader's own `.priv` ones; they are read-only (`[ANNOTATIONS
+    /// READ-ONLY]`, shares grant `lr` only).
     fn annotations(
         &self,
         mailbox: &str,
@@ -343,12 +477,17 @@ impl Mailbox for UserMailbox {
         let (Some((account, _)), Some(store)) = (&self.owner, &self.annotations) else {
             return Err(MailboxError::Unavailable);
         };
-        if self.is_shared(mailbox) {
-            return Err(MailboxError::Unavailable);
-        }
+        let (owner, _, folder) = self
+            .annotation_scope(mailbox)
+            .ok_or(MailboxError::NotFound)?;
         let validity = self.uid_validity(mailbox)?.ok_or(MailboxError::NotFound)?;
-        let account = account.to_ascii_lowercase();
-        store.get(&account, &account, mailbox, validity, uids)
+        store.get(
+            &owner,
+            &account.to_ascii_lowercase(),
+            &folder,
+            validity,
+            uids,
+        )
     }
 
     fn set_annotations(
@@ -360,7 +499,10 @@ impl Mailbox for UserMailbox {
         self.writer(mailbox)?;
         let validity = self.uid_validity(mailbox)?.ok_or(MailboxError::NotFound)?;
         let (account, store) = self.annotation_store().ok_or(MailboxError::Unavailable)?;
-        store.set(&account, &account, mailbox, validity, uids, writes)
+        store.set(&account, &account, mailbox, validity, uids, writes)?;
+        // RFC 5257 4.5 / RFC 7162: CONDSTORE clients see the change. A
+        // failure fails the (idempotent) STORE rather than hide it.
+        self.writer(mailbox)?.touch(mailbox, validity, uids)
     }
 
     fn annotation_versions(&self) -> Result<Versions, MailboxError> {
@@ -368,7 +510,17 @@ impl Mailbox for UserMailbox {
             return Err(MailboxError::Unavailable);
         };
         let account = account.to_ascii_lowercase();
-        store.versions(&account, &account)
+        let mut versions = store.versions(&account, &account)?;
+        // Shared mailboxes under the names this session shows them by.
+        for (label, owner, _) in &self.shared {
+            for ((folder, validity, uid, entry, shared), changed) in
+                store.versions(owner, &account)?
+            {
+                let name = format!("{SHARED_PREFIX}.{label}.{folder}");
+                versions.insert((name, validity, uid, entry, shared), changed);
+            }
+        }
+        Ok(versions)
     }
 
     fn set_shared(&mut self, addresses: Vec<String>) {
@@ -442,7 +594,7 @@ impl Mailbox for UserMailbox {
         if !self.shared.is_empty() {
             entries.push(container(SHARED_PREFIX.to_owned()));
         }
-        for (label, maildir) in &self.shared {
+        for (label, _, maildir) in &self.shared {
             entries.push(container(format!("{SHARED_PREFIX}.{label}")));
             // An unreadable shared mailbox is left out, not an error.
             for entry in maildir.entries().unwrap_or_default() {
@@ -463,10 +615,14 @@ impl Mailbox for UserMailbox {
     }
 
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError> {
-        match self.reader(mailbox) {
-            Some((maildir, folder)) => maildir.snapshot(&folder),
-            None => Ok(None),
+        let snapshot = match self.reader(mailbox) {
+            Some((maildir, folder)) => maildir.snapshot(&folder)?,
+            None => return Ok(None),
+        };
+        if let Some(snapshot) = &snapshot {
+            self.drop_orphans(mailbox, snapshot);
         }
+        Ok(snapshot)
     }
 
     fn uid_validity(&self, mailbox: &str) -> Result<Option<u32>, MailboxError> {
@@ -615,39 +771,27 @@ impl Mailbox for UserMailbox {
                 Ok(bytes)
             })?;
         }
-        // Target UIDs are only worked out when there are values to carry.
-        // A long UID list costs more than the folder's few values.
+        // Target UIDs are only worked out when there are values (of any
+        // viewer) to carry. A long UID list costs more than the folder's few
+        // values.
         let probe = (uids.len() <= 10_000).then_some(uids);
-        let annotated = match self.annotations(from, probe) {
-            Ok(found) => !found.is_empty(),
-            Err(_) => false,
-        };
-        let validity = if annotated {
-            self.uid_validity(from)?
-        } else {
-            None
+        let source = match (&self.annotations, self.annotation_scope(from)) {
+            (Some(store), Some((owner, _, folder))) => {
+                self.uid_validity(from)?.filter(|validity| {
+                    store
+                        .annotated(&owner, &folder, *validity, probe)
+                        .is_ok_and(|found| !found.is_empty())
+                })
+            }
+            _ => None,
         };
         let (copied, map) = match &mut self.active {
-            Some(maildir) if validity.is_some() => maildir.copy_mapped(from, uids, to, remove)?,
+            Some(maildir) if source.is_some() => maildir.copy_mapped(from, uids, to, remove)?,
             Some(maildir) => (maildir.copy(from, uids, to, remove)?, None),
             None => return Err(MailboxError::NotFound),
         };
-        if let (Some(source), Some(map)) = (validity, map) {
-            self.sync_annotations(|account, store| {
-                store.copy(
-                    account,
-                    account,
-                    (from, source),
-                    (to, map.validity),
-                    &map.pairs,
-                )?;
-                // A MOVE leaves nothing behind (the files are gone from `from`).
-                if remove {
-                    let moved: Vec<u32> = map.pairs.iter().map(|(uid, _)| *uid).collect();
-                    store.expunge(account, from, source, &moved)?;
-                }
-                Ok(())
-            });
+        if let (Some(source), Some(map)) = (source, map) {
+            self.carry_annotations((from, source), (to, map.validity), &map.pairs, remove);
         }
         if let Some(bytes) = charged {
             self.charge_quota(bytes);
@@ -892,5 +1036,101 @@ mod tests {
                 vec![uid]
             );
         }
+    }
+
+    fn write(entry: &str, shared: bool, value: &str) -> AnnotationWrite {
+        AnnotationWrite {
+            entry: entry.into(),
+            shared,
+            value: Some(value.as_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn annotations_raise_modseqs_follow_moves_and_show_in_shared_mailboxes() {
+        let (ann, bob) = ("ann@example.test", "bob@example.test");
+        let directory = root();
+        let mail_root = directory.path().join("mail");
+        let mut owner = UserMailbox::new(&mail_root, MaildirMailboxLimits::default())
+            .unwrap()
+            .with_annotations(AnnotationStore::memory());
+        owner.activate(&user(Some("example.test"), "ann")).unwrap();
+        let first = owner
+            .append("INBOX", b"Subject: a\r\n\r\nx\r\n", &[])
+            .unwrap();
+        owner
+            .append("INBOX", b"Subject: b\r\n\r\ny\r\n", &[])
+            .unwrap();
+        let validity = owner.uid_validity("INBOX").unwrap().unwrap();
+
+        // A write gives only that message a new MODSEQ (RFC 5257 4.5).
+        let before = owner.snapshot("INBOX").unwrap().unwrap();
+        owner
+            .set_annotations("INBOX", &[first], &[write("/comment", true, "ours")])
+            .unwrap();
+        owner
+            .set_annotations("INBOX", &[first], &[write("/comment", false, "secret")])
+            .unwrap();
+        let after = owner.snapshot("INBOX").unwrap().unwrap();
+        assert!(after.highest_modseq > before.highest_modseq);
+        assert_eq!(after.messages[0].modseq, after.highest_modseq);
+        assert_eq!(after.messages[1].modseq, before.messages[1].modseq);
+
+        // A member's private value in the owner's folder (as a share with
+        // write rights would store it) travels with the owner's MOVE.
+        let store = owner.annotations.as_mut().unwrap();
+        store
+            .set(
+                ann,
+                bob,
+                "INBOX",
+                validity,
+                &[first],
+                &[write("/note", false, "bobs")],
+            )
+            .unwrap();
+        owner.create_mailbox("Archive").unwrap();
+        owner.copy("INBOX", &[first], "Archive", true).unwrap();
+        let archive = owner.uid_validity("Archive").unwrap().unwrap();
+        let store = owner.annotations.clone().unwrap();
+        assert!(
+            store
+                .get(ann, bob, "INBOX", validity, None)
+                .unwrap()
+                .is_empty()
+        );
+        let moved = store.get(ann, bob, "Archive", archive, None).unwrap();
+        assert_eq!(moved.len(), 2, "{moved:?}");
+        assert_eq!(owner.annotations("Archive", None).unwrap().len(), 2);
+
+        // bob reads ann's shared mailbox: her .shared values and his own
+        // .priv ones, never her .priv ones; writes are refused.
+        let mut member = UserMailbox::new(&mail_root, MaildirMailboxLimits::default())
+            .unwrap()
+            .with_annotations(store);
+        member.set_shared(vec![ann.to_owned()]);
+        member.activate(&user(Some("example.test"), "bob")).unwrap();
+        let shared = "#shared.ann@example_test.Archive";
+        assert!(member.read_only(shared));
+        let seen = member.annotations(shared, None).unwrap();
+        let mut values: Vec<&[u8]> = seen.iter().map(|a| a.value.as_slice()).collect();
+        values.sort_unstable();
+        assert_eq!(values, [b"bobs".as_slice(), b"ours".as_slice()]);
+        assert_eq!(
+            member.set_annotations(shared, &[1], &[write("/comment", true, "x")]),
+            Err(MailboxError::ReadOnly)
+        );
+        assert!(
+            member
+                .annotation_versions()
+                .unwrap()
+                .keys()
+                .any(|(name, ..)| name == shared)
+        );
+        // COPY out of the share carries what bob can read into his INBOX.
+        let uid = member.snapshot(shared).unwrap().unwrap().messages[0].uid;
+        member.copy(shared, &[uid], "INBOX", false).unwrap();
+        let copied = member.annotations("INBOX", None).unwrap();
+        assert_eq!(copied.len(), 2, "{copied:?}");
     }
 }

@@ -8,10 +8,11 @@
 //! Runs only with the isolated lab roles `RMAIL_TEST_MIGRATOR_URL` and
 //! `RMAIL_TEST_APP_URL`.
 
+use rmail::imap::Mailbox;
 use rmail::imap::{
     AuthenticatedUser, DeferredLoginResult, ImapLimits, ImapSession, InMemoryAuthenticator,
 };
-use rmail::imap_annotate::AnnotationStore;
+use rmail::imap_annotate::{AnnotationStore, AnnotationWrite};
 use rmail::maildir_mailbox::MaildirMailboxLimits;
 use rmail::user_mailbox::UserMailbox;
 use sqlx::postgres::PgPoolOptions;
@@ -19,6 +20,15 @@ use sqlx::postgres::PgPoolOptions;
 type Session = ImapSession<UserMailbox, InMemoryAuthenticator>;
 
 fn session(root: &std::path::Path, store: &AnnotationStore) -> Session {
+    session_as(root, store, "ann", Vec::new())
+}
+
+fn session_as(
+    root: &std::path::Path,
+    store: &AnnotationStore,
+    name: &str,
+    shared: Vec<String>,
+) -> Session {
     let mailbox = UserMailbox::new(root, MaildirMailboxLimits::default())
         .unwrap()
         .with_annotations(store.clone());
@@ -27,12 +37,16 @@ fn session(root: &std::path::Path, store: &AnnotationStore) -> Session {
             .unwrap()
             .with_tls_policy(true, false)
             .with_deferred_auth(true);
-    assert_eq!(reply(&mut session, "l1 LOGIN ann secret\r\n"), "");
+    assert_eq!(
+        reply(&mut session, &format!("l1 LOGIN {name} secret\r\n")),
+        ""
+    );
     let login = session.take_deferred_login().expect("deferred login");
+    session.set_shared_mailboxes(shared);
     let done = session.complete_deferred_login(
         login,
         DeferredLoginResult::Approved(AuthenticatedUser {
-            username: "ann".into(),
+            username: name.into(),
             domain: Some("example.test".into()),
         }),
     );
@@ -73,9 +87,44 @@ async fn imap_annotations_postgres_contract() {
         .expect("app pool");
     let runtime = tokio::runtime::Handle::current();
     // Sessions run on blocking threads, as the listener runs them.
-    tokio::task::spawn_blocking(move || scenario(pool, runtime))
+    let blocking = pool.clone();
+    tokio::task::spawn_blocking(move || scenario(blocking, runtime))
         .await
         .expect("scenario");
+
+    // Webmail and JMAP call the backend from async handlers: a MOVE there
+    // carries the values too.
+    let root = tempfile::tempdir().unwrap();
+    let mut web = UserMailbox::new(root.path(), MaildirMailboxLimits::default())
+        .unwrap()
+        .with_annotation_hooks(AnnotationStore::postgres(
+            pool.clone(),
+            tokio::runtime::Handle::current(),
+        ));
+    web.activate(&AuthenticatedUser {
+        username: "carl".into(),
+        domain: Some("example.test".into()),
+    })
+    .unwrap();
+    let uid = web
+        .append("INBOX", b"Subject: w\r\n\r\nx\r\n", &[])
+        .unwrap();
+    web.create_mailbox("Work").unwrap();
+    web.set_annotations(
+        "INBOX",
+        &[uid],
+        &[AnnotationWrite {
+            entry: "/comment".into(),
+            shared: true,
+            value: Some(b"web".to_vec()),
+        }],
+    )
+    .unwrap();
+    web.copy("INBOX", &[uid], "Work", true).unwrap();
+    assert!(web.annotations("INBOX", None).unwrap().is_empty());
+    let moved = web.annotations("Work", None).unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0].value, b"web");
 }
 
 fn scenario(pool: sqlx::PgPool, runtime: tokio::runtime::Handle) {
@@ -209,4 +258,73 @@ fn scenario(pool: sqlx::PgPool, runtime: tokio::runtime::Handle) {
     );
     assert!(appended.contains("p2 OK [APPENDUID"), "{appended}");
     assert_eq!(rows("INBOX", None), 2);
+
+    // CONDSTORE: the write reports a new MODSEQ that CHANGEDSINCE sees.
+    let select = reply(&mut a, "s8 SELECT INBOX (CONDSTORE)\r\n");
+    let number = |text: &str, after: &str| -> u64 {
+        let rest = &text[text.find(after).expect(after) + after.len()..];
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let highest = number(&select, "HIGHESTMODSEQ ");
+    let stored = reply(
+        &mut a,
+        "a9 UID STORE 3 ANNOTATION (/comment (value.shared \"seen\"))\r\n",
+    );
+    let modseq = number(&stored, "MODSEQ (");
+    assert!(
+        modseq > highest && stored.contains("FETCH (UID 3 "),
+        "{stored}"
+    );
+    let changed = reply(
+        &mut a,
+        &format!("f2 UID FETCH 1:* (FLAGS) (CHANGEDSINCE {highest})\r\n"),
+    );
+    assert!(
+        changed.contains("UID 3 ") && changed.matches(" FETCH (").count() == 1,
+        "{changed}"
+    );
+
+    // bob, sharing ann's mailbox read-only, sees her .shared values only.
+    let mut bob = session_as(root.path(), &store, "bob", vec!["ann@example.test".into()]);
+    let shared = reply(
+        &mut bob,
+        "s9 SELECT \"#shared.ann@example_test.INBOX\" (ANNOTATE)\r\n",
+    );
+    assert!(shared.contains("* OK [ANNOTATIONS READ-ONLY]"), "{shared}");
+    let seen = reply(&mut bob, "a10 FETCH 1:2 (ANNOTATION (/comment value))\r\n");
+    assert!(
+        seen.contains("(/comment (value.priv NIL value.shared \"seen\"))")
+            && !seen.contains("Don't send"),
+        "{seen}"
+    );
+    let refused = reply(
+        &mut bob,
+        "a11 STORE 1 ANNOTATION (/comment (value.shared \"no\"))\r\n",
+    );
+    assert!(refused.contains("a11 NO"), "{refused}");
+
+    // POP3 and cleanup unlink the file and forget the UID; the next IMAP
+    // listing of the folder drops the values.
+    let maildir = root.path().join("example.test/ann/Maildir");
+    let own =
+        rmail::maildir_mailbox::MaildirMailbox::open(&maildir, MaildirMailboxLimits::default())
+            .unwrap();
+    let path = own
+        .message_by_uid("INBOX", 3)
+        .unwrap()
+        .unwrap()
+        .source
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+    rmail::uidlist::forget(&maildir, &[name.as_str()]).unwrap();
+    assert_eq!(rows("INBOX", Some(3)), 2);
+    let mut c = session(root.path(), &store);
+    reply(&mut c, "s10 SELECT INBOX\r\n");
+    assert_eq!(rows("INBOX", Some(3)), 0);
+    assert_eq!(rows("INBOX", None), 1);
 }

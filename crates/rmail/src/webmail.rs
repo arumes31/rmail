@@ -325,6 +325,12 @@ impl WebmailState {
             .ok_or_else(|| reply(StatusCode::UNAUTHORIZED, "sign in first"))?;
         let mut mailbox = UserMailbox::new(&self.mail_root, MaildirMailboxLimits::default())
             .map_err(mailbox_error)?;
+        // Moves, copies and deletes keep IMAP annotations (RFC 5257) in step.
+        if let (Some(pool), Ok(runtime)) = (&self.pool, tokio::runtime::Handle::try_current()) {
+            mailbox = mailbox.with_annotation_hooks(
+                crate::imap_annotate::AnnotationStore::postgres(pool.clone(), runtime),
+            );
+        }
         mailbox
             .activate(&AuthenticatedUser {
                 username: username.to_owned(),

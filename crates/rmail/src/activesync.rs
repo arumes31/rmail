@@ -720,6 +720,13 @@ impl Session {
         let (user, domain) = self.address.split_once('@')?;
         let mut mailbox =
             UserMailbox::new(&self.state.mail_root, MaildirMailboxLimits::default()).ok()?;
+        // Moves and deletes keep IMAP annotations (RFC 5257) in step.
+        if let (Some(pool), Ok(runtime)) = (&self.state.pool, tokio::runtime::Handle::try_current())
+        {
+            mailbox = mailbox.with_annotation_hooks(
+                crate::imap_annotate::AnnotationStore::postgres(pool.clone(), runtime),
+            );
+        }
         mailbox
             .activate(&AuthenticatedUser {
                 username: user.to_owned(),

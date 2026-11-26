@@ -4,9 +4,12 @@
 //! Maildir owner, the stored mailbox name, its UIDVALIDITY and the UID, so a
 //! recreated folder (new UIDVALIDITY) never inherits old values. `.priv`
 //! values belong to one user (`viewer`), `.shared` ones have viewer `''`.
-//! IMAP EXPUNGE, DELETE, RENAME, COPY and MOVE keep the rows in step;
-//! messages removed by other writers (webmail, POP3, cleanup) leave rows
-//! behind that no UID can reach again.
+//! Expunges, folder DELETE/RENAME, COPY and MOVE through
+//! [`crate::user_mailbox::UserMailbox`] (IMAP, webmail, JMAP, ActiveSync)
+//! keep the rows in step; values of messages POP3 or cleanup removed are
+//! dropped when an IMAP session next lists that folder. A write gives its
+//! messages a fresh MODSEQ ([`crate::modseq::touch`]). Shared mailboxes keep
+//! their values under the owner's address, `.priv` ones under each reader.
 //!
 //! Every write takes a fresh `changed` value from one sequence, so a poll
 //! comparing [`Versions`] sees each change (NOTIFY AnnotationChange).
@@ -79,8 +82,27 @@ pub enum AnnotationStore {
     Postgres {
         pool: sqlx::PgPool,
         /// Sessions run on blocking threads; queries run on this runtime.
-        runtime: tokio::runtime::Handle,
+        runtime: Bridge,
     },
+}
+
+/// Runs store queries from synchronous mailbox code: IMAP and ActiveSync
+/// call on blocking threads, webmail and JMAP from async handlers.
+#[derive(Debug, Clone)]
+pub struct Bridge(tokio::runtime::Handle);
+
+impl Bridge {
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        match Handle::try_current() {
+            // Hands an async worker's other tasks off first; on a blocking
+            // thread it just runs the closure.
+            Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.0.block_on(future))
+            }
+            _ => self.0.block_on(future),
+        }
+    }
 }
 
 fn unavailable<E: std::fmt::Display>(error: E) -> MailboxError {
@@ -105,7 +127,10 @@ impl AnnotationStore {
     }
 
     pub fn postgres(pool: sqlx::PgPool, runtime: tokio::runtime::Handle) -> Self {
-        Self::Postgres { pool, runtime }
+        Self::Postgres {
+            pool,
+            runtime: Bridge(runtime),
+        }
     }
 
     /// The values of `uids` (`None`: all) `viewer` may read.
@@ -387,34 +412,34 @@ impl AnnotationStore {
         }
     }
 
-    /// COPY/MOVE: the shared values and `viewer`'s private ones of each
-    /// `(source UID, target UID)` (RFC 5257 4.6).
-    #[allow(clippy::too_many_arguments)]
+    /// COPY/MOVE the values of each `(source UID, target UID)` from
+    /// `(owner, mailbox, UIDVALIDITY)` to another: the shared ones and
+    /// `viewer`'s private ones (RFC 5257 4.6), or every viewer's (`None`, a
+    /// MOVE inside one owner's mailboxes, so share members keep theirs).
     pub fn copy(
         &mut self,
-        owner: &str,
-        viewer: &str,
-        from: (&str, u32),
-        to: (&str, u32),
+        viewer: Option<&str>,
+        from: (&str, &str, u32),
+        to: (&str, &str, u32),
         pairs: &[(u32, u32)],
     ) -> Result<(), MailboxError> {
         match self {
             Self::Memory { rows, clock } => {
                 let mut copies = Vec::new();
                 for ((o, m, v, uid, entry, who), (value, _)) in rows.iter() {
-                    if o != owner
-                        || m != from.0
-                        || *v != from.1
-                        || !(who.is_empty() || who == viewer)
+                    if o != from.0
+                        || m != from.1
+                        || *v != from.2
+                        || !(who.is_empty() || viewer.is_none_or(|viewer| who == viewer))
                     {
                         continue;
                     }
                     for &(source, target) in pairs {
                         if source == *uid {
                             let key = (
-                                o.clone(),
                                 to.0.to_owned(),
-                                to.1,
+                                to.1.to_owned(),
+                                to.2,
                                 target,
                                 entry.clone(),
                                 who.clone(),
@@ -436,28 +461,77 @@ impl AnnotationStore {
                         sqlx::query(
                             "INSERT INTO rmail.imap_annotations
                                 (owner, mailbox, uidvalidity, uid, entry, viewer, value)
-                             SELECT a.owner, $5, $6, p.target, a.entry, a.viewer, a.value
+                             SELECT $9, $5, $6, p.target, a.entry, a.viewer, a.value
                              FROM rmail.imap_annotations a
                              JOIN unnest($7::bigint[], $8::bigint[]) AS p(source, target)
                                ON a.uid = p.source
                              WHERE a.owner = $1 AND a.mailbox = $2 AND a.uidvalidity = $3
-                               AND (a.viewer = '' OR a.viewer = $4)
+                               AND (a.viewer = '' OR $4::text IS NULL OR a.viewer = $4)
                              ON CONFLICT (owner, mailbox, uidvalidity, uid, entry, viewer)
                              DO UPDATE SET value = EXCLUDED.value,
                                 changed = nextval('rmail.imap_annotation_change_seq')",
                         )
-                        .bind(owner)
                         .bind(from.0)
-                        .bind(i64::from(from.1))
+                        .bind(from.1)
+                        .bind(i64::from(from.2))
                         .bind(viewer)
-                        .bind(to.0)
-                        .bind(i64::from(to.1))
+                        .bind(to.1)
+                        .bind(i64::from(to.2))
                         .bind(uids64(&sources))
                         .bind(uids64(&targets))
+                        .bind(to.0)
                         .execute(&*pool),
                     )
                     .map(drop)
                     .map_err(unavailable)
+            }
+        }
+    }
+
+    /// The UIDs of `uids` (`None`: all) holding any value, of any viewer.
+    pub fn annotated(
+        &self,
+        owner: &str,
+        mailbox: &str,
+        validity: u32,
+        uids: Option<&[u32]>,
+    ) -> Result<Vec<u32>, MailboxError> {
+        match self {
+            Self::Memory { rows, .. } => {
+                let mut found: Vec<u32> = rows
+                    .keys()
+                    .filter(|(o, m, v, uid, ..)| {
+                        o == owner
+                            && m == mailbox
+                            && *v == validity
+                            && uids.is_none_or(|uids| uids.contains(uid))
+                    })
+                    .map(|(_, _, _, uid, ..)| *uid)
+                    .collect();
+                found.dedup();
+                Ok(found)
+            }
+            Self::Postgres { pool, runtime } => {
+                let found: Vec<i64> = runtime
+                    .block_on(
+                        sqlx::query_scalar(
+                            "SELECT DISTINCT uid FROM rmail.imap_annotations
+                             WHERE owner = $1 AND mailbox = $2 AND uidvalidity = $3
+                               AND ($4::bigint[] IS NULL OR uid = ANY($4))
+                             ORDER BY uid LIMIT $5",
+                        )
+                        .bind(owner)
+                        .bind(mailbox)
+                        .bind(i64::from(validity))
+                        .bind(uids.map(uids64))
+                        .bind(MAX_ROWS)
+                        .fetch_all(pool),
+                    )
+                    .map_err(unavailable)?;
+                Ok(found
+                    .into_iter()
+                    .filter_map(|uid| u32::try_from(uid).ok())
+                    .collect())
             }
         }
     }
@@ -585,7 +659,7 @@ mod tests {
         );
         let before = store.versions("o", "ann").unwrap();
         store
-            .copy("o", "ann", ("INBOX", 7), ("Work", 9), &[(1, 5)])
+            .copy(Some("ann"), ("o", "INBOX", 7), ("o", "Work", 9), &[(1, 5)])
             .unwrap();
         assert_eq!(store.get("o", "ann", "Work", 9, None).unwrap().len(), 2);
         // bob's private values never travel with ann's copy.
