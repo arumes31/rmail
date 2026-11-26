@@ -827,7 +827,9 @@ dependency/            Dependency inventory and CVE audit
   background pass (every 10 s, the same states as EventSource, filtered by
   `types`) POSTs a `StateChange` whenever they move, claimed in PostgreSQL so
   several web instances never send one twice. `expires` is lowered to at most
-  7 days (null means 7 days) and expired subscriptions are deleted. The URL
+  7 days (null means 7 days) and expired subscriptions are deleted, as are
+  those of a deleted or disabled mailbox (checked every minute; a password
+  or app-password change does not end them before they expire). The URL
   must be `https` and resolve to public addresses only (loopback, private,
   link-local, CGNAT and ULA targets are refused when created and at every
   POST, and the vetted address is the one connected to); POSTs time out

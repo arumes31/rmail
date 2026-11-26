@@ -41,6 +41,9 @@ const POLL: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+/// How often an address with subscriptions is checked to still be an
+/// enabled mailbox (like the webmail's session revalidation).
+const RECHECK: Duration = Duration::from_secs(60);
 /// A subscription whose push failed (or was answered 429) waits this long.
 const BACKOFF: Duration = Duration::from_secs(300);
 /// POSTs in flight at once, server-wide.
@@ -74,16 +77,26 @@ pub(super) struct Push {
     backoff: Mutex<HashMap<String, Instant>>,
     /// Per address: the folders' change tokens and the states computed for them.
     seen: Mutex<HashMap<String, Seen>>,
+    /// When each address was last found to be an enabled mailbox.
+    checked: Mutex<HashMap<String, Instant>>,
+    /// How long such a check holds (none while capturing, for tests).
+    recheck: Duration,
     deliveries: tokio::sync::Semaphore,
 }
 
 impl Push {
     pub(super) fn new(capture: Option<PushLog>) -> Self {
         Self {
+            recheck: if capture.is_some() {
+                Duration::ZERO
+            } else {
+                RECHECK
+            },
             capture,
             creates: Mutex::default(),
             backoff: Mutex::default(),
             seen: Mutex::default(),
+            checked: Mutex::default(),
             deliveries: tokio::sync::Semaphore::new(MAX_DELIVERIES),
         }
     }
@@ -681,7 +694,11 @@ impl JmapState {
             }
         }
         lock(&self.push.seen).retain(|address, _| by_address.contains_key(address));
+        lock(&self.push.checked).retain(|address, _| by_address.contains_key(address));
         for (address, subscriptions) in by_address {
+            if !self.push_account_live(&pool, &address).await {
+                continue;
+            }
             let Ok(mailbox) = self.webmail.open_address(&address) else {
                 continue;
             };
@@ -722,6 +739,38 @@ impl JmapState {
                     ));
                 }
             }
+        }
+    }
+
+    /// Whether the address is still an enabled mailbox, checked at most every
+    /// [`RECHECK`]. A deleted or disabled one loses its subscriptions (RFC 8620
+    /// 7.2: revoked credentials end them); a failed check keeps them.
+    async fn push_account_live(&self, pool: &sqlx::PgPool, address: &str) -> bool {
+        let fresh = lock(&self.push.checked)
+            .get(address)
+            .is_some_and(|at| at.elapsed() < self.push.recheck);
+        if fresh {
+            return true;
+        }
+        match self
+            .webmail
+            .users
+            .authenticator()
+            .grant_for_passkey(address)
+            .await
+        {
+            Ok(Some(_)) => {
+                lock(&self.push.checked).insert(address.to_owned(), Instant::now());
+                true
+            }
+            Ok(None) => {
+                let _ = sqlx::query("DELETE FROM rmail.jmap_push_subscriptions WHERE address = $1")
+                    .bind(address)
+                    .execute(pool)
+                    .await;
+                false
+            }
+            Err(_) => false,
         }
     }
 

@@ -362,4 +362,29 @@ async fn jmap_push_postgres_contract() {
     let response = api(json!([["PushSubscription/get", {"ids": [id.clone()]}, "g"]])).await;
     assert_eq!(response[1]["notFound"], json!([id]));
     wait_for(12).await;
+
+    // A disabled mailbox loses its subscriptions at the next pass.
+    let count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM rmail.jmap_push_subscriptions WHERE address = 'alice@example.test'",
+        )
+        .fetch_one(&app)
+        .await
+        .unwrap()
+    };
+    // The pass only looks at addresses with a verified subscription.
+    sqlx::query("UPDATE rmail.jmap_push_subscriptions SET verified = true WHERE id = $1")
+        .bind(&created_ids[1])
+        .execute(&app)
+        .await
+        .unwrap();
+    state.push_pass().await;
+    assert_eq!(count().await, 8);
+    exec(
+        &mut owner,
+        "UPDATE rmail.identity_users SET disabled = true WHERE address = 'alice@example.test'",
+    )
+    .await;
+    state.push_pass().await;
+    assert_eq!(count().await, 0);
 }
