@@ -675,7 +675,7 @@ pub(super) fn email_query(context: &mut Context, args: &Args) -> MethodResult {
 }
 
 /// `name <email>` items of an address header (null when it is absent).
-fn addresses(value: Option<&str>) -> Value {
+pub(super) fn addresses(value: Option<&str>) -> Value {
     let Some(value) = value else {
         return Value::Null;
     };
@@ -685,7 +685,16 @@ fn addresses(value: Option<&str>) -> Value {
             let email = crate::dkim::addr_spec(item).filter(|e| e.contains('@'))?;
             let name = item
                 .split_once('<')
-                .map(|(name, _)| crate::mime::decode_words(name.trim().trim_matches('"')))
+                .map(|(name, _)| {
+                    let name = name.trim();
+                    // One pair of quotes: an escaped quote may end the name.
+                    let name = name
+                        .strip_prefix('"')
+                        .and_then(|n| n.strip_suffix('"'))
+                        .unwrap_or(name)
+                        .replace("\\\"", "\"");
+                    crate::mime::decode_words(&name.replace("\\\\", "\\"))
+                })
                 .filter(|name| !name.is_empty());
             Some(json!({ "name": name, "email": email }))
         })
@@ -712,10 +721,15 @@ pub(super) fn sent_at(date: &str) -> Option<String> {
     Some(crate::rmail_http::rfc3339(at))
 }
 
-fn message_id_list(value: Option<&str>) -> Value {
-    value.map_or(Value::Null, |value| {
-        json!(crate::webmail::message_ids(value))
-    })
+/// The ids of a Message-ID, In-Reply-To or References header; null when it
+/// is absent or holds none (RFC 8621 4.1.2.1).
+pub(super) fn message_id_list(value: Option<&str>) -> Value {
+    let ids = value.map(crate::webmail::message_ids).unwrap_or_default();
+    if ids.is_empty() {
+        Value::Null
+    } else {
+        json!(ids)
+    }
 }
 
 /// Body value for one part, cut at `max` bytes on a character boundary.

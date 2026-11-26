@@ -228,6 +228,54 @@ fn keywords_dates_and_ids() {
     );
 }
 
+#[tokio::test]
+async fn push_subscriptions_take_no_account_and_need_the_database() {
+    let (_dir, router, token, _, _, _) = setup();
+    let responses = jmap(
+        &router,
+        &token,
+        json!([
+            ["PushSubscription/get", {}, "g"],
+            ["PushSubscription/set", {"create": {}}, "s"],
+        ]),
+    )
+    .await;
+    for response in &responses {
+        assert_eq!(response[0], "error", "{response}");
+        assert_eq!(response[1]["type"], "unknownMethod", "{response}");
+        assert!(
+            response[1]["description"]
+                .as_str()
+                .unwrap()
+                .contains("database")
+        );
+    }
+}
+
+#[test]
+fn address_names_and_message_ids_come_from_the_header() {
+    use mail::{addresses, message_id_list};
+    assert_eq!(
+        addresses(Some(
+            "\"Doe, John\" <john@example.org>, =?UTF-8?Q?J=C3=BCrgen?= <j@example.org>, \
+             \"Say \\\"hi\\\"\" <hi@example.org>, bare@example.org"
+        )),
+        json!([
+            {"name": "Doe, John", "email": "john@example.org"},
+            {"name": "Jürgen", "email": "j@example.org"},
+            {"name": "Say \"hi\"", "email": "hi@example.org"},
+            {"name": null, "email": "bare@example.org"},
+        ])
+    );
+    assert_eq!(addresses(None), Value::Null);
+    assert_eq!(
+        message_id_list(Some(" <a@x.example>\r\n <b@y.example> ")),
+        json!(["a@x.example", "b@y.example"])
+    );
+    assert_eq!(message_id_list(Some("garbage")), Value::Null);
+    assert_eq!(message_id_list(None), Value::Null);
+}
+
 type Fixture<T> = (
     tempfile::TempDir,
     T,
@@ -858,8 +906,9 @@ async fn import_and_create_emails_from_uploads() {
                     "mailboxIds": {"#d": true},
                     "keywords": {"$draft": true, "$seen": true},
                     "from": [{"name": "Alice A", "email": "Alice@example.test"}],
-                    "to": [{"name": "Bob", "email": "bob@example.org"}],
-                    "bcc": [{"email": "secret@example.org"}],
+                    "to": [{"name": "Bob", "email": "bob@example.org"}, {"email": "dan@example.org"}],
+                    "cc": [{"name": "Doe, Jürgen", "email": "j@example.org"}],
+                    "bcc": [{"name": "Secret \"Agent\"", "email": "secret@example.org"}],
                     "subject": "Report",
                     // Accepted and ignored: the composer dates the message.
                     "sentAt": "2026-01-01T00:00:00Z",
@@ -876,7 +925,7 @@ async fn import_and_create_emails_from_uploads() {
             ["Email/get", {
                 "accountId": account,
                 "ids": ["#k"],
-                "properties": ["subject", "from", "to", "bcc", "keywords", "mailboxIds", "attachments", "textBody", "htmlBody", "inReplyTo", "bodyValues"],
+                "properties": ["subject", "from", "to", "cc", "bcc", "keywords", "mailboxIds", "attachments", "textBody", "htmlBody", "inReplyTo", "bodyValues"],
                 "fetchTextBodyValues": true,
                 "fetchHTMLBodyValues": true,
             }, "get"],
@@ -921,11 +970,15 @@ async fn import_and_create_emails_from_uploads() {
     );
     assert_eq!(
         email["to"],
-        json!([{"name": null, "email": "bob@example.org"}])
+        json!([{"name": "Bob", "email": "bob@example.org"}, {"name": null, "email": "dan@example.org"}])
+    );
+    assert_eq!(
+        email["cc"],
+        json!([{"name": "Doe, Jürgen", "email": "j@example.org"}])
     );
     assert_eq!(
         email["bcc"],
-        json!([{"name": null, "email": "secret@example.org"}])
+        json!([{"name": "Secret \"Agent\"", "email": "secret@example.org"}])
     );
     assert_eq!(email["keywords"], json!({"$draft": true, "$seen": true}));
     assert_eq!(email["mailboxIds"], json!({ drafts: true }));
