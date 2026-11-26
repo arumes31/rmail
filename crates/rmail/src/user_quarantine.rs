@@ -292,8 +292,7 @@ impl UserQuarantineState {
     fn end_push(&self, ended: Vec<Ended>) -> Option<tokio::task::JoinHandle<()>> {
         let pool = self.pool.get()?.clone();
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        (!ended.is_empty())
-            .then(|| runtime.spawn(crate::jmap::end_webmail_sessions(pool, ended)))
+        (!ended.is_empty()).then(|| runtime.spawn(crate::jmap::end_webmail_sessions(pool, ended)))
     }
 
     /// The signed-in webmail session's id and expiry (Unix seconds).
@@ -303,10 +302,7 @@ impl UserQuarantineState {
         let session = map
             .get(&hash(token))
             .filter(|s| s.expiry > Instant::now())?;
-        Some((
-            session.id.clone(),
-            session.created + SESSION_TTL.as_secs(),
-        ))
+        Some((session.id.clone(), session.created + SESSION_TTL.as_secs()))
     }
 
     /// Whether the webmail session with this id is still signed in here.

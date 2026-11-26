@@ -518,7 +518,9 @@ pub(crate) async fn end_webmail_sessions(pool: sqlx::PgPool, ended: Vec<(String,
         .execute(&pool)
         .await;
         if done.is_err() {
-            eprintln!("rmail: the push subscriptions of a signed-out session stay until it expires");
+            eprintln!(
+                "rmail: the push subscriptions of a signed-out session stay until it expires"
+            );
         }
     }
 }
