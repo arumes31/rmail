@@ -60,6 +60,8 @@ pub use push::PushLog;
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+/// RFC 9749: the VAPID key push subscriptions are made for.
+const WEBPUSH_VAPID: &str = "urn:ietf:params:jmap:webpush-vapid";
 const MAX_SIZE_REQUEST: usize = 1024 * 1024;
 const MAX_CALLS: usize = 16;
 const MAX_OBJECTS_IN_GET: usize = 256;
@@ -100,23 +102,40 @@ type Grant = Arc<crate::smtp_auth::SmtpAuthGrant>;
 
 impl JmapState {
     pub fn new(webmail: Arc<WebmailState>, origin: &str) -> Self {
+        let origin = origin.trim_end_matches('/').to_owned();
+        let push = push::Push::new(None, webmail.pool.clone(), push::default_contact(&origin));
         Self {
             webmail,
-            origin: origin.trim_end_matches('/').to_owned(),
+            origin,
             requests: &REQUESTS,
             uploads: &UPLOADS,
             streams: &STREAMS,
             blobs: upload::Blobs::default(),
             submissions: submission::Submissions::default(),
-            push: Arc::new(push::Push::new(None)),
+            push: Arc::new(push),
         }
     }
 
     /// Record push POSTs instead of sending them (a test seam).
     pub fn capture_pushes(mut self) -> (Self, PushLog) {
         let log = PushLog::default();
-        self.push = Arc::new(push::Push::new(Some(log.clone())));
+        let contact = self.push.contact.clone();
+        self.push = Arc::new(push::Push::new(
+            Some(log.clone()),
+            self.webmail.pool.clone(),
+            contact,
+        ));
         (self, log)
+    }
+
+    /// The VAPID `sub` claim of push POSTs: `mailto:` an address or an
+    /// `https:` URL (default `mailto:postmaster@` the origin's host).
+    pub fn with_push_contact(mut self, contact: &str) -> Result<Self, String> {
+        let contact = push::vapid_contact(contact)
+            .ok_or_else(|| format!("not a mailto: address or https: URL: {contact:?}"))?;
+        let capture = self.push.capture.clone();
+        self.push = Arc::new(push::Push::new(capture, self.webmail.pool.clone(), contact));
+        Ok(self)
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -277,6 +296,10 @@ async fn session(
             json!({ "maxDelayedSend": 0, "submissionExtensions": {} });
         body["primaryAccounts"][SUBMISSION] = Value::from(account);
     }
+    // Web Push clients pass this key to the push service (RFC 9749).
+    if let Some(vapid) = state.push.vapid().await {
+        body["capabilities"][WEBPUSH_VAPID] = json!({ "applicationServerKey": vapid.public });
+    }
     axum::Json(body).into_response()
 }
 
@@ -319,7 +342,7 @@ fn parse_request(body: &[u8]) -> Result<Request, Response> {
     }
     if let Some(unknown) = using
         .iter()
-        .find(|u| ![CORE, MAIL, SUBMISSION].contains(&u.as_str()))
+        .find(|u| ![CORE, MAIL, SUBMISSION, WEBPUSH_VAPID].contains(&u.as_str()))
     {
         return Err(problem(
             "unknownCapability",

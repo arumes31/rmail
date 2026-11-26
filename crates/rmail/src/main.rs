@@ -711,8 +711,22 @@ async fn serve() -> Result<(), String> {
             Ok(_) => return Err("JMAP_ENABLED must be true or false".into()),
         };
         if jmap_enabled {
-            let jmap =
-                std::sync::Arc::new(rmail::jmap::JmapState::new(webmail.clone(), &device_origin));
+            // VAPID contact of push POSTs: JMAP_PUSH_CONTACT, else the postmaster.
+            let contact = std::env::var("JMAP_PUSH_CONTACT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let postmaster = rmail::mx::postmaster_address(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    );
+                    format!("mailto:{postmaster}")
+                });
+            let jmap = std::sync::Arc::new(
+                rmail::jmap::JmapState::new(webmail.clone(), &device_origin)
+                    .with_push_contact(&contact)
+                    .map_err(|error| format!("JMAP_PUSH_CONTACT: {error}"))?,
+            );
             // PushSubscription StateChanges (with a database only).
             jmap.spawn_push();
             user_router = user_router.merge(jmap.router());
