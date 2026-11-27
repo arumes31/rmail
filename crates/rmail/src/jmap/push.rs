@@ -525,6 +525,22 @@ pub(crate) async fn end_webmail_sessions(pool: sqlx::PgPool, ended: Vec<(String,
     }
 }
 
+/// Every push subscription `address` made through a webmail session
+/// (admin "sign out everywhere", sessions on any instance).
+pub(crate) async fn end_all_webmail_sessions(pool: &sqlx::PgPool, address: &str) {
+    let done = sqlx::query(
+        "DELETE FROM rmail.jmap_push_subscriptions
+         WHERE address = $1 AND strpos(credential, $2) > 0",
+    )
+    .bind(address)
+    .bind(session_line(""))
+    .execute(pool)
+    .await;
+    if done.is_err() {
+        eprintln!("rmail: the push subscriptions of signed-out sessions stay until they expire");
+    }
+}
+
 type Row = (String, String, bool, String, Option<Vec<String>>, i64);
 
 pub(super) fn push_get(context: &mut Context, args: &Args) -> Result<Value, Value> {

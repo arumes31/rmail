@@ -35,6 +35,9 @@ use crate::smtp_auth::{SmtpAuthGrant, SmtpAuthenticator};
 
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 const MAX_SESSIONS: usize = 4096;
+/// Sessions per address: a new one beyond this ends that address's oldest,
+/// so one account cannot fill [`MAX_SESSIONS`] for everyone else.
+const MAX_SESSIONS_PER_ADDRESS: usize = 20;
 
 /// How long a successful re-check of a session's grant is trusted.
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
@@ -50,6 +53,8 @@ struct UserSession {
     id: String,
     meta: SessionMeta,
     created: u64,
+    /// For revocations recorded by other instances (Unix milliseconds).
+    created_ms: u64,
     last_seen: u64,
 }
 
@@ -99,18 +104,43 @@ struct Sessions {
 }
 
 impl Sessions {
+    #[cfg(test)]
     fn issue(
         &self,
         address: &str,
         grant: Option<Arc<SmtpAuthGrant>>,
         meta: SessionMeta,
     ) -> Option<String> {
+        self.issue_ending(address, grant, meta)
+            .map(|(token, _)| token)
+    }
+
+    /// A new session's token, and the address's oldest session when this
+    /// one goes over [`MAX_SESSIONS_PER_ADDRESS`] (ended here).
+    fn issue_ending(
+        &self,
+        address: &str,
+        grant: Option<Arc<SmtpAuthGrant>>,
+        meta: SessionMeta,
+    ) -> Option<(String, Vec<Ended>)> {
         let token = crate::util::random_hex(32)?;
         let id = crate::util::random_hex(8)?;
         let created = unix_secs();
         let mut map = self.map.lock().ok()?;
         let now = Instant::now();
         map.retain(|_, session| session.expiry > now);
+        let mut ended = Vec::new();
+        let own: Vec<_> = map
+            .iter()
+            .filter(|(_, session)| session.address == address)
+            .map(|(key, session)| (session.expiry, *key))
+            .collect();
+        if own.len() >= MAX_SESSIONS_PER_ADDRESS
+            && let Some((_, oldest)) = own.into_iter().min()
+            && let Some(session) = map.remove(&oldest)
+        {
+            ended.push((session.address, session.id));
+        }
         if map.len() >= MAX_SESSIONS {
             return None;
         }
@@ -124,10 +154,11 @@ impl Sessions {
                 id,
                 meta,
                 created,
+                created_ms: crate::failure_throttle::now_ms(),
                 last_seen: created,
             },
         );
-        Some(token)
+        Some((token, ended))
     }
 
     fn get(&self, token: &str) -> Option<(String, Option<Arc<SmtpAuthGrant>>)> {
@@ -235,6 +266,17 @@ impl Sessions {
         ended
     }
 
+    /// Address, id and creation time (Unix ms) of `token`'s session.
+    fn identity(&self, token: &str) -> Option<(String, String, u64)> {
+        let map = self.map.lock().ok()?;
+        let session = map.get(&hash(token))?;
+        Some((
+            session.address.clone(),
+            session.id.clone(),
+            session.created_ms,
+        ))
+    }
+
     /// Whether a live session has this id.
     fn alive(&self, id: &str) -> bool {
         let now = Instant::now();
@@ -293,6 +335,18 @@ impl UserQuarantineState {
         let pool = self.pool.get()?.clone();
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         (!ended.is_empty()).then(|| runtime.spawn(crate::jmap::end_webmail_sessions(pool, ended)))
+    }
+
+    /// A new session; the address's oldest ends when it has too many.
+    fn issue(
+        &self,
+        address: &str,
+        grant: Option<Arc<SmtpAuthGrant>>,
+        meta: SessionMeta,
+    ) -> Option<String> {
+        let (token, ended) = self.sessions.issue_ending(address, grant, meta)?;
+        self.end_push(ended);
+        Some(token)
     }
 
     /// The signed-in webmail session's id and expiry (Unix seconds).
@@ -375,7 +429,6 @@ impl UserQuarantineState {
             ..SessionMeta::default()
         };
         let token = self
-            .sessions
             .issue(&address, Some(Arc::new(grant)), meta)
             .ok_or(crate::smtp_auth::SmtpAuthError::Busy)?;
         Ok(Some((token, address)))
@@ -408,15 +461,71 @@ impl UserQuarantineState {
     }
 
     /// End every webmail/quarantine/PIM session of `address` (admin "sign out
-    /// everywhere"); returns how many ended.
-    pub fn sign_out_everywhere(&self, address: &str) -> usize {
+    /// everywhere"), here at once and on other instances at their next
+    /// re-check, with their push subscriptions; returns how many ended here.
+    /// `None` when the shared revocation could not be recorded.
+    pub async fn sign_out_everywhere(&self, address: &str) -> Option<usize> {
         let address = address.to_ascii_lowercase();
         let ended = self
             .sessions
             .remove_where(|_, session| session.address == address);
         let count = ended.len();
-        self.end_push(ended);
-        count
+        if let Some(ending) = self.end_push(ended) {
+            let _ = ending.await;
+        }
+        self.revoke_shared(&address, "", "").await.ok()?;
+        if let Some(pool) = self.pool.get() {
+            crate::jmap::end_all_webmail_sessions(pool, &address).await;
+        }
+        Some(count)
+    }
+
+    /// Record a revocation for every instance (migration 55): `session_id`
+    /// alone, or with `""` every session of `address` older than now except
+    /// `keep_id`'s. `Ok` without a database (a single instance).
+    async fn revoke_shared(
+        &self,
+        address: &str,
+        session_id: &str,
+        keep_id: &str,
+    ) -> Result<(), ()> {
+        let Some(pool) = self.pool.get() else {
+            return Ok(());
+        };
+        let ttl = i32::try_from(SESSION_TTL.as_secs()).unwrap_or(i32::MAX);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query("SELECT rmail.webmail_session_revoke($1,$2,$3,$4)")
+                .bind(address)
+                .bind(session_id)
+                .bind(keep_id)
+                .bind(ttl)
+                .execute(pool),
+        )
+        .await
+        .map_err(|_| ())?
+        .map(|_| ())
+        .map_err(|_| ())
+    }
+
+    /// Whether another instance revoked `token`'s session; `None` when it
+    /// cannot tell (or there is no database).
+    async fn revoked_elsewhere(&self, token: &str) -> Option<bool> {
+        let pool = self.pool.get()?;
+        let (address, id, created_ms) = self.sessions.identity(token)?;
+        // shortcut: compares this instance's clock with the database's;
+        // fine while instances keep NTP time.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar::<_, bool>("SELECT rmail.webmail_session_revoked($1,$2,$3)")
+                .bind(address)
+                .bind(id)
+                .bind(i64::try_from(created_ms).unwrap_or(i64::MAX))
+                .fetch_one(pool),
+        )
+        .await
+        .ok()?
+        .ok()
     }
 
     /// Wrap every router that reads these sessions (quarantine, webmail,
@@ -453,7 +562,11 @@ async fn session_check(
         }
         let now = Instant::now();
         let verdict = match state.sessions.due(&token, now) {
-            Some(grant) => Some(state.auth.revalidate(&grant).await),
+            // Signed out on another instance, or the grant no longer holds.
+            Some(grant) => Some(match state.revoked_elsewhere(&token).await {
+                Some(true) => Ok(false),
+                _ => state.auth.revalidate(&grant).await,
+            }),
             #[cfg(test)]
             None if state.sessions.due_without_grant(&token, now) => {
                 state.revalidate_for_test.lock().ok().and_then(|v| *v)
@@ -506,7 +619,8 @@ async fn login(
         crate::failure_throttle::LoginKeys::new(client.map(|Extension(addr)| addr.0), &body.login);
     if state
         .throttle
-        .reserve_login(&keys, crate::failure_throttle::now_ms())
+        .reserve_login_shared(&keys, crate::failure_throttle::now_ms())
+        .await
         .is_err()
     {
         return reply(
@@ -546,7 +660,7 @@ async fn login(
         }
     };
     state.throttle.succeed_login(&keys);
-    match state.sessions.issue(&address, Some(Arc::new(grant)), meta) {
+    match state.issue(&address, Some(Arc::new(grant)), meta) {
         Some(token) => Json(json!({ "token": token, "address": address })).into_response(),
         None => reply(StatusCode::SERVICE_UNAVAILABLE, "too many sessions"),
     }
@@ -578,6 +692,20 @@ async fn revoke_session(
             let _ = ending.await;
         }
         StatusCode::NO_CONTENT.into_response()
+    } else if state.pool.get().is_some()
+        && (1..=64).contains(&id.len())
+        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        // It may live on another instance: it ends at its next re-check.
+        match state.revoke_shared(&address, &id, "").await {
+            Ok(()) => {
+                if let Some(ending) = state.end_push(vec![(address, id)]) {
+                    let _ = ending.await;
+                }
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Err(()) => reply(StatusCode::SERVICE_UNAVAILABLE, "sessions unavailable"),
+        }
     } else {
         reply(StatusCode::NOT_FOUND, "no such session")
     }
@@ -593,7 +721,15 @@ async fn revoke_other_sessions(
     if let Some(ending) = state.end_push(state.sessions.revoke_others(&address, Some(token))) {
         let _ = ending.await;
     }
-    StatusCode::NO_CONTENT.into_response()
+    // And on other instances, keeping this one.
+    let keep = state
+        .session_id(&headers)
+        .map(|(id, _)| id)
+        .unwrap_or_default();
+    match state.revoke_shared(&address, "", &keep).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(()) => reply(StatusCode::SERVICE_UNAVAILABLE, "sessions unavailable"),
+    }
 }
 
 async fn logout(State(state): State<Arc<UserQuarantineState>>, headers: HeaderMap) -> Response {
@@ -864,6 +1000,39 @@ mod tests {
         assert!(text.contains("https://mx.test/quarantine/"));
         assert!(text.contains("- Prize | from spam@bad.example | score 9.0"));
         assert!(!text.contains("out@remote.example"));
+    }
+
+    #[test]
+    fn one_address_cannot_fill_the_session_store() {
+        let sessions = Sessions::default();
+        let first = sessions
+            .issue_ending("ann@example.test", None, SessionMeta::default())
+            .unwrap();
+        assert!(first.1.is_empty());
+        for _ in 1..MAX_SESSIONS_PER_ADDRESS {
+            assert!(
+                sessions
+                    .issue_ending("ann@example.test", None, SessionMeta::default())
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+        }
+        let (_, ended) = sessions
+            .issue_ending("ann@example.test", None, SessionMeta::default())
+            .unwrap();
+        assert_eq!(ended.len(), 1, "the oldest session ends");
+        assert_eq!(ended[0].0, "ann@example.test");
+        assert!(sessions.get(&first.0).is_none());
+        assert_eq!(
+            sessions.list("ann@example.test", "").len(),
+            MAX_SESSIONS_PER_ADDRESS
+        );
+        assert!(
+            sessions
+                .issue("bob@example.test", None, SessionMeta::default())
+                .is_some()
+        );
     }
 
     #[test]

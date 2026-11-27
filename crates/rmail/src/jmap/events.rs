@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
-use super::{ClientAddr, JmapState, account_id, client_ip, unauthorized};
+use super::{ClientAddr, JmapState, account_id, client_ip};
 use crate::imap::Mailbox;
 use crate::user_mailbox::UserMailbox;
 
@@ -174,8 +174,9 @@ pub(super) async fn event_source(
     if state.cross_site(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some((address, _)) = state.sign_in(&headers, client_ip(client)).await else {
-        return unauthorized();
+    let (address, _) = match state.sign_in(&headers, client_ip(client)).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return response,
     };
     let types = match query.get("types").map(String::as_str) {
         None | Some("*") => None,

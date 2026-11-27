@@ -156,8 +156,8 @@ because they need DNS and signature downloads.
 - **Step-up for destructive admin actions**: deleting anything, emptying a
   mailbox, wiping a mobile device or flushing Redis needs the admin's password
   (and TOTP code) proven in the last 5 minutes (`POST
-  /api/v1/admin/session/reauth`); the admin center asks for it and retries.
-  API tokens are not asked. App passwords: at most 20 created per mailbox per
+  /api/v1/admin/session/reauth`, also open to domain admins); the admin
+  center asks for it and retries. API tokens are not asked. App passwords: at most 20 created per mailbox per
   hour (webmail, device setup and admin center together).
 - **`ADMIN_REQUIRE_MFA`** (default `true`): an admin who signs in with a
   password and has no TOTP gets a session that can only turn on TOTP or add a
@@ -172,7 +172,10 @@ because they need DNS and signature downloads.
   address changed), start rmail with **`ADMIN_IP_ALLOWLIST=off`**, fix the
   list, and remove the variable again. The same page sets the failed sign-in
   lockout (attempts, window, block time) and lists security alerts; every
-  admin change is in the audit log (permissions > audit log).
+  admin change is in the audit log (permissions > audit log). Instances
+  sharing the database re-read these settings every 30 s (and on reload >
+  settings). Each admin account holds at most 10 sessions (a new sign-in
+  ends its oldest), each mailbox at most 20 webmail sessions.
 - **App passwords** (mailbox > App passwords): up to five extra passwords per
   mailbox for IMAP, POP3, ManageSieve, SMTP submission, CalDAV/CardDAV and
   ActiveSync, shown once and revocable one by one. They never sign in to the
@@ -763,8 +766,9 @@ dependency/            Dependency inventory and CVE audit
   ActiveSync; written at most once a minute per mailbox). "Open" shows a
   detail page with overview, aliases, forwarding, the user's filter script
   (read-only), ActiveSync devices, sign-ins and shared access. **Sign out
-  everywhere** ends the mailbox's webmail sessions and imported passkey
-  session passwords; IMAP, POP3, SMTP, DAV and ActiveSync apps with a saved
+  everywhere** ends the mailbox's webmail sessions (on other instances
+  sharing the database within a minute, at their next check) and imported
+  passkey session passwords; IMAP, POP3, SMTP, DAV and ActiveSync apps with a saved
   password keep working until the password changes. **Shared mailboxes**: an
   admin lets other mailboxes open one read-only in their webmail (mailbox
   switcher at the top; no sending as it, no changes to its messages).
@@ -849,7 +853,12 @@ dependency/            Dependency inventory and CVE audit
   `POST /jmap/upload/{accountId}/` and `GET /jmap/eventsource/`. Sign-in is
   HTTP Basic with the mailbox address and password or an app password (same
   login throttle as DAV/ActiveSync), or `Bearer` with a webmail session
-  token. Supported: Core/echo, Mailbox/get, Mailbox/set (create,
+  token. For HTTP Basic (JMAP, DAV, ActiveSync) a verified password is
+  remembered in memory for 5 minutes as a hash, so a syncing phone is not
+  hashed again on every request; each request still checks the credential
+  (a new password, a revoked app password or a disabled mailbox end it at
+  once). When the password store cannot answer (down or busy) the reply is
+  `503` with `Retry-After`, never a `401`. Supported: Core/echo, Mailbox/get, Mailbox/set (create,
   (un)subscribe, destroy; `mailboxHasChild`/`mailboxHasEmail` unless
   `onDestroyRemoveEmails`; a folder that cannot be read is never destroyed;
   the Inbox stays; names cannot contain `.`, the folder delimiter; no rename
@@ -1064,6 +1073,9 @@ Never point these variables at a database or scanner that holds real data.
   kept out of errors and `Debug` output, and password buffers are zeroized.
 - Logins are checked in constant time and failed attempts are throttled with
   one shared budget across SMTP AUTH, IMAP, POP3, ManageSieve, DAV and webmail.
+  Instances sharing one database count failures and IMAP/POP3/ManageSieve
+  bans in PostgreSQL too (migration 55), so the limits hold across them; a
+  lifted ban is lifted everywhere.
 - Service roles get only the privileges they need; migrations run under a
   separate role.
 - Dependencies are locked in `Cargo.lock`; container images are pinned by

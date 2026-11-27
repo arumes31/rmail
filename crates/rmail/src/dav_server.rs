@@ -190,10 +190,10 @@ async fn legacy_redirect(State(state): State<Arc<DavState>>, request: Request) -
         .extensions()
         .get::<crate::http_guard::ClientAddr>()
         .map(|addr| addr.0);
-    let Some((address, _)) =
-        basic_sign_in(&state.auth, &state.throttle, request.headers(), client).await
-    else {
-        return unauthorized();
+    let address = match basic_sign_in(&state.auth, &state.throttle, request.headers(), client).await
+    {
+        Ok((address, _)) => address,
+        Err(error) => return error.response(unauthorized),
     };
     let shared = legacy_share_path(&state.root, path)
         .filter(|(sharee, _)| *sharee == address)
@@ -566,59 +566,106 @@ fn unauthorized() -> Response {
     response
 }
 
-/// HTTP Basic sign-in with mailbox credentials (DAV, ActiveSync): the
+/// Why [`basic_sign_in`] let nobody in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignInError {
+    /// Missing or wrong credentials, a disabled mailbox, or throttled: 401.
+    Denied,
+    /// No verdict (store down or busy): 503 with `Retry-After`, never 401,
+    /// so clients do not take it for a wrong password.
+    Unavailable,
+}
+
+impl SignInError {
+    /// The response: `denied` (the caller's 401 with its realm) or 503.
+    pub(crate) fn response(self, denied: fn() -> Response) -> Response {
+        match self {
+            Self::Denied => denied(),
+            Self::Unavailable => {
+                let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+                response
+            }
+        }
+    }
+}
+
+/// HTTP Basic sign-in with mailbox credentials (DAV, ActiveSync, JMAP): the
 /// canonical address and the grant for sending. Failures are throttled per
 /// client and login ([`crate::failure_throttle::LoginKeys`]); disabled
 /// mailboxes are refused. `client` is the guard's resolved client address.
+/// A verified password is remembered for a few minutes and re-checked with
+/// one query per request ([`SmtpAuthenticator::recall_verified`]), so a
+/// syncing phone does not queue for password hashing on every request.
 pub(crate) async fn basic_sign_in(
     auth: &SmtpAuthenticator,
     throttle: &crate::failure_throttle::FailureThrottle,
     headers: &HeaderMap,
     client: Option<std::net::IpAddr>,
-) -> Option<(String, crate::smtp_auth::SmtpAuthGrant)> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let encoded = value.strip_prefix("Basic ")?;
+) -> Result<(String, crate::smtp_auth::SmtpAuthGrant), SignInError> {
+    use crate::smtp_auth::SmtpAuthError;
+    use SignInError::{Denied, Unavailable};
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(Denied)?;
+    let encoded = value.strip_prefix("Basic ").ok_or(Denied)?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
-        .ok()?;
+        .map_err(|_| Denied)?;
     let decoded = zeroize::Zeroizing::new(decoded);
-    let colon = decoded.iter().position(|b| *b == b':')?;
+    let colon = decoded.iter().position(|b| *b == b':').ok_or(Denied)?;
     let login = std::str::from_utf8(&decoded[..colon])
-        .ok()?
+        .map_err(|_| Denied)?
         .trim()
         .to_ascii_lowercase();
     let password = &decoded[colon + 1..];
+    let key: [u8; 32] = Sha256::new()
+        .chain_update(login.as_bytes())
+        .chain_update([0])
+        .chain_update(password)
+        .finalize()
+        .into();
+    match auth.recall_verified(&key).await {
+        Ok(Some((grant, context))) => return Ok((context.address().to_ascii_lowercase(), grant)),
+        Ok(None) => {}
+        Err(_) => return Err(Unavailable),
+    }
     let keys = crate::failure_throttle::LoginKeys::new(client, &login);
     throttle
-        .reserve_login(&keys, crate::failure_throttle::now_ms())
-        .ok()?;
+        .reserve_login_shared(&keys, crate::failure_throttle::now_ms())
+        .await
+        .map_err(|_| Denied)?;
     let grant = match auth.authenticate_mail_client(&login, password).await {
         Ok(Some(grant)) => grant,
         Ok(None)
         | Err(
-            crate::smtp_auth::SmtpAuthError::InvalidInput
-            | crate::smtp_auth::SmtpAuthError::LimitExceeded
-            | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
-        ) => return None,
+            SmtpAuthError::InvalidInput
+            | SmtpAuthError::LimitExceeded
+            | SmtpAuthError::UnsupportedCredential,
+        ) => return Err(Denied),
         // No verdict (backend down or busy): do not count it as a failure.
         Err(_) => {
             throttle.release_login(&keys);
-            return None;
+            return Err(Unavailable);
         }
     };
     let context = match auth.read_sender_context(&grant).await {
         Ok(Some(context)) => context,
-        Ok(None) => return None,
+        Ok(None) => return Err(Denied),
         Err(_) => {
             throttle.release_login(&keys);
-            return None;
+            return Err(Unavailable);
         }
     };
     if context.disabled() == Some(true) {
-        return None;
+        return Err(Denied);
     }
     throttle.succeed_login(&keys);
-    Some((context.address().to_ascii_lowercase(), grant))
+    auth.remember_verified(key, &grant);
+    Ok((context.address().to_ascii_lowercase(), grant))
 }
 
 /// Parsed `/dav/...` path.
@@ -1095,9 +1142,9 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
         .extensions()
         .get::<crate::http_guard::ClientAddr>()
         .map(|addr| addr.0);
-    let Some((user, grant)) = basic_sign_in(&state.auth, &state.throttle, &headers, client).await
-    else {
-        return unauthorized();
+    let (user, grant) = match basic_sign_in(&state.auth, &state.throttle, &headers, client).await {
+        Ok(signed_in) => signed_in,
+        Err(error) => return error.response(unauthorized),
     };
     let Some(target) = parse_target(&path) else {
         return StatusCode::NOT_FOUND.into_response();

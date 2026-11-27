@@ -267,12 +267,25 @@ pub enum SmtpAuthError {
     UnsupportedCredential,
 }
 
+/// How long a verified HTTP Basic password is remembered
+/// ([`SmtpAuthenticator::recall_verified`]) before it is hashed again.
+const VERIFIED_TTL: Duration = Duration::from_secs(300);
+const VERIFIED_MAX: usize = 4096;
+/// Concurrent re-checks of remembered passwords (a query each, no hashing).
+const RECHECK_PERMITS: usize = 32;
+
+/// Key (SHA-256 of login and password) -> credential binding, when stored.
+type VerifiedCache = std::collections::HashMap<[u8; 32], (String, std::time::Instant)>;
+
 #[derive(Clone)]
 pub struct SmtpAuthenticator {
     options: PgConnectOptions,
     policy: SmtpAuthPolicy,
     permits: Arc<Semaphore>,
     issuer: Arc<()>,
+    /// Shared by clones, like the permits.
+    verified: Arc<std::sync::Mutex<VerifiedCache>>,
+    recheck_permits: Arc<Semaphore>,
 }
 impl SmtpAuthenticator {
     /// Clone one configured backend for the service. New instances have
@@ -307,7 +320,71 @@ impl SmtpAuthenticator {
             policy,
             permits,
             issuer: Arc::new(()),
+            verified: Arc::default(),
+            recheck_permits: Arc::new(Semaphore::new(RECHECK_PERMITS)),
         })
+    }
+
+    /// Remember that the password behind `key` (a hash of login and
+    /// password, never the password) proved `grant`, for [`VERIFIED_TTL`].
+    pub(crate) fn remember_verified(&self, key: [u8; 32], grant: &SmtpAuthGrant) {
+        let Ok(mut verified) = self.verified.lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if verified.len() >= VERIFIED_MAX {
+            verified.retain(|_, (_, at)| now.duration_since(*at) < VERIFIED_TTL);
+        }
+        if verified.len() < VERIFIED_MAX {
+            verified.insert(key, (grant.binding(), now));
+        }
+    }
+
+    fn forget_verified(&self, key: &[u8; 32]) {
+        if let Ok(mut verified) = self.verified.lock() {
+            verified.remove(key);
+        }
+    }
+
+    /// The grant and account of a password remembered by
+    /// [`Self::remember_verified`], re-checked now with one query and no
+    /// hashing: a changed password, a revoked app password or a disabled
+    /// mailbox forget it. `Ok(None)`: nothing (valid) remembered, verify the
+    /// password; `Err` when the store cannot tell.
+    pub(crate) async fn recall_verified(
+        &self,
+        key: &[u8; 32],
+    ) -> Result<Option<(SmtpAuthGrant, SenderContext)>, SmtpAuthError> {
+        let remembered = self.verified.lock().ok().and_then(|verified| {
+            verified
+                .get(key)
+                .filter(|(_, at)| at.elapsed() < VERIFIED_TTL)
+                .map(|(binding, _)| binding.clone())
+        });
+        let Some((address, identity, origin)) = remembered.as_deref().and_then(parse_binding)
+        else {
+            self.forget_verified(key);
+            return Ok(None);
+        };
+        // Only checked below, never handed out unchecked.
+        let grant = SmtpAuthGrant {
+            address,
+            identity,
+            origin,
+            issuer: self.issuer.clone(),
+        };
+        let _permit = self
+            .recheck_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        match self.sender_context_unpermitted(&grant).await? {
+            Some(context) if context.disabled() == Some(false) => Ok(Some((grant, context))),
+            _ => {
+                self.forget_verified(key);
+                Ok(None)
+            }
+        }
     }
 
     /// Verify all bounded credential sources, then freshly validate their auth
@@ -613,12 +690,20 @@ impl SmtpAuthenticator {
         if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
             return Ok(None);
         }
-        let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
             .permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
+        self.sender_context_unpermitted(grant).await
+    }
+
+    /// [`Self::read_sender_context`] without its permit (the caller's).
+    async fn sender_context_unpermitted(
+        &self,
+        grant: &SmtpAuthGrant,
+    ) -> Result<Option<SenderContext>, SmtpAuthError> {
+        let deadline = Instant::now() + self.policy.total_timeout;
         let (kind, id) = grant.origin.source.kind_id();
         let result = timeout_at(deadline, async {
             let mut connection = PgConnection::connect_with(&self.options)
@@ -1026,6 +1111,43 @@ mod tests {
         ] {
             assert!(parse_binding(junk).is_none(), "{junk}");
         }
+    }
+
+    #[tokio::test]
+    async fn remembered_passwords_skip_hashing_but_are_rechecked() {
+        let url = "postgres://user:password@127.0.0.1:1/rmail";
+        let auth = SmtpAuthenticator::new(url, SmtpAuthPolicy::default()).unwrap();
+        let grant = SmtpAuthGrant {
+            address: "synthetic@example.invalid".into(),
+            identity: GrantIdentity {
+                generation_id: 1,
+                account_version: 2,
+                generation_version: 3,
+                activation_version: 4,
+            },
+            origin: CredentialOrigin {
+                source: CredentialSource::Main,
+                version: 5,
+            },
+            issuer: auth.issuer.clone(),
+        };
+        assert!(matches!(auth.recall_verified(&[1; 32]).await, Ok(None)));
+        auth.clone().remember_verified([1; 32], &grant);
+        // Every hashing permit is taken (a burst of sign-ins): a remembered
+        // password still reaches its re-check, which here cannot tell.
+        let _held = auth.permits.clone().acquire_many_owned(4).await.unwrap();
+        assert!(matches!(
+            auth.recall_verified(&[1; 32]).await,
+            Err(SmtpAuthError::Unavailable | SmtpAuthError::Timeout)
+        ));
+        assert!(matches!(auth.recall_verified(&[2; 32]).await, Ok(None)));
+        // Bounded: a full cache takes nothing new until entries expire.
+        for n in 0..VERIFIED_MAX + 10 {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            auth.remember_verified(key, &grant);
+        }
+        assert_eq!(auth.verified.lock().unwrap().len(), VERIFIED_MAX);
     }
 
     #[tokio::test]

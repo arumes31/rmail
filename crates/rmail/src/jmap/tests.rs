@@ -423,8 +423,9 @@ async fn session_needs_sign_in_and_describes_the_account() {
             .unwrap()
             .starts_with("Basic")
     );
-    // Basic credentials the (unreachable) auth store cannot confirm.
-    let (status, _, _) = call(
+    // Basic credentials the (unreachable) auth store cannot confirm: no
+    // verdict is 503 with Retry-After, never a "wrong password" 401.
+    let (status, _, headers) = call(
         &router,
         "GET",
         "/.well-known/jmap",
@@ -432,7 +433,9 @@ async fn session_needs_sign_in_and_describes_the_account() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    assert!(!headers.contains_key(header::WWW_AUTHENTICATE));
     let (status, _, _) = call(&router, "POST", "/jmap/api", None, Some("{}".into())).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
