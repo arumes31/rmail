@@ -2417,7 +2417,6 @@ dependencies = [
 name = "rmail-tls"
 version = "0.1.0"
 dependencies = [
- "libc",
  "p256",
  "pem",
  "rcgen",
