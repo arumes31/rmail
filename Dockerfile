@@ -25,7 +25,10 @@ LABEL org.opencontainers.image.title="Rmail import" \
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /build/target/release/rmail-import /usr/local/bin/rmail-import
 COPY LICENSES/ /usr/share/doc/rmail/licenses/
-RUN groupadd --gid 10001 rmail \
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 rmail \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data --shell /usr/sbin/nologin rmail
 USER 10001:10001
 WORKDIR /data
@@ -37,7 +40,11 @@ LABEL org.opencontainers.image.title="Rmail" \
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /build/target/release/rmail /usr/local/bin/rmail
 COPY LICENSES/ /usr/share/doc/rmail/licenses/
-RUN groupadd --gid 10001 rmail \
+# Debian security fixes published after the pinned base image (Trivy gate).
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 rmail \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data --shell /usr/sbin/nologin rmail \
     && mkdir /data \
     && chown 10001:10001 /data
