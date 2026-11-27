@@ -892,10 +892,18 @@ impl RecipientSink for SubmitSink {
         self.limit_failure(recipients)
     }
 
-    fn rcpt(&mut self, _address: &str) -> RcptResult {
+    fn rcpt(&mut self, address: &str) -> RcptResult {
         // MAIL already required a valid account; submission relays anywhere.
         if self.account.is_none() {
             return RcptResult::Rejected(Failure::new(530, "5.7.0", "Authentication required"));
+        }
+        // Refused here, not as a 451 for the whole message at DATA.
+        if !crate::queue_spool::valid_recipient(address) {
+            return RcptResult::Rejected(Failure::new(
+                553,
+                "5.1.3",
+                "Bad recipient address syntax",
+            ));
         }
         RcptResult::Accepted
     }
