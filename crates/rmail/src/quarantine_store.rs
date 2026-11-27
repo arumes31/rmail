@@ -364,7 +364,7 @@ pub fn import_legacy(
                         [
                             format!("Authentication-Results: {authserv_id}; none\r\n").as_bytes(),
                             &crate::mx::strip_own_authentication_results(
-                                &crlf(&message),
+                                &crate::maildir_mailbox::bare_lf_to_crlf(message),
                                 authserv_id,
                             ),
                         ]
@@ -386,18 +386,6 @@ pub fn import_legacy(
         }
     }
     Ok((imported, skipped))
-}
-
-/// Bare LF line ends to CRLF (the queue and the summary expect CRLF).
-fn crlf(message: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(message.len() + message.len() / 32);
-    for (i, &b) in message.iter().enumerate() {
-        if b == b'\n' && (i == 0 || message[i - 1] != b'\r') {
-            out.push(b'\r');
-        }
-        out.push(b);
-    }
-    out
 }
 
 fn holds_for(job: &QueueJob, recipient: &str) -> bool {
