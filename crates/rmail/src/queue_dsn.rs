@@ -373,9 +373,9 @@ fn dsn_job_id(kind: &str, job_id: &str, index: usize) -> String {
 }
 
 fn original_headers(job: &QueueJob, max_headers: usize) -> Vec<(String, String)> {
-    // Unfolded, names in their original case. Any line that is not a header,
-    // or more than `max_headers` fields, quotes none; `render` checks each
-    // field and drops them all if one is unsafe.
+    // Unfolded, names in their original case, at most `max_headers` fields.
+    // Any line that is not a header quotes none; `render` checks each field
+    // and drops them all if one is unsafe.
     let Ok(head) = std::str::from_utf8(crate::mime::split(&job.payload).0) else {
         return Vec::new();
     };
@@ -390,9 +390,11 @@ fn original_headers(job: &QueueJob, max_headers: usize) -> Vec<(String, String)>
             };
             value.push(' ');
             value.push_str(line.trim_start_matches([' ', '\t']));
-        } else if let Some((name, value)) = line.split_once(':')
-            && headers.len() < max_headers
-        {
+        } else if let Some((name, value)) = line.split_once(':') {
+            if headers.len() == max_headers {
+                // Real mail often has more fields: quote the first ones.
+                break;
+            }
             headers.push((
                 name.to_owned(),
                 value.trim_start_matches([' ', '\t']).to_owned(),
@@ -500,7 +502,10 @@ mod tests {
                 ("Subject".to_owned(), "s".to_owned())
             ]
         );
-        assert!(original_headers(&job, 1).is_empty());
+        assert_eq!(
+            original_headers(&job, 1),
+            [("X-Mixed-Case".to_owned(), "one two".to_owned())]
+        );
         job.payload = b" folded first\r\nSubject: s\r\n\r\n".to_vec();
         assert!(original_headers(&job, 8).is_empty());
     }
