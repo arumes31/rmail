@@ -343,8 +343,9 @@ impl Maildir {
         if fs::symlink_metadata(&target).is_ok() {
             return Err(MaildirError::Conflict);
         }
+        // No directory fsync per message (STORE 1:* would do thousands): a
+        // caller storing new mail calls [`Self::sync`] once.
         fs::rename(&source, &target).map_err(|_| MaildirError::Io)?;
-        sync_dir(&self.root.join("cur"));
         Ok(MaildirEntry {
             path: target,
             unique: entry.unique.clone(),
@@ -405,8 +406,14 @@ impl Maildir {
             return Err(MaildirError::InvalidRoot);
         }
         fs::remove_file(&entry.path).map_err(|_| MaildirError::Io)?;
-        sync_dir(&directory);
         Ok(())
+    }
+
+    /// Make the renames and removals in `new/` and `cur/` durable (once
+    /// after a batch; [`Self::set_flags`] and [`Self::remove`] do not).
+    pub fn sync(&self) {
+        sync_dir(&self.root.join("new"));
+        sync_dir(&self.root.join("cur"));
     }
 }
 

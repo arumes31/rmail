@@ -488,6 +488,7 @@ pub(crate) fn file_copy_named(
     maildir
         .set_flags(&entry, flags, limits)
         .map_err(|_| MailboxError::Unavailable)?;
+    maildir.sync();
     Ok(entry.unique)
 }
 

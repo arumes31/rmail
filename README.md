@@ -604,7 +604,8 @@ dependency/            Dependency inventory and CVE audit
   folder, assigned when a listing sees a flag change or expunge by any
   writer: IMAP, webmail, ActiveSync, POP3, delivery, Sieve, admin tools),
   SORT, THREAD=ORDEREDSUBJECT/REFERENCES, QUOTA (the operator's user and
-  domain quotas, read-only), METADATA (mailbox and server annotations,
+  domain quotas, read-only; a COPY into Trash may go up to a tenth over
+  them, so a full mailbox can still delete), METADATA (mailbox and server annotations,
   stored in the folder), ACL read side (MYRIGHTS/GETACL/LISTRIGHTS),
   LIST-EXTENDED, LIST-STATUS, STATUS=SIZE, LITERAL+, plus MOVE, IDLE,
   UIDPLUS, NAMESPACE, ID, ENABLE, SPECIAL-USE and CHILDREN. Mailboxes an
@@ -660,8 +661,9 @@ dependency/            Dependency inventory and CVE audit
   (ANNOTATION entry value.priv|value.shared)`, `APPEND ... ANNOTATION
   (...)`, `SELECT ... (ANNOTATE)` for unsolicited change reports and the
   `[ANNOTATIONS 65536]` code (READ-ONLY for EXAMINE and shared mailboxes).
-  Values are at most 64 KiB (`[ANNOTATE TOOBIG]`), 64 per message
-  (`[ANNOTATE TOOMANY]`); `.priv` values belong to the signed-in user, so a
+  Values are at most 64 KiB (`[ANNOTATE TOOBIG]`), 64 per message and
+  16 MiB or 100,000 values per mailbox owner in all (`[ANNOTATE TOOMANY]`);
+  `.priv` values belong to the signed-in user, so a
   shared mailbox shows its owner's `.shared` values and the reader's own
   `.priv` ones, never the owner's. COPY and MOVE carry them (a MOVE keeps
   every reader's values; COPY out of a shared mailbox too), and expunges,

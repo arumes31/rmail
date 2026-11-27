@@ -8,9 +8,10 @@
 //! bounded by the adapter limits. Every read/flag/delete goes through the
 //! symlink-safe Maildir helpers.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::imap::{
@@ -64,6 +65,9 @@ pub struct MaildirMailbox {
     /// Mailbox, UID and path of the last APPEND, so INTERNALDATE is set
     /// without listing the folder again.
     last_append: Option<(String, u32, PathBuf)>,
+    /// Mailbox and UID -> path from the last fallback listing (see
+    /// `current_path`), dropped by each snapshot.
+    paths: Mutex<Option<(String, HashMap<u32, PathBuf>)>>,
 }
 
 impl MaildirMailbox {
@@ -81,6 +85,7 @@ impl MaildirMailbox {
             limits,
             subscriptions,
             last_append: None,
+            paths: Mutex::default(),
         })
     }
 
@@ -128,10 +133,10 @@ impl MaildirMailbox {
         let mut seen = HashSet::new();
         let mut entries = Vec::with_capacity(listing.entries.len());
         for entry in listing.entries {
-            let uid = *map
-                .uids
-                .get(&entry.unique)
-                .ok_or(MailboxError::Unavailable)?;
+            // No UID: the file went away after the listing (see uidlist::sync).
+            let Some(&uid) = map.uids.get(&entry.unique) else {
+                continue;
+            };
             // The same message briefly in new/ and cur/: keep one.
             if seen.insert(uid) {
                 entries.push((uid, entry));
@@ -173,10 +178,40 @@ impl MaildirMailbox {
             return Ok(raw);
         }
         // A flag change renames the file; then look it up by UID again.
-        let (_, entry) = self
-            .find_entry(mailbox, message.uid)?
+        let path = self
+            .current_path(mailbox, message.uid)?
             .ok_or(MailboxError::Unavailable)?;
-        read(&entry.path).map_err(|_| MailboxError::Unavailable)
+        read(&path).map_err(|_| MailboxError::Unavailable)
+    }
+
+    /// The path of `uid` now, for a message whose snapshot path is gone. The
+    /// first miss lists the folder; later misses reuse that map, so a command
+    /// over many files renamed by another writer lists the folder once, not
+    /// once per message. A UID the map lacks counts as gone.
+    fn current_path(&self, mailbox: &str, uid: u32) -> Result<Option<PathBuf>, MailboxError> {
+        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((listed, map)) = paths.as_ref()
+            && listed == mailbox
+        {
+            match map.get(&uid) {
+                Some(path) if path.is_file() => return Ok(Some(path.clone())),
+                None => return Ok(None),
+                // Renamed again since: list once more.
+                Some(_) => {}
+            }
+        }
+        *paths = None;
+        let Some(folder) = self.listing(mailbox)? else {
+            return Ok(None);
+        };
+        let map: HashMap<u32, PathBuf> = folder
+            .entries
+            .into_iter()
+            .map(|(uid, entry)| (uid, entry.path))
+            .collect();
+        let found = map.get(&uid).cloned();
+        *paths = Some((mailbox.to_owned(), map));
+        Ok(found)
     }
 
     fn apply_flags(
@@ -368,6 +403,8 @@ impl Mailbox for MaildirMailbox {
     }
 
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError> {
+        // Messages of this snapshot may postdate the fallback map.
+        *self.paths.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let Some(folder) = self.listing(mailbox)? else {
             return Ok(None);
         };
@@ -511,19 +548,29 @@ impl Mailbox for MaildirMailbox {
         message: &Message,
         update: &FlagUpdate,
     ) -> Result<Option<Vec<String>>, MailboxError> {
+        let Some(directory) = self.mailbox_directory(mailbox)? else {
+            return Ok(None);
+        };
+        let maildir = Maildir::open(directory).map_err(|_| MailboxError::Unavailable)?;
         if let Some(path) = message.source.as_deref()
-            && let Some(directory) = self.mailbox_directory(mailbox)?
-            && let Ok(maildir) = Maildir::open(directory)
             && let Some(entry) = maildir.entry_at(path, self.maildir_limits())
             && let Ok(flags) = self.apply_flags(&maildir, &entry, update)
         {
             return Ok(Some(flags));
         }
-        self.store_flags(mailbox, message.uid, update)
+        let Some(entry) = self
+            .current_path(mailbox, message.uid)?
+            .and_then(|path| maildir.entry_at(&path, self.maildir_limits()))
+        else {
+            return Ok(None);
+        };
+        self.apply_flags(&maildir, &entry, update).map(Some)
     }
 
     /// One listing without building and sorting a message per file.
     fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
+        // Like a snapshot, this may hand out a UID the fallback map predates.
+        *self.paths.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let Some((maildir, entry)) = self.find_entry(mailbox, uid)? else {
             return Ok(None);
         };
@@ -558,6 +605,27 @@ impl Mailbox for MaildirMailbox {
         Some(token)
     }
 
+    /// Those of `uids` (of UIDVALIDITY `validity`) the folder's UID list no
+    /// longer holds: expunged by any writer, never just missed by a listing.
+    fn expunged(
+        &self,
+        mailbox: &str,
+        validity: u32,
+        uids: &[u32],
+    ) -> Result<Vec<u32>, MailboxError> {
+        let directory = self
+            .mailbox_directory(mailbox)?
+            .ok_or(MailboxError::NotFound)?;
+        match crate::uidlist::known(&directory).map_err(uidlist_error)? {
+            Some((current, known)) if current == validity => Ok(uids
+                .iter()
+                .copied()
+                .filter(|uid| !known.contains(uid))
+                .collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
         let Some(folder) = self.listing(mailbox)? else {
             return Ok(Vec::new());
@@ -576,6 +644,9 @@ impl Mailbox for MaildirMailbox {
             }
             removed.push(*uid);
             gone.extend(file_name(entry));
+        }
+        if !removed.is_empty() {
+            folder.maildir.sync();
         }
         // Forget what was removed even when a later file failed.
         crate::uidlist::forget(folder.maildir.root(), &gone).map_err(uidlist_error)?;
@@ -706,7 +777,10 @@ impl Mailbox for MaildirMailbox {
             delivered
         } else {
             match target.set_flags(&delivered, &letters, self.maildir_limits()) {
-                Ok(stored) => stored,
+                Ok(stored) => {
+                    target.sync();
+                    stored
+                }
                 Err(_) => {
                     // NO to the client, so no copy may stay behind for its retry.
                     // `set_flags` fails only before its rename: the file is still here.
@@ -716,12 +790,23 @@ impl Mailbox for MaildirMailbox {
             }
         };
         // A UID for just this file: sync never drops the other listed entries.
-        let name = file_name(&stored).ok_or(MailboxError::Unavailable)?;
-        let map = crate::uidlist::sync(target.root(), &[name]).map_err(uidlist_error)?;
-        let uid = *map
-            .uids
-            .get(&stored.unique)
-            .ok_or(MailboxError::Unavailable)?;
+        let uid = file_name(&stored)
+            .ok_or(MailboxError::Unavailable)
+            .and_then(|name| crate::uidlist::sync(target.root(), &[name]).map_err(uidlist_error))
+            .and_then(|map| {
+                map.uids
+                    .get(&stored.unique)
+                    .copied()
+                    .ok_or(MailboxError::Unavailable)
+            });
+        let uid = match uid {
+            Ok(uid) => uid,
+            Err(error) => {
+                // As above: the client's retry must not find a copy already here.
+                let _ = target.remove(&stored);
+                return Err(error);
+            }
+        };
         self.last_append = Some((mailbox.to_owned(), uid, stored.path));
         Ok(uid)
     }
@@ -776,27 +861,6 @@ impl MaildirMailbox {
         crate::modseq::touch(&directory, validity, uids)
             .map(drop)
             .map_err(uidlist_error)
-    }
-
-    /// Those of `uids` (of UIDVALIDITY `validity`) the folder's UID list no
-    /// longer holds: expunged by any writer, never just missed by a listing.
-    pub fn expunged(
-        &self,
-        mailbox: &str,
-        validity: u32,
-        uids: &[u32],
-    ) -> Result<Vec<u32>, MailboxError> {
-        let directory = self
-            .mailbox_directory(mailbox)?
-            .ok_or(MailboxError::NotFound)?;
-        match crate::uidlist::known(&directory).map_err(uidlist_error)? {
-            Some((current, known)) if current == validity => Ok(uids
-                .iter()
-                .copied()
-                .filter(|uid| !known.contains(uid))
-                .collect()),
-            _ => Ok(Vec::new()),
-        }
     }
 
     /// COPY/MOVE that also hands out the target UIDs (UIDVALIDITY and
@@ -859,6 +923,7 @@ impl MaildirMailbox {
         }
         let mut handled = Vec::new();
         let mut moved = Vec::new();
+        let mut copies = Vec::new();
         // (source UID, unique name, file name in the target).
         let mut placed: Vec<(u32, String, String)> = Vec::new();
         for (uid, entry, letters) in planned {
@@ -888,20 +953,24 @@ impl MaildirMailbox {
                     placed.push((uid, entry.unique.clone(), stored.to_owned()));
                 }
             } else {
-                let raw = fs::read(&entry.path).map_err(|_| MailboxError::Unavailable)?;
-                let mut copied = target
-                    .deliver(&raw, self.maildir_limits())
-                    .map_err(|_| MailboxError::Limit)?;
-                if !letters.is_empty() {
-                    copied = target
-                        .set_flags(&copied, &letters, self.maildir_limits())
-                        .map_err(|_| MailboxError::Unavailable)?;
-                }
-                if let Some(stored) = file_name(&copied) {
-                    placed.push((uid, copied.unique.clone(), stored.to_owned()));
+                match copy_file(&target, entry, &letters, self.maildir_limits()) {
+                    Ok(copied) => {
+                        if let Some(stored) = file_name(&copied) {
+                            placed.push((uid, copied.unique.clone(), stored.to_owned()));
+                        }
+                        copies.push(copied);
+                    }
+                    Err(error) => {
+                        // NO to the client: no copy of this command may stay.
+                        remove_all(&target, &copies);
+                        return Err(error);
+                    }
                 }
             }
             handled.push(uid);
+        }
+        if !placed.is_empty() {
+            target.sync();
         }
         crate::uidlist::forget(source.maildir.root(), &moved).map_err(uidlist_error)?;
         if !mapped || placed.is_empty() {
@@ -909,7 +978,14 @@ impl MaildirMailbox {
         }
         // UIDs for just these files, as APPEND does.
         let names: Vec<&str> = placed.iter().map(|(_, _, name)| name.as_str()).collect();
-        let map = crate::uidlist::sync(target.root(), &names).map_err(uidlist_error)?;
+        let map = match crate::uidlist::sync(target.root(), &names) {
+            Ok(map) => map,
+            Err(error) => {
+                // Moved files have left the source already: they stay.
+                remove_all(&target, &copies);
+                return Err(uidlist_error(error));
+            }
+        };
         let pairs = placed
             .iter()
             .filter_map(|(uid, unique, _)| Some((*uid, *map.uids.get(unique)?)))
@@ -921,6 +997,33 @@ impl MaildirMailbox {
                 pairs,
             }),
         ))
+    }
+}
+
+/// Deliver a copy of `entry` into `target` with `letters`; nothing stays on failure.
+fn copy_file(
+    target: &Maildir,
+    entry: &MaildirEntry,
+    letters: &[char],
+    limits: MaildirLimits,
+) -> Result<MaildirEntry, MailboxError> {
+    let raw = fs::read(&entry.path).map_err(|_| MailboxError::Unavailable)?;
+    let copied = target
+        .deliver(&raw, limits)
+        .map_err(|_| MailboxError::Limit)?;
+    if letters.is_empty() {
+        return Ok(copied);
+    }
+    target.set_flags(&copied, letters, limits).map_err(|_| {
+        // `set_flags` fails only before its rename: the delivered file is still here.
+        let _ = target.remove(&copied);
+        MailboxError::Unavailable
+    })
+}
+
+fn remove_all(target: &Maildir, entries: &[MaildirEntry]) {
+    for entry in entries {
+        let _ = target.remove(entry);
     }
 }
 
@@ -1959,5 +2062,95 @@ mod tests {
         assert!(found.contains("e OK"), "{found}");
         let line = found.lines().find(|l| l.starts_with("* SEARCH")).unwrap();
         assert_eq!(line.split(' ').count(), 3, "only the small message: {line}");
+    }
+
+    #[test]
+    fn a_failed_uid_assignment_leaves_no_appended_or_copied_file() {
+        let (_root, mut mailbox, _maildir) = mailbox();
+        let one = mailbox
+            .append("INBOX", b"Subject: one\r\n\r\n1\r\n", &[])
+            .unwrap();
+        let two = mailbox
+            .append("INBOX", b"Subject: two\r\n\r\n2\r\n", &["\\Seen".into()])
+            .unwrap();
+        mailbox.create_mailbox("Archive").unwrap();
+        mailbox.snapshot("Archive").unwrap();
+        let archive = mailbox.root.join(".Archive");
+        let files = || {
+            ["new", "cur"]
+                .iter()
+                .map(|sub| fs::read_dir(archive.join(sub)).unwrap().count())
+                .sum::<usize>()
+        };
+        // Another writer holds the UID list lock past the wait.
+        let lock = archive.join("dovecot-uidlist.lock");
+        fs::write(&lock, "").unwrap();
+        assert!(
+            mailbox
+                .append("Archive", b"Subject: x\r\n\r\nx\r\n", &[])
+                .is_err()
+        );
+        assert_eq!(files(), 0, "a retried APPEND would store it twice");
+        assert!(
+            mailbox
+                .copy_mapped("INBOX", &[one, two], "Archive", false)
+                .is_err()
+        );
+        assert_eq!(files(), 0, "a retried COPY would store them twice");
+        fs::remove_file(&lock).unwrap();
+        let (handled, map) = mailbox
+            .copy_mapped("INBOX", &[one, two], "Archive", false)
+            .unwrap();
+        assert_eq!(
+            (handled.len(), map.unwrap().pairs.len(), files()),
+            (2, 2, 2)
+        );
+    }
+
+    #[test]
+    fn files_renamed_by_another_writer_are_found_from_one_listing() {
+        let (_root, mut mailbox, maildir) = mailbox();
+        let limits = MaildirLimits::default();
+        for subject in ["one", "two", "three"] {
+            maildir
+                .deliver(
+                    format!("Subject: {subject}\r\n\r\n.\r\n").as_bytes(),
+                    limits,
+                )
+                .unwrap();
+        }
+        let snapshot = mailbox.snapshot("INBOX").unwrap().unwrap();
+        // Another session marks every message \Seen: each snapshot path is gone.
+        for entry in maildir.list(limits).unwrap().entries {
+            maildir.set_flags(&entry, &['S'], limits).unwrap();
+        }
+        let mut first = snapshot.messages[0].clone();
+        mailbox.load_body("INBOX", &mut first).unwrap();
+        let cached = |mailbox: &MaildirMailbox| {
+            mailbox
+                .paths
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, map)| map.len())
+        };
+        assert_eq!(cached(&mailbox), Some(3), "one listing for the command");
+        for message in &snapshot.messages[1..] {
+            let mut message = message.clone();
+            mailbox.load_body("INBOX", &mut message).unwrap();
+            assert!(!message.raw.is_empty());
+        }
+        let update = FlagUpdate {
+            mode: StoreMode::Add,
+            flags: vec!["\\Flagged".into()],
+        };
+        let flags = mailbox
+            .store_flags_at("INBOX", &snapshot.messages[2], &update)
+            .unwrap()
+            .unwrap();
+        assert!(flags.contains(&"\\Flagged".to_owned()), "{flags:?}");
+        // The next snapshot drops the map.
+        mailbox.snapshot("INBOX").unwrap();
+        assert_eq!(cached(&mailbox), None);
     }
 }
