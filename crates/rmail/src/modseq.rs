@@ -1,7 +1,7 @@
 //! Per-folder IMAP mod-sequences (RFC 7162 CONDSTORE/QRESYNC), kept in
 //! `rmail-modseq` next to `dovecot-uidlist`.
 //!
-//! Many writers change a Maildir besides IMAP (webmail, ActiveSync, POP3,
+//! Many writers change a Maildir besides IMAP (webmail, ActiveSync,
 //! delivery, Sieve, cleanup, admin tools), and all of them change flags by
 //! renaming a file and expunge by unlinking it. So mod-sequences are not
 //! bumped by the writers; like Dovecot's index, [`sync`] compares the files

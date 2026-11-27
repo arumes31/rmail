@@ -21,20 +21,16 @@ pub enum Service {
     Submission,
     Imap,
     Imaps,
-    Pop3,
-    Pop3s,
     Lmtp,
     Sieve,
 }
 
 impl Service {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 6] = [
         Self::Smtp,
         Self::Submission,
         Self::Imap,
         Self::Imaps,
-        Self::Pop3,
-        Self::Pop3s,
         Self::Lmtp,
         Self::Sieve,
     ];
@@ -45,8 +41,6 @@ impl Service {
             Self::Submission => "submission",
             Self::Imap => "imap",
             Self::Imaps => "imaps",
-            Self::Pop3 => "pop3",
-            Self::Pop3s => "pop3s",
             Self::Lmtp => "lmtp",
             Self::Sieve => "sieve",
         }

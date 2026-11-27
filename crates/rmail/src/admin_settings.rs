@@ -87,8 +87,6 @@ pub fn summary(
                 ),
                 row("IMAP", bind(config.imap_bind), "IMAP_BIND"),
                 row("IMAPS", bind(config.imaps_bind), "IMAPS_BIND"),
-                row("POP3", bind(config.pop3_bind), "POP3_BIND"),
-                row("POP3S", bind(config.pop3s_bind), "POP3S_BIND"),
                 row("ManageSieve", bind(config.sieve_bind), "SIEVE_BIND"),
                 row("LMTP", bind(config.lmtp_bind), "LMTP_BIND"),
                 row(

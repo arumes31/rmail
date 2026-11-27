@@ -344,8 +344,8 @@ pub fn leaf(headers: &[(String, String)], media_type: String, body: &[u8]) -> Pa
 }
 
 /// Every leaf of the IMAP view of a message (deeper than [`parts`], and
-/// recursing into `message/rfc822`, which is reported too): what IMAP and
-/// POP3 clients can show, so filters see at least that much.
+/// recursing into `message/rfc822`, which is reported too): what IMAP
+/// clients can show, so filters see at least that much.
 /// shortcut: content past the IMAP view's own depth/node budget is skipped;
 /// fail closed there if raw-fetching clients matter.
 /// `f` gets the header fields, the media type IMAP reports and the raw body.

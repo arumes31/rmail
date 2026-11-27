@@ -145,12 +145,9 @@ async fn serve() -> Result<(), String> {
         smtp_bind: config.smtp_bind,
         imap_bind: config.imap_bind,
         imaps_bind: config.imaps_bind,
-        pop3_bind: config.pop3_bind,
-        pop3s_bind: config.pop3s_bind,
         sieve_bind: config.sieve_bind,
         smtp_enabled: config.smtp_bind.is_some(),
         imap_enabled: config.imap_bind.is_some() || config.imaps_bind.is_some(),
-        pop3_enabled: config.pop3_bind.is_some() || config.pop3s_bind.is_some(),
         sieve_enabled: config.sieve_bind.is_some(),
         disable_clamav: config.rmail.disable_clamav,
         disable_rspamd: config.rmail.disable_rspamd,
@@ -194,13 +191,11 @@ async fn serve() -> Result<(), String> {
             Some(auth)
         }
         None => {
-            let mail_logins = ["IMAP_BIND", "IMAPS_BIND", "POP3_BIND", "POP3S_BIND"]
+            let mail_logins = ["IMAP_BIND", "IMAPS_BIND"]
                 .iter()
                 .any(|key| std::env::var_os(key).is_some());
             if mail_logins {
-                eprintln!(
-                    "rmail: DOVECOT_DATABASE_URL is not set; IMAP and POP3 logins will be refused"
-                );
+                eprintln!("rmail: DOVECOT_DATABASE_URL is not set; IMAP logins will be refused");
             }
             None
         }
@@ -398,24 +393,6 @@ async fn serve() -> Result<(), String> {
         } else {
             None
         };
-        let pop3_listener = if let Some(address) = config.pop3_bind {
-            Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind POP3 listener")?,
-            )
-        } else {
-            None
-        };
-        let pop3s_listener = if let Some(address) = config.pop3s_bind {
-            Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind POP3S listener")?,
-            )
-        } else {
-            None
-        };
         let sieve_listener = if let Some(address) = config.sieve_bind {
             Some(
                 tokio::net::TcpListener::bind(address)
@@ -449,7 +426,7 @@ async fn serve() -> Result<(), String> {
         let (stop, _) = tokio::sync::watch::channel(false);
         let (published, certificates) = tokio::sync::watch::channel(initial.server_config.clone());
         let mut services = tokio::task::JoinSet::new();
-        // IMAP/POP3/ManageSieve bans hold on every instance of this database.
+        // IMAP/ManageSieve bans hold on every instance of this database.
         login_audit.share(pool.clone());
         tokio::spawn(login_audit.clone().sync_loop(stop.subscribe()));
         services.spawn(
@@ -568,7 +545,7 @@ async fn serve() -> Result<(), String> {
         let mut router = rmail::http_router(pool.clone(), http_settings.clone())
             .merge(rmail::org_settings::public_router(pool.clone()))
             .merge(rmail::admin_ops::public_router(maintenance.clone()));
-        // One failure budget for SMTP AUTH, IMAP, POP3, ManageSieve and the quarantine sign-in.
+        // One failure budget for SMTP AUTH, IMAP, ManageSieve and the quarantine sign-in.
         let auth_throttle = rmail::submit::default_throttle();
         // Counted in the database too, so the limits hold across instances.
         auth_throttle.share(pool.clone(), "mail");
@@ -1330,38 +1307,6 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             ));
         }
-        if let Some(listener) = pop3_listener {
-            services.spawn(rmail::pop3::serve(
-                listener,
-                false,
-                config.auth_require_tls,
-                passdb.clone(),
-                Some(layout.mail.clone()),
-                Some(login_audit.clone()),
-                home_lookup.clone(),
-                Some(dovecot_stats.clone()),
-                Some(connections.clone()),
-                certificates.clone(),
-                Some(auth_throttle.clone()),
-                stop.subscribe(),
-            ));
-        }
-        if let Some(listener) = pop3s_listener {
-            services.spawn(rmail::pop3::serve(
-                listener,
-                true,
-                config.auth_require_tls,
-                passdb.clone(),
-                Some(layout.mail.clone()),
-                Some(login_audit.clone()),
-                home_lookup.clone(),
-                Some(dovecot_stats.clone()),
-                Some(connections.clone()),
-                certificates.clone(),
-                Some(auth_throttle.clone()),
-                stop.subscribe(),
-            ));
-        }
         if let Some(listener) = sieve_listener {
             services.spawn(rmail::managesieve::serve(
                 listener,
@@ -1371,7 +1316,7 @@ async fn serve() -> Result<(), String> {
                 Some(dovecot_stats.clone()),
                 passdb.clone(),
                 sieve_library.clone(),
-                // Same per-IP blocking as IMAP/POP3, same account throttle as SMTP AUTH.
+                // Same per-IP blocking as IMAP, same account throttle as SMTP AUTH.
                 Some(login_audit.clone()),
                 Some(auth_throttle.clone()),
             ));
@@ -1910,7 +1855,7 @@ async fn healthcheck(target: Option<&str>) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, pop3, pop3s, sieve, clamav, rspamd, redis, cron, p0f"
+            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, cron, p0f"
         )),
     }
 }
@@ -2198,8 +2143,6 @@ const PORT_CHECKS: &[PortCheck] = &[
     ),
     ("imap", &["IMAP_BIND"], "127.0.0.1:143", Some(b"* OK")),
     ("imaps", &["IMAPS_BIND"], "127.0.0.1:993", None),
-    ("pop3", &["POP3_BIND"], "127.0.0.1:110", Some(b"+OK")),
-    ("pop3s", &["POP3S_BIND"], "127.0.0.1:995", None),
     (
         "sieve",
         &["SIEVE_BIND", "MANAGESIEVE_BIND"],

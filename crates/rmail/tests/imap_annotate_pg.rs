@@ -371,7 +371,7 @@ fn scenario(pool: sqlx::PgPool, runtime: tokio::runtime::Handle) {
     );
     assert!(refused.contains("a11 NO"), "{refused}");
 
-    // POP3 and cleanup unlink the file and forget the UID; the next IMAP
+    // Cleanup unlinks the file and forgets the UID; the next IMAP
     // listing of the folder drops the values.
     let maildir = root.path().join("example.test/ann/Maildir");
     let own =

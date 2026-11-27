@@ -146,7 +146,7 @@ impl Maildir {
         if bytes.len() as u64 > limits.max_message_bytes {
             return Err(MaildirError::TooLarge);
         }
-        // Dovecot size fields let POP3 list without reading every message.
+        // Dovecot size fields let readers list without reading every message.
         // W= is Dovecot's: the size with each bare LF as CRLF, which is what
         // IMAP serves (maildir_mailbox::crlf).
         // A message with NUL (IMAP BINARY APPEND) is served in its textual
@@ -443,37 +443,6 @@ fn unique_name() -> String {
         counter,
         host
     )
-}
-
-/// CRLF-canonical length (`maildir_pop3::canonicalize` output) without building it.
-pub(crate) fn canonical_len(raw: &[u8]) -> u64 {
-    let mut len = 0u64;
-    let mut index = 0usize;
-    while index < raw.len() {
-        match raw[index] {
-            b'\r' => {
-                len += 2;
-                index += if raw.get(index + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-            }
-            b'\n' => {
-                len += 2;
-                index += 1;
-            }
-            _ => {
-                len += 1;
-                index += 1;
-            }
-        }
-    }
-    let ends_crlf = matches!(raw.last(), Some(b'\r' | b'\n'));
-    if !raw.is_empty() && !ends_crlf {
-        len += 2;
-    }
-    len
 }
 
 fn parse_name(name: &str, max_flags: usize) -> (String, Vec<char>) {

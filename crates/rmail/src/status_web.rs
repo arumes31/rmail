@@ -1,7 +1,7 @@
 //! Authenticated admin server-status API.
 //!
 //! Serves one bounded snapshot of the durable queue, daily counters and the
-//! live IMAP/POP3/LMTP/Sieve service counters. No message content is returned.
+//! live IMAP/LMTP/Sieve service counters. No message content is returned.
 //! Every request passes the shared [`AdminAuthorizer`] first.
 //!
 //! ```text
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(value["dovecot"]["imap"]["counters"]["connections"], 3);
         assert_eq!(value["dovecot"]["imap"]["counters"]["logins"], 2);
         assert_eq!(value["dovecot"]["imap"]["open"], 0);
-        assert_eq!(value["dovecot"]["pop3"]["counters"]["connections"], 0);
+        assert!(value["dovecot"].get("pop3").is_none());
         assert!(value.get("payload").is_none());
     }
 

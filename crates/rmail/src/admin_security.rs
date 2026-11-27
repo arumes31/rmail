@@ -17,7 +17,7 @@
 //!   only be turned on by an admin session whose own account has two-factor
 //!   sign-in (TOTP or a passkey), and changing it needs a session, not a token.
 //! - `lockout` `{"attempts","window_secs","ban_secs"}`: failed sign-ins from
-//!   one address within the window ban it for `ban_secs` (IMAP, POP3,
+//!   one address within the window ban it for `ban_secs` (IMAP,
 //!   ManageSieve); the shared mailbox sign-in throttle (SMTP AUTH, webmail,
 //!   DAV, ActiveSync) takes the same attempts and window. The admin sign-in
 //!   throttle is separate and unchanged.

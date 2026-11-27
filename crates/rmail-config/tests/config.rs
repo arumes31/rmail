@@ -27,8 +27,6 @@ fn invalid_os_configuration_cannot_silently_disable_tls_or_other_settings() {
         "SMTP_BIND",
         "IMAP_BIND",
         "IMAPS_BIND",
-        "POP3_BIND",
-        "POP3S_BIND",
         "SIEVE_BIND",
         "TLS_RELOAD_INTERVAL",
         "NPM_CERT_SYNC_ENABLED",
@@ -121,6 +119,16 @@ const DB: (&str, &str) = (
 );
 
 #[test]
+fn removed_pop3_binds_are_ignored() {
+    let config = parse(&[
+        DB,
+        ("POP3_BIND", "0.0.0.0:110"),
+        ("POP3S_BIND", "0.0.0.0:995"),
+    ]);
+    assert!(config.is_ok());
+}
+
+#[test]
 fn standalone_defaults_require_no_rauth_npm_or_tls_dependency() {
     let config = parse(&[DB]).unwrap();
     assert_eq!(config.http_bind.to_string(), "127.0.0.1:8080");
@@ -132,8 +140,6 @@ fn standalone_defaults_require_no_rauth_npm_or_tls_dependency() {
     assert!(config.smtp_bind.is_none());
     assert!(config.imap_bind.is_none());
     assert!(config.imaps_bind.is_none());
-    assert!(config.pop3_bind.is_none());
-    assert!(config.pop3s_bind.is_none());
     assert!(config.sieve_bind.is_none());
     assert_eq!(config.tls_reload_interval_secs, 5);
 }
@@ -201,8 +207,6 @@ fn active_listener_exact_collisions_are_rejected_but_ephemeral_ports_coexist() {
         "SMTP_BIND",
         "IMAP_BIND",
         "IMAPS_BIND",
-        "POP3_BIND",
-        "POP3S_BIND",
         "SIEVE_BIND",
     ];
     for (index, first) in names.iter().enumerate() {

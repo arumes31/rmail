@@ -20,8 +20,6 @@ pub struct Config {
     pub smtp_bind: Option<SocketAddr>,
     pub imap_bind: Option<SocketAddr>,
     pub imaps_bind: Option<SocketAddr>,
-    pub pop3_bind: Option<SocketAddr>,
-    pub pop3s_bind: Option<SocketAddr>,
     pub lmtp_bind: Option<SocketAddr>,
     /// `LMTP_ALLOW`: peers LMTP accepts; `None` (unset) accepts any peer.
     pub lmtp_allow: Option<RelayAcl>,
@@ -30,11 +28,11 @@ pub struct Config {
     pub tls: Option<TlsFiles>,
     pub npm_sync: Option<NpmSync>,
     pub tls_reload_interval_secs: u64,
-    /// Reject cleartext authentication in IMAP, POP3 and ManageSieve. SMTP
+    /// Reject cleartext authentication in IMAP and ManageSieve. SMTP
     /// submission already enforces this independently.
     pub auth_require_tls: bool,
     /// Optional dedicated Dovecot/passdb connection URL. Enables SQL login for
-    /// IMAP/POP3 when set; there is no implicit default.
+    /// IMAP when set; there is no implicit default.
     pub dovecot_database_url: Option<String>,
     /// Domain appended to bare mail logins when the SQL passdb is enabled.
     pub auth_default_domain: Option<String>,
@@ -211,8 +209,6 @@ impl fmt::Debug for Config {
             .field("smtp_bind", &self.smtp_bind)
             .field("imap_bind", &self.imap_bind)
             .field("imaps_bind", &self.imaps_bind)
-            .field("pop3_bind", &self.pop3_bind)
-            .field("pop3s_bind", &self.pop3s_bind)
             .field("lmtp_bind", &self.lmtp_bind)
             .field("lmtp_allow", &self.lmtp_allow)
             .field("sieve_bind", &self.sieve_bind)
@@ -362,8 +358,6 @@ impl Config {
         let smtp_bind = optional_bind(&lookup, "SMTP_BIND")?;
         let imap_bind = optional_bind(&lookup, "IMAP_BIND")?;
         let imaps_bind = optional_bind(&lookup, "IMAPS_BIND")?;
-        let pop3_bind = optional_bind(&lookup, "POP3_BIND")?;
-        let pop3s_bind = optional_bind(&lookup, "POP3S_BIND")?;
         let lmtp_bind = optional_bind(&lookup, "LMTP_BIND")?;
         // LMTP delivers to local mailboxes without authentication.
         let lmtp_allow_public = match lookup("LMTP_ALLOW_PUBLIC").as_deref() {
@@ -430,10 +424,7 @@ impl Config {
             None => None,
         };
         if tls.is_none()
-            && (submission_bind.is_some()
-                || smtps_bind.is_some()
-                || imaps_bind.is_some()
-                || pop3s_bind.is_some())
+            && (submission_bind.is_some() || smtps_bind.is_some() || imaps_bind.is_some())
         {
             return Err(error(
                 "TLS_CERT_FILE",
@@ -448,8 +439,6 @@ impl Config {
             ("SMTP_BIND", smtp_bind),
             ("IMAP_BIND", imap_bind),
             ("IMAPS_BIND", imaps_bind),
-            ("POP3_BIND", pop3_bind),
-            ("POP3S_BIND", pop3s_bind),
             ("LMTP_BIND", lmtp_bind),
             ("SIEVE_BIND", sieve_bind),
         ];
@@ -534,8 +523,6 @@ impl Config {
             smtp_bind,
             imap_bind,
             imaps_bind,
-            pop3_bind,
-            pop3s_bind,
             lmtp_bind,
             lmtp_allow,
             sieve_bind,

@@ -1,4 +1,4 @@
-//! Dovecot-style SQL passdb authentication for IMAP/POP3 logins.
+//! Dovecot-style SQL passdb authentication for IMAP logins.
 //!
 //! The trusted projection exposes `rmail.identity_passdb_main` (active
 //! generation only, `disabled IS FALSE` only, so `NULL` and `TRUE` both deny)
@@ -207,7 +207,7 @@ pub fn evaluate_row(
     }
 }
 
-/// Shared SQL passdb handle for the IMAP/POP3 listeners.
+/// Shared SQL passdb handle for the IMAP listeners.
 #[derive(Clone, Debug)]
 pub struct PassdbAuth {
     pool: PgPool,
@@ -233,7 +233,7 @@ impl PassdbAuth {
     ) -> Result<LoginCheck, PassdbError> {
         let started = std::time::Instant::now();
         let mut result = authenticate(&self.pool, &self.policy, login, password, tls).await;
-        // IMAP, POP3 and ManageSieve also accept the mailbox's app passwords.
+        // IMAP and ManageSieve also accept the mailbox's app passwords.
         if matches!(result, Ok(LoginCheck::Rejected)) {
             match app_password(&self.pool, &self.policy, login, password).await {
                 Ok(Some(verified)) => result = Ok(verified),
@@ -302,7 +302,7 @@ async fn app_password(
     Ok(Some(LoginCheck::Verified { username, domain }))
 }
 
-/// Authenticate one IMAP/POP3 login against the active passdb projection.
+/// Authenticate one IMAP login against the active passdb projection.
 pub async fn authenticate(
     pool: &PgPool,
     policy: &PassdbPolicy,

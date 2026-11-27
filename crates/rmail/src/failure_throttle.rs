@@ -347,7 +347,7 @@ impl FailureThrottle {
 }
 
 /// The throttle keys of one login attempt. Every login path (SMTP AUTH, DAV,
-/// ActiveSync, webmail, IMAP, POP3, ManageSieve, admin) builds them here, so the key
+/// ActiveSync, webmail, IMAP, ManageSieve, admin) builds them here, so the key
 /// scheme lives in one place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginKeys {

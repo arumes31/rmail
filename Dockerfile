@@ -52,7 +52,7 @@ USER 10001:10001
 WORKDIR /data
 ENV HTTP_BIND=0.0.0.0:8080
 # Mail, web and admin ports.
-EXPOSE 8080 8081 25 80 110 143 443 465 587 993 995 4190
+EXPOSE 8080 8081 25 80 143 443 465 587 993 4190
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/rmail", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/rmail"]
 CMD ["serve"]

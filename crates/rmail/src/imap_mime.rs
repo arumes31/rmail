@@ -477,7 +477,7 @@ pub fn bodystructure(node: &Node<'_>, extensible: bool) -> String {
     out
 }
 
-/// A message as non-BINARY FETCH and POP3 send it. Only a BINARY literal8
+/// A message as non-BINARY FETCH sends it. Only a BINARY literal8
 /// may carry NUL (RFC 9051 4.3, RFC 3516), so each leaf body with NUL is
 /// sent base64-encoded (its Content-Transfer-Encoding replaced) and line
 /// ends become CRLF; BINARY decodes that back to the stored bytes. `None`
@@ -573,7 +573,7 @@ fn transcode(raw: &[u8]) -> (Vec<u8>, bool) {
         at = end;
     }
     out.extend_from_slice(&raw[at..]);
-    let mut out = crate::maildir_pop3::canonicalize(&out).unwrap_or_default();
+    let mut out = canonicalize(&out);
     let lossy = out.contains(&0);
     for byte in out.iter_mut().filter(|byte| **byte == 0) {
         *byte = b'?';
@@ -581,9 +581,46 @@ fn transcode(raw: &[u8]) -> (Vec<u8>, bool) {
     (out, lossy)
 }
 
+/// Every line end (bare CR, bare LF or CRLF) as CRLF, with a final CRLF.
+fn canonicalize(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    let mut index = 0usize;
+    while index < raw.len() {
+        match raw[index] {
+            b'\r' => {
+                out.extend_from_slice(b"\r\n");
+                index += if raw.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                out.extend_from_slice(b"\r\n");
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    if !out.is_empty() && !out.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonicalization_normalizes_bare_cr_and_lf() {
+        assert_eq!(canonicalize(b"a\nb\r\nc"), b"a\r\nb\r\nc\r\n");
+        assert_eq!(canonicalize(b""), b"");
+        assert_eq!(canonicalize(b"a\rb\r"), b"a\r\nb\r\n");
+    }
 
     #[test]
     fn textual_form_base64_encodes_binary_bodies_only() {

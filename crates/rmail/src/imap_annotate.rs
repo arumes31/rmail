@@ -6,7 +6,7 @@
 //! values belong to one user (`viewer`), `.shared` ones have viewer `''`.
 //! Expunges, folder DELETE/RENAME, COPY and MOVE through
 //! [`crate::user_mailbox::UserMailbox`] (IMAP, webmail, JMAP, ActiveSync)
-//! keep the rows in step; values of messages POP3 or cleanup removed are
+//! keep the rows in step; values of messages cleanup removed are
 //! dropped when an IMAP session next lists that folder. A write gives its
 //! messages a fresh MODSEQ ([`crate::modseq::touch`]). Shared mailboxes keep
 //! their values under the owner's address, `.priv` ones under each reader.

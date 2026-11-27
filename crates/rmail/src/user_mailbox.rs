@@ -102,7 +102,7 @@ impl UserMailbox {
 
     /// Keep RFC 5257 message annotations in `store` (the IMAP listener):
     /// also drops, once per folder and expunge, the values of messages
-    /// POP3 or cleanup removed (they only `forget` the UID).
+    /// cleanup removed (it only `forget` the UID).
     pub fn with_annotations(mut self, store: AnnotationStore) -> Self {
         self.annotations = Some(store);
         self.orphans_checked = Some(Default::default());

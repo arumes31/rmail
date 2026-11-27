@@ -281,7 +281,7 @@
     "mailflow/deliveryreports": { title: "delivery reports", description: "What happened to the messages a mailbox sent and received.", load: (main) => loadTrace(main, "mailbox") },
     "protection/malware": { title: "malware filter", description: "Virus and spam scanners checking inbound mail. Infected mail is rejected; a configured scanner that does not answer defers mail (451) instead of letting it through.", load: (main) => loadScanners("malware", main) },
     "protection/llmantispam": { title: "LLM antispam", description: "The optional local classifier and LLM second opinion (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). It can only make handling stricter.", load: (main) => loadScanners("classifier", main) },
-    "reporting/logins": { title: "sign-in log", description: "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
+    "reporting/logins": { title: "sign-in log", description: "Recent IMAP and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
     "reporting/traffic": { title: "mail traffic", description: "Messages in and out per hour and day, reject and virus rates, and the busiest senders and recipients (from the message trace, last 30 days).", load: loadTraffic },
     "reporting/alerts": { title: "alerting", description: "Notices by webhook and mail when the queue backs up, disk space runs low, the certificate is about to expire or a scanner stops answering.", load: loadAlerts },
     "servers/dns": { title: "DNS health", description: "The DNS records each accepted domain needs, compared with what other mail servers see, a health score, and the blocklist status of the server IPs.", load: loadDnsHealth },
@@ -725,7 +725,7 @@
       ];
     });
     add("reporting/logins", "Sign-ins (24 h)", data.sign_ins, (logins) => [t("{count} successful", { count: logins.success }), t("{count} failed", { count: logins.failure })]);
-    add("servers/connections", "Open connections", data.connections, (connections) => [String(connections.open), t("IMAP, POP3, SMTP and others")]);
+    add("servers/connections", "Open connections", data.connections, (connections) => [String(connections.open), t("IMAP, SMTP and others")]);
     add("servers/maintenance", "Maintenance", data.maintenance, (maintenance) => [t(maintenance.enabled ? "on" : "off"), maintenance.message || "", maintenance.enabled ? "warn" : ""]);
     const grid = node("div", "adm-metrics");
     for (const [route, label, value, hint, level] of tiles) {
@@ -746,7 +746,7 @@
       node(
         "div",
         "adm-form__intro",
-        t("While maintenance mode is on, the MX and submission ports answer every new connection with 421 4.3.2 and the message below, so senders retry later and nothing is lost. IMAP, POP3, the webmail and the admin center keep working; the webmail shows the message as a banner.")
+        t("While maintenance mode is on, the MX and submission ports answer every new connection with 421 4.3.2 and the message below, so senders retry later and nothing is lost. IMAP, the webmail and the admin center keep working; the webmail shows the message as a banner.")
       )
     );
     const part = node("div", "adm-form__section");
@@ -2169,7 +2169,7 @@
   function signOutEverywhere(address) {
     showConfirm(
       "Sign out everywhere?",
-      t("All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, POP3, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.", { address }),
+      t("All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.", { address }),
       "Sign out everywhere",
       async () => {
         try {
@@ -2530,7 +2530,7 @@
         if (domainSession()) return adminOnly(pane);
         const data = await api("/logins").catch(() => null);
         const records = ((data && data.records) || []).filter((r) => String(r.user).toLowerCase() === address);
-        note(pane, "IMAP, POP3 and ManageSieve sign-ins since the last restart.");
+        note(pane, "IMAP and ManageSieve sign-ins since the last restart.");
         if (!records.length) return;
         pane.appendChild(buildTable(
           [{ key: "at", label: "Time" }, { key: "service", label: "Service" }, { key: "peer", label: "Client IP" }, { key: "outcome", label: "Result", status: true }],
@@ -2570,7 +2570,7 @@
         if (detail.can_open.length) detailSection(pane, "this mailbox can open", detail.can_open.map((name) => ["", name]));
       }],
       ["App passwords", async (pane) => {
-        note(pane, "Extra passwords for mail apps (IMAP, POP3, SMTP, calendars and contacts, ActiveSync). They never open the webmail. Revoking one stops only the app that uses it.");
+        note(pane, "Extra passwords for mail apps (IMAP, SMTP, calendars and contacts, ActiveSync). They never open the webmail. Revoking one stops only the app that uses it.");
         if (box.redirect_only) return note(pane, "Forward-only addresses have no mailbox to sign in to.");
         const data = await api(`${path}/app-passwords`);
         const list = data.app_passwords || [];
@@ -3083,7 +3083,7 @@
     const blocked = await api("/logins/blocked").catch(() => ({ blocked: [] }));
     const panel = section("blocked addresses");
     const list = blocked.blocked || [];
-    if (!list.length) panel.appendChild(node("div", "adm-listempty", t("No address is blocked. Repeated failed IMAP, POP3 or ManageSieve sign-ins block an address; the limits are under permissions > security.")));
+    if (!list.length) panel.appendChild(node("div", "adm-listempty", t("No address is blocked. Repeated failed IMAP or ManageSieve sign-ins block an address; the limits are under permissions > security.")));
     for (const entry of list) {
       const line = node("div", "adm-blocked");
       line.append(document.createTextNode(`${entry.ip} until ${new Date(entry.until * 1000).toLocaleString()} `));
@@ -3868,7 +3868,7 @@
     const lockForm = node("div", "adm-form");
     const attempts = field(lockForm, "Failed attempts", input("number", settings.lockout.attempts), "3 to 100, counted per client address.");
     const windowSecs = field(lockForm, "Within (seconds)", input("number", settings.lockout.window_secs), "60 to 86400.");
-    const banSecs = field(lockForm, "Block for (seconds)", input("number", settings.lockout.ban_secs), "60 to 604800. Applies to IMAP, POP3 and ManageSieve.");
+    const banSecs = field(lockForm, "Block for (seconds)", input("number", settings.lockout.ban_secs), "60 to 604800. Applies to IMAP and ManageSieve.");
     lockForm.appendChild(node("div", "adm-field__help", t("SMTP, webmail, calendar and ActiveSync sign-ins pause for the window after the same number of failures (now {attempts} in {window} s). Admin sign-ins have their own fixed limit.", { attempts: settings.throttle.attempts, window: settings.throttle.window_secs })));
     const lockActions = node("div", "adm-form__actions");
     lockActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({

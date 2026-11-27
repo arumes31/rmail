@@ -50,14 +50,11 @@ pub struct HttpSettings {
     pub smtp_bind: Option<SocketAddr>,
     pub imap_bind: Option<SocketAddr>,
     pub imaps_bind: Option<SocketAddr>,
-    pub pop3_bind: Option<SocketAddr>,
-    pub pop3s_bind: Option<SocketAddr>,
     pub sieve_bind: Option<SocketAddr>,
     pub smtp_enabled: bool,
     pub disable_clamav: bool,
     pub disable_rspamd: bool,
     pub imap_enabled: bool,
-    pub pop3_enabled: bool,
     pub sieve_enabled: bool,
     pub dav_enabled: bool,
     pub activesync_enabled: bool,
@@ -79,14 +76,11 @@ impl Default for HttpSettings {
             smtp_bind: None,
             imap_bind: None,
             imaps_bind: None,
-            pop3_bind: None,
-            pop3s_bind: None,
             sieve_bind: None,
             smtp_enabled: false,
             disable_clamav: false,
             disable_rspamd: false,
             imap_enabled: false,
-            pop3_enabled: false,
             sieve_enabled: false,
             dav_enabled: false,
             activesync_enabled: false,
@@ -103,15 +97,6 @@ impl HttpSettings {
             imap.push((993, true));
         }
         imap
-    }
-
-    /// POP3 endpoints for client setup as (port, implicit TLS), TLS first.
-    pub(crate) fn pop3_endpoints(&self) -> Vec<(u16, bool)> {
-        let mut pop3 = discovery_endpoints(self.pop3s_bind, self.pop3_bind);
-        if pop3.is_empty() && self.pop3_enabled {
-            pop3.push((995, true));
-        }
-        pop3
     }
 
     /// SMTP submission endpoints as (port, implicit TLS), TLS (465) first.
@@ -322,16 +307,6 @@ async fn autodiscover(State(state): State<AppState>, request: Request) -> Respon
             email,
         ));
     }
-    let pop3 = state.settings.pop3_endpoints();
-    for (port, secure) in pop3 {
-        protocols.push_str(&protocol_xml(
-            "POP3",
-            &state.settings.hostname,
-            port,
-            if secure { "ssl" } else { "tls" },
-            email,
-        ));
-    }
     let smtp = state.settings.submission_endpoints();
     for (port, secure) in smtp {
         protocols.push_str(&protocol_xml(
@@ -387,16 +362,6 @@ async fn autoconfig(State(state): State<AppState>, request: Request) -> Response
     for (port, secure) in imap {
         incoming.push_str(&incoming_server_xml(
             "imap",
-            &state.settings.hostname,
-            port,
-            if secure { "SSL" } else { "STARTTLS" },
-            &email,
-        ));
-    }
-    let pop3 = state.settings.pop3_endpoints();
-    for (port, secure) in pop3 {
-        incoming.push_str(&incoming_server_xml(
-            "pop3",
             &state.settings.hostname,
             port,
             if secure { "SSL" } else { "STARTTLS" },
@@ -534,11 +499,6 @@ async fn collect_report(state: &AppState) -> Value {
     services.insert(
         "imap".into(),
         probe_service(imap_target, state.settings.imap_enabled).await,
-    );
-    let pop3_target = state.settings.pop3s_bind.or(state.settings.pop3_bind);
-    services.insert(
-        "pop3".into(),
-        probe_service(pop3_target, state.settings.pop3_enabled).await,
     );
     services.insert(
         "sieve".into(),
