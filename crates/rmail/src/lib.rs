@@ -40,7 +40,6 @@ pub mod dmarc_report;
 pub mod dns;
 pub mod dns_health;
 pub mod dnsbl_monitor;
-pub mod dovecot_performance;
 pub mod dovecot_stats;
 pub mod failure_throttle;
 pub mod greylist;

@@ -327,11 +327,6 @@ pub fn summary(
                     env("OUTBOUND_POOL", "on"),
                     "OUTBOUND_POOL",
                 ),
-                row(
-                    "IMAP high-performance mode",
-                    env("DOVECOT_PERFORMANCE_MODE", "not set"),
-                    "DOVECOT_PERFORMANCE_MODE",
-                ),
             ],
         ),
     ];

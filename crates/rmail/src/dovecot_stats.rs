@@ -4,9 +4,6 @@
 //! ManageSieve, plus auth/delivery totals. The snapshot renders a small,
 //! deterministic `name=value` document suitable for a stats socket or
 //! monitoring scrape. It performs no I/O and stores no message content.
-//!
-//! A real Dovecot stats socket and high-performance mode are not implemented;
-//! this is the bounded counter surface.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};

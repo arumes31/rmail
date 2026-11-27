@@ -116,15 +116,6 @@ async fn serve() -> Result<(), String> {
             );
         }
     }
-    if let Some(settings) = rmail::dovecot_performance::LiveSettings::from_env()
-        .map_err(|_| "invalid Dovecot high-performance configuration".to_string())?
-    {
-        rmail::dovecot_performance::apply(
-            &settings,
-            &mut rmail::dovecot_performance::ProcessReloadRunner,
-        )
-        .map_err(|_| "cannot apply the Dovecot high-performance configuration".to_string())?;
-    }
     // User writes (IMAP APPEND/COPY, Sent/Drafts copies) obey the delivery quotas.
     if let Some(dir) = std::env::var_os("QUOTA_STORE_DIR") {
         let config = rmail::quota_store::QuotaStore::open(std::path::PathBuf::from(dir))
