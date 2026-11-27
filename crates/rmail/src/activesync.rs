@@ -1470,7 +1470,7 @@ impl Session {
                     return Err("6");
                 }
                 if body.child_text("AirSyncBase:Type") == Some("2") {
-                    (crate::sieve_exec::html_text(&content), Some(content))
+                    (crate::sieve_exec::html_lines(&content), Some(content))
                 } else {
                     (content, None)
                 }
@@ -1480,7 +1480,7 @@ impl Session {
                 let html = text(body_parts[1]);
                 // An HTML-only message gets its plain text from the HTML.
                 let plain = text(body_parts[0])
-                    .or_else(|| html.as_deref().map(crate::sieve_exec::html_text));
+                    .or_else(|| html.as_deref().map(crate::sieve_exec::html_lines));
                 (plain.unwrap_or_default(), html)
             }
         };
@@ -2650,7 +2650,7 @@ fn application_data(
         _ => (
             1,
             text("text/plain")
-                .or_else(|| html.as_deref().map(crate::sieve_exec::html_text))
+                .or_else(|| html.as_deref().map(crate::sieve_exec::html_lines))
                 .unwrap_or_default(),
         ),
     };
@@ -3254,7 +3254,7 @@ fn oof_text(message: &Element) -> Option<String> {
         .is_some_and(|t| t.eq_ignore_ascii_case("HTML"));
     Some(
         if html {
-            crate::sieve_exec::html_text(&text)
+            crate::sieve_exec::html_lines(&text)
         } else {
             text
         }
