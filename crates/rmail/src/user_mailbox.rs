@@ -42,9 +42,14 @@ pub struct UserMailbox {
     /// last checked for values of messages other writers expunged (IMAP
     /// only; `None`: no check).
     orphans_checked: Option<std::sync::Mutex<OrphanChecks>>,
+    /// Set by [`Self::copy_mapped`] for the one `copy` it wraps: receives
+    /// the `(source UID, target UID)` pairs of that copy.
+    copy_pairs: Option<CopyPairs>,
 }
 
 type OrphanChecks = std::collections::HashMap<(String, String), u64>;
+/// `(source UID, target UID)` of a copy.
+type CopyPairs = Vec<(u32, u32)>;
 
 impl UserMailbox {
     /// Backend bound to the legacy mail root (`/data/mail`).
@@ -68,6 +73,7 @@ impl UserMailbox {
             shared: Vec::new(),
             annotations: None,
             orphans_checked: None,
+            copy_pairs: None,
         })
     }
 
@@ -84,6 +90,7 @@ impl UserMailbox {
             shared: Vec::new(),
             annotations: None,
             orphans_checked: None,
+            copy_pairs: None,
         }
     }
 
@@ -222,11 +229,16 @@ impl UserMailbox {
     }
 
     /// Operator quota check for user writes (APPEND, COPY).
+    /// `trash`: a copy into Trash, allowed a little over the quota.
     fn check_quota(
         &self,
+        trash: bool,
         bytes: impl FnOnce() -> Result<u64, MailboxError>,
     ) -> Result<(), MailboxError> {
         match (&self.mail_root, &self.owner) {
+            (Some(root), Some((address, maildir))) if trash => {
+                crate::maildir_sink::check_trash_quota(root, address, maildir, bytes)
+            }
             (Some(root), Some((address, maildir))) => {
                 crate::maildir_sink::check_store_quota(root, address, maildir, bytes)
             }
@@ -280,6 +292,21 @@ impl UserMailbox {
             return Err(MailboxError::ReadOnly);
         }
         self.active.as_mut().ok_or(MailboxError::NotFound)
+    }
+
+    /// [`Mailbox::copy`] that also hands out the `(source UID, target UID)`
+    /// pairs (empty when the backend could not tell them).
+    pub fn copy_mapped(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<(Vec<u32>, CopyPairs), MailboxError> {
+        self.copy_pairs = Some(Vec::new());
+        let copied = self.copy(from, uids, to, remove);
+        let pairs = self.copy_pairs.take().unwrap_or_default();
+        Ok((copied?, pairs))
     }
 
     /// COPY out of a shared mailbox: read each message there, append it here.
@@ -687,6 +714,18 @@ impl Mailbox for UserMailbox {
         }
     }
 
+    fn expunged(
+        &self,
+        mailbox: &str,
+        validity: u32,
+        uids: &[u32],
+    ) -> Result<Vec<u32>, MailboxError> {
+        match self.reader(mailbox) {
+            Some((maildir, folder)) => maildir.expunged(&folder, validity, uids),
+            None => Ok(uids.to_vec()),
+        }
+    }
+
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
         if self.active.is_none() {
             return Ok(Vec::new());
@@ -750,14 +789,12 @@ impl Mailbox for UserMailbox {
             return self.copy_from_shared(from, uids, to);
         }
         // A move stays in the same Maildir and adds nothing to the usage.
-        // Copies into Trash stay free so an over-quota user can still delete
-        // with COPY + EXPUNGE (Dovecot's usual `Trash:ignore`).
+        // Copies into Trash get a grace above the quota so a user at the
+        // limit can still delete with COPY + EXPUNGE; Trash still counts, so
+        // COPY to Trash then MOVE out cannot grow the usage without bound.
         let mut charged = None;
-        if !remove
-            && !is_trash(to)
-            && let Some(maildir) = &self.active
-        {
-            self.check_quota(|| {
+        if !remove && let Some(maildir) = &self.active {
+            self.check_quota(is_trash(to), || {
                 let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
                 let bytes = maildir.snapshot(from)?.map_or(0, |snapshot| {
                     snapshot
@@ -786,10 +823,15 @@ impl Mailbox for UserMailbox {
             _ => None,
         };
         let (copied, map) = match &mut self.active {
-            Some(maildir) if source.is_some() => maildir.copy_mapped(from, uids, to, remove)?,
+            Some(maildir) if source.is_some() || self.copy_pairs.is_some() => {
+                maildir.copy_mapped(from, uids, to, remove)?
+            }
             Some(maildir) => (maildir.copy(from, uids, to, remove)?, None),
             None => return Err(MailboxError::NotFound),
         };
+        if let (Some(pairs), Some(map)) = (&mut self.copy_pairs, &map) {
+            pairs.clone_from(&map.pairs);
+        }
         if let (Some(source), Some(map)) = (source, map) {
             self.carry_annotations((from, source), (to, map.validity), &map.pairs, remove);
         }
@@ -806,7 +848,7 @@ impl Mailbox for UserMailbox {
         flags: &[String],
     ) -> Result<u32, MailboxError> {
         self.writer(mailbox)?;
-        self.check_quota(|| Ok(message.len() as u64))?;
+        self.check_quota(false, || Ok(message.len() as u64))?;
         let uid = self.writer(mailbox)?.append(mailbox, message, flags)?;
         self.charge_quota(message.len() as u64);
         Ok(uid)
@@ -998,11 +1040,11 @@ mod tests {
         let message = [b'x'; 400];
         for config in [
             crate::quota_report::QuotaConfig {
-                users: vec![("alice@example.test".into(), 700)],
+                users: vec![("alice@example.test".into(), 750)],
                 ..Default::default()
             },
             crate::quota_report::QuotaConfig {
-                domains: vec![("example.test".into(), 700)],
+                domains: vec![("example.test".into(), 750)],
                 ..Default::default()
             },
         ] {
@@ -1023,11 +1065,17 @@ mod tests {
                 mailbox.copy("INBOX", &[uid], "INBOX", false),
                 Err(MailboxError::OverQuota)
             );
-            // Deleting via COPY into Trash still works.
+            // Deleting via COPY into Trash still works, within a tenth over
+            // the quota (800 of 750 + 75)...
             mailbox.create_mailbox("Trash").unwrap();
             assert_eq!(
                 mailbox.copy("INBOX", &[uid], "Trash", false).unwrap(),
                 vec![uid]
+            );
+            // ...but Trash counts: copying into it cannot grow without bound.
+            assert_eq!(
+                mailbox.copy("INBOX", &[uid], "Trash", false),
+                Err(MailboxError::OverQuota)
             );
             // A move adds nothing to the usage.
             mailbox.create_mailbox("Archive").unwrap();

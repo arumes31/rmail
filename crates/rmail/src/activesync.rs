@@ -75,6 +75,30 @@ const LARGE_BODY_PER_USER: usize = 2;
 /// Partnerships idle this long are pruned when the device cap is reached.
 const STALE_DEVICE_SECS: u64 = 90 * 24 * 3600;
 const MAX_WINDOW: usize = 200;
+/// Item bytes the Fetches of one request may put in its reply.
+const MAX_FETCH_BYTES: usize = 50 * 1024 * 1024;
+
+/// Fetches (Sync or ItemOperations) one request has answered so far: a few
+/// bytes of request must not make the server build gigabytes of reply.
+#[derive(Default)]
+struct FetchBudget {
+    count: usize,
+    bytes: usize,
+}
+
+impl FetchBudget {
+    /// Whether one more item of `bytes` fits. The first always does, so no
+    /// single item becomes unfetchable.
+    fn take(&mut self, bytes: usize) -> bool {
+        let bytes_left = self.bytes.saturating_add(bytes) <= MAX_FETCH_BYTES;
+        if self.count > 0 && (self.count >= MAX_WINDOW || !bytes_left) {
+            return false;
+        }
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        true
+    }
+}
 /// Draft bodies a phone may save (webmail shows at most 2 MiB of text).
 const MAX_DRAFT_BODY: usize = 2 * 1024 * 1024;
 /// ApplicationData elements that edit a draft rather than flags.
@@ -406,10 +430,16 @@ async fn endpoint(
     body: axum::body::Body,
 ) -> Response {
     let client = client.map(|axum::extract::Extension(addr)| addr.0);
-    let Some((address, grant)) =
-        crate::dav_server::basic_sign_in(&state.auth, &state.throttle, &headers, client).await
-    else {
-        return unauthorized();
+    let (address, grant) = match crate::dav_server::basic_sign_in(
+        &state.auth,
+        &state.throttle,
+        &headers,
+        client,
+    )
+    .await
+    {
+        Ok(signed_in) => signed_in,
+        Err(error) => return error.response(unauthorized),
     };
     // Large or unsized bodies (SendMail with attachments) take a slot from
     // a global and per-account cap: each is copied several times on submit.
@@ -855,12 +885,13 @@ impl Session {
             return sync_status(5);
         };
         let mut out = Element::new("AirSync:Collections");
+        let mut budget = FetchBudget::default();
         for collection in collections.children_named("AirSync:Collection") {
             let folder = collection.child_text("AirSync:CollectionId").unwrap_or("");
             if folder.starts_with('@') {
-                out.push(self.sync_pim(collection, window));
+                out.push(self.sync_pim_within(collection, window, &mut budget));
             } else {
-                out.push(self.sync_collection(&mut mailbox, collection, window));
+                out.push(self.sync_collection(&mut mailbox, collection, window, &mut budget));
             }
         }
         wbxml_reply(&Element::new("AirSync:Sync").with(out))
@@ -871,6 +902,7 @@ impl Session {
         mailbox: &mut UserMailbox,
         request: &Element,
         window: Option<usize>,
+        budget: &mut FetchBudget,
     ) -> Element {
         let folder = request.child_text("AirSync:CollectionId").unwrap_or("");
         let key = request.child_text("AirSync:SyncKey").unwrap_or("0");
@@ -1153,6 +1185,11 @@ impl Session {
                         let mut fetched = Element::new("AirSync:Fetch")
                             .with(Element::text("AirSync:ServerId", server_id(folder, shown)));
                         match snapshot.messages.iter().find(|m| m.uid == uid) {
+                            // Over the request's budget: a server error, as
+                            // for drafts over MAX_WINDOW; a later Sync gets it.
+                            Some(message) if !budget.take(message.size as usize) => {
+                                fetched.push(Element::text("AirSync:Status", "5"));
+                            }
                             Some(message) => {
                                 let mut message = message.clone();
                                 let _ = mailbox.load_body(folder, &mut message);
@@ -1439,7 +1476,7 @@ impl Session {
                     return Err("6");
                 }
                 if body.child_text("AirSyncBase:Type") == Some("2") {
-                    (strip_html(&content), Some(content))
+                    (crate::sieve_exec::html_lines(&content), Some(content))
                 } else {
                     (content, None)
                 }
@@ -1448,7 +1485,8 @@ impl Session {
                 let text = |at: Option<usize>| at.map(|i| parts[i].text());
                 let html = text(body_parts[1]);
                 // An HTML-only message gets its plain text from the HTML.
-                let plain = text(body_parts[0]).or_else(|| html.as_deref().map(strip_html));
+                let plain = text(body_parts[0])
+                    .or_else(|| html.as_deref().map(crate::sieve_exec::html_lines));
                 (plain.unwrap_or_default(), html)
             }
         };
@@ -1736,41 +1774,47 @@ impl Session {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let mut root = Element::new("Move:MoveItems");
-        // Destination uid_next, read once per folder and advanced after each move.
-        let mut next_uids: HashMap<String, Option<u32>> = HashMap::new();
+        // Whether each destination exists, read once per folder.
+        let mut exists: HashMap<String, bool> = HashMap::new();
         for item in request.iter().flat_map(|r| r.children_named("Move:Move")) {
             let source_id = item.child_text("Move:SrcMsgId").unwrap_or("");
             let from = item.child_text("Move:SrcFldId").unwrap_or("");
             let to = item.child_text("Move:DstFldId").unwrap_or("");
             let mut response =
                 Element::new("Move:Response").with(Element::text("Move:SrcMsgId", source_id));
-            let next_uid = *next_uids
+            let found = *exists
                 .entry(to.to_owned())
-                .or_insert_with(|| mailbox.snapshot(to).ok().flatten().map(|s| s.uid_next));
+                .or_insert_with(|| matches!(mailbox.snapshot(to), Ok(Some(_))));
             let source = uid_of(source_id, from).map(|id| self.current_uid(from, id));
-            let status = match (source, next_uid) {
-                (None, _) => "1",       // invalid source
-                (_, None) => "2",       // invalid destination
+            let status = match source {
+                None => "1",            // invalid source
+                _ if !found => "2",     // invalid destination
                 _ if from == to => "4", // same folder
-                (Some(uid), Some(next)) => {
+                Some(uid) => {
                     // Body read before the move, as webmail's move_and_learn does.
                     let learn = self.state.learner.as_ref().and_then(|learner| {
                         let spam = crate::spam_learn::learn_class(from, to)?;
                         Some((learner, spam, load_message(&mailbox, from, uid)?.raw))
                     });
-                    match mailbox.copy(from, &[uid], to, true) {
-                        Ok(moved) if moved.contains(&uid) => {
+                    // The UID the message really got: a guess from UIDNEXT is
+                    // wrong once anything else lands there meanwhile.
+                    match mailbox.copy_mapped(from, &[uid], to, true) {
+                        Ok((moved, pairs)) if moved.contains(&uid) => {
                             if let Some((learner, spam, raw)) = learn {
                                 learner.offer(spam, &raw);
                             }
-                            response.push(Element::text("Move:DstMsgId", server_id(to, next)));
-                            next_uids.insert(to.to_owned(), Some(next + 1));
-                            "3"
+                            match pairs.iter().find(|(source, _)| *source == uid) {
+                                Some(&(_, target)) => {
+                                    response.push(Element::text(
+                                        "Move:DstMsgId",
+                                        server_id(to, target),
+                                    ));
+                                    "3"
+                                }
+                                None => "5", // moved, but its new UID is unknown
+                            }
                         }
-                        _ => {
-                            next_uids.remove(to); // unknown state: re-read next time
-                            "5"
-                        }
+                        _ => "5",
                     }
                 }
             };
@@ -1789,11 +1833,12 @@ impl Session {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let mut response = Element::new("ItemOperations:Response");
+        let mut budget = FetchBudget::default();
         for fetch in request
             .iter()
             .flat_map(|r| r.children_named("ItemOperations:Fetch"))
         {
-            response.push(self.fetch_item(&mailbox, fetch));
+            response.push(self.fetch_item(&mailbox, fetch, &mut budget));
         }
         wbxml_reply(
             &Element::new("ItemOperations:ItemOperations")
@@ -1802,11 +1847,18 @@ impl Session {
         )
     }
 
-    fn fetch_item(&self, mailbox: &UserMailbox, fetch: &Element) -> Element {
+    fn fetch_item(
+        &self,
+        mailbox: &UserMailbox,
+        fetch: &Element,
+        budget: &mut FetchBudget,
+    ) -> Element {
         let failed = |status: &str| {
             Element::new("ItemOperations:Fetch")
                 .with(Element::text("ItemOperations:Status", status))
         };
+        // MS-ASCMD ItemOperations Status 11: the requested data is too large.
+        let too_large = "11";
         // Attachment: FileReference "<folder>:<uid>:<part>".
         if let Some(reference) = fetch.child_text("AirSyncBase:FileReference") {
             let Some((rest, part)) = reference.rsplit_once(':') else {
@@ -1822,6 +1874,9 @@ impl Session {
             let Some(part) = parts.get(part) else {
                 return failed("15");
             };
+            if !budget.take(part.body.len()) {
+                return failed(too_large);
+            }
             return Element::new("ItemOperations:Fetch")
                 .with(Element::text("ItemOperations:Status", "1"))
                 .with(Element::text("AirSyncBase:FileReference", reference))
@@ -1850,6 +1905,9 @@ impl Session {
         let Some(message) = load_message(mailbox, folder, self.current_uid(folder, uid)) else {
             return failed("6");
         };
+        if !budget.take(message.raw.len()) {
+            return failed(too_large);
+        }
         let mut state: CollectionState =
             read_json(&self.collection_path(folder)).unwrap_or_default();
         apply_options(&mut state, fetch.child("ItemOperations:Options"));
@@ -1960,7 +2018,16 @@ impl Session {
             .iter()
             .filter(|folder| {
                 if self.pim_dir(folder).is_some() {
-                    return self.pim_pending(folder) > 0;
+                    // Items are only read and hashed when the cheap token moved.
+                    let token = self.pim_token(folder);
+                    if token.is_some() && tokens.get(folder.as_str()) == token.as_ref() {
+                        return false;
+                    }
+                    let changed = self.pim_pending(folder) > 0;
+                    if let (false, Some(token)) = (changed, token) {
+                        tokens.insert(folder.to_string(), token);
+                    }
+                    return changed;
                 }
                 // Taken before the snapshot: a change in between shows there.
                 // shortcut: a skipped folder misses phone-side state changes and
@@ -2589,7 +2656,7 @@ fn application_data(
         _ => (
             1,
             text("text/plain")
-                .or_else(|| html.as_deref().map(strip_html))
+                .or_else(|| html.as_deref().map(crate::sieve_exec::html_lines))
                 .unwrap_or_default(),
         ),
     };
@@ -2732,24 +2799,6 @@ pub(crate) fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-/// Crude text from HTML for phones that only take plain text.
-fn strip_html(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
 }
 
 /// IMAP INTERNALDATE (`07-Feb-2024 12:00:00 +0000`) as Unix seconds.
@@ -3210,9 +3259,13 @@ fn oof_text(message: &Element) -> Option<String> {
         .child_text("Settings:BodyType")
         .is_some_and(|t| t.eq_ignore_ascii_case("HTML"));
     Some(
-        if html { strip_html(&text) } else { text }
-            .trim()
-            .to_owned(),
+        if html {
+            crate::sieve_exec::html_lines(&text)
+        } else {
+            text
+        }
+        .trim()
+        .to_owned(),
     )
     .filter(|t| !t.is_empty())
 }
@@ -3445,6 +3498,10 @@ struct PimSnapshot {
 struct PimCollection {
     current: PimSnapshot,
     previous: Option<PimSnapshot>,
+    /// ClientId -> stem of the items the last Sync added, so a retry of it
+    /// (same SyncKey, lost answer) answers with them instead of new copies.
+    #[serde(default)]
+    added: BTreeMap<String, String>,
 }
 
 pub(crate) fn content_hash(text: &str) -> String {
@@ -3503,7 +3560,17 @@ impl Session {
         )
     }
 
+    #[cfg(test)]
     fn sync_pim(&self, request: &Element, window: Option<usize>) -> Element {
+        self.sync_pim_within(request, window, &mut FetchBudget::default())
+    }
+
+    fn sync_pim_within(
+        &self,
+        request: &Element,
+        window: Option<usize>,
+        budget: &mut FetchBudget,
+    ) -> Element {
         let folder = request.child_text("AirSync:CollectionId").unwrap_or("");
         let key = request.child_text("AirSync:SyncKey").unwrap_or("0");
         let reply = |key: &str, status: &str| {
@@ -3524,7 +3591,7 @@ impl Session {
                     key: 1,
                     items: BTreeMap::new(),
                 },
-                previous: None,
+                ..PimCollection::default()
             };
             return match write_json(&path, &state) {
                 Ok(()) => reply("1", "1"),
@@ -3538,6 +3605,8 @@ impl Session {
             }
             _ => return reply("0", "3"),
         };
+        let retry = base.key != state.current.key;
+        let mut added_now = BTreeMap::new();
         let mut held = base.items.clone();
         let mut responses = Element::new("AirSync:Responses");
         let calendar = folder == CALENDAR_ID;
@@ -3564,26 +3633,39 @@ impl Session {
                 match command.name {
                     "AirSync:Add" => {
                         let client_id = command.child_text("AirSync:ClientId").unwrap_or("");
-                        let uid = crate::pim::new_uid();
-                        let text = data
-                            .map(|d| {
+                        let mut added = Element::new("AirSync:Add")
+                            .with(Element::text("AirSync:ClientId", client_id));
+                        // A retry of the Sync that filed it gets the same item.
+                        let earlier =
+                            state
+                                .added
+                                .get(client_id)
+                                .filter(|_| retry)
+                                .and_then(|stem| {
+                                    let file = dir.join(format!("{stem}{extension}"));
+                                    Some((stem.clone(), std::fs::read_to_string(file).ok()?))
+                                });
+                        let stored = earlier.or_else(|| {
+                            let uid = crate::pim::new_uid();
+                            data.map(|d| {
                                 if calendar {
                                     ics_from(d, &uid, phone_zone(d).as_ref())
                                 } else {
                                     vcard_from(d, &uid)
                                 }
                             })
-                            .filter(|t| usage.admit(None, t.len()));
-                        let mut added = Element::new("AirSync:Add")
-                            .with(Element::text("AirSync:ClientId", client_id));
-                        match text.map(|t| {
-                            let name = format!("{uid}{extension}");
-                            (
-                                crate::dav_server::write_atomic(&dir, &name, t.as_bytes()),
-                                t,
-                            )
-                        }) {
-                            Some((Ok(()), text)) => {
+                            .filter(|t| usage.admit(None, t.len()))
+                            .filter(|t| {
+                                let name = format!("{uid}{extension}");
+                                crate::dav_server::write_atomic(&dir, &name, t.as_bytes()).is_ok()
+                            })
+                            .map(|t| (uid, t))
+                        });
+                        match stored {
+                            Some((uid, text)) => {
+                                if !client_id.is_empty() && client_id.len() <= 64 {
+                                    added_now.insert(client_id.to_owned(), uid.clone());
+                                }
                                 held.insert(uid.clone(), item_hash(&text));
                                 added.push(Element::text(
                                     "AirSync:ServerId",
@@ -3733,6 +3815,10 @@ impl Session {
                             std::fs::read_to_string(dir.join(format!("{stem}{extension}"))).ok()
                         });
                         match item {
+                            // Over the request's budget (see the mail Fetch).
+                            Some(text) if !budget.take(text.len()) => {
+                                fetched.push(Element::text("AirSync:Status", "5"));
+                            }
                             Some(text) => {
                                 fetched.push(Element::text("AirSync:Status", "1"));
                                 fetched.push(pim_data(&text, calendar, self.version));
@@ -3796,6 +3882,8 @@ impl Session {
             key: next,
             items: held,
         };
+        // Replaced every time: only a retry of this very Sync may reuse them.
+        state.added = added_now;
         if write_json(&path, &state).is_err() {
             return reply(key, "5");
         }
@@ -3810,6 +3898,31 @@ impl Session {
             element.push(Element::new("AirSync:MoreAvailable"));
         }
         element
+    }
+
+    /// Cheap change token of a DAV folder for Ping: the directory's mtime and
+    /// entry count (DAV, webmail and Sync write by renaming into it and
+    /// delete by unlinking: both move the mtime) and the phone's state file's
+    /// mtime. `None` (no shortcut) while the directory changed in the last
+    /// two seconds: a write in the same mtime tick would go unseen.
+    fn pim_token(&self, folder: &str) -> Option<Vec<std::time::SystemTime>> {
+        let (dir, _) = self.pim_dir(folder)?;
+        let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok()?;
+        if !modified
+            .elapsed()
+            .is_ok_and(|age| age >= Duration::from_secs(2))
+        {
+            return None;
+        }
+        let entries = std::fs::read_dir(&dir).ok()?.count() as u64;
+        let state = std::fs::metadata(self.collection_path(folder))
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        Some(vec![
+            modified,
+            state,
+            std::time::UNIX_EPOCH + Duration::from_secs(entries),
+        ])
     }
 
     /// Items not yet on the phone, changed or gone (DAV folders).
@@ -5826,6 +5939,55 @@ mod tests {
         assert!(request.starts_with("POST /learnspam "), "{request}");
     }
 
+    #[tokio::test]
+    async fn move_items_reports_the_uid_the_message_really_got() {
+        let root = tempfile::tempdir().unwrap();
+        crate::maildir::Maildir::create(root.path().join("mail/example.test/ann/Maildir"))
+            .unwrap()
+            .deliver(
+                b"Subject: moved\r\n\r\nm\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        let session = test_session(root.path(), None);
+        let mut mailbox = session.mailbox().unwrap();
+        mailbox.create_mailbox("Archive").unwrap();
+        let uid = mailbox.snapshot("INBOX").unwrap().unwrap().messages[0].uid;
+        // Read before something else lands in the destination: UIDNEXT is stale.
+        let guess = mailbox.snapshot("Archive").unwrap().unwrap().uid_next;
+        let other = mailbox
+            .append("Archive", b"Subject: delivered\r\n\r\nd\r\n", &[])
+            .unwrap();
+        assert_eq!(other, guess);
+        let (moved, pairs) = mailbox
+            .copy_mapped("INBOX", &[uid], "Archive", true)
+            .unwrap();
+        assert_eq!(moved, vec![uid]);
+        let target = pairs[0].1;
+        assert_eq!(pairs, vec![(uid, target)]);
+        assert_ne!(target, guess);
+        let message = load_message(&mailbox, "Archive", target).unwrap();
+        assert!(String::from_utf8_lossy(&message.raw).contains("Subject: moved"));
+
+        // Through MoveItems too: the DstMsgId names the moved message.
+        mailbox
+            .append("Archive", b"Subject: second\r\n\r\ns\r\n", &[])
+            .unwrap();
+        let request = Element::new("Move:MoveItems").with(
+            Element::new("Move:Move")
+                .with(Element::text("Move:SrcMsgId", server_id("Archive", target)))
+                .with(Element::text("Move:SrcFldId", "Archive"))
+                .with(Element::text("Move:DstFldId", "INBOX")),
+        );
+        let reply = decoded(session.move_items(Some(&request))).await;
+        let response = reply.child("Move:Response").unwrap();
+        assert_eq!(response.child_text("Move:Status"), Some("3"));
+        let (folder, back) = split_id(response.child_text("Move:DstMsgId").unwrap()).unwrap();
+        assert_eq!(folder, "INBOX");
+        let message = load_message(&mailbox, "INBOX", back).unwrap();
+        assert!(String::from_utf8_lossy(&message.raw).contains("Subject: moved"));
+    }
+
     fn test_session(root: &Path, sieve: Option<Arc<crate::sieve_store::SieveLibrary>>) -> Session {
         let (_stop_tx, stop) = tokio::sync::watch::channel(false);
         let state = ActiveSync::new(
@@ -6301,6 +6463,122 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
                 .unwrap()
                 .child("AirSync:Change")
                 .is_some()
+        );
+    }
+
+    fn pim_session(root: &Path) -> Session {
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let state = ActiveSync::new(
+            root.join("mail"),
+            root.join("activesync"),
+            SmtpAuthenticator::new("postgres://u:p@127.0.0.1:1/x", Default::default()).unwrap(),
+            crate::submit::default_throttle(),
+            stop,
+        )
+        .with_dav_root(root.join("dav"));
+        Session {
+            state: Arc::new(state),
+            address: "ann@example.test".into(),
+            device_dir: root.join("activesync/ann@example.test/dev1"),
+            version: 141,
+            grant: None,
+        }
+    }
+
+    fn pim_request(key: &str, commands: Option<Element>) -> Element {
+        let mut c = Element::new("AirSync:Collection")
+            .with(Element::text("AirSync:SyncKey", key))
+            .with(Element::text("AirSync:CollectionId", CONTACTS_ID));
+        if let Some(commands) = commands {
+            c.push(commands);
+        }
+        c
+    }
+
+    #[tokio::test]
+    async fn a_retried_pim_add_files_the_contact_once() {
+        let root = tempfile::tempdir().unwrap();
+        let session = pim_session(root.path());
+        let book = root
+            .path()
+            .join("dav/ann@example.test/addressbooks/default");
+        session.sync_pim(&pim_request("0", None), None);
+        let add = |first: &str| {
+            Element::new("AirSync:Commands").with(
+                Element::new("AirSync:Add")
+                    .with(Element::text("AirSync:ClientId", "1"))
+                    .with(
+                        Element::new("AirSync:ApplicationData")
+                            .with(Element::text("Contacts:FirstName", first)),
+                    ),
+            )
+        };
+        let id_of = |reply: &Element| {
+            let response = reply.child("AirSync:Responses").unwrap();
+            let added = response.child("AirSync:Add").unwrap();
+            assert_eq!(added.child_text("AirSync:Status"), Some("1"));
+            added.child_text("AirSync:ServerId").unwrap().to_owned()
+        };
+        let first = session.sync_pim(&pim_request("1", Some(add("Cid"))), None);
+        // The answer was lost: the phone sends the same request again.
+        let retried = session.sync_pim(&pim_request("1", Some(add("Cid"))), None);
+        assert_eq!(id_of(&first), id_of(&retried));
+        assert!(retried.child("AirSync:Commands").is_none(), "no echo");
+        assert_eq!(crate::pim::files(&book, ".vcf").unwrap().len(), 1);
+        assert_eq!(session.pim_pending(CONTACTS_ID), 0);
+        // The next Sync may count its ClientIds from 1 again: a new contact.
+        let next = session.sync_pim(&pim_request("2", Some(add("Dee"))), None);
+        assert_ne!(id_of(&next), id_of(&first));
+        assert_eq!(crate::pim::files(&book, ".vcf").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ping_reads_pim_items_only_when_the_folder_changed() {
+        let root = tempfile::tempdir().unwrap();
+        crate::maildir::Maildir::create(root.path().join("mail/example.test/ann/Maildir")).unwrap();
+        let session = pim_session(root.path());
+        let book = root
+            .path()
+            .join("dav/ann@example.test/addressbooks/default");
+        std::fs::create_dir_all(&book).unwrap();
+        let card = |name: &str| {
+            format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bob\r\nFN:{name}\r\nEND:VCARD\r\n")
+        };
+        std::fs::write(book.join("bob.vcf"), card("Bob")).unwrap();
+        session.sync_pim(&pim_request("0", None), None);
+        session.sync_pim(&pim_request("1", None), None);
+        let age = |path: &Path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+                .unwrap();
+        };
+        age(&book);
+        let folders = [CONTACTS_ID.to_owned()];
+        let mut tokens = HashMap::new();
+        assert!(session.changed_folders(&folders, &mut tokens).is_empty());
+        assert!(tokens.contains_key(CONTACTS_ID), "token kept");
+        // An in-place edit leaves the directory alone: the token still
+        // matches, so the items are not read again.
+        std::fs::write(book.join("bob.vcf"), card("Robert")).unwrap();
+        assert_eq!(session.pim_pending(CONTACTS_ID), 1);
+        assert!(session.changed_folders(&folders, &mut tokens).is_empty());
+        // DAV and webmail write by renaming into the folder: seen at once.
+        crate::dav_server::write_atomic(&book, "bob.vcf", card("Rob").as_bytes()).unwrap();
+        assert_eq!(
+            session.changed_folders(&folders, &mut tokens),
+            vec![CONTACTS_ID.to_owned()]
+        );
+        // A delete too, also with an old mtime (the entry count moved).
+        session.sync_pim(&pim_request("2", None), None);
+        age(&book);
+        let mut tokens = HashMap::new();
+        assert!(session.changed_folders(&folders, &mut tokens).is_empty());
+        std::fs::remove_file(book.join("bob.vcf")).unwrap();
+        age(&book);
+        assert_eq!(
+            session.changed_folders(&folders, &mut tokens),
+            vec![CONTACTS_ID.to_owned()]
         );
     }
 
@@ -6860,6 +7138,17 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         assert!(!valid_address("../x@y") && valid_address("ann@example.com"));
     }
 
+    #[test]
+    fn plain_text_from_html_drops_scripts_and_styles() {
+        let message = Element::new("Settings:OofMessage")
+            .with(Element::text(
+                "Settings:ReplyMessage",
+                "<style>p{color:red}</style><p>Away &amp; back</p><script>alert(1)</script>",
+            ))
+            .with(Element::text("Settings:BodyType", "HTML"));
+        assert_eq!(oof_text(&message).as_deref(), Some("Away & back"));
+    }
+
     fn session_with(
         root: &Path,
         version: u16,
@@ -7273,6 +7562,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             &Element::new("ItemOperations:Fetch")
                 .with(Element::text("AirSync:CollectionId", "Drafts"))
                 .with(Element::text("AirSync:ServerId", id.as_str())),
+            &mut FetchBudget::default(),
         );
         assert_eq!(fetched.child_text("ItemOperations:Status"), Some("1"));
         let fetched_ref = session.fetch_item(
@@ -7281,6 +7571,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
                 "AirSyncBase:FileReference",
                 fresh[0].as_str(),
             )),
+            &mut FetchBudget::default(),
         );
         assert_eq!(fetched_ref.child_text("ItemOperations:Status"), Some("1"));
         assert!(

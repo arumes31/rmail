@@ -80,7 +80,11 @@ All base images are pinned by digest.
   queue, quarantine, Sieve scripts and DAV data under `/data`. SMTP, submission
   and LMTP refuse new mail with `452 4.3.1` (logged at most once a minute)
   while the queue filesystem has less than 256 MiB plus one maximum-size
-  message free, so intake never fills the volume.
+  message free, so intake never fills the volume. Instances sharing `/data`
+  take turns through a PostgreSQL advisory lock: one instance runs the queue
+  worker and the antispam scan-hold retry, the others skip them (mail they
+  accept waits for that instance's next poll, `QUEUE_POLL_SECS`), and while
+  PostgreSQL is unreachable both pause.
 - **TLS** material is read from files and reloaded on change without a
   restart; ACME and an optional certificate-copy helper are available.
 
@@ -156,8 +160,8 @@ because they need DNS and signature downloads.
 - **Step-up for destructive admin actions**: deleting anything, emptying a
   mailbox, wiping a mobile device or flushing Redis needs the admin's password
   (and TOTP code) proven in the last 5 minutes (`POST
-  /api/v1/admin/session/reauth`); the admin center asks for it and retries.
-  API tokens are not asked. App passwords: at most 20 created per mailbox per
+  /api/v1/admin/session/reauth`, also open to domain admins); the admin
+  center asks for it and retries. API tokens are not asked. App passwords: at most 20 created per mailbox per
   hour (webmail, device setup and admin center together).
 - **`ADMIN_REQUIRE_MFA`** (default `true`): an admin who signs in with a
   password and has no TOTP gets a session that can only turn on TOTP or add a
@@ -172,7 +176,10 @@ because they need DNS and signature downloads.
   address changed), start rmail with **`ADMIN_IP_ALLOWLIST=off`**, fix the
   list, and remove the variable again. The same page sets the failed sign-in
   lockout (attempts, window, block time) and lists security alerts; every
-  admin change is in the audit log (permissions > audit log).
+  admin change is in the audit log (permissions > audit log). Instances
+  sharing the database re-read these settings every 30 s (and on reload >
+  settings). Each admin account holds at most 10 sessions (a new sign-in
+  ends its oldest), each mailbox at most 20 webmail sessions.
 - **App passwords** (mailbox > App passwords): up to five extra passwords per
   mailbox for IMAP, POP3, ManageSieve, SMTP submission, CalDAV/CardDAV and
   ActiveSync, shown once and revocable one by one. They never sign in to the
@@ -604,7 +611,8 @@ dependency/            Dependency inventory and CVE audit
   folder, assigned when a listing sees a flag change or expunge by any
   writer: IMAP, webmail, ActiveSync, POP3, delivery, Sieve, admin tools),
   SORT, THREAD=ORDEREDSUBJECT/REFERENCES, QUOTA (the operator's user and
-  domain quotas, read-only), METADATA (mailbox and server annotations,
+  domain quotas, read-only; a COPY into Trash may go up to a tenth over
+  them, so a full mailbox can still delete), METADATA (mailbox and server annotations,
   stored in the folder), ACL read side (MYRIGHTS/GETACL/LISTRIGHTS),
   LIST-EXTENDED, LIST-STATUS, STATUS=SIZE, LITERAL+, plus MOVE, IDLE,
   UIDPLUS, NAMESPACE, ID, ENABLE, SPECIAL-USE and CHILDREN. Mailboxes an
@@ -660,8 +668,9 @@ dependency/            Dependency inventory and CVE audit
   (ANNOTATION entry value.priv|value.shared)`, `APPEND ... ANNOTATION
   (...)`, `SELECT ... (ANNOTATE)` for unsolicited change reports and the
   `[ANNOTATIONS 65536]` code (READ-ONLY for EXAMINE and shared mailboxes).
-  Values are at most 64 KiB (`[ANNOTATE TOOBIG]`), 64 per message
-  (`[ANNOTATE TOOMANY]`); `.priv` values belong to the signed-in user, so a
+  Values are at most 64 KiB (`[ANNOTATE TOOBIG]`), 64 per message and
+  16 MiB or 100,000 values per mailbox owner in all (`[ANNOTATE TOOMANY]`);
+  `.priv` values belong to the signed-in user, so a
   shared mailbox shows its owner's `.shared` values and the reader's own
   `.priv` ones, never the owner's. COPY and MOVE carry them (a MOVE keeps
   every reader's values; COPY out of a shared mailbox too), and expunges,
@@ -763,8 +772,9 @@ dependency/            Dependency inventory and CVE audit
   ActiveSync; written at most once a minute per mailbox). "Open" shows a
   detail page with overview, aliases, forwarding, the user's filter script
   (read-only), ActiveSync devices, sign-ins and shared access. **Sign out
-  everywhere** ends the mailbox's webmail sessions and imported passkey
-  session passwords; IMAP, POP3, SMTP, DAV and ActiveSync apps with a saved
+  everywhere** ends the mailbox's webmail sessions (on other instances
+  sharing the database within a minute, at their next check) and imported
+  passkey session passwords; IMAP, POP3, SMTP, DAV and ActiveSync apps with a saved
   password keep working until the password changes. **Shared mailboxes**: an
   admin lets other mailboxes open one read-only in their webmail (mailbox
   switcher at the top; no sending as it, no changes to its messages).
@@ -787,7 +797,10 @@ dependency/            Dependency inventory and CVE audit
   only when every external audience the phone sent is on. Webmail shows
   both settings, keeps them when it saves, drops a window that is over, and
   ends the outside split when the message is changed there. Search covers the address
-  book of the user's own domain (up to 100 results). Drafts written on the
+  book of the user's own domain (up to 100 results). One request answers
+  at most 200 Fetches (Sync and ItemOperations) and 50 MiB of their items
+  (the first always); the rest fail (ItemOperations status 11, Sync status
+  5) for a later request to fetch. Drafts written on the
   phone (Sync Add/Change in Drafts, with attachments added or deleted from
   16.0, or as a whole MIME message, body type 4) are filed like webmail
   drafts. A MIME draft is filed as the phone sent it, every header kept
@@ -849,7 +862,12 @@ dependency/            Dependency inventory and CVE audit
   `POST /jmap/upload/{accountId}/` and `GET /jmap/eventsource/`. Sign-in is
   HTTP Basic with the mailbox address and password or an app password (same
   login throttle as DAV/ActiveSync), or `Bearer` with a webmail session
-  token. Supported: Core/echo, Mailbox/get, Mailbox/set (create,
+  token. For HTTP Basic (JMAP, DAV, ActiveSync) a verified password is
+  remembered in memory for 5 minutes as a hash, so a syncing phone is not
+  hashed again on every request; each request still checks the credential
+  (a new password, a revoked app password or a disabled mailbox end it at
+  once). When the password store cannot answer (down or busy) the reply is
+  `503` with `Retry-After`, never a `401`. Supported: Core/echo, Mailbox/get, Mailbox/set (create,
   (un)subscribe, destroy; `mailboxHasChild`/`mailboxHasEmail` unless
   `onDestroyRemoveEmails`; a folder that cannot be read is never destroyed;
   the Inbox stays; names cannot contain `.`, the folder delimiter; no rename
@@ -910,7 +928,8 @@ dependency/            Dependency inventory and CVE audit
   POST and nothing more until the client sets its `verificationCode`; then a
   background pass (every 10 s, the same states as EventSource, filtered by
   `types`) POSTs a `StateChange` whenever they move, claimed in PostgreSQL so
-  several web instances never send one twice. `expires` is lowered to at most
+  several web instances never send one twice; a claim whose POST was never
+  confirmed (the instance stopped) is sent again after 15 minutes. `expires` is lowered to at most
   7 days (null means 7 days) and expired subscriptions are deleted. Each
   subscription is bound to the credential that created it (the main
   password, one app password, or the password/passkey behind a webmail
@@ -1064,6 +1083,9 @@ Never point these variables at a database or scanner that holds real data.
   kept out of errors and `Debug` output, and password buffers are zeroized.
 - Logins are checked in constant time and failed attempts are throttled with
   one shared budget across SMTP AUTH, IMAP, POP3, ManageSieve, DAV and webmail.
+  Instances sharing one database count failures and IMAP/POP3/ManageSieve
+  bans in PostgreSQL too (migration 55), so the limits hold across them; a
+  lifted ban is lifted everywhere.
 - Service roles get only the privileges they need; migrations run under a
   separate role.
 - Dependencies are locked in `Cargo.lock`; container images are pinned by

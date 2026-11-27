@@ -125,6 +125,54 @@ async fn imap_annotations_postgres_contract() {
     let moved = web.annotations("Work", None).unwrap();
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0].value, b"web");
+
+    // One owner's values are capped in total, across messages and folders.
+    let mut store = AnnotationStore::postgres(pool.clone(), tokio::runtime::Handle::current());
+    let big = vec![b'x'; rmail::imap_annotate::MAX_VALUE_BYTES];
+    let full: Vec<AnnotationWrite> = (0..rmail::imap_annotate::MAX_PER_MESSAGE)
+        .map(|i| AnnotationWrite {
+            entry: format!("/e{i}"),
+            shared: true,
+            value: Some(big.clone()),
+        })
+        .collect();
+    let per_message = rmail::imap_annotate::MAX_PER_MESSAGE * big.len();
+    let fits = u32::try_from(rmail::imap_annotate::MAX_OWNER_BYTES / per_message).unwrap();
+    for uid in 1..=fits {
+        store
+            .set(
+                "cap@example.test",
+                "cap@example.test",
+                "INBOX",
+                1,
+                &[uid],
+                &full,
+            )
+            .unwrap();
+    }
+    let one = [AnnotationWrite {
+        entry: "/c".into(),
+        shared: true,
+        value: Some(b"x".to_vec()),
+    }];
+    assert_eq!(
+        store.set(
+            "cap@example.test",
+            "cap@example.test",
+            "Work",
+            1,
+            &[1],
+            &one
+        ),
+        Err(rmail::imap::MailboxError::Limit)
+    );
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rmail.imap_annotations WHERE owner = 'cap@example.test'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(held, i64::from(fits) * full.len() as i64);
 }
 
 fn scenario(pool: sqlx::PgPool, runtime: tokio::runtime::Handle) {

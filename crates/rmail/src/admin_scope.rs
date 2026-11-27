@@ -109,6 +109,8 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
         // Own two-factor sign-in and passkeys only (the handlers use the
         // session's account).
         ["session", "totp"] => get || post || delete,
+        // Step-up for their own DELETEs (`needs_step_up`).
+        ["session", "reauth"] => post,
         ["session", "passkeys"] => get || post,
         ["session", "passkeys", "options"] => post,
         ["session", "passkeys", id] => one(id) && (*method == Method::PUT || delete),
@@ -167,6 +169,11 @@ mod tests {
         ] {
             assert!(route_allowed(&method, path), "{method} {path}");
         }
+        assert!(
+            route_allowed(&Method::POST, "/api/v1/admin/session/reauth"),
+            "domain admins step up before a DELETE"
+        );
+        assert!(!route_allowed(&Method::GET, "/api/v1/admin/session/reauth"));
         for (method, path) in [
             (Method::POST, "/api/v1/admin/domains"),
             (Method::DELETE, "/api/v1/admin/domains/example.test"),

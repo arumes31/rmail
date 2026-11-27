@@ -296,6 +296,35 @@ pub fn check_store_quota(
     maildir_root: &Path,
     bytes: impl FnOnce() -> Result<u64, crate::imap::MailboxError>,
 ) -> Result<(), crate::imap::MailboxError> {
+    check_store_quota_with(mail_root, address, maildir_root, false, bytes)
+}
+
+/// [`check_store_quota`] for a copy into Trash: allowed up to the limits
+/// plus a tenth, so an account at its quota can still delete by COPY to
+/// Trash, while COPY-to-Trash then MOVE-out cannot grow it without bound.
+pub fn check_trash_quota(
+    mail_root: &Path,
+    address: &str,
+    maildir_root: &Path,
+    bytes: impl FnOnce() -> Result<u64, crate::imap::MailboxError>,
+) -> Result<(), crate::imap::MailboxError> {
+    check_store_quota_with(mail_root, address, maildir_root, true, bytes)
+}
+
+fn check_store_quota_with(
+    mail_root: &Path,
+    address: &str,
+    maildir_root: &Path,
+    grace: bool,
+    bytes: impl FnOnce() -> Result<u64, crate::imap::MailboxError>,
+) -> Result<(), crate::imap::MailboxError> {
+    let graced = |limit: u64| {
+        if grace {
+            limit.saturating_add(limit / 10)
+        } else {
+            limit
+        }
+    };
     let config = STORE_QUOTAS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -309,12 +338,12 @@ pub fn check_store_quota(
         .users
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(address))
-        .map(|(_, limit)| *limit);
+        .map(|(_, limit)| graced(*limit));
     let domain_limit = config
         .domains
         .iter()
         .find(|(known, _)| known.trim_end_matches('.').eq_ignore_ascii_case(&domain))
-        .map(|(_, limit)| (domain.as_str(), *limit));
+        .map(|(_, limit)| (domain.as_str(), graced(*limit)));
     if user_limit.is_none() && domain_limit.is_none() {
         return Ok(());
     }

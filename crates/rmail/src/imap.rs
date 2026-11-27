@@ -390,6 +390,17 @@ pub trait Mailbox {
     fn change_token(&self, _mailbox: &str) -> Option<Vec<std::time::SystemTime>> {
         None
     }
+    /// Those of `uids` (missing from a snapshot of UIDVALIDITY `validity`)
+    /// that are really expunged. A backend whose listing can miss a file
+    /// being renamed leaves out the UIDs it still holds; default: all.
+    fn expunged(
+        &self,
+        _mailbox: &str,
+        _validity: u32,
+        uids: &[u32],
+    ) -> Result<Vec<u32>, MailboxError> {
+        Ok(uids.to_vec())
+    }
     /// Remove `uids` and return only the UIDs actually removed.
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError>;
     /// Copy (or with `remove`, move) `uids` from `from` into the existing
@@ -5806,27 +5817,34 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .map(|message| (message.uid, message))
             .collect();
         let (condstore, qresync) = (self.condstore, self.qresync);
-        // REMOVEFROM by message number precedes the EXPUNGE (RFC 5267 4.3.4).
-        let gone: HashSet<u32> = self
-            .selected
+        let missing: Vec<u32> = selected
+            .known
             .iter()
-            .flat_map(|s| s.known.iter().map(|(uid, _)| *uid))
+            .map(|(uid, _)| *uid)
             .filter(|uid| !current.contains_key(uid))
             .collect();
+        // A file being renamed by another session can be missed by the scan:
+        // only what the backend no longer holds is expunged. The rest keeps
+        // its last state (and number) until a later scan sees it again.
+        let gone: HashSet<u32> = if missing.is_empty() {
+            HashSet::new()
+        } else {
+            self.mailbox
+                .expunged(&selected.name, snapshot.uid_validity, &missing)
+                .map_or_else(|_| HashSet::new(), |gone| gone.into_iter().collect())
+        };
+        let missed = missing.len() > gone.len();
+        // REMOVEFROM by message number precedes the EXPUNGE (RFC 5267 4.3.4).
         let mut out = self.context_removals(&gone);
         let Some(selected) = self.selected.as_mut() else {
             return Vec::new();
         };
-        selected.change_token = token;
+        // With a missed file, the next poll must scan again.
+        selected.change_token = if missed { None } else { token };
         let mut changed = HashSet::new();
         if qresync {
             // RFC 7162 3.2.10: VANISHED (by UID) instead of EXPUNGE.
-            let mut gone: Vec<u32> = selected
-                .known
-                .iter()
-                .map(|(uid, _)| *uid)
-                .filter(|uid| !current.contains_key(uid))
-                .collect();
+            let mut gone: Vec<u32> = gone.iter().copied().collect();
             if !gone.is_empty() {
                 gone.sort_unstable();
                 out.push(untagged(&format!("VANISHED {}", uid_set(&gone))));
@@ -5834,12 +5852,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         } else {
             // Expunges from the highest number down, so numbers stay valid.
             for index in (0..selected.known.len()).rev() {
-                if !current.contains_key(&selected.known[index].0) {
+                if gone.contains(&selected.known[index].0) {
                     out.push(untagged(&format!("{} EXPUNGE", index + 1)));
                 }
             }
         }
-        selected.known.retain(|(uid, _)| current.contains_key(uid));
+        selected.known.retain(|(uid, _)| !gone.contains(uid));
         for (index, (uid, flags)) in selected.known.iter_mut().enumerate() {
             if let Some(now) = current.get(uid)
                 && now.flags != *flags
@@ -6570,15 +6588,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         let mut used = 0usize;
         let mut limited = false;
+        let mut oversize = false;
         let mut seen_now = Vec::new();
         for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
             if !set.includes(key, star) || changed_since.is_some_and(|n| message.modseq <= n) {
                 continue;
-            }
-            if message.size > self.limits.max_message_bytes as u64 {
-                out.push(tagged_no(&tag, "[LIMIT] Message exceeds limit"));
-                return out;
             }
             let loaded;
             let message = if effective.iter().any(FetchItem::needs_body) {
@@ -6588,6 +6603,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     .iter()
                     .filter(|item| item.needs_body())
                     .all(FetchItem::header_only);
+                // One oversize body is left out; the others are still sent.
+                if !headers_only && message.size > self.limits.max_message_bytes as u64 {
+                    oversize = true;
+                    continue;
+                }
                 let loaded_message = if headers_only {
                     let mut copy = message.clone();
                     match self.mailbox.load_header(&selected.name, &mut copy) {
@@ -6604,6 +6624,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     Ok(full) => {
                         loaded = full;
                         &loaded
+                    }
+                    Err(MailboxError::Limit) => {
+                        oversize = true;
+                        continue;
                     }
                     Err(error) => {
                         out.push(tagged_no(&tag, mailbox_error_text(error)));
@@ -6715,6 +6739,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         if limited {
             out.push(tagged_no(&tag, "[LIMIT] FETCH response exceeds limit"));
+        } else if oversize {
+            out.push(tagged_no(&tag, "[LIMIT] Message exceeds limit"));
         } else {
             out.push(tagged_ok(&tag, "FETCH completed"));
         }

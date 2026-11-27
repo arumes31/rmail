@@ -323,9 +323,15 @@ impl LoginGuard {
     ) -> Option<String> {
         let keys = crate::failure_throttle::LoginKeys::new(self.peer, authcid);
         let throttled = self.throttle.as_ref().is_some_and(|throttle| {
-            throttle
-                .reserve_login(&keys, crate::failure_throttle::now_ms())
-                .is_err()
+            let now = crate::failure_throttle::now_ms();
+            match tokio::runtime::Handle::try_current() {
+                // The serving runtime is multi-threaded (as for `check`).
+                Ok(runtime) if throttle.is_shared() => tokio::task::block_in_place(|| {
+                    runtime.block_on(throttle.reserve_login_shared(&keys, now))
+                }),
+                _ => throttle.reserve_login(&keys, now),
+            }
+            .is_err()
         });
         let (verdict, identity) = if throttled {
             (Verdict::Failure, None)

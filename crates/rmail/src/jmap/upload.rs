@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use super::{ClientAddr, JmapState, account_id, client_ip, problem, unauthorized};
+use super::{ClientAddr, JmapState, account_id, client_ip, problem};
 
 /// One upload; also the cap on one raw message to import.
 pub(super) const MAX_SIZE_UPLOAD: usize = crate::webmail::MAX_ATTACHMENT_BYTES;
@@ -140,8 +140,9 @@ pub(super) async fn upload(
     if state.cross_site(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some((address, _)) = state.sign_in(&headers, client_ip(client)).await else {
-        return unauthorized();
+    let (address, _) = match state.sign_in(&headers, client_ip(client)).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return response,
     };
     let account = account.trim_end_matches('/').to_owned();
     if account != account_id(&address) {

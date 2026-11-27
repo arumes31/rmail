@@ -122,12 +122,13 @@ where
     // Deferred jobs that are not due yet stay out of the window too, or a few
     // dozen deferrals to one dead domain would starve every newer job.
     // Listing reads the spool directory and job files; keep it off the
-    // async workers.
+    // async workers. Only heads are listed: a full job is loaded just before
+    // it is used, so a cycle holds a few payloads, not every due one.
     let listing = {
         let spool = spool.clone();
         let with_dsn = dsn.is_some();
         tokio::task::spawn_blocking(move || {
-            spool.list_filtered(limits.max_jobs_per_cycle, |job| {
+            spool.list_heads(limits.max_jobs_per_cycle, |job| {
                 match job.state(now, policy) {
                     QueueState::Pending | QueueState::Deferred => {
                         job.next_attempt_at <= now && !job.held(now)
@@ -146,49 +147,58 @@ where
         ..CycleSummary::default()
     };
     let mut due = Vec::new();
-    for (_, job) in listing.jobs {
-        let state = job.state(now, policy);
+    for (_, head) in listing.jobs {
+        let state = head.state(now, policy);
         if !matches!(state, QueueState::Pending | QueueState::Deferred)
-            || job.next_attempt_at > now
-            || job.held(now)
+            || head.next_attempt_at > now
+            || head.held(now)
         {
             summary.skipped += 1;
             if state == QueueState::Delivered {
                 // Leftover from a crash between save and remove.
-                spool.remove(&job.id)?;
+                remove_job(spool, &head.id);
             } else if state == QueueState::Failed
                 && let Some(dsn) = dsn
             {
                 // One job whose DSN cannot be built must not stop the cycle
                 // for every other job; it stays and is retried next cycle.
+                let Some(job) = load_job(spool.clone(), head.id).await else {
+                    continue;
+                };
                 match publish_dsns(spool, &job, now, policy, dsn, false).await {
                     Ok(generated) => {
                         summary.dsns_enqueued += generated.enqueued;
                         summary.dsn_duplicates += generated.duplicates;
-                        spool.remove(&job.id)?;
+                        remove_job(spool, &job.id);
                     }
                     Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
                 }
-            } else if state == QueueState::Failed && failed_retention_over(&job, now) {
-                spool.remove(&job.id)?;
+            } else if state == QueueState::Failed && failed_retention_over(&head, now) {
+                remove_job(spool, &head.id);
             }
             continue;
         }
-        due.push(job);
+        due.push(head.id);
     }
     // A few deliveries at once, each result saved as soon as it is in: a slow
     // or blackholed domain holds one slot, not the rest of the cycle.
-    let mut finished = futures_util::stream::iter(due.into_iter().map(|job| {
-        let attempt = (received_hops(&job.payload) <= MAX_RECEIVED_HOPS).then(|| deliver(&job));
-        async move {
-            let result = match attempt {
-                Some(attempt) => attempt.await,
-                None => Ok(loop_results(&job)),
-            };
-            (job, result)
-        }
-    }))
-    .buffer_unordered(DELIVERY_CONCURRENCY);
+    let finished = futures_util::stream::iter(due)
+        .then(|id| load_job(spool.clone(), id))
+        .filter_map(std::future::ready)
+        .map(|job| {
+            let attempt = (received_hops(&job.payload) <= MAX_RECEIVED_HOPS).then(|| deliver(&job));
+            async move {
+                let result = match attempt {
+                    Some(attempt) => attempt.await,
+                    None => Ok(loop_results(&job)),
+                };
+                (job, result)
+            }
+        })
+        .buffer_unordered(DELIVERY_CONCURRENCY);
+    let mut finished = std::pin::pin!(finished);
+    // Spool write failures (disk full, ...) are per job: logged, and the job is
+    // retried next cycle, without cancelling the deliveries still in flight.
     while let Some((mut job, result)) = finished.next().await {
         summary.attempted += 1;
         match result {
@@ -196,10 +206,9 @@ where
                 apply_results(&mut job, &results)?;
                 if job.all_delivered() {
                     // Terminal jobs leave the spool: the listing is bounded, so
-                    // retained jobs would eventually starve new ones.
-                    if save_unless_deleted(spool, &job)? {
-                        spool.remove(&job.id)?;
-                    }
+                    // retained jobs would eventually starve new ones. Nothing
+                    // is left to record, so no rewrite that could fail first.
+                    remove_job(spool, &job.id);
                     summary.delivered += 1;
                     continue;
                 }
@@ -225,12 +234,20 @@ where
                 Err(error) => eprintln!("rmail: delay DSN for job {} failed: {error}", job.id),
             }
         }
-        if !save_unless_deleted(spool, &job)? {
-            summary.skipped += 1;
-            continue;
+        match save_unless_deleted(spool, &job) {
+            Ok(true) => {}
+            Ok(false) => {
+                summary.skipped += 1;
+                continue;
+            }
+            Err(error) => {
+                eprintln!("rmail: queue job {} not saved: {error}", job.id);
+                summary.skipped += 1;
+                continue;
+            }
         }
         if job.all_delivered() {
-            spool.remove(&job.id)?;
+            remove_job(spool, &job.id);
             summary.delivered += 1;
         } else if scheduled {
             summary.deferred += 1;
@@ -241,7 +258,7 @@ where
                     Ok(generated) => {
                         summary.dsns_enqueued += generated.enqueued;
                         summary.dsn_duplicates += generated.duplicates;
-                        spool.remove(&job.id)?;
+                        remove_job(spool, &job.id);
                     }
                     Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
                 }
@@ -286,6 +303,30 @@ fn save_unless_deleted(spool: &QueueSpool, job: &QueueJob) -> Result<bool, Queue
         Ok(()) => Ok(true),
         Err(_) if !spool.contains(&job.id) => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+/// The full job `id`, read off the async workers. `None` (logged unless an
+/// admin deleted it meanwhile) skips it this cycle.
+async fn load_job(spool: QueueSpool, id: String) -> Option<QueueJob> {
+    let reader = spool.clone();
+    let lookup = id.clone();
+    match tokio::task::spawn_blocking(move || reader.load(&lookup)).await {
+        Ok(Ok(job)) => Some(job),
+        _ => {
+            if spool.contains(&id) {
+                eprintln!("rmail: queue job {id} could not be read");
+            }
+            None
+        }
+    }
+}
+
+/// Remove a finished job. Already gone (an admin delete) is fine; any other
+/// failure is logged and retried next cycle without stopping this one.
+fn remove_job(spool: &QueueSpool, id: &str) {
+    if spool.remove(id).is_err() && spool.contains(id) {
+        eprintln!("rmail: queue job {id} could not be removed");
     }
 }
 
@@ -473,6 +514,44 @@ mod tests {
             .filter(|(_, job)| job.id.starts_with("delay-"))
             .collect();
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_spool_write_neither_aborts_the_cycle_nor_resends_a_delivered_job() {
+        let (_root, spool) = make_spool();
+        let mut big = job("a-big");
+        // Larger than a listing head: delivery must see the whole message.
+        big.payload.resize(200 * 1024, b'x');
+        spool.publish(&big).unwrap();
+        spool.publish(&job("b-deferred")).unwrap();
+        let tmp = spool.root().join("tmp");
+        let summary = run_cycle(&spool, policy(), limits(), 0, None, |job| {
+            // Every rewrite now fails (as on a full disk); removal still works.
+            let _ = std::fs::remove_dir_all(&tmp);
+            let delivered = job.id == "a-big";
+            if delivered {
+                assert_eq!(job.payload.len(), 200 * 1024);
+            }
+            async move {
+                Ok(vec![RecipientResult {
+                    index: 0,
+                    target: None,
+                    outcome: if delivered {
+                        RecipientOutcome::Delivered
+                    } else {
+                        RecipientOutcome::Deferred
+                    },
+                    status: None,
+                }])
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary.attempted, 2);
+        assert_eq!(summary.delivered, 1);
+        assert!(!spool.contains("a-big"));
+        // The deferred job's save failed: it stays as it was, retried later.
+        assert_eq!(spool.load("b-deferred").unwrap().attempts, 0);
     }
 
     #[tokio::test]

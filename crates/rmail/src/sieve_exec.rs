@@ -235,12 +235,45 @@ fn truncate_to(mut text: String, max: usize) -> String {
     text
 }
 
-/// Visible text of HTML: tags, scripts and styles dropped, common entities decoded.
+/// Visible text of HTML on one line: tags, scripts and styles dropped,
+/// common entities decoded, runs of whitespace collapsed to one space.
 pub(crate) fn html_text(html: &str) -> String {
+    html_lines(html)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Visible text of HTML with its line structure: like [`html_text`], but
+/// `<br>` and block tags (p, div, li, tr, h1-h6, blockquote) break lines.
+/// Each line is trimmed with its spaces collapsed; blank lines collapse to
+/// one, and none lead or trail.
+pub(crate) fn html_lines(html: &str) -> String {
+    const BLOCKS: [&str; 12] = [
+        "br",
+        "p",
+        "div",
+        "li",
+        "tr",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "blockquote",
+    ];
     let mut out = String::with_capacity(html.len() / 2);
+    // Source line ends are spaces in HTML; only tags break lines.
+    let text = |out: &mut String, text: &str| {
+        out.extend(
+            text.chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c }),
+        );
+    };
     let mut rest = html;
     while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
+        text(&mut out, &rest[..start]);
         let tag = &rest[start..];
         let lower: String = tag.chars().take(8).collect::<String>().to_ascii_lowercase();
         let skip_to = if lower.starts_with("<script") {
@@ -253,7 +286,17 @@ pub(crate) fn html_text(html: &str) -> String {
         let after = skip_to.and_then(|i| tag[i..].find('>').map(|j| i + j + 1));
         match after {
             Some(end) => {
-                out.push(' ');
+                let name: String = tag[1..]
+                    .trim_start_matches('/')
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                out.push(if BLOCKS.contains(&name.as_str()) {
+                    '\n'
+                } else {
+                    ' '
+                });
                 rest = &tag[end..];
             }
             None => {
@@ -261,7 +304,7 @@ pub(crate) fn html_text(html: &str) -> String {
             }
         }
     }
-    out.push_str(rest);
+    text(&mut out, rest);
     let decoded = out
         .replace("&nbsp;", " ")
         .replace("&lt;", "<")
@@ -269,8 +312,18 @@ pub(crate) fn html_text(html: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&amp;", "&");
-    // Runs of spaces collapse to one, as a mail client shows them.
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut lines: Vec<String> = Vec::new();
+    for line in decoded.split('\n') {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let blank_before = lines.last().is_none_or(String::is_empty);
+        if !line.is_empty() || !blank_before {
+            lines.push(line);
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 /// Reject a script that uses a construct this interpreter cannot execute.
@@ -859,6 +912,17 @@ mod tests {
 
     const MESSAGE: &[u8] =
         b"From: sender@example.org\r\nTo: alice@example.test\r\nSubject: Hello World\r\nX-Tag: a\r\nX-Tag: b\r\n\r\nbody\r\n";
+
+    #[test]
+    fn html_lines_keeps_line_breaks_and_html_text_one_line() {
+        let html = "<p>a</p>\r\n<p>b<br>c</p><script>x</script><div><p> d \t e </p></div>";
+        assert_eq!(html_lines(html), "a\n\nb\nc\n\nd e");
+        assert_eq!(html_text(html), "a b c d e");
+        assert_eq!(
+            html_lines("<p>a</p><p>b<br>c</p><script>x</script>"),
+            "a\n\nb\nc"
+        );
+    }
 
     #[test]
     fn body_tests_search_plain_and_html_text() {

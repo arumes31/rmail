@@ -983,10 +983,19 @@ async fn sign_out(
         Ok(address) => address,
         Err(response) => return response,
     };
-    let sessions = state
-        .users
-        .as_ref()
-        .map_or(0, |users| users.sign_out_everywhere(&address));
+    let sessions = match &state.users {
+        Some(users) => match users.sign_out_everywhere(&address).await {
+            Some(count) => count,
+            None => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "sessions on other instances could not be ended" })),
+                )
+                    .into_response();
+            }
+        },
+        None => 0,
+    };
     let imported = sqlx::query_scalar::<_, i64>("SELECT rmail.admin_mailbox_revoke_sessions($1)")
         .bind(&address)
         .fetch_one(&state.pool)

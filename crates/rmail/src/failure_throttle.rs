@@ -16,6 +16,11 @@
 //! guessing run that fills the account cap blocks only new clients, not the
 //! owner's usual ones. Known clients sit in a fixed slot table as well, so
 //! memory stays bounded; an evicted entry only makes that client "new" again.
+//!
+//! Instances sharing one database also count in PostgreSQL
+//! ([`FailureThrottle::share`], `rmail.login_failures`): a login checks the
+//! local slots first, then one shared counter call, so the limit holds
+//! across instances. Known clients stay per instance.
 
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -46,6 +51,28 @@ pub struct FailureThrottle {
     slots: Mutex<Vec<(u32, u64)>>,
     /// (fingerprint of the client-login key, last success ms); 0 = empty.
     known: Mutex<Vec<(u64, u64)>>,
+    shared: std::sync::OnceLock<Shared>,
+}
+
+/// The counters shared by every instance on one database.
+struct Shared {
+    pool: sqlx::PgPool,
+    /// Undo calls run here, also when the login ran outside the runtime.
+    runtime: tokio::runtime::Handle,
+    /// Keeps throttles with different limits (admin, mail) apart.
+    namespace: &'static str,
+}
+
+impl Shared {
+    /// Instance-independent key hash (the slots use a per-process secret).
+    fn key(&self, key: &str) -> Vec<u8> {
+        Sha256::new()
+            .chain_update(self.namespace.as_bytes())
+            .chain_update([0])
+            .chain_update(key.as_bytes())
+            .finalize()
+            .to_vec()
+    }
 }
 
 impl FailureThrottle {
@@ -68,7 +95,26 @@ impl FailureThrottle {
             window_ms: AtomicU64::new(window.as_millis() as u64),
             slots: Mutex::new(vec![(0, 0); SLOTS]),
             known: Mutex::new(vec![(0, 0); KNOWN_SLOTS]),
+            shared: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Also count login attempts ([`Self::reserve_login_shared`]) in the
+    /// database, under `namespace`, so the limits hold across instances.
+    /// Call from within the Tokio runtime.
+    pub fn share(&self, pool: sqlx::PgPool, namespace: &'static str) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let _ = self.shared.set(Shared {
+                pool,
+                runtime,
+                namespace,
+            });
+        }
+    }
+
+    /// Whether [`Self::share`] took effect.
+    pub fn is_shared(&self) -> bool {
+        self.shared.get().is_some()
     }
 
     fn max_failures(&self) -> u32 {
@@ -161,6 +207,11 @@ impl FailureThrottle {
     /// Reserve one login attempt (see [`LoginKeys`]); undo it with
     /// [`Self::release_login`] (no verdict) or [`Self::succeed_login`].
     pub fn reserve_login(&self, keys: &LoginKeys, now_ms: u64) -> Result<(), ThrottleError> {
+        self.reserve_all(&self.login_limits(keys, now_ms), now_ms)
+    }
+
+    /// The keys of one login with their limits.
+    fn login_limits<'a>(&self, keys: &'a LoginKeys, now_ms: u64) -> Vec<(&'a str, u32)> {
         // A known client still counts toward the account, but is not refused by it.
         let cap = if self.known_client(keys, now_ms) {
             u32::MAX
@@ -172,11 +223,79 @@ impl FailureThrottle {
             all.push((client.as_str(), self.max_failures()));
         }
         all.push((keys.account.as_str(), cap));
-        self.reserve_all(&all, now_ms)
+        all
+    }
+
+    /// [`Self::reserve_login`], then the same reservation in the shared
+    /// counters when [`Self::share`]d: one database call per login. An
+    /// unreachable database leaves the local limit in force.
+    pub async fn reserve_login_shared(
+        &self,
+        keys: &LoginKeys,
+        now_ms: u64,
+    ) -> Result<(), ThrottleError> {
+        let limits = self.login_limits(keys, now_ms);
+        self.reserve_all(&limits, now_ms)?;
+        let Some(shared) = self.shared.get() else {
+            return Ok(());
+        };
+        let hashes: Vec<Vec<u8>> = limits.iter().map(|(key, _)| shared.key(key)).collect();
+        let caps: Vec<i32> = limits
+            .iter()
+            .map(|(_, limit)| i32::try_from(*limit).unwrap_or(i32::MAX))
+            .collect();
+        let window_ms = i64::try_from(self.window_ms.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+        let verdict = tokio::time::timeout(
+            Duration::from_secs(2),
+            sqlx::query_scalar::<_, bool>("SELECT rmail.login_failure_reserve($1,$2,$3)")
+                .bind(hashes)
+                .bind(caps)
+                .bind(window_ms)
+                .fetch_one(&shared.pool),
+        )
+        .await;
+        match verdict {
+            Ok(Ok(false)) => {
+                self.release_login_local(keys);
+                Err(ThrottleError::Throttled)
+            }
+            // shortcut: a later undo of this unrecorded attempt still
+            // decrements the shared counters (floored at 0); fine while the
+            // database is down only briefly.
+            _ => Ok(()),
+        }
+    }
+
+    /// Undo shared reservations off the reply path: `release` loses one
+    /// attempt each, `clear` starts over.
+    fn settle_shared(&self, release: &[&str], clear: &[&str]) {
+        let Some(shared) = self.shared.get() else {
+            return;
+        };
+        let release: Vec<Vec<u8>> = release.iter().map(|key| shared.key(key)).collect();
+        let clear: Vec<Vec<u8>> = clear.iter().map(|key| shared.key(key)).collect();
+        let pool = shared.pool.clone();
+        shared.runtime.spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                sqlx::query("SELECT rmail.login_failure_settle($1,$2)")
+                    .bind(release)
+                    .bind(clear)
+                    .execute(&pool),
+            )
+            .await;
+        });
     }
 
     /// Undo a login reservation that produced no verdict (backend unavailable).
     pub fn release_login(&self, keys: &LoginKeys) {
+        self.release_login_local(keys);
+        let mut all = vec![keys.client_login.as_str(), keys.account.as_str()];
+        all.extend(keys.client.as_deref());
+        self.settle_shared(&all, &[]);
+    }
+
+    fn release_login_local(&self, keys: &LoginKeys) {
         self.release(&keys.client_login);
         if let Some(client) = &keys.client {
             self.release(client);
@@ -205,6 +324,9 @@ impl FailureThrottle {
             self.release(client);
         }
         self.release(&keys.account);
+        let mut release = vec![keys.account.as_str()];
+        release.extend(keys.client.as_deref());
+        self.settle_shared(&release, &[keys.client_login.as_str()]);
     }
 
     /// Undo one reservation that produced no verdict (backend unavailable).
@@ -303,7 +425,7 @@ pub async fn guarded_login<T>(
     let Some(throttle) = throttle else {
         return check.await;
     };
-    if throttle.reserve_login(keys, now_ms()).is_err() {
+    if throttle.reserve_login_shared(keys, now_ms()).await.is_err() {
         return refused;
     }
     let result = check.await;

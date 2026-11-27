@@ -651,8 +651,48 @@ async fn jmap_push_postgres_contract() {
     wait_for(17).await;
     set("UPDATE rmail.jmap_push_subscriptions SET paused_until = NULL WHERE id = $1").await;
     state.push_pass().await;
-    wait_for(18).await;
+    let pushes = wait_for(18).await;
     assert_eq!(bob_count().await, 1);
+    // A delivered push clears its lease; a claim whose POST was never
+    // confirmed (the instance stopped) waits for its lease, then goes again.
+    let lease_left = || async {
+        sqlx::query_scalar::<_, Option<f64>>(
+            "SELECT extract(epoch FROM paused_until - clock_timestamp())::float8
+             FROM rmail.jmap_push_subscriptions WHERE id = $1",
+        )
+        .bind(&bob_sub)
+        .fetch_one(&app)
+        .await
+        .unwrap()
+    };
+    for _ in 0..200 {
+        if lease_left().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(lease_left().await, None, "the delivered push is confirmed");
+    state.push_pass().await;
+    wait_for(18).await;
+    set("UPDATE rmail.jmap_push_subscriptions
+         SET paused_until = clock_timestamp() + interval '10 minutes' WHERE id = $1")
+    .await;
+    state.push_pass().await;
+    wait_for(18).await;
+    set("UPDATE rmail.jmap_push_subscriptions
+         SET paused_until = clock_timestamp() - interval '1 second' WHERE id = $1")
+    .await;
+    state.push_pass().await;
+    let again = wait_for(19).await;
+    assert_eq!(again[18].2, pushes[17].2, "the same StateChange again");
+    for _ in 0..200 {
+        if lease_left().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    state.push_pass().await;
+    wait_for(19).await;
 
     // A webmail session's subscription lives no longer than the session,
     // and another session of the same mailbox does not see it.
@@ -687,7 +727,7 @@ async fn jmap_push_postgres_contract() {
     )
     .await;
     assert!(response[1]["created"]["o"]["id"].is_string(), "{response}");
-    wait_for(19).await;
+    wait_for(20).await;
     assert_eq!(bob_count().await, 2);
     let response = users
         .clone()
@@ -712,7 +752,7 @@ async fn jmap_push_postgres_contract() {
     assert_eq!(gone, 0, "the signed-out session's subscription ended");
     assert_eq!(bob_count().await, 1);
     // An admin's "sign out everywhere" ends the rest.
-    assert_eq!(users.sign_out_everywhere("bob@example.test"), 1);
+    assert_eq!(users.sign_out_everywhere("bob@example.test").await, Some(1));
     for _ in 0..200 {
         if bob_count().await == 0 {
             break;
@@ -721,5 +761,5 @@ async fn jmap_push_postgres_contract() {
     }
     assert_eq!(bob_count().await, 0);
     state.push_pass().await;
-    wait_for(19).await;
+    wait_for(20).await;
 }

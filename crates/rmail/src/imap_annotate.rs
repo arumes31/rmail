@@ -24,6 +24,10 @@ use crate::imap::MailboxError;
 pub const MAX_VALUE_BYTES: usize = 64 * 1024;
 /// Values (entry and `.priv`/`.shared`) one message may hold.
 pub const MAX_PER_MESSAGE: usize = 64;
+/// Value bytes and values one owner's mailboxes may hold in all, so a STORE
+/// over many messages cannot fill the database.
+pub const MAX_OWNER_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_OWNER_VALUES: usize = 100_000;
 /// Longest entry name.
 pub const MAX_ENTRY_BYTES: usize = 256;
 /// Rows one read returns at most.
@@ -206,6 +210,14 @@ impl AnnotationStore {
         uids: &[u32],
         writes: &[AnnotationWrite],
     ) -> Result<(), MailboxError> {
+        // Refused before anything is written when the request alone is too big.
+        let adds = writes.iter().filter_map(|w| w.value.as_ref());
+        let (values, bytes) = adds.fold((0usize, 0usize), |(n, b), v| (n + 1, b + v.len()));
+        if values.saturating_mul(uids.len()) > MAX_OWNER_VALUES
+            || bytes.saturating_mul(uids.len()) > MAX_OWNER_BYTES
+        {
+            return Err(MailboxError::Limit);
+        }
         match self {
             Self::Memory { rows, clock } => {
                 let mut next = rows.clone();
@@ -236,6 +248,14 @@ impl AnnotationStore {
                         })
                         .count();
                     if held > MAX_PER_MESSAGE {
+                        return Err(MailboxError::Limit);
+                    }
+                }
+                if values > 0 {
+                    let owned = next.iter().filter(|((o, ..), _)| o == owner);
+                    let (count, size) =
+                        owned.fold((0usize, 0usize), |(n, b), (_, (v, _))| (n + 1, b + v.len()));
+                    if count > MAX_OWNER_VALUES || size > MAX_OWNER_BYTES {
                         return Err(MailboxError::Limit);
                     }
                 }
@@ -294,6 +314,19 @@ impl AnnotationStore {
                 .map_err(unavailable)?;
                 if over.is_some() {
                     return Err(MailboxError::Limit);
+                }
+                if values > 0 {
+                    let (count, size): (i64, i64) = sqlx::query_as(
+                        "SELECT count(*), coalesce(sum(octet_length(value)), 0)::bigint
+                         FROM rmail.imap_annotations WHERE owner = $1",
+                    )
+                    .bind(owner)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(unavailable)?;
+                    if count > MAX_OWNER_VALUES as i64 || size > MAX_OWNER_BYTES as i64 {
+                        return Err(MailboxError::Limit);
+                    }
                 }
                 tx.commit().await.map_err(unavailable)
             }),
@@ -615,6 +648,44 @@ mod tests {
         ] {
             assert_eq!(valid_entry(name), ok, "{name}");
         }
+    }
+
+    #[test]
+    fn one_owner_cannot_store_more_than_the_owner_cap() {
+        let mut store = AnnotationStore::memory();
+        let big = "x".repeat(MAX_VALUE_BYTES);
+        let full: Vec<AnnotationWrite> = (0..MAX_PER_MESSAGE)
+            .map(|i| write(&format!("/e{i}"), true, Some(&big)))
+            .collect();
+        // One request over the cap is refused before anything is written.
+        let uids: Vec<u32> = (1..=5).collect();
+        assert_eq!(
+            store.set("o", "ann", "INBOX", 7, &uids, &full),
+            Err(MailboxError::Limit)
+        );
+        // Requests under the cap each, until the owner's total reaches it.
+        let per_message = MAX_PER_MESSAGE * MAX_VALUE_BYTES;
+        for uid in 1..=u32::try_from(MAX_OWNER_BYTES / per_message).unwrap() {
+            store.set("o", "ann", "INBOX", 7, &[uid], &full).unwrap();
+        }
+        assert_eq!(
+            store.set("o", "ann", "Work", 1, &[1], &[write("/c", true, Some("x"))]),
+            Err(MailboxError::Limit)
+        );
+        // Removing still works at the cap; another owner is not affected.
+        store
+            .set("o", "ann", "INBOX", 7, &[1], &[write("/e0", true, None)])
+            .unwrap();
+        store
+            .set(
+                "p",
+                "ann",
+                "INBOX",
+                7,
+                &[1],
+                &[write("/c", true, Some("x"))],
+            )
+            .unwrap();
     }
 
     #[test]

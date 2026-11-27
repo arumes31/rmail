@@ -138,6 +138,12 @@ pub fn sync(directory: &Path, files: &[&str]) -> Result<UidMap, UidListError> {
     for file in files {
         if let Some(entry) = parsed.entries.get_mut(base(file)) {
             entry.2 = (*file).to_owned();
+        } else if !directory.join("new").join(file).exists()
+            && !directory.join("cur").join(file).exists()
+        {
+            // Moved or expunged since the caller's listing: a UID now would
+            // never be forgotten. A renamed file gets one on its next listing.
+            continue;
         } else {
             let uid = parsed.next;
             parsed.next = uid.checked_add(1).ok_or(UidListError::Exhausted)?;
@@ -251,14 +257,7 @@ impl<'a> Lock<'a> {
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > STALE_LOCK);
-                    if stale {
-                        let _ = fs::remove_file(&path);
-                    } else {
+                    if !(is_stale(&path) && take_stale(&path)) {
                         std::thread::sleep(LOCK_WAIT);
                     }
                 }
@@ -282,6 +281,37 @@ impl<'a> Lock<'a> {
     }
 }
 
+fn is_stale(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > STALE_LOCK)
+}
+
+/// Move a stale lock out of the way under a name no other waiter uses, so
+/// two waiters that both judged it stale cannot remove each other's new
+/// lock. True when the lock is gone and can be retried at once.
+fn take_stale(path: &Path) -> bool {
+    static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.{n}.stale", std::process::id()));
+    let taken = std::path::PathBuf::from(name);
+    if fs::rename(path, &taken).is_err() {
+        return false;
+    }
+    if !is_stale(&taken) {
+        // Another waiter replaced the stale lock first: this is its live
+        // lock. Put it back unless a third writer already holds the name.
+        let _ = fs::hard_link(&taken, path);
+        let _ = fs::remove_file(&taken);
+        return false;
+    }
+    let _ = fs::remove_file(&taken);
+    true
+}
+
 impl Lock<'_> {
     fn path(&self) -> std::path::PathBuf {
         self.directory.join(format!("{}.lock", self.name))
@@ -301,6 +331,28 @@ impl Drop for Lock<'_> {
 mod tests {
     use super::*;
 
+    /// A folder whose `cur/` holds `names` (only listed files get a UID).
+    fn folder(names: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("cur")).unwrap();
+        for name in names {
+            fs::write(dir.path().join("cur").join(name), "").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_file_gone_since_the_listing_gets_no_uid() {
+        let dir = folder(&["a"]);
+        // "b" was listed, then moved or expunged before the UID was handed out.
+        let map = sync(dir.path(), &["a", "b"]).unwrap();
+        assert_eq!(map.uids.get("a"), Some(&1));
+        assert_eq!(map.uids.get("b"), None);
+        assert_eq!(map.next, 2);
+        let text = fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(!text.contains(":b"), "{text}");
+    }
+
     #[test]
     fn an_empty_folder_keeps_its_uidvalidity() {
         let dir = tempfile::tempdir().unwrap();
@@ -312,7 +364,12 @@ mod tests {
 
     #[test]
     fn keeps_dovecot_uids_and_only_grows() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = folder(&[
+            "1276528487.M364837P9451.kurkku,S=1355,W=1394:2,S",
+            "1276533073.M242911P3632.kurkku:2,F",
+            "1700000000.M1P1.rmail",
+            "1700000001.M2P2.rmail",
+        ]);
         fs::write(
             dir.path().join(FILE),
             "3 V1275660208 N25022 G3085f01b7f11094c501100008c4a11c1\n\
@@ -348,7 +405,7 @@ mod tests {
 
     #[test]
     fn creates_a_list_and_recovers_from_garbage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = folder(&["a", "b:2,S"]);
         let map = sync(dir.path(), &["a", "b:2,S"]).unwrap();
         assert_eq!((map.uids["a"], map.uids["b"], map.next), (1, 2, 3));
         let validity = map.validity;
@@ -365,7 +422,7 @@ mod tests {
 
     #[test]
     fn a_stale_listing_never_drops_or_renumbers_a_uid() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = folder(&["a", "b:2,S", "c", "b"]);
         let map = sync(dir.path(), &["a", "b:2,S"]).unwrap();
         assert_eq!((map.uids["a"], map.uids["b"]), (1, 2));
         // A listing taken before "b" existed, now with a new file "c".
@@ -423,5 +480,24 @@ mod tests {
             .unwrap();
         assert!(sync(dir.path(), &["a"]).is_ok());
         assert!(!lock.exists());
+    }
+
+    #[test]
+    fn a_waiter_late_to_a_stale_lock_leaves_the_new_holder_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK);
+        // Judged stale, but another waiter already replaced it with a live lock.
+        fs::write(&lock, "live").unwrap();
+        assert!(!take_stale(&lock));
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "live");
+        // A really stale one is taken over, leaving nothing behind.
+        fs::File::options()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        assert!(take_stale(&lock));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
