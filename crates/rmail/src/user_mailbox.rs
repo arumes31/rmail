@@ -42,9 +42,14 @@ pub struct UserMailbox {
     /// last checked for values of messages other writers expunged (IMAP
     /// only; `None`: no check).
     orphans_checked: Option<std::sync::Mutex<OrphanChecks>>,
+    /// Set by [`Self::copy_mapped`] for the one `copy` it wraps: receives
+    /// the `(source UID, target UID)` pairs of that copy.
+    copy_pairs: Option<CopyPairs>,
 }
 
 type OrphanChecks = std::collections::HashMap<(String, String), u64>;
+/// `(source UID, target UID)` of a copy.
+type CopyPairs = Vec<(u32, u32)>;
 
 impl UserMailbox {
     /// Backend bound to the legacy mail root (`/data/mail`).
@@ -68,6 +73,7 @@ impl UserMailbox {
             shared: Vec::new(),
             annotations: None,
             orphans_checked: None,
+            copy_pairs: None,
         })
     }
 
@@ -84,6 +90,7 @@ impl UserMailbox {
             shared: Vec::new(),
             annotations: None,
             orphans_checked: None,
+            copy_pairs: None,
         }
     }
 
@@ -280,6 +287,21 @@ impl UserMailbox {
             return Err(MailboxError::ReadOnly);
         }
         self.active.as_mut().ok_or(MailboxError::NotFound)
+    }
+
+    /// [`Mailbox::copy`] that also hands out the `(source UID, target UID)`
+    /// pairs (empty when the backend could not tell them).
+    pub fn copy_mapped(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<(Vec<u32>, CopyPairs), MailboxError> {
+        self.copy_pairs = Some(Vec::new());
+        let copied = self.copy(from, uids, to, remove);
+        let pairs = self.copy_pairs.take().unwrap_or_default();
+        Ok((copied?, pairs))
     }
 
     /// COPY out of a shared mailbox: read each message there, append it here.
@@ -786,10 +808,15 @@ impl Mailbox for UserMailbox {
             _ => None,
         };
         let (copied, map) = match &mut self.active {
-            Some(maildir) if source.is_some() => maildir.copy_mapped(from, uids, to, remove)?,
+            Some(maildir) if source.is_some() || self.copy_pairs.is_some() => {
+                maildir.copy_mapped(from, uids, to, remove)?
+            }
             Some(maildir) => (maildir.copy(from, uids, to, remove)?, None),
             None => return Err(MailboxError::NotFound),
         };
+        if let (Some(pairs), Some(map)) = (&mut self.copy_pairs, &map) {
+            pairs.clone_from(&map.pairs);
+        }
         if let (Some(source), Some(map)) = (source, map) {
             self.carry_annotations((from, source), (to, map.validity), &map.pairs, remove);
         }
