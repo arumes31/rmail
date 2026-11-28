@@ -28,8 +28,9 @@ test("admin test setup shows checks and the test message's delivery", async ({ p
   await dialog.getByLabel("Send a test message to").fill("someone@example.com");
   await dialog.getByLabel("Sender").fill(process.env.RMAIL_UI_USER);
   await dialog.getByRole("button", { name: "Run test" }).click();
-  await expect(page.locator(".adm-page")).toContainText("TLS certificate");
-  await expect(page.locator(".adm-page")).toContainText("Test message");
+  // The checks connect to the lab's own listeners: slow on a busy runner.
+  await expect(page.locator(".adm-page")).toContainText("TLS certificate", { timeout: 20_000 });
+  await expect(page.locator(".adm-page")).toContainText("Test message", { timeout: 20_000 });
   // The lab has outbound delivery off: the poll reports the deferral.
   await expect(page.locator(".adm-page")).toContainText("outbound delivery is disabled", { timeout: 20_000 });
   expect(errors).toEqual([]);
