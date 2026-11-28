@@ -1,4 +1,4 @@
-//! Bounded post-login audit log for IMAP and POP3.
+//! Bounded post-login audit log for IMAP and ManageSieve.
 //!
 //! Records one line per login decision (success, failure, unavailable) and fixed
 //! counters per protocol. Usernames are sanitized and truncated, peer addresses
@@ -28,7 +28,6 @@ pub const MAX_USERNAME_BYTES: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginService {
     Imap,
-    Pop3,
     Sieve,
 }
 
@@ -36,7 +35,6 @@ impl LoginService {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Imap => "imap",
-            Self::Pop3 => "pop3",
             Self::Sieve => "sieve",
         }
     }
@@ -64,9 +62,6 @@ pub struct LoginCounters {
     pub imap_success: u64,
     pub imap_failure: u64,
     pub imap_unavailable: u64,
-    pub pop3_success: u64,
-    pub pop3_failure: u64,
-    pub pop3_unavailable: u64,
     pub sieve_success: u64,
     pub sieve_failure: u64,
     pub sieve_unavailable: u64,
@@ -78,9 +73,6 @@ impl LoginCounters {
             (LoginService::Imap, LoginOutcome::Success) => &mut self.imap_success,
             (LoginService::Imap, LoginOutcome::Failure) => &mut self.imap_failure,
             (LoginService::Imap, LoginOutcome::Unavailable) => &mut self.imap_unavailable,
-            (LoginService::Pop3, LoginOutcome::Success) => &mut self.pop3_success,
-            (LoginService::Pop3, LoginOutcome::Failure) => &mut self.pop3_failure,
-            (LoginService::Pop3, LoginOutcome::Unavailable) => &mut self.pop3_unavailable,
             (LoginService::Sieve, LoginOutcome::Success) => &mut self.sieve_success,
             (LoginService::Sieve, LoginOutcome::Failure) => &mut self.sieve_failure,
             (LoginService::Sieve, LoginOutcome::Unavailable) => &mut self.sieve_unavailable,
@@ -520,7 +512,7 @@ mod tests {
             1,
         );
         auditor.record(
-            LoginService::Pop3,
+            LoginService::Sieve,
             LoginOutcome::Unavailable,
             "bob",
             peer(),
@@ -530,8 +522,8 @@ mod tests {
         let counters = auditor.counters();
         assert_eq!(counters.imap_success, 1);
         assert_eq!(counters.imap_failure, 1);
-        assert_eq!(counters.pop3_unavailable, 1);
-        assert_eq!(counters.pop3_success, 0);
+        assert_eq!(counters.sieve_unavailable, 1);
+        assert_eq!(counters.sieve_success, 0);
         assert_eq!(auditor.snapshot().len(), 3);
         assert!(auditor.snapshot().iter().all(|line| !line.contains('\n')));
     }
@@ -540,7 +532,7 @@ mod tests {
     fn usernames_are_sanitized_and_truncated() {
         let auditor = LoginAuditor::default();
         let line = auditor.record(
-            LoginService::Pop3,
+            LoginService::Sieve,
             LoginOutcome::Failure,
             "bad\r\nuser name",
             peer(),
@@ -548,7 +540,7 @@ mod tests {
             0,
         );
         assert!(
-            line.starts_with("pop3 login failure user=bad__user_name "),
+            line.starts_with("sieve login failure user=bad__user_name "),
             "{line}"
         );
         assert!(!line.contains('\n') && !line.contains('\r'));
@@ -769,7 +761,7 @@ mod admin_tests {
         );
         for i in 0..BLOCK_AFTER {
             auditor.record(
-                LoginService::Pop3,
+                LoginService::Sieve,
                 LoginOutcome::Failure,
                 "x",
                 peer,
@@ -891,7 +883,7 @@ mod admin_tests {
         let peer: IpAddr = "192.0.2.78".parse().unwrap();
         for at in [10, 11] {
             auditor.record(
-                LoginService::Pop3,
+                LoginService::Sieve,
                 LoginOutcome::Failure,
                 "y",
                 peer,

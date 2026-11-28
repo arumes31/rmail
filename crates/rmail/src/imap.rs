@@ -9137,7 +9137,7 @@ pub(crate) async fn until_login<T>(
     }
 }
 
-/// Accept loop shared by the IMAP, POP3 and ManageSieve listeners: serve until
+/// Accept loop shared by the IMAP and ManageSieve listeners: serve until
 /// `stop` fires, refusing blocked addresses, connections over the `permits`
 /// cap and over the per-address limit (answered with `busy_reply` when set).
 /// `session` builds the task for one accepted connection.

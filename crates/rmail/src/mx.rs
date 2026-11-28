@@ -2049,9 +2049,9 @@ pub const ALLOW_SCORE_BONUS: f64 = 5.0;
 pub const MAX_CONNECTIONS: usize = 128;
 /// Default for SMTP listeners (`SMTP_MAX_CONNECTIONS_PER_IP`), and the fixed
 /// cap of the others. Concurrent connections one client IP may hold on one listener (MX,
-/// submission, IMAP, POP3, ManageSieve, LMTP), so a single host cannot take
+/// submission, IMAP, ManageSieve, LMTP), so a single host cannot take
 /// every session slot.
-/// IMAP and POP3 count only connections not yet logged in (see
+/// IMAP counts only connections not yet logged in (see
 /// `imap::LoginSlot`).
 // shortcut: keyed by exact IP; an IPv6 client can rotate within its /64, key by prefix if that is abused.
 pub const MAX_CONNECTIONS_PER_IP: usize = 16;

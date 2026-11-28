@@ -969,7 +969,7 @@ async fn mailbox_detail(
 }
 
 /// Sign out everywhere: end the mailbox's webmail (and quarantine/PIM)
-/// sessions and its imported passkey session passwords. IMAP, POP3, SMTP,
+/// sessions and its imported passkey session passwords. IMAP, SMTP,
 /// DAV and ActiveSync clients sign in with the password on each connection,
 /// so they keep working until the password changes.
 async fn sign_out(

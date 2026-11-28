@@ -411,7 +411,7 @@ fn read_file_before_open(path: &Path, before_open: impl FnOnce()) -> Result<Vec<
     {
         use std::os::unix::fs::OpenOptionsExt;
         // A path may become a FIFO after the metadata check. Never wait for its writer.
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
     let file = options.open(path).map_err(|_| TlsError::FileRead)?;
     let opened = file.metadata().map_err(|_| TlsError::FileRead)?;

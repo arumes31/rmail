@@ -18,8 +18,8 @@
 //! REPORT bodies go through the bounded parser in [`crate::dav`]
 //! (multiget hrefs, calendar/address-book query filters, sync-collection).
 //! shortcut: PROPFIND always answers the standard property set instead of
-//! honouring `<prop>` filters (clients ignore extra properties); add
-//! selection with `crate::dav::PropfindRequest` if a client needs it.
+//! honouring `<prop>` filters (clients ignore extra properties); parse the
+//! `<prop>` list with `crate::dav::parse_xml` if a client needs selection.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

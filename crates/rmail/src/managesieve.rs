@@ -270,7 +270,7 @@ where
     }
 }
 
-/// Production login: the SQL passdb (same check as IMAP/POP3). The session
+/// Production login: the SQL passdb (same check as IMAP). The session
 /// API is synchronous, so the lookup blocks on the multi-threaded server
 /// runtime. The identity is the canonical mailbox address.
 pub struct PassdbSieveAuth {
@@ -288,7 +288,7 @@ impl PassdbSieveAuth {
         }
     }
 
-    /// Count logins like IMAP/POP3 (per-IP blocking) and SMTP AUTH (the
+    /// Count logins like IMAP (per-IP blocking) and SMTP AUTH (the
     /// shared per-client/per-account throttle).
     pub fn with_guard(mut self, guard: LoginGuard) -> Self {
         self.guard = guard;

@@ -11,7 +11,6 @@
 use crate::bounce::{
     BounceAction, BounceContext, BounceError, BounceLimits, BounceTemplate, render,
 };
-use crate::header_parse::{HeaderLimits, parse_headers};
 use crate::queue_spool::{
     QueueError, QueueJob, QueuePolicy, QueueSpool, QueueState, RecipientOutcome, RecipientState,
 };
@@ -374,25 +373,37 @@ fn dsn_job_id(kind: &str, job_id: &str, index: usize) -> String {
 }
 
 fn original_headers(job: &QueueJob, max_headers: usize) -> Vec<(String, String)> {
-    if max_headers == 0 {
+    // Unfolded, names in their original case, at most `max_headers` fields.
+    // Any line that is not a header quotes none; `render` checks each field
+    // and drops them all if one is unsafe.
+    let Ok(head) = std::str::from_utf8(crate::mime::split(&job.payload).0) else {
+        return Vec::new();
+    };
+    if max_headers == 0 || head.len() > 64 * 1024 {
         return Vec::new();
     }
-    let message_bytes = job.payload.len().max(1);
-    let header_bytes = (64 * 1024).min(message_bytes);
-    let limits = HeaderLimits {
-        max_headers,
-        max_header_bytes: header_bytes,
-        max_message_bytes: message_bytes,
-    };
-    parse_headers(&job.payload, limits)
-        .map(|headers| {
-            headers
-                .into_iter()
-                .take(max_headers)
-                .map(|header| (header.name, header.value))
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in head.split("\r\n") {
+        if line.starts_with([' ', '\t']) {
+            let Some((_, value)) = headers.last_mut() else {
+                return Vec::new();
+            };
+            value.push(' ');
+            value.push_str(line.trim_start_matches([' ', '\t']));
+        } else if let Some((name, value)) = line.split_once(':') {
+            if headers.len() == max_headers {
+                // Real mail often has more fields: quote the first ones.
+                break;
+            }
+            headers.push((
+                name.to_owned(),
+                value.trim_start_matches([' ', '\t']).to_owned(),
+            ));
+        } else {
+            return Vec::new();
+        }
+    }
+    headers
 }
 
 fn enhanced_status(status: Option<&str>) -> String {
@@ -478,6 +489,25 @@ mod tests {
 
     fn dsn() -> DsnPolicy {
         DsnPolicy::new("mail.example.test", "postmaster@example.org")
+    }
+
+    #[test]
+    fn original_headers_unfold_and_keep_the_name_case() {
+        let mut job = failed_job();
+        job.payload = b"X-Mixed-Case: one\r\n\ttwo\r\nSubject: s\r\n\r\nbody\r\n".to_vec();
+        assert_eq!(
+            original_headers(&job, 8),
+            [
+                ("X-Mixed-Case".to_owned(), "one two".to_owned()),
+                ("Subject".to_owned(), "s".to_owned())
+            ]
+        );
+        assert_eq!(
+            original_headers(&job, 1),
+            [("X-Mixed-Case".to_owned(), "one two".to_owned())]
+        );
+        job.payload = b" folded first\r\nSubject: s\r\n\r\n".to_vec();
+        assert!(original_headers(&job, 8).is_empty());
     }
 
     #[test]

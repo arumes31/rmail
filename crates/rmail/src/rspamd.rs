@@ -28,6 +28,7 @@
 //! action is weaker than `reject` while its score meets the advertised reject
 //! threshold.
 
+use crate::antispam::client::{is_token_byte, parse_decimal, trim_ows};
 use serde_json::{Map, Value};
 use std::{fmt, net::IpAddr, time::Duration};
 use tokio::{
@@ -888,7 +889,7 @@ fn parse_response_head(block: &[u8], max_headers: usize) -> Result<ResponseHead,
             }
             content_length = Some(
                 parse_decimal(value)
-                    .ok_or(RspamdError::MalformedResponse("invalid content-length"))?,
+                    .map_err(|_| RspamdError::MalformedResponse("invalid content-length"))?,
             );
         } else if name.eq_ignore_ascii_case(b"transfer-encoding")
             && !value.eq_ignore_ascii_case(b"identity")
@@ -905,57 +906,8 @@ fn parse_response_head(block: &[u8], max_headers: usize) -> Result<ResponseHead,
     })
 }
 
-fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
 fn is_header_value_byte(byte: u8) -> bool {
     byte == b'\t' || (0x20..=0x7e).contains(&byte)
-}
-
-fn trim_ows(value: &[u8]) -> &[u8] {
-    let start = value
-        .iter()
-        .position(|byte| !matches!(byte, b' ' | b'\t'))
-        .unwrap_or(value.len());
-    let end = value
-        .iter()
-        .rposition(|byte| !matches!(byte, b' ' | b'\t'))
-        .map_or(start, |position| position + 1);
-    &value[start..end]
-}
-
-fn parse_decimal(value: &[u8]) -> Option<usize> {
-    if value.is_empty() {
-        return None;
-    }
-    let mut parsed = 0usize;
-    for &byte in value {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        parsed = parsed
-            .checked_mul(10)?
-            .checked_add(usize::from(byte - b'0'))?;
-    }
-    Some(parsed)
 }
 
 fn parse_result(body: &[u8]) -> Result<RspamdResult, RspamdError> {

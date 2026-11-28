@@ -1,6 +1,6 @@
 //! Fresh-PostgreSQL contract for state shared by instances on one database
 //! (migration 55): two-factor enable, webmail session revocations,
-//! login-failure counters and IMAP/POP3 bans.
+//! login-failure counters and IMAP bans.
 //!
 //! Runs only with the isolated lab roles:
 //! `RMAIL_TEST_MIGRATOR_URL`, `RMAIL_TEST_APP_URL`, `RMAIL_TEST_DOVECOT_URL`.

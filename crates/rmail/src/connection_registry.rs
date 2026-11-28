@@ -232,7 +232,7 @@ mod tests {
     fn invalid_names_and_limits_fail_closed() {
         let registry = registry(1);
         let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let tracked = registry.open(Service::Pop3, peer, false).unwrap();
+        let tracked = registry.open(Service::Imaps, peer, false).unwrap();
         tracked.set_user("has space");
         tracked.set_user("line\nbreak");
         tracked.set_user("");

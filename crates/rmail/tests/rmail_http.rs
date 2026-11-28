@@ -25,7 +25,6 @@ fn settings() -> HttpSettings {
         submission_enabled: true,
         smtps_enabled: true,
         imap_enabled: true,
-        pop3_enabled: true,
         ..HttpSettings::default()
     }
 }
@@ -226,7 +225,7 @@ async fn autodiscover_returns_desktop_settings_and_rejects_unimplemented_mobiles
     let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert!(text.contains("<Type>IMAP</Type>"));
-    assert!(text.contains("<Type>POP3</Type>"));
+    assert!(!text.contains("<Type>POP3</Type>"));
     assert!(text.contains("<Type>SMTP</Type>"));
     assert!(text.contains("<LoginName>user@example.test</LoginName>"));
 
@@ -315,8 +314,6 @@ async fn discovery_advertises_the_actual_plaintext_ports_and_schemes() {
     let mut settings = settings();
     settings.imaps_bind = Some("127.0.0.1:1993".parse().unwrap());
     settings.imap_bind = Some("127.0.0.1:1143".parse().unwrap());
-    settings.pop3s_bind = None;
-    settings.pop3_bind = Some("127.0.0.1:1110".parse().unwrap());
     settings.smtps_bind = None;
     settings.submission_bind = Some("127.0.0.1:1587".parse().unwrap());
     settings.smtps_enabled = false;
@@ -332,7 +329,7 @@ async fn discovery_advertises_the_actual_plaintext_ports_and_schemes() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
-    for port in ["1993", "1143", "1110", "1587"] {
+    for port in ["1993", "1143", "1587"] {
         assert!(text.contains(&format!("<port>{port}</port>")), "{text}");
     }
     assert!(!text.contains("<port>995</port>"), "{text}");
@@ -357,7 +354,7 @@ async fn discovery_advertises_the_actual_plaintext_ports_and_schemes() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
-    for port in ["1993", "1143", "1110", "1587"] {
+    for port in ["1993", "1143", "1587"] {
         assert!(text.contains(&format!("<Port>{port}</Port>")), "{text}");
     }
     assert!(!text.contains("<Port>995</Port>"), "{text}");

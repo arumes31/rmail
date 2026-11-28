@@ -3,7 +3,7 @@
 [![CI](https://github.com/arumes31/rmail/actions/workflows/ci.yml/badge.svg)](https://github.com/arumes31/rmail/actions/workflows/ci.yml)
 
 rmail is a self-hosted mail server written in Rust. One process serves SMTP
-(MX, submission and implicit TLS), IMAP, POP3, ManageSieve, LMTP and an HTTP
+(MX, submission and implicit TLS), IMAP, ManageSieve, LMTP and an HTTP
 front end with webmail, an admin center, CalDAV/CardDAV, ActiveSync and client
 autoconfiguration. State lives in PostgreSQL, mail in Maildir on disk; rspamd
 and ClamAV provide spam and virus scanning. It ships as a Docker image and runs
@@ -31,14 +31,14 @@ All base images are pinned by digest.
 
 ```text
                           Internet / clients
-  25 SMTP  587 submission  465 SMTPS  143/993 IMAP  110/995 POP3  4190 Sieve
-       \         |             |            |             |          /
+  25 SMTP  587 submission  465 SMTPS  143/993 IMAP  4190 Sieve
+       \         |             |            |          /
         +-------------------------------------------------------------+
         |                        rmail serve                          |
         |  SMTP (MX + submission) -> policy (SPF/DKIM/DMARC, rules,   |
         |    greylist, rspamd, ClamAV) -> durable queue -> local      |
         |    Maildir delivery, or queue worker (outbound SMTP, DSN)   |
-        |  IMAP / POP3 / ManageSieve / LMTP  <->  Maildir + Sieve     |
+        |  IMAP / ManageSieve / LMTP  <->  Maildir + Sieve            |
         |  HTTP :8443   /web/ webmail   /adm/ admin   /dav/ DAV       |
         |               ActiveSync   autodiscover / autoconfig        |
         |  HEALTH :8081 /livez /readyz                                |
@@ -51,13 +51,15 @@ All base images are pinned by digest.
 ```
 
 - **Listeners** are enabled per environment variable (`SMTP_BIND`,
-  `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`, `POP3_BIND`,
-  `POP3S_BIND`, `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
-  and checked for address collisions at start-up. LMTP has no authentication
+  `SUBMISSION_BIND`, `SMTPS_BIND`, `IMAP_BIND`, `IMAPS_BIND`,
+  `MANAGESIEVE_BIND`, `LMTP_BIND`, `HTTP_BIND`, `HEALTH_BIND`)
+  and checked for address collisions at start-up. POP3 is not offered;
+  `POP3_BIND` and `POP3S_BIND` from older deployments are ignored.
+  LMTP has no authentication
   and delivers to any local mailbox: it must bind to loopback or a private
-  network unless `LMTP_ALLOW_PUBLIC=true`. MX, submission, IMAP, POP3,
+  network unless `LMTP_ALLOW_PUBLIC=true`. MX, submission, IMAP,
   ManageSieve and LMTP accept at most 16 connections per client IP. On IMAP
-  and POP3 that counts only connections not
+  that counts only connections not
   yet logged in; after login the limit is 20 per user and IP. Loopback clients
   are exempt, and LMTP and submission also exempt private networks.
   For authenticated senders the `Received` header leaves out the client's name
@@ -184,7 +186,7 @@ because they need DNS and signature downloads.
   settings). Each admin account holds at most 10 sessions (a new sign-in
   ends its oldest), each mailbox at most 20 webmail sessions.
 - **App passwords** (mailbox > App passwords): up to five extra passwords per
-  mailbox for IMAP, POP3, ManageSieve, SMTP submission, CalDAV/CardDAV and
+  mailbox for IMAP, ManageSieve, SMTP submission, CalDAV/CardDAV and
   ActiveSync, shown once and revocable one by one. They never sign in to the
   webmail or the admin center. Users manage their own in the webmail settings
   (creating one asks for the account password; logged in the audit log as
@@ -605,14 +607,14 @@ dependency/            Dependency inventory and CVE audit
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.
-- **Mail access**: IMAP and POP3 over Maildir, ManageSieve, LMTP, per-user and
+- **Mail access**: IMAP over Maildir, ManageSieve, LMTP, per-user and
   per-domain quotas. ManageSieve keeps inactive scripts too (under
   `SIEVE_STORE_DIR/managesieve/`); only the active one runs at delivery. A
   stored script that no longer validates is skipped with a log line (that
   mailbox gets plain delivery) instead of stopping the server.
   IMAP extensions: CONDSTORE/QRESYNC (mod-sequences in `rmail-modseq` per
   folder, assigned when a listing sees a flag change or expunge by any
-  writer: IMAP, webmail, ActiveSync, POP3, delivery, Sieve, admin tools),
+  writer: IMAP, webmail, ActiveSync, delivery, Sieve, admin tools),
   SORT, THREAD=ORDEREDSUBJECT/REFERENCES, QUOTA (the operator's user and
   domain quotas, read-only; a COPY into Trash may go up to a tenth over
   them, so a full mailbox can still delete), METADATA (mailbox and server annotations,
@@ -627,7 +629,7 @@ dependency/            Dependency inventory and CVE audit
   (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), BINARY (decoded `BINARY[part]`,
   `BINARY.SIZE`, and `APPEND ... ~{n}` of messages whose binary body parts
   contain NUL bytes: stored byte for byte, returned as a literal8 by
-  `BINARY[]`/`BINARY[part]`, while BODY/RFC822/BODYSTRUCTURE and POP3 send
+  `BINARY[]`/`BINARY[part]`, while BODY/RFC822/BODYSTRUCTURE send
   those parts base64-encoded, with RFC822.SIZE matching; a NUL in a header
   is refused with `[UNKNOWN-CTE]`, and a plain `{n}` literal with NUL is
   BAD), SASL-IR,
@@ -678,7 +680,7 @@ dependency/            Dependency inventory and CVE audit
   `.priv` ones, never the owner's. COPY and MOVE carry them (a MOVE keeps
   every reader's values; COPY out of a shared mailbox too), and expunges,
   RENAME and DELETE follow the folder, whether through IMAP, webmail, JMAP
-  or ActiveSync; values of mail POP3 or cleanup removed are dropped when an
+  or ActiveSync; values of mail cleanup removed are dropped when an
   IMAP session next lists the folder. An annotation write gives the message
   a new MODSEQ (CONDSTORE STORE reports it; CHANGEDSINCE, SEARCH MODSEQ and
   HIGHESTMODSEQ follow). An
@@ -739,7 +741,7 @@ dependency/            Dependency inventory and CVE audit
   best effort), plus top senders, recipients and client IPs (24 h / 7 days) and a
   live event stream. **Maintenance mode** (servers -> maintenance) makes the MX
   and submission ports answer every new connection with `421 4.3.2 <message>`
-  while IMAP, POP3 and the webmail keep working (the webmail shows the message
+  while IMAP and the webmail keep working (the webmail shows the message
   as a banner); it is stored in the database and takes effect without a
   restart. The same page reloads admin settings from the database and the
   Sieve library (`POST /api/v1/admin/reload/{settings|sieve}`). The admin
@@ -771,13 +773,13 @@ dependency/            Dependency inventory and CVE audit
 - **Mailbox administration**: the mailboxes page has checkboxes for bulk
   enable/disable, quota, add to group and delete (typed confirmation, result
   per mailbox), a quota column (warning from 80 %, red from 95 %) and the last
-  activity (IMAP/POP3/ManageSieve sign-in, webmail, SMTP submission or
+  activity (IMAP/ManageSieve sign-in, webmail, SMTP submission or
   ActiveSync; written at most once a minute per mailbox). "Open" shows a
   detail page with overview, aliases, forwarding, the user's filter script
   (read-only), ActiveSync devices, sign-ins and shared access. **Sign out
   everywhere** ends the mailbox's webmail sessions (on other instances
   sharing the database within a minute, at their next check) and imported
-  passkey session passwords; IMAP, POP3, SMTP, DAV and ActiveSync apps with a saved
+  passkey session passwords; IMAP, SMTP, DAV and ActiveSync apps with a saved
   password keep working until the password changes. **Shared mailboxes**: an
   admin lets other mailboxes open one read-only in their webmail (mailbox
   switcher at the top; no sending as it, no changes to its messages).
@@ -1086,8 +1088,8 @@ Never point these variables at a database or scanner that holds real data.
 - Secrets are never logged or echoed: database URLs, passwords and keys are
   kept out of errors and `Debug` output, and password buffers are zeroized.
 - Logins are checked in constant time and failed attempts are throttled with
-  one shared budget across SMTP AUTH, IMAP, POP3, ManageSieve, DAV and webmail.
-  Instances sharing one database count failures and IMAP/POP3/ManageSieve
+  one shared budget across SMTP AUTH, IMAP, ManageSieve, DAV and webmail.
+  Instances sharing one database count failures and IMAP/ManageSieve
   bans in PostgreSQL too (migration 55), so the limits hold across them; a
   lifted ban is lifted everywhere.
 - Service roles get only the privileges they need; migrations run under a

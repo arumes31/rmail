@@ -342,6 +342,11 @@ fn crlf(raw: Vec<u8>) -> Vec<u8> {
     if raw.contains(&0) {
         return raw;
     }
+    bare_lf_to_crlf(raw)
+}
+
+/// Each bare LF as CRLF; `raw` comes back unchanged when it has none.
+pub(crate) fn bare_lf_to_crlf(raw: Vec<u8>) -> Vec<u8> {
     let bare_lf = |i: usize| raw[i] == b'\n' && (i == 0 || raw[i - 1] != b'\r');
     let bare = (0..raw.len()).filter(|&i| bare_lf(i)).count();
     if bare == 0 {

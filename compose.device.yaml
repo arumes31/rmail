@@ -76,7 +76,7 @@ services:
     command: ["serve"]
     environment:
       DATABASE_URL: "postgresql://rmail_app:${RMAIL_LAB_APP_PASSWORD:?}@postgres:5432/rmail"
-      # IMAP/POP3 passwords are checked through the separate Dovecot role.
+      # IMAP passwords are checked through the separate Dovecot role.
       DOVECOT_DATABASE_URL: "postgresql://rmail_dovecot:${RMAIL_LAB_DOVECOT_PASSWORD:?}@postgres:5432/rmail"
       MAIL_HOSTNAME: "${RMAIL_DEVICE_HOST:?}"
       # Browsers open the web UI on port 8443, so passkeys need that origin.

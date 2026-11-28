@@ -149,7 +149,7 @@ pub fn build(
     Ok(overrides)
 }
 
-/// Per-login lookup for the deferred IMAP/POP3 activation path.
+/// Per-login lookup for the deferred IMAP activation path.
 pub struct HomeLookup {
     pool: PgPool,
     roots: Vec<PathBuf>,
