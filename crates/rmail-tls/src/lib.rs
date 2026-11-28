@@ -591,13 +591,16 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let result = read_file_before_open(&worker_path, || {
                 fs::remove_file(&worker_path).unwrap();
-                assert!(
-                    std::process::Command::new("mkfifo")
-                        .arg(&worker_path)
-                        .status()
-                        .unwrap()
-                        .success()
-                );
+                // A system call, not a mkfifo process: a forked child holds copies
+                // of the other tests' descriptors (and their flock locks) until exec.
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    &worker_path,
+                    rustix::fs::FileType::Fifo,
+                    rustix::fs::Mode::from_raw_mode(0o600),
+                    0,
+                )
+                .unwrap();
                 created_tx.send(()).unwrap();
             });
             result_tx.send(result.err()).unwrap();
