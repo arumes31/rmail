@@ -164,6 +164,17 @@ async fn serve() -> Result<(), String> {
         .acquire_timeout(Duration::from_secs(2))
         .connect_lazy(&config.database_url)
         .map_err(|_| "invalid PostgreSQL connection configuration")?;
+    // Background loops over the shared spools run in one instance at a time.
+    let instance_lock = |key| {
+        config
+            .database_url
+            .parse::<PgConnectOptions>()
+            .map(|options| {
+                let key = rmail::instance_lock::spool_key(key, std::path::Path::new(&data_root));
+                rmail::instance_lock::InstanceLock::new(options, key)
+            })
+            .map_err(|_| "invalid PostgreSQL connection configuration")
+    };
     let mut dovecot_pool: Option<sqlx::PgPool> = None;
     let passdb = match &config.dovecot_database_url {
         Some(url) => {
@@ -1571,6 +1582,7 @@ async fn serve() -> Result<(), String> {
                         mx_filter.clone(),
                         store.clone(),
                         Some(quarantine_store.clone()),
+                        Some(instance_lock(rmail::instance_lock::SCAN_RETRY)?),
                         stop.subscribe(),
                     ));
                     Some(store)
@@ -1723,6 +1735,7 @@ async fn serve() -> Result<(), String> {
                 service
                     .with_stats(stats_recorder.clone())
                     .with_trace(Some(tracer.clone()))
+                    .with_instance_lock(instance_lock(rmail::instance_lock::QUEUE_WORKER)?)
                     .serve(stop.subscribe()),
             );
         }
