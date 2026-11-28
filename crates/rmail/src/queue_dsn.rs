@@ -344,10 +344,9 @@ fn publish(
     };
     for (index, report) in reports.into_iter().enumerate() {
         let id = dsn_job_id(kind, &job.id, index);
-        // Our own SRS senders were reversed to the original sender above.
-        // Any other sender with `/` (allowed for senders, not recipients)
-        // cannot be a queue recipient, so its DSN is dropped rather than
-        // failing (and blocking) the queue worker.
+        // Our own SRS senders were reversed to the original sender above. A
+        // sender the queue cannot take as a recipient has its DSN dropped
+        // rather than failing (and blocking) the queue worker.
         let Some(recipient) = dsn
             .return_to(&job.sender)
             .and_then(|address| RecipientState::new(address).ok())
@@ -659,16 +658,17 @@ mod tests {
     }
 
     #[test]
-    fn sender_with_slash_drops_the_dsn_instead_of_failing() {
-        // `/` is allowed in a queue sender (SRS hashes) but not in a recipient.
+    fn foreign_srs_sender_with_slash_gets_its_dsn() {
+        // A foreign SRS hash (base64) has `/` in the local part.
         let root = tempfile::tempdir().unwrap();
         let spool = QueueSpool::create(root.path().join("queue")).unwrap();
         let mut job = failed_job();
         job.sender = "SRS0=ab/c=XY=example.org=user@mx.example.test".into();
         let summary = enqueue_dsns(&spool, &job, 1_700_000_000, policy(), &dsn()).unwrap();
         assert_eq!(summary.generated, 1);
-        assert_eq!(summary.enqueued, 0);
-        assert!(spool.list(10).unwrap().jobs.is_empty());
+        assert_eq!(summary.enqueued, 1);
+        let jobs = spool.list(10).unwrap().jobs;
+        assert_eq!(jobs[0].1.recipients[0].address, job.sender);
     }
 
     #[test]
