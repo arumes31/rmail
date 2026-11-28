@@ -3918,6 +3918,9 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     /// receive() stopped decoding pipelined commands at the response budget;
     /// the listener writes what it has and calls receive(&[]) to resume.
     output_paused: bool,
+    /// A FETCH that reached the response budget continues from here on the
+    /// next receive(&[]), after the listener wrote what it had.
+    pending_fetch: Option<PendingFetch>,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     learner: Option<crate::spam_learn::Learner>,
     /// The last folder listing, reused while the folder's change token is
@@ -4029,6 +4032,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             deferred_login: None,
             auth_in_flight: false,
             output_paused: false,
+            pending_fetch: None,
             stats: None,
             learner: None,
             sieve: None,
@@ -4308,6 +4312,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             bytes = &bytes[end + 1..];
         }
         self.decoder.push(bytes);
+        if let Some(pending) = self.pending_fetch.take() {
+            responses.extend(self.fetch_from(pending));
+            if self.pending_fetch.is_some() {
+                self.output_paused = true;
+                return responses;
+            }
+        }
         let (mut used, mut counted) = (0usize, 0usize);
         loop {
             if self.auth_in_flight {
@@ -4341,6 +4352,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             match event {
                 DecodeEvent::Command(raw) => {
                     responses.extend(self.dispatch(raw));
+                    if self.pending_fetch.is_some() {
+                        // The rest of this FETCH goes before any later command.
+                        self.output_paused = true;
+                        break;
+                    }
                     if self.starttls_pending || self.compress_pending {
                         // STARTTLS ends cleartext parsing, COMPRESS plain
                         // parsing; discard pipelined bytes and let the
@@ -4711,7 +4727,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 } else {
                     Vec::new()
                 };
-                out.extend(self.handle_fetch(tag, uid, set, items, changed_since, vanished));
+                out.extend(self.fetch_from(PendingFetch {
+                    tag,
+                    uid,
+                    set,
+                    items,
+                    changed_since,
+                    vanished,
+                    after: 0,
+                    oversize: false,
+                    resumable: true,
+                }));
                 out
             }
             Command::Store {
@@ -6551,6 +6577,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         out
     }
 
+    /// FETCH answered in one piece (NOTIFY's MessageNew attributes).
     fn handle_fetch(
         &mut self,
         tag: String,
@@ -6560,6 +6587,35 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         changed_since: Option<u64>,
         vanished: bool,
     ) -> Vec<Vec<u8>> {
+        self.fetch_from(PendingFetch {
+            tag,
+            uid,
+            set,
+            items,
+            changed_since,
+            vanished,
+            after: 0,
+            oversize: false,
+            resumable: false,
+        })
+    }
+
+    /// FETCH from the message after `after` on. A resumable FETCH that
+    /// reaches the response budget stops after a whole message and leaves
+    /// `pending_fetch` set; the tagged reply comes with the last piece.
+    fn fetch_from(&mut self, request: PendingFetch) -> Vec<Vec<u8>> {
+        let PendingFetch {
+            tag,
+            uid,
+            set,
+            items,
+            changed_since,
+            vanished,
+            after,
+            oversize: earlier_oversize,
+            resumable,
+        } = request;
+        let resume_items = items.clone();
         let Some(selected) = self.selected.clone() else {
             return vec![bad_state(&tag)];
         };
@@ -6610,11 +6666,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         let mut used = 0usize;
         let mut limited = false;
-        let mut oversize = false;
+        let mut oversize = earlier_oversize;
         let mut seen_now = Vec::new();
+        let mut last_key = None;
         for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
-            if !set.includes(key, star) || changed_since.is_some_and(|n| message.modseq <= n) {
+            if key <= after
+                || !set.includes(key, star)
+                || changed_since.is_some_and(|n| message.modseq <= n)
+            {
                 continue;
             }
             let loaded;
@@ -6719,6 +6779,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 limited = true;
                 break;
             }
+            last_key = Some(key);
             if mark_seen {
                 let update = FlagUpdate {
                     mode: StoreMode::Add,
@@ -6759,7 +6820,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             // The implicit \Seen gave these a new mod-sequence (RFC 7162 3.2.4).
             out.extend(self.modseq_updates(&selected.name, &seen_now));
         }
-        if limited {
+        if let (true, true, Some(after)) = (limited, resumable, last_key) {
+            // Outlook asks for dozens of whole messages at once: send them in
+            // budget-sized pieces instead of refusing the rest.
+            self.pending_fetch = Some(PendingFetch {
+                tag,
+                uid,
+                set,
+                items: resume_items,
+                changed_since,
+                vanished: false,
+                after,
+                oversize,
+                resumable,
+            });
+        } else if limited {
             out.push(tagged_no(&tag, "[LIMIT] FETCH response exceeds limit"));
         } else if oversize {
             out.push(tagged_no(&tag, "[LIMIT] Message exceeds limit"));
@@ -9767,6 +9842,21 @@ where
         }
     }
     Ok((session, ImapLoopEnd::Closed))
+}
+
+/// A FETCH command, or the rest of one that reached the response budget.
+struct PendingFetch {
+    tag: String,
+    uid: bool,
+    set: SequenceSet,
+    items: Vec<FetchItem>,
+    changed_since: Option<u64>,
+    vanished: bool,
+    /// Messages up to this sequence number (UID for UID FETCH) were sent.
+    after: u32,
+    /// An earlier piece left out an oversize message.
+    oversize: bool,
+    resumable: bool,
 }
 
 /// Write response units, through the deflate layer once COMPRESS is on.
