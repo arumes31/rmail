@@ -1321,6 +1321,17 @@ impl RecipientSink for MxSink {
                 }
             }
         };
+        // The queue refuses these: refuse the RCPT, not the whole message at DATA.
+        if !targets
+            .iter()
+            .all(|target| crate::queue_spool::valid_recipient(target))
+        {
+            return RcptResult::Rejected(Failure::new(
+                553,
+                "5.1.3",
+                "Bad recipient address syntax",
+            ));
+        }
         // Refused now rather than queued, deferred for days and bounced.
         if self.over_quota(&targets) {
             return RcptResult::Rejected(Failure::new(452, "4.2.2", "Mailbox full"));
@@ -1842,12 +1853,19 @@ pub async fn scan_retry_loop(
     filter: ContentFilter,
     scan: Arc<crate::quarantine_store::QuarantineStore>,
     quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    // Instances sharing the hold retry it one at a time; `None` always runs.
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     loop {
-        if scan_retry_pass(&filter, &scan, quarantine.as_deref(), SCAN_HOLD_MAX_SECS)
-            .await
-            .is_err()
+        let leader = match lock.as_mut() {
+            Some(lock) => lock.acquire().await,
+            None => true,
+        };
+        if leader
+            && scan_retry_pass(&filter, &scan, quarantine.as_deref(), SCAN_HOLD_MAX_SECS)
+                .await
+                .is_err()
         {
             eprintln!("antispam scan hold retry failed");
         }

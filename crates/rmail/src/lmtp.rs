@@ -1072,7 +1072,15 @@ where
             }
         }
         if terminate && let Some(data) = self.data.take() {
+            let bare = data.bare_line_ending;
             self.finish_data(data, out);
+            if bare {
+                // A "." beside a bare CR/LF may not end DATA at the next hop
+                // (SMTP smuggling): the bytes after it are never commands.
+                self.closed = true;
+                self.line.clear();
+                self.transaction = Transaction::default();
+            }
         }
     }
 
