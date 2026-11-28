@@ -20,10 +20,11 @@ env:
 jobs:
   check:
     name: fmt, clippy, tests (x64)
-    runs-on: [self-hosted, docker-x64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Toolchain
         run: rustup show active-toolchain
       - name: Format
@@ -31,12 +32,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
-        # Fixtures expect the container default umask; runner users have 002.
+        # Fixtures expect umask 022; some runner users have 002.
         run: umask 022 && cargo test --workspace --locked --no-fail-fast
 
   supply-chain:
     name: supply chain (cargo deny)
-    runs-on: [self-hosted, docker-x64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -48,23 +49,21 @@ jobs:
 
   postgres:
     name: PostgreSQL contracts (x64)
-    # After the check job: running both at once on one host starves the database.
-    needs: check
-    runs-on: [self-hosted, docker-x64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Contract tests, fresh database per test
         run: umask 022 && sh scripts/test-pg-contracts.sh
 
   arm64:
     name: build and unit tests (arm64)
-    runs-on: [self-hosted, docker-arm64]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 240
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Release build
         run: cargo build --workspace --locked --release
       - name: Library tests
@@ -72,12 +71,11 @@ jobs:
 
   coverage:
     name: coverage (x64)
-    # After the image job: one heavy job at a time on the shared host.
-    needs: image
-    runs-on: [self-hosted, docker-x64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: llvm-tools
         run: rustup component add llvm-tools-preview
       - uses: taiki-e/install-action@v2
@@ -91,8 +89,7 @@ jobs:
 
   image:
     name: image, UI smoke, vulnerability scan
-    needs: postgres
-    runs-on: [self-hosted, docker-x64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       COMPOSE_PROJECT_NAME: rmail-ui-${{ github.run_id }}
