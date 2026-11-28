@@ -33,6 +33,7 @@ LABEL org.opencontainers.image.title="Rmail import" \
       org.opencontainers.image.description="One-shot import of a legacy mail server data copy into rmail"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /build/target/release/rmail-import /usr/local/bin/rmail-import
+COPY LICENSE /usr/share/doc/rmail/LICENSE
 COPY LICENSES/ /usr/share/doc/rmail/licenses/
 COPY --from=notices /build/THIRD-PARTY-CRATES.txt /usr/share/doc/rmail/licenses/
 RUN apt-get update \
@@ -49,6 +50,7 @@ LABEL org.opencontainers.image.title="Rmail" \
       org.opencontainers.image.description="Self-hosted mail server written in Rust"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /build/target/release/rmail /usr/local/bin/rmail
+COPY LICENSE /usr/share/doc/rmail/LICENSE
 COPY LICENSES/ /usr/share/doc/rmail/licenses/
 COPY --from=notices /build/THIRD-PARTY-CRATES.txt /usr/share/doc/rmail/licenses/
 # Debian security fixes published after the pinned base image (Trivy gate).

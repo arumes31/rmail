@@ -6,6 +6,7 @@
 !crates/**
 !web/
 !web/**
+!LICENSE
 !LICENSES/
 !LICENSES/Unicode-3.0.txt
 !LICENSES/lucide-ISC.txt
