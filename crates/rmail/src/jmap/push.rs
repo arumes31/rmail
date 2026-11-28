@@ -59,6 +59,10 @@ const POLL: Duration = if cfg!(test) {
 const RECHECK: Duration = Duration::from_secs(60);
 /// A subscription whose push failed (or was answered 429) waits this long.
 const BACKOFF: Duration = Duration::from_secs(300);
+/// How long a claimed StateChange waits for its POST to be confirmed before
+/// another pass claims it again: well over a POST's own time limit plus the
+/// wait for one of the [`MAX_DELIVERIES`] slots.
+const LEASE: Duration = Duration::from_secs(900);
 /// POSTs in flight at once, server-wide.
 const MAX_DELIVERIES: usize = 16;
 /// Verified subscriptions one pass looks at.
@@ -125,10 +129,11 @@ impl Push {
 
     /// POST to a subscription URL; the final status code.
     async fn post(&self, url: &str, keys: Option<&Keys>, json: &[u8]) -> Result<u16, String> {
-        let _permit = self
-            .deliveries
-            .acquire()
+        // A longer wait could outlast the claim's lease, and another pass
+        // would then send the same StateChange as well.
+        let _permit = tokio::time::timeout(LEASE / 2, self.deliveries.acquire())
             .await
+            .map_err(|_| "no delivery slot in time".to_owned())?
             .map_err(|_| "shutting down".to_owned())?;
         let mut headers = format!(
             "User-Agent: rmail-jmap\r\nContent-Type: application/json\r\nTTL: {TTL_SECONDS}\r\n"
@@ -898,7 +903,8 @@ fn update_one(
     Ok(expires.map_or(Value::Null, |e| json!({ "expires": utc_date(e) })))
 }
 
-/// One verified subscription, as a pass reads it.
+/// One verified subscription, as a pass reads it; the last field: a claim
+/// whose lease ran out before its POST was confirmed (or a pause ended).
 type Subscription = (
     String,
     String,
@@ -907,6 +913,7 @@ type Subscription = (
     Option<Vec<String>>,
     Option<String>,
     String,
+    bool,
 );
 
 impl JmapState {
@@ -962,7 +969,8 @@ impl JmapState {
             }
         }
         let Ok(rows) = sqlx::query_as::<_, Subscription>(
-            "SELECT id, address, url, keys, types, pushed, credential
+            "SELECT id, address, url, keys, types, pushed, credential,
+                 paused_until IS NOT NULL
              FROM rmail.jmap_push_subscriptions
              WHERE verified AND expires_at > clock_timestamp()
                  AND (paused_until IS NULL OR paused_until <= clock_timestamp())
@@ -989,7 +997,7 @@ impl JmapState {
                 continue;
             };
             let account = account_id(&address);
-            for (id, _, url, keys, types, pushed, _) in subscriptions {
+            for (id, _, url, keys, types, pushed, _, unconfirmed) in subscriptions {
                 let changed = super::events::changed(types.as_deref(), &states);
                 if changed.is_empty() {
                     continue;
@@ -999,15 +1007,22 @@ impl JmapState {
                     "changed": { account.clone(): changed },
                 })
                 .to_string();
-                if pushed.as_deref() == Some(body.as_str()) {
+                if pushed.as_deref() == Some(body.as_str()) && !unconfirmed {
                     continue;
                 }
+                // The claim is a lease in `paused_until`: a crash between
+                // claim and POST leaves it to run out, and the next pass
+                // claims the same StateChange again.
                 let claimed = sqlx::query(
-                    "UPDATE rmail.jmap_push_subscriptions SET pushed = $2
-                     WHERE id = $1 AND verified AND pushed IS DISTINCT FROM $2",
+                    "UPDATE rmail.jmap_push_subscriptions
+                     SET pushed = $2, paused_until = clock_timestamp() + make_interval(secs => $3)
+                     WHERE id = $1 AND verified
+                         AND (paused_until IS NULL OR paused_until <= clock_timestamp())
+                         AND (pushed IS DISTINCT FROM $2 OR paused_until IS NOT NULL)",
                 )
                 .bind(&id)
                 .bind(&body)
+                .bind(LEASE.as_secs_f64())
                 .execute(&pool)
                 .await
                 .is_ok_and(|done| done.rows_affected() == 1);
@@ -1122,7 +1137,17 @@ async fn deliver(
     }
     .await;
     match result {
-        Ok(200..=299) => {}
+        Ok(200..=299) => {
+            // Delivered: the claim stands for good.
+            let _ = sqlx::query(
+                "UPDATE rmail.jmap_push_subscriptions SET paused_until = NULL
+                 WHERE id = $1 AND pushed = $2",
+            )
+            .bind(&id)
+            .bind(&body)
+            .execute(&pool)
+            .await;
+        }
         Ok(404 | 410) => {
             let _ = sqlx::query("DELETE FROM rmail.jmap_push_subscriptions WHERE id = $1")
                 .bind(&id)

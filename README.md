@@ -800,7 +800,10 @@ dependency/            Dependency inventory and CVE audit
   only when every external audience the phone sent is on. Webmail shows
   both settings, keeps them when it saves, drops a window that is over, and
   ends the outside split when the message is changed there. Search covers the address
-  book of the user's own domain (up to 100 results). Drafts written on the
+  book of the user's own domain (up to 100 results). One request answers
+  at most 200 Fetches (Sync and ItemOperations) and 50 MiB of their items
+  (the first always); the rest fail (ItemOperations status 11, Sync status
+  5) for a later request to fetch. Drafts written on the
   phone (Sync Add/Change in Drafts, with attachments added or deleted from
   16.0, or as a whole MIME message, body type 4) are filed like webmail
   drafts. A MIME draft is filed as the phone sent it, every header kept
@@ -928,7 +931,9 @@ dependency/            Dependency inventory and CVE audit
   POST and nothing more until the client sets its `verificationCode`; then a
   background pass (every 10 s, the same states as EventSource, filtered by
   `types`) POSTs a `StateChange` whenever they move, claimed in PostgreSQL so
-  several web instances never send one twice. `expires` is lowered to at most
+  several web instances never send one at the same time; a claim whose POST
+  was never confirmed (the instance stopped) is sent again after 15 minutes,
+  so delivery is at least once and a receiver can see a duplicate. `expires` is lowered to at most
   7 days (null means 7 days) and expired subscriptions are deleted. Each
   subscription is bound to the credential that created it (the main
   password, one app password, or the password/passkey behind a webmail
