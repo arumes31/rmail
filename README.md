@@ -1158,7 +1158,7 @@ python3 scripts/bench-smtp.py --host 127.0.0.1 --port 25 --to alice@example.test
 
 ## License
 
-Copyright © 2026 arumes31. All rights reserved.
+MIT — see [LICENSE](LICENSE). Copyright © 2026 arumes31.
 
 Third-party notices are in `LICENSES/` and are copied into the image under
 `/usr/share/doc/rmail/licenses/`:
