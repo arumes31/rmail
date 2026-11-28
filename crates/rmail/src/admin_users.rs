@@ -164,10 +164,15 @@ impl AdminUserLookup for PgAdminUsers {
                 .map_err(|_| ())?;
             tokio::time::timeout(
                 DB_TIMEOUT,
-                sqlx::query_scalar::<_, bool>("SELECT rmail.admin_user_set_totp($1,$2)")
-                    .bind(&username)
-                    .bind(secret)
-                    .fetch_one(&self.pool),
+                // Enabling never replaces a secret set meanwhile (false then).
+                sqlx::query_scalar::<_, bool>(if secret.is_some() {
+                    "SELECT rmail.admin_user_enable_totp($1,$2)"
+                } else {
+                    "SELECT rmail.admin_user_set_totp($1,$2)"
+                })
+                .bind(&username)
+                .bind(secret)
+                .fetch_one(&self.pool),
             )
             .await
             .map_err(|_| ())?

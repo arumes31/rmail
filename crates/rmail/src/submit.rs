@@ -819,7 +819,11 @@ impl RecipientSink for SubmitSink {
         let keys = crate::failure_throttle::LoginKeys::new(self.peer, login);
         let now = crate::failure_throttle::now_ms();
         // Throttled attempts get 454 without touching the password backend.
-        if throttle.reserve_login(&keys, now).is_err() {
+        if self
+            .runtime
+            .block_on(throttle.reserve_login_shared(&keys, now))
+            .is_err()
+        {
             return AuthResult::Unavailable;
         }
         let release = || throttle.release_login(&keys);

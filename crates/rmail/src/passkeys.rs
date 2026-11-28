@@ -1043,7 +1043,8 @@ pub(crate) async fn mailbox_password(
     let throttle = users.throttle();
     let keys = crate::failure_throttle::LoginKeys::new(client_ip(client), address);
     if throttle
-        .reserve_login(&keys, crate::failure_throttle::now_ms())
+        .reserve_login_shared(&keys, crate::failure_throttle::now_ms())
+        .await
         .is_err()
     {
         return Some(reply(

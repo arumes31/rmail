@@ -712,7 +712,7 @@ async fn jmap_push_postgres_contract() {
     assert_eq!(gone, 0, "the signed-out session's subscription ended");
     assert_eq!(bob_count().await, 1);
     // An admin's "sign out everywhere" ends the rest.
-    assert_eq!(users.sign_out_everywhere("bob@example.test"), 1);
+    assert_eq!(users.sign_out_everywhere("bob@example.test").await, Some(1));
     for _ in 0..200 {
         if bob_count().await == 0 {
             break;
