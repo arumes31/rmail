@@ -691,18 +691,10 @@ enum ResolveError {
 /// Maildir++ folder path for `mailbox` below one user's Maildir root.
 fn folder_path(maildir_root: &Path, mailbox: &str) -> Option<PathBuf> {
     let mailbox = mailbox.trim();
-    if mailbox.is_empty()
-        || mailbox.eq_ignore_ascii_case("INBOX")
-        || mailbox.len() > 128
-        || mailbox.starts_with('.')
-        || mailbox.contains("..")
-        || !mailbox
-            .bytes()
-            .all(|byte| (0x20..=0x7e).contains(&byte) && !matches!(byte, b'/' | b'\\'))
-    {
+    if mailbox.eq_ignore_ascii_case("INBOX") {
         return None;
     }
-    Some(maildir_root.join(format!(".{mailbox}")))
+    crate::maildir_mailbox::folder_dir_name(mailbox).map(|directory| maildir_root.join(directory))
 }
 
 fn normalize_domain(domain: &str) -> Result<String, MaildirSinkError> {
@@ -2487,7 +2479,7 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
 
     #[test]
     fn sieve_unusable_folder_names_fall_back_to_the_inbox() {
-        for (n, folder) in ["../escape", "Entw\u{fc}rfe", "A/B"]
+        for (n, folder) in ["../escape", "Entw\u{fc}rfe", "A..B"]
             .into_iter()
             .enumerate()
         {

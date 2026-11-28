@@ -559,6 +559,7 @@ fn mailbox_error(error: MailboxError) -> Response {
             "mailbox is full (quota exceeded)",
         ),
         MailboxError::Unavailable => reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"),
+        MailboxError::InvalidName => reply(StatusCode::BAD_REQUEST, "invalid mailbox name"),
     }
 }
 

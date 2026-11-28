@@ -269,6 +269,8 @@ pub enum MailboxError {
     /// The user's or domain's storage quota would be exceeded (RFC 9208).
     OverQuota,
     Unavailable,
+    /// The name cannot be stored (e.g. a `/` in a Maildir++ folder name).
+    InvalidName,
 }
 
 impl fmt::Display for MailboxError {
@@ -280,6 +282,7 @@ impl fmt::Display for MailboxError {
             Self::Limit => f.write_str("mailbox limit exceeded"),
             Self::OverQuota => f.write_str("quota exceeded"),
             Self::Unavailable => f.write_str("mailbox is unavailable"),
+            Self::InvalidName => f.write_str("invalid mailbox name"),
         }
     }
 }
@@ -2040,6 +2043,10 @@ struct ListOptions {
     /// Patterns are stored names compared literally (no wildcards): the
     /// LIST reply of one known mailbox.
     exact: bool,
+    /// RFC 5258 extended syntax (selection options, a pattern list or
+    /// RETURN): an empty pattern matches nothing instead of asking for the
+    /// delimiter.
+    extended: bool,
 }
 
 /// `SELECT mailbox (QRESYNC (uidvalidity modseq [known-uids]))`; the
@@ -2133,6 +2140,7 @@ fn parse_command(
             let mut options = ListOptions::default();
             // RFC 5258 selection options.
             if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
+                options.extended = true;
                 cursor.next();
                 while !cursor.peek_rparen() {
                     match cursor.atom()?.to_ascii_uppercase().as_str() {
@@ -2151,6 +2159,7 @@ fn parse_command(
             let reference = cursor.list_pattern()?;
             let mut patterns = Vec::new();
             if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
+                options.extended = true;
                 cursor.next();
                 while !cursor.peek_rparen() {
                     patterns.push(cursor.list_pattern()?);
@@ -2162,12 +2171,14 @@ fn parse_command(
             } else {
                 patterns.push(cursor.list_pattern()?);
             }
-            if patterns.is_empty() || patterns.iter().any(String::is_empty) {
+            // An empty pattern is valid: LIST "" "" asks for the delimiter.
+            if patterns.is_empty() {
                 return Err(ParseError::invalid("Invalid mailbox pattern"));
             }
             if !subscribed
                 && matches!(cursor.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("RETURN"))
             {
+                options.extended = true;
                 cursor.next();
                 cursor.expect_lparen()?;
                 while !cursor.peek_rparen() {
@@ -3914,6 +3925,9 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     /// receive() stopped decoding pipelined commands at the response budget;
     /// the listener writes what it has and calls receive(&[]) to resume.
     output_paused: bool,
+    /// A FETCH that reached the response budget continues from here on the
+    /// next receive(&[]), after the listener wrote what it had.
+    pending_fetch: Option<PendingFetch>,
     stats: Option<std::sync::Arc<crate::dovecot_stats::DovecotStats>>,
     learner: Option<crate::spam_learn::Learner>,
     /// The last folder listing, reused while the folder's change token is
@@ -4025,6 +4039,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             deferred_login: None,
             auth_in_flight: false,
             output_paused: false,
+            pending_fetch: None,
             stats: None,
             learner: None,
             sieve: None,
@@ -4304,6 +4319,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             bytes = &bytes[end + 1..];
         }
         self.decoder.push(bytes);
+        if let Some(pending) = self.pending_fetch.take() {
+            responses.extend(self.fetch_from(pending));
+            if self.pending_fetch.is_some() {
+                self.output_paused = true;
+                return responses;
+            }
+        }
         let (mut used, mut counted) = (0usize, 0usize);
         loop {
             if self.auth_in_flight {
@@ -4337,6 +4359,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             match event {
                 DecodeEvent::Command(raw) => {
                     responses.extend(self.dispatch(raw));
+                    if self.pending_fetch.is_some() {
+                        // The rest of this FETCH goes before any later command.
+                        self.output_paused = true;
+                        break;
+                    }
                     if self.starttls_pending || self.compress_pending {
                         // STARTTLS ends cleartext parsing, COMPRESS plain
                         // parsing; discard pipelined bytes and let the
@@ -4707,7 +4734,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 } else {
                     Vec::new()
                 };
-                out.extend(self.handle_fetch(tag, uid, set, items, changed_since, vanished));
+                out.extend(self.fetch_from(PendingFetch {
+                    tag,
+                    uid,
+                    set,
+                    items,
+                    changed_since,
+                    vanished,
+                    after: 0,
+                    oversize: false,
+                    resumable: true,
+                }));
                 out
             }
             Command::Store {
@@ -5113,6 +5150,24 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         subscribed: bool,
         options: ListOptions,
     ) -> Vec<Vec<u8>> {
+        // RFC 3501 6.3.8 / RFC 9051 6.3.9: LIST "" "" returns the hierarchy
+        // delimiter and the root name of the reference (Outlook sends it first).
+        if !subscribed && !options.extended && patterns.len() == 1 && patterns[0].is_empty() {
+            let delimiter = self.mailbox.delimiter();
+            let root = match reference.find(delimiter) {
+                Some(end) => &reference[..=end],
+                None => "",
+            };
+            return vec![
+                format!(
+                    "* LIST (\\Noselect) {} {}\r\n",
+                    quote_string(&delimiter.to_string()),
+                    quote_string(root)
+                )
+                .into_bytes(),
+                tagged_ok(&tag, "LIST completed"),
+            ];
+        }
         let wants_subscriptions =
             subscribed || options.select_subscribed || options.return_subscribed;
         let subscriptions = if wants_subscriptions {
@@ -5168,8 +5223,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if names.len() > self.limits.max_mailboxes {
             return vec![tagged_no(&tag, "[LIMIT] Too many mailboxes")];
         }
+        // An empty pattern outside basic LIST "" "" matches nothing (RFC 5258 3).
         let resolved: Vec<String> = patterns
             .iter()
+            .filter(|pattern| !pattern.is_empty())
             .map(|pattern| resolve_list_pattern(&reference, pattern, delimiter))
             .collect();
         let all_names: Vec<String> = if subscribed {
@@ -6529,6 +6586,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         out
     }
 
+    /// FETCH answered in one piece (NOTIFY's MessageNew attributes).
     fn handle_fetch(
         &mut self,
         tag: String,
@@ -6538,6 +6596,35 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         changed_since: Option<u64>,
         vanished: bool,
     ) -> Vec<Vec<u8>> {
+        self.fetch_from(PendingFetch {
+            tag,
+            uid,
+            set,
+            items,
+            changed_since,
+            vanished,
+            after: 0,
+            oversize: false,
+            resumable: false,
+        })
+    }
+
+    /// FETCH from the message after `after` on. A resumable FETCH that
+    /// reaches the response budget stops after a whole message and leaves
+    /// `pending_fetch` set; the tagged reply comes with the last piece.
+    fn fetch_from(&mut self, request: PendingFetch) -> Vec<Vec<u8>> {
+        let PendingFetch {
+            tag,
+            uid,
+            set,
+            items,
+            changed_since,
+            vanished,
+            after,
+            oversize: earlier_oversize,
+            resumable,
+        } = request;
+        let resume_items = items.clone();
         let Some(selected) = self.selected.clone() else {
             return vec![bad_state(&tag)];
         };
@@ -6588,11 +6675,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         let mut used = 0usize;
         let mut limited = false;
-        let mut oversize = false;
+        let mut oversize = earlier_oversize;
         let mut seen_now = Vec::new();
+        let mut last_key = None;
         for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
-            if !set.includes(key, star) || changed_since.is_some_and(|n| message.modseq <= n) {
+            if key <= after
+                || !set.includes(key, star)
+                || changed_since.is_some_and(|n| message.modseq <= n)
+            {
                 continue;
             }
             let loaded;
@@ -6697,6 +6788,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 limited = true;
                 break;
             }
+            last_key = Some(key);
             if mark_seen {
                 let update = FlagUpdate {
                     mode: StoreMode::Add,
@@ -6737,7 +6829,21 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             // The implicit \Seen gave these a new mod-sequence (RFC 7162 3.2.4).
             out.extend(self.modseq_updates(&selected.name, &seen_now));
         }
-        if limited {
+        if let (true, true, Some(after)) = (limited, resumable, last_key) {
+            // Outlook asks for dozens of whole messages at once: send them in
+            // budget-sized pieces instead of refusing the rest.
+            self.pending_fetch = Some(PendingFetch {
+                tag,
+                uid,
+                set,
+                items: resume_items,
+                changed_since,
+                vanished: false,
+                after,
+                oversize,
+                resumable,
+            });
+        } else if limited {
             out.push(tagged_no(&tag, "[LIMIT] FETCH response exceeds limit"));
         } else if oversize {
             out.push(tagged_no(&tag, "[LIMIT] Message exceeds limit"));
@@ -8978,6 +9084,7 @@ fn mailbox_error_text(error: MailboxError) -> &'static str {
         MailboxError::Limit => "[LIMIT] Mailbox limit exceeded",
         MailboxError::OverQuota => "[OVERQUOTA] Quota exceeded",
         MailboxError::Unavailable => "[UNAVAILABLE] Mailbox is temporarily unavailable",
+        MailboxError::InvalidName => "[CANNOT] Character not permitted in mailbox name",
     }
 }
 
@@ -9744,6 +9851,21 @@ where
         }
     }
     Ok((session, ImapLoopEnd::Closed))
+}
+
+/// A FETCH command, or the rest of one that reached the response budget.
+struct PendingFetch {
+    tag: String,
+    uid: bool,
+    set: SequenceSet,
+    items: Vec<FetchItem>,
+    changed_since: Option<u64>,
+    vanished: bool,
+    /// Messages up to this sequence number (UID for UID FETCH) were sent.
+    after: u32,
+    /// An earlier piece left out an oversize message.
+    oversize: bool,
+    resumable: bool,
 }
 
 /// Write response units, through the deflate layer once COMPRESS is on.

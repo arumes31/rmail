@@ -533,7 +533,9 @@ fn folder_error(error: MailboxError) -> Value {
             "a mailbox with that name exists",
             &["name"],
         ),
-        MailboxError::NotFound => set_error("invalidProperties", "invalid name", &["name"]),
+        MailboxError::NotFound | MailboxError::InvalidName => {
+            set_error("invalidProperties", "invalid name", &["name"])
+        }
         MailboxError::ReadOnly => set_error("forbidden", "the Inbox cannot be changed", &[]),
         MailboxError::Limit => set_error("overQuota", "too many mailboxes", &[]),
         _ => set_error("forbidden", "mailbox unavailable", &[]),

@@ -96,10 +96,10 @@ impl MaildirMailbox {
         if mailbox.eq_ignore_ascii_case("INBOX") {
             return Ok(Some(self.root.clone()));
         }
-        if !valid_mailbox_name(mailbox) {
+        let Some(directory) = folder_dir_name(mailbox) else {
             return Ok(None);
-        }
-        let path = self.root.join(format!(".{mailbox}"));
+        };
+        let path = self.root.join(directory);
         if !path.exists() {
             return Ok(None);
         }
@@ -381,12 +381,9 @@ impl Mailbox for MaildirMailbox {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let Some(folder) = name.strip_prefix('.') else {
+            let Some(folder) = folder_name_from_dir(&name) else {
                 continue;
             };
-            if folder.is_empty() || !valid_mailbox_name(folder) {
-                continue;
-            }
             let path = entry.path();
             if Maildir::open(&path).is_err() {
                 continue;
@@ -720,11 +717,8 @@ impl Mailbox for MaildirMailbox {
         if name.eq_ignore_ascii_case("INBOX") || self.mailbox_directory(name)?.is_some() {
             return Err(MailboxError::Exists);
         }
-        if !valid_mailbox_name(name) {
-            return Err(MailboxError::NotFound);
-        }
-        Maildir::create(self.root.join(format!(".{name}")))
-            .map_err(|_| MailboxError::Unavailable)?;
+        let directory = folder_dir_name(name).ok_or(MailboxError::InvalidName)?;
+        Maildir::create(self.root.join(directory)).map_err(|_| MailboxError::Unavailable)?;
         self.set_subscribed(name, true)
     }
 
@@ -746,15 +740,14 @@ impl Mailbox for MaildirMailbox {
         }
         self.mailbox_directory(from)?
             .ok_or(MailboxError::NotFound)?;
-        if !valid_mailbox_name(to) {
-            return Err(MailboxError::NotFound);
-        }
+        let from_dir = folder_dir_name(from).ok_or(MailboxError::NotFound)?;
+        let to_dir = folder_dir_name(to).ok_or(MailboxError::InvalidName)?;
         if self.mailbox_directory(to)?.is_some() {
             return Err(MailboxError::Exists);
         }
         // Maildir++ children are sibling `.{from}.*` directories: move them too.
-        let child_prefix = format!(".{from}.");
-        let mut moves = vec![(from.to_owned(), to.to_owned())];
+        let child_prefix = format!("{from_dir}.");
+        let mut moves = vec![(from_dir, to_dir.clone())];
         for entry in fs::read_dir(&self.root).map_err(|_| MailboxError::Unavailable)? {
             let entry = entry.map_err(|_| MailboxError::Unavailable)?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -763,21 +756,24 @@ impl Mailbox for MaildirMailbox {
             let Some(rest) = name.strip_prefix(&child_prefix) else {
                 continue;
             };
-            let target = format!("{to}.{rest}");
-            if !valid_mailbox_name(&target) {
-                return Err(MailboxError::NotFound);
+            let target = format!("{to_dir}.{rest}");
+            if folder_name_from_dir(&target).is_none() || target.len() > 255 {
+                return Err(MailboxError::InvalidName);
             }
-            if self.root.join(format!(".{target}")).exists() {
+            if self.root.join(&target).exists() {
                 return Err(MailboxError::Exists);
             }
-            moves.push((name[1..].to_owned(), target));
+            moves.push((name, target));
         }
-        for (old, new) in moves {
-            fs::rename(
-                self.root.join(format!(".{old}")),
-                self.root.join(format!(".{new}")),
-            )
-            .map_err(|_| MailboxError::Unavailable)?;
+        for (old_dir, new_dir) in moves {
+            fs::rename(self.root.join(&old_dir), self.root.join(&new_dir))
+                .map_err(|_| MailboxError::Unavailable)?;
+            let (Some(old), Some(new)) = (
+                folder_name_from_dir(&old_dir),
+                folder_name_from_dir(&new_dir),
+            ) else {
+                continue;
+            };
             let was_subscribed = read_subscriptions(&self.root, self.limits)?.contains(&old);
             self.set_subscribed(&old, false)?;
             if was_subscribed {
@@ -1097,14 +1093,43 @@ pub struct CopyMap {
     pub pairs: Vec<(u32, u32)>,
 }
 
+/// Printable ASCII (modified UTF-7 covers the rest), no empty level.
 fn valid_mailbox_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
         && !name.contains("..")
-        && name
-            .bytes()
-            .all(|byte| (0x20..=0x7e).contains(&byte) && !matches!(byte, b'/' | b'\\'))
+        && name.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
+/// Maildir++ directory (`.name`) of a folder. `/` and `\` cannot be in a
+/// directory name, so they are stored as `~2f` and `~5c`. Everything else,
+/// `~` included, is kept, so every existing directory keeps its name.
+pub(crate) fn folder_dir_name(name: &str) -> Option<String> {
+    if !valid_mailbox_name(name) {
+        return None;
+    }
+    let directory = format!(".{}", name.replace('/', "~2f").replace('\\', "~5c"));
+    (directory.len() <= 255).then_some(directory)
+}
+
+/// Folder name of a Maildir++ directory: the reverse of [`folder_dir_name`].
+/// Only the exact `~2f` and `~5c` are escapes; any other `~` is kept.
+pub(crate) fn folder_name_from_dir(directory: &str) -> Option<String> {
+    let mut rest = directory.strip_prefix('.')?;
+    let mut name = String::with_capacity(rest.len());
+    while let Some(at) = rest.find('~') {
+        name.push_str(&rest[..at]);
+        let (c, used) = match rest.get(at + 1..at + 3) {
+            Some("2f") => ('/', 3),
+            Some("5c") => ('\\', 3),
+            _ => ('~', 1),
+        };
+        name.push(c);
+        rest = &rest[at + used..];
+    }
+    name.push_str(rest);
+    valid_mailbox_name(&name).then_some(name)
 }
 
 fn letters_to_flags(letters: &[char], keywords: &Keywords) -> Vec<String> {
@@ -1483,7 +1508,7 @@ mod tests {
         let (_root, _mailbox, maildir) = mailbox();
         fs::write(
             maildir.root().join("subscriptions"),
-            "INBOX\nArchive\nbad/name\nINBOX\n",
+            "INBOX\nArchive\nbad..name\nINBOX\n",
         )
         .unwrap();
         let mailbox = MaildirMailbox::open(
@@ -1568,6 +1593,41 @@ mod tests {
             mailbox.subscriptions().unwrap(),
             vec!["Projects".to_owned()]
         );
+        // Outlook folder names like "Krank/Corona": `/` is not the
+        // delimiter, so it is a plain character, escaped on disk.
+        mailbox
+            .rename_mailbox("Projects", "Projects/Krank")
+            .unwrap();
+        assert!(root.path().join("Maildir/.Projects~2fKrank").is_dir());
+        mailbox.create_mailbox(r"Projects/Krank.a~b\c").unwrap();
+        let names: Vec<String> = mailbox
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(names.contains(&"Projects/Krank".to_owned()), "{names:?}");
+        assert!(
+            names.contains(&r"Projects/Krank.a~b\c".to_owned()),
+            "{names:?}"
+        );
+        // A folder made before keeps its name: `~` is not an escape.
+        Maildir::create(root.path().join("Maildir/.old~name")).unwrap();
+        assert!(mailbox.snapshot("old~name").unwrap().is_some());
+        assert_eq!(folder_name_from_dir(".a~2Fb").as_deref(), Some("a~2Fb"));
+        mailbox
+            .rename_mailbox("Projects/Krank", "Projects")
+            .unwrap();
+        assert!(mailbox.snapshot(r"Projects.a~b\c").unwrap().is_some());
+        mailbox.delete_mailbox(r"Projects.a~b\c").unwrap();
+        assert_eq!(
+            mailbox.rename_mailbox("Projects", "Bad..Name"),
+            Err(MailboxError::InvalidName)
+        );
+        assert_eq!(
+            mailbox.rename_mailbox("Missing", "Other"),
+            Err(MailboxError::NotFound)
+        );
         mailbox.rename_mailbox("Projects", "Archive2026").unwrap();
         assert!(mailbox.snapshot("Projects").unwrap().is_none());
         assert_eq!(
@@ -1591,7 +1651,7 @@ mod tests {
         assert!(mailbox.subscriptions().unwrap().is_empty());
         assert_eq!(
             mailbox.create_mailbox("../escape"),
-            Err(MailboxError::NotFound)
+            Err(MailboxError::InvalidName)
         );
     }
 

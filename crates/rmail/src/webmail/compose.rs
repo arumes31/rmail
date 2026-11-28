@@ -472,7 +472,8 @@ pub(crate) fn file_copy_named(
     let path = if folder.eq_ignore_ascii_case("INBOX") {
         mailbox_root.clone()
     } else {
-        mailbox_root.join(format!(".{folder}"))
+        mailbox_root
+            .join(crate::maildir_mailbox::folder_dir_name(folder).ok_or(MailboxError::InvalidName)?)
     };
     let maildir = if path.is_dir() {
         crate::maildir::Maildir::open(&path)

@@ -69,7 +69,9 @@ fn append_fetch_structure_idle_and_folder_roles() {
         nested.contains("\".\" \"Work.2026\"") || nested.contains("\".\" Work.2026"),
         "{nested}"
     );
-    assert!(reply(&mut session, "h3 CREATE A/B\r\n").contains("h3 NO"));
+    // `/` is a plain character with the `.` delimiter (Outlook "Krank/Corona").
+    assert!(reply(&mut session, "h3 CREATE A/B\r\n").contains("h3 OK"));
+    assert!(reply(&mut session, "h4 CREATE A..B\r\n").contains("h4 NO [CANNOT]"));
     assert!(reply(&mut session, "i1 ID (\"name\" \"test\")\r\n").contains("i1 OK"));
 
     assert!(reply(&mut session, "s1 SELECT INBOX\r\n").contains("* 1 EXISTS"));

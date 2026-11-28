@@ -180,6 +180,22 @@ fn normal_flow_capability_login_list_status_select_logout() {
     assert!(response.contains("\"INBOX\""), "{response}");
     assert!(!response.contains("Projects/Alpha"), "{response}");
 
+    // An empty pattern asks for the delimiter (Outlook's first command).
+    let response = reply(&mut session, "a7d LIST \"\" \"\"\r\n");
+    assert_eq!(
+        response,
+        "* LIST (\\Noselect) \"/\" \"\"\r\na7d OK LIST completed\r\n"
+    );
+    let response = reply(&mut session, "a7e LIST \"Projects/Alpha\" \"\"\r\n");
+    assert!(
+        response.starts_with("* LIST (\\Noselect) \"/\" \"Projects/\"\r\n"),
+        "{response}"
+    );
+
+    // Extended LIST: an empty pattern matches nothing (RFC 5258 3).
+    let response = reply(&mut session, "a7f LIST () \"\" \"\"\r\n");
+    assert_eq!(response, "a7f OK LIST completed\r\n");
+
     let response = reply(&mut session, "a8 LSUB \"\" \"*\"\r\n");
     assert!(
         response.contains("* LSUB () \"/\" \"Archive\"\r\n"),
@@ -899,15 +915,24 @@ fn mailbox_message_fetch_and_response_limits_are_enforced() {
         response.contains("[READ-WRITE] SELECT completed"),
         "{response}"
     );
-    let response = reply(&mut limited, "m6 FETCH 1:* BODY[]\r\n");
+    // Over the budget the FETCH continues in pieces (Outlook fetches dozens
+    // of whole messages in one command); each piece stays bounded.
+    let mut response = reply(&mut limited, "m6 FETCH 1:* BODY[]\r\n");
+    assert!(!response.contains("m6 "), "{response}");
+    let mut pieces = 1;
+    while limited.take_output_paused() {
+        let piece = reply(&mut limited, "");
+        assert!(piece.len() < 2_048, "unbounded piece: {}", piece.len());
+        response.push_str(&piece);
+        pieces += 1;
+    }
+    assert!(pieces > 1, "{response}");
+    for n in 1..=4 {
+        assert!(response.contains(&format!("* {n} FETCH (")), "{response}");
+    }
     assert!(
-        response.contains("m6 NO [LIMIT] FETCH response exceeds limit\r\n"),
+        response.ends_with("m6 OK FETCH completed\r\n"),
         "{response}"
-    );
-    assert!(
-        response.len() < 2_048,
-        "unbounded response: {}",
-        response.len()
     );
 
     // One raw message bigger than the configured message bound is refused.
@@ -1286,7 +1311,7 @@ fn deferred_login_holds_pipelined_commands_until_the_result() {
 }
 
 #[test]
-fn fetch_over_response_limit_does_not_mark_message_seen() {
+fn fetch_over_response_limit_marks_seen_only_what_was_sent() {
     let limits = ImapLimits {
         max_response_bytes: 320,
         ..ImapLimits::default()
@@ -1295,14 +1320,20 @@ fn fetch_over_response_limit_does_not_mark_message_seen() {
     login(&mut limited);
     let response = reply(&mut limited, "f0 SELECT INBOX\r\n");
     assert!(response.contains("SELECT completed"), "{response}");
-    // Message 1 fits the budget; message 2 would exceed it and is never returned.
-    let response = reply(&mut limited, "f1 FETCH 1:2 BODY[]\r\n");
-    assert!(
-        response.contains("f1 NO [LIMIT] FETCH response exceeds limit\r\n"),
-        "{response}"
-    );
-    let response = reply(&mut limited, "f2 FETCH 2 FLAGS\r\n");
-    assert!(response.contains("* 2 FETCH (FLAGS ())"), "{response}");
+    // Message 1 fits the budget; message 2 waits for the next piece, and a
+    // pipelined command waits for the FETCH to finish.
+    let response = reply(&mut limited, "f1 FETCH 1:2 BODY[]\r\nf2 FETCH 2 FLAGS\r\n");
+    assert!(response.contains("* 1 FETCH ("), "{response}");
+    assert!(!response.contains("* 2 FETCH"), "{response}");
+    assert!(limited.take_output_paused());
+    let response = reply(&mut limited, "");
+    assert!(response.contains("* 2 FETCH ("), "{response}");
+    assert!(response.contains("f1 OK FETCH completed\r\n"), "{response}");
+    let mut rest = response;
+    while limited.take_output_paused() {
+        rest.push_str(&reply(&mut limited, ""));
+    }
+    assert!(rest.contains("f2 OK FETCH completed"), "{rest}");
 }
 
 #[test]
