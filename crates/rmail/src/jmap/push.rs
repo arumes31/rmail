@@ -129,10 +129,11 @@ impl Push {
 
     /// POST to a subscription URL; the final status code.
     async fn post(&self, url: &str, keys: Option<&Keys>, json: &[u8]) -> Result<u16, String> {
-        let _permit = self
-            .deliveries
-            .acquire()
+        // A longer wait could outlast the claim's lease, and another pass
+        // would then send the same StateChange as well.
+        let _permit = tokio::time::timeout(LEASE / 2, self.deliveries.acquire())
             .await
+            .map_err(|_| "no delivery slot in time".to_owned())?
             .map_err(|_| "shutting down".to_owned())?;
         let mut headers = format!(
             "User-Agent: rmail-jmap\r\nContent-Type: application/json\r\nTTL: {TTL_SECONDS}\r\n"
