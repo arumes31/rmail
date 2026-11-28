@@ -52,13 +52,17 @@ docker image inspect "$RUNNING" >/dev/null 2>&1 || {
 }
 docker tag "$RUNNING" "$PREVIOUS"
 # A registry image (ghcr.io/...) is pulled, a local one (rmail:latest) is built.
-case $IMAGE in */*) dc pull rmail migrate ;; *) dc build rmail migrate ;; esac
+case $IMAGE in */*) dc pull --policy always rmail migrate ;; *) dc build rmail migrate ;; esac
+# The tag the compose files select now (differs from IMAGE when RMAIL_VERSION changed).
+CONFIGURED=$(dc config 2>/dev/null | awk '/^  rmail:$/ { s = 1; next } s && /^  [^ ]/ { exit } s && /^    image: / { print $2; exit }')
 
 rollback() {
   trap - EXIT INT TERM HUP
   set +e
   echo "== update FAILED, rolling back"
   docker tag "$PREVIOUS" "$IMAGE"
+  # Otherwise "up" below would start the new version again under its own tag.
+  [ -z "$CONFIGURED" ] || [ "$CONFIGURED" = "$IMAGE" ] || docker tag "$PREVIOUS" "$CONFIGURED"
   rm -f "$DUMP.tmp"
   dc stop rmail
   if [ -s "$DUMP" ]; then

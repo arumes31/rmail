@@ -73,16 +73,12 @@ sudo chown 10001:10001 secret.key && chmod 400 secret.key
 cp /path/to/fullchain.pem /path/to/privkey.pem certs/
 ```
 
-Start it with the published images from GitHub Container Registry:
+Choose where the image comes from, once per shell, and start the stack:
 
 ```sh
-docker compose -f compose.yaml -f compose.ghcr.yaml --env-file rmail.compose.env up -d
-```
-
-or build the image from this checkout:
-
-```sh
-docker compose -f compose.yaml --env-file rmail.compose.env up -d --build
+export COMPOSE_FILE=compose.yaml:compose.ghcr.yaml   # published images from GitHub Container Registry
+# export COMPOSE_FILE=compose.yaml                   # or build from this checkout (add --build below)
+docker compose --env-file rmail.compose.env up -d
 ```
 
 `compose.yaml` starts PostgreSQL, a one-shot `migrate` job, rmail, rspamd,
@@ -97,15 +93,15 @@ read-only root filesystem. `compose.ghcr.yaml` only swaps the images
 Create the first admin; the password (12+ characters) is read from stdin:
 
 ```sh
-docker compose -f compose.yaml --env-file rmail.compose.env run --rm -T \
+docker compose --env-file rmail.compose.env run --rm -T \
   -e MIGRATION_DATABASE_URL="postgresql://rmail_migrator:<password>@postgres:5432/rmail" \
   rmail admin add admin < password.txt
 ```
 
 Then sign in at `https://mail.example.com/adm/`, add your domain and
-mailboxes, and run the DNS check. Updates:
-`scripts/update.sh compose.yaml:compose.ghcr.yaml rmail.compose.env`
-(or just `compose.yaml` when you build from source).
+mailboxes, and run the DNS check. Update later with
+`scripts/update.sh "$COMPOSE_FILE" rmail.compose.env`: it pulls or builds the
+new image, migrates, and rolls back if rmail does not come up healthy.
 
 ## Documentation
 

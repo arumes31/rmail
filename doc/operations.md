@@ -4,6 +4,10 @@ Settings, reverse proxy, backups, migrations, updates, admin accounts,
 passkeys, outbound scanning, import and CLI commands. The quick start is in
 the [README](../README.md#quick-start).
 
+The commands below name `-f compose.yaml`, the stack built from the checkout.
+With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
+`COMPOSE_FILE=compose.yaml:compose.ghcr.yaml` and leave out the `-f` options.
+
 ## Production settings
 
 - **`OUTBOUND_DNS_SERVER`** (required): resolver for outbound MX lookups,
