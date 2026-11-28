@@ -2098,9 +2098,14 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
         }
     }
 
+    /// apply_rule allows one run per address in the whole process, and both
+    /// tests below sign in as the same setup() user: they take turns.
+    static APPLY_RULE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test(flavor = "multi_thread")]
     async fn rules_apply_to_mail_already_in_the_inbox() {
         let (_dir, router, token, _) = setup();
+        let _turn = APPLY_RULE_TURN.lock().await;
         let token = Some(token.as_str());
         let apply = |rule: Value| {
             let router = router.clone();
@@ -2175,6 +2180,7 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
     #[tokio::test(flavor = "multi_thread")]
     async fn applied_rules_move_more_than_one_request_of_mail() {
         let (_dir, router, token, maildir_path) = setup();
+        let _turn = APPLY_RULE_TURN.lock().await;
         let inbox = Maildir::open(&maildir_path).unwrap();
         for _ in 0..=MAX_UIDS {
             inbox
