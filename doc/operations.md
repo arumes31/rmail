@@ -212,6 +212,17 @@ dump (`pg_restore --exit-on-error`), and rmail is started again. If the
 migrations failed before committing anything only the image re-tag matters; the
 restore is then a no-op copy. Migrations are forward-only.
 
+A rollback does not lose mail that rmail accepted while the new version was
+starting. Every path that answers "accepted" (MX, submission, LMTP, webmail,
+JMAP and ActiveSync sends, send later, scan hold and quarantine) first writes
+the message to its spool under `/data` or straight into the Maildir, and the
+rollback restores only the database. It does undo what lives only in
+PostgreSQL and changed during the health wait: admin and account changes
+(a mailbox created then is gone again, though its Maildir and any mail in it
+stay on disk), passwords, passkeys and settings, message trace and audit rows,
+sending-limit counters and DMARC report data. Make no admin changes while an
+update runs.
+
 The dump goes to `$RMAIL_BACKUPS/db/pre-update-<time>.dump` (read from the env
 file, relative to the compose file). With `BACKUP_AGE_RECIPIENT` set it is
 encrypted with `age` on the host after a successful update (the script refuses
