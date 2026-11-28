@@ -192,6 +192,10 @@ fn normal_flow_capability_login_list_status_select_logout() {
         "{response}"
     );
 
+    // Extended LIST: an empty pattern matches nothing (RFC 5258 3).
+    let response = reply(&mut session, "a7f LIST () \"\" \"\"\r\n");
+    assert_eq!(response, "a7f OK LIST completed\r\n");
+
     let response = reply(&mut session, "a8 LSUB \"\" \"*\"\r\n");
     assert!(
         response.contains("* LSUB () \"/\" \"Archive\"\r\n"),

@@ -2043,6 +2043,10 @@ struct ListOptions {
     /// Patterns are stored names compared literally (no wildcards): the
     /// LIST reply of one known mailbox.
     exact: bool,
+    /// RFC 5258 extended syntax (selection options, a pattern list or
+    /// RETURN): an empty pattern matches nothing instead of asking for the
+    /// delimiter.
+    extended: bool,
 }
 
 /// `SELECT mailbox (QRESYNC (uidvalidity modseq [known-uids]))`; the
@@ -2136,6 +2140,7 @@ fn parse_command(
             let mut options = ListOptions::default();
             // RFC 5258 selection options.
             if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
+                options.extended = true;
                 cursor.next();
                 while !cursor.peek_rparen() {
                     match cursor.atom()?.to_ascii_uppercase().as_str() {
@@ -2154,6 +2159,7 @@ fn parse_command(
             let reference = cursor.list_pattern()?;
             let mut patterns = Vec::new();
             if !subscribed && matches!(cursor.peek(), Some(Token::LParen)) {
+                options.extended = true;
                 cursor.next();
                 while !cursor.peek_rparen() {
                     patterns.push(cursor.list_pattern()?);
@@ -2172,6 +2178,7 @@ fn parse_command(
             if !subscribed
                 && matches!(cursor.peek(), Some(Token::Atom(a)) if a.eq_ignore_ascii_case("RETURN"))
             {
+                options.extended = true;
                 cursor.next();
                 cursor.expect_lparen()?;
                 while !cursor.peek_rparen() {
@@ -5145,7 +5152,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     ) -> Vec<Vec<u8>> {
         // RFC 3501 6.3.8 / RFC 9051 6.3.9: LIST "" "" returns the hierarchy
         // delimiter and the root name of the reference (Outlook sends it first).
-        if !subscribed && patterns.len() == 1 && patterns[0].is_empty() {
+        if !subscribed && !options.extended && patterns.len() == 1 && patterns[0].is_empty() {
             let delimiter = self.mailbox.delimiter();
             let root = match reference.find(delimiter) {
                 Some(end) => &reference[..=end],
@@ -5216,8 +5223,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if names.len() > self.limits.max_mailboxes {
             return vec![tagged_no(&tag, "[LIMIT] Too many mailboxes")];
         }
+        // An empty pattern outside basic LIST "" "" matches nothing (RFC 5258 3).
         let resolved: Vec<String> = patterns
             .iter()
+            .filter(|pattern| !pattern.is_empty())
             .map(|pattern| resolve_list_pattern(&reference, pattern, delimiter))
             .collect();
         let all_names: Vec<String> = if subscribed {

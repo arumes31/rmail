@@ -1103,36 +1103,26 @@ fn valid_mailbox_name(name: &str) -> bool {
 }
 
 /// Maildir++ directory (`.name`) of a folder. `/` and `\` cannot be in a
-/// directory name, so they are stored as `~2f` and `~5c` (`~` as `~7e`).
+/// directory name, so they are stored as `~2f` and `~5c`. Everything else,
+/// `~` included, is kept, so every existing directory keeps its name.
 pub(crate) fn folder_dir_name(name: &str) -> Option<String> {
     if !valid_mailbox_name(name) {
         return None;
     }
-    let mut directory = String::with_capacity(name.len() + 1);
-    directory.push('.');
-    for c in name.chars() {
-        match c {
-            '/' => directory.push_str("~2f"),
-            '\\' => directory.push_str("~5c"),
-            '~' => directory.push_str("~7e"),
-            c => directory.push(c),
-        }
-    }
+    let directory = format!(".{}", name.replace('/', "~2f").replace('\\', "~5c"));
     (directory.len() <= 255).then_some(directory)
 }
 
 /// Folder name of a Maildir++ directory: the reverse of [`folder_dir_name`].
-/// A `~` without a known escape after it is kept as is.
+/// Only the exact `~2f` and `~5c` are escapes; any other `~` is kept.
 pub(crate) fn folder_name_from_dir(directory: &str) -> Option<String> {
     let mut rest = directory.strip_prefix('.')?;
     let mut name = String::with_capacity(rest.len());
     while let Some(at) = rest.find('~') {
         name.push_str(&rest[..at]);
-        let escape = rest.get(at + 1..at + 3).map(str::to_ascii_lowercase);
-        let (c, used) = match escape.as_deref() {
+        let (c, used) = match rest.get(at + 1..at + 3) {
             Some("2f") => ('/', 3),
             Some("5c") => ('\\', 3),
-            Some("7e") => ('~', 3),
             _ => ('~', 1),
         };
         name.push(c);
@@ -1621,6 +1611,10 @@ mod tests {
             names.contains(&r"Projects/Krank.a~b\c".to_owned()),
             "{names:?}"
         );
+        // A folder made before keeps its name: `~` is not an escape.
+        Maildir::create(root.path().join("Maildir/.old~name")).unwrap();
+        assert!(mailbox.snapshot("old~name").unwrap().is_some());
+        assert_eq!(folder_name_from_dir(".a~2Fb").as_deref(), Some("a~2Fb"));
         mailbox
             .rename_mailbox("Projects/Krank", "Projects")
             .unwrap();
