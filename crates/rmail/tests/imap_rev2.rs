@@ -937,3 +937,81 @@ fn esort_answers_in_sort_order_and_context_sort_reports_positions() {
         "{noop}"
     );
 }
+
+/// The file in `new/` or `cur/` holding `subject`.
+fn file_of(path: &std::path::Path, subject: &str) -> std::path::PathBuf {
+    ["new", "cur"]
+        .iter()
+        .flat_map(|sub| std::fs::read_dir(path.join(sub)).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .find(|file| {
+            std::fs::read_to_string(file)
+                .unwrap()
+                .contains(&format!("Subject: {subject}\r\n"))
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_file_missed_by_one_scan_is_not_reported_expunged() {
+    let (_root, path, _) = inbox_with(&["one", "two", "three"]);
+    let mut session = session(&path);
+    assert!(reply(&mut session, "s1 SELECT INBOX\r\n").contains("* 3 EXISTS"));
+    // Another session renames "two" just as this one scans: the scan misses it.
+    let two = file_of(&path, "two");
+    let aside = path.join("tmp").join(two.file_name().unwrap());
+    std::fs::rename(&two, &aside).unwrap();
+    let noop = reply(&mut session, "n1 NOOP\r\n");
+    assert!(!noop.contains("EXPUNGE"), "{noop}");
+    std::fs::rename(&aside, &two).unwrap();
+    let noop = reply(&mut session, "n2 NOOP\r\n");
+    assert!(!noop.contains("EXISTS"), "{noop}");
+    let fetch = reply(&mut session, "f1 FETCH 2:3 (UID)\r\n");
+    assert!(
+        fetch.contains("* 2 FETCH (UID 2)") && fetch.contains("* 3 FETCH (UID 3)"),
+        "{fetch}"
+    );
+    // A real expunge (file gone and forgotten by the UID list) is reported.
+    std::fs::remove_file(&two).unwrap();
+    let name = two.file_name().unwrap().to_str().unwrap().to_owned();
+    rmail::uidlist::forget(&path, &[name.as_str()]).unwrap();
+    let noop = reply(&mut session, "n3 NOOP\r\n");
+    assert!(noop.contains("* 2 EXPUNGE\r\n"), "{noop}");
+}
+
+#[test]
+fn one_oversize_message_does_not_fail_a_fetch_of_the_others() {
+    let (_root, path, maildir) = inbox_with(&["one"]);
+    let big = format!("Subject: big\r\n\r\n{}\r\n", "x".repeat(4096));
+    maildir
+        .deliver(big.as_bytes(), MaildirLimits::default())
+        .unwrap();
+    deliver(&maildir, "three");
+    let mailbox = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+    let mut authenticator = InMemoryAuthenticator::new();
+    assert!(authenticator.add_user("ann", b"secret".to_vec()));
+    let limits = ImapLimits {
+        max_message_bytes: 1024,
+        ..ImapLimits::default()
+    };
+    let mut session = ImapSession::new(mailbox, authenticator, limits).unwrap();
+    assert!(reply(&mut session, "a1 LOGIN ann secret\r\n").contains("a1 OK"));
+    reply(&mut session, "s1 SELECT INBOX\r\n");
+    // No body needed: the size does not matter.
+    let flags = reply(&mut session, "f1 FETCH 1:* (FLAGS RFC822.SIZE)\r\n");
+    assert!(
+        flags.contains("* 2 FETCH") && flags.contains("f1 OK"),
+        "{flags}"
+    );
+    // Bodies: every other message is sent, then the limit is reported.
+    let bodies = reply(&mut session, "f2 FETCH 1:* (BODY.PEEK[])\r\n");
+    assert!(
+        bodies.contains("* 1 FETCH") && bodies.contains("* 3 FETCH"),
+        "{bodies}"
+    );
+    assert!(!bodies.contains("* 2 FETCH"), "{bodies}");
+    assert!(
+        bodies.contains("f2 NO [LIMIT] Message exceeds limit\r\n"),
+        "{bodies}"
+    );
+}

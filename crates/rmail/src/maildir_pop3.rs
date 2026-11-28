@@ -233,10 +233,10 @@ impl MessageStore for MaildirMessageStore {
             let mut cache = BTreeMap::new();
             let mut messages = Vec::with_capacity(listing.entries.len());
             for entry in listing.entries {
-                let uid = *map
-                    .uids
-                    .get(&entry.unique)
-                    .ok_or(MaildirStoreError::Unavailable)?;
+                // No UID: the file went away after the listing.
+                let Some(&uid) = map.uids.get(&entry.unique) else {
+                    continue;
+                };
                 let uidl = format!("{uid:08X}{:08X}", map.validity);
                 if cache.contains_key(&uidl) {
                     continue; // Same message briefly in new/ and cur/.
