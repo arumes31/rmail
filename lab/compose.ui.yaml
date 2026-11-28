@@ -1,4 +1,4 @@
-# Browser smoke tests (Playwright) on top of compose.device.yaml, synthetic
+# Browser smoke tests (Playwright) on top of lab/compose.device.yaml, synthetic
 # data only. Run through scripts/test-ui.sh, which starts and deletes the lab.
 services:
   rmail:

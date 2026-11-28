@@ -72,3 +72,4 @@ strix_runs/
 .stignore
 *.sync-conflict-*
 /.test-update-*/
+/.rt-filter

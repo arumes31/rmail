@@ -1,0 +1,92 @@
+name: Publish images
+
+# Pushes ghcr.io/<owner>/rmail and ghcr.io/<owner>/rmail-import for linux/amd64
+# and linux/arm64 after CI passed on main, tagged latest and with the short SHA.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, platform: linux/amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, platform: linux/arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # workflow_run runs on the default branch head; build the commit CI tested.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - id: meta
+        run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Per-arch tags are merged into one multi-arch tag by the merge job.
+      - name: rmail
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository_owner }}/rmail:${{ steps.meta.outputs.sha }}-${{ matrix.arch }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: rmail-import
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: import
+          platforms: ${{ matrix.platform }}
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository_owner }}/rmail-import:${{ steps.meta.outputs.sha }}-${{ matrix.arch }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+  merge:
+    name: multi-arch tags
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: latest and short SHA
+        env:
+          SHA: ${{ needs.build.outputs.sha }}
+          REPO: ghcr.io/${{ github.repository_owner }}
+        run: |
+          for image in rmail rmail-import; do
+            docker buildx imagetools create -t "$REPO/$image:latest" -t "$REPO/$image:$SHA" \
+              "$REPO/$image:$SHA-amd64" "$REPO/$image:$SHA-arm64"
+          done

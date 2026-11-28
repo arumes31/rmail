@@ -1,0 +1,451 @@
+# Features
+
+- **SMTP**: inbound MX on 25, authenticated submission on 587 (STARTTLS) and
+  465 (implicit TLS), AUTH PLAIN/LOGIN, 50 MiB message limit, sending limits
+  with notice mails, rspamd/ClamAV scanning of outbound mail, relay ACLs,
+  connection checks (early talker, HELO, FCrDNS, karma) and DNSBL lookups.
+- **Sender authentication and policy**: SPF, DKIM signing and verification,
+  DMARC with aggregate reports, SRS for forwarded mail, MTA-STS, greylisting,
+  sender allow/block lists and mail flow rules.
+- **Spam and virus**: rspamd scoring with learning from Junk moves, ClamAV
+  scanning, an optional local classifier with LLM review, quarantine with user
+  and admin release. When rspamd or ClamAV give no verdict the message is
+  deferred with `451`. When the classifier gives none, the message is accepted
+  and held; the scan is retried every 5 minutes for up to 24 hours, then the
+  message goes to Junk marked `X-Rmail-Antispam: unscanned`. A message the
+  classifier can never scan (it exceeds the snapshot limits) goes to Junk
+  marked `unscanned` right away. The classifier judges the HTML part when
+  there is one (what mail clients show), and it sees rmail's own
+  SPF/DKIM/DMARC results.
+- **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
+  bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
+  filters.
+- **Mail access**: IMAP over Maildir, ManageSieve, LMTP, per-user and
+  per-domain quotas. ManageSieve keeps inactive scripts too (under
+  `SIEVE_STORE_DIR/managesieve/`); only the active one runs at delivery. A
+  stored script that no longer validates is skipped with a log line (that
+  mailbox gets plain delivery) instead of stopping the server.
+  IMAP extensions: CONDSTORE/QRESYNC (mod-sequences in `rmail-modseq` per
+  folder, assigned when a listing sees a flag change or expunge by any
+  writer: IMAP, webmail, ActiveSync, delivery, Sieve, admin tools),
+  SORT, THREAD=ORDEREDSUBJECT/REFERENCES, QUOTA (the operator's user and
+  domain quotas, read-only; a COPY into Trash may go up to a tenth over
+  them, so a full mailbox can still delete), METADATA (mailbox and server annotations,
+  stored in the folder), ACL read side (MYRIGHTS/GETACL/LISTRIGHTS),
+  LIST-EXTENDED, LIST-STATUS, STATUS=SIZE, LITERAL+, plus MOVE, IDLE,
+  UIDPLUS, NAMESPACE, ID, ENABLE, SPECIAL-USE and CHILDREN. Mailboxes an
+  admin shared with a user appear read-only under `#shared.<address>` (dots
+  in the address shown as `_`).
+  IMAP4rev2 (RFC 9051) next to IMAP4rev1: after `ENABLE IMAP4rev2` SEARCH
+  answers ESEARCH, SELECT adds the mailbox's LIST reply and `[CLOSED]`, and
+  RECENT is no longer sent. Also UNSELECT, ESEARCH and SEARCHRES
+  (`RETURN (MIN MAX ALL COUNT SAVE)`, `$`), BINARY (decoded `BINARY[part]`,
+  `BINARY.SIZE`, and `APPEND ... ~{n}` of messages whose binary body parts
+  contain NUL bytes: stored byte for byte, returned as a literal8 by
+  `BINARY[]`/`BINARY[part]`, while BODY/RFC822/BODYSTRUCTURE send
+  those parts base64-encoded, with RFC822.SIZE matching; a NUL in a header
+  is refused with `[UNKNOWN-CTE]`, and a plain `{n}` literal with NUL is
+  BAD), SASL-IR,
+  UTF8=ACCEPT (UTF-8 mailbox names and `APPEND ... UTF8 (~{n})`; names stay
+  modified UTF-7 on disk, as Dovecot keeps them, so older clients see the
+  same folders; a stored name that is not canonical modified UTF-7, such as
+  `R&D` from the webmail, is shown as stored and opens when no canonical
+  `R&-D` exists; with both present, both are listed as `R&D` and UTF-8
+  clients open the canonical one; new folders are always created
+  canonically),
+  COMPRESS=DEFLATE (after sign-in) and NOTIFY. NOTIFY checks the watched
+  mailboxes every 20 s (as IDLE does) and sends STATUS for new, expunged and
+  re-flagged mail in other mailboxes, EXISTS/EXPUNGE/FETCH for the selected
+  one, LIST for created, deleted and (un)subscribed mailboxes (a rename by
+  another session as one LIST with OLDNAME, recognised by the folder keeping
+  its UIDVALIDITY; children moved along get no event) and METADATA for
+  changed annotations. INBOXES means the folders delivery files into: INBOX,
+  Junk and the `fileinto` folders of the user's active Sieve script (read on
+  every check, so script changes apply at once); for a login without an
+  address to find the script by it is PERSONAL, as RFC 5465 6.3 requires.
+  AnnotationChange reports another session's per-message annotation changes
+  (below): `* n FETCH (UID u ANNOTATION (entry ...))` with the entry names
+  only for the selected mailbox, STATUS for others. After `ENABLE IMAP4rev2`
+  RENAME also answers the new
+  name's LIST with OLDNAME. CONTEXT=SEARCH (RFC 5267): `SEARCH RETURN
+  (UPDATE)` keeps up to 8 results per selection current with ESEARCH
+  ADDTO/REMOVEFROM (REMOVEFROM before the EXPUNGE, ADDTO after the EXISTS;
+  only new and re-flagged messages are re-tested), CANCELUPDATE, `PARTIAL
+  m:n` and the CONTEXT hint. ESORT: `SORT RETURN (MIN MAX ALL COUNT SAVE
+  PARTIAL m:n)` answers ESEARCH in sort order (MIN/MAX are the first and
+  last sorted message). CONTEXT=SORT: `SORT RETURN (UPDATE)` keeps a sorted
+  result (up to 50,000 messages) current with ADDTO/REMOVEFROM pairs of
+  position and message, a message whose sort place changes (an ANNOTATION
+  key) as a REMOVEFROM and an ADDTO.
+  ANNOTATE-EXPERIMENT-1 (RFC 5257) per-message annotations, kept in
+  PostgreSQL (`rmail.imap_annotations`, keyed by mailbox UIDVALIDITY and
+  UID): `STORE ... ANNOTATION (entry (value.priv|value.shared v))` (silent,
+  NIL removes, all or nothing), `FETCH ... ANNOTATION (entries attribs)`
+  with `*`/`%` wildcards and `value`/`size`, `SEARCH ANNOTATION entry
+  value|value.priv|value.shared text` (case-insensitive substring), `SORT
+  (ANNOTATION entry value.priv|value.shared)`, `APPEND ... ANNOTATION
+  (...)`, `SELECT ... (ANNOTATE)` for unsolicited change reports and the
+  `[ANNOTATIONS 65536]` code (READ-ONLY for EXAMINE and shared mailboxes).
+  Values are at most 64 KiB (`[ANNOTATE TOOBIG]`), 64 per message and
+  16 MiB or 100,000 values per mailbox owner in all (`[ANNOTATE TOOMANY]`);
+  `.priv` values belong to the signed-in user, so a
+  shared mailbox shows its owner's `.shared` values and the reader's own
+  `.priv` ones, never the owner's. COPY and MOVE carry them (a MOVE keeps
+  every reader's values; COPY out of a shared mailbox too), and expunges,
+  RENAME and DELETE follow the folder, whether through IMAP, webmail, JMAP
+  or ActiveSync; values of mail cleanup removed are dropped when an
+  IMAP session next lists the folder. An annotation write gives the message
+  a new MODSEQ (CONDSTORE STORE reports it; CHANGEDSINCE, SEARCH MODSEQ and
+  HIGHESTMODSEQ follow). An
+  APPEND with 8-bit header bytes from a client that did not enable
+  UTF8=ACCEPT is still accepted (so migrations of old mail keep working).
+- **Webmail** at `/web/`: conversation view, inline images, forwarding with
+  attachments, all attachments as one ZIP, folder subscriptions shared with
+  IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
+  import/export, canned responses, selecting several messages (checkboxes,
+  Ctrl/Shift+click, Ctrl+A) to move (also by drag and drop onto a folder),
+  delete or flag them together, search in the current folder or all folders
+  (operators `from:` `to:` `subject:` `body:` `has:attachment` `is:unread`
+  `is:flagged` `before:`/`after:` and "phrases", an advanced search form, text
+  attachments searched too (not PDFs), matching contacts, events and tasks
+  shown above the mail hits),
+  filter settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
+  off, filtered, created from a message and run on the mail already in the
+  Inbox, or a hand-written Sieve script), passkey sign-in, a list of the account's signed-in browser sessions (browser, IP, last use; sign out one or all others), a sender check
+  badge from the MX's own Authentication-Results (with lookalike-sender
+  warnings), printing, PDF and image previews, message source and `.eml`
+  download, one-click List-Unsubscribe (opened by the browser, never fetched by
+  the server) and search hits highlighted in the plain-text view, pinned
+  messages (listed first), coloured labels, folder colours and icons, and
+  collapsible subfolders whose unread mail counts on the parent. Pins and
+  labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
+  format (at most 26 per folder), so IMAP apps and migrated Dovecot mail share them.
+  A message can become a To Do task (its note links back to the message) or
+  block its sender (an inbox rule "From contains -> Delete" plus a move to
+  Junk; refused while a hand-written Sieve script is in use); a banner marks
+  the first message from someone who is not a contact, not trusted and not
+  in the newest 200 sent messages; invitations show overlapping events of
+  your own calendar. New mail arrives by push (`GET /api/v1/user/mail/events`,
+  read with `fetch` so the token stays in the Authorization header; at most
+  3 streams per account and 200 in all, ended after 10 minutes or when the
+  session ends) with polling as the fallback.
+  The webmail is an installable app (manifest and a service worker at
+  `/web/sw.js`, scope `/web/`). This is safe because the worker caches only
+  the static app shell (page, CSS, JS, fonts) under the asset version of the
+  deploy, so a deploy replaces it; it never intercepts or stores API
+  responses, mail or attachments, so nothing is readable offline. The token
+  still lives only in the tab's sessionStorage.
+- **Web admin**: admin center at `/adm/` for domains, mailboxes,
+  aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
+  passkeys for admins, and API tokens. Its settings pages show the running configuration
+  (secret-free) with the environment variable behind each value; the karma
+  defer threshold and per-address karma entries can be changed live. In
+  `ANTISPAM_MODE=observe` the LLM antispam page lists the last 500 verdicts
+  (sender, recipient, subject unless `MESSAGE_TRACE_SUBJECTS=false`, label,
+  scores, latency; in memory, never bodies) with a threshold simulation; the
+  spam filter page shows rspamd's Bayes statistics from the controller
+  (`RSPAMD_CONTROLLER_PORT`, `RSPAMD_PASSWORD`). Mail flow rules show hit
+  counts since start, can be reordered by drag and drop or arrow buttons,
+  started from built-in templates and tried on a pasted sample message
+  (`POST /api/v1/admin/rules/test`, nothing is delivered). The
+  overview page shows tiles for queue, quarantine, certificate expiry, free
+  disk space, antispam scanners, today's mail, sign-ins (24 h), open
+  connections, maintenance mode and blocklist status (`GET /api/v1/admin/overview`, each tile
+  best effort), plus top senders, recipients and client IPs (24 h / 7 days) and a
+  live event stream. **Maintenance mode** (servers -> maintenance) makes the MX
+  and submission ports answer every new connection with `421 4.3.2 <message>`
+  while IMAP and the webmail keep working (the webmail shows the message
+  as a banner); it is stored in the database and takes effect without a
+  restart. The same page reloads admin settings from the database and the
+  Sieve library (`POST /api/v1/admin/reload/{settings|sieve}`). The admin
+  center speaks English and German (automatic, or chosen in the settings menu); a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
+  "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
+  days) without removing the mailbox.
+- **DNS wizard and domain health** (servers -> DNS health): for each accepted
+  domain the records to publish (MX, SPF, DKIM, DMARC, optional
+  autoconfig/autodiscover, PTR of the server IPs) with one-click copy, the
+  live value and whether it matches, plus a 0-100 score with grade (MX, SPF
+  including this server, DKIM, DMARC policy, forward-confirmed reverse DNS,
+  blocklists); the grade also shows on the accepted domains list. **Test
+  setup** (full admins) runs these checks plus a DKIM test signature verified
+  against the key in live DNS and the `MAIL_HOSTNAME` certificate (names,
+  expiry within 14 days), and optionally sends a real test message from
+  `postmaster@<domain>` to an outside address through normal submission
+  (five send attempts per hour per admin, failed attempts included; checks
+  without a recipient are unlimited) and follows its delivery in the message trace, all
+  from what rmail itself observes (`POST /api/v1/admin/setup-test`). MTA-STS,
+  TLS-RPT and DMARC `rua=` are not suggested because rmail serves none of
+  them. **Blocklist monitoring** checks the server's public IPs (entered on
+  that page, else the A/AAAA records of `MAIL_HOSTNAME`) every 6 hours and on
+  "Check now" against zen.spamhaus.org, bl.spamcop.net and
+  b.barracudacentral.org (editable); a refused query (127.255.255.x, as
+  Spamhaus answers public resolvers) shows as "check not possible", never as
+  listed. A listing shows as a banner and tile on the overview. Settings and
+  the last result are stored in `rmail.server_settings`; it needs
+  `OUTBOUND_DNS_SERVER`.
+- **Mailbox administration**: the mailboxes page has checkboxes for bulk
+  enable/disable, quota, add to group and delete (typed confirmation, result
+  per mailbox), a quota column (warning from 80 %, red from 95 %) and the last
+  activity (IMAP/ManageSieve sign-in, webmail, SMTP submission or
+  ActiveSync; written at most once a minute per mailbox). "Open" shows a
+  detail page with overview, aliases, forwarding, the user's filter script
+  (read-only), ActiveSync devices, sign-ins and shared access. **Sign out
+  everywhere** ends the mailbox's webmail sessions (on other instances
+  sharing the database within a minute, at their next check) and imported
+  passkey session passwords; IMAP, SMTP, DAV and ActiveSync apps with a saved
+  password keep working until the password changes. **Shared mailboxes**: an
+  admin lets other mailboxes open one read-only in their webmail (mailbox
+  switcher at the top; no sending as it, no changes to its messages).
+  Aliases and groups can get an **expiry date**: afterwards the address is
+  refused at RCPT like an unknown one and no longer allows sending as it.
+  Optional **quota notice mails** (mailbox usage page) tell a user once when
+  the mailbox crosses 80 % and 95 % of its quota; they need `QUOTA_STORE_DIR`
+  and use the usage of the last recalculation (`QUOTA_STATE_INTERVAL_SECS`).
+- **Groupware**: CalDAV/CardDAV with sharing, ActiveSync for mobile devices,
+  autodiscover and autoconfig for mail clients. ActiveSync speaks protocol
+  2.5 to 16.1; each request is answered in the version its
+  `MS-ASProtocolVersion` header (or base64 request line) names, and clients
+  that name none or an unknown one get the 14.1 behaviour. It sets the
+  out-of-office reply from the phone: the same vacation setting as webmail
+  (refused while a hand-written Sieve script is active), optionally for a
+  time window (OofState 2, run by Sieve `currentdate`) and with a separate
+  reply for senders outside the user's domain. "Outside" is decided by the
+  From header's domain, which a sender can forge. Known and unknown
+  external senders cannot be told apart, so outside senders get a reply
+  only when every external audience the phone sent is on. Webmail shows
+  both settings, keeps them when it saves, drops a window that is over, and
+  ends the outside split when the message is changed there. Search covers the address
+  book of the user's own domain (up to 100 results). One request answers
+  at most 200 Fetches (Sync and ItemOperations) and 50 MiB of their items
+  (the first always); the rest fail (ItemOperations status 11, Sync status
+  5) for a later request to fetch. Drafts written on the
+  phone (Sync Add/Change in Drafts, with attachments added or deleted from
+  16.0, or as a whole MIME message, body type 4) are filed like webmail
+  drafts. A MIME draft is filed as the phone sent it, every header kept
+  and only line ends made CRLF (To, Subject and the like sent beside it are
+  ignored: the MIME is the message), so signed and encrypted drafts stay intact
+  and are sent unchanged. Attachments added or deleted beside an unsigned
+  MIME body are applied to it (the message is rebuilt from its From, To,
+  Cc, Bcc, Subject, threading headers, body and files, like a field edit;
+  other headers are dropped, and a Delete's file reference is matched to
+  the phone's MIME by name and content); beside a signed or encrypted MIME
+  body they are refused, as changing it would break the signature. A field
+  or attachment edit of a stored signed draft files it unsigned (phones sign
+  when they send): the signed part of `multipart/signed`, or the content of
+  an S/MIME `signed-data` body, under the draft's headers. An encrypted
+  draft cannot be read by the server, so its edits are refused. A sent draft
+  goes out as the user: a From that is neither the user's address nor one
+  of its send-as identities (the webmail's list: the aliases delivering to
+  the mailbox; submission checks it again) becomes the user's, and a Sender
+  naming someone else is dropped (outer headers are outside an S/MIME
+  signature). Rebuilt drafts keep their From address. An edit files a new copy, but the phone keeps the
+  draft's ServerId and gets the copy back as a Change (with its new file
+  references) instead of Delete + Add. 16.x
+  clients send mail from Drafts (Email2:Send): it goes through the same
+  submission as SendMail (sender, limits, outbound spam scan, queue), always
+  with a Sent copy (which keeps Bcc) and a fresh Date and Message-ID, and
+  the draft is then removed from Drafts (the phone is
+  told with the next Sync); when sending fails the draft stays. These
+  draft-handling choices are rmail's, the specification leaves them open.
+  For 16.x calendars, single occurrences are changed or deleted by
+  InstanceId (an edited copy or an EXDATE), elements a phone leaves out of a
+  change stay as stored, the server returns the UID of new events, and
+  all-day events carry no TimeZone. When a 16.x phone moves a series'
+  start without resending its exceptions, cancelled and edited occurrences
+  move with the start's time of day and are dropped when they are no
+  occurrence of the new start and rule any more. Event times use their
+  real time zone: TZID times (tz database or Windows names, or the file's
+  own VTIMEZONE) are converted to UTC for the phone and the event's zone
+  goes along as its TimeZone (so a series keeps its local time across DST
+  changes); a new event from the phone is stored in the zone its TimeZone
+  names (matched by name or rules, else UTC), and an edit keeps the stored
+  event's zone. A 16.x SmartForward with Forwardees forwards the meeting
+  (a synced event or an invitation mail): the phone's mail carries the
+  invitation (METHOD:REQUEST, the forwardees added as attendees),
+  forwardees it does not reach get the invitation by itself, and when the
+  user organises the event, the forwardees are added to its attendees.
+  With a Source InstanceId only that occurrence is forwarded (a REQUEST
+  with its RECURRENCE-ID, carrying its own changes when it was edited) and
+  the organiser's file gets the forwardees on that occurrence only; a
+  cancelled occurrence, or a time that is no occurrence of the rule (its
+  INTERVAL and COUNT are not checked), answers status 150. When someone else organises
+  the meeting, they get a "Meeting Forward Notification" mail listing the
+  new attendees (MS-OXOCAL's notification is a MAPI object without an iTIP
+  form, so every organiser gets a plain mail). SmartReply/SmartForward mark
+  the original answered or forwarded (Email2:LastVerbExecuted for 16.x).
+- **JMAP (minimal, off by default)**: with `JMAP_ENABLED=true`, a JMAP
+  Core (RFC 8620) + Mail (RFC 8621) endpoint for the signed-in mailbox only:
+  `GET /.well-known/jmap` (Session), `POST /jmap/api`,
+  `GET /jmap/download/{accountId}/{blobId}/{name}`,
+  `POST /jmap/upload/{accountId}/` and `GET /jmap/eventsource/`. Sign-in is
+  HTTP Basic with the mailbox address and password or an app password (same
+  login throttle as DAV/ActiveSync), or `Bearer` with a webmail session
+  token. For HTTP Basic (JMAP, DAV, ActiveSync) a verified password is
+  remembered in memory for 5 minutes as a hash, so a syncing phone is not
+  hashed again on every request; each request still checks the credential
+  (a new password, a revoked app password or a disabled mailbox end it at
+  once). When the password store cannot answer (down or busy) the reply is
+  `503` with `Retry-After`, never a `401`. Supported: Core/echo, Mailbox/get, Mailbox/set (create,
+  (un)subscribe, destroy; `mailboxHasChild`/`mailboxHasEmail` unless
+  `onDestroyRemoveEmails`; a folder that cannot be read is never destroyed;
+  the Inbox stays; names cannot contain `.`, the folder delimiter; no rename
+  or move (`mayRename: false`, `forbidden`): Mailbox ids derive from names
+  and must not change, so rename in the webmail), Email/query (filter `inMailbox`, `text`, `from`, `to`, `subject`,
+  combined with AND/OR/NOT; sort by `receivedAt`; `position`, not
+  `anchor`), Email/get (header, keyword, mailbox, body part and body value
+  properties), Email/set (`create` builds a draft with the webmail's
+  composer from `from` (one of the user's identities), `to`/`cc`/`bcc`
+  (with display names), `subject`,
+  `inReplyTo`, `references`, one text/plain and one text/html body value,
+  and attachments or inline images from uploaded blobs or parts of existing
+  mail, given as `textBody`/`htmlBody`/`attachments` or a `bodyStructure`
+  that is flattened to that shape, at most 100 parts, mail read for them
+  counting against the request's 256 MiB read budget; `sentAt` and
+  `receivedAt` are ignored; HTML is sanitised like the webmail's;
+  `keywords` = flags and `mailboxIds` = move, with spam learning into and
+  out of Junk like the webmail; `destroy` expunges for good), Email/import
+  (an uploaded message into one mailbox; `receivedAt` is ignored; the
+  upload is dropped once imported),
+  Thread/get (one email per thread), Identity/get (own address and aliases
+  delivering to it), EmailSubmission/set (see below), EmailSubmission/get
+  and /query (the last 100 submissions per account, in memory; no filter or
+  sort), result references (`#`/`resultOf`), creation ids (`#id`,
+  `createdIds`), and Mailbox/changes, Email/changes, Thread/changes (only
+  "no changes" for the current state, otherwise `cannotCalculateChanges`).
+  An email is in exactly one mailbox; its id survives moves (a copy is a
+  new email). **Sending**: the `urn:ietf:params:jmap:submission` capability
+  is advertised only when sending is configured. EmailSubmission/set
+  `create` sends a stored email through the same submission path as the
+  webmail and ActiveSync (identity and From checks, sending limits,
+  outbound spam scan, DKIM, queue): the identity must be one of the user's,
+  the message's From must be the identity's address, an `envelope` must use
+  it as `mailFrom` and carry no SMTP parameters (no delayed send), and
+  without an envelope the recipients are To/Cc/Bcc; Bcc is removed from the
+  sent copy; recipients must be plain addresses (`invalidRecipients`), and
+  a refusal or outage of submission is `forbiddenToSend` with its reason.
+  Submissions are final (`cannotUnsend`); no Sent copy is filed,
+  clients move the draft with `onSuccessUpdateEmail`/`onSuccessDestroyEmail`
+  (answered as an extra Email/set response). Sending needs a sign-in with a
+  submission grant (Basic, or a webmail password/passkey session).
+  **Upload**: up to 35 MiB per blob, 2 concurrent uploads per account,
+  40 MiB or 64 blobs per account and 400 MiB server-wide (a declared size
+  that does not fit is refused before the body is read); blobs are held in
+  memory for an hour (lost on restart) and can be downloaded, imported or
+  attached until then. **Push**: EventSource with `types`, `closeafter`
+  (`state` or `no`) and `ping` (clamped to 30-300 s). With `closeafter=no`
+  it sends the current states of the requested types (Mailbox, Email,
+  Thread), then a `StateChange` whenever one of them differs; with
+  `closeafter=state` it sends only the first change and closes. Changes are
+  noticed through the folders' change tokens (checked every 5 s); at most 3
+  streams per account (separate from the webmail's), each ending after 10
+  minutes (clients reconnect). **PushSubscription** (RFC 8620 7.2; needs
+  the database, stored in `rmail.jmap_push_subscriptions` with the URL and
+  keys sealed by the secret box when one is configured): PushSubscription/get
+  (never returns `url` or `keys`, nor the verification code before the
+  client sent it) and /set. A new subscription gets one `PushVerification`
+  POST and nothing more until the client sets its `verificationCode`; then a
+  background pass (every 10 s, the same states as EventSource, filtered by
+  `types`) POSTs a `StateChange` whenever they move, claimed in PostgreSQL so
+  several web instances never send one at the same time; a claim whose POST
+  was never confirmed (the instance stopped) is sent again after 15 minutes,
+  so delivery is at least once and a receiver can see a duplicate. `expires` is lowered to at most
+  7 days (null means 7 days) and expired subscriptions are deleted. Each
+  subscription is bound to the credential that created it (the main
+  password, one app password, or the password/passkey behind a webmail
+  session; only row ids and auth versions are stored, never a secret):
+  /get and /set only see that credential's subscriptions (RFC 8620 7.2.1),
+  and the pass deletes them once it changes or is revoked (password
+  changed, app password deleted, mailbox disabled or deleted, a newly
+  activated identity generation; checked every minute). Like webmail
+  sessions, they do not come back when a disabled mailbox is re-enabled. One
+  created with a webmail session is also bound to that session: only it
+  sees the subscription, which expires with it (at most an hour), and
+  signing out, ending the session from the session list, a password change
+  ending the other sessions or the admin's "sign out everywhere" delete it
+  in PostgreSQL, so every instance stops pushing (should the database be
+  unreachable then, it still ends with the session's expiry). A grantless
+  sign-in cannot create any. Upgrading to migration 53 drops subscriptions made before it. The URL
+  must be `https` and resolve to public addresses only (loopback, private,
+  link-local, CGNAT and ULA targets are refused when created and at every
+  POST, and the vetted address is the one connected to); POSTs time out
+  after 10 s, read only the answer's status line, carry `TTL: 3600`, run at
+  most 16 at once and never hold up a request or the pass. 404/410 delete the
+  subscription; other failures (429 included) pause it for 5 minutes. At most
+  10 subscriptions per user and 20 creates per user and hour (fixed hourly
+  windows). The pause and the create count are kept in PostgreSQL, so they
+  hold across web instances. With `keys`
+  (`p256dh`, `auth`), every POST is encrypted per RFC 8291 (`aes128gcm`, one
+  4096-byte record). Every POST carries VAPID (RFC 8292): `Authorization:
+  vapid t=<ES256 JWT>, k=<public key>` with `aud` the push URL's origin,
+  `exp` 12 hours ahead and `sub` from `JMAP_PUSH_CONTACT`. The server's
+  P-256 key is made on first use and kept in `rmail.jmap_vapid_key` (sealed
+  by the secret box when one is configured, shared by every instance); the
+  Session advertises it as `urn:ietf:params:jmap:webpush-vapid` →
+  `applicationServerKey` (RFC 9749, base64url uncompressed point), which
+  Web Push clients pass to `PushManager.subscribe`. A stored key that cannot
+  be decrypted is neither replaced nor advertised (POSTs then go unsigned).
+  Not supported:
+  Mailbox/query, Email/copy, Email/parse, SearchSnippet, `bodyStructure`
+  on get, `headers` and `header:*`, shared mailboxes. Limits: 1 MiB
+  requests, 16 calls, 256 objects per get, 128 per set, 256 query results,
+  1 MiB body values, 16 MiB responses, 4 concurrent requests or downloads
+  per account. `text` searches headers and text parts of messages up to
+  256 KiB (larger ones by header only); one request reads at most 256 MiB
+  of mail for filters and Email/get bodies together, and answers
+  `serverFail` (search) or `requestTooLarge` (get) past that rather than a
+  partial result. An Email/set update that fails part-way puts the keywords
+  back. Downloads ignore `?accept=`: they are always
+  `application/octet-stream` attachments, so mail content never renders on
+  the web origin. `POST /jmap/api` needs `Content-Type: application/json`,
+  and cross-site browser requests (`Origin` other than the web origin, or
+  `Sec-Fetch-Site: cross-site`) are refused on every endpoint, uploads
+  included. Each request that needs email ids lists every folder, so very
+  large mailboxes answer slowly.
+- **Device setup with QR codes**: the mailbox detail page (admins, and domain
+  admins for their domains) and the webmail settings (own mailbox) show a QR
+  code for an iPhone/iPad configuration profile (.mobileconfig) with IMAP +
+  SMTP + CalDAV/CardDAV, or one Exchange ActiveSync account, plus the manual
+  settings and a QR code of them for Android. The QR code opens
+  `/device-setup/<token>` at `WEBAUTHN_ORIGIN` (default
+  `https://<MAIL_HOSTNAME>`): a random link that works once and for 10
+  minutes (stored in `rmail.device_setup_links` as a hash of the token, the
+  profile sealed with a key derived from it, so restarts keep open links and
+  the database never holds a readable profile). The profile has no
+  password (the device asks for it) unless "Create an app password for this
+  device" is ticked: then a new app password is made and put only into that
+  one-time profile. It is signed (CMS) with the server's TLS certificate
+  (`TLS_CERT_FILE`), so iOS shows it as "Verified" when the certificate is
+  publicly trusted; if signing fails it is served unsigned. Admin-created links are audited (`mailbox.device_setup`).
+- **Meeting invitations (iMIP)**: saving or deleting an event you organise
+  over CalDAV mails the attendees an invitation, update or cancellation
+  (iTIP REQUEST/CANCEL, RFC 6047) through normal submission, with your
+  sending limits and outbound rules; saving it unchanged, moving it to
+  another calendar or importing meetings that are already over sends
+  nothing. Mails go out after the save; a temporary refusal is retried once,
+  refusals show in the message trace. Attendee answers (REPLY) arriving by
+  mail update their status in events you organise (only from the attendee's
+  own From address, proven by DMARC (needs rspamd) or submitted from a
+  domain hosted here; never from spam). Invitations you receive stay in the
+  inbox; webmail offers Accept / Tentative / Decline, which answers the
+  organiser and adds the event to your calendar (refused for invitations
+  claiming you as organiser or reusing the ID of another organiser's event).
+  This is iMIP only, not RFC 6638 server scheduling (`calendar-auto-schedule`
+  is not advertised): clients that mail invitations themselves are skipped by
+  User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
+  Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
+  on the server to send them.
+- **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
+  DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
+  The certificates page shows expiry, issuer, names and, with ACME, the last
+  attempt, its result and the next check; "Renew now" is audited and refused
+  within 10 minutes of the last request or attempt and during failure backoff.
+- **Operations**: liveness/readiness endpoints, token-protected monitoring
+  API, syslog, log retention, heartbeat pings, message trace (subjects can be
+  left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
+  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
+  required: without it rmail does not start, unless
+  `RMAIL_ALLOW_PLAINTEXT_SECRETS=true` (labs and tests), which stores admin
+  TOTP seeds and relay passwords as plaintext and logs a warning. Create one
+  with `openssl rand -base64 32`, mount it as in `compose.yaml` and keep
+  a copy apart from the database backups; existing plaintext values keep working
+  and are sealed the next time they are saved.

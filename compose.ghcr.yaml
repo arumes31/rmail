@@ -1,0 +1,22 @@
+# Run the published images from GitHub Container Registry instead of building
+# from this checkout. An overlay on compose.yaml; everything else (volumes,
+# secrets, settings in rmail.compose.env) stays the same:
+#
+#   docker compose -f compose.yaml -f compose.ghcr.yaml --env-file rmail.compose.env up -d
+#
+# Updates: scripts/update.sh compose.yaml:compose.ghcr.yaml rmail.compose.env
+# RMAIL_VERSION selects the tag: latest (the newest main) or a commit's short SHA.
+# Images are built for linux/amd64 and linux/arm64.
+services:
+  # compose.yaml never pulls these (it builds them); pull when missing instead.
+  migrate:
+    image: ghcr.io/arumes31/rmail:${RMAIL_VERSION:-latest}
+    build: !reset null
+    pull_policy: missing
+  rmail:
+    image: ghcr.io/arumes31/rmail:${RMAIL_VERSION:-latest}
+    pull_policy: missing
+  import:
+    image: ghcr.io/arumes31/rmail-import:${RMAIL_VERSION:-latest}
+    build: !reset null
+    pull_policy: missing

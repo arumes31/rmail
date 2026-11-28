@@ -5,18 +5,6 @@ COPY crates ./crates
 COPY web ./web
 RUN cargo build --locked --release -p rmail -p rmail-import
 
-# Local verification only. Cargo's artifact messages let the host test runner
-# execute the compiled unit/integration tests without writable Cargo caches.
-FROM build AS test
-RUN rustup component add clippy
-RUN cargo clippy --workspace --all-targets --locked -- -D warnings
-RUN cargo test --workspace --locked --no-run --message-format=json-render-diagnostics > /build/test-artifacts.json
-LABEL io.rmail.local-test="workspace"
-USER 10001:10001
-ENV HOME=/tmp TMPDIR=/tmp
-# Use scripts/test-tls-container.ps1; no tests or services start implicitly.
-CMD ["/bin/false"]
-
 # Licence notices of the linked Rust crates (cargo-about), kept out of the build
 # stage so the tool install stays cached across source changes.
 FROM rust:1.99.1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8 AS notices

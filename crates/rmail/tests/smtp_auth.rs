@@ -124,7 +124,7 @@ async fn denied(db: &mut PgConnection, sql: &'static str) {
 }
 
 #[tokio::test]
-#[ignore = "requires scripts/test-smtp-recovery.ps1 and disposable PostgreSQL"]
+#[ignore = "requires scripts/test-pg-contracts.sh (disposable PostgreSQL)"]
 async fn smtp_auth_postgres_contract() {
     let url = required("RMAIL_TEST_MIGRATOR_URL");
     rmail::migration::run(&url)

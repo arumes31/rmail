@@ -1,11 +1,11 @@
-# Optional mTLS overlay for compose.antispam.yaml.
+# Optional mTLS overlay for lab/compose.antispam.yaml.
 #
 # Generate the lab certificates first (gitignored):
 #   docker run --rm -v "$PWD/lab/antispam/tls:/tls" alpine:3.20 \
 #     sh -c 'apk add --no-cache openssl >/dev/null && sh /tls/generate-certs.sh /tls'
 #
 # Then:
-#   docker compose -f compose.antispam.yaml -f compose.antispam-tls.yaml up -d
+#   docker compose --project-directory . -f lab/compose.antispam.yaml -f lab/compose.antispam-tls.yaml up -d
 #
 # The rmail client uses:
 #   https://antispam-tls:8443/v1/systemone
