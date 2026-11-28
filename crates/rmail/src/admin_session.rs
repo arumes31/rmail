@@ -86,7 +86,8 @@ pub trait AdminUserLookup: Send + Sync {
     fn totp(&self, _username: &str) -> TotpFuture<'_> {
         Box::pin(async { Ok(None) })
     }
-    /// Store (`Some`) or clear (`None`) the two-factor secret.
+    /// Store (`Some`, only while none is set: `Ok(false)` otherwise) or
+    /// clear (`None`) the two-factor secret.
     fn set_totp(&self, _username: &str, _secret: Option<String>) -> SetTotpFuture<'_> {
         Box::pin(async { Err(()) })
     }
@@ -237,6 +238,9 @@ impl std::fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// Sessions per admin account (all accountless sessions count as one).
+const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
+
 struct Session {
     role: Role,
     expires_at: u64,
@@ -288,6 +292,12 @@ impl SessionStore {
         })
     }
 
+    /// Count sign-in failures in the database too, so the limits hold
+    /// across instances ([`crate::failure_throttle::FailureThrottle::share`]).
+    pub fn share_failures(&self, pool: sqlx::PgPool) {
+        self.failures.share(pool, "admin");
+    }
+
     /// Whether password-only sign-ins are limited to enrolling a second factor.
     pub fn require_mfa(&self) -> bool {
         self.limits.mfa_forced || self.require_mfa.load(std::sync::atomic::Ordering::Relaxed)
@@ -327,7 +337,8 @@ impl SessionStore {
         // the await, so concurrent guesses cannot all pass.
         let keys = crate::failure_throttle::LoginKeys::new(client, &username);
         self.failures
-            .reserve_login(&keys, now_ms)
+            .reserve_login_shared(&keys, now_ms)
+            .await
             .map_err(throttle_error)?;
         let release = || self.failures.release_login(&keys);
         match verify_admin(lookup, &username, password).await {
@@ -414,6 +425,19 @@ impl SessionStore {
     ) -> Result<(String, Role, u64), SessionError> {
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
         state.sessions.retain(|_, session| session.live(now_ms));
+        // One account cannot fill the store: its oldest session makes room.
+        let account = user.as_ref().map(|identity| identity.id);
+        let own: Vec<_> = state
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.user.as_ref().map(|identity| identity.id) == account)
+            .map(|(key, session)| (session.expires_at, *key))
+            .collect();
+        if own.len() >= MAX_SESSIONS_PER_ACCOUNT
+            && let Some((_, oldest)) = own.into_iter().min()
+        {
+            state.sessions.remove(&oldest);
+        }
         if state.sessions.len() >= self.limits.max_sessions {
             return Err(SessionError::StoreFull);
         }
@@ -1170,7 +1194,13 @@ async fn totp_enable(
             .await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => error_response(SessionError::Verifier),
+        // Another request enrolled a factor since the check above.
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "two-factor sign-in is already on; turn it off first" })),
+        )
+            .into_response(),
+        Err(()) => error_response(SessionError::Verifier),
     }
 }
 
@@ -2117,6 +2147,33 @@ mod tests {
         assert_eq!(Role::from_stored("viewer"), Role::Viewer);
         assert_eq!(Role::from_stored("superuser"), Role::Viewer);
         assert_eq!(Role::from_stored("admin"), Role::Admin);
+    }
+
+    #[test]
+    fn one_admin_account_cannot_fill_the_session_store() {
+        let store = SessionStore::new(SessionLimits {
+            max_sessions: MAX_SESSIONS_PER_ACCOUNT + 1,
+            ..SessionLimits::default()
+        })
+        .unwrap();
+        let (first, _, _) = store.grant(Role::Admin, None, 0).unwrap();
+        for now in 1..=MAX_SESSIONS_PER_ACCOUNT as u64 {
+            store.grant(Role::Admin, None, now).unwrap();
+        }
+        assert_eq!(store.len(), MAX_SESSIONS_PER_ACCOUNT, "the oldest ended");
+        assert!(
+            store
+                .authorize(&bearer_headers(&first), Role::Viewer, 20)
+                .is_err()
+        );
+        let other = AdminIdentity {
+            id: 7,
+            username: "other".into(),
+            role: Role::Admin,
+            domains: Vec::new(),
+            fingerprint: [0; 32],
+        };
+        assert!(store.grant(Role::Admin, Some(other), 20).is_ok());
     }
 
     #[tokio::test]
