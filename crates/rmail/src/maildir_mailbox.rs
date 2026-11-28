@@ -68,6 +68,8 @@ pub struct MaildirMailbox {
     /// Mailbox and UID -> path from the last fallback listing (see
     /// `current_path`), dropped by each snapshot; true once a miss relisted.
     paths: Mutex<Option<PathCache>>,
+    /// Recorded UIDs whose file the last `expunged` check did not find.
+    suspects: Mutex<HashSet<(String, u32)>>,
 }
 
 impl MaildirMailbox {
@@ -86,6 +88,7 @@ impl MaildirMailbox {
             subscriptions,
             last_append: None,
             paths: Mutex::default(),
+            suspects: Mutex::default(),
         })
     }
 
@@ -635,8 +638,9 @@ impl Mailbox for MaildirMailbox {
             return Ok(gone);
         }
         // Still recorded, but a deletion whose `forget` failed leaves that
-        // too: gone when no file of that name is left. new/ first, as files
-        // only move from new/ to cur/, so a moving one is seen in either.
+        // too: gone when no file of that name is left on two checks in a row
+        // (one can miss a file another writer has briefly out of sight).
+        // new/ first, as files only move from new/ to cur/.
         let mut present = HashSet::new();
         for sub in ["new", "cur"] {
             let entries =
@@ -647,11 +651,21 @@ impl Mailbox for MaildirMailbox {
                 }
             }
         }
-        let stale: Vec<&str> = recorded
+        let missing: HashSet<(String, u32)> = recorded
             .iter()
-            .filter_map(|uid| known.get(uid).map(String::as_str))
-            .filter(|base| !present.contains(*base))
+            .filter(|uid| !present.contains(&known[uid]))
+            .map(|uid| (mailbox.to_owned(), *uid))
             .collect();
+        let confirmed: Vec<u32> = {
+            let mut suspects = self.suspects.lock().unwrap_or_else(|e| e.into_inner());
+            let confirmed = missing
+                .intersection(&suspects)
+                .map(|(_, uid)| *uid)
+                .collect();
+            *suspects = missing;
+            confirmed
+        };
+        let stale: Vec<&str> = confirmed.iter().map(|uid| known[uid].as_str()).collect();
         if !stale.is_empty() {
             // Heal the list; a failure only means the next check repeats this.
             let _ = crate::uidlist::forget(&directory, &stale);
@@ -1997,6 +2011,13 @@ mod tests {
         maildir.remove(&gone).unwrap();
         maildir.set_flags(&renamed, &['S'], limits).unwrap();
         let validity = snapshot.uid_validity;
+        // The first check could have missed a file out of sight for a moment.
+        assert!(
+            mailbox
+                .expunged("INBOX", validity, &uids)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             mailbox.expunged("INBOX", validity, &uids).unwrap(),
             vec![uids[0]]
