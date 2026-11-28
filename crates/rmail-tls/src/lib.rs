@@ -579,7 +579,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // Linux: rustix has no mknodat on Apple targets, and rmail ships for Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn replacement_with_fifo_between_metadata_and_open_cannot_block() {
         let directory = tempfile::tempdir().unwrap();
