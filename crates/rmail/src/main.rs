@@ -169,7 +169,10 @@ async fn serve() -> Result<(), String> {
         config
             .database_url
             .parse::<PgConnectOptions>()
-            .map(|options| rmail::instance_lock::InstanceLock::new(options, key))
+            .map(|options| {
+                let key = rmail::instance_lock::spool_key(key, std::path::Path::new(&data_root));
+                rmail::instance_lock::InstanceLock::new(options, key)
+            })
             .map_err(|_| "invalid PostgreSQL connection configuration")
     };
     let mut dovecot_pool: Option<sqlx::PgPool> = None;

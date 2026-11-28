@@ -208,7 +208,13 @@ where
                     // Terminal jobs leave the spool: the listing is bounded, so
                     // retained jobs would eventually starve new ones. Nothing
                     // is left to record, so no rewrite that could fail first.
-                    remove_job(spool, &job.id);
+                    if spool.remove(&job.id).is_err() && spool.contains(&job.id) {
+                        // Record the outcomes instead: the next cycle then
+                        // removes it as delivered rather than sending it again.
+                        if let Err(error) = save_unless_deleted(spool, &job) {
+                            eprintln!("rmail: delivered queue job {} kept: {error}", job.id);
+                        }
+                    }
                     summary.delivered += 1;
                     continue;
                 }

@@ -12,6 +12,37 @@ pub const SCAN_RETRY: i64 = 0x726d_6169_6c53_484b;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `key` for the spools under `data_root`: mixed with an id kept there, so
+/// only instances sharing that volume take turns. Instances on one database
+/// with volumes of their own each run their own spool.
+pub fn spool_key(key: i64, data_root: &std::path::Path) -> i64 {
+    let path = data_root.join("instance-lock-id");
+    let read = || {
+        let text = std::fs::read_to_string(&path).ok()?;
+        u64::from_str_radix(text.trim(), 16).ok()
+    };
+    let id = read().or_else(|| {
+        let fresh = crate::util::random_hex(8)?;
+        // Two instances starting at once: the first file written wins.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, fresh.as_bytes()));
+        read()
+    });
+    match id {
+        Some(id) => key ^ id as i64,
+        None => {
+            eprintln!(
+                "rmail: {} unusable: the instance lock is shared by every instance",
+                path.display()
+            );
+            key
+        }
+    }
+}
+
 /// A PostgreSQL session advisory lock on a dedicated (never pooled)
 /// connection kept open across cycles: the instance that took it keeps it
 /// until it stops or loses the connection, which releases it.
@@ -58,5 +89,20 @@ impl InstanceLock {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spool_key_is_stable_per_volume_and_differs_between_volumes() {
+        let one = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let key = spool_key(QUEUE_WORKER, one.path());
+        assert_eq!(spool_key(QUEUE_WORKER, one.path()), key);
+        assert_ne!(spool_key(QUEUE_WORKER, other.path()), key);
+        assert_ne!(spool_key(SCAN_RETRY, one.path()), key);
     }
 }
