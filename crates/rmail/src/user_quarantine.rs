@@ -475,7 +475,7 @@ impl UserQuarantineState {
         }
         self.revoke_shared(&address, "", "").await.ok()?;
         if let Some(pool) = self.pool.get() {
-            crate::jmap::end_all_webmail_sessions(pool, &address).await;
+            crate::jmap::end_all_webmail_sessions(pool, &address, None).await;
         }
         Some(count)
     }
@@ -508,13 +508,15 @@ impl UserQuarantineState {
         .map_err(|_| ())
     }
 
-    /// Whether another instance revoked `token`'s session; `None` when it
-    /// cannot tell (or there is no database).
-    async fn revoked_elsewhere(&self, token: &str) -> Option<bool> {
-        let pool = self.pool.get()?;
-        let (address, id, created_ms) = self.sessions.identity(token)?;
-        // shortcut: compares this instance's clock with the database's;
-        // fine while instances keep NTP time.
+    /// Whether another instance revoked `token`'s session (false without a
+    /// database); `Err` when the database cannot tell.
+    async fn revoked_elsewhere(&self, token: &str) -> Result<bool, ()> {
+        let Some(pool) = self.pool.get() else {
+            return Ok(false);
+        };
+        let Some((address, id, created_ms)) = self.sessions.identity(token) else {
+            return Ok(false);
+        };
         tokio::time::timeout(
             Duration::from_secs(5),
             sqlx::query_scalar::<_, bool>("SELECT rmail.webmail_session_revoked($1,$2,$3)")
@@ -524,8 +526,8 @@ impl UserQuarantineState {
                 .fetch_one(pool),
         )
         .await
-        .ok()?
-        .ok()
+        .map_err(|_| ())?
+        .map_err(|_| ())
     }
 
     /// Wrap every router that reads these sessions (quarantine, webmail,
@@ -564,8 +566,10 @@ async fn session_check(
         let verdict = match state.sessions.due(&token, now) {
             // Signed out on another instance, or the grant no longer holds.
             Some(grant) => Some(match state.revoked_elsewhere(&token).await {
-                Some(true) => Ok(false),
-                _ => state.auth.revalidate(&grant).await,
+                Ok(true) => Ok(false),
+                Ok(false) => state.auth.revalidate(&grant).await,
+                // Not marked checked: the next request asks again.
+                Err(()) => Err(crate::smtp_auth::SmtpAuthError::Unavailable),
             }),
             #[cfg(test)]
             None if state.sessions.due_without_grant(&token, now) => {
@@ -727,7 +731,16 @@ async fn revoke_other_sessions(
         .map(|(id, _)| id)
         .unwrap_or_default();
     match state.revoke_shared(&address, "", &keep).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            // Their push subscriptions too: an idle session on another
+            // instance would not end its own before its next request.
+            if let Some(pool) = state.pool.get()
+                && !keep.is_empty()
+            {
+                crate::jmap::end_all_webmail_sessions(pool, &address, Some(&keep)).await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(()) => reply(StatusCode::SERVICE_UNAVAILABLE, "sessions unavailable"),
     }
 }

@@ -259,9 +259,11 @@ impl FailureThrottle {
                 self.release_login_local(keys);
                 Err(ThrottleError::Throttled)
             }
-            // shortcut: a later undo of this unrecorded attempt still
-            // decrements the shared counters (floored at 0); fine while the
-            // database is down only briefly.
+            Ok(Ok(true)) => {
+                keys.recorded.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            // Database unreachable: the local counters still apply.
             _ => Ok(()),
         }
     }
@@ -290,9 +292,11 @@ impl FailureThrottle {
     /// Undo a login reservation that produced no verdict (backend unavailable).
     pub fn release_login(&self, keys: &LoginKeys) {
         self.release_login_local(keys);
-        let mut all = vec![keys.client_login.as_str(), keys.account.as_str()];
-        all.extend(keys.client.as_deref());
-        self.settle_shared(&all, &[]);
+        if keys.recorded.swap(false, Ordering::Relaxed) {
+            let mut all = vec![keys.client_login.as_str(), keys.account.as_str()];
+            all.extend(keys.client.as_deref());
+            self.settle_shared(&all, &[]);
+        }
     }
 
     fn release_login_local(&self, keys: &LoginKeys) {
@@ -324,8 +328,11 @@ impl FailureThrottle {
             self.release(client);
         }
         self.release(&keys.account);
-        let mut release = vec![keys.account.as_str()];
-        release.extend(keys.client.as_deref());
+        let mut release = Vec::new();
+        if keys.recorded.swap(false, Ordering::Relaxed) {
+            release.push(keys.account.as_str());
+            release.extend(keys.client.as_deref());
+        }
         self.settle_shared(&release, &[keys.client_login.as_str()]);
     }
 
@@ -349,12 +356,24 @@ impl FailureThrottle {
 /// The throttle keys of one login attempt. Every login path (SMTP AUTH, DAV,
 /// ActiveSync, webmail, IMAP, POP3, ManageSieve, admin) builds them here, so the key
 /// scheme lives in one place.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LoginKeys {
     client_login: String,
     client: Option<String>,
     account: String,
+    /// The shared counters hold this attempt: only then may an undo
+    /// subtract it there (else it would take away another's failure).
+    recorded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+impl PartialEq for LoginKeys {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.client_login, &self.client, &self.account)
+            == (&other.client_login, &other.client, &other.account)
+    }
+}
+
+impl Eq for LoginKeys {}
 
 impl LoginKeys {
     /// `login` is trimmed and lower-cased; `client` is bucketed with
@@ -366,6 +385,7 @@ impl LoginKeys {
             client_login: format!("login:{}|{login}", bucket.as_deref().unwrap_or("-")),
             client: bucket.map(|bucket| format!("ip:{bucket}")),
             account: format!("account:{login}"),
+            recorded: Default::default(),
         }
     }
 }

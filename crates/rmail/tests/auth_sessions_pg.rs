@@ -84,6 +84,20 @@ async fn shared_auth_state_postgres_contract() {
     assert!(revoked("aa", now_ms - 1000).await, "older sessions end");
     assert!(!revoked("bb", now_ms - 1000).await, "the kept one stays");
     assert!(!revoked("cc", now_ms + 60_000).await, "newer sessions stay");
+    assert!(
+        revoked("dd", now_ms + 500).await,
+        "a session from a clock running slightly ahead still ends"
+    );
+    // A second sign-out-everywhere keeping another session adds to the first.
+    sqlx::query("SELECT rmail.webmail_session_revoke('ann@example.test','','aa',3600)")
+        .execute(&app)
+        .await
+        .unwrap();
+    assert!(
+        revoked("aa", now_ms - 1000).await,
+        "still ended by the first"
+    );
+    assert!(revoked("bb", now_ms - 1000).await, "ended by the second");
     sqlx::query("SELECT rmail.webmail_session_revoke('ann@example.test','cc','',3600)")
         .execute(&app)
         .await

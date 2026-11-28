@@ -525,15 +525,23 @@ pub(crate) async fn end_webmail_sessions(pool: sqlx::PgPool, ended: Vec<(String,
     }
 }
 
-/// Every push subscription `address` made through a webmail session
-/// (admin "sign out everywhere", sessions on any instance).
-pub(crate) async fn end_all_webmail_sessions(pool: &sqlx::PgPool, address: &str) {
+/// Every push subscription `address` made through a webmail session, but
+/// `keep`'s (admin "sign out everywhere", "sign out other sessions"),
+/// sessions on any instance.
+pub(crate) async fn end_all_webmail_sessions(
+    pool: &sqlx::PgPool,
+    address: &str,
+    keep: Option<&str>,
+) {
+    let keep = keep.map(session_line).unwrap_or_default();
     let done = sqlx::query(
         "DELETE FROM rmail.jmap_push_subscriptions
-         WHERE address = $1 AND strpos(credential, $2) > 0",
+         WHERE address = $1 AND strpos(credential, $2) > 0
+           AND ($3 = '' OR right(credential, length($3)) <> $3)",
     )
     .bind(address)
     .bind(session_line(""))
+    .bind(keep)
     .execute(pool)
     .await;
     if done.is_err() {

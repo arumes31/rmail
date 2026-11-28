@@ -101,6 +101,10 @@ pub struct LoginAuditor {
     failures: Mutex<std::collections::HashMap<IpAddr, (u32, u64)>>,
     /// Address -> blocked until (Unix seconds).
     blocked: std::sync::Arc<Mutex<std::collections::HashMap<IpAddr, u64>>>,
+    /// Bans from this instance's own counts, kept apart from `blocked`
+    /// (replaced by each pull of the shared bans), so a pull that missed a
+    /// ban the database never recorded does not lift it.
+    local_blocked: Mutex<std::collections::HashMap<IpAddr, u64>>,
     shared: std::sync::OnceLock<(sqlx::PgPool, tokio::runtime::Handle)>,
     /// (failures, window seconds, block seconds); defaults `BLOCK_*`, set by
     /// the admin lockout settings.
@@ -123,6 +127,7 @@ impl LoginAuditor {
             capacity,
             failures: Mutex::default(),
             blocked: std::sync::Arc::default(),
+            local_blocked: Mutex::default(),
             shared: std::sync::OnceLock::new(),
             limits: Mutex::new((BLOCK_AFTER, BLOCK_WINDOW_SECS, BLOCK_SECS)),
         }
@@ -156,7 +161,7 @@ impl LoginAuditor {
                 entry.0 += 1;
                 if entry.0 >= block_after {
                     failures.remove(&peer);
-                    if let Ok(mut blocked) = self.blocked.lock() {
+                    if let Ok(mut blocked) = self.local_blocked.lock() {
                         if blocked.len() >= MAX_TRACKED {
                             blocked.retain(|_, until| *until > now);
                         }
@@ -233,6 +238,11 @@ impl LoginAuditor {
                         Some((peer.parse().ok()?, u64::try_from(until).ok()?))
                     })
                     .collect();
+                // A local ban the database now holds is its record from here
+                // on, so a lift on another instance ends it at the next pull.
+                if let Ok(mut local) = self.local_blocked.lock() {
+                    local.retain(|peer, _| !blocked.contains_key(peer));
+                }
             }
             tokio::select! {
                 changed = stop.changed() => {
@@ -292,9 +302,10 @@ impl LoginAuditor {
     }
 
     fn is_blocked_at(&self, peer: IpAddr, now: u64) -> bool {
-        self.blocked
-            .lock()
-            .is_ok_and(|blocked| blocked.get(&peer).is_some_and(|until| *until > now))
+        [&*self.blocked, &self.local_blocked].iter().any(|map| {
+            map.lock()
+                .is_ok_and(|blocked| blocked.get(&peer).is_some_and(|until| *until > now))
+        })
     }
 
     /// Blocked addresses with their end time, soonest first.
@@ -302,26 +313,28 @@ impl LoginAuditor {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let mut list: Vec<(IpAddr, u64)> = self
-            .blocked
-            .lock()
-            .map(|blocked| {
-                blocked
-                    .iter()
-                    .filter(|(_, u)| **u > now)
-                    .map(|(ip, u)| (*ip, *u))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut merged = std::collections::HashMap::new();
+        for map in [&*self.blocked, &self.local_blocked] {
+            if let Ok(blocked) = map.lock() {
+                for (ip, until) in blocked.iter().filter(|(_, u)| **u > now) {
+                    let end = merged.entry(*ip).or_insert(*until);
+                    *end = (*end).max(*until);
+                }
+            }
+        }
+        let mut list: Vec<(IpAddr, u64)> = merged.into_iter().collect();
         list.sort_by_key(|(_, until)| *until);
         list
     }
 
     /// Lift a block; true when the address was blocked.
     pub fn unblock(&self, peer: IpAddr) -> bool {
-        self.blocked
-            .lock()
-            .is_ok_and(|mut blocked| blocked.remove(&peer).is_some())
+        let lift = |map: &Mutex<std::collections::HashMap<IpAddr, u64>>| {
+            map.lock()
+                .is_ok_and(|mut blocked| blocked.remove(&peer).is_some())
+        };
+        // Both, without short-circuiting.
+        lift(&self.blocked) | lift(&self.local_blocked)
     }
 
     /// Record one decision and return the rendered line (also retained).
