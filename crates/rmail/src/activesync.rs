@@ -430,10 +430,16 @@ async fn endpoint(
     body: axum::body::Body,
 ) -> Response {
     let client = client.map(|axum::extract::Extension(addr)| addr.0);
-    let Some((address, grant)) =
-        crate::dav_server::basic_sign_in(&state.auth, &state.throttle, &headers, client).await
-    else {
-        return unauthorized();
+    let (address, grant) = match crate::dav_server::basic_sign_in(
+        &state.auth,
+        &state.throttle,
+        &headers,
+        client,
+    )
+    .await
+    {
+        Ok(signed_in) => signed_in,
+        Err(error) => return error.response(unauthorized),
     };
     // Large or unsized bodies (SendMail with attachments) take a slot from
     // a global and per-account cap: each is copied several times on submit.

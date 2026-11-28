@@ -219,6 +219,56 @@ impl SecurityState {
         self.apply_stored(allowlist, mfa, lockout);
     }
 
+    /// [`Self::load`] at startup, then [`Self::reload`] every 30 s until
+    /// `stop`: instances sharing the database apply each other's changes.
+    pub async fn refresh_loop(
+        self: Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), &'static str> {
+        self.load().await;
+        loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+            let _ = self.reload().await;
+        }
+    }
+
+    /// Re-read and apply the stored settings once; on a database error the
+    /// settings in force stay (never reset to the defaults).
+    pub async fn reload(&self) -> Result<(), String> {
+        let _writer = self.writer.lock().await;
+        let read = |key: &'static str| async move {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                sqlx::query_scalar::<_, Value>(
+                    "SELECT value FROM rmail.server_settings WHERE key = $1",
+                )
+                .bind(key)
+                .fetch_optional(&self.pool),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+        };
+        match (
+            read(ALLOWLIST_KEY).await,
+            read(MFA_KEY).await,
+            read(LOCKOUT_KEY).await,
+        ) {
+            (Ok(allowlist), Ok(mfa), Ok(lockout)) => {
+                self.apply_stored(allowlist, mfa, lockout);
+                Ok(())
+            }
+            _ => Err("admin security settings unavailable".to_owned()),
+        }
+    }
+
     /// Apply stored settings and open the admin API.
     fn apply_stored(&self, allowlist: Option<Value>, mfa: Option<Value>, lockout: Option<Value>) {
         if let Some(on) = mfa.and_then(|value| value.get("enabled").and_then(Value::as_bool)) {
@@ -635,6 +685,19 @@ mod tests {
                 .sessions
                 .enroll_only(&headers, crate::failure_throttle::now_ms())
         );
+    }
+
+    #[tokio::test]
+    async fn a_reload_the_database_cannot_answer_keeps_the_policy_in_force() {
+        let fixture = setup(false, false);
+        fixture.state.apply_stored(
+            None,
+            Some(json!({ "enabled": true })),
+            Some(json!({ "attempts": 4, "window_secs": 120, "ban_secs": 600 })),
+        );
+        assert!(fixture.state.reload().await.is_err());
+        assert!(fixture.sessions.require_mfa());
+        assert_eq!(fixture.state.lockout().attempts, 4);
     }
 
     #[tokio::test]

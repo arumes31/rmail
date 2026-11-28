@@ -6,6 +6,10 @@
 //!
 //! The listener owns one shared [`LoginAuditor`]; the ring is bounded so a
 //! hostile login rate cannot grow memory without limit.
+//!
+//! Instances sharing one database also count failures and keep bans in
+//! PostgreSQL ([`LoginAuditor::share`], `rmail.login_bans`); each instance
+//! mirrors the shared bans ([`LoginAuditor::sync_loop`]).
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -96,7 +100,12 @@ pub struct LoginAuditor {
     /// Address -> (failures, first failure of the window).
     failures: Mutex<std::collections::HashMap<IpAddr, (u32, u64)>>,
     /// Address -> blocked until (Unix seconds).
-    blocked: Mutex<std::collections::HashMap<IpAddr, u64>>,
+    blocked: std::sync::Arc<Mutex<std::collections::HashMap<IpAddr, u64>>>,
+    /// Bans from this instance's own counts, kept apart from `blocked`
+    /// (replaced by each pull of the shared bans), so a pull that missed a
+    /// ban the database never recorded does not lift it.
+    local_blocked: Mutex<std::collections::HashMap<IpAddr, u64>>,
+    shared: std::sync::OnceLock<(sqlx::PgPool, tokio::runtime::Handle)>,
     /// (failures, window seconds, block seconds); defaults `BLOCK_*`, set by
     /// the admin lockout settings.
     limits: Mutex<(u32, u64, u64)>,
@@ -117,7 +126,9 @@ impl LoginAuditor {
             hourly: Mutex::new([(0, 0, 0); 24]),
             capacity,
             failures: Mutex::default(),
-            blocked: Mutex::default(),
+            blocked: std::sync::Arc::default(),
+            local_blocked: Mutex::default(),
+            shared: std::sync::OnceLock::new(),
             limits: Mutex::new((BLOCK_AFTER, BLOCK_WINDOW_SECS, BLOCK_SECS)),
         }
     }
@@ -136,6 +147,7 @@ impl LoginAuditor {
             LoginOutcome::Unavailable => {}
             LoginOutcome::Failure => {
                 let (block_after, window, block_secs) = self.limits();
+                self.count_shared(peer, (block_after, window, block_secs));
                 if failures.len() >= MAX_TRACKED {
                     failures.retain(|_, (_, start)| now.saturating_sub(*start) < window);
                     if failures.len() >= MAX_TRACKED {
@@ -149,7 +161,7 @@ impl LoginAuditor {
                 entry.0 += 1;
                 if entry.0 >= block_after {
                     failures.remove(&peer);
-                    if let Ok(mut blocked) = self.blocked.lock() {
+                    if let Ok(mut blocked) = self.local_blocked.lock() {
                         if blocked.len() >= MAX_TRACKED {
                             blocked.retain(|_, until| *until > now);
                         }
@@ -160,6 +172,106 @@ impl LoginAuditor {
                 }
             }
         }
+    }
+
+    /// Also count failures and keep bans in the database, so a ban holds on
+    /// every instance. Call from within the Tokio runtime.
+    pub fn share(&self, pool: sqlx::PgPool) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let _ = self.shared.set((pool, runtime));
+        }
+    }
+
+    /// One failure from `peer` in the shared counter (off the login path);
+    /// a ban it reports applies here at once.
+    fn count_shared(&self, peer: IpAddr, (after, window, block): (u32, u64, u64)) {
+        let Some((pool, runtime)) = self.shared.get() else {
+            return;
+        };
+        let (pool, blocked) = (pool.clone(), self.blocked.clone());
+        let clamp = |n: u64| i32::try_from(n).unwrap_or(i32::MAX);
+        runtime.spawn(async move {
+            let until = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT rmail.login_ban_failure($1::inet,$2,$3,$4)",
+                )
+                .bind(peer.to_string())
+                .bind(clamp(u64::from(after)))
+                .bind(clamp(window))
+                .bind(clamp(block))
+                .fetch_one(&pool),
+            )
+            .await;
+            if let Ok(Ok(Some(until))) = until
+                && let Ok(mut blocked) = blocked.lock()
+                && (blocked.len() < MAX_TRACKED || blocked.contains_key(&peer))
+            {
+                blocked.insert(peer, u64::try_from(until).unwrap_or(0));
+            }
+        });
+    }
+
+    /// Mirror the shared bans every few seconds until `stop` (no-op unless
+    /// [`Self::share`]d). The database is the record: a ban lifted on another
+    /// instance ends here at the next pull.
+    pub async fn sync_loop(
+        self: std::sync::Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let Some((pool, _)) = self.shared.get() else {
+            return;
+        };
+        loop {
+            let rows = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sqlx::query_as::<_, (String, i64)>("SELECT * FROM rmail.login_bans_active()")
+                    .fetch_all(pool),
+            )
+            .await;
+            if let Ok(Ok(rows)) = rows
+                && let Ok(mut blocked) = self.blocked.lock()
+            {
+                *blocked = rows
+                    .into_iter()
+                    .filter_map(|(peer, until)| {
+                        Some((peer.parse().ok()?, u64::try_from(until).ok()?))
+                    })
+                    .collect();
+                // A local ban the database now holds is its record from here
+                // on, so a lift on another instance ends it at the next pull.
+                if let Ok(mut local) = self.local_blocked.lock() {
+                    local.retain(|peer, _| !blocked.contains_key(peer));
+                }
+            }
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+        }
+    }
+
+    /// [`Self::unblock`] here and in the shared bans; `Err` when the shared
+    /// bans cannot be reached (the ban would come back with the next pull).
+    pub(crate) async fn unblock_everywhere(&self, peer: IpAddr) -> Result<bool, ()> {
+        let local = self.unblock(peer);
+        let Some((pool, _)) = self.shared.get() else {
+            return Ok(local);
+        };
+        let shared = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sqlx::query_scalar::<_, bool>("SELECT rmail.login_ban_lift($1::inet)")
+                .bind(peer.to_string())
+                .fetch_one(pool),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+        Ok(local || shared)
     }
 
     /// The blocking limits in force: (failures, window seconds, block seconds).
@@ -190,9 +302,10 @@ impl LoginAuditor {
     }
 
     fn is_blocked_at(&self, peer: IpAddr, now: u64) -> bool {
-        self.blocked
-            .lock()
-            .is_ok_and(|blocked| blocked.get(&peer).is_some_and(|until| *until > now))
+        [&*self.blocked, &self.local_blocked].iter().any(|map| {
+            map.lock()
+                .is_ok_and(|blocked| blocked.get(&peer).is_some_and(|until| *until > now))
+        })
     }
 
     /// Blocked addresses with their end time, soonest first.
@@ -200,26 +313,28 @@ impl LoginAuditor {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let mut list: Vec<(IpAddr, u64)> = self
-            .blocked
-            .lock()
-            .map(|blocked| {
-                blocked
-                    .iter()
-                    .filter(|(_, u)| **u > now)
-                    .map(|(ip, u)| (*ip, *u))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut merged = std::collections::HashMap::new();
+        for map in [&*self.blocked, &self.local_blocked] {
+            if let Ok(blocked) = map.lock() {
+                for (ip, until) in blocked.iter().filter(|(_, u)| **u > now) {
+                    let end = merged.entry(*ip).or_insert(*until);
+                    *end = (*end).max(*until);
+                }
+            }
+        }
+        let mut list: Vec<(IpAddr, u64)> = merged.into_iter().collect();
         list.sort_by_key(|(_, until)| *until);
         list
     }
 
     /// Lift a block; true when the address was blocked.
     pub fn unblock(&self, peer: IpAddr) -> bool {
-        self.blocked
-            .lock()
-            .is_ok_and(|mut blocked| blocked.remove(&peer).is_some())
+        let lift = |map: &Mutex<std::collections::HashMap<IpAddr, u64>>| {
+            map.lock()
+                .is_ok_and(|mut blocked| blocked.remove(&peer).is_some())
+        };
+        // Both, without short-circuiting.
+        lift(&self.blocked) | lift(&self.local_blocked)
     }
 
     /// Record one decision and return the rendered line (also retained).
@@ -543,7 +658,17 @@ pub fn admin_router(
                 )
                     .into_response();
             };
-            if blocked_auditor.unblock(ip) {
+            let lifted = match blocked_auditor.unblock_everywhere(ip).await {
+                Ok(lifted) => lifted,
+                Err(()) => {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({ "error": "bans unavailable" })),
+                    )
+                        .into_response();
+                }
+            };
+            if lifted {
                 crate::admin_audit::record_global(
                     &headers,
                     client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip),

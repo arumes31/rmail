@@ -452,6 +452,9 @@ async fn serve() -> Result<(), String> {
         let (stop, _) = tokio::sync::watch::channel(false);
         let (published, certificates) = tokio::sync::watch::channel(initial.server_config.clone());
         let mut services = tokio::task::JoinSet::new();
+        // IMAP/POP3/ManageSieve bans hold on every instance of this database.
+        login_audit.share(pool.clone());
+        tokio::spawn(login_audit.clone().sync_loop(stop.subscribe()));
         services.spawn(
             connection_checks
                 .clone()
@@ -570,6 +573,8 @@ async fn serve() -> Result<(), String> {
             .merge(rmail::admin_ops::public_router(maintenance.clone()));
         // One failure budget for SMTP AUTH, IMAP, POP3, ManageSieve and the quarantine sign-in.
         let auth_throttle = rmail::submit::default_throttle();
+        // Counted in the database too, so the limits hold across instances.
+        auth_throttle.share(pool.clone(), "mail");
         // End-user quarantine page API (mailbox sign-in), rate-limited per client IP.
         let user_guard = std::sync::Arc::new(
             rmail::http_guard::GuardState::new(
@@ -872,6 +877,7 @@ async fn serve() -> Result<(), String> {
                 })
                 .map_err(|_| "invalid admin session configuration")?,
             );
+            store.share_failures(pool.clone());
             let admin_lookup: std::sync::Arc<dyn rmail::admin_session::AdminUserLookup> =
                 std::sync::Arc::new(rmail::admin_users::PgAdminUsers::new(pool.clone()));
             services.spawn(rmail::admin_session::revalidate_periodically(
@@ -965,6 +971,15 @@ async fn serve() -> Result<(), String> {
                 .map(|manager| manager.clone().admin_router(authorizer.clone()));
             let dkim_authorizer = authorizer.clone();
             let gate_authorizer = authorizer.clone();
+            let security = std::sync::Arc::new(rmail::admin_security::SecurityState::new(
+                pool.clone(),
+                gate_authorizer.clone(),
+                security_sessions,
+                security_lookup,
+                admin_allowlist.clone(),
+                login_audit.clone(),
+                auth_throttle.clone(),
+            ));
             // DNS health / wizard plus blocklist monitoring of the server IPs.
             let dns_health = rmail::dns_health::DnsHealthState::from_lookup(
                 |key| std::env::var(key).ok(),
@@ -1012,6 +1027,7 @@ async fn serve() -> Result<(), String> {
                         mail_rules: mail_rules.clone(),
                         sender_lists: sender_lists.clone(),
                         sieve: sieve_library.clone(),
+                        security: security.clone(),
                     }),
                     dnsbl,
                 }),
@@ -1246,19 +1262,9 @@ async fn serve() -> Result<(), String> {
                 ))
                 .router(),
             );
-            let security = std::sync::Arc::new(rmail::admin_security::SecurityState::new(
-                pool.clone(),
-                gate_authorizer.clone(),
-                security_sessions,
-                security_lookup,
-                admin_allowlist.clone(),
-                login_audit.clone(),
-                auth_throttle.clone(),
-            ));
-            tokio::spawn({
-                let security = security.clone();
-                async move { security.load().await }
-            });
+            // Applied at startup, then re-read: other instances change it too.
+            // Detached: the startup load waits for the database, not for shutdown.
+            tokio::spawn(security.clone().refresh_loop(stop.subscribe()));
             let admin_router = admin_router.merge(security.router());
             let admin_router = rmail::admin_api::with_auth_scoped(
                 admin_router,
@@ -1828,6 +1834,7 @@ struct ComponentReloads {
     mail_rules: std::sync::Arc<rmail::mail_rules::MailRules>,
     sender_lists: std::sync::Arc<rmail::sender_lists::SenderLists>,
     sieve: Option<std::sync::Arc<rmail::sieve_store::SieveLibrary>>,
+    security: std::sync::Arc<rmail::admin_security::SecurityState>,
 }
 
 /// rmail-internal components an admin can reload. The DNS resolver and the
@@ -1852,6 +1859,7 @@ fn component_reloads(parts: ComponentReloads) -> Vec<rmail::admin_ops::Reload> {
                 parts.spam_settings.invalidate();
                 parts.mail_rules.invalidate();
                 parts.sender_lists.invalidate();
+                parts.security.reload().await?;
                 Ok("Settings reloaded from the database.".to_owned())
             })
         }),

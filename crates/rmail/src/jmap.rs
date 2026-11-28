@@ -56,7 +56,7 @@ mod upload;
 mod write;
 
 pub use push::PushLog;
-pub(crate) use push::end_webmail_sessions;
+pub(crate) use push::{end_all_webmail_sessions, end_webmail_sessions};
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -155,15 +155,16 @@ impl JmapState {
         &self,
         headers: &HeaderMap,
         client: Option<std::net::IpAddr>,
-    ) -> Option<(String, Option<Grant>)> {
+    ) -> Result<(String, Option<Grant>), Response> {
         let users = &self.webmail.users;
         if let Some(address) = users.signed_in(headers) {
             let grant = users.session_grant(headers).map(|(_, grant)| grant);
-            return Some((address, grant));
+            return Ok((address, grant));
         }
         crate::dav_server::basic_sign_in(users.authenticator(), users.throttle(), headers, client)
             .await
             .map(|(address, grant)| (address, Some(Arc::new(grant))))
+            .map_err(|error| error.response(unauthorized))
     }
 }
 
@@ -247,8 +248,9 @@ async fn session(
     headers: HeaderMap,
     client: ClientAddr,
 ) -> Response {
-    let Some((address, _)) = state.sign_in(&headers, client_ip(client)).await else {
-        return unauthorized();
+    let (address, _) = match state.sign_in(&headers, client_ip(client)).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return response,
     };
     let account = account_id(&address);
     let origin = &state.origin;
@@ -585,8 +587,9 @@ async fn api(
     if !json_content_type(&headers) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let Some((address, grant)) = state.sign_in(&headers, client_ip(client)).await else {
-        return unauthorized();
+    let (address, grant) = match state.sign_in(&headers, client_ip(client)).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return response,
     };
     let Some(slot) = state.requests.try_acquire(&address) else {
         return problem(
@@ -664,8 +667,9 @@ async fn download(
     if state.cross_site(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some((address, _)) = state.sign_in(&headers, client_ip(client)).await else {
-        return unauthorized();
+    let (address, _) = match state.sign_in(&headers, client_ip(client)).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return response,
     };
     if account != account_id(&address) {
         return StatusCode::NOT_FOUND.into_response();
