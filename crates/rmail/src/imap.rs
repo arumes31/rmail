@@ -2162,7 +2162,8 @@ fn parse_command(
             } else {
                 patterns.push(cursor.list_pattern()?);
             }
-            if patterns.is_empty() || patterns.iter().any(String::is_empty) {
+            // An empty pattern is valid: LIST "" "" asks for the delimiter.
+            if patterns.is_empty() {
                 return Err(ParseError::invalid("Invalid mailbox pattern"));
             }
             if !subscribed
@@ -5113,6 +5114,24 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         subscribed: bool,
         options: ListOptions,
     ) -> Vec<Vec<u8>> {
+        // RFC 3501 6.3.8 / RFC 9051 6.3.9: LIST "" "" returns the hierarchy
+        // delimiter and the root name of the reference (Outlook sends it first).
+        if !subscribed && patterns.len() == 1 && patterns[0].is_empty() {
+            let delimiter = self.mailbox.delimiter();
+            let root = match reference.find(delimiter) {
+                Some(end) => &reference[..=end],
+                None => "",
+            };
+            return vec![
+                format!(
+                    "* LIST (\\Noselect) {} {}\r\n",
+                    quote_string(&delimiter.to_string()),
+                    quote_string(root)
+                )
+                .into_bytes(),
+                tagged_ok(&tag, "LIST completed"),
+            ];
+        }
         let wants_subscriptions =
             subscribed || options.select_subscribed || options.return_subscribed;
         let subscriptions = if wants_subscriptions {

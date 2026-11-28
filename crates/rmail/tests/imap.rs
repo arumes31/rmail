@@ -180,6 +180,18 @@ fn normal_flow_capability_login_list_status_select_logout() {
     assert!(response.contains("\"INBOX\""), "{response}");
     assert!(!response.contains("Projects/Alpha"), "{response}");
 
+    // An empty pattern asks for the delimiter (Outlook's first command).
+    let response = reply(&mut session, "a7d LIST \"\" \"\"\r\n");
+    assert_eq!(
+        response,
+        "* LIST (\\Noselect) \"/\" \"\"\r\na7d OK LIST completed\r\n"
+    );
+    let response = reply(&mut session, "a7e LIST \"Projects/Alpha\" \"\"\r\n");
+    assert!(
+        response.starts_with("* LIST (\\Noselect) \"/\" \"Projects/\"\r\n"),
+        "{response}"
+    );
+
     let response = reply(&mut session, "a8 LSUB \"\" \"*\"\r\n");
     assert!(
         response.contains("* LSUB () \"/\" \"Archive\"\r\n"),
