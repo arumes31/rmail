@@ -21,14 +21,16 @@ GRANT EXECUTE ON FUNCTION rmail.admin_user_enable_totp(text,text) TO rmail_app;
 -- Webmail sessions live in one instance's memory. A row here ends them on
 -- every instance at its next re-check: session_id '' ends every session of
 -- the address created before revoked_at except keep_id's; any other
--- session_id ends that session. Rows expire with the longest session.
+-- session_id ends that session. Rows expire with the longest session; one
+-- per keep_id, so a second sign-out-everywhere cannot exempt a session the
+-- first one ended.
 CREATE TABLE rmail.webmail_session_revocations (
     address text COLLATE "C" NOT NULL CHECK (octet_length(address) BETWEEN 1 AND 320),
     session_id text COLLATE "C" NOT NULL CHECK (session_id ~ '^[0-9a-f]{0,64}$'),
     keep_id text COLLATE "C" NOT NULL CHECK (keep_id ~ '^[0-9a-f]{0,64}$'),
     revoked_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
-    PRIMARY KEY (address, session_id)
+    PRIMARY KEY (address, session_id, keep_id)
 );
 REVOKE ALL ON rmail.webmail_session_revocations FROM PUBLIC, rmail_app, rmail_dovecot;
 
@@ -44,13 +46,13 @@ BEGIN
     INSERT INTO rmail.webmail_session_revocations
         VALUES (p_address, p_session_id, p_keep_id, clock_timestamp(),
                 clock_timestamp() + make_interval(secs => p_ttl_secs))
-        ON CONFLICT (address, session_id) DO UPDATE
-        SET keep_id = EXCLUDED.keep_id, revoked_at = EXCLUDED.revoked_at,
-            expires_at = EXCLUDED.expires_at;
+        ON CONFLICT (address, session_id, keep_id) DO UPDATE
+        SET revoked_at = EXCLUDED.revoked_at, expires_at = EXCLUDED.expires_at;
 END $$;
 
 -- Whether a session (created at p_created_ms, Unix milliseconds on the
--- instance that holds it) has been revoked.
+-- instance that holds it) has been revoked. Sessions created up to 2 s after
+-- a sign-out-everywhere end too: instance clocks may run that far ahead.
 CREATE FUNCTION rmail.webmail_session_revoked(p_address text, p_session_id text,
     p_created_ms bigint)
 RETURNS boolean
@@ -63,7 +65,7 @@ BEGIN
         SELECT 1 FROM rmail.webmail_session_revocations r
         WHERE r.address = p_address AND r.expires_at > clock_timestamp()
           AND ((r.session_id = '' AND r.keep_id <> p_session_id
-                AND r.revoked_at > to_timestamp(p_created_ms / 1000.0))
+                AND r.revoked_at > to_timestamp(p_created_ms / 1000.0) - interval '2 seconds')
                OR (r.session_id <> '' AND r.session_id = p_session_id)));
 END $$;
 REVOKE ALL ON FUNCTION rmail.webmail_session_revoke(text,text,text,integer),

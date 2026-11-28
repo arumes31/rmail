@@ -637,7 +637,10 @@ pub(crate) async fn basic_sign_in(
     throttle
         .reserve_login_shared(&keys, crate::failure_throttle::now_ms())
         .await
-        .map_err(|_| Denied)?;
+        .map_err(|error| match error {
+            crate::failure_throttle::ThrottleError::Throttled => Denied,
+            crate::failure_throttle::ThrottleError::Unavailable => Unavailable,
+        })?;
     let grant = match auth.authenticate_mail_client(&login, password).await {
         Ok(Some(grant)) => grant,
         Ok(None)

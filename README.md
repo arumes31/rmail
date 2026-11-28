@@ -86,7 +86,10 @@ All base images are pinned by digest.
   take turns through a PostgreSQL advisory lock: one instance runs the queue
   worker and the antispam scan-hold retry, the others skip them (mail they
   accept waits for that instance's next poll, `QUEUE_POLL_SECS`), and while
-  PostgreSQL is unreachable both pause.
+  PostgreSQL is unreachable both pause. They need the same outbound delivery
+  settings, as any of them may run the queue. The lock is per volume (an id in
+  `/data/instance-lock-id`): instances with a `/data` of their own each run
+  their own queue.
 - **TLS** material is read from files and reloaded on change without a
   restart; ACME and an optional certificate-copy helper are available.
 
