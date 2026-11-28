@@ -269,6 +269,8 @@ pub enum MailboxError {
     /// The user's or domain's storage quota would be exceeded (RFC 9208).
     OverQuota,
     Unavailable,
+    /// The name cannot be stored (e.g. a `/` in a Maildir++ folder name).
+    InvalidName,
 }
 
 impl fmt::Display for MailboxError {
@@ -280,6 +282,7 @@ impl fmt::Display for MailboxError {
             Self::Limit => f.write_str("mailbox limit exceeded"),
             Self::OverQuota => f.write_str("quota exceeded"),
             Self::Unavailable => f.write_str("mailbox is unavailable"),
+            Self::InvalidName => f.write_str("invalid mailbox name"),
         }
     }
 }
@@ -8997,6 +9000,7 @@ fn mailbox_error_text(error: MailboxError) -> &'static str {
         MailboxError::Limit => "[LIMIT] Mailbox limit exceeded",
         MailboxError::OverQuota => "[OVERQUOTA] Quota exceeded",
         MailboxError::Unavailable => "[UNAVAILABLE] Mailbox is temporarily unavailable",
+        MailboxError::InvalidName => "[CANNOT] Character not permitted in mailbox name",
     }
 }
 
