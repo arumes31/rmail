@@ -155,7 +155,7 @@ pub struct RecipientState {
 impl RecipientState {
     pub fn new(address: impl Into<String>) -> Result<Self, QueueError> {
         let address = address.into();
-        validate_address(&address)?;
+        validate_recipient(&address)?;
         Ok(Self {
             address,
             outcome: RecipientOutcome::Pending,
@@ -240,7 +240,7 @@ impl QueueJob {
             return Err(QueueError::TooManyRecipients);
         }
         for recipient in &self.recipients {
-            validate_address(&recipient.address)?;
+            validate_recipient(&recipient.address)?;
             if let Some(status) = &recipient.status {
                 validate_status(status)?;
             }
@@ -638,12 +638,9 @@ impl QueueSpool {
         require_dir(&self.root.join("jobs"))?;
         // A unique name per write: concurrent saves of one job (worker and
         // admin retry) must never delete or swap in each other's temp file.
-        static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self
-            .root
-            .join("tmp")
-            .join(format!("{id}.{}.{seq}.tmp", std::process::id()));
+        // Random, not the pid: every container runs as pid 1 on a shared spool.
+        let nonce = crate::util::random_hex(8).ok_or(QueueError::Io)?;
+        let tmp = self.root.join("tmp").join(format!("{id}.{nonce}.tmp"));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -697,7 +694,7 @@ fn validate_structural(job: &QueueJob) -> Result<(), QueueError> {
         return Err(QueueError::TooManyRecipients);
     }
     for recipient in &job.recipients {
-        validate_address(&recipient.address)?;
+        validate_recipient(&recipient.address)?;
         if let Some(status) = &recipient.status {
             validate_status(status)?;
         }
@@ -870,7 +867,7 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
         let outcome = RecipientOutcome::parse(parts.next().ok_or(QueueError::Corrupt)?)?;
         let status = parts.next().ok_or(QueueError::Corrupt)?;
         let address = parts.next().ok_or(QueueError::Corrupt)?;
-        validate_address(address)?;
+        validate_recipient(address)?;
         let status = if status == "-" {
             None
         } else {
@@ -941,9 +938,20 @@ fn validate_sender(sender: &str) -> Result<(), QueueError> {
     if sender == "<>" {
         return Ok(());
     }
-    // `/` is legal in a local part and common in SRS hashes (base64), and the
-    // sender never becomes a path. Recipients keep the stricter rule.
-    validate_envelope_address(sender, &['<', '>', '\\'])
+    // `/` is legal in a local part and common in SRS hashes (base64).
+    validate_recipient(sender)
+}
+
+/// Recipients may carry `/` like senders: Maildir delivery resolves only
+/// path-safe local parts (`user_mailbox::valid_user`).
+fn validate_recipient(address: &str) -> Result<(), QueueError> {
+    validate_envelope_address(address, &['<', '>', '\\'])
+}
+
+/// Whether the queue takes `address` as a recipient: SMTP refuses anything
+/// else at RCPT instead of failing the whole message at DATA.
+pub fn valid_recipient(address: &str) -> bool {
+    validate_recipient(address).is_ok()
 }
 
 fn validate_address(address: &str) -> Result<(), QueueError> {
@@ -1265,7 +1273,8 @@ mod tests {
         let job = QueueJob::new(
             "srs",
             "SRS0=a/b+=AB=example.net=sender@mx.test",
-            vec![RecipientState::new("alice@example.test").unwrap()],
+            // A bounce back to an SRS sender has `/` in its recipient.
+            vec![RecipientState::new("SRS0=c/d=CD=example.org=x@relay.test").unwrap()],
             b"Subject: forward\r\n\r\nbody\r\n".to_vec(),
             0,
             policy(),
@@ -1273,8 +1282,9 @@ mod tests {
         .unwrap();
         spool.publish(&job).unwrap();
         assert_eq!(spool.load("srs").unwrap(), job);
-        // Recipients keep the stricter rule: they can map to local paths.
-        assert!(RecipientState::new("a/b@example.test").is_err());
+        assert!(valid_recipient("a/b@example.test"));
+        assert!(!valid_recipient("postmaster"));
+        assert!(!valid_recipient("<>"));
     }
 
     #[test]

@@ -194,6 +194,8 @@ pub struct QueueService {
     wake: Arc<Notify>,
     stats: Option<crate::stats::StatsRecorder>,
     trace: Option<crate::message_trace::Tracer>,
+    /// Instances sharing the spool deliver one at a time; `None` always runs.
+    instance_lock: Option<crate::instance_lock::InstanceLock>,
     config: QueueServiceConfig,
 }
 
@@ -212,6 +214,7 @@ impl QueueService {
             wake: Arc::new(Notify::new()),
             stats: None,
             trace: None,
+            instance_lock: None,
             config,
         })
     }
@@ -231,6 +234,7 @@ impl QueueService {
             wake: Arc::new(Notify::new()),
             stats: None,
             trace: None,
+            instance_lock: None,
             config,
         })
     }
@@ -244,6 +248,12 @@ impl QueueService {
     /// Record each delivery attempt's per-recipient result in the trace.
     pub fn with_trace(mut self, trace: Option<crate::message_trace::Tracer>) -> Self {
         self.trace = trace;
+        self
+    }
+
+    /// [`Self::serve`] runs a cycle only while holding this lock.
+    pub fn with_instance_lock(mut self, lock: crate::instance_lock::InstanceLock) -> Self {
+        self.instance_lock = Some(lock);
         self
     }
 
@@ -431,6 +441,7 @@ impl QueueService {
             wake: Arc::new(Notify::new()),
             stats: None,
             trace: None,
+            instance_lock: None,
             config,
         }))
     }
@@ -494,13 +505,23 @@ impl QueueService {
 
     /// Poll until `stop` fires. Cycle failures are logged and retried on the
     /// next interval; configuration errors were rejected at construction.
-    pub async fn serve(self, mut stop: watch::Receiver<bool>) -> Result<(), &'static str> {
+    pub async fn serve(mut self, mut stop: watch::Receiver<bool>) -> Result<(), &'static str> {
         loop {
             if *stop.borrow() {
                 break;
             }
+            let leader = match self.instance_lock.as_mut() {
+                Some(lock) => lock.acquire().await,
+                None => true,
+            };
             let now = crate::util::unix_now();
-            match self.run_once(now).await {
+            let cycle = if leader {
+                self.run_once(now).await
+            } else {
+                // Another instance works the shared spool.
+                Ok(CycleSummary::default())
+            };
+            match cycle {
                 Ok(summary) => {
                     if let Some(stats) = &self.stats {
                         use crate::stats::Counter;
