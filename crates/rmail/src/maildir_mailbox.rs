@@ -66,8 +66,8 @@ pub struct MaildirMailbox {
     /// without listing the folder again.
     last_append: Option<(String, u32, PathBuf)>,
     /// Mailbox and UID -> path from the last fallback listing (see
-    /// `current_path`), dropped by each snapshot.
-    paths: Mutex<Option<(String, HashMap<u32, PathBuf>)>>,
+    /// `current_path`), dropped by each snapshot; true once a miss relisted.
+    paths: Mutex<Option<PathCache>>,
 }
 
 impl MaildirMailbox {
@@ -187,15 +187,19 @@ impl MaildirMailbox {
     /// The path of `uid` now, for a message whose snapshot path is gone. The
     /// first miss lists the folder; later misses reuse that map, so a command
     /// over many files renamed by another writer lists the folder once, not
-    /// once per message. A UID the map lacks counts as gone.
+    /// once per message. A UID the map lacks lists the folder once more (a
+    /// file renamed during the first listing is missing from it); after that
+    /// the map's misses count as gone.
     fn current_path(&self, mailbox: &str, uid: u32) -> Result<Option<PathBuf>, MailboxError> {
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((listed, map)) = paths.as_ref()
+        let mut missed = false;
+        if let Some((listed, map, relisted)) = paths.as_ref()
             && listed == mailbox
         {
             match map.get(&uid) {
                 Some(path) if path.is_file() => return Ok(Some(path.clone())),
-                None => return Ok(None),
+                None if *relisted => return Ok(None),
+                None => missed = true,
                 // Renamed again since: list once more.
                 Some(_) => {}
             }
@@ -210,7 +214,7 @@ impl MaildirMailbox {
             .map(|(uid, entry)| (uid, entry.path))
             .collect();
         let found = map.get(&uid).cloned();
-        *paths = Some((mailbox.to_owned(), map));
+        *paths = Some((mailbox.to_owned(), map, missed));
         Ok(found)
     }
 
@@ -616,14 +620,49 @@ impl Mailbox for MaildirMailbox {
         let directory = self
             .mailbox_directory(mailbox)?
             .ok_or(MailboxError::NotFound)?;
-        match crate::uidlist::known(&directory).map_err(uidlist_error)? {
-            Some((current, known)) if current == validity => Ok(uids
-                .iter()
-                .copied()
-                .filter(|uid| !known.contains(uid))
-                .collect()),
-            _ => Ok(Vec::new()),
+        let Some((current, known)) = crate::uidlist::known(&directory).map_err(uidlist_error)?
+        else {
+            return Ok(Vec::new());
+        };
+        if current != validity {
+            return Ok(Vec::new());
         }
+        let (mut gone, recorded): (Vec<u32>, Vec<u32>) = uids
+            .iter()
+            .copied()
+            .partition(|uid| !known.contains_key(uid));
+        if recorded.is_empty() {
+            return Ok(gone);
+        }
+        // Still recorded, but a deletion whose `forget` failed leaves that
+        // too: gone when no file of that name is left. new/ first, as files
+        // only move from new/ to cur/, so a moving one is seen in either.
+        let mut present = HashSet::new();
+        for sub in ["new", "cur"] {
+            let entries =
+                fs::read_dir(directory.join(sub)).map_err(|_| MailboxError::Unavailable)?;
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    present.insert(name.split(':').next().unwrap_or(name).to_owned());
+                }
+            }
+        }
+        let stale: Vec<&str> = recorded
+            .iter()
+            .filter_map(|uid| known.get(uid).map(String::as_str))
+            .filter(|base| !present.contains(*base))
+            .collect();
+        if !stale.is_empty() {
+            // Heal the list; a failure only means the next check repeats this.
+            let _ = crate::uidlist::forget(&directory, &stale);
+            gone.extend(
+                recorded
+                    .iter()
+                    .filter(|uid| stale.contains(&known[uid].as_str())),
+            );
+            gone.sort_unstable();
+        }
+        Ok(gone)
     }
 
     fn expunge(&mut self, mailbox: &str, uids: &[u32]) -> Result<Vec<u32>, MailboxError> {
@@ -784,7 +823,7 @@ impl Mailbox for MaildirMailbox {
                 Err(_) => {
                     // NO to the client, so no copy may stay behind for its retry.
                     // `set_flags` fails only before its rename: the file is still here.
-                    let _ = target.remove(&delivered);
+                    remove_all(&target, std::slice::from_ref(&delivered));
                     return Err(MailboxError::Unavailable);
                 }
             }
@@ -803,7 +842,7 @@ impl Mailbox for MaildirMailbox {
             Ok(uid) => uid,
             Err(error) => {
                 // As above: the client's retry must not find a copy already here.
-                let _ = target.remove(&stored);
+                remove_all(&target, std::slice::from_ref(&stored));
                 return Err(error);
             }
         };
@@ -1016,18 +1055,23 @@ fn copy_file(
     }
     target.set_flags(&copied, letters, limits).map_err(|_| {
         // `set_flags` fails only before its rename: the delivered file is still here.
-        let _ = target.remove(&copied);
+        remove_all(target, std::slice::from_ref(&copied));
         MailboxError::Unavailable
     })
 }
 
+/// Undo deliveries for a NO; flushed, so a crash cannot bring them back.
 fn remove_all(target: &Maildir, entries: &[MaildirEntry]) {
     for entry in entries {
         let _ = target.remove(entry);
     }
+    target.sync();
 }
 
 /// Target UIDVALIDITY and `(source UID, target UID)` of a mapped copy.
+/// Mailbox, UID -> path, and whether a miss already relisted.
+type PathCache = (String, HashMap<u32, PathBuf>, bool);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyMap {
     pub validity: u32,
@@ -1940,6 +1984,28 @@ mod tests {
     }
 
     #[test]
+    fn expunged_reports_deleted_files_even_when_still_recorded() {
+        let (_root, mailbox, maildir) = mailbox();
+        let limits = MaildirLimits::default();
+        let gone = maildir.deliver(b"a", limits).unwrap();
+        // Listed before the second arrives, so it has the lower UID.
+        mailbox.snapshot("INBOX").unwrap().unwrap();
+        let renamed = maildir.deliver(b"b", limits).unwrap();
+        let snapshot = mailbox.snapshot("INBOX").unwrap().unwrap();
+        let uids: Vec<u32> = snapshot.messages.iter().map(|m| m.uid).collect();
+        // One deleted without `forget` (its list entry stays), one renamed.
+        maildir.remove(&gone).unwrap();
+        maildir.set_flags(&renamed, &['S'], limits).unwrap();
+        let validity = snapshot.uid_validity;
+        assert_eq!(
+            mailbox.expunged("INBOX", validity, &uids).unwrap(),
+            vec![uids[0]]
+        );
+        let list = fs::read_to_string(maildir.root().join("dovecot-uidlist")).unwrap();
+        assert_eq!(list.lines().count(), 2, "healed: {list}");
+    }
+
+    #[test]
     fn expunge_and_move_forget_uids_but_keep_the_rest() {
         let (root, mut mailbox, maildir) = mailbox();
         Maildir::create(root.path().join("Maildir").join(".Junk")).unwrap();
@@ -2132,7 +2198,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|(_, map)| map.len())
+                .map(|(_, map, _)| map.len())
         };
         assert_eq!(cached(&mailbox), Some(3), "one listing for the command");
         for message in &snapshot.messages[1..] {
