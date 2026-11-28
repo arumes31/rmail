@@ -297,8 +297,15 @@ impl AnnotationStore {
                     };
                     query.execute(&mut *tx).await.map_err(unavailable)?;
                 }
-                // shortcut: checked per transaction; two concurrent STOREs can
-                // each stay under the cap and together pass it by a few values.
+                // One owner's STOREs check the caps one at a time: each check
+                // then sees the rows the one before it committed.
+                sqlx::query(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(1919770979, pg_catalog.hashtext($1))",
+                )
+                .bind(owner)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
                 let over: Option<i64> = sqlx::query_scalar(
                     "SELECT uid FROM rmail.imap_annotations
                      WHERE owner = $1 AND mailbox = $2 AND uidvalidity = $3 AND uid = ANY($4)

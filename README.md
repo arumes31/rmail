@@ -933,8 +933,9 @@ dependency/            Dependency inventory and CVE audit
   POST and nothing more until the client sets its `verificationCode`; then a
   background pass (every 10 s, the same states as EventSource, filtered by
   `types`) POSTs a `StateChange` whenever they move, claimed in PostgreSQL so
-  several web instances never send one twice; a claim whose POST was never
-  confirmed (the instance stopped) is sent again after 15 minutes. `expires` is lowered to at most
+  several web instances never send one at the same time; a claim whose POST
+  was never confirmed (the instance stopped) is sent again after 15 minutes,
+  so delivery is at least once and a receiver can see a duplicate. `expires` is lowered to at most
   7 days (null means 7 days) and expired subscriptions are deleted. Each
   subscription is bound to the credential that created it (the main
   password, one app password, or the password/passkey behind a webmail

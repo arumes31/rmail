@@ -3645,6 +3645,11 @@ impl Session {
                                     let file = dir.join(format!("{stem}{extension}"));
                                     Some((stem.clone(), std::fs::read_to_string(file).ok()?))
                                 });
+                        // What the phone got from the first reply: a server edit
+                        // made since then still goes out as a Change below.
+                        let acknowledged = earlier
+                            .as_ref()
+                            .and_then(|(stem, _)| state.current.items.get(stem).cloned());
                         let stored = earlier.or_else(|| {
                             let uid = crate::pim::new_uid();
                             data.map(|d| {
@@ -3666,7 +3671,8 @@ impl Session {
                                 if !client_id.is_empty() && client_id.len() <= 64 {
                                     added_now.insert(client_id.to_owned(), uid.clone());
                                 }
-                                held.insert(uid.clone(), item_hash(&text));
+                                let hash = acknowledged.unwrap_or_else(|| item_hash(&text));
+                                held.insert(uid.clone(), hash);
                                 added.push(Element::text(
                                     "AirSync:ServerId",
                                     server_pim_id(folder, &uid),
@@ -6530,6 +6536,40 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         let next = session.sync_pim(&pim_request("2", Some(add("Dee"))), None);
         assert_ne!(id_of(&next), id_of(&first));
         assert_eq!(crate::pim::files(&book, ".vcf").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_server_edit_before_a_retried_pim_add_still_reaches_the_phone() {
+        let root = tempfile::tempdir().unwrap();
+        let session = pim_session(root.path());
+        let book = root
+            .path()
+            .join("dav/ann@example.test/addressbooks/default");
+        session.sync_pim(&pim_request("0", None), None);
+        let add = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "1"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Contacts:FirstName", "Cid")),
+                ),
+        );
+        session.sync_pim(&pim_request("1", Some(add.clone())), None);
+        // The answer is lost, and the contact is edited on the server meanwhile.
+        let file = std::fs::read_dir(&book)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("Cid", "Cyd")).unwrap();
+        let retried = session.sync_pim(&pim_request("1", Some(add)), None);
+        let change = retried
+            .child("AirSync:Commands")
+            .and_then(|commands| commands.child("AirSync:Change"));
+        assert!(change.is_some(), "the edit is sent as a Change");
+        assert_eq!(crate::pim::files(&book, ".vcf").unwrap().len(), 1);
     }
 
     #[tokio::test]

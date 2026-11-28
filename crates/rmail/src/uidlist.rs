@@ -14,7 +14,7 @@
 //! every listed entry, so a caller's stale folder listing can never drop or
 //! renumber a UID; entries are removed only by [`forget`] after an expunge.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -177,11 +177,18 @@ pub fn forget(directory: &Path, files: &[&str]) -> Result<(), UidListError> {
     write(lock, &parsed)
 }
 
+/// UIDVALIDITY and UID -> base name of each recorded file.
+pub type Known = (u32, HashMap<u32, String>);
+
 /// UIDVALIDITY and every UID still listed: a UID left out was expunged
 /// (only [`forget`] drops entries). `None` without a readable list.
-pub fn known(directory: &Path) -> Result<Option<(u32, HashSet<u32>)>, UidListError> {
+pub fn known(directory: &Path) -> Result<Option<Known>, UidListError> {
     Ok(read(directory)?.map(|parsed| {
-        let uids = parsed.entries.values().map(|(uid, ..)| *uid).collect();
+        let uids = parsed
+            .entries
+            .into_iter()
+            .map(|(base, (uid, ..))| (uid, base))
+            .collect();
         (parsed.validity, uids)
     }))
 }
@@ -268,6 +275,11 @@ impl<'a> Lock<'a> {
     }
 
     pub(crate) fn commit(mut self, bytes: &[u8]) -> Result<(), UidListError> {
+        if !self.owned() {
+            // Taken over as stale meanwhile: the name is another writer's now.
+            self.committed = true;
+            return Err(UidListError::Unavailable);
+        }
         let file = self.file.as_mut().ok_or(UidListError::Unavailable)?;
         file.write_all(bytes)
             .map_err(|_| UidListError::Unavailable)?;
@@ -316,12 +328,30 @@ impl Lock<'_> {
     fn path(&self) -> std::path::PathBuf {
         self.directory.join(format!("{}.lock", self.name))
     }
+
+    /// Whether the lock name still points at this writer's open file.
+    fn owned(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let id = |m: fs::Metadata| (m.dev(), m.ino());
+            match (
+                self.file.as_ref().map(fs::File::metadata),
+                fs::metadata(self.path()),
+            ) {
+                (Some(Ok(mine)), Ok(named)) => id(mine) == id(named),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        true
+    }
 }
 
 impl Drop for Lock<'_> {
     fn drop(&mut self) {
         // Not committed: release the lock without touching the list.
-        if !self.committed {
+        if !self.committed && (self.file.is_none() || self.owned()) {
             let _ = fs::remove_file(self.path());
         }
     }
@@ -464,6 +494,27 @@ mod tests {
         assert!(!dir.path().join("dovecot-keywords.lock").exists());
         // The next writer gets the lock at once.
         assert!(Lock::acquire(dir.path(), "dovecot-keywords").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_taken_over_meanwhile_neither_commits_nor_removes_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dovecot-keywords.lock");
+        for commit in [true, false] {
+            let lock = Lock::acquire(dir.path(), "dovecot-keywords").unwrap();
+            // Another writer took the name over as stale and holds it now.
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, "theirs").unwrap();
+            if commit {
+                assert!(lock.commit(b"0 Work\n").is_err());
+            } else {
+                drop(lock);
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
+            assert!(!dir.path().join("dovecot-keywords").exists());
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
