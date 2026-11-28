@@ -1,6 +1,7 @@
 #!/bin/sh
-# Staged update of a compose.example.yaml deployment:
+# Staged update of a compose.yaml deployment:
 #   1. tag the image of the running rmail as rmail:previous, build the new one
+#      (or pull it, when rmail runs a registry image such as compose.ghcr.yaml)
 #   2. stop rmail and dump the rmail schema (nothing writes to it any more)
 #   3. run migrations, start rmail, wait until it is healthy
 # Any failure (or Ctrl-C / disconnect) after the stop rolls back automatically:
@@ -11,18 +12,22 @@
 # failed only this long after the start (slow first start after a migration);
 # not healthy within 5 minutes always fails.
 #
-#   scripts/update.sh [compose-file] [env-file]   (paths relative to the repo root)
+#   scripts/update.sh [compose-files] [env-file]   (paths relative to the repo root)
+#   compose-files: one file, or several joined with ":" as in COMPOSE_FILE,
+#   e.g. compose.yaml:compose.ghcr.yaml
 set -eu
 cd "$(dirname "$0")/.."
-FILE=${1:-compose.example.yaml}
+FILE=${1:-compose.yaml}
 ENV=${2:-rmail.compose.env}
-[ -f "$FILE" ] && [ -f "$ENV" ] || { echo "missing $FILE or $ENV" >&2; exit 1; }
-dc() { docker compose -f "$FILE" --env-file "$ENV" "$@"; }
+for f in $(echo "$FILE" | tr ":" " ") "$ENV"; do
+  [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
+done
+dc() { COMPOSE_FILE=$FILE docker compose --env-file "$ENV" "$@"; }
 # Shell environment wins over the env file, as in docker compose.
 envval() { sed -n "s/^$1=//p" "$ENV" | tail -n 1 | sed "s/^[\"']//; s/[\"']\$//"; }
 BACKUPS=${RMAIL_BACKUPS:-$(envval RMAIL_BACKUPS)}
 BACKUPS=${BACKUPS:-./backups}
-case $BACKUPS in /*) ;; *) BACKUPS="$(dirname "$FILE")/$BACKUPS" ;; esac
+case $BACKUPS in /*) ;; *) BACKUPS="$(dirname "${FILE%%:*}")/$BACKUPS" ;; esac
 AGE_TO=${BACKUP_AGE_RECIPIENT:-$(envval BACKUP_AGE_RECIPIENT)}
 if [ -n "$AGE_TO" ] && ! command -v age >/dev/null; then
   echo "BACKUP_AGE_RECIPIENT is set but age is not installed on this host" >&2
@@ -34,11 +39,11 @@ DUMP="$BACKUPS/db/pre-update-$(date -u +%Y%m%d-%H%M%S).dump"
 
 CID=$(dc ps -q rmail)
 [ -n "$CID" ] || { echo "rmail is not running" >&2; exit 1; }
-# The image name from the compose file (rmail:latest in compose.example.yaml).
+# The image name from the compose file (rmail:latest in compose.yaml).
 IMAGE=$(docker inspect -f '{{.Config.Image}}' "$CID")
 # Strip a :tag, but not the port of an untagged registry:5000/rmail.
 case ${IMAGE##*:} in */*) PREVIOUS="$IMAGE:previous" ;; *) PREVIOUS="${IMAGE%:*}:previous" ;; esac
-echo "== 1/4 keep the running image as $PREVIOUS, build the new one"
+echo "== 1/4 keep the running image as $PREVIOUS, get the new one"
 RUNNING=$(docker inspect -f '{{.Image}}' "$CID")
 # Gone when it was removed or re-tagged and pruned since rmail started.
 docker image inspect "$RUNNING" >/dev/null 2>&1 || {
@@ -46,7 +51,8 @@ docker image inspect "$RUNNING" >/dev/null 2>&1 || {
   exit 1
 }
 docker tag "$RUNNING" "$PREVIOUS"
-dc build rmail migrate
+# A registry image (ghcr.io/...) is pulled, a local one (rmail:latest) is built.
+case $IMAGE in */*) dc pull rmail migrate ;; *) dc build rmail migrate ;; esac
 
 rollback() {
   trap - EXIT INT TERM HUP

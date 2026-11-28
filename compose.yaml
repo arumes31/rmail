@@ -8,7 +8,7 @@
 #   openssl rand -base64 32 > secret.key              # sealing key, see below
 #   chown 10001:10001 secret.key && chmod 400 secret.key
 #   cp /path/to/fullchain.pem /path/to/privkey.pem certs/
-#   docker compose -f compose.example.yaml --env-file rmail.compose.env up -d --build
+#   docker compose -f compose.yaml --env-file rmail.compose.env up -d --build
 #
 # rmail.compose.env is read only by compose for interpolation; each secret is
 # handed only to the service that needs it.
@@ -220,7 +220,7 @@ services:
     restart: unless-stopped
 
   # One-shot legacy import; never started by `up` (profile "tools"):
-  #   docker compose -f compose.example.yaml --env-file rmail.compose.env \
+  #   docker compose -f compose.yaml --env-file rmail.compose.env \
   #     --profile tools run --rm import import-legacy-users /data/users.db
   import:
     image: rmail-import:latest
