@@ -1216,26 +1216,24 @@ async fn totp_disable(
         Err(error) => return error_response(error),
     };
     let password = request.password.map(zeroize::Zeroizing::new);
-    if let Err(error) =
-        confirm_password(&state, &username, password.as_ref().map(|p| p.as_bytes())).await
+    // Both factors under one throttle reservation: a right password must not
+    // reset the counter that limits code guesses.
+    if let Err(error) = state
+        .store
+        .confirm_factors(
+            state.lookup.as_ref(),
+            &username,
+            password.as_ref().map(|p| p.as_bytes()),
+            request.code.as_deref(),
+            unix_ms(),
+        )
+        .await
     {
         return error_response(error);
     }
-    let secret = match state.lookup.totp(&username).await {
-        Ok(Some(secret)) => secret,
+    match state.lookup.totp(&username).await {
+        Ok(Some(_)) => {}
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
-        Err(()) => return error_response(SessionError::Verifier),
-    };
-    let Some(step) = crate::totp::verify_step(
-        &secret,
-        request.code.as_deref().unwrap_or(""),
-        unix_ms() / 1000,
-    ) else {
-        return error_response(SessionError::InvalidCredentials);
-    };
-    match state.lookup.totp_accept(&username, step).await {
-        Ok(true) => {}
-        Ok(false) => return error_response(SessionError::InvalidCredentials),
         Err(()) => return error_response(SessionError::Verifier),
     }
     match state.lookup.set_totp(&username, None).await {
@@ -2201,6 +2199,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(lookup.totp.lock().unwrap().as_deref(), Some(ENROLLED));
+    }
+
+    #[tokio::test]
+    async fn totp_disable_counts_wrong_codes_after_a_right_password() {
+        let (store, lookup) = store(SessionLimits::default());
+        let (token, _, _) = store
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, unix_ms(), None)
+            .await
+            .unwrap();
+        const ENROLLED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        *lookup.totp.lock().unwrap() = Some(ENROLLED.into());
+        let app = Arc::new(SessionWebState::new(store, lookup.clone())).router();
+        let body = json!({ "code": "000000", "password": "correct horse battery" });
+        let mut last = StatusCode::OK;
+        for _ in 0..=SessionLimits::default().max_failures {
+            let request = Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/admin/session/totp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            last = app.clone().oneshot(request).await.unwrap().status();
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(lookup.totp.lock().unwrap().as_deref(), Some(ENROLLED));
     }
 

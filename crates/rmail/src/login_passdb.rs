@@ -11,6 +11,7 @@
 //! caller (`Rejected`). Hash values are never logged or included in errors.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::{PgPool, Row};
@@ -24,6 +25,9 @@ pub const MAX_LOGIN_BYTES: usize = 320;
 /// must also be accepted at login.
 pub const MAX_PASSWORD_BYTES: usize = crate::admin_users::MAX_PASSWORD_BYTES;
 pub const MAX_HASH_BYTES: usize = 1024;
+/// Logins hashing at once (IMAP and ManageSieve share it). Further logins wait
+/// up to `operation_timeout`, so a login flood cannot occupy every CPU.
+pub const MAX_INFLIGHT_LOGINS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PassdbPolicy {
@@ -212,12 +216,17 @@ pub fn evaluate_row(
 pub struct PassdbAuth {
     pool: PgPool,
     policy: PassdbPolicy,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl PassdbAuth {
     pub fn new(pool: PgPool, policy: PassdbPolicy) -> Result<Self, PassdbError> {
         policy.validate()?;
-        Ok(Self { pool, policy })
+        Ok(Self {
+            pool,
+            policy,
+            permits: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_LOGINS)),
+        })
     }
 
     pub fn policy(&self) -> &PassdbPolicy {
@@ -232,6 +241,15 @@ impl PassdbAuth {
         tls: bool,
     ) -> Result<LoginCheck, PassdbError> {
         let started = std::time::Instant::now();
+        // Busy is no verdict: callers do not count it as a failed attempt.
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            self.policy.operation_timeout,
+            self.permits.clone().acquire_owned(),
+        )
+        .await
+        else {
+            return Err(PassdbError::Timeout);
+        };
         let mut result = authenticate(&self.pool, &self.policy, login, password, tls).await;
         // IMAP and ManageSieve also accept the mailbox's app passwords.
         if matches!(result, Ok(LoginCheck::Rejected)) {
@@ -243,6 +261,8 @@ impl PassdbAuth {
                 Err(error) => result = Err(error),
             }
         }
+        // The padding below only sleeps: free the hashing slot first.
+        drop(permit);
         // Same answer time for hits, misses and cheap imported hashes.
         crate::admin_session::pad_verification(started).await;
         result
@@ -411,6 +431,32 @@ mod tests {
             app_password(&pool, &policy, "ann@example.test", b"").await,
             Ok(None)
         );
+    }
+
+    #[tokio::test]
+    async fn logins_beyond_the_hashing_limit_wait_then_get_no_verdict() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(300))
+            .connect_lazy("postgres://rmail_dovecot:unused@127.0.0.1:1/rmail")
+            .unwrap();
+        let auth = PassdbAuth::new(
+            pool,
+            PassdbPolicy {
+                operation_timeout: Duration::from_millis(50),
+                ..PassdbPolicy::default()
+            },
+        )
+        .unwrap();
+        let _held = auth
+            .permits
+            .clone()
+            .acquire_many_owned(MAX_INFLIGHT_LOGINS as u32)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let result = auth.authenticate("ann@example.test", PASSWORD, true).await;
+        assert_eq!(result, Err(PassdbError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     // Public synthetic fixture, also exercised against Dovecot.
