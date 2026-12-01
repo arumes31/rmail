@@ -2407,6 +2407,7 @@ version = "0.1.0"
 dependencies = [
  "rmail",
  "rusqlite",
+ "rustix",
  "serde_json",
  "sqlx",
  "tempfile",

@@ -421,6 +421,14 @@ fn declared_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|v| v.parse::<u64>().ok())
 }
 
+/// A browser may hold Basic credentials for us: refuse requests a web page
+/// makes it send (CSRF). Native EAS clients send neither header.
+fn from_browser_page(headers: &HeaderMap) -> bool {
+    let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    value("sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+        || headers.contains_key(header::ORIGIN)
+}
+
 async fn endpoint(
     State(state): State<Arc<ActiveSync>>,
     method: Method,
@@ -429,6 +437,9 @@ async fn endpoint(
     client: Option<axum::extract::Extension<crate::http_guard::ClientAddr>>,
     body: axum::body::Body,
 ) -> Response {
+    if from_browser_page(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let client = client.map(|axum::extract::Extension(addr)| addr.0);
     let (address, grant) = match crate::dav_server::basic_sign_in(
         &state.auth,
@@ -5576,6 +5587,22 @@ async fn remove_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_from_web_pages_are_refused() {
+        let mut headers = HeaderMap::new();
+        assert!(!from_browser_page(&headers), "native client");
+        headers.insert("sec-fetch-site", HeaderValue::from_static("none"));
+        assert!(!from_browser_page(&headers));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(from_browser_page(&headers));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.test"),
+        );
+        assert!(from_browser_page(&headers));
+    }
 
     fn message(uid: u32, raw: &str, seen: bool) -> Message {
         Message {

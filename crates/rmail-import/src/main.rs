@@ -9,6 +9,9 @@ const USAGE: &str = "usage: rmail-import import-legacy <legacy-data-copy> <rmail
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    // Imported calendars, contacts and sieve scripts stay private, like the server's files.
+    #[cfg(target_os = "linux")]
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.first().and_then(|s| s.to_str()) {
         Some("import-legacy") => legacy_import::run_cli(&args).await,
