@@ -240,7 +240,6 @@ impl PassdbAuth {
         password: &[u8],
         tls: bool,
     ) -> Result<LoginCheck, PassdbError> {
-        let started = std::time::Instant::now();
         // Busy is no verdict: callers do not count it as a failed attempt.
         let Ok(Ok(permit)) = tokio::time::timeout(
             self.policy.operation_timeout,
@@ -250,19 +249,28 @@ impl PassdbAuth {
         else {
             return Err(PassdbError::Timeout);
         };
-        let mut result = authenticate(&self.pool, &self.policy, login, password, tls).await;
-        // IMAP and ManageSieve also accept the mailbox's app passwords.
-        if matches!(result, Ok(LoginCheck::Rejected)) {
-            match app_password(&self.pool, &self.policy, login, password).await {
-                Ok(Some(verified)) => result = Ok(verified),
-                Ok(None) => {}
-                // No verdict: the password may be an app password, so this is
-                // not a failed attempt (the callers do not count it).
-                Err(error) => result = Err(error),
+        let started = std::time::Instant::now();
+        let (pool, policy) = (self.pool.clone(), self.policy.clone());
+        let (login, password) = (login.to_owned(), Zeroizing::new(password.to_vec()));
+        // Own task holding the permit: a dropped login (deadline, disconnect)
+        // cannot free the slot while its blocking hash still runs.
+        let work = tokio::spawn(async move {
+            let _permit = permit;
+            let mut result = authenticate(&pool, &policy, &login, &password, tls).await;
+            // IMAP and ManageSieve also accept the mailbox's app passwords.
+            if matches!(result, Ok(LoginCheck::Rejected)) {
+                match app_password(&pool, &policy, &login, &password).await {
+                    Ok(Some(verified)) => result = Ok(verified),
+                    Ok(None) => {}
+                    // No verdict: the password may be an app password, so this is
+                    // not a failed attempt (the callers do not count it).
+                    Err(error) => result = Err(error),
+                }
             }
-        }
-        // The padding below only sleeps: free the hashing slot first.
-        drop(permit);
+            result
+        });
+        // The slot is free once the task ends; the padding below only sleeps.
+        let result = work.await.unwrap_or(Err(PassdbError::Unavailable));
         // Same answer time for hits, misses and cheap imported hashes.
         crate::admin_session::pad_verification(started).await;
         result

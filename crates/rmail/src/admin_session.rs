@@ -499,6 +499,21 @@ impl SessionStore {
         code: Option<&str>,
         now_ms: u64,
     ) -> Result<(), SessionError> {
+        self.confirm_factors_with_code(lookup, username, password, code, now_ms)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::confirm_factors`]; `Ok(true)` when a two-factor code was
+    /// checked, `Ok(false)` when the account had no second factor.
+    async fn confirm_factors_with_code(
+        &self,
+        lookup: &dyn AdminUserLookup,
+        username: &str,
+        password: Option<&[u8]>,
+        code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<bool, SessionError> {
         let password = password
             .filter(|password| !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES)
             .ok_or(SessionError::InvalidPassword)?;
@@ -513,8 +528,8 @@ impl SessionStore {
             Ok(None) => return Err(SessionError::InvalidCredentials),
             Err(error) => return release(error),
         }
-        match lookup.totp(username).await {
-            Ok(None) => {}
+        let checked_code = match lookup.totp(username).await {
+            Ok(None) => false,
             Ok(Some(secret)) => {
                 // The password was right: asking for the code is no failure.
                 let Some(code) = code.filter(|code| !code.is_empty()) else {
@@ -524,15 +539,15 @@ impl SessionStore {
                     return Err(SessionError::InvalidCredentials);
                 };
                 match lookup.totp_accept(username, step).await {
-                    Ok(true) => {}
+                    Ok(true) => true,
                     Ok(false) => return Err(SessionError::InvalidCredentials),
                     Err(()) => return release(SessionError::Verifier),
                 }
             }
             Err(()) => return release(SessionError::Verifier),
-        }
+        };
         self.clear_failures(&key);
-        Ok(())
+        Ok(checked_code)
     }
 
     /// Count a passkey sign-in attempt per client against the login
@@ -1218,9 +1233,9 @@ async fn totp_disable(
     let password = request.password.map(zeroize::Zeroizing::new);
     // Both factors under one throttle reservation: a right password must not
     // reset the counter that limits code guesses.
-    if let Err(error) = state
+    match state
         .store
-        .confirm_factors(
+        .confirm_factors_with_code(
             state.lookup.as_ref(),
             &username,
             password.as_ref().map(|p| p.as_bytes()),
@@ -1229,12 +1244,10 @@ async fn totp_disable(
         )
         .await
     {
-        return error_response(error);
-    }
-    match state.lookup.totp(&username).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
-        Err(()) => return error_response(SessionError::Verifier),
+        Ok(true) => {}
+        // No factor when the password was checked: never clear one enrolled since.
+        Ok(false) => return StatusCode::NO_CONTENT.into_response(),
+        Err(error) => return error_response(error),
     }
     match state.lookup.set_totp(&username, None).await {
         Ok(true) => {
@@ -2212,7 +2225,8 @@ mod tests {
         const ENROLLED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
         *lookup.totp.lock().unwrap() = Some(ENROLLED.into());
         let app = Arc::new(SessionWebState::new(store, lookup.clone())).router();
-        let body = json!({ "code": "000000", "password": "correct horse battery" });
+        // Never a valid code, whatever the clock says.
+        let body = json!({ "code": "wrong!", "password": "correct horse battery" });
         let mut last = StatusCode::OK;
         for _ in 0..=SessionLimits::default().max_failures {
             let request = Request::builder()
