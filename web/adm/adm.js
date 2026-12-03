@@ -2291,7 +2291,7 @@
       id: box.address,
       name: box.name || box.address.split("@")[0],
       address: box.address,
-      type: t(box.redirect_only ? "forward only" : box.redirect_to ? "mailbox + forward" : "mailbox"),
+      type: t(box.resource ? box.resource : box.redirect_only ? "forward only" : box.redirect_to ? "mailbox + forward" : "mailbox"),
       quota: quotaPercent(usage.get(box.address)),
       activity: lastActivity(box),
       state: box.disabled ? "disabled" : box.expired ? "expired" : "active",
@@ -2489,7 +2489,8 @@
         ["Display name", box.name || "-"],
         ["Email address", address],
         ["State", t(box.disabled ? "disabled" : box.expired ? "expired" : "active")],
-        ["Type", t(box.redirect_only ? "forward only" : "mailbox")],
+        ["Type", t(box.resource ? box.resource : box.redirect_only ? "forward only" : "mailbox")],
+        ...(box.resource ? [["Capacity", box.capacity ? String(box.capacity) : "-"]] : []),
         ["Quota", used && used.limit_bytes ? `${fmtBytes(used.used_bytes)} / ${fmtBytes(used.limit_bytes)} (${quotaPercent(used)})` : used ? fmtBytes(used.used_bytes) : "-"],
         ["Created", detail.created ? fmtTime(detail.created) : t("unknown")],
         ["Last activity", lastActivity(box)],
@@ -4341,6 +4342,18 @@
     // Domain admins cannot hand out this flag; the server refuses it from them.
     const domainAdmin = domainSession() ? null : checkbox(wrapper, "Domain administrator", Boolean(box.domain_admin));
     const disabled = checkbox(wrapper, "Disabled (no sign-in, no mail)", Boolean(box.disabled));
+    const resource = document.createElement("select");
+    resource.className = "mt-select";
+    for (const [value, label] of [["", "Normal mailbox"], ["room", "Room"], ["equipment", "Equipment"]]) {
+      const option = node("option", "", t(label));
+      option.value = value;
+      resource.appendChild(option);
+    }
+    resource.value = box.resource || "";
+    field(wrapper, "Resource", resource, "A room or equipment books itself: invitations from users of its domain are accepted when the slot is free and declined when it is taken. A new resource gets a random password nobody knows, so it cannot sign in.");
+    const capacity = field(wrapper, "Capacity", input("number", box.capacity || ""), "Optional, for rooms: how many people fit.");
+    capacity.min = "0";
+    capacity.max = "100000";
     showDialog({
       title: row ? `Edit ${row.address}` : "New mailbox",
       body: wrapper,
@@ -4359,6 +4372,13 @@
         };
         if (domainAdmin) body.domain_admin = domainAdmin.checked;
         if (password.value) body.password = password.value;
+        body.resource = resource.value;
+        body.capacity = resource.value ? Number(capacity.value) || 0 : 0;
+        // Nobody signs in as a new resource: a random password nobody sees.
+        if (!row && resource.value && !password.value) {
+          const bytes = crypto.getRandomValues(new Uint8Array(32));
+          body.password = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+        }
         try {
           await api("/mailboxes", "POST", body);
           password.value = "";
