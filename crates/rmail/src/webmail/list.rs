@@ -690,7 +690,13 @@ fn search_one(
 ) -> Option<Option<Value>> {
     let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| has_word(text, w));
     let head = head_of(message);
-    *budget = budget.checked_sub(head.len() as u64)?;
+    // What head_of read: the header prefix of the file, not just the header.
+    let read = if message.raw.is_empty() {
+        HEADER_PREFIX_BYTES.min(message.size)
+    } else {
+        head.len() as u64
+    };
+    *budget = budget.checked_sub(read)?;
     let fields = crate::mime::header_fields(&head);
     let field = |name: &str| {
         fold(

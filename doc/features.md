@@ -111,7 +111,8 @@
   ignoring case and accents, so "muller" finds "Müller" and "invoic" finds
   "invoices" but "port" does not find "report"; an advanced search form, text
   attachments searched too (not PDFs), the text of large mail too (up to
-  64 MiB, attachments not decoded), newest first across folders, 200 hits a
+  64 MiB, attachments not decoded; the first 1 MiB of text and of text
+  attachments each), newest first across folders, 200 hits a
   page with "Search older mail" going on from the last one, matching
   contacts, events and tasks shown above the mail hits; a new search cancels
   the one still running),

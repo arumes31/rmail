@@ -421,9 +421,14 @@ function searchCount() {
 }
 
 // The next page of the search on screen: older mail after the last hit.
-export async function searchMore() {
-  const search = state.search;
-  if (!search?.next || searchAbort) return;
+// False when none can start now (nothing more, or a search is running).
+export function searchMore() {
+  if (!state.search?.next || searchAbort) return false;
+  loadMoreResults(state.search);
+  return true;
+}
+
+async function loadMoreResults(search) {
   const abort = new AbortController();
   searchAbort = abort;
   try {

@@ -439,9 +439,9 @@ export function renderList() {
     const more = node("button", "mt-btn mt-btn--link", t("Search older mail"));
     more.type = "button";
     more.addEventListener("click", () => {
+      if (!searchMore()) return;
       more.disabled = true;
       more.textContent = t("Searching…");
-      searchMore();
     });
     list.appendChild(more);
   }
