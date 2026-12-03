@@ -409,6 +409,46 @@ impl Maildir {
         Ok(())
     }
 
+    /// Put a message back under its own Maildir file `name` (a restore from
+    /// a backup): `write` creates `tmp/<unique>`, which is then renamed into
+    /// `new/` or `cur/`, never over an existing file. Only the standard flags
+    /// are kept; keyword letters index a keywords file that is not restored.
+    /// Call [`Self::sync`] after a batch.
+    pub fn restore(
+        &self,
+        name: &str,
+        location: MaildirLocation,
+        write: impl FnOnce(&Path) -> Result<(), MaildirError>,
+    ) -> Result<PathBuf, MaildirError> {
+        if name.is_empty()
+            || name.len() > 255
+            || name.starts_with('.')
+            || name.contains(['/', '\\'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(MaildirError::InvalidRoot);
+        }
+        let (unique, flags) = parse_name(name, MAX_FLAG_COUNT);
+        let target = match location {
+            MaildirLocation::New => self.root.join("new").join(&unique),
+            MaildirLocation::Cur => {
+                let flags: String = flags.iter().filter(|f| "DFPRST".contains(**f)).collect();
+                self.root.join("cur").join(format!("{unique}:2,{flags}"))
+            }
+        };
+        let tmp = self.root.join("tmp").join(&unique);
+        write(&tmp)?;
+        if fs::symlink_metadata(&target).is_ok() {
+            let _ = fs::remove_file(&tmp);
+            return Err(MaildirError::Conflict);
+        }
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err(MaildirError::Io);
+        }
+        Ok(target)
+    }
+
     /// Make the renames and removals in `new/` and `cur/` durable (once
     /// after a batch; [`Self::set_flags`] and [`Self::remove`] do not).
     pub fn sync(&self) {

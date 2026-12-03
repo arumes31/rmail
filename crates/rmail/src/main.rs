@@ -1136,7 +1136,7 @@ async fn serve() -> Result<(), String> {
                         std::env::var(key).ok()
                     })?),
                 },
-                Some(alert_mailer),
+                Some(alert_mailer.clone()),
                 config.mail_hostname.clone(),
                 Some(pool.clone()),
                 gate_authorizer.clone(),
@@ -1206,11 +1206,21 @@ async fn serve() -> Result<(), String> {
                             )
                         })
                         .map(|backups| {
-                            let backups = std::sync::Arc::new(backups);
-                            if let Some(interval) = backup_interval {
-                                services
-                                    .spawn(backups.clone().schedule(interval, stop.subscribe()));
-                            }
+                            // A failed weekly verification mails the limit-notice admin.
+                            let alert = rmail::submit::LimitNotices::from_lookup(
+                                |key| std::env::var(key).ok(),
+                                &config.mail_hostname,
+                            )
+                            .ok()
+                            .and_then(|notices| notices.admin)
+                            .map(|to| rmail::backup_web::BackupAlert {
+                                mailer: alert_mailer.clone(),
+                                hostname: config.mail_hostname.clone(),
+                                to,
+                            });
+                            let backups = std::sync::Arc::new(backups.with_alert(alert));
+                            services
+                                .spawn(backups.clone().schedule(backup_interval, stop.subscribe()));
                             backups.router()
                         })
                         .unwrap_or_default(),

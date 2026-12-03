@@ -20,6 +20,7 @@ pub mod alias_store;
 pub mod antispam;
 mod authority_guard;
 pub mod backup;
+pub mod backup_restore;
 pub mod backup_web;
 pub mod bounce;
 pub mod clamav;
