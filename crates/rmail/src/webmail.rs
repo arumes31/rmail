@@ -1949,6 +1949,7 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
             "muller aero strasse οδοσ dz fix"
         );
         assert_eq!(fold("Plain ASCII"), "plain ascii");
+        assert_eq!(fold("Ⅻ"), "xii", "compatibility forms are lowercased");
         assert_eq!(parse_search("Café").unwrap().words, ["cafe"]);
         for (text, needle, want) in [
             ("weekly report", "report", true),
@@ -1960,6 +1961,10 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
             ("a-a-a", "a-a", true),
             ("xa-a-a", "a-a", true),
             ("x", "", true),
+            // Scripts without spaces keep substring matching.
+            ("明天会议", "会议", true),
+            ("ประชุมพรุ่งนี้", "พรุ่งนี้", true),
+            ("abc会议", "bc", false),
             ("", "a", false),
         ] {
             assert_eq!(has_word(text, needle), want, "{text:?} {needle:?}");

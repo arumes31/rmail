@@ -90,7 +90,7 @@ Status: accepted, 2026-12-03.
 
 Webmail search read every message file again for each query: slow on large
 mailboxes, stopped by its 256 MiB read budget, and it missed mail. Messages
-over 256 KiB matched on their headers only, matching was a case-sensitive
+over 256 KiB matched on their headers only, matching was a plain
 substring test after lowercasing ("muller" missed "Müller", "art" found
 "start"), and a second search got 429 while the first still ran.
 

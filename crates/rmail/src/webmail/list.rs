@@ -261,7 +261,8 @@ pub(crate) fn fold(text: &str) -> String {
         return text.to_ascii_lowercase();
     }
     let mut out = String::with_capacity(text.len());
-    for c in text.to_lowercase().nfkd() {
+    // Decomposed first, so compatibility forms (Ⅻ, ﬁ) are lowercased too.
+    for c in text.nfkd().flat_map(char::to_lowercase) {
         match c {
             _ if unicode_normalization::char::is_combining_mark(c) => {}
             'ß' => out.push_str("ss"),
@@ -280,14 +281,16 @@ pub(crate) fn fold(text: &str) -> String {
     out
 }
 
-/// `needle` occurs in `text` where a word starts (or the needle itself
-/// starts with a non-word character): "art" finds "Article", not "start";
-/// "invoic" still finds "invoices". Both are [`fold`]ed.
-/// shortcut: scripts without spaces (CJK) match only at the start of a run
-/// of letters; a tokenizer per script would fix that.
+/// `needle` occurs in `text` where a word starts: "art" finds "Article",
+/// not "start"; "invoic" still finds "invoices". A needle starting with a
+/// non-word character or in a script written without spaces (Chinese,
+/// Japanese, Korean, Thai...) matches anywhere. Both are [`fold`]ed.
 pub(crate) fn has_word(text: &str, needle: &str) -> bool {
     let word = |c: char| c.is_alphanumeric();
-    let anywhere = !needle.chars().next().is_some_and(word);
+    let anywhere = needle
+        .chars()
+        .next()
+        .is_none_or(|c| !word(c) || unspaced(c));
     let mut from = 0;
     while let Some(i) = text[from..].find(needle) {
         let at = from + i;
@@ -297,6 +300,18 @@ pub(crate) fn has_word(text: &str, needle: &str) -> bool {
         from = at + text[at..].chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+/// A letter of a script written without spaces between words (Han, kana,
+/// Hangul, Thai, Lao, Khmer, Myanmar); `UNSPACED` in web-reader.js.
+fn unspaced(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1100..=0x11FF | 0x1780..=0x17FF
+        | 0x19E0..=0x19FF | 0x2E80..=0x2FDF | 0x3005..=0x3007 | 0x3021..=0x3029
+        | 0x3038..=0x303B | 0x3040..=0x30FF | 0x3130..=0x318F | 0x31F0..=0x31FF
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA960..=0xA97F | 0xA9E0..=0xA9FF
+        | 0xAA60..=0xAA7F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFF66..=0xFFDC
+        | 0x20000..=0x3FFFF)
 }
 
 /// A parsed search query: every term must match (AND). Values are [`fold`]ed.

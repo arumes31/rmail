@@ -598,48 +598,65 @@ function unsubscribeFrom(links) {
 // At most this many marks: a one-letter term in a huge body would freeze the tab.
 const MAX_MARKS = 1000;
 function highlight(root, terms) {
-  let left = MAX_MARKS;
-  for (const term of terms || []) left = highlightOne(root, term, left);
-}
-
-// Returns how many marks are still allowed.
-function highlightOne(root, term, left) {
-  const needle = fold((term || "").trim());
-  if (!needle || left <= 0) return left;
-  const word = /[\p{L}\p{N}]/u;
-  const anywhere = !word.test(needle[0]);
+  const needles = (terms || []).map((term) => fold(term.trim())).filter(Boolean);
+  if (!needles.length) return;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const texts = [];
   for (let item = walker.nextNode(); item; item = walker.nextNode()) texts.push(item);
+  let left = MAX_MARKS;
   for (const item of texts) {
     if (left <= 0) break;
-    if (item.parentNode.nodeName === "MARK") continue; // marked by an earlier term
     const value = item.nodeValue;
-    // The folded text, and for each of its code units where it came from.
+    // The folded text, and for each of its code units the source character's
+    // start and end, so a match ending inside "ß"→"ss" still marks the ß.
     let folded = "";
-    const origin = [];
+    const starts = [];
+    const ends = [];
     let index = 0;
     for (const char of value) {
       const part = fold(char);
-      for (let i = 0; i < part.length; i++) origin.push(index);
+      for (let i = 0; i < part.length; i++) {
+        starts.push(index);
+        ends.push(index + char.length);
+      }
       folded += part;
       index += char.length;
     }
-    origin.push(value.length);
+    // Every term's matches in this node first, then one split: an earlier
+    // mark must not make a later term's match look like a word start.
+    const ranges = [];
+    for (const needle of needles) {
+      const anywhere = !wordChar(needle, 0) || unspaced(needle, 0);
+      for (let at = folded.indexOf(needle); at >= 0; at = folded.indexOf(needle, at + 1)) {
+        if (anywhere || at === 0 || !wordChar(folded, before(folded, at))) {
+          ranges.push([starts[at], ends[at + needle.length - 1]]);
+        }
+      }
+    }
+    if (!ranges.length) continue;
+    ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
     const parts = document.createDocumentFragment();
     let from = 0;
-    for (let at = folded.indexOf(needle); at >= 0 && left > 0; at = folded.indexOf(needle, at + 1)) {
-      if (!anywhere && at > 0 && word.test(folded[at - 1])) continue;
-      const start = origin[at];
-      if (start < from) continue;
-      const end = origin[at + needle.length];
+    for (const [start, end] of ranges) {
+      if (start < from || left <= 0) continue;
       parts.append(value.slice(from, start), node("mark", "", value.slice(start, end)));
       left--;
       from = end;
     }
-    if (!from) continue;
     parts.append(value.slice(from));
     item.replaceWith(parts);
   }
-  return left;
+}
+
+// As the server's `has_word` (webmail/list.rs): whole code points, and
+// scripts written without spaces match anywhere.
+const WORD = /[\p{L}\p{N}]/u;
+const UNSPACED = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]/u;
+const codePoint = (text, at) => String.fromCodePoint(text.codePointAt(at));
+const wordChar = (text, at) => WORD.test(codePoint(text, at));
+const unspaced = (text, at) => UNSPACED.test(codePoint(text, at));
+// Index of the code point before `at` (a surrogate pair counts as one).
+function before(text, at) {
+  const low = text.charCodeAt(at - 1);
+  return at >= 2 && low >= 0xdc00 && low <= 0xdfff ? at - 2 : at - 1;
 }
