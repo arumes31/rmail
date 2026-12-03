@@ -826,6 +826,15 @@ impl MaildirSink {
         result
     }
 
+    /// A resource's calendar changes only through bookings submitted here
+    /// ([`crate::resources`]), never through delivered mail; a failed lookup
+    /// counts as a resource.
+    fn resource(&self, owner: &str) -> bool {
+        self.directory
+            .as_ref()
+            .is_some_and(|d| !matches!(d.is_resource(owner), Ok(false)))
+    }
+
     fn deliver_direct(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
         let (address, maildir_path) = match self.resolve(address) {
             Ok(resolved) => resolved,
@@ -846,6 +855,7 @@ impl MaildirSink {
         if !junk
             && let Some(root) = self.dav_root.clone()
             && let Ok((owner, _)) = self.resolve(address)
+            && !self.resource(&owner)
         {
             // The recipient address (maybe an alias) and the mailbox count as
             // the recipient's identities.
@@ -1635,6 +1645,60 @@ ATTENDEE;PARTSTAT={partstat}:mailto:eve@else.test\r\nEND:VEVENT\r\nEND:VCALENDAR
         // The answer is still delivered as mail.
         let maildir = mail_root.join("example.test").join("bob").join("Maildir");
         assert_eq!(files(&maildir), 1);
+    }
+
+    #[test]
+    fn delivered_mail_never_changes_a_resource_calendar() {
+        struct Rooms;
+        impl crate::mx::RecipientDirectory for Rooms {
+            fn route(&self, address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
+                Ok(crate::mx::Route::Deliver(vec![address.to_owned()]))
+            }
+            fn is_local_domain(&self, _: &str) -> Result<bool, crate::mx::LookupError> {
+                Ok(true)
+            }
+            fn is_resource(&self, address: &str) -> Result<bool, crate::mx::LookupError> {
+                Ok(address == "room@example.test")
+            }
+        }
+        let (root, mail_root) = root();
+        let dav = root.path().join("dav");
+        let event = dav.join("room@example.test/calendars/default/m1.ics");
+        std::fs::create_dir_all(event.parent().unwrap()).unwrap();
+        let booked = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:m1\r\nSEQUENCE:0\r\n\
+DTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\nORGANIZER:mailto:ann@example.test\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:room@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(&event, booked).unwrap();
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_dav_root(Some(dav))
+            .with_directory(Arc::new(Rooms))
+            .with_reply_authserv(Some("mx.example.test".into()));
+        // The organiser's own calendar here has the update, which would
+        // prove it for anyone else's copy (see `itip::apply_update`).
+        let update = "BEGIN:VEVENT\r\nUID:m1\r\nSEQUENCE:5\r\n\
+DTSTART:20261102T150000Z\r\nDTEND:20261102T160000Z\r\nORGANIZER:mailto:ann@example.test\r\n\
+ATTENDEE:mailto:room@example.test\r\nEND:VEVENT\r\n";
+        let ann = root.path().join("dav/ann@example.test/calendars/default");
+        std::fs::create_dir_all(&ann).unwrap();
+        std::fs::write(
+            ann.join("m1.ics"),
+            format!("BEGIN:VCALENDAR\r\n{update}END:VCALENDAR\r\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(mail_root.join("example.test/ann/Maildir")).unwrap();
+        // Delivered updates and cancels leave the booking alone.
+        for method in ["REQUEST", "CANCEL"] {
+            let mail = format!(
+                "From: ann@example.test\r\nContent-Type: text/calendar; method={method}\r\n\r\n\
+BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
+            );
+            assert_eq!(
+                sink.deliver("room@example.test", mail.as_bytes()),
+                DeliveryResult::Delivered
+            );
+            assert_eq!(std::fs::read_to_string(&event).unwrap(), booked);
+        }
     }
 
     #[test]

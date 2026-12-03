@@ -61,6 +61,11 @@ pub trait RecipientDirectory: Send + Sync {
     fn may_send_as(&self, _sender: &str, _user: &str) -> Result<bool, LookupError> {
         Ok(false)
     }
+    /// Whether the mailbox `address` is a resource (room, equipment) that
+    /// books itself ([`crate::resources`]).
+    fn is_resource(&self, _address: &str) -> Result<bool, LookupError> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -298,6 +303,16 @@ impl RecipientDirectory for PgDirectory {
         Ok(redirect
             .flatten()
             .is_some_and(|list| list.split(',').any(|t| t.trim().eq_ignore_ascii_case(user))))
+    }
+
+    fn is_resource(&self, address: &str) -> Result<bool, LookupError> {
+        self.block(
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM rmail.mailbox_resources WHERE address = lower($1))",
+            )
+            .bind(address)
+            .fetch_one(&self.pool),
+        )
     }
 }
 

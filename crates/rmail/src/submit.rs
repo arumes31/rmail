@@ -50,6 +50,9 @@ pub struct SubmitServices {
     /// The MX's authserv-id (`MAIL_HOSTNAME`): submitted copies claiming it
     /// are dropped, so no account can forge our DMARC verdict.
     pub authserv_id: String,
+    /// CalDAV data root: invitations to resource mailboxes book them
+    /// ([`crate::resources`]); none turns that off.
+    pub dav_root: Option<std::path::PathBuf>,
 }
 
 /// Outbound scanning with the inbound rspamd/ClamAV configuration.
@@ -1125,7 +1128,44 @@ impl SubmitSink {
             }
         }
         self.copy_to_sent(message);
+        self.book_resources(&targets, message);
         DeliveryResult::Delivered
+    }
+
+    /// Resource mailboxes invited by the queued `message` answer for
+    /// themselves; their REPLYs are queued to the organiser. The identity is
+    /// this session's grant, never a header. Best effort: the mail is sent.
+    fn book_resources(&self, recipients: &[String], message: &[u8]) {
+        let (Some(root), Some(account)) = (&self.services.dav_root, &self.account) else {
+            return;
+        };
+        let directory = &self.services.directory;
+        let bookings = crate::resources::book_submitted(
+            root,
+            &account.address,
+            |a| matches!(directory.may_send_as(a, &account.address), Ok(true)),
+            recipients,
+            |a| matches!(directory.is_resource(a), Ok(true)),
+            message,
+            crate::util::unix_now(),
+        );
+        for booking in &bookings {
+            let to = [booking.organizer.clone()];
+            if self
+                .services
+                .queue
+                .publish(Some(&booking.resource), &to, &booking.reply)
+                .is_err()
+            {
+                eprintln!(
+                    "submission: reply of resource {} not queued",
+                    booking.resource
+                );
+            }
+        }
+        if !bookings.is_empty() {
+            self.services.wake.notify_one();
+        }
     }
 }
 

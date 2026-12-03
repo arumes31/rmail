@@ -974,10 +974,12 @@ pub enum DavReportQuery {
     AddressbookQuery(AddressbookQuery),
     AddressbookMultiget(AddressbookMultiget),
     SyncCollection(SyncCollectionQuery),
+    /// CALDAV:free-busy-query (RFC 4791 7.10): the time range asked for.
+    FreeBusyQuery(TimeRangeFilter),
 }
 
 impl DavReportQuery {
-    /// Parse any of the 5 supported REPORT XML bodies.
+    /// Parse any of the 6 supported REPORT XML bodies.
     pub fn parse_xml(xml: &str) -> Result<Self, DavError> {
         let root = parse_xml(xml)?;
         let name = root.qname.local_name.as_str();
@@ -987,6 +989,16 @@ impl DavReportQuery {
             "addressbook-query" => Self::parse_addressbook_query(&root),
             "addressbook-multiget" => Self::parse_addressbook_multiget(&root),
             "sync-collection" => Self::parse_sync_collection(&root),
+            "free-busy-query" => Ok(Self::FreeBusyQuery(TimeRangeFilter {
+                start: root
+                    .find_child("urn:ietf:params:xml:ns:caldav", "time-range")
+                    .and_then(|tr| tr.attr("start"))
+                    .map(str::to_owned),
+                end: root
+                    .find_child("urn:ietf:params:xml:ns:caldav", "time-range")
+                    .and_then(|tr| tr.attr("end"))
+                    .map(str::to_owned),
+            })),
             other => Err(DavError::UnsupportedMediaType(format!(
                 "Unsupported REPORT root element: <{other}>"
             ))),

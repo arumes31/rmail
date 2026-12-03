@@ -1296,6 +1296,12 @@ fn dispatch(
             if !dir.is_dir() {
                 return StatusCode::NOT_FOUND.into_response();
             }
+            if let crate::dav::DavReportQuery::FreeBusyQuery(range) = &query {
+                return match kind {
+                    Kind::Calendar => free_busy_report(&dir, range),
+                    Kind::Contacts => StatusCode::FORBIDDEN.into_response(),
+                };
+            }
             let names_of = |hrefs: &[String]| -> Vec<String> {
                 hrefs
                     .iter()
@@ -1345,6 +1351,8 @@ fn dispatch(
                         None => return invalid_sync_token(),
                     }
                 }
+                // Answered above.
+                crate::dav::DavReportQuery::FreeBusyQuery(_) => (Vec::new(), false, false),
             };
             let mut responses: Vec<String> = Vec::new();
             for name in wanted {
@@ -1504,6 +1512,45 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
     }
 }
 
+/// Longest range a free-busy-query covers; a longer one is cut there.
+const MAX_FREE_BUSY_DAYS: i64 = 366;
+
+/// CALDAV:free-busy-query (RFC 4791 7.10) on the calendar `dir`: its busy
+/// time in the range as one VFREEBUSY (200 text/calendar, no multistatus).
+fn free_busy_report(dir: &Path, range: &crate::dav::TimeRangeFilter) -> Response {
+    let at = |v: &Option<String>| {
+        v.as_deref()
+            .filter(|v| v.trim().ends_with('Z'))
+            .and_then(|v| crate::ical_tz::instant(v, None))
+    };
+    let Some(from) = at(&range.start) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let longest = jiff::SignedDuration::from_hours(24 * MAX_FREE_BUSY_DAYS);
+    let Ok(cap) = from.checked_add(longest) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let to = at(&range.end).map_or(cap, |end| end.min(cap));
+    if to <= from {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(list) = items(dir, Kind::Calendar) else {
+        return StatusCode::INSUFFICIENT_STORAGE.into_response();
+    };
+    let texts: Vec<String> = list
+        .iter()
+        .map(|i| String::from_utf8_lossy(&i.bytes).into_owned())
+        .collect();
+    let busy = crate::freebusy::texts_busy(texts.iter().map(String::as_str), from, to, None);
+    let mut response =
+        crate::freebusy::vfreebusy(&busy, from, to, jiff::Timestamp::now()).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(Kind::Calendar.content_type()),
+    );
+    response
+}
+
 /// The client mails invitations itself: its User-Agent contains one of `agents`.
 fn schedules_itself(agents: &[String], headers: &HeaderMap) -> bool {
     let agent = headers
@@ -1549,20 +1596,32 @@ fn schedule(
     old: Option<&str>,
     new: Option<&str>,
 ) {
-    let Some((services, runtime)) = state.submit.get().cloned() else {
-        return;
-    };
+    if let Some(submit) = state.submit.get().cloned() {
+        send_scheduling(submit, &state.root, user, Arc::new(grant), path, old, new);
+    }
+}
+
+/// [`schedule`] with the given submission services: also for the web
+/// client's calendar ([`crate::pim`]).
+pub(crate) fn send_scheduling(
+    (services, runtime): (crate::submit::SubmitServices, tokio::runtime::Handle),
+    root: &Path,
+    user: &str,
+    grant: Arc<crate::smtp_auth::SmtpAuthGrant>,
+    path: &Path,
+    old: Option<&str>,
+    new: Option<&str>,
+) {
     let owns = |address: &str| {
         address == user || matches!(services.directory.may_send_as(address, user), Ok(true))
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let mails = plan_change(&state.root, user, path, old, new, now, owns);
+    let mails = plan_change(root, user, path, old, new, now, owns);
     if mails.is_empty() {
         return;
     }
-    let grant = Arc::new(grant);
     let user = user.to_owned();
     let handle = runtime.clone();
     drop(handle.spawn_blocking(move || {
@@ -2155,6 +2214,68 @@ xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag/><c:calendar-data/>
         assert!(
             text.contains("missing.ics</d:href><d:status>HTTP/1.1 404"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn free_busy_query_answers_a_vfreebusy() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ann@x.test/calendars/work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.ics"),
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Private\r\n\
+DTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+        let state = state(root.path());
+        let report = |user: &str, range: &str| {
+            let body = format!(
+                "<?xml version=\"1.0\"?><C:free-busy-query xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+<C:time-range {range}/></C:free-busy-query>"
+            );
+            dispatch(
+                &state,
+                user,
+                &Method::from_bytes(b"REPORT").unwrap(),
+                &Target::Collection(Kind::Calendar, "ann@x.test".into(), "work".into()),
+                &HeaderMap::new(),
+                &Bytes::from(body),
+            )
+        };
+        let got = report(
+            "ann@x.test",
+            "start=\"20261102T000000Z\" end=\"20261103T000000Z\"",
+        );
+        assert_eq!(got.status(), StatusCode::OK);
+        assert!(
+            got.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/calendar")
+        );
+        let text = body_text(got);
+        assert!(text.contains("BEGIN:VFREEBUSY"), "{text}");
+        assert!(text.contains("DTSTART:20261102T000000Z\r\nDTEND:20261103T000000Z"));
+        assert!(text.contains("FREEBUSY;FBTYPE=BUSY:20261102T090000Z/20261102T100000Z"));
+        assert!(!text.contains("Private"));
+        // No start, or an end before it: refused.
+        assert_eq!(
+            report("ann@x.test", "end=\"20261103T000000Z\"").status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            report(
+                "ann@x.test",
+                "start=\"20261103T000000Z\" end=\"20261102T000000Z\""
+            )
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Someone else's (unshared) calendar: forbidden.
+        assert_eq!(
+            report("bob@x.test", "start=\"20261102T000000Z\"").status(),
+            StatusCode::FORBIDDEN
         );
     }
 
