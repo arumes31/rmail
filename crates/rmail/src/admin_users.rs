@@ -9,6 +9,7 @@
 //! rmail admin totp-reset <username>   # turn two-factor sign-in off
 //! rmail admin role <username> admin|viewer
 //! rmail admin role <username> domain <domain>[,<domain>...]
+//! rmail admin notify <username> <address>|off   # certificate notices, critical alerts
 //! rmail admin list
 //! ```
 //!
@@ -28,7 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::admin_session::{AdminRecord, AdminUserLookup, LookupFuture, RecordFuture};
 
-pub const USAGE: &str = "usage: rmail admin add <username> | passwd <username> | role <username> admin|viewer|domain <domain>[,<domain>...] | disable <username> | enable <username> | delete <username> | totp-reset <username> | list";
+pub const USAGE: &str = "usage: rmail admin add <username> | passwd <username> | role <username> admin|viewer|domain <domain>[,<domain>...] | disable <username> | enable <username> | delete <username> | totp-reset <username> | notify <username> <address>|off | list";
 /// SHA512-CRYPT rounds for new admin hashes; also the verification cap.
 pub const HASH_ROUNDS: u32 = 100_000;
 pub const MAX_USERNAME_BYTES: usize = 64;
@@ -47,6 +48,25 @@ pub fn normalize_username(username: &str) -> Option<String> {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
         });
     valid.then_some(username)
+}
+
+/// Normalize an admin notice address: trimmed, domain lowercased; `""` and
+/// `off` remove it. Same rule as the alert addresses (nothing that could
+/// break a mail header).
+pub fn normalize_notify_email(raw: &str) -> Result<Option<String>, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let address = match raw.rsplit_once('@') {
+        Some((local, domain)) => format!("{local}@{}", domain.to_ascii_lowercase()),
+        None => raw.to_owned(),
+    };
+    if crate::alerting::valid_address(&address) {
+        Ok(Some(address))
+    } else {
+        Err("the notice address must be one valid mail address")
+    }
 }
 
 /// Policy for new or changed admin passwords.
@@ -224,6 +244,8 @@ pub enum AdminCommand {
     Role(String, &'static str),
     /// Domain admin: mailboxes and aliases of these domains only.
     DomainRole(String, Vec<String>),
+    /// Notice address for certificate notices and critical alerts; `None` removes it.
+    Notify(String, Option<String>),
     List,
 }
 
@@ -273,6 +295,9 @@ pub fn parse(args: &[OsString]) -> Result<AdminCommand, String> {
         ["admin", "role", user, "domain", domains] => {
             AdminCommand::DomainRole(name(user)?, parse_domains(domains.split(','))?)
         }
+        ["admin", "notify", user, address] => {
+            AdminCommand::Notify(name(user)?, normalize_notify_email(address)?)
+        }
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -307,12 +332,12 @@ pub async fn run(args: &[OsString]) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     let changed = match &command {
         AdminCommand::List => {
-            type ListRow = (String, String, bool, String, Option<String>, String);
+            type ListRow = (String, String, bool, String, Option<String>, String, String);
             let rows: Vec<ListRow> = sqlx::query_as(
                 "SELECT username,role,disabled,
                     to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
                     to_char(last_login_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
-                    array_to_string(domains,',')
+                    array_to_string(domains,','), coalesce(notify_email,'-')
                  FROM rmail.admin_users ORDER BY username",
             )
             .fetch_all(&mut db)
@@ -320,10 +345,10 @@ pub async fn run(args: &[OsString]) -> Result<(), String> {
             .map_err(failed)?;
             writeln!(
                 out,
-                "username\trole\tdisabled\tcreated\tlast_login\tdomains"
+                "username\trole\tdisabled\tcreated\tlast_login\tdomains\tnotify"
             )
             .map_err(|_| "write failed")?;
-            for (username, role, disabled, created, last_login, domains) in rows {
+            for (username, role, disabled, created, last_login, domains, notify) in rows {
                 let last_login = last_login.unwrap_or_else(|| "-".to_owned());
                 let domains = if domains.is_empty() {
                     "-".to_owned()
@@ -332,7 +357,7 @@ pub async fn run(args: &[OsString]) -> Result<(), String> {
                 };
                 writeln!(
                     out,
-                    "{username}\t{role}\t{disabled}\t{created}\t{last_login}\t{domains}"
+                    "{username}\t{role}\t{disabled}\t{created}\t{last_login}\t{domains}\t{notify}"
                 )
                 .map_err(|_| "write failed")?;
             }
@@ -401,6 +426,19 @@ pub async fn run(args: &[OsString]) -> Result<(), String> {
                 "admin user {user} is now domain admin of {}",
                 domains.join(", ")
             )
+        }
+        AdminCommand::Notify(user, address) => {
+            update(
+                &mut db,
+                "UPDATE rmail.admin_users SET notify_email=NULLIF($2,''),updated_at=clock_timestamp() WHERE username=$1",
+                user,
+                Some(address.as_deref().unwrap_or("")),
+            )
+            .await?;
+            match address {
+                Some(address) => writeln!(out, "admin user {user} gets notices at {address}"),
+                None => writeln!(out, "admin user {user} gets no notices"),
+            }
         }
     };
     changed.map_err(|_| "write failed".to_owned())
@@ -575,12 +613,20 @@ async fn list_admins(
     )
     .fetch_all(&state.pool)
     .await;
+    // Before migration 0056 there are no notice addresses: list without them.
+    let notify: std::collections::HashMap<String, Option<String>> =
+        sqlx::query_as("SELECT username, notify_email FROM rmail.admin_notify_list()")
+            .fetch_all(&state.pool)
+            .await
+            .map(|rows: Vec<(String, Option<String>)>| rows.into_iter().collect())
+            .unwrap_or_default();
     match rows {
         Ok(rows) => {
             let admins: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|(username, disabled, created, last_login, role, domains)| {
                     serde_json::json!({
+                        "notify_email": notify.get(&username).cloned().flatten(),
                         "username": username,
                         "disabled": disabled,
                         "created_at": created,
@@ -606,6 +652,9 @@ struct SaveAdmin {
     /// The domains a `domain` admin manages.
     #[serde(default)]
     domains: Option<Vec<String>>,
+    /// Notice address; absent keeps it, `""` removes it.
+    #[serde(default)]
+    notify_email: Option<String>,
 }
 
 async fn save_admin(
@@ -649,6 +698,11 @@ async fn save_admin(
     } else if request.domains.is_some() {
         return web_reply(StatusCode::BAD_REQUEST, "domains need role domain");
     }
+    let notify_email = match request.notify_email.as_deref().map(normalize_notify_email) {
+        Some(Ok(address)) => Some(address),
+        Some(Err(problem)) => return web_reply(StatusCode::BAD_REQUEST, problem),
+        None => None,
+    };
     let password_changed = request.password.is_some();
     let hash = match request.password.map(|p| Zeroizing::new(p.into_bytes())) {
         Some(password) => {
@@ -679,6 +733,13 @@ async fn save_admin(
                 .execute(&mut *tx)
                 .await?;
         }
+        if let Some(address) = &notify_email {
+            sqlx::query("SELECT rmail.admin_users_set_notify_email($1,$2)")
+                .bind(&username)
+                .bind(address.as_deref())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok::<bool, sqlx::Error>(created)
     }
@@ -691,7 +752,7 @@ async fn save_admin(
                 None,
                 if created { "admin.create" } else { "admin.update" },
                 &username,
-                serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed, "role": request.role, "domains": domains }),
+                serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed, "role": request.role, "domains": domains, "notify_email": notify_email }),
             )
             .await;
             (
@@ -1367,5 +1428,27 @@ mod tests {
         let many: Vec<String> = (0..101).map(|n| format!("d{n}.example")).collect();
         assert!(parse_domains(many.iter().map(String::as_str)).is_err());
         assert!(parse(&args(&["admin"])).is_err());
+        assert_eq!(
+            parse(&args(&["admin", "notify", "Ops", " Ops@Example.TEST "])),
+            Ok(AdminCommand::Notify(
+                "ops".into(),
+                Some("Ops@example.test".into())
+            ))
+        );
+        assert_eq!(
+            parse(&args(&["admin", "notify", "ops", "off"])),
+            Ok(AdminCommand::Notify("ops".into(), None))
+        );
+        for bad in [
+            "ops",
+            "a b@x.test",
+            "a@x.test\r\nBcc: c@x.test",
+            "a@b@x.test",
+        ] {
+            assert!(
+                parse(&args(&["admin", "notify", "ops", bad])).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }

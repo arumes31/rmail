@@ -1,0 +1,302 @@
+//! Degraded health and who gets the notices that never depend on the
+//! alerting settings (certificate expiry, critical alerts).
+//!
+//! Degraded means rmail serves mail but needs an operator: an expired or
+//! soon expiring certificate, an rspamd / ClamAV sidecar that does not
+//! answer, an overdue file backup. `/readyz` stays 200 and the container
+//! stays healthy; the reasons are fixed codes (no paths or hosts), since
+//! `/readyz` is reachable on the public listener too.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+/// Certificate notices start this many days before `notAfter`.
+pub const CERT_NOTICE_DAYS: i64 = 7;
+/// A backup is overdue this long after its interval (as the old compose check).
+const BACKUP_GRACE: Duration = Duration::from_secs(2 * 3600);
+/// Touched by every good file backup ([`crate::backup_web`]).
+const BACKUP_STAMP: &str = ".last-ok";
+
+#[derive(Clone, Debug)]
+pub struct Backup {
+    pub dir: PathBuf,
+    pub interval: Duration,
+}
+
+impl Backup {
+    /// `BACKUP_DIR` with `BACKUP_INTERVAL_HOURS` (1 to 720); startup refuses
+    /// other values, so anything else is simply no schedule here.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let dir = lookup("BACKUP_DIR").filter(|d| !d.trim().is_empty())?;
+        let hours = lookup("BACKUP_INTERVAL_HOURS")?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        (1..=720).contains(&hours).then(|| Self {
+            dir: PathBuf::from(dir),
+            interval: Duration::from_secs(hours * 3600),
+        })
+    }
+
+    /// Age of the last good backup's stamp; `None` while there is none.
+    fn stamp_age(&self) -> Option<Duration> {
+        let modified = std::fs::metadata(self.dir.join(BACKUP_STAMP))
+            .ok()?
+            .modified()
+            .ok()?;
+        Some(modified.elapsed().unwrap_or_default())
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    certificate_file: Option<PathBuf>,
+    backup: Option<Backup>,
+    /// Sidecars the alert loop found not answering on its last pass.
+    sidecars_down: Mutex<Vec<&'static str>>,
+}
+
+/// Shared by the HTTP health routes and the alert loop (which probes the
+/// sidecars, so a hung scanner never slows `/readyz`).
+#[derive(Clone, Default)]
+pub struct Health(Arc<Inner>);
+
+impl Health {
+    pub fn new(certificate_file: Option<PathBuf>, backup: Option<Backup>) -> Self {
+        Self(Arc::new(Inner {
+            certificate_file,
+            backup,
+            sidecars_down: Mutex::new(Vec::new()),
+        }))
+    }
+
+    pub fn set_sidecars_down(&self, names: Vec<&'static str>) {
+        *self
+            .0
+            .sidecars_down
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = names;
+    }
+
+    /// Seconds until the served certificate expires (negative: expired).
+    pub fn certificate_seconds_left(&self) -> Option<i64> {
+        certificate_seconds_left(self.0.certificate_file.as_deref()?)
+    }
+
+    pub fn backup_configured(&self) -> bool {
+        self.0.backup.is_some()
+    }
+
+    pub fn backup_overdue(&self) -> bool {
+        self.0
+            .backup
+            .as_ref()
+            .is_some_and(|b| backup_overdue(b.stamp_age(), b.interval))
+    }
+
+    /// The current reasons; blocking (reads the certificate, stats a file).
+    pub fn reasons(&self) -> Vec<&'static str> {
+        let sidecars = self
+            .0
+            .sidecars_down
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        reasons(
+            self.certificate_seconds_left(),
+            self.backup_overdue(),
+            &sidecars,
+        )
+    }
+
+    /// [`Self::reasons`] off the async workers.
+    pub async fn reasons_async(&self) -> Vec<&'static str> {
+        let health = self.clone();
+        tokio::task::spawn_blocking(move || health.reasons())
+            .await
+            .unwrap_or_default()
+    }
+}
+
+pub fn certificate_seconds_left(file: &Path) -> Option<i64> {
+    let not_after = rmail_tls::certificate_not_after(file).ok()?;
+    Some(match not_after.duration_since(SystemTime::now()) {
+        Ok(left) => left.as_secs() as i64,
+        Err(past) => -(past.duration().as_secs() as i64),
+    })
+}
+
+pub fn backup_overdue(stamp_age: Option<Duration>, interval: Duration) -> bool {
+    stamp_age.is_some_and(|age| age > interval + BACKUP_GRACE)
+}
+
+/// Degraded reason codes, in a fixed order.
+pub fn reasons(
+    certificate_left: Option<i64>,
+    backup_overdue: bool,
+    sidecars_down: &[&'static str],
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    match certificate_left {
+        Some(left) if left < 0 => reasons.push("certificate_expired"),
+        Some(left) if left <= CERT_NOTICE_DAYS * 86_400 => reasons.push("certificate_expiring"),
+        _ => {}
+    }
+    for name in sidecars_down {
+        reasons.push(match *name {
+            "rspamd" => "rspamd_down",
+            "clamav" => "clamav_down",
+            _ => continue,
+        });
+    }
+    if backup_overdue {
+        reasons.push("backup_overdue");
+    }
+    reasons
+}
+
+/// Whether today's certificate notice is still owed: from
+/// [`CERT_NOTICE_DAYS`] before expiry (and every day after it), once per
+/// UTC day.
+pub fn cert_notice_due(seconds_left: i64, today: u64, last_day: Option<u64>) -> bool {
+    seconds_left <= CERT_NOTICE_DAYS * 86_400 && last_day != Some(today)
+}
+
+/// Who gets certificate notices and critical alerts: every admin's notice
+/// address; with none, `LIMIT_NOTICE_ADMIN`, then `OUTBOUND_POSTMASTER`,
+/// then `postmaster@<hostname>`. Invalid addresses are skipped.
+pub fn notice_recipients(
+    admin_addresses: Vec<String>,
+    lookup: impl Fn(&str) -> Option<String>,
+    hostname: &str,
+) -> Vec<String> {
+    let mut admins: Vec<String> = admin_addresses
+        .into_iter()
+        .filter(|a| crate::alerting::valid_address(a))
+        .collect();
+    admins.sort();
+    admins.dedup();
+    if !admins.is_empty() {
+        return admins;
+    }
+    // `LIMIT_NOTICE_ADMIN=off` turns off limit notice copies, not these.
+    let fallback = ["LIMIT_NOTICE_ADMIN", "OUTBOUND_POSTMASTER"]
+        .into_iter()
+        .filter_map(&lookup)
+        .map(|value| value.trim().to_owned())
+        .find(|value| crate::alerting::valid_address(value))
+        .unwrap_or_else(|| format!("postmaster@{hostname}"));
+    vec![fallback]
+}
+
+/// The notice addresses of the enabled admin accounts.
+pub async fn admin_notify_addresses(pool: &sqlx::PgPool) -> Result<Vec<String>, sqlx::Error> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        sqlx::query_scalar::<_, String>("SELECT rmail.admin_notify_addresses()").fetch_all(pool),
+    )
+    .await
+    .map_err(|_| sqlx::Error::PoolTimedOut)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificate_notices_start_seven_days_ahead_once_a_day() {
+        let day = 86_400;
+        assert!(!cert_notice_due(8 * day, 100, None));
+        assert!(cert_notice_due(7 * day, 100, None));
+        assert!(cert_notice_due(3 * day, 100, Some(99)));
+        assert!(!cert_notice_due(3 * day, 100, Some(100)), "once per day");
+        assert!(
+            cert_notice_due(-5 * day, 101, Some(100)),
+            "daily while expired"
+        );
+    }
+
+    #[test]
+    fn recipients_fall_back_to_the_environment_then_postmaster() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let admins = vec!["b@x.test".to_owned(), "a@x.test".into(), "a@x.test".into()];
+        assert_eq!(
+            notice_recipients(
+                admins,
+                env(&[("LIMIT_NOTICE_ADMIN", "l@x.test")]),
+                "mx.test"
+            ),
+            ["a@x.test", "b@x.test"]
+        );
+        assert_eq!(
+            notice_recipients(
+                vec![],
+                env(&[("LIMIT_NOTICE_ADMIN", "l@x.test")]),
+                "mx.test"
+            ),
+            ["l@x.test"]
+        );
+        let off = env(&[
+            ("LIMIT_NOTICE_ADMIN", "off"),
+            ("OUTBOUND_POSTMASTER", "pm@x.test"),
+        ]);
+        assert_eq!(notice_recipients(vec![], off, "mx.test"), ["pm@x.test"]);
+        assert_eq!(
+            notice_recipients(vec!["bad\r\n@x".into()], env(&[]), "mx.test"),
+            ["postmaster@mx.test"]
+        );
+    }
+
+    #[test]
+    fn degraded_reasons_cover_certificate_sidecars_and_backups() {
+        let day = 86_400;
+        assert!(reasons(Some(30 * day), false, &[]).is_empty());
+        assert!(reasons(None, false, &[]).is_empty());
+        assert_eq!(reasons(Some(-1), false, &[]), ["certificate_expired"]);
+        assert_eq!(
+            reasons(Some(6 * day), true, &["clamav", "rspamd"]),
+            [
+                "certificate_expiring",
+                "clamav_down",
+                "rspamd_down",
+                "backup_overdue"
+            ]
+        );
+        let hour = Duration::from_secs(3600);
+        assert!(!backup_overdue(None, 24 * hour), "no stamp yet");
+        assert!(!backup_overdue(Some(25 * hour), 24 * hour));
+        assert!(backup_overdue(Some(27 * hour), 24 * hour));
+    }
+
+    #[test]
+    fn health_reads_the_backup_stamp_and_the_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = Backup::from_lookup(|key| match key {
+            "BACKUP_DIR" => Some(dir.path().display().to_string()),
+            "BACKUP_INTERVAL_HOURS" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        let stamp = dir.path().join(BACKUP_STAMP);
+        std::fs::write(&stamp, "").unwrap();
+        let health = Health::new(None, Some(backup));
+        assert!(health.reasons().is_empty());
+        std::fs::File::options()
+            .write(true)
+            .open(&stamp)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(4 * 3600))
+            .unwrap();
+        health.set_sidecars_down(vec!["rspamd"]);
+        assert_eq!(health.reasons(), ["rspamd_down", "backup_overdue"]);
+        assert!(Backup::from_lookup(|_| None).is_none());
+    }
+}

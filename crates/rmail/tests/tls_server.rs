@@ -422,3 +422,70 @@ async fn shuts_down_with_an_unfinished_tls_handshake_within_the_deadline() {
     assert!(matches!(read, Ok(0) | Err(_)));
     assert!(TcpStream::connect(running.address).await.is_err());
 }
+
+#[tokio::test]
+async fn an_expired_startup_certificate_is_served_until_a_renewed_one_replaces_it() {
+    let directory = tempdir().unwrap();
+    let paths = files(&directory);
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(90);
+    params.not_after = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+    let expired = params.self_signed(&key).unwrap();
+    fs::write(&paths.cert_file, expired.pem()).unwrap();
+    fs::write(&paths.key_file, key.serialize_pem()).unwrap();
+    assert!(
+        rmail_tls::load(&paths).is_err(),
+        "strict loading refuses it"
+    );
+    let (initial, outside_validity) = rmail_tls::load_allow_expired(&paths).unwrap();
+    assert!(outside_validity);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown, receiver) = oneshot::channel();
+    let app = Router::new().route("/", get(|| async { "TLS endpoint alive" }));
+    let task = tokio::spawn(serve_tls_preloaded(
+        listener,
+        app,
+        paths.clone(),
+        POLL,
+        initial,
+        async {
+            let _ = receiver.await;
+        },
+    ));
+    let renewed = certificate();
+    let connector = connector(&[&renewed]);
+    let handshake = || async {
+        let tcp = TcpStream::connect(address).await.unwrap();
+        timeout(
+            Duration::from_secs(3),
+            connector.connect(ServerName::try_from("localhost").unwrap(), tcp),
+        )
+        .await
+        .unwrap()
+    };
+    // The expired certificate is what clients get, through several reload polls.
+    sleep(POLL * 6).await;
+    assert!(handshake().await.is_err());
+    write_certificate(&paths, &renewed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        if let Ok(stream) = handshake().await {
+            break stream;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the renewed certificate never replaced the expired one"
+        );
+        sleep(POLL).await;
+    };
+    assert_eq!(peer_certificate(&stream), renewed.cert.der().as_ref());
+    request(&mut stream).await;
+    stop(Running {
+        address,
+        shutdown,
+        task,
+    })
+    .await;
+}

@@ -3,7 +3,9 @@
 //! notices by webhook and mail.
 //!
 //! ```text
-//! GET  /api/v1/admin/alerts        {"settings":{..,"webhook":"host"|null},"active":[{"rule","message"}]}
+//! GET  /api/v1/admin/alerts        {"settings":{..,"webhook":"host"|null},"active":[{"rule","message"}],
+//!                                   "health":{"status":"ok"|"degraded","reasons":[..]},
+//!                                   "delivery":{"reaching","failing","recipients":[..]}}
 //! PUT  /api/v1/admin/alerts        settings; "webhook_url" absent keeps the stored URL, "" removes it
 //! POST /api/v1/admin/alerts/test   send a test alert through the saved channels
 //! ```
@@ -17,6 +19,13 @@
 //! address (the migration SSRF guard); redirects are not followed. Mail goes
 //! through the queue spool with a null sender, like the quota notices.
 //! The classifier / LLM sidecar has no health probe, so it is not checked.
+//!
+//! Operator notices run whatever the settings say: certificate expiry mail
+//! (from 7 days before expiry, once a day, also while expired, and one when
+//! a renewed certificate is in place) and the critical rules (overdue file
+//! backup, data volume below `MIN_FREE_BYTES`), each to every admin notice
+//! address ([`crate::ops_health::notice_recipients`]). Their state is kept in
+//! `<data>/alert-state.json`, so a restart does not send them again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -123,7 +132,7 @@ impl Settings {
 }
 
 /// `local@domain` with an ASCII domain; nothing that could break a header.
-fn valid_address(address: &str) -> bool {
+pub(crate) fn valid_address(address: &str) -> bool {
     address.len() <= 254
         && address.rsplit_once('@').is_some_and(|(local, domain)| {
             !local.is_empty()
@@ -173,19 +182,34 @@ struct Owed {
     next_at: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct RuleState {
     /// A start was announced and no clear yet.
     announced: bool,
     last_fired: Option<u64>,
     /// Breaching now (for the admin page).
+    #[serde(skip)]
     active: Option<String>,
     /// Destinations that accepted the current start notice; only they get
     /// the clear notice.
     accepted: BTreeSet<String>,
     /// Notices still to deliver, per destination.
+    #[serde(skip)]
     owed: BTreeMap<String, Owed>,
 }
+
+/// Operator notice state that survives a restart (`<data>/alert-state.json`).
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Persisted {
+    /// UTC day (Unix days) of the last certificate notice; `None` while the
+    /// certificate is fine.
+    cert_notice_day: Option<u64>,
+    critical: BTreeMap<String, RuleState>,
+}
+
+const STATE_FILE: &str = "alert-state.json";
 
 /// Retry delay after `failures` failed attempts: 2, 4, 8 ... minutes, at most an hour.
 fn backoff(failures: u32) -> u64 {
@@ -331,12 +355,19 @@ pub struct AlertSources {
     pub data_root: Option<PathBuf>,
     pub certificate_file: Option<PathBuf>,
     pub filter: Option<crate::mx::ContentFilter>,
+    /// Degraded health: the certificate and backup it reads, the sidecar
+    /// state this loop publishes.
+    pub health: crate::ops_health::Health,
 }
 
 pub struct AlertState {
     sources: AlertSources,
     settings: Mutex<Settings>,
     rules: Mutex<BTreeMap<String, RuleState>>,
+    /// Operator notices (certificate day, critical rules), see [`Persisted`].
+    notices: Mutex<Persisted>,
+    /// The last certificate notice could not be queued.
+    notice_failed: AtomicBool,
     /// Queue for alert mail (picked up on the next queue poll).
     mailer: Option<Arc<dyn AliasForwarder + Send + Sync>>,
     /// A queue worker delivers the spool; without one alert mail would sit there.
@@ -375,10 +406,19 @@ impl AlertState {
         pool: Option<PgPool>,
         authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     ) -> Self {
+        // An unreadable state file starts empty: at worst one notice repeats.
+        let notices = sources
+            .data_root
+            .as_ref()
+            .and_then(|root| std::fs::read(root.join(STATE_FILE)).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         Self {
             sources,
             settings: Mutex::new(Settings::default()),
             rules: Mutex::new(BTreeMap::new()),
+            notices: Mutex::new(notices),
+            notice_failed: AtomicBool::new(false),
             mailer,
             queue_running: AtomicBool::new(false),
             hostname,
@@ -436,8 +476,9 @@ impl AlertState {
             () = load => {}
             _ = stop.changed() => return Ok(()),
         }
-        // shortcut: rule state is process memory, so a restart announces a
-        // condition that is still breached once more; persist it if that annoys.
+        // shortcut: the configurable rules' state is process memory, so a
+        // restart announces a condition that is still breached once more (the
+        // operator notices persist theirs); persist it too if that annoys.
         loop {
             // A slow check (a hanging sidecar) must not hold up shutdown either.
             tokio::select! {
@@ -459,11 +500,22 @@ impl AlertState {
         let generation = self.generation.load(Ordering::SeqCst);
         let changed = || self.generation.load(Ordering::SeqCst) != generation;
         let settings = self.current();
+        let sidecars = self.probe_sidecars().await;
+        self.sources.health.set_sidecars_down(match &sidecars {
+            Some(Ok(status)) => ["rspamd", "clamav"]
+                .into_iter()
+                .filter(|name| {
+                    status[name]["configured"] == true && status[name]["reachable"] == false
+                })
+                .collect(),
+            _ => Vec::new(),
+        });
+        self.operator_notices(&settings).await;
         if !settings.enabled {
             self.rules.lock().unwrap_or_else(|p| p.into_inner()).clear();
             return;
         }
-        let checks = self.checks(&settings).await;
+        let checks = self.checks(&settings, sidecars.as_ref()).await;
         // Settings saved meanwhile (alerting turned off, other channels): the
         // next pass works with them instead.
         if changed() {
@@ -496,7 +548,231 @@ impl AlertState {
         }
     }
 
-    async fn checks(&self, settings: &Settings) -> Vec<(String, Check)> {
+    /// The rspamd / ClamAV status; `None` without a filter, `Err` when the
+    /// probe did not finish within [`PROBE_TIMEOUT`].
+    async fn probe_sidecars(&self) -> Option<Result<Value, ()>> {
+        let filter = self.sources.filter.as_ref()?;
+        Some(
+            tokio::time::timeout(PROBE_TIMEOUT, filter.status())
+                .await
+                .map_err(|_| ()),
+        )
+    }
+
+    /// Who gets operator notices now.
+    async fn notice_recipients(&self) -> Vec<String> {
+        let admins = match &self.pool {
+            Some(pool) => crate::ops_health::admin_notify_addresses(pool)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        crate::ops_health::notice_recipients(admins, |key| std::env::var(key).ok(), &self.hostname)
+    }
+
+    /// Certificate expiry mail and the critical rules, whatever the alerting
+    /// settings say (only their cooldown is used).
+    async fn operator_notices(&self, settings: &Settings) {
+        let health = self.sources.health.clone();
+        let data_root = self.sources.data_root.clone();
+        let (certificate_left, backup, disk) = tokio::task::spawn_blocking(move || {
+            let backup = health.backup_configured().then(|| health.backup_overdue());
+            let disk = data_root.and_then(|root| {
+                let minimum = std::env::var("MIN_FREE_BYTES")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(1024 * 1024 * 1024);
+                match crate::ops_checks::free_space(&root)
+                    .map(|free| crate::ops_checks::evaluate_free_space(free, minimum))
+                {
+                    Ok(crate::ops_checks::CheckStatus::Critical) => Some(true),
+                    Ok(crate::ops_checks::CheckStatus::Unknown) | Err(_) => None,
+                    Ok(_) => Some(false),
+                }
+            });
+            (health.certificate_seconds_left(), backup, disk)
+        })
+        .await
+        .unwrap_or((None, None, None));
+        let recipients = self.notice_recipients().await;
+        let now = crate::util::unix_now();
+        if let Some(left) = certificate_left {
+            self.certificate_notice(settings, &recipients, left, now)
+                .await;
+        }
+        let mut checks = Vec::new();
+        checks.extend(breach_if(
+            "backup_overdue",
+            backup.is_some(),
+            backup.map(|overdue| {
+                (
+                    overdue,
+                    "the last good file backup is older than its interval plus 2 hours".to_owned(),
+                )
+            }),
+        ));
+        checks.extend(breach_if(
+            "disk_critical",
+            disk.is_some(),
+            disk.map(|critical| {
+                (
+                    critical,
+                    "the data volume has less free space than MIN_FREE_BYTES".to_owned(),
+                )
+            }),
+        ));
+        let destinations: Vec<String> = recipients.iter().map(|a| format!("mail {a}")).collect();
+        let due = {
+            let mut notices = self.notices.lock().unwrap_or_else(|p| p.into_inner());
+            let cooldown = settings.cooldown_minutes.saturating_mul(60);
+            step(&mut notices.critical, &checks, &destinations, now, cooldown);
+            due(&mut notices.critical, &destinations, now)
+        };
+        for (destination, alerts) in due {
+            let result = self.send(settings, &destination, &alerts).await;
+            if let Err(error) = &result {
+                eprintln!("critical alert via {destination} failed: {error}");
+            }
+            let mut notices = self.notices.lock().unwrap_or_else(|p| p.into_inner());
+            settle(
+                &mut notices.critical,
+                &destination,
+                &alerts,
+                result.is_ok(),
+                crate::util::unix_now(),
+            );
+        }
+        self.persist_notices().await;
+    }
+
+    /// From [`crate::ops_health::CERT_NOTICE_DAYS`] before expiry one mail a
+    /// UTC day to every recipient; one more once a renewed certificate is in.
+    async fn certificate_notice(
+        &self,
+        settings: &Settings,
+        recipients: &[String],
+        seconds_left: i64,
+        now: u64,
+    ) {
+        let today = now / 86_400;
+        let last = self
+            .notices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cert_notice_day;
+        let alert = if crate::ops_health::cert_notice_due(seconds_left, today, last) {
+            let days = seconds_left.div_euclid(86_400);
+            let message = if seconds_left < 0 {
+                format!(
+                    "the TLS certificate EXPIRED {} day(s) ago; clients refuse or warn. Renew it \
+                     (rmail picks up new files without a restart); see doc/operations.md#expired-certificate",
+                    -days
+                )
+            } else {
+                format!(
+                    "the TLS certificate expires in {days} day(s). Renew it before then; see \
+                     doc/operations.md#expired-certificate"
+                )
+            };
+            Alert {
+                rule: "certificate".into(),
+                state: "firing",
+                message,
+            }
+        } else if last.is_some() && seconds_left > crate::ops_health::CERT_NOTICE_DAYS * 86_400 {
+            Alert {
+                rule: "certificate".into(),
+                state: "resolved",
+                message: "a renewed TLS certificate is in place".into(),
+            }
+        } else {
+            return;
+        };
+        let mut accepted = false;
+        for address in recipients {
+            match self
+                .send(
+                    settings,
+                    &format!("mail {address}"),
+                    std::slice::from_ref(&alert),
+                )
+                .await
+            {
+                Ok(()) => accepted = true,
+                Err(error) => eprintln!("certificate notice to {address} failed: {error}"),
+            }
+        }
+        // Not queued anywhere: try again next minute (nothing went out to repeat).
+        self.notice_failed.store(!accepted, Ordering::SeqCst);
+        if accepted {
+            self.notices
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cert_notice_day = (alert.state == "firing").then_some(today);
+        }
+    }
+
+    /// Write the notice state when it changed; best effort.
+    async fn persist_notices(&self) {
+        let Some(root) = self.sources.data_root.clone() else {
+            return;
+        };
+        let Ok(bytes) =
+            serde_json::to_vec(&*self.notices.lock().unwrap_or_else(|p| p.into_inner()))
+        else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let path = root.join(STATE_FILE);
+            if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                let _ = crate::util::write_atomic(&path, &bytes, 0o600);
+            }
+        })
+        .await;
+    }
+
+    /// Whether operator notices reach anyone, for the admin banner:
+    /// `reaching` is false when alerting sends nowhere and no admin has a
+    /// notice address; `failing` when recent notices could not be queued.
+    async fn delivery(&self, settings: &Settings) -> Value {
+        let admins = match &self.pool {
+            Some(pool) => crate::ops_health::admin_notify_addresses(pool)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let configured = settings.enabled && !destinations(settings).is_empty();
+        let failed = |rules: &BTreeMap<String, RuleState>| {
+            rules
+                .values()
+                .any(|rule| rule.owed.values().any(|owed| owed.failures > 0))
+        };
+        let failing = self.notice_failed.load(Ordering::SeqCst)
+            || failed(&self.rules.lock().unwrap_or_else(|p| p.into_inner()))
+            || failed(
+                &self
+                    .notices
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .critical,
+            );
+        let recipients = crate::ops_health::notice_recipients(
+            admins.clone(),
+            |key| std::env::var(key).ok(),
+            &self.hostname,
+        );
+        json!({
+            "reaching": configured || !admins.is_empty(),
+            "failing": failing,
+            "recipients": recipients,
+        })
+    }
+
+    async fn checks(
+        &self,
+        settings: &Settings,
+        sidecars: Option<&Result<Value, ()>>,
+    ) -> Vec<(String, Check)> {
         let sources = &self.sources;
         let queue = {
             let (spool, policy) = (sources.spool.clone(), sources.policy);
@@ -583,11 +859,11 @@ impl AlertState {
                 }),
             ));
         }
-        // Probed only when the rule is on, and never longer than PROBE_TIMEOUT.
+        // Probed once per pass (for the degraded health too), within PROBE_TIMEOUT.
         if settings.sidecars
-            && let Some(filter) = &sources.filter
+            && let Some(probe) = sidecars
         {
-            match tokio::time::timeout(PROBE_TIMEOUT, filter.status()).await {
+            match probe {
                 Ok(status) => {
                     for name in ["rspamd", "clamav"] {
                         let scanner = &status[name];
@@ -786,7 +1062,20 @@ async fn show(State(state): State<Arc<AlertState>>, headers: HeaderMap) -> Respo
                 .map(|message| json!({ "rule": rule, "message": message }))
         })
         .collect();
-    Json(json!({ "settings": state.current().public(), "active": active })).into_response()
+    let settings = state.current();
+    let reasons = state.sources.health.reasons_async().await;
+    let health = json!({
+        "status": if reasons.is_empty() { "ok" } else { "degraded" },
+        "reasons": reasons,
+    });
+    let delivery = state.delivery(&settings).await;
+    Json(json!({
+        "settings": settings.public(),
+        "active": active,
+        "health": health,
+        "delivery": delivery,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1090,6 +1379,7 @@ mod tests {
                 data_root: Some(directory.to_owned()),
                 certificate_file: None,
                 filter: None,
+                health: Default::default(),
             },
             None,
             "mail.example.test".into(),
@@ -1226,6 +1516,7 @@ mod tests {
                 data_root: None,
                 certificate_file: None,
                 filter: None,
+                health: Default::default(),
             },
             Some(mailer),
             "mail.example.test".into(),
@@ -1259,9 +1550,123 @@ mod tests {
             queue_max_jobs: 1,
             ..Settings::default()
         };
-        let checks = state.checks(&settings).await;
+        let checks = state.checks(&settings, None).await;
         let rules: Vec<&str> = checks.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(rules, ["queue_jobs", "queue_age", "disk"]);
         assert_eq!(checks[0].1, Check::Clear, "an empty queue");
+    }
+
+    #[derive(Default)]
+    struct Outbox(Mutex<Vec<(Vec<String>, String)>>);
+
+    impl AliasForwarder for Outbox {
+        fn publish(
+            &self,
+            sender: Option<&str>,
+            recipients: &[String],
+            message: &[u8],
+        ) -> Result<(), crate::alias_forward::ForwardError> {
+            assert!(sender.is_none(), "notices use the null sender");
+            self.0
+                .lock()
+                .unwrap()
+                .push((recipients.to_vec(), String::from_utf8_lossy(message).into()));
+            Ok(())
+        }
+    }
+
+    fn certificate(directory: &std::path::Path, days_left: i64) -> PathBuf {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["mail.example.test".into()]).unwrap();
+        params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(60);
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(days_left);
+        let path = directory.join("fullchain.pem");
+        std::fs::write(&path, params.self_signed(&key).unwrap().pem()).unwrap();
+        path
+    }
+
+    fn notice_state(directory: &std::path::Path, outbox: Arc<Outbox>) -> AlertState {
+        let file = directory.join("fullchain.pem");
+        let state = AlertState::new(
+            AlertSources {
+                spool: QueueSpool::create(directory.join("queue")).unwrap(),
+                policy: QueuePolicy::default(),
+                data_root: Some(directory.to_owned()),
+                certificate_file: Some(file.clone()),
+                filter: None,
+                health: crate::ops_health::Health::new(Some(file), None),
+            },
+            Some(outbox),
+            "mail.example.test".into(),
+            None,
+            Arc::new(crate::admin_auth::StaticToken::new("rmail-admin-token-0123456789").unwrap()),
+        );
+        state.queue_running();
+        state
+    }
+
+    #[tokio::test]
+    async fn certificate_notices_go_out_with_alerting_off_once_a_day_across_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(Outbox::default());
+        // Certificate notices only (a full test disk may add a critical alert).
+        let notices = || -> Vec<(Vec<String>, String)> {
+            let all = outbox.0.lock().unwrap();
+            all.iter()
+                .filter(|(_, m)| m.contains("(certificate)"))
+                .cloned()
+                .collect()
+        };
+        let sent = || notices().len();
+        certificate(directory.path(), 30);
+        let state = notice_state(directory.path(), outbox.clone());
+        state.pass().await;
+        assert_eq!(sent(), 0, "30 days left: nothing yet");
+
+        certificate(directory.path(), -2);
+        state.pass().await;
+        assert_eq!(sent(), 1);
+        let (to, message) = notices()[0].clone();
+        // No admin address and no environment: the postmaster fallback.
+        assert_eq!(to, ["postmaster@mail.example.test"]);
+        assert!(message.contains("EXPIRED"), "{message}");
+        state.pass().await;
+        assert_eq!(sent(), 1, "once per day");
+
+        // A restart reads the day back and does not send again.
+        let restarted = notice_state(directory.path(), outbox.clone());
+        restarted.pass().await;
+        assert_eq!(sent(), 1);
+
+        // A renewed certificate: one resolved notice, then quiet.
+        certificate(directory.path(), 80);
+        restarted.pass().await;
+        assert_eq!(sent(), 2);
+        assert!(notices()[1].1.contains("renewed"));
+        restarted.pass().await;
+        assert_eq!(sent(), 2);
+    }
+
+    #[test]
+    fn critical_rule_state_survives_a_round_trip() {
+        let mut critical = BTreeMap::new();
+        let to = ["mail a@x.test".to_owned()];
+        let breach = checks(&[("disk_critical", Check::Breach("low".into()))]);
+        step(&mut critical, &breach, &to, 1_000, 600);
+        let alerts = due(&mut critical, &to, 1_000).remove(&to[0]).unwrap();
+        settle(&mut critical, &to[0], &alerts, true, 1_000);
+        let persisted = Persisted {
+            cert_notice_day: Some(7),
+            critical,
+        };
+        let mut back: Persisted =
+            serde_json::from_slice(&serde_json::to_vec(&persisted).unwrap()).unwrap();
+        // Still breached after the restart: no second start notice.
+        step(&mut back.critical, &breach, &to, 1_060, 600);
+        assert!(due(&mut back.critical, &to, 1_060).is_empty());
+        // The clear goes to the destination that accepted the start.
+        let clear = checks(&[("disk_critical", Check::Clear)]);
+        step(&mut back.critical, &clear, &to, 1_120, 600);
+        assert_eq!(due(&mut back.critical, &to, 1_120).len(), 1);
     }
 }

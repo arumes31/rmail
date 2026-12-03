@@ -274,7 +274,7 @@ async fn serve_tls_inner(
                     }
                     Some(Ok(Err(SourceError::Rejected(reason)))) => {
                         if !reload_rejected {
-                            eprintln!("TLS certificate reload rejected ({reason}); retaining the previous valid configuration");
+                            eprintln!("TLS certificate reload rejected ({reason}); retaining the current configuration");
                         }
                         reload_rejected = true;
                     }
