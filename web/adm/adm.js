@@ -304,7 +304,7 @@
     "mobile/mailboxes": { title: "mobile device mailboxes", description: "Phones and tablets syncing mail over ActiveSync (server URL: https://<mail host>/Microsoft-Server-ActiveSync, user name = mail address).", load: loadDevices },
     "mobile/deviceaccess": { title: "mobile device access", description: "Block a device to stop it syncing, or remove its partnership so it starts over.", load: loadDevices },
     "servers/logs": { title: "logs", description: "Recent server log lines (sign-ins, delivery, errors). Kept in memory; docker logs and SYSLOG_TARGET keep the full history.", load: loadLogs },
-    "servers/backup": { title: "backup", description: "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. The PostgreSQL database is not included; dump it with pg_dump. Restore with: rmail backup restore <backup> <new data dir>, services stopped.", load: loadBackups },
+    "servers/backup": { title: "backup", description: "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. Each backup stores only new contents; the newest is verified weekly. The PostgreSQL database is not included; dump it with pg_dump. Mailboxes, folders and messages are restored below; a full restore: rmail backup restore <backup> <new data dir>, services stopped.", load: loadBackups },
     "servers/redis": { title: "Redis", description: "Flush cached Redis data.", load: loadRedis },
     "servers/diagnostics": { title: "DNS lookup", description: "MX, A/AAAA, SPF and DMARC of a domain, or the reverse DNS (PTR) of an IP address, as this server's resolver sees them.", load: loadDiagnostics },
   };
@@ -4861,23 +4861,169 @@
         },
       ])
     );
+    const verify = data.verify;
+    const verified = !verify
+      ? "-"
+      : verify.ok
+        ? t("ok: {backup}, {objects} objects, {time}", { backup: verify.backup, objects: verify.objects, time: fmtTime(verify.at) })
+        : t("FAILED: {backup}, {detail}, {time}", {
+            backup: verify.backup,
+            detail: verify.error || t("{failed} bad objects", { failed: verify.failed }),
+            time: fmtTime(verify.at),
+          });
+    const restored = data.last_restore
+      ? t("{mailbox}: {restored} restored, {skipped} still there, {failed} failed, {time}", {
+          ...data.last_restore,
+          mailbox: data.last_restore.mailbox + (data.last_restore.folder ? `/${data.last_restore.folder}` : ""),
+          time: fmtTime(data.last_restore.at),
+        })
+      : "-";
     const info = section("status");
     info.appendChild(
       buildTable(
         [{ key: "item", label: "Item", width: "30%" }, { key: "value", label: "Value" }],
         [
-          { item: "State", value: data.running ? "backup running" : "idle" },
+          { item: "State", value: data.running ? "backup job running" : "idle" },
           { item: "Last error", value: data.last_error || "-" },
           { item: "Included", value: (data.includes || []).join(", ") || "-" },
+          { item: "Last verification", value: verified },
+          { item: "Object store", value: data.store ? t("{objects} objects, {size}", { objects: data.store.objects, size: fmtBytes(data.store.bytes) }) : "-" },
+          { item: "Last restore", value: restored },
         ]
       )
     );
     main.appendChild(info);
     const list = section("backups");
-    const rows = (data.backups || []).map((b) => ({ name: b.name, size: `${(b.bytes / 1048576).toFixed(1)} MB` }));
-    list.appendChild(buildTable([{ key: "name", label: "Name", width: "60%" }, { key: "size", label: "Size" }], rows));
+    const rows = (data.backups || []).map((b) => ({ id: b.name, name: b.name, format: String(b.format), size: fmtBytes(b.bytes) }));
+    const browse = node("div");
+    const select = (row) => {
+      state.selectedId = row.id;
+      list.querySelector("table")?.replaceWith(table());
+      browseBackup(browse, row.name);
+    };
+    const table = () =>
+      buildTable([{ key: "name", label: "Name", width: "50%" }, { key: "format", label: "Format", width: "15%" }, { key: "size", label: "Size" }], rows, select);
+    list.appendChild(table());
     if (!rows.length) list.appendChild(node("div", "adm-listempty", t("No backups yet.")));
-    main.appendChild(list);
+    else list.appendChild(node("div", "adm-field__help", t("Select a backup to verify it or to restore mailboxes, folders or messages from it.")));
+    main.append(list, browse);
+    const chosen = rows.find((row) => row.id === state.selectedId);
+    if (chosen) browseBackup(browse, chosen.name);
+  }
+
+  // Restore from one backup into the live folders; messages still there are skipped.
+  async function browseBackup(host, name) {
+    host.textContent = "";
+    const base = `/backups/${encodeURIComponent(name)}`;
+    const wrap = section("restore");
+    host.appendChild(wrap);
+    const job = async (path, body, message) => {
+      try {
+        await api(base + path, "POST", body);
+        toast(message);
+      } catch (error) {
+        if (error.status === 409) toast(error.message, "warning");
+        else handleError(error);
+      }
+    };
+    wrap.appendChild(
+      toolbar([{ label: "Verify this backup", icon: "Health", run: () => job("/verify", undefined, "Verification started. Refresh to see the result.") }])
+    );
+    let mailboxes;
+    try {
+      mailboxes = (await api(`${base}/mailboxes`)).mailboxes || [];
+    } catch (error) {
+      handleError(error);
+      return;
+    }
+    if (!mailboxes.length) {
+      wrap.appendChild(node("div", "adm-listempty", t("This backup holds no mailboxes.")));
+      return;
+    }
+    const form = node("div", "adm-form");
+    const mailboxPick = field(form, "Mailbox", choice(mailboxes.map((m) => [m.mailbox, `${m.label} (${m.messages})`])));
+    const folderPick = field(form, "Folder", choice([]));
+    const query = field(form, "Search headers", input("search", ""), "From, To or Subject; newest messages first.");
+    wrap.appendChild(form);
+    const actions = node("div");
+    const listHost = node("div");
+    wrap.append(actions, listHost);
+    const restoreJob = (body, what) =>
+      showDialog({
+        title: "Restore from backup?",
+        body: t("{what} from {backup} go back into their original folders. Messages that are still there are skipped.", { what, backup: name }),
+        confirmLabel: "Restore",
+        onConfirm: () => job("/restore", body, "Restore started. Refresh to see the result."),
+      });
+    let checks = new Set();
+    let cursor = 0;
+    let rows = [];
+    const showPage = async (more) => {
+      if (!more) {
+        cursor = 0;
+        rows = [];
+        checks = new Set();
+      }
+      const params = queryString({ mailbox: mailboxPick.value, folder: folderPick.value, q: query.value.trim(), cursor: String(cursor) });
+      let page;
+      try {
+        page = await api(`${base}/messages${params}${params ? "&" : "?"}limit=50`);
+      } catch (error) {
+        handleError(error);
+        return;
+      }
+      rows = rows.concat((page.messages || []).map((m) => ({ id: m.name, date: m.date, from: m.from, subject: m.subject, size: fmtBytes(m.bytes) })));
+      cursor = page.next;
+      listHost.textContent = "";
+      listHost.appendChild(
+        buildTable(
+          [{ key: "date", label: "Date", width: "22%" }, { key: "from", label: "From", width: "28%" }, { key: "subject", label: "Subject" }, { key: "size", label: "Size", width: "10%" }],
+          rows,
+          null,
+          checks
+        )
+      );
+      if (!rows.length) listHost.appendChild(node("div", "adm-listempty", t("No messages match.")));
+      listHost.appendChild(node("div", "adm-liststatus", t("Showing {visible} of {total} messages", { visible: rows.length, total: page.total })));
+      if (page.next !== null && page.next !== undefined) listHost.appendChild(button("Show more", "mt-btn", () => showPage(true)));
+    };
+    const showFolders = async () => {
+      let folders;
+      try {
+        folders = (await api(`${base}/folders${queryString({ mailbox: mailboxPick.value })}`)).folders || [];
+      } catch (error) {
+        handleError(error);
+        return;
+      }
+      folderPick.textContent = "";
+      for (const f of folders) {
+        const option = node("option", "", `${f.name} (${f.messages})`);
+        option.value = f.folder;
+        folderPick.appendChild(option);
+      }
+      await showPage(false);
+    };
+    actions.appendChild(
+      toolbar([
+        { label: "Search", icon: "Search", run: () => showPage(false) },
+        {
+          label: "Restore selected",
+          icon: "Download",
+          run: () => {
+            if (!checks.size) return toast("Select messages first.", "warning");
+            restoreJob({ mailbox: mailboxPick.value, folder: folderPick.value, messages: [...checks] }, t("{count} messages", { count: checks.size }));
+          },
+        },
+        { label: "Restore folder", icon: "Download", run: () => restoreJob({ mailbox: mailboxPick.value, folder: folderPick.value }, t("All messages of this folder")) },
+        { label: "Restore mailbox", icon: "Download", run: () => restoreJob({ mailbox: mailboxPick.value }, t("All messages of this mailbox")) },
+      ])
+    );
+    mailboxPick.addEventListener("change", showFolders);
+    folderPick.addEventListener("change", () => showPage(false));
+    query.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") showPage(false);
+    });
+    await showFolders();
   }
 
   async function loadDatabases(main) {

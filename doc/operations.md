@@ -145,10 +145,41 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 - **Files**: with `BACKUP_INTERVAL_HOURS` (compose default 24) rmail backs up
   mail, DKIM keys, DAV, Sieve, TLS files and quarantine into
   `backups/files/rmail-<time>` whenever the newest backup is that old, keeping
-  `BACKUP_KEEP` (default 7). Every backup is a full copy (up to 1,000,000
-  files and 500 GiB), so size the disk for `BACKUP_KEEP` copies of the mail
-  store or lower `BACKUP_KEEP`. Each good run touches `backups/files/.last-ok`;
+  `BACKUP_KEEP` (default 7), up to 1,000,000 files and 500 GiB each.
+  Backups are incremental and content-addressed (format `rmail-backup 2`):
+  file contents live once in the shared store `backups/files/objects/<aa>/<sha256>`
+  and each `rmail-<time>/` holds only a manifest naming them, so every backup
+  still restores on its own (given `objects/`). A file whose inode, size and
+  mtime match the previous backup is not read again; mail is written once and
+  only renamed, so nothing is missed (a file rewritten in place with its old
+  size and mtime kept would be). Disk use is about one copy of the mail store
+  plus the mail received and deleted within the kept backups, and each
+  manifest (about 300 bytes per file, ~60 MB for 200,000 files). After a good
+  backup and pruning, objects no complete manifest references are deleted;
+  an interrupted run leaves no manifest, and an unreadable manifest stops the
+  collection. Older full-copy backups (`rmail-backup 1`, own `objects/`) are
+  still restored, verified and pruned, and age out with `BACKUP_KEEP`; the
+  first incremental backup after the upgrade stores everything once more.
+  Do not copy the backup directory file by file while a backup runs
+  (`objects/.lock` is held then). Each good run touches `backups/files/.last-ok`;
   the rmail healthcheck fails when it is older than the interval plus 2 hours.
+  Once a week (and with "Verify this backup" on the admin backup page or
+  `rmail backup verify <backup>`) rmail re-reads every object of the newest
+  backup and checks its SHA-256; the result is in `backups/files/.last-verify`
+  and on the backup page, and a failure mails `LIMIT_NOTICE_ADMIN` (else
+  `OUTBOUND_POSTMASTER`) as a critical alert. The weekly check runs even
+  without `BACKUP_INTERVAL_HOURS` (backups then only on request).
+  **Restore into live mailboxes**: on the backup page pick a backup, then a
+  mailbox and folder; restore the whole mailbox, a folder, or messages picked
+  from the list (search From/To/Subject). Messages go back into their original
+  folders through a Maildir drop (`tmp/` then `new/` or `cur/` with their
+  flags); a message whose Maildir unique name or Message-ID is still in the
+  folder is skipped, so a restore can be repeated. Missing folders are
+  created and subscribed. `dovecot-uidlist`, keywords, mod-sequence and search
+  index files are never restored over live ones; restored messages get new
+  UIDs. Restores need a full admin, run one at a time with backups, and are in
+  the admin audit log (`backup.restore`). A mailbox whose home moved since the
+  backup is restored to its old path.
   Files are created under umask 077, so only uid 10001 (`RMAIL_UID`) and root
   can read them. These are not encrypted and the directory is
   writable by rmail, so a compromised host reaches them: copy `backups/` off
@@ -456,5 +487,5 @@ again once.
 | `rmail check-config` | Validate the configuration without network or file access |
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
-| `rmail backup create\|restore ...` | File backup and restore of the data directory |
+| `rmail backup create\|restore\|verify ...` | File backup, full restore into a new data directory, and verification of the data directory backups |
 | `rmail --version` | Print the version |
