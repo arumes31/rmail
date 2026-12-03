@@ -341,6 +341,15 @@ without a limit rule notifies the admin only.
 | `LIMIT_NOTICE_ADMIN` | `OUTBOUND_POSTMASTER`, if set | Admin copy of limit notices; `off` sends none |
 | `ITIP_CLIENT_AGENTS` | `Thunderbird,Evolution,eM Client` | CalDAV clients (User-Agent substrings, case-insensitive) that mail meeting invitations themselves; the server sends none for their changes. `none` makes the server schedule for every client |
 
+Resource mailboxes (rooms, equipment; migration 0059, `rmail.mailbox_resources`)
+are created in the admin center like any mailbox, with **Resource** set to
+Room or Equipment. They book themselves from invitations submitted by
+signed-in users of their domain (see features); their answers are queued as
+mail from the resource to the organiser. A resource's calendar lives under
+`<data>/dav/<address>/calendars/` like any other. Users' opt-in to show their
+free/busy to other domains is the marker file
+`<data>/dav/<address>/.freebusy-other-domains`.
+
 New installs get default sending limits (migration 0047): 500 recipients a
 day per mailbox and 2000 per domain; past that, mail is refused for the rest
 of the day and the admin is notified. Tune the `*` rows (or add per-mailbox /

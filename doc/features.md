@@ -442,7 +442,41 @@
   is not advertised): clients that mail invitations themselves are skipped by
   User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
   Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
-  on the server to send them.
+  on the server to send them. The web calendar invites too: a new event takes
+  attendees and a room or equipment, and its later changes and deletion send
+  updates and cancellations the same way.
+- **Free/busy**: users see when mailboxes of their own domain (and its
+  resources) are busy, as time ranges with BUSY or BUSY-TENTATIVE only, never
+  titles or details. Transparent and cancelled events do not count; recurring
+  events are expanded within the asked range (the rules the web calendar
+  expands; others count at their first occurrence). Mailboxes of other domains
+  on the same server show their free/busy only when their owner ticked "Share
+  my free/busy with users of other domains on this server" in the web
+  calendar settings (off by default). Everything else (no such address, an
+  alias, an external address, an other-domain mailbox that did not opt in)
+  answers the same "unknown", so free/busy never tells whether an address
+  exists. The web invite dialog shows it for the attendees and the domain's
+  rooms ("Check availability"; `GET /api/v1/user/calendar/freebusy`, at most
+  31 days and 20 addresses, 30 queries a minute per user). CalDAV clients
+  get it for their own (or shared) calendars with the `free-busy-query`
+  REPORT (RFC 4791 7.10, at most 366 days). RFC 6638 scheduling (schedule
+  outbox POST of a VFREEBUSY for other users) is not implemented and not
+  advertised.
+- **Resources (rooms, equipment)**: the admin center marks a mailbox as a
+  room or equipment (optional capacity). A new resource gets a random password
+  nobody knows, so it cannot sign in (an admin who sets a password can sign in
+  as it, e.g. to read its mail). When a user of the resource's domain invites
+  it (web calendar, CalDAV, ActiveSync or a client that mails invitations
+  itself through submission), the resource answers at once: a free slot (its
+  calendar over the next 366 days, every instance of a series) is filed in
+  its calendar and accepted, a taken one is declined with a comment naming
+  only the time of the booking in the way. Updates move the booking (or give
+  it up when the new time is taken), cancellations remove it. Only mail
+  submitted by the signed-in organiser (or one of its send-as aliases) of the
+  same domain books, decided by the submission login, never by a header:
+  invitations from other domains or from outside, and any delivered mail,
+  are just filed in the resource's mailbox and change nothing. Anyone in the
+  domain can book. A REQUEST for single instances only is left as mail.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
   The certificates page shows expiry, issuer, names and, with ACME, the last
