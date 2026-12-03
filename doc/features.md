@@ -110,8 +110,11 @@
   `is:flagged` `before:`/`after:` and "phrases"; words match from their start,
   ignoring case and accents, so "muller" finds "Müller" and "invoic" finds
   "invoices" but "port" does not find "report"; an advanced search form, text
-  attachments searched too (not PDFs), matching contacts, events and tasks
-  shown above the mail hits; a new search cancels the one still running),
+  attachments searched too (not PDFs), the text of large mail too (up to
+  64 MiB, attachments not decoded), newest first across folders, 200 hits a
+  page with "Search older mail" going on from the last one, matching
+  contacts, events and tasks shown above the mail hits; a new search cancels
+  the one still running),
   filter settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
   off, filtered, created from a message and run on the mail already in the
   Inbox, or a hand-written Sieve script), passkey sign-in, a list of the account's signed-in browser sessions (browser, IP, last use; sign out one or all others), a sender check
@@ -393,7 +396,7 @@
   requests, 16 calls, 256 objects per get, 128 per set, 256 query results,
   1 MiB body values, 16 MiB responses, 4 concurrent requests or downloads
   per account. `text` searches headers and text parts of messages up to
-  256 KiB (larger ones by header only); one request reads at most 256 MiB
+  64 MiB (attachments not decoded; larger ones by header only); one request reads at most 256 MiB
   of mail for filters and Email/get bodies together, and answers
   `serverFail` (search) or `requestTooLarge` (get) past that rather than a
   partial result. An Email/set update that fails part-way puts the keywords

@@ -2,7 +2,7 @@
 import { LOCALE, PAGE, PINNED, STYLE_COLORS, api, el, icon, node, shared, state, t, toast } from "/assets/web-core.js";
 import { findFolder, folderLabel } from "/assets/web-folders.js";
 import { clearReading, openMessage } from "/assets/web-reader.js";
-import { act, closeMenus, moreMenu, moveTo, placeMenu, selection, setCommandsEnabled, setFlag } from "/assets/web-commands.js";
+import { act, closeMenus, moreMenu, moveTo, placeMenu, searchMore, selection, setCommandsEnabled, setFlag } from "/assets/web-commands.js";
 import { addressesOf } from "/assets/web-compose.js";
 import { askText, dialog } from "/assets/web-folderadmin.js";
 import { loadContacts } from "/assets/web-calendar.js";
@@ -432,6 +432,18 @@ export function renderList() {
       }, { rootMargin: "300px" });
       watch.observe(more);
     }
+  }
+  // A search page that stopped early (full, or too much mail read) goes on
+  // with older mail on request: each page is a whole new scan.
+  if (state.search?.next) {
+    const more = node("button", "mt-btn mt-btn--link", t("Search older mail"));
+    more.type = "button";
+    more.addEventListener("click", () => {
+      more.disabled = true;
+      more.textContent = t("Searching…");
+      searchMore();
+    });
+    list.appendChild(more);
   }
   const empty = el("web-list-empty");
   empty.hidden = shown.length > 0;

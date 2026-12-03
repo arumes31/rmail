@@ -270,13 +270,32 @@ fn latin9(byte: u8) -> char {
 
 /// Leaf parts of a message, bounded in depth and count.
 pub fn parts(message: &[u8]) -> Vec<Part> {
+    parts_decoding(message, |_| true)
+}
+
+/// [`parts`] with only text and `message/rfc822` leaves decoded; the others
+/// keep their type, name and disposition but no body. For search: a large
+/// attachment costs no decoding.
+pub fn text_parts(message: &[u8]) -> Vec<Part> {
+    parts_decoding(message, |media_type| {
+        media_type.is_empty() || media_type.starts_with("text/") || media_type == "message/rfc822"
+    })
+}
+
+fn parts_decoding(message: &[u8], decode: fn(&str) -> bool) -> Vec<Part> {
     let (head, body) = split(message);
     let mut out = Vec::new();
-    walk(&header_fields(head), body, 0, &mut out);
+    walk(&header_fields(head), body, 0, decode, &mut out);
     out
 }
 
-fn walk(headers: &[(String, String)], body: &[u8], depth: usize, out: &mut Vec<Part>) {
+fn walk(
+    headers: &[(String, String)],
+    body: &[u8],
+    depth: usize,
+    decode: fn(&str) -> bool,
+    out: &mut Vec<Part>,
+) {
     if out.len() >= MAX_PARTS {
         return;
     }
@@ -296,10 +315,17 @@ fn walk(headers: &[(String, String)], body: &[u8], depth: usize, out: &mut Vec<P
         };
         for child in split_multipart(body, &boundary) {
             let (child_head, child_body) = split(child);
-            walk(&header_fields(child_head), child_body, depth + 1, out);
+            walk(
+                &header_fields(child_head),
+                child_body,
+                depth + 1,
+                decode,
+                out,
+            );
         }
         return;
     }
+    let body = if decode(&media_type) { body } else { &[] };
     out.push(leaf(headers, media_type, body));
 }
 
@@ -574,6 +600,10 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n";
         assert!(parts[1].attachment);
         assert_eq!(parts[1].filename.as_deref(), Some("x.pdf"));
         assert_eq!(parts[1].body, b"hello");
+        let text = text_parts(message);
+        assert_eq!(text[0].text(), "Grüße");
+        assert!(text[1].attachment && text[1].body.is_empty(), "not decoded");
+        assert_eq!(text[1].filename.as_deref(), Some("x.pdf"));
     }
 
     #[test]

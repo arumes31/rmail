@@ -120,7 +120,7 @@ pub(crate) use folders::{EVENT_KEEPALIVE, EVENT_MAX_AGE, EVENT_POLL};
 use invites::*;
 use list::*;
 pub(crate) use list::{
-    SEARCH_BODY_BYTES, SEARCH_TOTAL_BYTES, head_of, message_ids, searchable_text,
+    SEARCH_READ_BYTES, SEARCH_TOTAL_BYTES, head_of, message_ids, search_parts, searchable_text,
 };
 use prefs::*;
 use read::*;
@@ -1004,7 +1004,16 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
 
     #[test]
     fn search_stops_at_the_byte_budget() {
-        let (dir, _router, _token, _) = setup();
+        let (dir, _router, _token, maildir_path) = setup();
+        let inbox = Maildir::open(maildir_path).unwrap();
+        for n in 1..=3 {
+            inbox
+                .deliver(
+                    format!("Subject: hello {n}\r\n\r\nx\r\n").as_bytes(),
+                    MaildirLimits::default(),
+                )
+                .unwrap();
+        }
         let mut mailbox =
             UserMailbox::new(dir.path().join("mail"), MaildirMailboxLimits::default()).unwrap();
         mailbox
@@ -1013,15 +1022,47 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
                 domain: Some("example.test".into()),
             })
             .unwrap();
-        let hello = parse_search("hello").unwrap();
+        let hello = parse_search("subject:hello").unwrap();
         let go = std::sync::atomic::AtomicBool::new(false);
-        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, u64::MAX, &go).unwrap();
-        assert_eq!((found.len(), truncated), (1, false));
-        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, 10, &go).unwrap();
-        assert_eq!((found.len(), truncated), (0, true));
+        let inbox = ["INBOX".to_owned()];
+        let page = |cursor: Option<&SearchKey>, budget: u64, stop| {
+            let (found, next) =
+                search_messages(&mailbox, &inbox, false, &hello, cursor, budget, stop).unwrap();
+            let subjects: Vec<String> = found
+                .iter()
+                .map(|m| m["subject"].as_str().unwrap().to_owned())
+                .collect();
+            (subjects, next)
+        };
+        let (all, next) = page(None, u64::MAX, &go);
+        assert_eq!((all.len(), next), (3, None));
+        // A small budget pages through: each page goes on where the last
+        // stopped, nothing twice, nothing missed, newest first.
+        let (mut seen, mut cursor, mut pages) = (Vec::new(), None, 0);
+        loop {
+            let (subjects, next) = page(cursor.as_ref(), 120, &go);
+            seen.extend(subjects);
+            pages += 1;
+            assert!(pages < 20, "no progress");
+            let Some(next) = next else { break };
+            // The cursor survives its text form.
+            cursor = Some(next.to_string().parse().unwrap());
+        }
+        assert_eq!(seen, all);
+        assert!(pages > 2, "{pages}");
         let stop = std::sync::atomic::AtomicBool::new(true);
-        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, u64::MAX, &stop).unwrap();
-        assert_eq!((found.len(), truncated), (0, true), "a stopped search ends");
+        let (found, next) = page(None, u64::MAX, &stop);
+        assert!(found.is_empty() && next.is_some(), "a stopped search ends");
+        assert!("1:2".parse::<SearchKey>().is_err());
+        assert!("x:2:INBOX".parse::<SearchKey>().is_err());
+        assert_eq!(
+            "-5:7:a:b".parse::<SearchKey>(),
+            Ok(SearchKey {
+                at: -5,
+                uid: 7,
+                folder: "a:b".into()
+            })
+        );
     }
 
     fn json_of(bytes: &[u8]) -> Value {
@@ -1940,6 +1981,62 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         let all = search("/api/v1/user/mail/search?all=true&q=hello").await;
         assert_eq!(all["total"], SEARCH_RESULTS, "{all}");
         assert_eq!(all["truncated"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_reads_the_text_of_large_mail_and_pages_on() {
+        let (_dir, router, token, maildir_path) = setup();
+        let token = Some(token.as_str());
+        // 1 MiB of attachment: once matched on its headers only.
+        let attachment = "QUFB\r\n".repeat(200_000);
+        let raw = format!(
+            "From: Kim <kim@example.org>\r\nSubject: Big one\r\n\
+Content-Type: multipart/mixed; boundary=\"z\"\r\n\r\n\
+--z\r\nContent-Type: text/plain\r\n\r\nThe walrus report.\r\n\
+--z\r\nContent-Type: application/octet-stream; name=\"a.bin\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{attachment}--z--\r\n"
+        );
+        assert!(raw.len() > 1024 * 1024);
+        let inbox = Maildir::open(maildir_path).unwrap();
+        inbox
+            .deliver(raw.as_bytes(), MaildirLimits::default())
+            .unwrap();
+        let get = |uri: String| {
+            let router = router.clone();
+            async move {
+                let (status, body, _) = call(&router, "GET", &uri, token, None).await;
+                assert_eq!(status, StatusCode::OK, "{uri}");
+                json_of(&body)
+            }
+        };
+        let found = get("/api/v1/user/mail/search?folder=INBOX&q=walrus".into()).await;
+        assert_eq!(found["messages"][0]["subject"], "Big one", "{found}");
+        assert_eq!(found["next"], Value::Null);
+        // A page's `next` goes on with older mail only.
+        for _ in 0..SEARCH_RESULTS {
+            inbox
+                .deliver(b"Subject: walrus\r\n\r\nx\r\n", MaildirLimits::default())
+                .unwrap();
+        }
+        let first = get("/api/v1/user/mail/search?folder=INBOX&q=walrus".into()).await;
+        assert_eq!(first["total"], SEARCH_RESULTS);
+        let next = first["next"].as_str().unwrap().replace(' ', "%20");
+        let second = get(format!(
+            "/api/v1/user/mail/search?folder=INBOX&q=walrus&cursor={next}"
+        ))
+        .await;
+        assert_eq!(second["total"], 1, "{second}");
+        assert_eq!(second["messages"][0]["subject"], "Big one");
+        assert_eq!(second["next"], Value::Null);
+        let (status, _, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/search?folder=INBOX&q=walrus&cursor=nope",
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

@@ -238,13 +238,19 @@ pub(super) struct SearchQuery {
     /// With `all`: Trash and Junk too (left out by default).
     #[serde(default)]
     pub(super) trash: bool,
+    /// The `next` of the page before: go on with older mail.
+    pub(super) cursor: Option<String>,
 }
 
-/// Bodies above this size are matched on their headers only.
-pub(crate) const SEARCH_BODY_BYTES: u64 = 256 * 1024;
+/// Largest message whose text a search reads (attachments are not
+/// decoded); larger ones match on their headers only.
+pub(crate) const SEARCH_READ_BYTES: u64 = 64 * 1024 * 1024;
+/// Text a search looks at per message, each of text and text attachments.
+pub(crate) const SEARCH_TEXT_BYTES: usize = 1024 * 1024;
+/// Hits per page; `next` goes on from the last one.
 pub(super) const SEARCH_RESULTS: usize = 200;
-/// Message bytes one search may read; past it the hits so far come back
-/// with `truncated: true`.
+/// Message bytes one page may read; past it the hits so far come back with
+/// `next` to go on from there.
 pub(crate) const SEARCH_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Longest query and most terms (words, phrases, operators) one search takes.
@@ -428,6 +434,11 @@ pub(super) async fn search(
         Ok(terms) => terms,
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
+    let cursor = match query.cursor.as_deref().map(str::parse::<SearchKey>) {
+        None => None,
+        Some(Ok(key)) => Some(key),
+        Some(Err(())) => return reply(StatusCode::BAD_REQUEST, "invalid search cursor"),
+    };
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
     let user = state.users.signed_in(&headers).unwrap_or_default();
     let (all, trash) = (query.all, query.trash);
@@ -452,16 +463,26 @@ pub(super) async fn search(
                 "too many searches are running; try again in a moment",
             ));
         };
-        let (found, truncated) = if all {
-            search_all(&mailbox, &terms, trash, SEARCH_TOTAL_BYTES, &stop)?
+        let folders = if all {
+            searched_folders(&mailbox, trash)?
         } else {
-            search_folder(&mailbox, &folder, &terms, SEARCH_TOTAL_BYTES, &stop)?
+            vec![folder.clone()]
         };
+        let (found, next) = search_messages(
+            &mailbox,
+            &folders,
+            all,
+            &terms,
+            cursor.as_ref(),
+            SEARCH_TOTAL_BYTES,
+            &stop,
+        )?;
         Ok(Json(json!({
             "folder": if all { Value::Null } else { Value::from(folder) },
             "total": found.len(),
             "messages": found,
-            "truncated": truncated,
+            "truncated": next.is_some(),
+            "next": next.map(|key| key.to_string()),
             "terms": terms.words.iter().chain(&terms.body).collect::<Vec<_>>(),
         }))
         .into_response())
@@ -523,159 +544,225 @@ pub(super) fn trash_or_junk(folder: &str) -> bool {
     top.eq_ignore_ascii_case("Trash") || top.eq_ignore_ascii_case("Junk")
 }
 
-/// Hits in every folder (without Trash and Junk unless `trash`), newest
-/// first overall, each with its `folder`; one byte budget for all of them.
-pub(super) fn search_all(
+/// The folders "all folders" searches: every selectable one, without Trash
+/// and Junk unless `trash`.
+pub(super) fn searched_folders(
     mailbox: &UserMailbox,
-    terms: &SearchTerms,
     trash: bool,
+) -> Result<Vec<String>, Response> {
+    Ok(mailbox
+        .entries()
+        .map_err(mailbox_error)?
+        .into_iter()
+        .filter(|entry| !has(&entry.attributes, "\\Noselect"))
+        .filter(|entry| trash || !trash_or_junk(&entry.name))
+        .map(|entry| entry.name)
+        .collect())
+}
+
+/// A message's place in search order: newest arrival first, then folder
+/// name, then highest UID. A page's `next` is the key of its last message;
+/// the next page takes only what sorts after it. As text
+/// `<arrival>:<uid>:<folder>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SearchKey {
+    pub(super) at: i64,
+    pub(super) uid: u32,
+    pub(super) folder: String,
+}
+
+impl SearchKey {
+    fn order(&self) -> (std::cmp::Reverse<i64>, &str, std::cmp::Reverse<u32>) {
+        (
+            std::cmp::Reverse(self.at),
+            &self.folder,
+            std::cmp::Reverse(self.uid),
+        )
+    }
+}
+
+impl std::fmt::Display for SearchKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}", self.at, self.uid, self.folder)
+    }
+}
+
+impl std::str::FromStr for SearchKey {
+    type Err = ();
+    fn from_str(value: &str) -> Result<Self, ()> {
+        let mut parts = value.splitn(3, ':');
+        let at = parts.next().and_then(|v| v.parse().ok()).ok_or(())?;
+        let uid = parts.next().and_then(|v| v.parse().ok()).ok_or(())?;
+        let folder = parts.next().filter(|f| !f.is_empty()).ok_or(())?;
+        Ok(Self {
+            at,
+            uid,
+            folder: folder.to_owned(),
+        })
+    }
+}
+
+/// Newest-first hits for `terms` in `folders` (each hit with its `folder`
+/// when `tag`), after `cursor` if given, and the key to go on from when the
+/// page is full, `budget` (message bytes read) ran out or `stop` was set.
+/// Flags and dates are checked first, then headers; a body is read only
+/// for words the headers lack, `body:` terms and `has:attachment`.
+pub(super) fn search_messages(
+    mailbox: &UserMailbox,
+    folders: &[String],
+    tag: bool,
+    terms: &SearchTerms,
+    cursor: Option<&SearchKey>,
     mut budget: u64,
     stop: &AtomicBool,
-) -> Result<(Vec<Value>, bool), Response> {
-    let mut found = Vec::new();
-    let mut truncated = false;
-    for entry in mailbox.entries().map_err(mailbox_error)? {
-        if !trash && trash_or_junk(&entry.name) {
-            continue;
-        }
-        let (hits, cut) = search_budgeted(mailbox, &entry.name, terms, &mut budget, stop)?;
-        found.extend(hits.into_iter().map(|mut hit| {
-            hit["folder"] = Value::from(entry.name.clone());
-            hit
-        }));
-        // Every folder is searched (each yields at most SEARCH_RESULTS) so the
-        // newest hits win whatever the folder order; only the budget stops early.
-        if cut {
-            truncated = true;
-            break;
+) -> Result<(Vec<Value>, Option<SearchKey>), Response> {
+    let mut snapshots = Vec::new();
+    for folder in folders {
+        match mailbox.snapshot(folder).map_err(mailbox_error)? {
+            Some(snapshot) => snapshots.push((folder, snapshot)),
+            // A folder gone since the list: nothing to find there.
+            None if tag => {}
+            None => return Err(mailbox_error(MailboxError::NotFound)),
         }
     }
-    truncated |= found.len() >= SEARCH_RESULTS;
-    found.sort_by_key(|hit| {
-        std::cmp::Reverse(arrival_secs(hit["internal_date"].as_str().unwrap_or("")))
-    });
-    found.truncate(SEARCH_RESULTS);
-    Ok((found, truncated))
-}
-
-/// Newest-first hits for `terms`, and whether `budget` (message bytes
-/// read) ran out before the folder was fully searched.
-pub(super) fn search_folder(
-    mailbox: &UserMailbox,
-    folder: &str,
-    terms: &SearchTerms,
-    mut budget: u64,
-    stop: &AtomicBool,
-) -> Result<(Vec<Value>, bool), Response> {
-    search_budgeted(mailbox, folder, terms, &mut budget, stop)
-}
-
-/// [`search_folder`] drawing on a budget shared with other folders. Flags
-/// and dates are checked first, then headers; a body is read only for words
-/// the headers lack and for `body:` terms. `stop` ends it early (truncated).
-pub(super) fn search_budgeted(
-    mailbox: &UserMailbox,
-    folder: &str,
-    terms: &SearchTerms,
-    budget: &mut u64,
-    stop: &AtomicBool,
-) -> Result<(Vec<Value>, bool), Response> {
-    let snapshot = mailbox
-        .snapshot(folder)
-        .map_err(mailbox_error)?
-        .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
-    let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| has_word(text, w));
-    let mut found = Vec::new();
-    for message in snapshot.messages.iter().rev() {
-        if stop.load(Ordering::Relaxed) {
-            return Ok((found, true));
-        }
-        if (terms.unread && has(&message.flags, "\\Seen"))
-            || (terms.flagged && !has(&message.flags, "\\Flagged"))
-        {
-            continue;
-        }
-        if terms.after.is_some() || terms.before.is_some() {
+    // Every candidate of every folder in one order, so pages run newest
+    // first across folders; the cheap tests need no read.
+    let mut candidates = Vec::new();
+    for (folder, snapshot) in &snapshots {
+        for message in &snapshot.messages {
+            if (terms.unread && has(&message.flags, "\\Seen"))
+                || (terms.flagged && !has(&message.flags, "\\Flagged"))
+            {
+                continue;
+            }
             let at = arrival_secs(&message.internal_date);
             if terms.after.is_some_and(|day| at < day) || terms.before.is_some_and(|day| at >= day)
             {
                 continue;
             }
-        }
-        let head = head_of(message);
-        let Some(left) = budget.checked_sub(head.len() as u64) else {
-            return Ok((found, true));
-        };
-        *budget = left;
-        let fields = crate::mime::header_fields(&head);
-        let field = |name: &str| {
-            fold(
-                &crate::mime::header(&fields, name)
-                    .map(crate::mime::decode_words)
-                    .unwrap_or_default(),
-            )
-        };
-        let (from, subject) = (field("from"), field("subject"));
-        let to = format!("{} {}", field("to"), field("cc"));
-        if !all_in(&terms.from, &from)
-            || !all_in(&terms.to, &to)
-            || !all_in(&terms.subject, &subject)
-        {
-            continue;
-        }
-        let headers = format!("{from} {to} {subject}");
-        let open: Vec<String> = terms
-            .words
-            .iter()
-            .filter(|w| !has_word(&headers, w))
-            .chain(&terms.body)
-            .cloned()
-            .collect();
-        let mut in_attachment = false;
-        if message.size > SEARCH_BODY_BYTES {
-            // shortcut: too large to parse; has:attachment falls back to the
-            // top-level type, the row paperclip's own test.
-            if !open.is_empty()
-                || (terms.attachment && !field("content-type").starts_with("multipart/mixed"))
-            {
-                continue;
-            }
-        } else if !open.is_empty() || terms.attachment {
-            let Some(left) = budget.checked_sub(message.size) else {
-                return Ok((found, true));
+            let key = SearchKey {
+                at,
+                uid: message.uid,
+                folder: (*folder).clone(),
             };
-            *budget = left;
-            let mut full = message.clone();
-            if mailbox.load_body(folder, &mut full).is_err() {
+            if cursor.is_some_and(|cursor| key.order() <= cursor.order()) {
                 continue;
             }
-            let parts = crate::mime::parts(&full.raw);
-            // The reading pane's attachment list: what has:attachment means.
-            if terms.attachment && !parts.iter().any(listed_attachment) {
-                continue;
-            }
-            let (text, attached) = searchable_text(&parts);
-            let (text, attached) = (fold(&text), fold(&attached));
-            if !all_in(&open, &text) {
-                if !open
-                    .iter()
-                    .all(|w| has_word(&text, w) || has_word(&attached, w))
-                {
-                    continue;
-                }
-                in_attachment = true;
-            }
+            candidates.push((key, message));
         }
-        let mut hit = summary(message);
-        if in_attachment {
-            hit["in_attachment"] = Value::Bool(true);
+    }
+    candidates.sort_unstable_by(|a, b| a.0.order().cmp(&b.0.order()));
+    // Just before `key`: the next page starts with that message.
+    let at = |key: &SearchKey| SearchKey {
+        uid: key.uid.saturating_add(1),
+        ..key.clone()
+    };
+    let mut found = Vec::new();
+    for (i, (key, message)) in candidates.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok((found, Some(at(key))));
+        }
+        // Out of budget: go on with this message next time.
+        let Some(hit) = search_one(mailbox, &key.folder, message, terms, &mut budget) else {
+            return Ok((found, Some(at(key))));
+        };
+        let Some(mut hit) = hit else { continue };
+        if tag {
+            hit["folder"] = Value::from(key.folder.clone());
         }
         found.push(hit);
         if found.len() >= SEARCH_RESULTS {
-            break;
+            let more = i + 1 < candidates.len();
+            return Ok((found, more.then(|| key.clone())));
         }
     }
-    Ok((found, false))
+    Ok((found, None))
+}
+
+/// The hit for `message` if it matches `terms` (`Some(None)`: no match), or
+/// `None` when `budget` cannot pay for reading it.
+fn search_one(
+    mailbox: &UserMailbox,
+    folder: &str,
+    message: &Message,
+    terms: &SearchTerms,
+    budget: &mut u64,
+) -> Option<Option<Value>> {
+    let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| has_word(text, w));
+    let head = head_of(message);
+    *budget = budget.checked_sub(head.len() as u64)?;
+    let fields = crate::mime::header_fields(&head);
+    let field = |name: &str| {
+        fold(
+            &crate::mime::header(&fields, name)
+                .map(crate::mime::decode_words)
+                .unwrap_or_default(),
+        )
+    };
+    let (from, subject) = (field("from"), field("subject"));
+    let to = format!("{} {}", field("to"), field("cc"));
+    if !all_in(&terms.from, &from) || !all_in(&terms.to, &to) || !all_in(&terms.subject, &subject) {
+        return Some(None);
+    }
+    let headers = format!("{from} {to} {subject}");
+    let open: Vec<String> = terms
+        .words
+        .iter()
+        .filter(|w| !has_word(&headers, w))
+        .chain(&terms.body)
+        .cloned()
+        .collect();
+    let mut in_attachment = false;
+    if message.size > SEARCH_READ_BYTES {
+        // shortcut: too large to read; has:attachment falls back to the
+        // top-level type, the row paperclip's own test.
+        if !open.is_empty()
+            || (terms.attachment && !field("content-type").starts_with("multipart/mixed"))
+        {
+            return Some(None);
+        }
+    } else if !open.is_empty() || terms.attachment {
+        *budget = budget.checked_sub(message.size)?;
+        let Some(parts) = search_parts(mailbox, folder, message) else {
+            return Some(None);
+        };
+        // The reading pane's attachment list: what has:attachment means.
+        if terms.attachment && !parts.iter().any(listed_attachment) {
+            return Some(None);
+        }
+        let (text, attached) = searchable_text(&parts);
+        let (text, attached) = (fold(&text), fold(&attached));
+        if !all_in(&open, &text) {
+            if !open
+                .iter()
+                .all(|w| has_word(&text, w) || has_word(&attached, w))
+            {
+                return Some(None);
+            }
+            in_attachment = true;
+        }
+    }
+    let mut hit = summary(message);
+    if in_attachment {
+        hit["in_attachment"] = Value::Bool(true);
+    }
+    Some(Some(hit))
+}
+
+/// A message's parts for search: text parts decoded, attachments listed
+/// (type, name) but not decoded. `None` if unreadable or larger than
+/// [`SEARCH_READ_BYTES`].
+pub(crate) fn search_parts(
+    mailbox: &impl crate::imap::Mailbox,
+    folder: &str,
+    message: &Message,
+) -> Option<Vec<crate::mime::Part>> {
+    if message.size > SEARCH_READ_BYTES {
+        return None;
+    }
+    let mut full = message.clone();
+    mailbox.load_body(folder, &mut full).ok()?;
+    Some(crate::mime::text_parts(&full.raw))
 }
 
 /// Lowercase text of a message's text parts, and of its text attachments
@@ -691,6 +778,9 @@ pub(crate) fn searchable_text(parts: &[crate::mime::Part]) -> (String, String) {
     }
     let (mut text, mut attached) = (String::new(), String::new());
     for part in parts {
+        if text.len() >= SEARCH_TEXT_BYTES && attached.len() >= SEARCH_TEXT_BYTES {
+            break;
+        }
         if !part.attachment && part.media_type.starts_with("text/") {
             text.push_str(&attachment_text(part));
             text.push(' ');
@@ -713,5 +803,15 @@ pub(crate) fn searchable_text(parts: &[crate::mime::Part]) -> (String, String) {
             attached.push(' ');
         }
     }
-    (text.to_lowercase(), attached.to_lowercase())
+    let cap = |mut value: String| {
+        if value.len() > SEARCH_TEXT_BYTES {
+            let mut end = SEARCH_TEXT_BYTES;
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            value.truncate(end);
+        }
+        value.to_lowercase()
+    };
+    (cap(text), cap(attached))
 }
