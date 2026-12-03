@@ -1,5 +1,5 @@
 // Rmail web client: reader. An ES module; web.js loads every module, then starts them.
-import { LOCALE, api, el, icon, node, shared, state, t, toast } from "/assets/web-core.js";
+import { LOCALE, api, el, fold, icon, node, shared, state, t, toast } from "/assets/web-core.js";
 import { findFolder, loadFolders } from "/assets/web-folders.js";
 import { initials, isListed, labelChips, openFolder, renderList } from "/assets/web-list.js";
 import { moveTo, setCommandsEnabled } from "/assets/web-commands.js";
@@ -593,7 +593,8 @@ function unsubscribeFrom(links) {
 }
 
 // Mark each occurrence of the search terms (the server's plain words and
-// phrases, matched case-insensitively) by splitting text nodes; no HTML is parsed.
+// phrases, folded as the server matched them: case, accents, from a word's
+// start) by splitting text nodes; no HTML is parsed.
 // At most this many marks: a one-letter term in a huge body would freeze the tab.
 const MAX_MARKS = 1000;
 function highlight(root, terms) {
@@ -603,8 +604,10 @@ function highlight(root, terms) {
 
 // Returns how many marks are still allowed.
 function highlightOne(root, term, left) {
-  const needle = (term || "").trim().toLowerCase();
+  const needle = fold((term || "").trim());
   if (!needle || left <= 0) return left;
+  const word = /[\p{L}\p{N}]/u;
+  const anywhere = !word.test(needle[0]);
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const texts = [];
   for (let item = walker.nextNode(); item; item = walker.nextNode()) texts.push(item);
@@ -612,19 +615,29 @@ function highlightOne(root, term, left) {
     if (left <= 0) break;
     if (item.parentNode.nodeName === "MARK") continue; // marked by an earlier term
     const value = item.nodeValue;
-    const lower = value.toLowerCase();
-    // Lower-casing that changes the length would misplace the marks.
-    if (lower.length !== value.length) continue;
-    let at = lower.indexOf(needle);
-    if (at < 0) continue;
+    // The folded text, and for each of its code units where it came from.
+    let folded = "";
+    const origin = [];
+    let index = 0;
+    for (const char of value) {
+      const part = fold(char);
+      for (let i = 0; i < part.length; i++) origin.push(index);
+      folded += part;
+      index += char.length;
+    }
+    origin.push(value.length);
     const parts = document.createDocumentFragment();
     let from = 0;
-    while (at >= 0 && left > 0) {
-      parts.append(value.slice(from, at), node("mark", "", value.slice(at, at + needle.length)));
+    for (let at = folded.indexOf(needle); at >= 0 && left > 0; at = folded.indexOf(needle, at + 1)) {
+      if (!anywhere && at > 0 && word.test(folded[at - 1])) continue;
+      const start = origin[at];
+      if (start < from) continue;
+      const end = origin[at + needle.length];
+      parts.append(value.slice(from, start), node("mark", "", value.slice(start, end)));
       left--;
-      from = at + needle.length;
-      at = lower.indexOf(needle, from);
+      from = end;
     }
+    if (!from) continue;
     parts.append(value.slice(from));
     item.replaceWith(parts);
   }

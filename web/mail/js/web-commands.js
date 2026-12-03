@@ -1,5 +1,5 @@
 // Rmail web client: commands. An ES module; web.js loads every module, then starts them.
-import { LOCALE, PINNED, api, el, icon, localSetting, node, shared, state, t, toast } from "/assets/web-core.js";
+import { LOCALE, PINNED, api, el, fold, icon, localSetting, node, shared, state, t, toast } from "/assets/web-core.js";
 import { signOut } from "/assets/web-signin.js";
 import { findFolder, folderIcon, folderLabel, loadFolders } from "/assets/web-folders.js";
 import { clearChecked, hasKeyword, isListed, labelChips, labelChoices, loadMessages, openFolder, quickFilterMenu, renderList, showChecked } from "/assets/web-list.js";
@@ -335,7 +335,8 @@ export function moreMenu(anchor, at) {
 
 
 // Where Enter searches, picked from a menu like the others on the page.
-const SEARCH_SCOPES = [["folder", t("This folder")], ["all", t("All folders")]];
+// "All folders" leaves Trash and Junk out; the third scope takes them in.
+const SEARCH_SCOPES = [["folder", t("This folder")], ["all", t("All folders")], ["trash", t("All folders with Trash and Junk")]];
 function scopeMenu(anchor) {
   const open = el("web-more-menu");
   closeMenus();
@@ -376,16 +377,23 @@ function scopeMenu(anchor) {
   menu.querySelector('[aria-checked="true"]').focus();
 }
 
+// The search on its way: a new one cancels it (the server stops it too).
+let searchAbort = null;
 async function runSearch() {
   const q = el("web-search").value.trim();
   if (!q) return;
-  const all = el("web-search-scope").dataset.scope === "all";
+  const scope = el("web-search-scope").dataset.scope;
+  const all = scope !== "folder";
   if (!state.search) state.searchHome = state.folder;
   // Back to the folder the search started in (an all-folder result may have moved it).
   if (!all) state.folder = state.searchHome;
+  searchAbort?.abort();
+  const abort = new AbortController();
+  searchAbort = abort;
   try {
-    const where = all ? "all=true" : `folder=${encodeURIComponent(state.folder)}`;
-    const data = await api(`/mail/search?${where}&q=${encodeURIComponent(q)}`);
+    const where = all ? `all=true${scope === "trash" ? "&trash=true" : ""}` : `folder=${encodeURIComponent(state.folder)}`;
+    const data = await api(`/mail/search?${where}&q=${encodeURIComponent(q)}`, { signal: abort.signal });
+    if (abort.signal.aborted) return;
     state.search = { q, all, terms: data.terms || [] };
     state.messages = data.messages;
     state.total = data.total;
@@ -401,7 +409,9 @@ async function runSearch() {
     el("web-folder-count").textContent = t(all ? "{count} found in all folders" : "{count} found", { count: data.total }) + stopped;
     if (!state.shared) otherResults(state.search.terms);
   } catch (error) {
-    toast(error.message, "error");
+    if (!abort.signal.aborted) toast(error.message, "error");
+  } finally {
+    if (searchAbort === abort) searchAbort = null;
   }
 }
 
@@ -439,7 +449,7 @@ function advancedSearch(anchor) {
   const scopeRow = node("label", "web-advsearch__row");
   scopeRow.append(node("span", "", t("Search in:")), scope);
   form.appendChild(scopeRow);
-  form.appendChild(node("p", "web-advsearch__hint", t("Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.")));
+  form.appendChild(node("p", "web-advsearch__hint", t("Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Words match from their start, ignoring case and accents. Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.")));
   const go = node("button", "mt-btn mt-btn--primary", t("Search"));
   go.type = "submit";
   form.appendChild(go);
@@ -497,7 +507,7 @@ async function otherResults(terms) {
   // A newer search, the search ended, or another session (sign-out) since.
   if (load !== shared.otherLoad || !state.search || state.token !== session) return;
   const matches = (...texts) => {
-    const text = texts.filter(Boolean).join(" ").toLowerCase();
+    const text = fold(texts.filter(Boolean).join(" "));
     return terms.every((term) => text.includes(term));
   };
   const when = (e) => (e.all_day ? new Date(`${e.start.slice(0, 10)}T00:00:00`) : new Date(e.start));
@@ -541,6 +551,7 @@ async function otherResults(terms) {
 
 // Leave a server search: back to the folder it started from.
 function endSearch() {
+  searchAbort?.abort();
   if (!state.search) return false;
   openFolder(state.searchHome);
   return true;

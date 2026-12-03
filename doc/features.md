@@ -104,11 +104,14 @@
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
   import/export, canned responses, selecting several messages (checkboxes,
   Ctrl/Shift+click, Ctrl+A) to move (also by drag and drop onto a folder),
-  delete or flag them together, search in the current folder or all folders
-  (operators `from:` `to:` `subject:` `body:` `has:attachment` `is:unread`
-  `is:flagged` `before:`/`after:` and "phrases", an advanced search form, text
+  delete or flag them together, search in the current folder, all folders
+  (without Trash and Junk) or all folders with Trash and Junk (operators
+  `from:` `to:` `subject:` `body:` `has:attachment` `is:unread`
+  `is:flagged` `before:`/`after:` and "phrases"; words match from their start,
+  ignoring case and accents, so "muller" finds "Müller" and "invoic" finds
+  "invoices" but "port" does not find "report"; an advanced search form, text
   attachments searched too (not PDFs), matching contacts, events and tasks
-  shown above the mail hits),
+  shown above the mail hits; a new search cancels the one still running),
   filter settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
   off, filtered, created from a message and run on the mail already in the
   Inbox, or a hand-written Sieve script), passkey sign-in, a list of the account's signed-in browser sessions (browser, IP, last use; sign out one or all others), a sender check

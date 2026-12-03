@@ -69,6 +69,7 @@
     Unread: "Ungelesen",
     // Search
     "All folders": "Alle Ordner",
+    "All folders with Trash and Junk": "Alle Ordner mit Papierkorb und Junk",
     "{count} found": "{count} gefunden",
     "{count} found in all folders": "{count} in allen Ordnern gefunden",
     " (search stopped early: too much mail)": " (Suche vorzeitig beendet: zu viele E-Mails)",
@@ -87,8 +88,8 @@
     Search: "Suchen",
     Events: "Termine",
     "(no title)": "(ohne Titel)",
-    "Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.":
-      "Oder Operatoren ins Suchfeld eingeben: from: to: subject: body: has:attachment is:unread is:flagged after: before: (JJJJ-MM-TT) und \"Wortgruppen\". Datum ist der Eingangstag der E-Mail. Textanhänge werden mit durchsucht, PDFs nicht.",
+    "Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Words match from their start, ignoring case and accents. Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.":
+      "Oder Operatoren ins Suchfeld eingeben: from: to: subject: body: has:attachment is:unread is:flagged after: before: (JJJJ-MM-TT) und \"Wortgruppen\". Wörter passen ab ihrem Anfang, ohne Rücksicht auf Groß-/Kleinschreibung und Akzente. Datum ist der Eingangstag der E-Mail. Textanhänge werden mit durchsucht, PDFs nicht.",
     "Find a folder": "Ordner suchen",
     "No other folders": "Keine weiteren Ordner",
     // Message menu and bulk selection

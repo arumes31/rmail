@@ -2391,6 +2391,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
+ "unicode-normalization",
  "url",
  "webauthn-rs",
  "webpki-roots",
