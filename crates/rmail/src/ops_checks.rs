@@ -404,24 +404,8 @@ pub async fn healthcheck_dnsbl() -> Result<(), String> {
         return Err("DNSBL_ZONES must contain at least one zone".into());
     }
     // Same resolver as the runtime checks: a public resolver may be refused.
-    let resolver = match std::env::var("OUTBOUND_DNS_SERVER") {
-        Ok(value) => Some(
-            crate::queue_service::parse_dns_server(&value)
-                .and_then(|server| {
-                    crate::dns::UdpTcpResolver::new(crate::dns::ResolverConfig {
-                        server,
-                        ..Default::default()
-                    })
-                    .ok()
-                })
-                .ok_or("invalid OUTBOUND_DNS_SERVER")?,
-        ),
-        Err(_) => None,
-    };
-    let resolver = resolver
-        .as_ref()
-        .map(|resolver| resolver as &dyn crate::dns::DnsResolver);
-    let results = check_dnsbl(address, &zones, Duration::from_secs(5), resolver).await;
+    let resolver = crate::dns::dnsbl_resolver(|key| std::env::var(key).ok())?;
+    let results = check_dnsbl(address, &zones, Duration::from_secs(5), resolver.as_deref()).await;
     let mut failed = false;
     for (zone, result) in results {
         println!("dnsbl {zone}: {:?}", result);
@@ -436,15 +420,44 @@ pub async fn healthcheck_dnsbl() -> Result<(), String> {
     }
 }
 
+/// `MIN_FREE_BYTES` (default 1 GiB).
+pub fn min_free_bytes() -> Result<u64, String> {
+    std::env::var("MIN_FREE_BYTES")
+        .unwrap_or_else(|_| (1024_u64 * 1024 * 1024).to_string())
+        .parse()
+        .map_err(|_| "MIN_FREE_BYTES must be an integer".to_owned())
+}
+
+/// Space and inodes of the filesystem holding `root`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskReport {
+    pub free: FreeSpace,
+    pub status: CheckStatus,
+    pub inodes_total: u64,
+    pub inodes_free: u64,
+    pub inode_status: CheckStatus,
+}
+
+pub fn disk_report(root: &Path, minimum: u64) -> Result<DiskReport, OpsError> {
+    let free = free_space(root)?;
+    let (inodes_total, inodes_free) = free_inodes(root)?;
+    Ok(DiskReport {
+        free,
+        status: evaluate_free_space(free, minimum),
+        inodes_total,
+        inodes_free,
+        inode_status: evaluate_free_inodes(inodes_total, inodes_free),
+    })
+}
+
 /// `rmail healthcheck disk`. Uses RMAIL_DATA_DIR and MIN_FREE_BYTES.
 pub fn healthcheck_disk() -> Result<(), String> {
     let root = std::env::var("RMAIL_DATA_DIR").unwrap_or_else(|_| "/data".into());
-    let minimum: u64 = std::env::var("MIN_FREE_BYTES")
-        .unwrap_or_else(|_| (1024_u64 * 1024 * 1024).to_string())
-        .parse()
-        .map_err(|_| "MIN_FREE_BYTES must be an integer")?;
-    let free = free_space(Path::new(&root)).map_err(|error| error.to_string())?;
-    let status = evaluate_free_space(free, minimum);
+    let minimum = min_free_bytes()?;
+    let report = disk_report(Path::new(&root), minimum).map_err(|error| error.to_string())?;
+    let (free, status) = (report.free, report.status);
+    let (total_inodes, free_inodes, inode_status) =
+        (report.inodes_total, report.inodes_free, report.inode_status);
     println!(
         "disk {root}: total={} available={} minimum={} status={}",
         free.total_bytes,
@@ -452,9 +465,6 @@ pub fn healthcheck_disk() -> Result<(), String> {
         minimum,
         status.as_str()
     );
-    let (total_inodes, free_inodes) =
-        free_inodes(Path::new(&root)).map_err(|error| error.to_string())?;
-    let inode_status = evaluate_free_inodes(total_inodes, free_inodes);
     println!(
         "inodes {root}: total={total_inodes} available={free_inodes} status={}",
         inode_status.as_str()
@@ -505,9 +515,209 @@ pub fn healthcheck_quota() -> Result<(), String> {
     }
 }
 
+// Sidecar probes for `rmail healthcheck` and `rmail doctor`.
+
+/// A listener bound to 0.0.0.0 / :: is probed on loopback.
+pub fn normalize_loopback(address: &mut std::net::SocketAddr) {
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        });
+    }
+}
+
+pub fn is_truthy(var: &str) -> bool {
+    match std::env::var(var) {
+        Ok(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            !s.is_empty() && s != "0" && s != "false" && s != "no" && s != "off"
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn resolve_probe_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let mut addr = std::net::SocketAddr::new(ip, port);
+        normalize_loopback(&mut addr);
+        return Ok(addr);
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    // Service names such as `clamav` or `rspamd` (Compose DNS).
+    if crate::smtp_checks::valid_hostname(host) {
+        use std::net::ToSocketAddrs as _;
+        if let Some(addr) = (host, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+        {
+            return Ok(addr);
+        }
+        return Err(format!("probe host '{host}' does not resolve"));
+    }
+    Err(format!("invalid probe host IP or hostname: '{host}'"))
+}
+
+async fn probe_clamav_ping(addr: std::net::SocketAddr) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("clamav connection to {addr} failed: {e}"))?;
+        stream
+            .write_all(b"zPING\0")
+            .await
+            .map_err(|e| format!("clamav write failed: {e}"))?;
+        let mut buf = [0u8; 16];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("clamav read failed: {e}"))?;
+        if buf.starts_with(b"PONG") {
+            Ok(())
+        } else {
+            Err(format!(
+                "clamav unexpected ping reply: {}",
+                String::from_utf8_lossy(&buf[..n])
+            ))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .map_err(|_| format!("clamav probe to {addr} timed out"))?
+}
+
+async fn probe_http_ping(
+    addr: std::net::SocketAddr,
+    path: &str,
+    service: &str,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("{service} connection to {addr} failed: {e}"))?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("{service} request failed: {e}"))?;
+        let mut buf = [0u8; 64];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("{service} read failed: {e}"))?;
+        let response = std::str::from_utf8(&buf[..n]).unwrap_or("");
+        if response.starts_with("HTTP/1.1 200")
+            || response.starts_with("HTTP/1.0 200")
+            || response.contains("pong")
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "{service} unexpected status in ping reply: {response}"
+            ))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .map_err(|_| format!("{service} probe to {addr} timed out"))?
+}
+
+async fn probe_redis_ping(addr: std::net::SocketAddr) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("redis connection to {addr} failed: {e}"))?;
+        stream
+            .write_all(b"PING\r\n")
+            .await
+            .map_err(|e| format!("redis write failed: {e}"))?;
+        let mut buf = [0u8; 16];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("redis read failed: {e}"))?;
+        if buf.starts_with(b"+PONG") {
+            Ok(())
+        } else {
+            Err(format!(
+                "redis unexpected reply: {}",
+                String::from_utf8_lossy(&buf[..n])
+            ))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .map_err(|_| format!("redis probe to {addr} timed out"))?
+}
+
+pub async fn check_clamav() -> Result<(), String> {
+    if is_truthy("DISABLE_CLAMAV") {
+        println!("healthcheck clamav: disabled in environment");
+        return Ok(());
+    }
+    let host = std::env::var("CLAMAV_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("CLAMAV_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(3310);
+    let addr = resolve_probe_addr(&host, port)?;
+    probe_clamav_ping(addr).await
+}
+
+pub async fn check_rspamd() -> Result<(), String> {
+    if is_truthy("DISABLE_RSPAMD") {
+        println!("healthcheck rspamd: disabled in environment");
+        return Ok(());
+    }
+    let host = std::env::var("RSPAMD_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("RSPAMD_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(11333);
+    let addr = resolve_probe_addr(&host, port)?;
+    probe_http_ping(addr, "/ping", "rspamd").await
+}
+
+pub async fn check_redis() -> Result<(), String> {
+    let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("REDIS_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(6379);
+    let addr = resolve_probe_addr(&host, port)?;
+    probe_redis_ping(addr).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_hosts_accept_ips_and_service_names() {
+        assert_eq!(
+            resolve_probe_addr("192.0.2.7", 3310).unwrap(),
+            "192.0.2.7:3310".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_probe_addr("localhost", 11333).unwrap().port(),
+            11333
+        );
+        // A Compose service name is resolved, not rejected as before.
+        let unknown = resolve_probe_addr("clamav.invalid", 3310).unwrap_err();
+        assert!(unknown.contains("does not resolve"), "{unknown}");
+        assert!(
+            resolve_probe_addr("bad host!", 3310)
+                .unwrap_err()
+                .contains("invalid")
+        );
+    }
 
     #[test]
     fn free_space_and_thresholds_are_bounded() {

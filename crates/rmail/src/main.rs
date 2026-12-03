@@ -55,13 +55,17 @@ async fn run() -> Result<(), String> {
             println!("database migrations complete");
             Ok(())
         }
+        (Some("doctor"), 1) => match rmail::doctor::cli().await? {
+            true => Ok(()),
+            false => Err("doctor found failing checks".into()),
+        },
         (Some("healthcheck"), 1) => healthcheck(None).await,
         (Some("healthcheck"), 2) => healthcheck(args.get(1).and_then(|s| s.to_str())).await,
         (Some("--version"), 1) => {
             println!("rmail {} (development foundation)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: rmail serve | migrate | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | healthcheck [target] | --version".into()),
+        _ => Err("usage: rmail serve | migrate | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | backup create|restore <from> <to> | check-config | doctor | healthcheck [target] | --version".into()),
     }
 }
 
@@ -146,6 +150,10 @@ async fn serve() -> Result<(), String> {
         dav_enabled: true,
         activesync_enabled: true,
         started_at: std::time::Instant::now(),
+        mta_sts_policy: rmail::mta_sts::own_policy(
+            rmail::mta_sts::serving_mode(|key| std::env::var(key).ok())?,
+            &config.mail_hostname,
+        ),
     };
     let pool = PgPoolOptions::new()
         .max_connections(5)
@@ -1112,9 +1120,23 @@ async fn serve() -> Result<(), String> {
                 http_settings.certificate_file.clone(),
                 Some(pool.clone()),
             ));
+            let doctor = std::sync::Arc::new(rmail::doctor::DoctorState {
+                inputs: rmail::doctor::Inputs {
+                    // The server runs: its configuration loaded.
+                    config: Ok(()),
+                    pool: Some(pool.clone()),
+                    dns: Some(dns_health.clone()),
+                    tls: config.tls.clone(),
+                    data_dir: layout.root.clone(),
+                    backup_dir: std::env::var_os("BACKUP_DIR").map(std::path::PathBuf::from),
+                    queue: Some(spool.clone()),
+                },
+                authorizer: gate_authorizer.clone(),
+            });
             let admin_router = admin_router
                 .merge(dns_health.router())
-                .merge(setup_test.clone().router());
+                .merge(setup_test.clone().router())
+                .merge(doctor.router());
             // Alerting: rule checks every minute; alert mail goes through the
             // queue spool and leaves on the next queue poll.
             let alert_mailer: std::sync::Arc<
@@ -1833,9 +1855,9 @@ async fn healthcheck(target: Option<&str>) -> Result<(), String> {
         "server" => check_server().await,
         "http" => check_http().await,
         "database" => check_database().await,
-        "clamav" | "clamd" => check_clamav().await,
-        "rspamd" => check_rspamd().await,
-        "redis" => check_redis().await,
+        "clamav" | "clamd" => rmail::ops_checks::check_clamav().await,
+        "rspamd" => rmail::ops_checks::check_rspamd().await,
+        "redis" => rmail::ops_checks::check_redis().await,
         "dnsbl" => rmail::ops_checks::healthcheck_dnsbl().await,
         "disk" | "free-space" => rmail::ops_checks::healthcheck_disk(),
         "quota" | "user-quota" => rmail::ops_checks::healthcheck_quota(),
@@ -1852,50 +1874,6 @@ async fn healthcheck(target: Option<&str>) -> Result<(), String> {
             "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, cron, p0f"
         )),
     }
-}
-
-fn normalize_loopback(address: &mut std::net::SocketAddr) {
-    if address.ip().is_unspecified() {
-        address.set_ip(if address.is_ipv4() {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-        } else {
-            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-        });
-    }
-}
-
-fn is_truthy(var: &str) -> bool {
-    match std::env::var(var) {
-        Ok(v) => {
-            let s = v.trim().to_ascii_lowercase();
-            !s.is_empty() && s != "0" && s != "false" && s != "no" && s != "off"
-        }
-        Err(_) => false,
-    }
-}
-
-fn resolve_probe_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let mut addr = std::net::SocketAddr::new(ip, port);
-        normalize_loopback(&mut addr);
-        return Ok(addr);
-    }
-    if host.eq_ignore_ascii_case("localhost") {
-        return Ok(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
-    }
-    // Service names such as `clamav` or `rspamd` (Compose DNS).
-    if rmail::smtp_checks::valid_hostname(host) {
-        use std::net::ToSocketAddrs as _;
-        if let Some(addr) = (host, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut a| a.next())
-        {
-            return Ok(addr);
-        }
-        return Err(format!("probe host '{host}' does not resolve"));
-    }
-    Err(format!("invalid probe host IP or hostname: '{host}'"))
 }
 
 async fn probe_tcp(addr: std::net::SocketAddr, service: &str) -> Result<(), String> {
@@ -1939,101 +1917,6 @@ async fn probe_banner(
     tokio::time::timeout(Duration::from_secs(2), probe)
         .await
         .map_err(|_| format!("{service} probe to {addr} timed out"))?
-}
-
-async fn probe_clamav_ping(addr: std::net::SocketAddr) -> Result<(), String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let probe = async {
-        let mut stream = tokio::net::TcpStream::connect(addr)
-            .await
-            .map_err(|e| format!("clamav connection to {addr} failed: {e}"))?;
-        stream
-            .write_all(b"zPING\0")
-            .await
-            .map_err(|e| format!("clamav write failed: {e}"))?;
-        let mut buf = [0u8; 16];
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("clamav read failed: {e}"))?;
-        if buf.starts_with(b"PONG") {
-            Ok(())
-        } else {
-            Err(format!(
-                "clamav unexpected ping reply: {}",
-                String::from_utf8_lossy(&buf[..n])
-            ))
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(2), probe)
-        .await
-        .map_err(|_| format!("clamav probe to {addr} timed out"))?
-}
-
-async fn probe_http_ping(
-    addr: std::net::SocketAddr,
-    path: &str,
-    service: &str,
-) -> Result<(), String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let probe = async {
-        let mut stream = tokio::net::TcpStream::connect(addr)
-            .await
-            .map_err(|e| format!("{service} connection to {addr} failed: {e}"))?;
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("{service} request failed: {e}"))?;
-        let mut buf = [0u8; 64];
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("{service} read failed: {e}"))?;
-        let response = std::str::from_utf8(&buf[..n]).unwrap_or("");
-        if response.starts_with("HTTP/1.1 200")
-            || response.starts_with("HTTP/1.0 200")
-            || response.contains("pong")
-        {
-            Ok(())
-        } else {
-            Err(format!(
-                "{service} unexpected status in ping reply: {response}"
-            ))
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(2), probe)
-        .await
-        .map_err(|_| format!("{service} probe to {addr} timed out"))?
-}
-
-async fn probe_redis_ping(addr: std::net::SocketAddr) -> Result<(), String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let probe = async {
-        let mut stream = tokio::net::TcpStream::connect(addr)
-            .await
-            .map_err(|e| format!("redis connection to {addr} failed: {e}"))?;
-        stream
-            .write_all(b"PING\r\n")
-            .await
-            .map_err(|e| format!("redis write failed: {e}"))?;
-        let mut buf = [0u8; 16];
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("redis read failed: {e}"))?;
-        if buf.starts_with(b"+PONG") {
-            Ok(())
-        } else {
-            Err(format!(
-                "redis unexpected reply: {}",
-                String::from_utf8_lossy(&buf[..n])
-            ))
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(2), probe)
-        .await
-        .map_err(|_| format!("redis probe to {addr} timed out"))?
 }
 
 async fn check_http() -> Result<(), String> {
@@ -2153,49 +2036,11 @@ async fn check_port(&(service, vars, default, banner): &PortCheck) -> Result<(),
     let mut addr: std::net::SocketAddr = bind_str
         .parse()
         .map_err(|_| format!("{} must be an IP address and port", vars[0]))?;
-    normalize_loopback(&mut addr);
+    rmail::ops_checks::normalize_loopback(&mut addr);
     match banner {
         Some(prefix) => probe_banner(addr, prefix, service).await,
         None => probe_tcp(addr, service).await,
     }
-}
-
-async fn check_clamav() -> Result<(), String> {
-    if is_truthy("DISABLE_CLAMAV") {
-        println!("healthcheck clamav: disabled in environment");
-        return Ok(());
-    }
-    let host = std::env::var("CLAMAV_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port: u16 = std::env::var("CLAMAV_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(3310);
-    let addr = resolve_probe_addr(&host, port)?;
-    probe_clamav_ping(addr).await
-}
-
-async fn check_rspamd() -> Result<(), String> {
-    if is_truthy("DISABLE_RSPAMD") {
-        println!("healthcheck rspamd: disabled in environment");
-        return Ok(());
-    }
-    let host = std::env::var("RSPAMD_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port: u16 = std::env::var("RSPAMD_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(11333);
-    let addr = resolve_probe_addr(&host, port)?;
-    probe_http_ping(addr, "/ping", "rspamd").await
-}
-
-async fn check_redis() -> Result<(), String> {
-    let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port: u16 = std::env::var("REDIS_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(6379);
-    let addr = resolve_probe_addr(&host, port)?;
-    probe_redis_ping(addr).await
 }
 
 async fn check_server() -> Result<(), String> {
@@ -2210,45 +2055,20 @@ async fn check_server() -> Result<(), String> {
                 .map_err(|e| format!("{} service probe failed: {e}", check.0))?;
         }
     }
-    if !is_truthy("DISABLE_CLAMAV")
+    if !rmail::ops_checks::is_truthy("DISABLE_CLAMAV")
         && (std::env::var("CLAMAV_HOST").is_ok() || std::env::var("CLAMAV_PORT").is_ok())
     {
-        check_clamav()
+        rmail::ops_checks::check_clamav()
             .await
             .map_err(|e| format!("clamav service probe failed: {e}"))?;
     }
-    if !is_truthy("DISABLE_RSPAMD")
+    if !rmail::ops_checks::is_truthy("DISABLE_RSPAMD")
         && (std::env::var("RSPAMD_HOST").is_ok() || std::env::var("RSPAMD_PORT").is_ok())
     {
-        check_rspamd()
+        rmail::ops_checks::check_rspamd()
             .await
             .map_err(|e| format!("rspamd service probe failed: {e}"))?;
     }
     println!("healthcheck: server is healthy");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_probe_addr;
-
-    #[test]
-    fn probe_hosts_accept_ips_and_service_names() {
-        assert_eq!(
-            resolve_probe_addr("192.0.2.7", 3310).unwrap(),
-            "192.0.2.7:3310".parse().unwrap()
-        );
-        assert_eq!(
-            resolve_probe_addr("localhost", 11333).unwrap().port(),
-            11333
-        );
-        // A Compose service name is resolved, not rejected as before.
-        let unknown = resolve_probe_addr("clamav.invalid", 3310).unwrap_err();
-        assert!(unknown.contains("does not resolve"), "{unknown}");
-        assert!(
-            resolve_probe_addr("bad host!", 3310)
-                .unwrap_err()
-                .contains("invalid")
-        );
-    }
 }

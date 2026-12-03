@@ -504,6 +504,22 @@
     "Optional: an existing mailbox of the domain. Default: its postmaster address.":
       "Optional: ein vorhandenes Postfach der Domäne. Standard: ihre Postmaster-Adresse.",
     "Run test": "Test starten",
+    "Checks the domain with what this server sees itself; nothing is sent to outside checking services.":
+      "Prüft die Domäne mit dem, was dieser Server selbst sieht; nichts wird an externe Prüfdienste gesendet.",
+    "Also test receiving: send a probe to the domain's public MX (deleted on arrival)":
+      "Auch den Empfang testen: eine Probe an den öffentlichen MX der Domäne senden (wird bei Ankunft gelöscht)",
+    doctor: "Doktor",
+    "Run doctor": "Doktor starten",
+    "Test mail flow": "Mailfluss testen",
+    "Checking...": "Wird geprüft...",
+    "Checks configuration, database, certificate, DNS, blocklists, disks, backups, queue, sidecars and alerting.":
+      "Prüft Konfiguration, Datenbank, Zertifikat, DNS, Blocklisten, Speicher, Sicherungen, Warteschlange, Zusatzdienste und Alarmierung.",
+    "Inbound MX": "Eingehend: MX",
+    "Inbound SPF": "Eingehend: SPF",
+    "Inbound DKIM": "Eingehend: DKIM",
+    "Inbound DMARC": "Eingehend: DMARC",
+    "Inbound spam check": "Eingehend: Spamprüfung",
+    "Inbound delivery": "Eingehend: Annahme",
     "The check could not run or decide; read the finding and check again later.":
       "Die Prüfung konnte nicht laufen oder nicht entscheiden; den Befund lesen und später erneut prüfen.",
     "Testing...": "Wird getestet...",

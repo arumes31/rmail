@@ -38,7 +38,7 @@ use crate::admin_auth::AdminAuthorizer;
 use crate::alias_forward::AliasForwarder;
 use crate::queue_spool::{QueuePolicy, QueueSpool};
 
-const SETTINGS_KEY: &str = "alerting";
+pub(crate) const SETTINGS_KEY: &str = "alerting";
 const SECRET_CONTEXT: &str = "alert-webhook";
 const INTERVAL: Duration = Duration::from_secs(60);
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
