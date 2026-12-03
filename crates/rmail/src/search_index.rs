@@ -211,7 +211,15 @@ impl SearchIndex {
         rows.collect()
     }
 
-    /// Delete the file (after an error): the next search starts afresh.
+    /// After an error: busy (another instance writing) leaves the file for
+    /// the next search; anything else deletes it, to be built afresh.
+    pub fn fail(self, error: &rusqlite::Error) {
+        if !is_busy(error) {
+            self.discard();
+        }
+    }
+
+    /// Delete the file: the next search starts afresh.
     pub fn discard(self) {
         let path = self.path.clone();
         drop(self);

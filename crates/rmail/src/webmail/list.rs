@@ -755,14 +755,15 @@ impl IndexUse {
         }
         let mut covered = HashMap::new();
         let ready = (|| -> rusqlite::Result<_> {
-            let own: HashSet<String> = mailbox
-                .entries()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|entry| entry.name)
-                .filter(|name| !mailbox.is_shared_folder(name))
-                .collect();
-            index.keep_folders(&own)?;
+            // Unlisted folders leave the index; no list, nothing leaves.
+            if let Ok(entries) = mailbox.entries() {
+                let own: HashSet<String> = entries
+                    .into_iter()
+                    .map(|entry| entry.name)
+                    .filter(|name| !mailbox.is_shared_folder(name))
+                    .collect();
+                index.keep_folders(&own)?;
+            }
             for (folder, snapshot) in snapshots {
                 if mailbox.is_shared_folder(folder) {
                     continue;
@@ -786,8 +787,8 @@ impl IndexUse {
                 matched,
                 left: INDEX_READ_BYTES,
             },
-            Err(_) => {
-                index.discard();
+            Err(error) => {
+                index.fail(&error);
                 Self::default()
             }
         }
@@ -833,10 +834,10 @@ impl IndexUse {
         let fields = crate::mime::header_fields(crate::mime::split(&full.raw).0);
         let parts = crate::mime::text_parts(&full.raw);
         let doc = document(&fields, Some(&parts));
-        if index.add(&key.folder, key.uid, &doc).is_err()
+        if let Err(error) = index.add(&key.folder, key.uid, &doc)
             && let Some(index) = self.index.take()
         {
-            index.discard();
+            index.fail(&error);
         }
         Some(Some(doc))
     }
