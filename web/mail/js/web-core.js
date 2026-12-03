@@ -141,6 +141,7 @@ export async function api(path, options) {
     method: opts.method || "GET",
     headers,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal,
   });
   if (response.status === 401 && state.token) {
     hooks.signOut(false);
@@ -156,6 +157,13 @@ export async function api(path, options) {
   const data = response.status === 204 ? null : await response.json();
   if (stale()) return new Promise(() => {});
   return data;
+}
+
+// Search form of text, as the server's search folds it (webmail/list.rs
+// `fold`): lowercase, accents and other marks removed, ß→ss and the like.
+const FOLD_LETTERS = { "ß": "ss", "æ": "ae", "œ": "oe", "þ": "th", "ø": "o", "ł": "l", "đ": "d", "ı": "i", "ς": "σ" };
+export function fold(text) {
+  return text.normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "").replace(/[ßæœþøłđıς]/g, (c) => FOLD_LETTERS[c]);
 }
 
 // Values other modules assign as well (imported bindings are read-only).

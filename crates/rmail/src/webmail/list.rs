@@ -1,6 +1,8 @@
 //! Message list, threads and search.
 
 use super::*;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
@@ -233,6 +235,9 @@ pub(super) struct SearchQuery {
     /// Search every folder (one shared byte budget) instead of `folder`.
     #[serde(default)]
     pub(super) all: bool,
+    /// With `all`: Trash and Junk too (left out by default).
+    #[serde(default)]
+    pub(super) trash: bool,
 }
 
 /// Bodies above this size are matched on their headers only.
@@ -246,7 +251,70 @@ pub(crate) const SEARCH_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const SEARCH_QUERY_BYTES: usize = 500;
 pub(super) const SEARCH_TERMS: usize = 20;
 
-/// A parsed search query: every term must match (AND). Values are lowercase.
+/// Search form of text: lowercase, accents and other marks removed (é→e,
+/// ü→u), ß→ss and a few letters without a decomposition mapped likewise.
+/// Query, mail and the reader's highlighting (`fold` in web-core.js) all
+/// use this form, so "muller" finds "Müller".
+pub(crate) fn fold(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    // Decomposed first, so compatibility forms (Ⅻ, ﬁ) are lowercased too.
+    for c in text.nfkd().flat_map(char::to_lowercase) {
+        match c {
+            _ if unicode_normalization::char::is_combining_mark(c) => {}
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'þ' => out.push_str("th"),
+            'ø' => out.push('o'),
+            'ł' => out.push('l'),
+            'đ' => out.push('d'),
+            'ı' => out.push('i'),
+            // Final sigma: context-dependent lowercasing must not matter.
+            'ς' => out.push('σ'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `needle` occurs in `text` where a word starts: "art" finds "Article",
+/// not "start"; "invoic" still finds "invoices". A needle starting with a
+/// non-word character or in a script written without spaces (Chinese,
+/// Japanese, Korean, Thai...) matches anywhere. Both are [`fold`]ed.
+pub(crate) fn has_word(text: &str, needle: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric();
+    let anywhere = needle
+        .chars()
+        .next()
+        .is_none_or(|c| !word(c) || unspaced(c));
+    let mut from = 0;
+    while let Some(i) = text[from..].find(needle) {
+        let at = from + i;
+        if anywhere || !text[..at].chars().next_back().is_some_and(word) {
+            return true;
+        }
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// A letter of a script written without spaces between words (Han, kana,
+/// Hangul, Thai, Lao, Khmer, Myanmar); `UNSPACED` in web-reader.js.
+fn unspaced(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1100..=0x11FF | 0x1780..=0x17FF
+        | 0x19E0..=0x19FF | 0x2E80..=0x2FDF | 0x3005..=0x3007 | 0x3021..=0x3029
+        | 0x3038..=0x303B | 0x3040..=0x30FF | 0x3130..=0x318F | 0x31F0..=0x31FF
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA960..=0xA97F | 0xA9E0..=0xA9FF
+        | 0xAA60..=0xAA7F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFF66..=0xFFDC
+        | 0x20000..=0x3FFFF)
+}
+
+/// A parsed search query: every term must match (AND). Values are [`fold`]ed.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct SearchTerms {
     pub(super) from: Vec<String>,
@@ -294,7 +362,7 @@ pub(super) fn parse_search(q: &str) -> Result<SearchTerms, &'static str> {
         if count > SEARCH_TERMS {
             return Err("too many search terms");
         }
-        let unquote = |value: &str| value.replace('"', "").trim().to_lowercase();
+        let unquote = |value: &str| fold(value.replace('"', "").trim());
         let (key, value) = match token.split_once(':') {
             Some((key, value)) if !key.contains('"') => (key.to_ascii_lowercase(), unquote(value)),
             _ => (String::new(), String::new()),
@@ -362,18 +430,32 @@ pub(super) async fn search(
     };
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
     let user = state.users.signed_in(&headers).unwrap_or_default();
-    let all = query.all;
-    blocking(move || {
-        let Some(_slot) = state.searches.try_acquire(&user) else {
+    let (all, trash) = (query.all, query.trash);
+    // Ends the account's previous search; dropped with this request (the
+    // client gave up or started another), it ends this one.
+    let shared = state.clone();
+    let run = SearchRun::start(&shared.search_runs, &user);
+    let stop = run.stop.clone();
+    let response = blocking(move || {
+        // The previous search sees its stop flag within one message.
+        let mut slot = state.searches.try_acquire(&user);
+        for _ in 0..SEARCH_SLOT_WAITS {
+            if slot.is_some() || stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(SEARCH_SLOT_WAIT);
+            slot = state.searches.try_acquire(&user);
+        }
+        let Some(_slot) = slot else {
             return Err(reply(
                 StatusCode::TOO_MANY_REQUESTS,
-                "a search is already running; try again in a moment",
+                "too many searches are running; try again in a moment",
             ));
         };
         let (found, truncated) = if all {
-            search_all(&mailbox, &terms, SEARCH_TOTAL_BYTES)?
+            search_all(&mailbox, &terms, trash, SEARCH_TOTAL_BYTES, &stop)?
         } else {
-            search_folder(&mailbox, &folder, &terms, SEARCH_TOTAL_BYTES)?
+            search_folder(&mailbox, &folder, &terms, SEARCH_TOTAL_BYTES, &stop)?
         };
         Ok(Json(json!({
             "folder": if all { Value::Null } else { Value::from(folder) },
@@ -384,20 +466,79 @@ pub(super) async fn search(
         }))
         .into_response())
     })
-    .await
+    .await;
+    drop(run);
+    response
 }
 
-/// Hits in every folder, newest first overall, each with its `folder`;
-/// one byte budget for all of them.
+/// How long a new search waits for the account's previous one to stop.
+const SEARCH_SLOT_WAITS: u32 = 100;
+const SEARCH_SLOT_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Each account's running search, by lowercase login.
+pub(super) type SearchRuns = std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>;
+
+/// The account's running search: starting one stops the one before, and
+/// dropping it (the request ended or went away) stops it.
+pub(super) struct SearchRun<'a> {
+    runs: &'a SearchRuns,
+    user: String,
+    pub(super) stop: Arc<AtomicBool>,
+}
+
+impl<'a> SearchRun<'a> {
+    pub(super) fn start(runs: &'a SearchRuns, user: &str) -> Self {
+        let user = user.to_ascii_lowercase();
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = lock(runs).insert(user.clone(), stop.clone()) {
+            previous.store(true, Ordering::Relaxed);
+        }
+        Self { runs, user, stop }
+    }
+}
+
+impl Drop for SearchRun<'_> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut runs = lock(self.runs);
+        if runs
+            .get(&self.user)
+            .is_some_and(|s| Arc::ptr_eq(s, &self.stop))
+        {
+            runs.remove(&self.user);
+        }
+    }
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Trash and Junk (and folders inside them), which "all folders" leaves
+/// out unless asked.
+pub(super) fn trash_or_junk(folder: &str) -> bool {
+    let top = folder.split('.').next().unwrap_or(folder);
+    top.eq_ignore_ascii_case("Trash") || top.eq_ignore_ascii_case("Junk")
+}
+
+/// Hits in every folder (without Trash and Junk unless `trash`), newest
+/// first overall, each with its `folder`; one byte budget for all of them.
 pub(super) fn search_all(
     mailbox: &UserMailbox,
     terms: &SearchTerms,
+    trash: bool,
     mut budget: u64,
+    stop: &AtomicBool,
 ) -> Result<(Vec<Value>, bool), Response> {
     let mut found = Vec::new();
     let mut truncated = false;
     for entry in mailbox.entries().map_err(mailbox_error)? {
-        let (hits, cut) = search_budgeted(mailbox, &entry.name, terms, &mut budget)?;
+        if !trash && trash_or_junk(&entry.name) {
+            continue;
+        }
+        let (hits, cut) = search_budgeted(mailbox, &entry.name, terms, &mut budget, stop)?;
         found.extend(hits.into_iter().map(|mut hit| {
             hit["folder"] = Value::from(entry.name.clone());
             hit
@@ -424,26 +565,31 @@ pub(super) fn search_folder(
     folder: &str,
     terms: &SearchTerms,
     mut budget: u64,
+    stop: &AtomicBool,
 ) -> Result<(Vec<Value>, bool), Response> {
-    search_budgeted(mailbox, folder, terms, &mut budget)
+    search_budgeted(mailbox, folder, terms, &mut budget, stop)
 }
 
 /// [`search_folder`] drawing on a budget shared with other folders. Flags
 /// and dates are checked first, then headers; a body is read only for words
-/// the headers lack and for `body:` terms.
+/// the headers lack and for `body:` terms. `stop` ends it early (truncated).
 pub(super) fn search_budgeted(
     mailbox: &UserMailbox,
     folder: &str,
     terms: &SearchTerms,
     budget: &mut u64,
+    stop: &AtomicBool,
 ) -> Result<(Vec<Value>, bool), Response> {
     let snapshot = mailbox
         .snapshot(folder)
         .map_err(mailbox_error)?
         .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
-    let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| text.contains(w.as_str()));
+    let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| has_word(text, w));
     let mut found = Vec::new();
     for message in snapshot.messages.iter().rev() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok((found, true));
+        }
         if (terms.unread && has(&message.flags, "\\Seen"))
             || (terms.flagged && !has(&message.flags, "\\Flagged"))
         {
@@ -463,10 +609,11 @@ pub(super) fn search_budgeted(
         *budget = left;
         let fields = crate::mime::header_fields(&head);
         let field = |name: &str| {
-            crate::mime::header(&fields, name)
-                .map(crate::mime::decode_words)
-                .unwrap_or_default()
-                .to_lowercase()
+            fold(
+                &crate::mime::header(&fields, name)
+                    .map(crate::mime::decode_words)
+                    .unwrap_or_default(),
+            )
         };
         let (from, subject) = (field("from"), field("subject"));
         let to = format!("{} {}", field("to"), field("cc"));
@@ -480,7 +627,7 @@ pub(super) fn search_budgeted(
         let open: Vec<String> = terms
             .words
             .iter()
-            .filter(|w| !headers.contains(w.as_str()))
+            .filter(|w| !has_word(&headers, w))
             .chain(&terms.body)
             .cloned()
             .collect();
@@ -508,10 +655,11 @@ pub(super) fn search_budgeted(
                 continue;
             }
             let (text, attached) = searchable_text(&parts);
+            let (text, attached) = (fold(&text), fold(&attached));
             if !all_in(&open, &text) {
                 if !open
                     .iter()
-                    .all(|w| text.contains(w.as_str()) || attached.contains(w.as_str()))
+                    .all(|w| has_word(&text, w) || has_word(&attached, w))
                 {
                     continue;
                 }

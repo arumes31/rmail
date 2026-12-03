@@ -155,6 +155,8 @@ pub struct WebmailState {
     /// Each search may read up to SEARCH_TOTAL_BYTES: how many run at once,
     /// server-wide and per account.
     searches: BodySlots,
+    /// Each account's running search: a new one stops it ([`list::SearchRun`]).
+    search_runs: list::SearchRuns,
     /// Accounts with an open change stream (`mail/events`), one entry each.
     event_streams: std::sync::Mutex<Vec<String>>,
 }
@@ -176,6 +178,7 @@ impl WebmailState {
             authserv: None,
             queue: std::sync::OnceLock::new(),
             searches: BodySlots::new(4, 1),
+            search_runs: std::sync::Mutex::default(),
             event_streams: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1011,10 +1014,14 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             })
             .unwrap();
         let hello = parse_search("hello").unwrap();
-        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, u64::MAX).unwrap();
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, u64::MAX, &go).unwrap();
         assert_eq!((found.len(), truncated), (1, false));
-        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, 10).unwrap();
+        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, 10, &go).unwrap();
         assert_eq!((found.len(), truncated), (0, true));
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let (found, truncated) = search_folder(&mailbox, "INBOX", &hello, u64::MAX, &stop).unwrap();
+        assert_eq!((found.len(), truncated), (0, true), "a stopped search ends");
     }
 
     fn json_of(bytes: &[u8]) -> Value {
@@ -1908,7 +1915,11 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         let inbox = search("/api/v1/user/mail/search?folder=INBOX&q=hello").await;
         assert_eq!(inbox["total"], 1, "{inbox}");
         assert!(inbox["messages"][0].get("folder").is_none());
+        // All folders leaves Junk and Trash out unless asked.
         let all = search("/api/v1/user/mail/search?all=true&q=hello").await;
+        assert_eq!(all["total"], 1, "{all}");
+        assert_eq!(all["messages"][0]["folder"], "INBOX");
+        let all = search("/api/v1/user/mail/search?all=true&trash=true&q=hello").await;
         assert_eq!(all["total"], 2, "{all}");
         let mut folders: Vec<&str> = all["messages"]
             .as_array()
@@ -1929,6 +1940,57 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         let all = search("/api/v1/user/mail/search?all=true&q=hello").await;
         assert_eq!(all["total"], SEARCH_RESULTS, "{all}");
         assert_eq!(all["truncated"], true);
+    }
+
+    #[test]
+    fn search_folds_accents_and_matches_word_starts() {
+        assert_eq!(
+            fold("Müller Ærø Straße ΟΔΟΣ Ǆ ﬁx"),
+            "muller aero strasse οδοσ dz fix"
+        );
+        assert_eq!(fold("Plain ASCII"), "plain ascii");
+        assert_eq!(fold("Ⅻ"), "xii", "compatibility forms are lowercased");
+        assert_eq!(parse_search("Café").unwrap().words, ["cafe"]);
+        for (text, needle, want) in [
+            ("weekly report", "report", true),
+            ("weekly report", "repo", true),
+            ("weekly report", "port", false),
+            ("start article", "art", true),
+            ("bob@example.org", "example.org", true),
+            ("bob@example.org", "@example", true),
+            ("a-a-a", "a-a", true),
+            ("xa-a-a", "a-a", true),
+            ("x", "", true),
+            // Scripts without spaces keep substring matching.
+            ("明天会议", "会议", true),
+            ("ประชุมพรุ่งนี้", "พรุ่งนี้", true),
+            ("abc会议", "bc", false),
+            ("", "a", false),
+        ] {
+            assert_eq!(has_word(text, needle), want, "{text:?} {needle:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_search_stops_the_one_before() {
+        let runs = SearchRuns::default();
+        let first = SearchRun::start(&runs, "Alice@example.test");
+        let second = SearchRun::start(&runs, "alice@example.test");
+        let other = SearchRun::start(&runs, "bob@example.test");
+        assert!(first.stop.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!second.stop.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!other.stop.load(std::sync::atomic::Ordering::Relaxed));
+        // The stopped one ending does not unregister its successor.
+        drop(first);
+        assert_eq!(runs.lock().unwrap().len(), 2);
+        let stop = second.stop.clone();
+        drop(second);
+        assert!(
+            stop.load(std::sync::atomic::Ordering::Relaxed),
+            "a dropped request stops"
+        );
+        assert_eq!(runs.lock().unwrap().len(), 1);
+        drop(other);
     }
 
     #[test]
@@ -2074,6 +2136,12 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
             ("after:2999-01-01 from:bob", &[]),
             ("label:x", &[]),
             ("kiwi", &[]),
+            // Accents and case do not matter; words match from their start.
+            ("jurgen", &["Invoice"]),
+            ("from:JÜRGEN", &["Invoice"]),
+            ("repor", &["Html only", "Weekly report for March"]),
+            ("port", &[]),
+            ("body:umbers", &[]),
         ] {
             assert_eq!(search(q).await.0, want, "{q}");
         }

@@ -17,6 +17,8 @@ tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "s
 serde_json = "1.0"
 # Linear byte search for MIME boundaries (already in the tree via other crates).
 memchr = "2.8.3"
+# Accent folding for search (é→e); already in the tree via sqlx (stringprep).
+unicode-normalization = "0.1.26"
 serde = { version = "1.0", features = ["derive"] }
 sha-crypt = { version = "=0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 zeroize = "=1.9.1"

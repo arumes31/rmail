@@ -84,6 +84,49 @@ All base images are pinned by digest.
 - **TLS** material is read from files and reloaded on change without a
   restart; ACME and an optional certificate-copy helper are available.
 
+### Webmail search
+
+Status: accepted, 2026-12-03.
+
+Webmail search read every message file again for each query: slow on large
+mailboxes, stopped by its 256 MiB read budget, and it missed mail. Messages
+over 256 KiB matched on their headers only, matching was a plain
+substring test after lowercasing ("muller" missed "Müller", "art" found
+"start"), and a second search got 429 while the first still ran.
+
+The fix comes in three steps, each its own pull request:
+
+1. **Matching**. One `fold` (lowercase, NFKD, marks removed,
+   ß→ss and a few letters without a decomposition) is applied to the query,
+   to the mail and, in the browser, to the reader's highlighting. A term
+   matches where a word starts (token prefix), so the later index can
+   reproduce exactly the same rule. A new search of an account stops its
+   previous one (and a request that goes away stops its own); "All folders"
+   leaves Trash and Junk out unless asked. JMAP keeps its own substring rule.
+2. **Large mail and paging.** Text parts of large messages are read without
+   decoding attachments, and a cursor continues a search past 200 hits or the
+   read budget instead of ending it.
+3. **Index.** A per-account SQLite FTS5 index in the account's own Maildir.
+
+Constraints for the index (step 3), decided now so the steps fit:
+
+- **No data across accounts.** One file per account, inside that account's
+  Maildir, mode 0600. Only the account's own folders are indexed, never a
+  shared mailbox. The index yields `(folder, UIDVALIDITY, UID)` only; every
+  hit is re-read from the live mailbox, and dropped when it is gone.
+- **No bloat.** Contentless FTS5 (the mail text is not stored again), a size
+  cap per account, left out of backups and quota (it is a rebuildable cache),
+  deleted with the mailbox.
+- **Never wrong, only slower.** Mail the index does not cover (not yet built,
+  past the cap, shared folders) is scanned as today. Any SQLite error means
+  scan, delete, rebuild. No WAL: instances may share `/data`.
+
+Rejected: PostgreSQL full-text search (one shared table: a `WHERE` clause
+would be the only wall between accounts, and it grows every database backup),
+an index in the browser (mail text left on shared computers, one copy per
+device), and an external engine (another service holding a copy of all mail).
+IMAP SEARCH keeps RFC substring semantics and stays on the scan.
+
 ## Project structure
 
 ```text
