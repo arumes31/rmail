@@ -1759,14 +1759,13 @@ async fn delete_event(
     headers: HeaderMap,
     UrlPath(uid): UrlPath<String>,
 ) -> Response {
-    let old = state
-        .users
-        .signed_in(&headers)
-        .filter(|_| safe_uid(&uid))
-        .and_then(|user| {
-            let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
-            Some((std::fs::read_to_string(&path).ok()?, path))
-        });
+    if !safe_uid(&uid) {
+        return reply(StatusCode::BAD_REQUEST, "invalid id");
+    }
+    let old = state.users.signed_in(&headers).and_then(|user| {
+        let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
+        Some((std::fs::read_to_string(&path).ok()?, path))
+    });
     let response = remove(&state, &headers, Kind::Calendar, &uid, "ics");
     if let Some((old, path)) = old
         && response.status().is_success()
